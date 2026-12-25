@@ -610,6 +610,7 @@ impl Card {
     }
 
     /// The address book's id of the contact.
+    #[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
     pub(crate) fn id(&self) -> Option<String> {
         self.value("UID").map(Line::text)
     }

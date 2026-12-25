@@ -2,6 +2,7 @@
 //! can follow, and the conditions the person is told about. Plain values, on every system.
 
 /// Something that happened to the device and held long enough to count.
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DeviceEvent {
     BatteryLow { percent: u8 },
@@ -17,6 +18,7 @@ pub(crate) enum DeviceEvent {
     BluetoothDisconnected { name: String },
 }
 
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 impl DeviceEvent {
     /// The name a subscriber of the `device` source picks the event by.
     pub(crate) fn name(&self) -> &'static str {
@@ -58,9 +60,12 @@ impl DeviceEvent {
 /// A state of the device the person is told about for as long as it lasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeviceCondition {
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     BatteryLow,
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     SimPinRequired,
     /// The device pack tried to repair lost incoming calls and gave up.
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     IncomingCallsFailed,
     /// The web issues relay tokens in a form from before this kernel's version, so the device has
     /// no remote connection until the web is updated.
@@ -68,6 +73,7 @@ pub(crate) enum DeviceCondition {
 }
 
 /// What the watcher of a machine's device services reports.
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DeviceSignal {
     /// One of the followed services runs on this machine: it has device events.
@@ -81,12 +87,14 @@ pub(crate) enum DeviceSignal {
 }
 
 /// Whether the person is being asked to turn battery saving on, and about which charge.
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BatteryQuestion {
     No,
     At { percent: u8 },
 }
 
+#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 impl From<Option<u8>> for BatteryQuestion {
     fn from(question: Option<u8>) -> Self {
         question.map_or(Self::No, |percent| Self::At { percent })

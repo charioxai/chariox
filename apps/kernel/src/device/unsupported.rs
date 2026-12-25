@@ -195,9 +195,11 @@ impl DeviceServices {
         None
     }
 
+    #[cfg(test)]
     pub(crate) fn note_battery_low(&self, _low: bool) {}
 
     /// There is no lock screen to talk to, and no reading of the battery or the heat.
+    #[cfg(test)]
     pub(crate) fn speech_rest(&self, on_call: bool) -> crate::speech_rest::Rest {
         crate::speech_rest::Machine {
             talks_while_locked: false,
@@ -357,14 +359,13 @@ impl DeviceServices {
     }
 }
 
-// The services that report device events run on Linux: off it there is nothing to follow, and
-// only the tests of the shared device-event handling build these, and not every kind.
-#[cfg(test)]
-#[allow(dead_code)]
+// `DeviceCondition` is shared with `web_older` on every system; the remaining device-event
+// types are built off Linux only for the tests of the shared device-event handling.
 #[path = "event_kinds.rs"]
 mod event_kinds;
+pub(crate) use event_kinds::DeviceCondition;
 #[cfg(test)]
-pub(crate) use event_kinds::{BatteryQuestion, DeviceCondition, DeviceEvent, DeviceSignal};
+pub(crate) use event_kinds::{BatteryQuestion, DeviceEvent, DeviceSignal};
 
 #[cfg(test)]
 impl DeviceServices {

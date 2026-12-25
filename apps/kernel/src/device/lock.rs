@@ -98,6 +98,7 @@ impl LockRuntime {
 
     /// Whether this machine has a screen on which a person can open the lock again. A server has none, and a lock
     /// there would only refuse the machine's own requests.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn has_screen(&self) -> bool {
         self.own_screen == Some(true) || self.screen_use != ScreenUse::NoKiosk
     }
@@ -250,7 +251,6 @@ impl LockController {
         self.lock_runtime().locked_since_ms
     }
 
-    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn is_pin_configured(&self) -> bool {
         self.lock_runtime().persisted.pin_configured()
     }

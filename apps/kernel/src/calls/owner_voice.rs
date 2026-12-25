@@ -133,6 +133,7 @@ impl OwnerVoice {
     }
 
     /// How long the model stays loaded.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn rest(&self) -> &crate::speech_rest::ModelRest {
         &self.rest
     }
