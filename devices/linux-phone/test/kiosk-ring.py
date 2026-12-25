@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -21,6 +22,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 LOCKDOWN = HERE.parent / "bundle/lockdown"
 sys.path[:0] = [str(HERE), str(LOCKDOWN)]
 from kiosk_phone_bus import CALL, Phone
+from kiosk_screen import WaylandClient, _wl_message
 
 RUNTIME = pathlib.Path(os.environ["XDG_RUNTIME_DIR"])
 SCREEN = RUNTIME / "chariox-kiosk-screen.json"
@@ -28,6 +30,7 @@ KIOSK_SOCKET = RUNTIME / "chariox-kiosk-screen.sock"
 LOCK = pathlib.Path("device-lock.json").resolve()
 LOG = open("ring.log", "w", buffering=1)
 RINGING, ENDED = 3, 7
+ANSWER, HANG_UP = (0x18, 0x83, 0x51), (0xC0, 0x35, 0x2B)
 ROUNDS = 5
 # Chromium's own wait for a title is 200 ms, and the cover's settling time comes on top of it.
 TITLE_SECS = 0.2
@@ -56,6 +59,8 @@ const run = {
     document.title = "Chariox\u2061\u2063"
     await fetch("/drawn")
   },
+  // Says that its lock screen is drawn while the glass still has the open screen, and then nothing more.
+  hang: async () => { document.title = "Chariox\u2061\u2062" },
   open: async () => { document.body.style.background = "#fff"; document.body.innerHTML = ""; document.title = "Chariox\u2061" },
 }
 ;(async () => { let done = 0; for (;;) {
@@ -100,6 +105,37 @@ def green():
     """Whether the glass shows the ringing screen now."""
     picture = subprocess.run(["grim", "-t", "ppm", "-"], capture_output=True, timeout=10).stdout
     return bool(picture) and Image.open(io.BytesIO(picture)).convert("RGB").getpixel((200, 200)) == (0, 170, 0)
+
+
+def glass():
+    picture = subprocess.run(["grim", "-t", "ppm", "-"], capture_output=True, timeout=10).stdout
+    return Image.open(io.BytesIO(picture)).convert("RGB")
+
+
+def middle_of(color):
+    """Where a button of this color is on the glass, or None."""
+    picture = glass()
+    mask = Image.new("L", picture.size)
+    mask.putdata([255 * (pixel == color) for pixel in picture.getdata()])
+    box = mask.getbbox()
+    return box and ((box[0] + box[2]) // 2, box[1] + (box[3] - box[1]) // 5, picture.size)
+
+
+class Finger(WaylandClient):
+    """Presses on the glass through the compositor (zwlr_virtual_pointer_manager_v1)."""
+
+    def press(self, x, y, size):
+        registry, offered = self._connect()
+        name = "zwlr_virtual_pointer_manager_v1"
+        manager, pointer = self._bind(registry, offered[name][-1][0], name, 1), self._alloc_id()
+        self._send(_wl_message(manager, 0, struct.pack("=II", 0, pointer)))
+        for steps in (((1, struct.pack("=IIIII", 0, x, y, *size)),), ((2, struct.pack("=III", 1, 0x110, 1)),), ((2, struct.pack("=III", 2, 0x110, 0)),)):
+            for opcode, payload in steps:
+                self._send(_wl_message(pointer, opcode, payload))
+            self._send(_wl_message(pointer, 4))
+            self._roundtrip()
+            time.sleep(0.2)
+        self.close()
 
 
 def check(what, passed):
@@ -162,6 +198,37 @@ def call(phone, kernel_tells):
     return took
 
 
+def call_a_page_that_hangs(phone):
+    """The open screen never shows, and the person can answer and hang up without the page."""
+    page("open")
+    wait_for("the page is done", lambda: seen["done"] == step["id"])
+    lock(False)
+    wait_for("the phone is open", lambda: not dark())
+    time.sleep(0.4)
+    page("hang")
+    wait_for("the page says its last word", lambda: seen["done"] == step["id"])
+    lock(True)
+    wait_for("the phone is dark again", dark)
+    time.sleep(0.5)
+    phone.change(CALL, "State", RINGING)
+    seen_open, ends, button = 0, time.monotonic() + 3, None
+    while time.monotonic() < ends:
+        seen_open += glass().getpixel((5, 5)) == (255, 255, 255)
+        time.sleep(0.05)
+    check("the open screen never shows while the page hangs", seen_open == 0)
+    for color, method in ((ANSWER, "Accept"), (HANG_UP, "Hangup")):
+        button = middle_of(color)
+        check(f"a button for {method} is on the glass", button)
+        if method == "Accept" and "KIOSK_PICTURE" in os.environ:
+            glass().save(os.environ["KIOSK_PICTURE"])
+        Finger().press(*button)
+        if method == "Accept":
+            Finger().press(*button)
+        wait_for(f"a press on it tells the modem to {method}", lambda: phone.asked[-1:] == [method], pause=0.1)
+        time.sleep(0.6)
+    check("each press counts once", phone.asked == ["Accept", "Hangup"])
+
+
 def main():
     phone = Phone()
     phone.change(CALL, "State", ENDED)
@@ -189,6 +256,7 @@ def main():
         told = sorted(call(phone, True) for _ in range(ROUNDS))
         title = sorted(call(phone, False) for _ in range(ROUNDS))
         print(f"drawn to told, ms: {[round(1000 * t) for t in told]}; by the title alone: {[round(1000 * t) for t in title]}", file=LOG)
+        call_a_page_that_hangs(phone)
         check("the ring starts after the drawing and does not wait for the window title", 0 < told[0] and told[ROUNDS // 2] < TITLE_SECS)
     finally:
         chromium.terminate()
