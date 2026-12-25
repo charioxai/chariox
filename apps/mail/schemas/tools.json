@@ -476,6 +476,7 @@
           "accountId": { "type": "string", "minLength": 1, "maxLength": 64 },
           "identityId": { "type": "string", "maxLength": 64 },
           "openCompose": { "type": "boolean" },
+          "resolveContacts": { "type": "boolean" },
           "replyTo": { "type": "string", "maxLength": 256 },
           "to": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100, "description": "Recipient email addresses or saved contact names / spelled letters as heard." },
           "cc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100, "description": "CC email addresses or saved contact names / spelled letters as heard." },

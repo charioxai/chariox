@@ -734,6 +734,9 @@ export class MailActions {
   }
 
   mailDraft(input) {
+    if (input.resolveContacts === false) {
+      return this.#createMailDraft(input);
+    }
     const needsLookup = ['to', 'cc', 'bcc'].some(
       (field) =>
         Array.isArray(input[field]) &&
@@ -770,16 +773,51 @@ export class MailActions {
     };
   }
 
+  async #searchContactsStrict(query, limit) {
+    if (!this.contacts?.search) {
+      const err = new Error(
+        'Contacts could not be read right now. Ask the person for the email address directly. Nothing was drafted.',
+      );
+      err.code = 'CONTACTS_UNAVAILABLE';
+      err.retryable = false;
+      throw err;
+    }
+    try {
+      return (await this.contacts.search(query, limit)) ?? [];
+    } catch (cause) {
+      this.log?.write('debug', 'contacts search failed', JSON.stringify({ code: cause?.code ?? 'UNKNOWN' }));
+      const retryable = Boolean(cause?.retryable || cause?.code === 'UNAVAILABLE');
+      const err = new Error(
+        retryable
+          ? 'Contacts could not be read right now. Retry in a moment or ask the person for the email address directly. Nothing was drafted.'
+          : 'Contacts are not available to Mail. Ask the person for the email address directly. Nothing was drafted.',
+      );
+      err.code = 'CONTACTS_UNAVAILABLE';
+      err.retryable = retryable;
+      throw err;
+    }
+  }
+
   async #resolveContactEmail(said) {
     const query = collapseSpelledName(said);
-    let people = [];
-    if (this.contacts?.search) {
-      try {
-        people = (await this.contacts.search(query, 20)) ?? [];
-      } catch (err) {
-        this.log?.write('debug', 'contacts search failed', JSON.stringify({ code: err?.code ?? 'UNKNOWN' }));
-      }
+    const fold = (s) =>
+      String(s ?? '')
+        .normalize('NFKD')
+        .replace(/\p{M}/gu, '')
+        .replace(/[.,;:!?]/g, ' ')
+        .toLowerCase()
+        .replace(/\s+/g, ' ')
+        .trim();
+    const wanted = fold(query);
+    if (!wanted) {
+      const err = new Error(
+        `No saved contact with an email address matches '${said}'. Tell the person nobody in their contacts matched and offer to have the name spelled or ask for their email address. Nothing was drafted.`,
+      );
+      err.code = 'RECIPIENT_NOT_FOUND';
+      throw err;
     }
+
+    const people = await this.#searchContactsStrict(query, 20);
     const withEmail = (list) =>
       (list ?? [])
         .map((p) => ({
@@ -790,10 +828,20 @@ export class MailActions {
             .filter((addr) => addr.includes('@')),
         }))
         .filter((p) => p.emails.length > 0);
+    const dedupPeople = (list) => {
+      const seen = new Set();
+      const out = [];
+      for (const p of list) {
+        const key = `${fold(p.name)}|${p.emails.map((e) => e.toLowerCase()).sort().join(',')}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(p);
+        }
+      }
+      return out;
+    };
 
-    const fold = (s) => s.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/\s+/g, ' ').trim();
-    const wanted = fold(query);
-    let candidates = withEmail(people);
+    const candidates = withEmail(people);
 
     const exact = candidates.filter(
       (p) => fold(p.name) === wanted || p.otherNames.some((n) => fold(n) === wanted),
@@ -806,24 +854,20 @@ export class MailActions {
     }
 
     if (candidates.length === 1) {
-      // Unique search hit (e.g. first name or substring match in contacts): also check full book
-      // for close-spelling siblings (e.g. Clara Lind vs Klara Lindholm) so we ask instead of guessing.
+      // Unique non-exact hit (prefix or single-token match): also scan the book for close-spelling
+      // siblings (merging `hit` so a contact past the 50-item cap still triggers ambiguity).
       const hit = candidates[0];
       const tokens = wanted.split(' ').filter(Boolean);
       const hitTokens = fold(hit.name).split(' ').filter(Boolean);
       const isPrefixOrToken =
         tokens.length > 0 && tokens.every((t) => hitTokens.some((ht) => ht === t || ht.startsWith(t)));
-      if (this.contacts?.search && tokens.length === 1) {
-        let all = [];
-        try {
-          all = (await this.contacts.search('', 50)) ?? [];
-        } catch (err) {
-          this.log?.write('debug', 'contacts search failed', JSON.stringify({ code: err?.code ?? 'UNKNOWN' }));
-        }
-        const near = withEmail(all).filter((p) => isNearNameMatch(wanted, fold(p.name), p.otherNames.map(fold)));
-        if (near.length > 1) {
-          throw recipientAmbiguousError(said, near);
-        }
+      const all = await this.#searchContactsStrict('', 50);
+      const near = dedupPeople([
+        hit,
+        ...withEmail(all).filter((p) => isNearNameMatch(wanted, fold(p.name), p.otherNames.map(fold))),
+      ]);
+      if (near.length > 1) {
+        throw recipientAmbiguousError(said, near);
       }
       if (isPrefixOrToken) {
         return formatSingleContactEmail(said, hit);
@@ -835,20 +879,15 @@ export class MailActions {
     }
 
     // No direct search hit: check full contact list (up to 50) for close spelling / near matches.
-    if (this.contacts?.search) {
-      let all = [];
-      try {
-        all = (await this.contacts.search('', 50)) ?? [];
-      } catch (err) {
-        this.log?.write('debug', 'contacts search failed', JSON.stringify({ code: err?.code ?? 'UNKNOWN' }));
-      }
-      const near = withEmail(all).filter((p) => isNearNameMatch(wanted, fold(p.name), p.otherNames.map(fold)));
-      if (near.length === 1) {
-        throw recipientNearMatchError(said, near[0]);
-      }
-      if (near.length > 1) {
-        throw recipientAmbiguousError(said, near);
-      }
+    const all = await this.#searchContactsStrict('', 50);
+    const near = dedupPeople(
+      withEmail(all).filter((p) => isNearNameMatch(wanted, fold(p.name), p.otherNames.map(fold))),
+    );
+    if (near.length === 1) {
+      throw recipientNearMatchError(said, near[0]);
+    }
+    if (near.length > 1) {
+      throw recipientAmbiguousError(said, near);
     }
 
     const err = new Error(
@@ -1900,7 +1939,7 @@ export class MailActions {
   #draftOf({ draftId, snapshot }) {
     if (draftId && this.db.getDraft(draftId)) return draftId;
     const { vaultBindingId: _account, from: _from, parts, ...written } = snapshot;
-    const draft = this.mailDraft({
+    const draft = this.#createMailDraft({
       ...written,
       ...(draftId ? { draftId } : {}),
       openCompose: false,
@@ -2104,8 +2143,7 @@ function formatSingleContactEmail(said, person) {
     err.code = 'RECIPIENT_AMBIGUOUS';
     throw err;
   }
-  const addr = unique[0];
-  return person.name ? `${person.name} <${addr}>` : addr;
+  return unique[0];
 }
 
 function recipientNearMatchError(said, person) {
