@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { addressTypingEnded } from "./address-typing.js"
-import { BrowserNavigationTransition, type NavigationDisplay, browserChromeFocus, mirrorViewportSettled } from './page-navigation.js'
+import { BrowserNavigationTransition, WHEEL_HANDOVER_SETTLE_MS, type NavigationDisplay, browserChromeFocus, mirrorViewportSettled } from './page-navigation.js'
 import { HeldClickKeeper } from './held-click.js'
 import { uncoverVideo, uncoveringVideo } from './video-uncover.js'
 import { browserFailureDetail, browserFailureReason, emitBrowserDiagnostic, type BrowserPageDiagnostic } from "./diagnostics.js"
@@ -173,6 +173,7 @@ export function startBrowserPage(options: {
   displayReadyProbeMs?: number
 }, adapters: {mirror2?:typeof attachBrowserMirror2;display:(...args:Parameters<typeof attachBrowserDisplay>)=>Promise<Display>;preloadDisplay?:(document:Document)=>void} = {mirror2:attachBrowserMirror2,display:attachOptionalDisplay,preloadDisplay:preloadOptionalDisplay}) {
   let active=true, mirror2: Mirror2|undefined, display: NavigationDisplay|undefined, endedDisplay: NavigationDisplay|undefined
+  let displayWheelHoldUntil=0, displayInputSerial=0
   let resumedFrame:Promise<boolean|void>|undefined
   let resumedNext:Promise<boolean|void>|undefined
   let retiringMirror:Promise<void>|undefined
@@ -530,15 +531,39 @@ export function startBrowserPage(options: {
         bgPromoting = true
         void (async () => {
           try {
-            if (own?.renderer.readyForHandover && own.renderer.handover) {
-              const ready = await own.renderer.readyForHandover(true)
-              if (!ready || !active || !current || !bgMode) return
-              own.renderer.handover()
+            let promotedPacket: Mirror2Packet | undefined
+            let needsSync = false
+            while (active && current && bgMode && own) {
+              if (displayInputs.size || displayWheelHoldUntil > performance.now()) {
+                needsSync = true
+                while (active && current && bgMode && (displayInputs.size || displayWheelHoldUntil > performance.now())) {
+                  if (displayInputs.size) await Promise.allSettled([...displayInputs])
+                  const left = displayWheelHoldUntil - performance.now()
+                  if (left > 0) await new Promise<void>(resolve => setTimeout(resolve, Math.ceil(left)))
+                }
+                if (!active || !current || !bgMode || !own) return
+              }
+              const inputMark = displayInputSerial, wheelMark = displayWheelHoldUntil
+              if (wheelMark > 0) needsSync = true
+              promotedPacket = needsSync && own.synchronize ? await own.synchronize() : (pendingBgPacket ?? packet)
+              if (!active || !current || !bgMode || !own) return
+              if (promotedPacket.fallback) { kernelFallback = true; settle(promotedPacket.fallback); return }
+              if (promotedPacket.snapshot_complete === false) return
+              if (own.renderer.readyForHandover && own.renderer.handover) {
+                const ready = await own.renderer.readyForHandover(true)
+                if (!ready || !active || !current || !bgMode || !own) return
+              }
+              // Keep zero async boundaries between final input/wheel/composing guard and handover + bgMode = false.
+              if (displayInputs.size || displayInputSerial !== inputMark || displayWheelHoldUntil !== wheelMark || displayWheelHoldUntil > performance.now()) {
+                needsSync = true
+                continue
+              }
+              if (browserCanvasInputState(options.canvas).composing) return // the next packet asks again
+              displayWheelHoldUntil = 0
+              own.renderer.handover?.()
+              break
             }
-            if (displayInputs.size) await Promise.allSettled([...displayInputs])
-            if (!active || !current || !bgMode || !own) return
-            if (browserCanvasInputState(options.canvas).composing) return // the next packet asks again
-            const promotedPacket = pendingBgPacket ?? packet
+            if (!promotedPacket || !active || !current || !bgMode || !own) return
             bgMode = false
             flushDeferredHeld()
             stopBgProbe = () => {}
@@ -914,7 +939,7 @@ export function startBrowserPage(options: {
               promotedMirrorRun=runPromise
               clearTimeout(probeTimer);probeTimer=undefined
               const oldDisplay=display
-              display=undefined
+              display=undefined; displayWheelHoldUntil=0
               cadence.wake()
               void oldDisplay?.close({preserveFrame:false}).catch(()=>{})
             },
@@ -1044,7 +1069,7 @@ export function startBrowserPage(options: {
         clearTimeout(probeTimer);probeTimer=undefined
         if(!probePromoted&&probePromise){stopBgProbe();await bounded(probePromise,teardownMs)}
         const skipRemote=displayUnavailable||displayRetired
-        await bounded(display?.close({preserveFrame:active,suspend:active&&interrupted&&!skipRemote&&!videoUnwatched,...(skipRemote?{skipRemote:true}:{})}),teardownMs);display=undefined
+        await bounded(display?.close({preserveFrame:active,suspend:active&&interrupted&&!skipRemote&&!videoUnwatched,...(skipRemote?{skipRemote:true}:{})}),teardownMs);display=undefined;displayWheelHoldUntil=0
       }
       if(videoUnwatched){delay=250;continue}
       if(displayUnavailable){
@@ -1076,8 +1101,13 @@ export function startBrowserPage(options: {
     const area=transition?.showing?undefined:display,page=videoDocument()
     const target=transition?.showing?transition:display!
     const pending=target.input(value)
+    if(target===display){
+      displayInputSerial++
+      if(value.kind==='scroll')displayWheelHoldUntil=Math.max(displayWheelHoldUntil,performance.now()+WHEEL_HANDOVER_SETTLE_MS)
+    }
     displayInputs.add(pending)
     void pending.then(()=>{
+      if(active&&target===display&&value.kind==='scroll')displayWheelHoldUntil=Math.max(displayWheelHoldUntil,performance.now()+WHEEL_HANDOVER_SETTLE_MS)
       if(active&&sizeRecovery==='waiting'&&target===display&&value.kind==='click'){
         sizeRecovery='clicked'
         advanceProbe?.()
