@@ -86,6 +86,8 @@ impl RoomTerminalService {
             if let Some(run_id) = state.terminal.run_id.clone() {
                 state.pty.release_output(&run_id);
             }
+            drop(state);
+            owner.pump_wake.notify_one();
         }
     }
 
