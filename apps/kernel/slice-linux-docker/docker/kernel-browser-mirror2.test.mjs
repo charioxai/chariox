@@ -8256,3 +8256,22 @@ test('stale pipelined credits after byte_budget fallback wait for mirror_close i
   await assert.rejects(pending, /stale or foreign mirror/);
   assert.equal(stream.issued, 3, 'cancelled stale credit must never issue a duplicate fallback packet');
 });
+
+test('Row 2285 v6: noteHidden immediately retires region leases for that stream before notifying host', () => {
+  const retired = [];
+  let hiddenNotified = null;
+  const host = {
+    onMirrorStreamHidden: tabId => { hiddenNotified = tabId; },
+  };
+  const mirror = new Mirror2({ host, streams: new Map() });
+  const origRetire = mirror.regions.retireStream.bind(mirror.regions);
+  mirror.regions.retireStream = (stream, reason) => {
+    retired.push({ id: stream.id, reason });
+    return origRetire(stream, reason);
+  };
+  const stream = { id: 'm-home', tab_id: 'tab-1' };
+  mirror.noteHidden(stream);
+  assert.ok(stream.hiddenAt !== undefined, 'stream marked hidden');
+  assert.deepEqual(retired, [{ id: 'm-home', reason: 'stream_hidden' }], 'region leases retired immediately on hide');
+  assert.equal(hiddenNotified, 'tab-1', 'host notified of hidden tab');
+});

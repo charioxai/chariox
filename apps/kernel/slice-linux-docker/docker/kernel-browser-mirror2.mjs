@@ -956,7 +956,8 @@ export class Mirror2 {
   // Row 1905: which copies a person sees, for the choice of the one that gives its place up. A viewer sends a flush when it
   // hides a page and then keeps to one question; a page that is seen has several open, also after any other flush. So a flush
   // counts as a hide until two questions that came after it are open together.
-  noteHidden(stream) { stream.hiddenAt = this.hides = (this.hides ?? 0) + 1; stream.asked = new Set(); this.host.onMirrorStreamHidden?.(stream.tab_id); }
+  // Row 2285: hiding a stream immediately retires its region video/screencast leases so picture transmission stops at once.
+  noteHidden(stream) { stream.hiddenAt = this.hides = (this.hides ?? 0) + 1; stream.asked = new Set(); this.regions.retireStream(stream, 'stream_hidden'); this.host.onMirrorStreamHidden?.(stream.tab_id); }
   noteAsked(stream, place) {
     const asked = stream.asked ??= new Set(); asked.add(place);
     if (asked.size > 1) {
