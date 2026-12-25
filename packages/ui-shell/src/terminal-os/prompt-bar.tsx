@@ -79,7 +79,8 @@ const PhonePromptLayoutSlot = memo(function PhonePromptLayoutSlot(props: import(
 })
 import { useStopTurn } from "./use-stop-turn.js"
 import { useStopConfirmation } from "./stop-confirmation.js"
-import { REMOVED_ASSISTANT_LINE, noRecipient, recipientLabel, recipientView, stepRecipient, type RecipientFocus, type RecipientLive, type RecipientState } from "./composer-recipient.js"
+import { REMOVED_ASSISTANT_LINE, UNAVAILABLE_ASSISTANT_LINE, assistantKeyKernelId, noRecipient, pendingAssistantState, recipientLabel, recipientView, stepRecipient, type PendingAssistantState, type RecipientFocus, type RecipientLive, type RecipientState } from "./composer-recipient.js"
+import { useStillLoading } from "./loading-patience.js"
 import { useKeyPlatform } from "./key-platform.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { canStartFooterNewRoom, isFooterNewRoomWarming, listedRoomSelection, resolveFooterNewRoom } from "./new-room-selection.js"
@@ -390,8 +391,18 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   if (assistantFocus?.row) addWatchedRoom(assistantFocus.row.kernel_id, assistantFocus.row.session_id)
   const deskDefaultAssistant = recipientLive.defaultOn(deskMachine)
   if (deskDefaultAssistant) addWatchedRoom(deskDefaultAssistant.kernel_id, deskDefaultAssistant.session_id)
+  const unresolvedAssistantKey = assistantFocus && !assistantFocus.row
+    ? assistantFocus.key
+    : priorRecipient.kind === "assistant" && !assistants.some(candidate => assistantKey(candidate) === priorRecipient.key)
+      ? priorRecipient.key
+      : null
+  const unresolvedAssistantKernelId = unresolvedAssistantKey ? assistantKeyKernelId(unresolvedAssistantKey) : null
+  const unresolvedAssistantRoomsPhase = useSyncExternalStore(
+    unresolvedAssistantKernelId ? navigator.rooms.subscribe : noopSubscribe,
+    () => unresolvedAssistantKernelId ? roomsOf(navigator.rooms.get(), unresolvedAssistantKernelId).phase.state : "",
+  )
   const roomsSig = useSyncExternalStore(navigator.rooms.subscribe, () => promptRoomsSignature(navigator.rooms.get(), watchedRooms))
-  const rooms = useMemo(() => { void roomsSig; return navigator.rooms.get() }, [navigator, roomsSig])
+  const rooms = useMemo(() => { void roomsSig; void unresolvedAssistantRoomsPhase; return navigator.rooms.get() }, [navigator, roomsSig, unresolvedAssistantRoomsPhase])
   const agentsSig = useSyncExternalStore(navigator.agents.subscribe, () => promptAgentsSignature(navigator.agents.get(), watchedRooms))
   const agents = useMemo(() => { void agentsSig; return navigator.agents.get() }, [navigator, agentsSig])
   const deletesSig = useSyncExternalStore(
@@ -471,11 +482,26 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   // The New Room dialog and a Room being created show their own draft; the recipient waits behind them. Not while a removed
   // Room's draft holds: a creating Room in front then is what the removal left, and the held draft stays.
   const creating = holding.current ? null : pending
+  const pendingAssistantKey = !newRoomPanel && !creating && recipient.kind === "assistant" && !recipient.row
+    && !listedRows.current.has(recipient.key)
+    && !assistants.some(candidate => assistantKey(candidate) === recipient.key)
+    ? recipient.key
+    : null
+  const rawPendingAssistantState = pendingAssistantKey
+    ? pendingAssistantState(pendingAssistantKey, directory.state, kernels, rooms)
+    : null
+  const pendingAssistantStillLoading = useStillLoading(rawPendingAssistantState === "loading", pendingAssistantKey ?? "")
+  const assistantStatus = (key: string): PendingAssistantState => {
+    const raw = key === pendingAssistantKey && rawPendingAssistantState !== null
+      ? rawPendingAssistantState
+      : pendingAssistantState(key, directory.state, kernels, rooms)
+    return raw === "loading" && key === pendingAssistantKey && !pendingAssistantStillLoading ? "offline" : raw
+  }
   const recipientShown = newRoomPanel || creating ? null : recipientView(recipient, assistants, listedRows.current,
-    roomGone, resolvedTarget)
+    roomGone, resolvedTarget, assistantStatus)
   const activeAssistant = recipientShown?.kind === "assistant" ? recipientShown.row : null
-  // Removed, or not listed yet by its machine (pending): the recipient holds its draft, and Send waits.
-  const heldAssistant = recipientShown?.kind === "removed" || recipientShown?.kind === "pending" ? recipientShown : null
+  // Removed, unavailable, or not listed yet by its machine (pending): the recipient holds its draft, and Send waits.
+  const heldAssistant = recipientShown?.kind === "removed" || recipientShown?.kind === "pending" || recipientShown?.kind === "unavailable" ? recipientShown : null
   const removedRoom = recipientShown?.kind === "shell" && recipientShown.gone
   const firstDefaultAssistantMode = recipientShown?.kind === "initialAssistant" && onEnsureDefaultAssistant !== undefined
   const promptWindowKeyNow = () => panel === "newRoom"
@@ -508,7 +534,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     ? activeAssistant.session_id && activeAssistant.agent_id
       ? { kind: "agent", agent: { kernelId: activeAssistant.kernel_id, sessionId: activeAssistant.session_id, agentId: activeAssistant.agent_id }, source: "explicit" }
       : { kind: "none", reason: `Ask ${activeAssistant.name}…` }
-    : heldAssistant ? { kind: "none", reason: heldAssistant.kind === "removed" ? REMOVED_ASSISTANT_LINE : "Loading…" }
+    : heldAssistant ? { kind: "none", reason: heldAssistant.kind === "removed" ? REMOVED_ASSISTANT_LINE : heldAssistant.kind === "unavailable" ? UNAVAILABLE_ASSISTANT_LINE : "Loading…" }
     : recipientShown?.kind === "initialAssistant" ? { kind: "newRoom", kernelId: recipientShown.kernelId }
     : recipientShown?.kind === "shell" ? recipientShown.target : resolvedTarget
   const deskAssistantFallback = !newRoomPanel && !creating && recipient.kind === "shell" && recipient.pin === null && target.kind === "newRoom" && (supportsInitialAssistant || recipientLive.defaultOn(target.kernelId ?? selectedMachine ?? listedKernelIds(kernels)[0] ?? null) !== null)

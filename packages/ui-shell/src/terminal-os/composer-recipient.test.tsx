@@ -1,0 +1,163 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+import "./test-dom.js"
+import assert from "node:assert/strict"
+import test from "node:test"
+import { act } from "react"
+import type { AssistantView, KernelDirectory, KernelEntry, KernelId, PersonAssistantRow } from "@chariox/terminal-domain"
+import { initialShellState } from "@chariox/terminal-os-model"
+import { recipientView, UNAVAILABLE_ASSISTANT_LINE } from "./composer-recipient.js"
+import { loadingPatience } from "./loading-patience.js"
+import { openProgram } from "./programs/open-program.js"
+import { mount } from "./shell-test-support.js"
+
+const settle = async (rounds = 6) => {
+  for (let i = 0; i < rounds; i++) {
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  }
+}
+
+const assistantView = (seq: number, name: string, isDefault = false): AssistantView => ({
+  assistant_id: `asst-${seq}`,
+  name,
+  provider: "claude",
+  model: "claude-sonnet-4-6",
+  is_default: isDefault,
+  default_since_ms: isDefault ? 1_700_000_000_000 + seq : null,
+  thread: { session_id: `hidden-assistant-${seq}`, agent_id: `assistant-agent-${seq}` },
+  created_at_ms: 1_700_000_000_000 + seq,
+  activity: "idle",
+})
+
+const promptBar = (doc: Document) => doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+const promptInput = (doc: Document) => doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+
+test("Row 2401: recipientView keeps newly created assistant row even before list catches up, while settling restored missing keys", () => {
+  const created: PersonAssistantRow = {
+    id: "asst-new",
+    kernel_id: "k1" as KernelId,
+    machine: "studio",
+    unreachable: false,
+    name: "Fresh",
+    is_default: true,
+    status: "idle",
+    provider: "claude",
+    model: "claude-sonnet-4-6",
+    account_profile: null,
+    last_active_ms: 1_700_000_000_000,
+    session_id: "hidden-new",
+    agent_id: "agent-new",
+  }
+  const empty = new Map<string, PersonAssistantRow>()
+  const nowhere = { kind: "newRoom" as const, kernelId: null }
+
+  const fresh = recipientView({ kind: "assistant", key: "k1/asst-new", row: created }, [], empty, () => false, nowhere, () => "gone")
+  assert.equal(fresh.kind, "assistant")
+  const gone = recipientView({ kind: "assistant", key: "k1/asst-old", row: null }, [], empty, () => false, nowhere, () => "gone")
+  assert.equal(gone.kind, "removed")
+  const offline = recipientView({ kind: "assistant", key: "k1/asst-old", row: null }, [], empty, () => false, nowhere, () => "offline")
+  assert.equal(offline.kind, "unavailable")
+  const loading = recipientView({ kind: "assistant", key: "k1/asst-old", row: null }, [], empty, () => false, nowhere, () => "loading")
+  assert.equal(loading.kind, "pending")
+})
+
+test("Row 2401: Assistants window focused with stale selected key leaves 'Loading…' once the machine lists assistants without it", async t => {
+  const shell = await mount(t, {
+    shell: openProgram(initialShellState(), { programId: "assistants", kernelId: null, assistantKey: "k1/asst-gone" }),
+  })
+  shell.kernel.assistants = [assistantView(1, "Chief", true)]
+  await settle()
+
+  // Before the machine answers, the restored key is genuinely loading.
+  assert.equal(promptBar(shell.doc).dataset.composerRecipient, "pending:k1/asst-gone")
+  assert.equal(promptInput(shell.doc).placeholder, "Loading…")
+  assert.equal(promptInput(shell.doc).readOnly, true)
+
+  // The machine connects and sends its RoomListSnapshot without asst-gone.
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await settle()
+
+  assert.equal(promptBar(shell.doc).dataset.composerRecipient, "removed:k1/asst-gone", "settled missing assistant must leave pending state")
+  assert.equal(promptInput(shell.doc).placeholder, "This assistant was removed")
+  assert.equal(promptInput(shell.doc).readOnly, false)
+  assert.ok(shell.doc.querySelector("[data-recipient-removed]"), "Prompt bar shows removed note")
+  assert.ok(shell.doc.querySelector("[data-assistant-removed]"), "Assistants window agrees the assistant was removed")
+
+  // Choosing a live assistant switches cleanly to it.
+  await shell.click('[data-assistant-item="k1/asst-1"]')
+  await settle()
+  assert.equal(promptBar(shell.doc).dataset.composerRecipient, "assistant:k1/asst-1")
+  assert.equal(promptInput(shell.doc).placeholder, "Ask Chief…")
+})
+
+test("Row 2401: Assistants window focused with stale selected key leaves 'Loading…' even when the machine has zero assistants", async t => {
+  const shell = await mount(t, {
+    shell: openProgram(initialShellState(), { programId: "assistants", kernelId: null, assistantKey: "k1/asst-gone" }),
+  })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await settle()
+
+  assert.equal(promptBar(shell.doc).dataset.composerRecipient, "removed:k1/asst-gone")
+  assert.notEqual(promptInput(shell.doc).placeholder, "Loading…")
+  assert.equal(promptInput(shell.doc).readOnly, false)
+  assert.ok(shell.doc.querySelector("[data-assistant-removed]"))
+})
+
+test("Row 2401: Assistants window focused with a key from a removed machine settles out of 'Loading…'", async t => {
+  const shell = await mount(t, {
+    shell: openProgram(initialShellState(), { programId: "assistants", kernelId: null, assistantKey: "k-removed/asst-1" }),
+  })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await settle()
+
+  assert.equal(promptBar(shell.doc).dataset.composerRecipient, "removed:k-removed/asst-1")
+  assert.equal(promptInput(shell.doc).placeholder, "This assistant was removed")
+  assert.equal(promptInput(shell.doc).readOnly, false)
+})
+
+test("Row 2401: Assistants window focused with a key on an offline machine settles to unavailable instead of 'Loading…' or falsely removed", async t => {
+  let presence: "offline" | "online" = "offline"
+  const listeners = new Set<() => void>()
+  const directory: KernelDirectory = {
+    list: async (): Promise<KernelEntry[]> => [{ kernelId: "k1" as KernelId, displayName: "Offline boat", issuer: "cloud", presence }],
+    onChanged: listener => { listeners.add(listener); return () => { listeners.delete(listener) } },
+  }
+  const shell = await mount(t, {
+    directory,
+    shell: openProgram(initialShellState(), { programId: "assistants", kernelId: null, assistantKey: "k1/asst-1" }),
+  })
+  shell.kernel.assistants = [assistantView(1, "Chief", true)]
+  await settle()
+
+  assert.equal(promptBar(shell.doc).dataset.composerRecipient, "unavailable:k1/asst-1")
+  assert.equal(promptInput(shell.doc).placeholder, UNAVAILABLE_ASSISTANT_LINE)
+  assert.equal(promptInput(shell.doc).readOnly, false)
+  assert.equal(shell.doc.querySelector("[data-recipient-removed]"), null, "offline machine must not claim assistant was removed")
+  assert.equal(shell.doc.querySelector("[data-assistant-removed]"), null, "Assistants window must not claim offline assistant was removed")
+
+  // Once the machine comes online and sends its snapshot, the assistant loads seamlessly.
+  presence = "online"
+  await act(async () => { for (const listener of listeners) listener() })
+  await settle()
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await settle()
+  assert.equal(promptBar(shell.doc).dataset.composerRecipient, "assistant:k1/asst-1")
+  assert.equal(promptInput(shell.doc).placeholder, "Ask Chief…")
+})
+
+test("Row 2401: a stalled machine settles out of 'Loading…' once loading patience expires", async t => {
+  const previous = loadingPatience.ms
+  loadingPatience.ms = 40
+  t.after(() => { loadingPatience.ms = previous })
+
+  const shell = await mount(t, {
+    shell: openProgram(initialShellState(), { programId: "assistants", kernelId: null, assistantKey: "k1/asst-slow" }),
+  })
+  assert.equal(promptBar(shell.doc).dataset.composerRecipient, "pending:k1/asst-slow")
+  assert.equal(promptInput(shell.doc).placeholder, "Loading…")
+
+  await settle(6)
+  assert.equal(promptBar(shell.doc).dataset.composerRecipient, "unavailable:k1/asst-slow")
+  assert.equal(promptInput(shell.doc).placeholder, UNAVAILABLE_ASSISTANT_LINE)
+  assert.equal(promptInput(shell.doc).readOnly, false)
+})
