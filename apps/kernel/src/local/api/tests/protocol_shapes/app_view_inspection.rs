@@ -60,6 +60,6 @@ fn app_view_inspection_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "5beb8c7ee9e9852fb5309e5db05b81adc1a14d333d61af6341a0c94137c78288"
+        "850bd745eaf322416e29f3f27ad7c7a24dc87c549f86a66156029864d113cec2"
     );
 }

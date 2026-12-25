@@ -8256,3 +8256,97 @@ test('stale pipelined credits after byte_budget fallback wait for mirror_close i
   await assert.rejects(pending, /stale or foreign mirror/);
   assert.equal(stream.issued, 3, 'cancelled stale credit must never issue a duplicate fallback packet');
 });
+
+test('v7 review r2 P2-2: reprioritize() skips non-element root document walk after readyState loading->interactive transition', async () => {
+  const vm = await import('node:vm');
+  const { installMirror2 } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const docListeners = new Map();
+  let now = 1000;
+  const mkEl = (tag, y, h = 100, id = null) => {
+    const attrs = id ? [{ name: 'id', value: id }] : [];
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null; },
+      get firstChild() { return this.childNodes[0] ?? null; },
+      get firstElementChild() { return this.childNodes.find(c => c.nodeType === 1) ?? null; },
+      get lastElementChild() { return [...this.childNodes].reverse().find(c => c.nodeType === 1) ?? null; },
+      getRootNode: () => doc,
+      attributes: attrs, style: { cssText: '' },
+      getAttribute: n => (n === 'id' ? id : null),
+      hasAttribute: n => n === 'id' && id !== null,
+      matches: () => false, addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y, width: 390, height: h, top: y, left: 0, right: 390, bottom: y + h }),
+    };
+    return el;
+  };
+  const html = mkEl('html', 0, 900000), body = mkEl('body', 0, 900000);
+  html.childNodes.push(body); body.parentNode = html;
+  const allEls = [html, body];
+  // 10,500 cards * 2 elements (card + child p) = 21,000+ nodes so snapshot() yields mid-walk during readyState === 'loading'.
+  for (let i = 0; i < 10500; i++) {
+    const y = i < 6 ? i * 120 : 3000 + i * 120;
+    const card = mkEl('div', y, 100, `c-${i}`);
+    const inner = mkEl('p', y, 40);
+    card.childNodes.push(inner); inner.parentNode = card;
+    body.childNodes.push(card); card.parentNode = body;
+    allEls.push(card, inner);
+  }
+  const doc = {
+    nodeType: 9, isConnected: true, documentElement: html, body, childNodes: [html], title: 'Loading Test',
+    readyState: 'loading', compatMode: 'CSS1Compat', baseURI: 'https://example.test/',
+    location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    getAnimations: () => [], getSelection: () => null,
+    getElementsByTagName: () => allEls,
+    querySelectorAll: () => [],
+    addEventListener(type, fn) { if (!docListeners.has(type)) docListeners.set(type, []); docListeners.get(type).push(fn); },
+    removeEventListener() {},
+  };
+  html.parentNode = doc; body.ownerDocument = doc;
+  for (const e of allEls) e.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 390, innerHeight: 844, scrollX: 0, scrollY: 0,
+    visualViewport: { scale: 1, addEventListener() {}, removeEventListener() {} },
+    performance: { now: () => (now += 0.02) },
+    getComputedStyle: () => ({
+      display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none',
+      rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible',
+      fontFamily: 'sans-serif', position: 'static', float: 'none', overflowX: 'visible', overflowY: 'visible',
+      boxSizing: 'border-box', marginTop: '0px', marginBottom: '0px', paddingTop: '0px', paddingBottom: '0px',
+      borderTopWidth: '0px', borderBottomWidth: '0px', getPropertyValue: () => '',
+    }),
+    addEventListener() {}, removeEventListener() {}, URL, TextEncoder,
+    setTimeout: () => 1, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  const runObserver = `(${installMirror2.toString()})(css => css, () => [], () => [], () => [])`;
+  vm.runInNewContext(runObserver, win);
+  const obs = win.__charioxMirror2.get('s-r2-p2-2');
+
+  const first = obs.snapshot([], { viewport_first: true });
+  assert.equal(first.snapshot_complete, false, 'loading snapshot yields mid-walk with stack[0].node === doc');
+
+  // Flip readyState to interactive mid-walk; readystatechange installs deferral with walked=true while stack[0] is doc.
+  doc.readyState = 'interactive';
+  for (const fn of docListeners.get('readystatechange') ?? []) fn();
+
+  // First drain after interactive defers off-band cards onto later and yields with stack[0].node === doc and later.length > 0.
+  const d1 = obs.drain(false);
+  assert.ok(d1, 'first drain after interactive returns continuation packet');
+  // Second drain enters continuation.reprioritize() while stack[0].node === doc and later.length > 0.
+  // Before the fix, reprioritize() calls doc.getBoundingClientRect() and throws TypeError.
+  let sawViewportComplete = Boolean(d1.snapshot_viewport_complete);
+  for (let i = 0; i < 60; i++) {
+    const d = obs.drain(false);
+    if (!d) break;
+    if (d.snapshot_viewport_complete) sawViewportComplete = true;
+    if (sawViewportComplete && d.ops.length === 0) break;
+  }
+  assert.equal(sawViewportComplete, true, 'root document walk completes cleanly without throwing in reprioritize()');
+});
