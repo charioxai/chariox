@@ -421,3 +421,121 @@ test('Proof: 5s slow page, 1 click and 20 letters arrive in exact order 3 times 
     }
   }
 });
+
+test('Rows 1667 & 1768: live region video publishCurrent and layout deltas do not stall mirror_next during slow navigation', { timeout: 35_000 }, async t => {
+  const formHtml = `<!doctype html>
+    <p><label><input id="cb" type="checkbox"> Bacon</label></p>
+    <p><label>Customer name: <input id="nm" value="PRE"></label></p>
+    <canvas id="vid" width="320" height="180" style="width:320px;height:180px;display:block"></canvas>
+    <script>
+      const ctx = document.getElementById('vid').getContext('2d');
+      let f = 0;
+      setInterval(() => { ctx.fillStyle = f++ % 2 ? '#c00' : '#00c'; ctx.fillRect(0, 0, 320, 180); }, 50);
+    </script>`;
+  const nextHtml = '<!doctype html><title>Next</title><input id="d2" autofocus>';
+  const { host, call, openMirrored, pendingSlow, origin } = await createStack(t, {
+    '/form': { body: formHtml },
+    '/slow': { hold: true },
+  });
+  const m = await openMirrored('/form');
+  const cbId = findElementId(m.snap, 'cb');
+  const nmId = findElementId(m.snap, 'nm');
+  assert.ok(cbId && nmId, 'checkbox and text input exist in snapshot');
+
+  // Wait for the opaque canvas tile to appear in stream.regionRecords and resolve a live region lease.
+  const stream = host.mirror.streams.get(m.subscription_id);
+  let regionId = null;
+  for (let i = 0; i < 6 && !regionId; i++) {
+    for (const [id, rec] of stream?.regionRecords ?? []) if (rec.kind === 'tile') regionId = id;
+    if (!regionId) await m.next(400);
+  }
+  assert.ok(regionId, 'opaque canvas tile registered for region lease');
+  const lease = await host.mirror.v2.regions.resolve({
+    mirror_subscription_id: m.subscription_id,
+    generation: m.generation,
+    document_id: m.document_id,
+    sequence: stream.issued,
+    region_id: regionId,
+  }, 'adapter');
+  assert.equal(lease.isAlive(), true);
+
+  // Run a 30 Hz publishCurrent() loop matching an active region video stream.
+  let stopPub = false;
+  let pubCalls = 0;
+  let pubMaxMs = 0;
+  const pubLoop = (async () => {
+    while (!stopPub && lease.isAlive()) {
+      await settle(33);
+      if (stopPub) break;
+      const t0 = performance.now();
+      await lease.publishCurrent().catch(() => false);
+      pubMaxMs = Math.max(pubMaxMs, performance.now() - t0);
+      pubCalls++;
+    }
+  })();
+
+  try {
+    const navReply = await call({ op: 'navigate', tab_id: m.tab_id, generation: m.generation, url: `${origin}/slow` });
+    assert.equal(navReply.still_loading, true, 'slow navigate answers still_loading');
+    assert.equal(pendingSlow.length, 1);
+
+    // Wait 600 ms (past the 250 ms publishCurrent re-verify window) so periodic region validation fires during slow load.
+    await settle(600);
+
+    // Click checkbox, focus input, and type HELLO1667 while /slow is STILL waiting for headers.
+    await m.sendMirror({ kind: 'click', node_id: cbId, x: 6, y: 6 });
+    await m.sendMirror({ kind: 'click', node_id: nmId, x: 40, y: 8 });
+    for (const ch of 'HELLO1667') {
+      await settle(30);
+      await m.sendMirror({ kind: 'key', key: ch });
+    }
+
+    // mirror_next MUST deliver both checkbox=true and PREHELLO1667 live within 2.5 s while /slow is still pending!
+    let sawChecked = false, sawValue = '';
+    const deadline = performance.now() + 2500;
+    while (performance.now() < deadline && !(sawChecked && sawValue === 'PREHELLO1667')) {
+      const pkt = await Promise.race([
+        m.next(400),
+        settle(1500).then(() => ({ _timeout: true })),
+      ]);
+      assert.equal(Boolean(pkt?._timeout), false, `mirror_next stalled behind region validation during slow navigation (sawChecked=${sawChecked}, sawValue=${sawValue})`);
+      for (const op of pkt.ops ?? []) {
+        if (op.op === 'form' && op.id === cbId && op.form?.checked === true) sawChecked = true;
+        if (op.op === 'form' && op.id === nmId && typeof op.form?.value === 'string') sawValue = op.form.value;
+      }
+    }
+    assert.equal(sawChecked, true, 'checkbox echoed checked=true live with active video region during slow load');
+    assert.equal(sawValue, 'PREHELLO1667', 'typed PREHELLO1667 echoed live with active video region during slow load');
+    assert.ok(pubCalls >= 10 && pubMaxMs < 1000, `publishCurrent stayed non-blocking (calls=${pubCalls}, maxMs=${Math.round(pubMaxMs)})`);
+
+    // A region re-subscribe attempt during slow load must fail fast instead of queueing a hanging regionBoxes on stream.chain.
+    const tResolve = performance.now();
+    await assert.rejects(
+      host.mirror.v2.regions.resolve({
+        mirror_subscription_id: m.subscription_id,
+        generation: m.generation,
+        document_id: m.document_id,
+        sequence: stream.issued,
+        region_id: regionId,
+      }, 'adapter'),
+      err => err?.mirrorReason === 'region_retired' || err?.mirrorReason === 'region_duplicate',
+    );
+    assert.ok(performance.now() - tResolve < 1000, 'region resolve during slow load does not hang stream.chain');
+
+    // Finish /slow with D2 and verify clean transition with zero leak.
+    const slow = pendingSlow.shift();
+    slow.res.writeHead(200, { 'content-type': 'text/html' });
+    slow.res.end(nextHtml);
+    let sawReset = false;
+    for (let i = 0; i < 20 && !sawReset; i++) {
+      const pkt = await m.next(500);
+      if (pkt.reset && pkt.document_id !== m.document_id) sawReset = true;
+    }
+    assert.equal(sawReset, true, 'mirror transitioned cleanly to D2 after /slow committed');
+    assert.equal(await m.evaluate("document.getElementById('d2')?.value"), '', 'zero leak into D2');
+  } finally {
+    stopPub = true;
+    await pubLoop;
+    await lease.close().catch(() => {});
+  }
+});

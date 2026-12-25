@@ -1143,7 +1143,11 @@ export class Mirror2 {
   }
   // Credits that arrived before this point stop waiting (their hurry count is older).
   hurry(stream) { stream.hurry = (stream.hurry ?? 0) + 1; this.wake(stream); }
-  wake(stream) { if (stream.world) this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {}); }
+  wake(stream) {
+    stream.pushWake?.();
+    const tab = this.host.tabs?.get(stream.tab_id);
+    if (stream.world && (!tab || !this.isLeaving(tab, stream.world))) this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {});
+  }
 
   // Overlap lightweight isolated-world setup and stylesheet prefetch with the navigation_preview round trip.
   // Do not run the heavy synchronous DOM snapshot before Chrome's first paint, or it blocks the renderer main
