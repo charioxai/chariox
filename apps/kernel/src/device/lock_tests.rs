@@ -669,7 +669,12 @@ mod linux_dbus {
                     "{what}: not locked by {by}"
                 );
                 self.trigger(by).await;
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                // Wait past the 350 ms kiosk double-press window before retrying so a retry never
+                // turns a single press into a double-press-to-talk (row 2429).
+                let retry_at = tokio::time::Instant::now() + Duration::from_millis(450);
+                while !self.is_locked() && tokio::time::Instant::now() < retry_at {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
             }
         }
     }
@@ -2613,5 +2618,297 @@ async fn row_1524_the_kernels_calls_hold_the_auto_lock_until_the_call_or_its_mod
     modem.simulate_modem_gone();
     state.reconcile_calls(ModemSignal::Modems).await;
     auto_lock(true, "the modem went away in the call").await;
+    events.abort();
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_2429_power_key_tracker_cancels_lock_on_double_press_and_ignores_stop_talk() {
+    use crate::device::lock::linux::{
+        parse_input_event_power_key_with_time, PowerKeyEvent, PowerKeyOutcome, PowerKeyTracker,
+        POWER_DOUBLE_PRESS_WINDOW,
+    };
+
+    // Verify timestamp extraction from Linux struct input_event.
+    let timeval_len = std::mem::size_of::<libc::timeval>();
+    let event_len = std::mem::size_of::<libc::input_event>();
+    let mut raw = vec![0u8; event_len];
+    let tv = libc::timeval {
+        tv_sec: 123,
+        tv_usec: 456_000,
+    };
+    // SAFETY: `tv` is POD and `raw.len() >= timeval_len`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            (&tv as *const libc::timeval).cast::<u8>(),
+            raw.as_mut_ptr(),
+            timeval_len,
+        );
+    }
+    raw[timeval_len..timeval_len + 2].copy_from_slice(&1u16.to_ne_bytes());
+    raw[timeval_len + 2..timeval_len + 4].copy_from_slice(&116u16.to_ne_bytes());
+    raw[timeval_len + 4..timeval_len + 8].copy_from_slice(&1i32.to_ne_bytes());
+    assert_eq!(
+        parse_input_event_power_key_with_time(&raw),
+        Some((PowerKeyEvent::Press, Some(Duration::from_millis(123_456))))
+    );
+
+    let mut tracker = PowerKeyTracker::default();
+    let ms = Duration::from_millis;
+
+    // Press 1 (80 ms) -> PendingLock; Press 2 (140 ms later, <= 350 ms) -> DoublePress cancels lock,
+    // and Press 2 release is suppressed (does not arm a new lock).
+    assert_eq!(
+        tracker.on_power_event(PowerKeyEvent::Press, ms(10_000), false, false),
+        PowerKeyOutcome::None
+    );
+    assert_eq!(
+        tracker.on_power_event(PowerKeyEvent::Release, ms(10_080), false, false),
+        PowerKeyOutcome::PendingLock
+    );
+    assert_eq!(
+        tracker.on_power_event(PowerKeyEvent::Press, ms(10_220), false, false),
+        PowerKeyOutcome::DoublePress
+    );
+    assert_eq!(
+        tracker.on_power_event(PowerKeyEvent::Release, ms(10_300), false, false),
+        PowerKeyOutcome::None
+    );
+
+    // Single press to stop unlocked talk (talking=true at Press) must never lock, even if
+    // talking flipped false right before Release.
+    assert_eq!(
+        tracker.on_power_event(PowerKeyEvent::Press, ms(12_000), false, true),
+        PowerKeyOutcome::None
+    );
+    assert_eq!(
+        tracker.on_power_event(PowerKeyEvent::Release, ms(12_080), false, false),
+        PowerKeyOutcome::None
+    );
+
+    // Next single press (with talking=false) arms PendingLock normally; a press after >350 ms is
+    // not a double press.
+    assert_eq!(
+        tracker.on_power_event(PowerKeyEvent::Press, ms(13_000), false, false),
+        PowerKeyOutcome::None
+    );
+    assert_eq!(
+        tracker.on_power_event(PowerKeyEvent::Release, ms(13_080), false, false),
+        PowerKeyOutcome::PendingLock
+    );
+    assert_eq!(
+        tracker.on_power_event(
+            PowerKeyEvent::Press,
+            ms(13_080) + POWER_DOUBLE_PRESS_WINDOW + ms(20),
+            false,
+            false
+        ),
+        PowerKeyOutcome::None
+    );
+
+    // LockController grace window covers talk ending right before evdev delivers the stop release.
+    let dir = TestTempDir::new("row-2429-talk-grace");
+    let controller = LockController::new(dir.path().join("device-lock.json"));
+    assert!(!controller.talk_active_or_just_ended(ms(150)));
+    controller.set_talk(Some(crate::local::LockTalk::new(
+        crate::local::LockTalkState::Listening,
+    )));
+    assert!(controller.talk_active_or_just_ended(ms(150)));
+    controller.set_talk(None);
+    assert!(controller.talk_active_or_just_ended(ms(150)));
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_2429_unlocked_talk_stays_unlocked_and_locking_in_between_restores_locked_rules() {
+    use crate::local::LockTalkState;
+    let harness = LockRouterHarness::new();
+    let state = harness.router.runtime_state();
+    let device = state.device_services();
+    // Configure a PIN and leave talk_while_locked OFF (None) with no owner voice recorded.
+    device
+        .lock
+        .run_command(
+            LockCommand::SetPin {
+                current_pin: None,
+                new_pin: DevicePin::new("1234"),
+            },
+            None,
+            async { false },
+        )
+        .await
+        .unwrap();
+    assert!(!device.is_locked());
+    assert!(!device.talks_while_locked());
+
+    let events = tokio::spawn({
+        let state = state.clone();
+        async move { state.run_device_events().await }
+    });
+
+    // Create a real non-Assistant Room + agent and set it as `talk_to` so unlocked talk must
+    // resolve and name that focused Room agent (not fall back to NoAgent / default Assistant).
+    let local_terminal = harness
+        .router
+        .local_terminal_caller(KernelCommandSource::LocalCli, "phone-local")
+        .await;
+    let ws_dir = harness._temp.path().join("ws-2429");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    let ws_str = ws_dir.to_string_lossy().to_string();
+    let created = harness
+        .dispatch(
+            KernelCommandSource::LocalCli,
+            local_terminal.clone(),
+            true,
+            LocalDaemonRequest::CreateSession(
+                serde_json::from_value(serde_json::json!({
+                    "workspace_id": ws_str,
+                    "worktree_id": ws_str,
+                    "alias": "demo-room"
+                }))
+                .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    let LocalDaemonResponse::SessionCreated {
+        session: created_session,
+        agent: Some(created_agent),
+        ..
+    } = created
+    else {
+        panic!("expected SessionCreated with default room agent");
+    };
+    let expected_agent_name = created_agent
+        .alias()
+        .unwrap_or(created_agent.agent_ref())
+        .to_owned();
+    harness
+        .dispatch(
+            KernelCommandSource::LocalCli,
+            local_terminal.clone(),
+            true,
+            LocalDaemonRequest::Device(DeviceRequest {
+                command: DeviceCommand::Lock(LockCommand::TalkTo {
+                    agent: Some(crate::local::LockTalkAgent {
+                        session_id: created_session.id().to_owned(),
+                        agent_id: created_agent.id().to_owned(),
+                    }),
+                }),
+            }),
+        )
+        .await
+        .unwrap();
+
+    // Trigger talk while unlocked: kernel must NOT lock the phone, must resolve the focused Room
+    // agent, and must NOT fail with locked-only gates (TurnedOff / VoiceNotRecorded / NoAgent).
+    device
+        .handle(DeviceCommand::Lock(LockCommand::Talk { on: true }))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let shown = loop {
+        if let Some(talk) = device.talk() {
+            break talk;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "unlocked talk never showed a state"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(
+        !device.is_locked(),
+        "unlocked double press must not lock the phone"
+    );
+    assert_eq!(
+        shown.agent, expected_agent_name,
+        "unlocked talk must target the focused non-Assistant Room agent"
+    );
+    assert_ne!(shown.state, LockTalkState::NoAgent);
+    assert_ne!(shown.state, LockTalkState::TurnedOff);
+    assert_ne!(shown.state, LockTalkState::VoiceNotRecorded);
+
+    // Router must project `lock.talk` to the phone's own screen while unlocked, and never to a
+    // remote client (row 2429).
+    let own_status = harness
+        .dispatch(
+            KernelCommandSource::LocalCli,
+            local_terminal,
+            true,
+            LocalDaemonRequest::Device(DeviceRequest {
+                command: DeviceCommand::Lock(LockCommand::Status),
+            }),
+        )
+        .await
+        .unwrap();
+    let LocalDaemonResponse::Device {
+        result: DeviceResult::Lock { lock: own_lock },
+    } = own_status
+    else {
+        panic!("expected DeviceResult::Lock");
+    };
+    assert!(!own_lock.locked);
+    assert!(own_lock.enforced_for_client);
+    assert!(
+        own_lock.talk.is_some(),
+        "phone screen status must carry unlocked talk state"
+    );
+
+    let remote_status = harness
+        .dispatch(
+            KernelCommandSource::RelayClient,
+            relay_caller("remote-laptop-thumbprint"),
+            false,
+            LocalDaemonRequest::Device(DeviceRequest {
+                command: DeviceCommand::Lock(LockCommand::Status),
+            }),
+        )
+        .await
+        .unwrap();
+    let LocalDaemonResponse::Device {
+        result: DeviceResult::Lock { lock: remote_lock },
+    } = remote_status
+    else {
+        panic!("expected DeviceResult::Lock");
+    };
+    assert!(!remote_lock.enforced_for_client);
+    assert!(
+        remote_lock.talk.is_none(),
+        "remote status must not carry phone talk state"
+    );
+
+    // Locking the phone in between clears the unlocked talk state and re-enables locked rules.
+    device
+        .lock
+        .run_command(LockCommand::Lock, None, async { false })
+        .await
+        .unwrap();
+    let clear_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while device.talk().is_some() {
+        assert!(
+            tokio::time::Instant::now() < clear_deadline,
+            "locking in between must clear unlocked talk"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Triggering talk again while locked obeys locked rules (TurnedOff because talk_while_locked is off).
+    device
+        .handle(DeviceCommand::Lock(LockCommand::Talk { on: true }))
+        .await
+        .unwrap();
+    let locked_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let locked_shown = loop {
+        if let Some(talk) = device.talk() {
+            break talk;
+        }
+        assert!(
+            tokio::time::Instant::now() < locked_deadline,
+            "locked talk never showed TurnedOff"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(locked_shown.state, LockTalkState::TurnedOff);
     events.abort();
 }

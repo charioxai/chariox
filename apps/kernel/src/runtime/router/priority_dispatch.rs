@@ -192,7 +192,9 @@ impl CommandRouter {
                 if let crate::local::DeviceResult::Lock { lock } = &mut result {
                     lock.enforced_for_client =
                         self.is_device_screen_caller(&command.caller, command.same_computer);
-                    if lock.locked && lock.enforced_for_client {
+                    // Row 2429: expose talk state to the phone's own screen both while locked and
+                    // while unlocked (double press on Power over an open App/Browser); never to remote clients.
+                    if lock.enforced_for_client {
                         lock.talk = self.runtime_state.device_services().talk();
                     }
                     if lock.locked && command.is_terminal_caller() {

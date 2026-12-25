@@ -183,6 +183,9 @@ impl KernelRuntimeState {
         loop {
             let pressed = *presses.borrow_and_update();
             if pressed.is_some_and(is_fresh) && !self.owned.calls.call_open() {
+                // Row 2429: the kernel decides whether the phone was unlocked at press 1,
+                // never the page.
+                let started_unlocked = !device.is_locked();
                 tokio::select! {
                     biased;
                     changed = presses.changed() => {
@@ -192,7 +195,13 @@ impl KernelRuntimeState {
                         continue;
                     }
                     () = self.call_opens() => {}
-                    () = self.talk_on_lock_screen() => {}
+                    () = async {
+                        if started_unlocked {
+                            self.talk_while_unlocked().await;
+                        } else {
+                            self.talk_on_lock_screen().await;
+                        }
+                    } => {}
                 }
             }
             device.show_talk(None);
@@ -284,6 +293,142 @@ impl KernelRuntimeState {
         tokio::join!(answer, unlocked);
     }
 
+    /// Row 2429: double press on an unlocked phone talks to the focused agent without locking it.
+    /// If the phone locks in between (timer, PIN), locked rules hold again immediately.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn talk_while_unlocked(&self) {
+        let device = self.device_services();
+        let locked_in_between = async {
+            let mut locked = device.subscribe_lock_changes();
+            let _ = locked.wait_for(|locked| *locked).await;
+        };
+        let mut locked_in_between = std::pin::pin!(locked_in_between);
+        let owner = self.kernel_owner_user_id();
+        let Some(agent) = self.talk_agent(&owner) else {
+            device.show_talk(Some(LockTalk::new(LockTalkState::NoAgent)));
+            locked_in_between.await;
+            device.show_talk(None);
+            return;
+        };
+        self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
+        // No owner-voice gate while unlocked; if the phone locks before the person finishes
+        // speaking, stop listening immediately so unverified speech never runs under locked rules.
+        let heard = tokio::select! {
+            () = &mut locked_in_between => {
+                device.show_talk(None);
+                return;
+            }
+            heard = self.listen_while_unlocked(&agent.name) => heard,
+        };
+        if device.is_locked() {
+            device.show_talk(None);
+            return;
+        }
+        let answered = async {
+            if heard.state == LockTalkState::Heard {
+                self.answer_while_unlocked(&owner, &agent, heard.words.clone())
+                    .await;
+            } else {
+                device.show_talk(Some(heard));
+            }
+        };
+        tokio::select! {
+            () = &mut locked_in_between => {
+                device.show_talk(None);
+                return;
+            }
+            () = answered => {}
+        }
+        // Keep the answer visible until the person ends it on the power key or taps Close
+        // (cancelling via `presses.changed()`), or until the phone locks.
+        locked_in_between.await;
+        device.show_talk(None);
+    }
+
+    /// Row 2429: unlocked speech capture, leaving locked `listen_on_lock_screen` untouched.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn listen_while_unlocked(&self, agent: &str) -> LockTalk {
+        use crate::voice::press_to_talk::{listen, record};
+        let device = self.device_services();
+        let named = |talk| LockTalk {
+            agent: agent.to_owned(),
+            ..talk
+        };
+        let dictation = self.dictation_service();
+        if !dictation.model_ready() {
+            return named(LockTalk::new(LockTalkState::NoSpeechModel));
+        }
+        let Some(Ok(recorder)) = device
+            .sound_tool("pw-record")
+            .map(|(recorder, runtime_dir)| record(&recorder, &runtime_dir))
+        else {
+            return named(LockTalk::new(LockTalkState::NoMicrophone));
+        };
+        let transcriber: Arc<dyn crate::calls::CallTranscriber> =
+            Arc::new(crate::calls::LocalCallTranscriber::for_phone_call(
+                dictation,
+                &self.kernel_owner_user_id(),
+            ));
+        let unlocked = self.device_services_arc();
+        self.load_speech(None, move || !unlocked.is_locked());
+        let show = |talk| {
+            if !device.is_locked() {
+                device.show_talk(Some(named(talk)));
+            }
+        };
+        named(listen(recorder, transcriber, None, show).await)
+    }
+
+    /// Row 2429: unlocked answer streaming and playback, leaving locked `answer_aloud` untouched.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn answer_while_unlocked(&self, owner: &str, agent: &TalkAgent, words: String) {
+        let device = self.device_services();
+        let show = |state, answer: &str| {
+            if !device.is_locked() {
+                device.show_talk(Some(LockTalk {
+                    words: words.clone(),
+                    agent: agent.name.clone(),
+                    answer: answer.to_owned(),
+                    ..LockTalk::new(state)
+                }));
+            }
+        };
+        show(LockTalkState::Thinking, "");
+        let asked = std::time::Instant::now();
+        let mut reply = self.follow_reply(agent);
+        reply.prompt_id = match self.ask_spoken(owner, agent, &words).await {
+            Ok(prompt_id) => prompt_id,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "voice.press_to_talk",
+                    "the agent did not take what was said to the unlocked phone",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                return show(LockTalkState::Failed, "");
+            }
+        };
+        let (sentences, to_say) = tokio::sync::mpsc::unbounded_channel();
+        let write = async {
+            let mut answer = String::new();
+            while let Some(sentence) = reply.next_sentence(self).await {
+                let spoken = crate::voice::spoken::prepare_spoken_text(&sentence, SHOWN_CHARS).text;
+                if spoken.is_empty() {
+                    continue;
+                }
+                if answer.chars().count() < SHOWN_CHARS {
+                    answer = format!("{answer} {spoken}").trim_start().to_owned();
+                    show(LockTalkState::Answering, &answer);
+                }
+                let _ = sentences.send(spoken);
+            }
+            drop(sentences);
+            answer
+        };
+        let (answer, voice) = tokio::join!(write, self.say_sentences(owner, to_say, asked));
+        show(LockTalkState::Answered, &answer);
+        self.tell_own_voice(owner, agent, &voice);
+    }
+
     /// The agent on the phone's screen, and otherwise the default Assistant.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn talk_agent(&self, owner: &str) -> Option<TalkAgent> {
@@ -291,7 +436,7 @@ impl KernelRuntimeState {
             let (session_id, _, _) = self
                 .resolve_app_prompt_target(owner, &agent.agent_id, Some(&agent.session_id))
                 .ok()?;
-            let session = self.owned.session_store.get_session(&session_id).ok()?;
+            let session = self.session_with_agents(&session_id).ok()?;
             let name = match session.assistant() {
                 Some(assistant) => assistant.name.clone(),
                 None => session.agent_display_name(&agent.agent_id)?,
@@ -437,9 +582,11 @@ impl KernelRuntimeState {
             .resolve_app_prompt_target(owner, &agent.agent_id, Some(&agent.session_id))
             .map_err(|(code, message)| crate::voice::refuse(code, message, false))?;
         // A phone that anyone can open with a swipe protects nothing: there nothing waits.
+        // Register every press-to-talk turn when a PIN is configured: `locked_turn()` checks
+        // `is_locked()`, so an unlocked turn stays unguarded unless the phone locks in between.
         let device = self.device_services();
         let guarded = device.is_locked() && device.is_pin_configured();
-        if guarded {
+        if device.is_pin_configured() {
             device.spoken_turns().add(&prompt_id);
         }
         let prompt = crate::session::PromptQueueItem::new(

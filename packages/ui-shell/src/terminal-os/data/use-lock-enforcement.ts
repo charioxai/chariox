@@ -9,6 +9,7 @@ import {
   startKernelDeviceLock,
   type DeviceLockState,
   type KernelId,
+  type LockTalk,
   type Navigator,
   type OutlineKernel,
 } from "@chariox/terminal-domain"
@@ -83,6 +84,22 @@ export function useEnforcedScreenBlanked(outline: readonly OutlineKernel[]): boo
   }, [outline, holders])
 }
 
+/** Row 2429: live talk state pushed by the phone kernel while unlocked (double press on Power). */
+export function useUnlockedTalk(
+  outline: readonly OutlineKernel[],
+): { readonly kernelId: KernelId; readonly talk: LockTalk } | null {
+  const holders = useHolders(deviceLockResource)
+  return useMemo(() => {
+    for (const kernel of outline) {
+      const lock = holders.find(entry => entry.kernel === kernel.id)?.data
+      if (lock && lock.enforced_for_client && !lock.locked && lock.talk) {
+        return { kernelId: kernel.id, talk: lock.talk }
+      }
+    }
+    return null
+  }, [outline, holders])
+}
+
 /**
  * Engages the kernel-owned device lock (row 1156) when either:
  * 1. The hardware Power key reaches the shell (`KeyboardEvent.key === "Power"`), or
@@ -137,6 +154,9 @@ export function useDeviceAutoLock(
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Power") {
+        // Row 2429: on a kiosk phone, kiosk_screen.py and the kernel evdev watcher own Power so a
+        // double press can talk without locking; never lock immediately on press-1 keydown here.
+        if (kiosk) return
         event.preventDefault()
         engageLock()
         return
@@ -158,5 +178,5 @@ export function useDeviceAutoLock(
       document.removeEventListener("touchstart", onActivity)
       document.removeEventListener("wheel", onActivity)
     }
-  }, [navigator, store, targetKernelId, autoLockSecs])
+  }, [navigator, store, targetKernelId, autoLockSecs, kiosk])
 }
