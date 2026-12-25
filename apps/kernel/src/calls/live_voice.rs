@@ -2312,12 +2312,10 @@ mod language_rule_tests {
 ///   or repeated.
 ///
 /// Holds a 240 ms sliding-max outbound peak window (`outbound_peak - 11 dB`) so delayed echo down
-/// to `-30 dBFS` active RMS (`40-160 ms` lag) never triggers a pause, and tracks a 1.0 s median
-/// caller noise floor independently of `outbound_peak` (`floor + 10 dB`, ignoring voiced caller
-/// speech frames during playback for up to 1.5 s so quiet callers never raise the room noise floor,
-/// and disabling local pause when the ambient floor reaches `-38 dBFS` so noisy cafes, traffic, and
-/// background TV fall back to remote `StopPlayback` cleanly). Quiet callers below `-24 dBFS` keep
-/// remote `StopPlayback` untouched.
+/// to `-30 dBFS` active RMS (`40-160 ms` lag) never triggers a pause, and tracks a 3.0 s p90
+/// ambient room envelope (`p90 + 8 dB` onset, `2.0 dB` floor-only continuation hysteresis once a
+/// streak starts, disabling local pause only on saturating roar `p90 >= -18 dBFS`). Quiet callers
+/// below `-24 dBFS` keep remote `StopPlayback` untouched.
 #[derive(Clone, Copy)]
 struct LocalPause {
     started: Instant,
@@ -2360,7 +2358,8 @@ const LOCAL_BARGEIN_OUTBOUND_HOLD_FRAMES: usize = 12; // 240 ms sliding max wind
 const LOCAL_BARGEIN_STREAK_FRAMES: usize = 3; // 60 ms post-VAD (120 ms total incl. 80 ms VAD onset)
 const LOCAL_BARGEIN_FLOOR_WINDOW_FRAMES: usize = 150; // 3.0 s ambient p90 envelope window (top 15 frames = 300 ms)
 const LOCAL_BARGEIN_FLOOR_MARGIN_DB: f32 = 8.0; // p90 + 8 dB separates close speaker from demo room/music/TV
-const LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS: f32 = -18.0; // disable only when room p90 rivals normal speech
+const LOCAL_BARGEIN_FLOOR_CONTINUE_HYSTERESIS_DB: f32 = 2.0; // once frame 1 clears p90 + 8 dB, hold streak across shallow intra-syllable dips
+const LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS: f32 = -18.0; // disable only on saturating roar (p90 >= -18 dBFS)
 const LOCAL_BARGEIN_NOISY_LINE_CLEAR_DBFS: f32 = -24.0;
 const LOCAL_BARGEIN_NOISY_LINE_CLEAR_FRAMES: usize = 100; // 2.0 s quiet floor to re-enable mid-reply
 const LOCAL_BARGEIN_IDLE_QUIET_RESET_DBFS: f32 = -45.0;
@@ -2448,6 +2447,13 @@ impl LocalBargeIn {
         echo_thr.max(floor_thr).max(LOCAL_BARGEIN_MIN_DBFS)
     }
 
+    fn continue_threshold_dbfs(&self) -> f32 {
+        let echo_thr = self.outbound_peak_dbfs() - LOCAL_BARGEIN_ECHO_MARGIN_DB;
+        let floor_thr = self.caller_noise_floor_dbfs() + LOCAL_BARGEIN_FLOOR_MARGIN_DB
+            - LOCAL_BARGEIN_FLOOR_CONTINUE_HYSTERESIS_DB;
+        echo_thr.max(floor_thr).max(LOCAL_BARGEIN_MIN_DBFS)
+    }
+
     fn observe_caller_idle(&mut self, pcm_16khz: &[u8], _vad_voiced: bool) {
         self.pending_outbound_dbfs = -90.0;
         self.advance_outbound_window();
@@ -2466,7 +2472,13 @@ impl LocalBargeIn {
     fn observe_caller(&mut self, pcm_16khz: &[u8], vad_voiced: bool) -> bool {
         self.advance_outbound_window();
         let level = pcm16_rms_dbfs(pcm_16khz);
-        let threshold = self.threshold_dbfs();
+        // Onset must clear the full p90 + 8 dB margin; once a streak has started, allow 2.0 dB
+        // continuation hysteresis on the ambient-floor term only (echo and -24 dBFS floor stay strict).
+        let threshold = if self.streak > 0 {
+            self.continue_threshold_dbfs()
+        } else {
+            self.threshold_dbfs()
+        };
         // 3.0 s p90 requires 15 loud frames (300 ms) to shift, so real cut-ins <= 300 ms
         // trigger before p90 moves, while demo-room voices, music, TV, cafe, and traffic
         // continuously track their own upper envelope.
@@ -2613,8 +2625,42 @@ mod local_barge_in_tests {
         }
         assert_eq!(demo_triggered_at, Some(LOCAL_BARGEIN_STREAK_FRAMES));
 
+        // 3b. In a loud -26 dBFS demo room (onset -18 dBFS, continuation -20.0 dBFS):
+        // a steady -19 dBFS background swell must never start a streak, while a close caller who
+        // clears onset (-17 dBFS), dips briefly to -19.5 dBFS on frame 2, and returns to -17.5 dBFS
+        // triggers on frame 3 without echo or -24 dBFS relaxation; a deeper -21 dBFS dip resets streak.
         gate.reset_all();
-        let loud_roar = pcm_frame_at_dbfs(-12.0);
+        for _ in 0..50 {
+            gate.observe_caller_idle(&demo_room, true);
+        }
+        gate.reset();
+        let bg_swell = pcm_frame_at_dbfs(-19.0);
+        for _ in 0..10 {
+            gate.observe_outbound(&pcm_frame_at_dbfs(-16.0));
+            assert!(
+                !gate.observe_caller(&bg_swell, true),
+                "background swell below p90 + 8 dB must not start a streak"
+            );
+        }
+        gate.observe_outbound(&pcm_frame_at_dbfs(-16.0));
+        assert!(!gate.observe_caller(&pcm_frame_at_dbfs(-17.0), true));
+        gate.observe_outbound(&pcm_frame_at_dbfs(-16.0));
+        assert!(!gate.observe_caller(&pcm_frame_at_dbfs(-21.0), true));
+        gate.observe_outbound(&pcm_frame_at_dbfs(-16.0));
+        assert!(
+            !gate.observe_caller(&pcm_frame_at_dbfs(-17.5), true),
+            "dip deeper than 2.0 dB hysteresis must reset the streak"
+        );
+        gate.observe_outbound(&pcm_frame_at_dbfs(-16.0));
+        assert!(!gate.observe_caller(&pcm_frame_at_dbfs(-19.5), true));
+        gate.observe_outbound(&pcm_frame_at_dbfs(-16.0));
+        assert!(
+            gate.observe_caller(&pcm_frame_at_dbfs(-17.5), true),
+            "caller clearing onset must survive a 2.0 dB intra-syllable dip on frame 2"
+        );
+
+        gate.reset_all();
+        let loud_roar = pcm_frame_at_dbfs(-16.0);
         for _ in 0..5 {
             for _ in 0..8 {
                 gate.observe_caller_idle(&loud_roar, true);
@@ -2673,7 +2719,7 @@ mod local_barge_in_tests {
         let agent = pcm_frame_at_dbfs(-16.0);
         let caller = pcm_frame_at_dbfs(-14.0);
         let new_cafe = pcm_frame_at_dbfs(-24.0);
-        let new_roar = pcm_frame_at_dbfs(-12.0);
+        let new_roar = pcm_frame_at_dbfs(-16.0);
 
         // 1. Quiet 1.0 s idle -> reset() -> 0.5 s quiet playback -> normal caller cuts in.
         // Fast stop MUST trigger on frame 3 and must NOT mark the caller's own voice as noisy_line.
@@ -2723,7 +2769,7 @@ mod local_barge_in_tests {
             gate.observe_outbound(&agent);
             assert!(!gate.observe_caller(&new_cafe, true));
         }
-        // Continuous -12 dBFS roar after a quiet reset must still disable local stop via is_noisy_line.
+        // Continuous -16 dBFS roar after a quiet reset must still disable local stop via is_noisy_line.
         gate.reset_all();
         for _ in 0..50 {
             gate.observe_caller_idle(&silence, false);
@@ -2735,7 +2781,7 @@ mod local_barge_in_tests {
         }
         assert!(
             gate.is_noisy_line(),
-            "continuous -12 dBFS roar after quiet reset must still flip noisy_line"
+            "continuous -16 dBFS roar after quiet reset must still flip noisy_line"
         );
     }
 }
