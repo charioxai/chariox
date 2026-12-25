@@ -251,11 +251,33 @@ impl KernelRuntimeState {
     /// Its texts are recorded as an agent's, never as the person's, and go through the person's
     /// switch like every agent's. `grant_id` says how it was admitted: under a live /sudo window
     /// of its own kernel, or as the owner's agent there without one.
+    /// Resolves a text recipient: an existing `thread_id` or E.164 phone number passes through
+    /// unchanged; a spoken contact name or spelled letters resolve through the phone's contacts
+    /// using the same lookup rules as phone calls.
+    async fn resolve_sms_to(&self, owner: &str, to: &str) -> Result<String, DaemonError> {
+        let trimmed = to.trim();
+        if trimmed.is_empty() {
+            return Ok(to.to_owned());
+        }
+        match self.messages_service().outbound_target(owner, trimmed) {
+            Ok(_) => Ok(trimmed.to_owned()),
+            Err(error) => {
+                if trimmed.chars().any(char::is_alphabetic)
+                    && crate::transport::kernel_protocol::map_kernel_error(&error).code
+                        == "messages_invalid_recipient"
+                {
+                    return self.number_to_text(trimmed).await;
+                }
+                Err(error)
+            }
+        }
+    }
+
     pub(crate) async fn messages_for_approved_agent(
         &self,
         user: &str,
         grant_id: &str,
-        command: MessagesCommand,
+        mut command: MessagesCommand,
     ) -> Result<MessagesResult, DaemonError> {
         // The phone and its texts are the kernel owner's.
         if !self.is_gateway_owner(user) {
@@ -265,7 +287,8 @@ impl KernelRuntimeState {
                 false,
             ));
         }
-        if let MessagesCommand::Send { to, body } = &command {
+        if let MessagesCommand::Send { to, body } = &mut command {
+            *to = self.resolve_sms_to(user, to).await?;
             let target = self.messages_service().outbound_target(user, to)?;
             let said = SaidBefore {
                 sudo: grant_id.starts_with("sudo:"),
@@ -289,7 +312,7 @@ impl KernelRuntimeState {
         &self,
         session: &crate::session::RuntimeSession,
         agent: &crate::agent::AgentInstance,
-        command: MessagesCommand,
+        mut command: MessagesCommand,
     ) -> Result<MessagesResult, DaemonError> {
         if agent.archived()
             || agent.session_id() != session.id()
@@ -323,8 +346,9 @@ impl KernelRuntimeState {
         let owner = session.owner_user_id();
         let agent_id = Some(agent.id().to_string());
         let session_id = Some(session.id().to_string());
-        match &command {
+        match &mut command {
             MessagesCommand::Send { to, body } => {
+                *to = self.resolve_sms_to(owner, to).await?;
                 // An Ask me prompt keeps the owner's choice at its delivery.
                 let ask_me = self
                     .owned
@@ -423,6 +447,7 @@ impl KernelRuntimeState {
                 Ok(MessagesResult::Thread { thread, messages })
             }
             MessagesCommand::Send { to, body } => {
+                let to = self.resolve_sms_to(owner_user_id, &to).await?;
                 self.prepare_call_texts_logged();
                 let before = service.current_revision();
                 let result = service

@@ -48,12 +48,12 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: MESSAGES_SEND.into(),
-            description: "Text an E.164 phone number or an existing thread_id. Sends at once when agents may text (default unlocked), under /sudo, or an auto_reply rule. Otherwise returns approval_requested with card_id and sends sms_send_answered to your inbox; only mention a Send/Cancel card if approval_requested is returned.".into(),
+            description: "Text a saved contact by name, an E.164 phone number, or an existing thread_id. Call this at once with the name or spelled letters as heard; the machine looks up spelled rows first, then exact and sound-matching contacts. Never look in contacts first, never say somebody is missing without trying, and never ask for a number first. Only this tool's answer decides: if one near contact fits, text again with that exact name; if two or more fit, ask ONE short question; if nobody fits, say so and offer to have the name spelled. Sends at once when agents may text (default unlocked), under /sudo, or an auto_reply rule. Otherwise returns approval_requested with card_id and sends sms_send_answered to your inbox; only mention a Send/Cancel card if approval_requested is returned.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["to", "body"],
                 "properties": {
-                    "to": { "type": "string", "minLength": 1 },
+                    "to": { "type": "string", "minLength": 1, "description": "The saved contact name or spelled letters as heard, an E.164 phone number, or an existing thread_id" },
                     "body": { "type": "string", "minLength": 1, "maxLength": 1600 }
                 },
                 "additionalProperties": false

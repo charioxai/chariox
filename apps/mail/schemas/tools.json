@@ -466,7 +466,7 @@
     },
     {
       "name": "mail_draft",
-      "description": "Create or update a draft, open it visibly in Mail Compose unless openCompose is false, and return its canonical sendSnapshot",
+      "description": "Create or update a draft, open it visibly in Mail Compose unless openCompose is false, and return its canonical sendSnapshot. When the person names someone to email, pass their spoken name or spelled letters straight into `to`/`cc`/`bcc` at once — Mail looks up contacts itself. Never check contacts first, never say somebody is missing without trying, and never ask for an email address first. Let only this tool's answer decide: one near contact fits -> retry with that exact name; two or more fit -> ask ONE short question; nobody fits -> say so and offer to have the name spelled.",
       "inputSchema": {
         "type": "object",
         "additionalProperties": false,
@@ -477,9 +477,9 @@
           "identityId": { "type": "string", "maxLength": 64 },
           "openCompose": { "type": "boolean" },
           "replyTo": { "type": "string", "maxLength": 256 },
-          "to": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
-          "cc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
-          "bcc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100 },
+          "to": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100, "description": "Recipient email addresses or saved contact names / spelled letters as heard." },
+          "cc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100, "description": "CC email addresses or saved contact names / spelled letters as heard." },
+          "bcc": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 100, "description": "BCC email addresses or saved contact names / spelled letters as heard." },
           "subject": { "type": "string", "maxLength": 998 },
           "inReplyTo": { "type": "string", "maxLength": 256 },
           "references": { "type": "array", "items": { "type": "string", "maxLength": 256 }, "maxItems": 64 },

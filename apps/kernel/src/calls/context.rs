@@ -12,7 +12,7 @@ use crate::person_contacts::{Item, Person, ShownContacts};
 use super::agent_call::{DISCLOSURE_INCOMING, DISCLOSURE_OUTGOING};
 
 /// What the call agent is told instead of a list of contacts, which would be as old as the call it came with.
-const CONTACTS_NOTE: &str = "Saved contacts: this text has none, and any list or number from earlier may be old. To call somebody the person names, give chariox.call.place that name; the phone looks it up at that moment.";
+const CONTACTS_NOTE: &str = "Saved contacts: this text has none, and any list or number from earlier may be old. To call somebody the person names, call chariox.call.place at once with that name or spelled letters as heard; the machine looks it up at that moment. Never look in contacts first, never say somebody is missing without trying, and never ask for a number first: if two fit, ask one short question; if nobody fits, say so and offer to have the name spelled.";
 
 /// Who is on the other side of a phone call.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

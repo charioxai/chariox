@@ -2584,3 +2584,81 @@ fn row_1968_a_read_text_waits_locked_until_the_person_opens_the_vault() {
         )
     );
 }
+
+#[test]
+fn agent_messages_send_resolves_spoken_and_spelled_contact_names_directly() {
+    let rig = SendPreviewRig::new_local();
+    let (_run, _token) = rig.launch_agent(&rig.agent);
+    let add_contact = |name: &str, number: &str| {
+        let req: LocalDaemonRequest = serde_json::from_value(serde_json::json!({
+            "PersonContacts": {
+                "command": {
+                    "action": "create",
+                    "contact": {
+                        "name": name,
+                        "phones": [{ "number": number }],
+                        "favorite": false,
+                        "is_me": false
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        rig.harness
+            .dispatch_as_user(&rig.owner, req)
+            .expect("contact created");
+    };
+    add_contact("Bruno Alvarez", "+12025550611");
+    add_contact("Veikko Halonen", "+358401234567");
+    add_contact("Clara Lind", "+12025550612");
+    add_contact("Klara Lindholm", "+12025550613");
+
+    // Direct spoken contact name sends without pre-checking contacts.
+    let res = rig.text("Bruno Alvarez").expect("exact contact name sends");
+    assert_eq!(res["kind"], "sent");
+    assert_eq!(
+        rig.backend.sent_messages().last().unwrap().1,
+        "+12025550611"
+    );
+
+    // Spelled Finnish invented name resolves and sends directly.
+    let res = rig
+        .text("V-E-I-K-K-O H-A-L-O-N-E-N")
+        .expect("spelled contact name sends");
+    assert_eq!(res["kind"], "sent");
+    assert_eq!(
+        rig.backend.sent_messages().last().unwrap().1,
+        "+358401234567"
+    );
+
+    // Near spelling suggests the exact saved name without sending.
+    let sent_before = rig.backend.sent_messages().len();
+    let near_err = rig
+        .text("Brunno Alvares")
+        .expect_err("near match should not send blindly");
+    assert!(
+        near_err.contains("Bruno Alvarez"),
+        "near match should name closest saved contact: {near_err}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), sent_before);
+
+    // Two similar names ask ONE short question without sending.
+    let ambig_err = rig
+        .text("Klara")
+        .expect_err("ambiguous contact name should ask");
+    assert!(
+        ambig_err.contains("Clara Lind") || ambig_err.contains("Klara Lindholm"),
+        "ambiguous refusal should name candidates: {ambig_err}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), sent_before);
+
+    // Unknown name says nobody matched and offers to have the name spelled.
+    let miss_err = rig
+        .text("Tariq Benali")
+        .expect_err("unknown contact name should refuse");
+    assert!(
+        miss_err.to_lowercase().contains("spell"),
+        "unknown refusal should offer to have the name spelled: {miss_err}"
+    );
+    assert_eq!(rig.backend.sent_messages().len(), sent_before);
+}
