@@ -145,7 +145,7 @@ pub struct AssistantMessageCompletionRecord {
 /// attachments. Archiving removes terminal runs from hot snapshots, so
 /// subscribers receive these drained updates explicitly instead of diffing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkflowRunUpdateRecord {
+pub(super) struct WorkflowRunUpdateRecord {
     pub(super) session_id: String,
     pub(super) pending_recipient_attachment_ids: Vec<String>,
     pub(super) workflow_run: crate::session::WorkflowRun,

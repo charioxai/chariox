@@ -18,7 +18,7 @@ pub struct TerminalStreamService {
     pub completion_records: BTreeMap<u64, AssistantMessageCompletionRecord>,
     pub pending_completion_by_attachment: BTreeMap<(String, String), VecDeque<u64>>,
     next_completion_record_id: u64,
-    pub workflow_run_update_records: BTreeMap<u64, WorkflowRunUpdateRecord>,
+    pub(super) workflow_run_update_records: BTreeMap<u64, WorkflowRunUpdateRecord>,
     pub pending_workflow_run_updates_by_attachment: BTreeMap<(String, String), VecDeque<u64>>,
     next_workflow_run_update_record_id: u64,
     pending_workflow_run_update_limit_per_attachment: usize,
