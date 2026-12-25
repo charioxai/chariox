@@ -704,7 +704,7 @@ impl VoiceConversations {
                     match self.sessions.stop_session(owner_id, &session_id).await {
                         Ok(_) => Ok(()),
                         Err(DaemonError::RelayTransport { ref code, .. })
-                            if code == "voice_duplex_session_not_found" =>
+                            if code == "voice_duplex_session_unknown" =>
                         {
                             Ok(())
                         }
@@ -961,6 +961,15 @@ impl UncommittedUserAudio {
     }
 }
 
+fn clear_thinking_if_idle(shared: &Shared) {
+    if shared.in_flight_agent_work.load(Ordering::SeqCst) == 0
+        && !shared.has_pending_agent_answers()
+        && shared.view().state == VoiceConversationState::Thinking
+    {
+        shared.set_state(VoiceConversationState::Listening);
+    }
+}
+
 struct ConversationReconnectPump<'a> {
     frames_rx: &'a mut mpsc::Receiver<Vec<u8>>,
     stop_rx: &'a mut watch::Receiver<bool>,
@@ -1051,6 +1060,7 @@ async fn run_live_conversation(
                     Ok(()) => {
                         pending_resume = None;
                         turn_tracker.mark_resume_sent();
+                        clear_thinking_if_idle(&shared);
                     }
                     Err(error) => {
                         shared.requeue_pending_agent_answer(answer);
@@ -1081,6 +1091,7 @@ async fn run_live_conversation(
                     Ok(()) => {
                         pending_resume = None;
                         turn_tracker.mark_resume_sent();
+                        clear_thinking_if_idle(&shared);
                     }
                     Err(error) => {
                         initial_failure = Some(reconnect::daemon_error_reason(&error));
@@ -1135,6 +1146,7 @@ async fn run_live_conversation(
                             {
                                 Ok(()) => {
                                     turn_tracker.mark_resume_sent();
+                                    clear_thinking_if_idle(&shared);
                                 }
                                 Err(error) => {
                                     shared.requeue_pending_agent_answer(answer);
