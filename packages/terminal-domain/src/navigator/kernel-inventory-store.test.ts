@@ -140,3 +140,36 @@ test("a page nobody sees reads a list it knows nothing of once, and does not try
   assert.equal(f.reads(), 2)
   assert.equal(f.store.state().phase, "fresh")
 })
+
+test("row 2368: a read withheld by device_locked pauses retries while locked and reads once on unlock", async () => {
+  const clock = virtualClock()
+  const listeners = new Set<() => void>()
+  let visible = true, locked = true
+  let reads = 0, applied = 0, failed = 0
+  const page = { visible: () => visible, onChange: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } } }
+  const store = startKernelInventoryStore({
+    now: clock.now, schedule: clock.schedule, jitter: delay => delay, retryDelaysMs: [1_000, 2_000], visibility: page,
+    linkReady: () => true, live: () => true,
+    read: async () => {
+      reads++
+      if (locked) throw Object.assign(new Error("This device is locked."), { code: "device_locked", kernelRefused: true })
+      return { kind: "snapshot", snapshot: snapshot([{ id: "r1" }]) }
+    },
+    apply: () => { applied++ }, failed: () => { failed++ }, readStarted: () => {}, readEnded: () => {},
+  })
+  store.linkChanged(true); await clock.advance(10)
+  assert.equal(reads, 1)
+  assert.equal(failed, 0, "device_locked does not mark the Room list failed")
+  await clock.advance(120_000)
+  assert.equal(reads, 1, "no backoff retries while the device screen is locked")
+  visible = false; for (const listener of [...listeners]) listener()
+  visible = true; for (const listener of [...listeners]) listener()
+  await clock.advance(10)
+  assert.equal(reads, 1, "waking to the lock screen does not fire another doomed read")
+  locked = false
+  store.revalidate("changed"); await clock.advance(10)
+  assert.equal(reads, 2, "unlock triggers one fresh read immediately")
+  assert.equal(applied, 1)
+  assert.equal(store.state().phase, "fresh")
+  store.stop()
+})

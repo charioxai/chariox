@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Read-only kernel facts shared by the System and Prompt bars.
-import type { KernelLink, KernelRequest } from "./platform/kernel-link.js"
+import { announcesUnlock, withheldByDeviceLock, type KernelLink, type KernelRequest } from "./platform/kernel-link.js"
 import { createStore } from "./store.js"
 import { PROVIDER_ACCOUNTS_PROTOCOL, USAGE_SNAPSHOT_PROTOCOL, type UsageReading, type UsageReference } from "./usage-link.js"
 
@@ -223,7 +223,7 @@ function count(value: unknown): value is number { return typeof value === "numbe
 function record(value: unknown): Record<string, unknown> | null { return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null }
 function observe<T>(link: KernelLink, minimumProtocol: number, request: KernelRequest, read: (response: Record<string, unknown>) => T): UsageReference<T> {
   const state = createStore<UsageReading<T>>({ snapshot: null, error: null })
-  let closed = false, pending = false, again = false, generation = 0, unsupported = false
+  let closed = false, pending = false, again = false, generation = 0, unsupported = false, withheld = false
   const supported = () => { const status = link.status(); return status.state === "ready" && (status.protocol === null || status.protocol >= minimumProtocol) }
   const refresh = async () => {
     if (closed || unsupported || !supported()) return
@@ -233,9 +233,15 @@ function observe<T>(link: KernelLink, minimumProtocol: number, request: KernelRe
     try {
       const response = await link.send<Record<string, unknown>>(request, { timeoutMs: 5_000 })
       if (closed || reading !== generation) return
+      withheld = false
       state.update(() => ({ snapshot: read(response), error: null }))
     } catch (error) {
       if (closed || reading !== generation) return
+      if (withheldByDeviceLock(error)) {
+        // The kernel's screen lock withholds usage until unlock; keep the last reading and read once on device_unlocked.
+        withheld = true
+        return
+      }
       const reason = error instanceof Error ? error.message : String(error)
       if (/unknown variant|unknown method|unsupported.*request|not supported/i.test(reason)) { unsupported = true; state.update(() => ({ snapshot: null, error: null })) }
       else state.update(shown => ({ snapshot: shown.snapshot, error: reason }))
@@ -245,7 +251,8 @@ function observe<T>(link: KernelLink, minimumProtocol: number, request: KernelRe
     }
   }
   // A reply that left before a disconnect describes a link that is gone; the last answer stays until a new one arrives.
-  const stopStatus = link.onStatus(() => { generation++; unsupported = false; void refresh() })
+  const stopStatus = link.onStatus(() => { generation++; unsupported = false; withheld = false; void refresh() })
+  const stopEvents = link.onEvent(event => { if (withheld && announcesUnlock(event)) { withheld = false; void refresh() } })
   void refresh()
-  return { state, refresh() { void refresh() }, close() { closed = true; generation++; stopStatus() } }
+  return { state, refresh() { void refresh() }, close() { closed = true; generation++; stopStatus(); stopEvents() } }
 }

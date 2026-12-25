@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { createContext, useEffect, useRef, useState } from "react"
-import type { ClientStorage, KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
+import { deviceLockResource, withheldByDeviceLock, type ClientStorage, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { reportUiError } from "../ui-error.js"
 import { pollWhileVisible } from "../visible-poll.js"
 import { askAgainWhenMissed } from "./ask-again-when-missed.js"
+import { useOptionalHolders } from "./use-resource.js"
 
 const EMPTY_STORES: readonly OutlineKernel[] = []
 
@@ -51,7 +52,13 @@ export function useReachableStores(
   storage?: ClientStorage,
   principal?: string | null,
 ) {
-  const connected = machines.filter(machine => !machine.shared && machine.connectivity.state === "connected")
+  const lockHolders = useOptionalHolders(deviceLockResource)
+  const lockedKernels = new Set<KernelId>()
+  for (const holder of lockHolders) {
+    if (holder.kernel && holder.data.locked && holder.data.enforced_for_client) lockedKernels.add(holder.kernel)
+  }
+  const connected = machines
+    .filter(machine => !machine.shared && machine.connectivity.state === "connected" && !lockedKernels.has(machine.id))
     .map(machine => machine.id).join("\n")
   const known = machines.filter(machine => !machine.shared)
     .map(machine => machine.id).join("\n")
@@ -103,7 +110,7 @@ export function useReachableStores(
       } catch (error) {
         // Transient timeout or busy machine does not prove the Store is unconfigured;
         // keep the last authoritative availability so Home icons never shift mid-stay.
-        if (!closed) reportUiError("store.availability", error)
+        if (!closed && !withheldByDeviceLock(error)) reportUiError("store.availability", error)
         // The failure goes on, so that the unlock of the device's screen asks again at once and not only after the next minute.
         throw error
       }
