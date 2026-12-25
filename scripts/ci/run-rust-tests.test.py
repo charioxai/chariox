@@ -713,6 +713,124 @@ class KernelLibShardRunnerTests(unittest.TestCase):
         rc_drop_wsf, _, _ = run_case(drop_test="wsf::handshake")
         self.assertEqual(rc_drop_wsf, 1)
 
+    def test_harnessless_targets_detects_workspace_containment_and_runs_in_sandbox_under_watchdog(self):
+        repo_root = Path(__file__).resolve().parents[2]
+        real_manifest = repo_root / "packages/app-wasm-worker/Cargo.toml"
+        detected = MODULE._harnessless_targets({
+            "chariox-app-wasm-worker": {"manifest_path": str(real_manifest)},
+        })
+        self.assertIn(("chariox-app-wasm-worker", "containment", "test"), detected)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            manifest_path = Path(tmp) / "Cargo.toml"
+            manifest_path.write_text(
+                '[package]\nname = "chariox-app-wasm-worker"\nversion = "0.1.0"\n\n'
+                '[[test]]\nname = "containment"\nharness = false\n',
+                encoding="utf-8",
+            )
+            metadata = json.dumps({
+                "packages": [
+                    {
+                        "name": "chariox-kernel",
+                        "manifest_path": "/repo/apps/kernel/Cargo.toml",
+                        "targets": [
+                            {"name": "chariox_kernel", "kind": ["lib"], "test": True},
+                            {"name": "integration", "kind": ["test"], "test": True},
+                        ],
+                    },
+                    {
+                        "name": "chariox-kernel-base",
+                        "manifest_path": "/repo/apps/kernel/base/Cargo.toml",
+                        "targets": [{"name": "chariox_kernel_base", "kind": ["lib"], "test": True}],
+                    },
+                    {
+                        "name": "chariox-app-wasm-worker",
+                        "manifest_path": str(manifest_path),
+                        "targets": [{"name": "containment", "kind": ["test"], "test": True}],
+                    },
+                ]
+            })
+
+            def artifact_line(name, kind, is_test, exe, mpath):
+                return json.dumps({
+                    "reason": "compiler-artifact",
+                    "manifest_path": mpath,
+                    "target": {"name": name, "kind": [kind]},
+                    "profile": {"test": is_test},
+                    "executable": exe,
+                }) + "\n"
+
+            def run_case(containment_rc=0):
+                listed_cmds = []
+                watchdog_calls = []
+
+                def fake_check_output(cmd, text=True, cwd=None, env=None):
+                    if cmd[:2] == ["cargo", "metadata"]:
+                        return metadata
+                    if "chariox-app-node-worker" in cmd:
+                        return artifact_line("chariox-app-node-worker", "bin", False, "/bin/worker", "/repo/packages/app-node-worker/Cargo.toml")
+                    if "chariox-kernel-base" in cmd:
+                        return artifact_line("chariox_kernel_base", "lib", True, "/bin/base-test", "/repo/apps/kernel/base/Cargo.toml")
+                    if len(cmd) == 2 and cmd[1] == "--list":
+                        listed_cmds.append(cmd[0])
+                        if cmd[0] == "/bin/containment":
+                            raise AssertionError("harness=false binary must never be invoked with --list")
+                        return "t::one: test\nt::two: test\n"
+                    raise AssertionError(f"Unexpected check_output: {cmd}")
+
+                def fake_run(cmd, stdout=None, text=True, env=None):
+                    if "--workspace" in cmd:
+                        return mock.Mock(
+                            returncode=0,
+                            stdout=artifact_line("containment", "test", True, "/bin/containment", str(manifest_path)),
+                        )
+                    if "-p" in cmd and "chariox-kernel" in cmd:
+                        return mock.Mock(
+                            returncode=0,
+                            stdout=artifact_line("integration", "test", True, "/bin/integ-test", "/repo/apps/kernel/Cargo.toml"),
+                        )
+                    return mock.Mock(returncode=0, stdout="")
+
+                def fake_watchdog(cmd, seconds, cwd=None, env=None, stream=None):
+                    watchdog_calls.append((list(cmd), cwd, env["TMPDIR"], env["HOME"]))
+                    if cmd == ["/bin/containment"]:
+                        if stream is not None:
+                            stream.write(b"NATIVE authority/default: FAIL simulated probe failure\n" if containment_rc else b"NATIVE authority/default: PASS\n")
+                        return containment_rc
+                    if "--exact" in cmd:
+                        batch = cmd[cmd.index("--exact") + 1:]
+                        lines = [f"running {len(batch)} tests", *(f"test {n} ... ok" for n in batch)]
+                        lines.append(f"test result: ok. {len(batch)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s")
+                        if stream is not None:
+                            stream.write(("\n".join(lines) + "\n").encode())
+                        return 0
+                    return 0
+
+                ws_cmd = ["cargo", "test", "--workspace", "--exclude", "chariox-kernel", "--exclude", "chariox-kernel-state", "--locked", "--no-fail-fast"]
+                with (
+                    mock.patch.object(MODULE.subprocess, "check_output", side_effect=fake_check_output),
+                    mock.patch.object(MODULE.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(MODULE, "with_watchdog", side_effect=fake_watchdog),
+                ):
+                    rc = MODULE.workspace_targets(ws_cmd, 600, base_shards=2, batch_size=2, max_workers=2)
+                return rc, listed_cmds, watchdog_calls
+
+            rc_ok, listed_ok, calls_ok = run_case(containment_rc=0)
+            self.assertEqual(rc_ok, 0)
+            self.assertNotIn("/bin/containment", listed_ok)
+            containment_calls = [c for c in calls_ok if c[0] == ["/bin/containment"]]
+            self.assertEqual(len(containment_calls), 1)
+            _, c_cwd, c_tmp, c_home = containment_calls[0]
+            self.assertEqual(c_cwd, str(Path(tmp).resolve()))
+            self.assertLessEqual(len(c_tmp), MODULE.SHORT_DIR_MAX_LEN)
+            self.assertLessEqual(len(c_home), MODULE.SHORT_DIR_MAX_LEN)
+
+            # Failing harness=false binary turns overall status RED while honoring --no-fail-fast for all other binaries.
+            rc_fail, _, calls_fail = run_case(containment_rc=101)
+            self.assertEqual(rc_fail, 101)
+            self.assertTrue(any(c[0][0] == "/bin/base-test" for c in calls_fail))
+            self.assertTrue(any(c[0][0] == "/bin/integ-test" for c in calls_fail))
+
 
 if __name__ == "__main__":
     unittest.main()

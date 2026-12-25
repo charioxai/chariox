@@ -22,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from pathlib import Path
 
 
@@ -821,15 +822,40 @@ def _run_binary_batches(label, test_bin, names, batch_size, seconds, cwd, env, p
     return exit_code, records, elapsed_s
 
 
-def _run_command_group(label, commands, seconds, env, print_lock):
-    """Run doc commands sequentially inside one worker slot."""
+def _harnessless_targets(packages):
+    """Return {(package_name, target_name, kind)} for Cargo targets declaring harness = false."""
+    result = set()
+    section_kinds = (("lib", "lib"), ("test", "test"), ("bin", "bin"), ("example", "example"), ("bench", "bench"))
+    for pkg_name, pkg in packages.items():
+        manifest_path = pkg.get("manifest_path")
+        if not manifest_path:
+            continue
+        path = Path(manifest_path)
+        if not path.is_file():
+            continue
+        manifest = tomllib.loads(path.read_text(encoding="utf-8"))
+        for section, kind in section_kinds:
+            entries = manifest.get(section)
+            if isinstance(entries, dict):
+                entries = [entries]
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("harness") is False:
+                    target_name = entry.get("name") or (pkg_name.replace("-", "_") if kind == "lib" else pkg_name)
+                    result.add((pkg_name, target_name, kind))
+    return result
+
+
+def _run_command_group(label, commands, seconds, env, print_lock, cwd=None):
+    """Run whole commands sequentially inside one short isolated sandbox."""
     started = time.monotonic()
     exit_code = 0
     failed_outputs = []
     with short_sandbox(env) as part_env:
         for cmd in commands:
             buf = io.BytesIO()
-            status = with_watchdog(cmd, seconds, env=part_env, stream=buf)
+            status = with_watchdog(cmd, seconds, cwd=cwd, env=part_env, stream=buf)
             text = buf.getvalue().decode(errors="replace")
             if status:
                 if exit_code == 0:
@@ -990,10 +1016,13 @@ def _workspace_targets_sharded(
     if compile_status:
         return compile_status
 
-    # Authoritative --list inventory for EVERY compiled test binary + static partition check.
+    # Authoritative --list inventory for EVERY libtest binary + static partition check.
+    # Custom harness (`harness = false`) binaries bypass --list and run whole in Phase 2.
+    harnessless = _harnessless_targets(packages)
     inventory = {}
     solo_queue = []
     parallel_work = []
+    custom_harness_work = []
     matched_solo_keys = set()
     zero_test_binaries = 0
 
@@ -1006,6 +1035,14 @@ def _workspace_targets_sharded(
             "CARGO_PKG_NAME": entry["package"],
             "CHARIOX_APP_NODE_WORKER_BIN": str(worker_bin),
         }
+        if key in harnessless:
+            custom_harness_work.append({
+                "key": key,
+                "label": label,
+                "entry": entry,
+                "env": bin_env,
+            })
+            continue
         listing = subprocess.check_output(
             [str(entry["executable"]), "--list"],
             text=True,
@@ -1104,18 +1141,21 @@ def _workspace_targets_sharded(
             flush=True,
         )
 
-    # Phase 2: Run all binary shards, standalone binaries, and doc tests in one worker pool.
+    # Phase 2: Run all binary shards, standalone binaries, custom-harness binaries, and doc tests in one pool.
     parallel_work.sort(key=lambda item: (item["priority"], -len(item["names"]), item["label"]))
     total_listed_all = sum(len(info["listed"]) for info in inventory.values())
-    total_tasks = len(parallel_work) + 1
+    total_tasks = len(parallel_work) + len(custom_harness_work) + 1
     workers = worker_count(total_tasks, max_workers=max_workers)
     print(
-        f"WORKSPACE_PARALLEL binaries={len(discovered) - zero_test_binaries} zero_test_binaries={zero_test_binaries} "
+        f"WORKSPACE_PARALLEL binaries={len(discovered) - zero_test_binaries - len(custom_harness_work)} "
+        f"custom_harness_binaries={len(custom_harness_work)} zero_test_binaries={zero_test_binaries} "
         f"listed={total_listed_all} tasks={total_tasks} base_shards={base_shards} "
         f"workers={workers} batch_size={batch_size}",
         flush=True,
     )
     tests_started = time.monotonic()
+    custom_executed = 0
+    custom_failed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {}
         doc_future = pool.submit(
@@ -1127,6 +1167,17 @@ def _workspace_targets_sharded(
             print_lock,
         )
         futures[doc_future] = ("doc", None)
+        for item in custom_harness_work:
+            fut = pool.submit(
+                _run_command_group,
+                item["label"],
+                [[str(item["entry"]["executable"])]],
+                seconds,
+                item["env"],
+                print_lock,
+                cwd=item["entry"]["manifest_dir"],
+            )
+            futures[fut] = ("custom", item["label"])
         for item in parallel_work:
             fut = pool.submit(
                 _run_binary_batches,
@@ -1147,6 +1198,13 @@ def _workspace_targets_sharded(
                 status, _ = fut.result()
                 if status and overall_status == 0:
                     overall_status = status
+            elif kind == "custom":
+                status, _ = fut.result()
+                custom_executed += 1
+                if status:
+                    custom_failed += 1
+                    if overall_status == 0:
+                        overall_status = status
             else:
                 status, recs, _ = fut.result()
                 inventory[key]["records"].extend(recs)
@@ -1179,8 +1237,15 @@ def _workspace_targets_sharded(
             if overall_status == 0:
                 overall_status = 1
 
+    if custom_executed != len(custom_harness_work):
+        agg_ok = False
+        if overall_status == 0:
+            overall_status = 1
+
     print(
-        f"BY_NAME_PROOF label=workspace-all binaries={checked_binaries} zero_test_binaries={zero_test_binaries} "
+        f"BY_NAME_PROOF label=workspace-all binaries={checked_binaries} "
+        f"custom_harness_binaries={custom_executed}/{len(custom_harness_work)} "
+        f"custom_harness_failed={custom_failed} zero_test_binaries={zero_test_binaries} "
         f"listed={agg_listed} executed={agg_executed} distinct={agg_distinct} missing={agg_missing} "
         f"extra={agg_extra} duplicates={agg_dups} passed={agg_passed} failed={agg_failed} "
         f"ignored={agg_ignored} ok={agg_ok}",
