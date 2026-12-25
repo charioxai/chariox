@@ -8,6 +8,7 @@ mod bridge;
 mod details;
 pub(crate) mod import;
 mod joined;
+pub(crate) mod name_match;
 mod record;
 mod shown;
 pub(crate) mod vcard;

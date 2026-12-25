@@ -5662,6 +5662,176 @@ fn a_contact_saved_changed_and_deleted_in_contacts_counts_at_the_moment_of_the_c
     }
 }
 
+/// Row 2463: call.place never dials a merely similar name on its own; it returns near contacts
+/// best-first with "heard as" so the agent retries with the exact name when one fits and asks
+/// the person when two or more are near. "Ann" never reaches "Hannah".
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[test]
+fn row_2463_call_place_returns_near_names_without_auto_dialling_and_blocks_ann_to_hannah() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-by-near-name");
+    let create = |contact: crate::local::ContactDetails| {
+        rig.harness
+            .dispatch(LocalDaemonRequest::PersonContacts(
+                crate::local::PersonContactsRequest {
+                    command: crate::local::PersonContactsCommand::Create { contact },
+                },
+            ))
+            .expect("create contact");
+    };
+    let place = |name: &str| {
+        rig.finish(rig.tool(
+            "chariox.call.place",
+            serde_json::json!({"number": name, "goal": "Confirm six o'clock."}),
+        ))
+    };
+    let end = || {
+        let call = rig.open_calls().remove(0);
+        rig.call(CallCommand::Hangup {
+            call_id: call.call_id,
+        });
+        rig.until("the call is over", || rig.open_calls().is_empty());
+    };
+
+    create(crate::local::ContactDetails {
+        name: "Tuukka Korhonen".into(),
+        phones: vec![
+            crate::local::ContactPhone {
+                number: "+358401000001".into(),
+                label: Some(crate::local::ContactPhoneLabel::Mobile),
+            },
+            crate::local::ContactPhone {
+                number: "+358401000002".into(),
+                label: Some(crate::local::ContactPhoneLabel::Work),
+            },
+        ],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Stefan Weber".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+491701000015".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Stephan Weber".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+491701000016".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Hannah Berg".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+491701000021".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Joaquín Morales".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "0600100009".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+
+    // 1. Misheard Finnish name with label: NEVER dials on its own; returns "heard as" and exact label wording.
+    let err = place("Tuka work").unwrap_err();
+    assert!(err.contains("heard as \"Tuka work\""), "{err}");
+    assert!(err.contains("Tuukka Korhonen (work, ending 0002)"), "{err}");
+    assert!(err.contains("Nothing was dialled"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    // Agent calls back with the suggested exact wording -> dials the work number immediately.
+    let dialled = place("Tuukka Korhonen (work, ending 0002)").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+358401000002");
+    end();
+
+    // 2. Single-number misheard phonetic Spanish name: returns exact name, then dials on retry.
+    let err = place("Hoakin").unwrap_err();
+    assert!(err.contains("heard as \"Hoakin\""), "{err}");
+    assert!(err.contains("Joaquín Morales"), "{err}");
+    assert!(err.contains("Nothing was dialled"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    let dialled = place("Joaquín Morales").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "0600100009");
+    end();
+
+    // 3. Two sound-alike contacts: NEVER dials, returns both best-first and tells agent to ask the person.
+    let err = place("Steffan").unwrap_err();
+    assert!(err.contains("heard as \"Steffan\""), "{err}");
+    assert!(err.contains("Stefan Weber"), "{err}");
+    assert!(err.contains("Stephan Weber"), "{err}");
+    assert!(err.contains("ask the person"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    // 4. "Ann" must NEVER reach "Hannah".
+    let err = place("Ann").unwrap_err();
+    assert!(!err.contains("Hannah"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    // 5. Cut-off spelled clips with Mia and Riikkanen both saved: NEVER dial, ask with both names.
+    create(crate::local::ContactDetails {
+        name: "Mia Novak".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+491701000091".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Miirola Test".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+358401000092".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    for cutoff in ["M. Double I double", "M double I A", "M. Double I double a"] {
+        let err = place(cutoff).unwrap_err();
+        assert!(
+            err.contains("Nothing was dialled"),
+            "cutoff={cutoff}: {err}"
+        );
+        assert!(err.contains("Mia Novak"), "cutoff={cutoff}: {err}");
+        assert!(err.contains("Miirola Test"), "cutoff={cutoff}: {err}");
+        assert!(err.contains("ask the person"), "cutoff={cutoff}: {err}");
+        assert!(rig.open_calls().is_empty());
+    }
+
+    // 6. "Jakey" with both Jaakko and Jyrki saved: NEVER auto-dial Jaakko; ask with both names.
+    create(crate::local::ContactDetails {
+        name: "Jaakko Virtanen".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+358401000093".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Jyrki Rantanen".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+358401000094".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    let err = place("Jakey").unwrap_err();
+    assert!(err.contains("Nothing was dialled"), "{err}");
+    assert!(err.contains("Jaakko Virtanen"), "{err}");
+    assert!(err.contains("Jyrki Rantanen"), "{err}");
+    assert!(err.contains("ask the person"), "{err}");
+    assert!(rig.open_calls().is_empty());
+}
+
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[test]
 fn row_1371_known_contact_appointment_request_delivers_named_notice_and_keeps_guards() {
