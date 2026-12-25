@@ -3,9 +3,9 @@ use super::super::api::ProviderCatalogExecutionLocation;
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 use crate::provider::{
-    claude_provider_catalog_cached_with_max_age, default_provider_command_catalogs,
-    resolve_claude_executable, resolve_opencode_executable, CodexClient, OpenCodeClient,
-    OpenCodeProviderCatalog, OpenCodeProviderInfo, ProviderAuthStatus,
+    claude_provider_catalog_cached_with_max_age, claude_provider_catalog_stored,
+    default_provider_command_catalogs, resolve_claude_executable, resolve_opencode_executable,
+    CodexClient, OpenCodeClient, OpenCodeProviderCatalog, OpenCodeProviderInfo, ProviderAuthStatus,
 };
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 use chariox_relay::protocol::RelayMachinePresence;
@@ -41,7 +41,8 @@ pub(crate) fn provider_command_catalogs_response() -> Result<LocalDaemonResponse
 }
 
 /// Who is asking for the catalog. A kernel's own startup warm-up must never start
-/// a provider server for a provider nobody asked about; a client read may.
+/// a provider server for a provider nobody asked about; a passive snapshot read
+/// (`StoredOnly`) never starts any provider CLI or server at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CatalogLoad {
     /// A client (or an explicit account request) reads the catalog.
@@ -50,6 +51,9 @@ pub(crate) enum CatalogLoad {
     RefreshIfOlderThan(Duration),
     /// The kernel warms its own copy before any client asks.
     Warmup,
+    /// Passive page start / unlock: hydrate stored caches or built-in offline lists
+    /// only, with zero provider process spawns.
+    StoredOnly,
 }
 
 #[cfg(test)]
@@ -85,6 +89,75 @@ pub(crate) fn load_provider_catalog_for(
     request: GetProviderCatalogRequest,
     load: CatalogLoad,
 ) -> Result<OpenCodeProviderCatalog, DaemonError> {
+    load_provider_catalog_inner(config, registry, owner_user_id, request, load, None)
+}
+
+/// Loads the merged catalog strictly from stored memory/disk caches and offline
+/// built-in fallbacks, never starting any provider CLI or server. When `held_fallback`
+/// carries a same-revision or warmed default catalog, Codex and uncached OpenCode
+/// entries reuse those real models instead of fabricating empty placeholders.
+pub(crate) fn load_provider_catalog_stored(
+    config: DaemonConfig,
+    registry: crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: String,
+    request: GetProviderCatalogRequest,
+    held_fallback: Option<OpenCodeProviderCatalog>,
+) -> Result<OpenCodeProviderCatalog, DaemonError> {
+    load_provider_catalog_inner(
+        config,
+        registry,
+        owner_user_id,
+        request,
+        CatalogLoad::StoredOnly,
+        held_fallback.as_ref(),
+    )
+}
+
+fn held_provider_subset(
+    held: &OpenCodeProviderCatalog,
+    family: &str,
+) -> Option<OpenCodeProviderCatalog> {
+    let matches_family =
+        |provider_id: &str| match crate::provider::canonical_provider_family(provider_id) {
+            Some(canonical) => canonical == family,
+            None => family == "opencode",
+        };
+    let all: Vec<OpenCodeProviderInfo> = held
+        .all
+        .iter()
+        .filter(|provider| matches_family(&provider.id))
+        .cloned()
+        .collect();
+    if all.is_empty() {
+        return None;
+    }
+    let default = held
+        .default
+        .iter()
+        .filter(|(provider_id, _)| matches_family(provider_id))
+        .map(|(provider_id, model)| (provider_id.clone(), model.clone()))
+        .collect();
+    let connected = held
+        .connected
+        .iter()
+        .filter(|provider_id| matches_family(provider_id))
+        .cloned()
+        .collect();
+    Some(OpenCodeProviderCatalog {
+        all,
+        default,
+        connected,
+    })
+}
+
+fn load_provider_catalog_inner(
+    config: DaemonConfig,
+    registry: crate::account_profile::ProviderAccountProfileRegistry,
+    owner_user_id: String,
+    request: GetProviderCatalogRequest,
+    load: CatalogLoad,
+    held_fallback: Option<&OpenCodeProviderCatalog>,
+) -> Result<OpenCodeProviderCatalog, DaemonError> {
     check_catalog_load_cancelled()?;
     if config.provider_catalog_read_delay_ms > 0 {
         thread::sleep(Duration::from_millis(config.provider_catalog_read_delay_ms));
@@ -93,21 +166,32 @@ pub(crate) fn load_provider_catalog_for(
 
     let max_age = match load {
         CatalogLoad::RefreshIfOlderThan(limit) => Some(limit),
-        CatalogLoad::Requested | CatalogLoad::Warmup => None,
+        CatalogLoad::Requested | CatalogLoad::Warmup | CatalogLoad::StoredOnly => None,
     };
+    let stored_only = load == CatalogLoad::StoredOnly;
     let selected_profiles =
         resolve_catalog_profiles_for(&config, &registry, &owner_user_id, &request, load)?;
     let claude_catalog = if let Some(profile) = selected_profiles.get("claude") {
         let environment =
             registry.resolve_environment(&profile.owner_user_id, "claude", &profile.profile_id)?;
         let cache_root = config.private_runtime_state_root();
-        claude_provider_catalog_cached_with_max_age(
-            &cache_root,
-            &profile.owner_user_id,
-            &profile.profile_id,
-            &environment,
-            max_age,
-        )
+        if stored_only {
+            let (catalog, _fresh) = claude_provider_catalog_stored(
+                &cache_root,
+                &profile.owner_user_id,
+                &profile.profile_id,
+                &environment,
+            );
+            catalog
+        } else {
+            claude_provider_catalog_cached_with_max_age(
+                &cache_root,
+                &profile.owner_user_id,
+                &profile.profile_id,
+                &environment,
+                max_age,
+            )
+        }
     } else {
         // Signed-out or unselected Claude keeps its offline provider entries in
         // `all`/`default` for disconnected/slice fallback, but must not claim
@@ -131,54 +215,124 @@ pub(crate) fn load_provider_catalog_for(
             &opencode_profile.profile_id,
         )?;
         let cache_root = config.private_runtime_state_root();
-        // Before the cache looks at the sign-in file: a new account's first start writes it, and the
-        // list just read would count as outdated.
-        let result =
-            crate::provider::hand_over_opencode_sign_ins(&opencode_environment).and_then(|()| {
-                crate::provider::load_or_fetch_opencode_catalog_with_max_age(
-                    &cache_root,
-                    &opencode_profile.owner_user_id,
-                    &opencode_profile.profile_id,
-                    &opencode_environment,
-                    max_age,
-                    || {
-                        crate::provider::ensure_opencode_account_endpoint(
-                            &opencode_profile.owner_user_id,
-                            &opencode_profile.profile_id,
-                            opencode_environment.clone(),
-                        )
-                        .and_then(|endpoint| OpenCodeClient::new("catalog", endpoint.as_str()))
-                        .and_then(|client| client.provider_catalog())
-                        .map(opencode_backend_catalog)
-                    },
-                )
-            });
-        check_catalog_load_cancelled()?;
-        append_catalog_source(
-            "opencode",
-            &request,
-            result,
-            &mut catalogs,
-            &mut source_errors,
-        )?;
+        if stored_only {
+            if let Some((catalog, _fresh)) = crate::provider::load_stored_opencode_catalog(
+                &cache_root,
+                &opencode_profile.owner_user_id,
+                &opencode_profile.profile_id,
+                &opencode_environment,
+            ) {
+                catalogs.push(catalog);
+            } else if let Some(held_opencode) =
+                held_fallback.and_then(|held| held_provider_subset(held, "opencode"))
+            {
+                catalogs.push(held_opencode);
+            } else if request
+                .provider
+                .as_deref()
+                .and_then(crate::provider::canonical_provider_family)
+                == Some("opencode")
+            {
+                let connected = if opencode_profile.auth_state
+                    == crate::account_profile::ProviderAccountAuthState::Authenticated
+                    || resolve_opencode_executable().is_ok()
+                {
+                    vec!["opencode".to_string()]
+                } else {
+                    Vec::new()
+                };
+                catalogs.push(OpenCodeProviderCatalog {
+                    all: vec![OpenCodeProviderInfo {
+                        id: "opencode".to_string(),
+                        name: "OpenCode".to_string(),
+                        models: BTreeMap::new(),
+                        remote_machine_aliases: Vec::new(),
+                    }],
+                    default: BTreeMap::new(),
+                    connected,
+                });
+            }
+        } else {
+            // Before the cache looks at the sign-in file: a new account's first start writes it, and the
+            // list just read would count as outdated.
+            let result = crate::provider::hand_over_opencode_sign_ins(&opencode_environment)
+                .and_then(|()| {
+                    crate::provider::load_or_fetch_opencode_catalog_with_max_age(
+                        &cache_root,
+                        &opencode_profile.owner_user_id,
+                        &opencode_profile.profile_id,
+                        &opencode_environment,
+                        max_age,
+                        || {
+                            crate::provider::ensure_opencode_account_endpoint(
+                                &opencode_profile.owner_user_id,
+                                &opencode_profile.profile_id,
+                                opencode_environment.clone(),
+                            )
+                            .and_then(|endpoint| OpenCodeClient::new("catalog", endpoint.as_str()))
+                            .and_then(|client| client.provider_catalog())
+                            .map(opencode_backend_catalog)
+                        },
+                    )
+                });
+            check_catalog_load_cancelled()?;
+            append_catalog_source(
+                "opencode",
+                &request,
+                result,
+                &mut catalogs,
+                &mut source_errors,
+            )?;
+        }
     }
 
     if let Some(codex_profile) = selected_profiles.get("codex") {
         check_catalog_load_cancelled()?;
-        let codex_environment = registry.resolve_environment(
-            &codex_profile.owner_user_id,
-            "codex",
-            &codex_profile.profile_id,
-        )?;
-        let result = crate::provider::ensure_codex_account_endpoint(
-            &codex_profile.owner_user_id,
-            &codex_profile.profile_id,
-            codex_environment,
-        )
-        .and_then(|endpoint| CodexClient::new("catalog", endpoint.as_str()))
-        .and_then(|client| client.provider_catalog());
-        check_catalog_load_cancelled()?;
-        append_catalog_source("codex", &request, result, &mut catalogs, &mut source_errors)?;
+        if stored_only {
+            if let Some(held_codex) =
+                held_fallback.and_then(|held| held_provider_subset(held, "codex"))
+            {
+                catalogs.push(held_codex);
+            } else if request
+                .provider
+                .as_deref()
+                .and_then(crate::provider::canonical_provider_family)
+                == Some("codex")
+            {
+                let connected = if codex_profile.auth_state
+                    == crate::account_profile::ProviderAccountAuthState::Authenticated
+                {
+                    vec!["codex".to_string()]
+                } else {
+                    Vec::new()
+                };
+                catalogs.push(OpenCodeProviderCatalog {
+                    all: vec![OpenCodeProviderInfo {
+                        id: "codex".to_string(),
+                        name: "Codex".to_string(),
+                        models: BTreeMap::new(),
+                        remote_machine_aliases: Vec::new(),
+                    }],
+                    default: BTreeMap::new(),
+                    connected,
+                });
+            }
+        } else {
+            let codex_environment = registry.resolve_environment(
+                &codex_profile.owner_user_id,
+                "codex",
+                &codex_profile.profile_id,
+            )?;
+            let result = crate::provider::ensure_codex_account_endpoint(
+                &codex_profile.owner_user_id,
+                &codex_profile.profile_id,
+                codex_environment,
+            )
+            .and_then(|endpoint| CodexClient::new("catalog", endpoint.as_str()))
+            .and_then(|client| client.provider_catalog());
+            check_catalog_load_cancelled()?;
+            append_catalog_source("codex", &request, result, &mut catalogs, &mut source_errors)?;
+        }
     }
 
     if let Some(antigravity_profile) = selected_profiles.get("antigravity") {
@@ -189,13 +343,23 @@ pub(crate) fn load_provider_catalog_for(
             &antigravity_profile.profile_id,
         )?;
         let cache_root = config.private_runtime_state_root();
-        let antigravity_catalog = crate::provider::antigravity_provider_catalog_cached_with_max_age(
-            &cache_root,
-            &antigravity_profile.owner_user_id,
-            &antigravity_profile.profile_id,
-            &antigravity_environment,
-            max_age,
-        );
+        let antigravity_catalog = if stored_only {
+            let (catalog, _fresh) = crate::provider::antigravity_provider_catalog_stored(
+                &cache_root,
+                &antigravity_profile.owner_user_id,
+                &antigravity_profile.profile_id,
+                &antigravity_environment,
+            );
+            catalog
+        } else {
+            crate::provider::antigravity_provider_catalog_cached_with_max_age(
+                &cache_root,
+                &antigravity_profile.owner_user_id,
+                &antigravity_profile.profile_id,
+                &antigravity_environment,
+                max_age,
+            )
+        };
         check_catalog_load_cancelled()?;
         catalogs.push(antigravity_catalog);
     }

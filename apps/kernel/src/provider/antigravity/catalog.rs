@@ -143,6 +143,27 @@ pub(crate) fn antigravity_provider_catalog_cached_with_max_age(
     .unwrap_or_else(|| empty_antigravity_catalog(false))
 }
 
+/// Returns the stored Antigravity catalog (memory/disk cache, or empty fallback) without
+/// spawning `agy`. The boolean is `true` only when a fresh fingerprint-matched cache hit.
+pub(crate) fn antigravity_provider_catalog_stored(
+    state_root: &std::path::Path,
+    owner_user_id: &str,
+    account_profile: &str,
+    environment: &BTreeMap<String, String>,
+) -> (OpenCodeProviderCatalog, bool) {
+    let Ok(executable) = resolve_antigravity_executable() else {
+        return (empty_antigravity_catalog(false), false);
+    };
+    super::catalog_cache::load_stored_antigravity_catalog(
+        state_root,
+        &executable,
+        owner_user_id,
+        account_profile,
+        environment,
+    )
+    .unwrap_or_else(|| (empty_antigravity_catalog(false), false))
+}
+
 pub fn antigravity_auth_status(
     owner_user_id: &str,
     account_profile: &str,

@@ -25,7 +25,8 @@ pub(crate) use catalog_cache::{
 };
 pub(crate) use catalog_cache::{
     get_cached_opencode_skills, load_or_fetch_opencode_catalog_with_max_age,
-    opencode_cache_profile_generation, store_cached_opencode_skills, CachedOpenCodeSkills,
+    load_stored_opencode_catalog, opencode_cache_profile_generation, store_cached_opencode_skills,
+    CachedOpenCodeSkills,
 };
 pub use catalog_endpoint::opencode_catalog_endpoint;
 pub(super) use catalog_endpoint::OpenCodeCatalogStartup;

@@ -15,10 +15,12 @@ mod catalog_cache;
 mod mcp_config;
 mod usage;
 
-pub(crate) use catalog::antigravity_provider_catalog_cached_with_max_age;
 pub use catalog::{
     antigravity_auth_status, antigravity_provider_catalog, invalidate_antigravity_account_catalog,
     logout_antigravity, shutdown_antigravity_account_catalogs,
+};
+pub(crate) use catalog::{
+    antigravity_provider_catalog_cached_with_max_age, antigravity_provider_catalog_stored,
 };
 pub(crate) use mcp_config::antigravity_acp_mcp_servers;
 pub use usage::read_antigravity_account_usage;
