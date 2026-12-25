@@ -496,6 +496,8 @@ class ScreenController:
         self.talking = False
         # The ringing call whose screen the page has drawn, and the one a person can see.
         self.ring_drawn = None
+        # The call that rings on the neutral picture, with its buttons.
+        self._neutral_ring = None
         self._ring_on_glass = None
         self._panel_lit = True
         # The page still said "lock screen" when the phone was unlocked: it has yet to draw the unlocked screen.
@@ -538,9 +540,13 @@ class ScreenController:
         return self.ringing_in or not self._lock_paint_confirmed
 
     def _note_ring_screen(self):
-        """Tells the ring program once for each call that its Answer button is visible: drawn, uncovered and lit."""
-        visible = self.ringing_in and self._panel_lit and not self.screen_off and not self.cover_visible
-        call = self.ring_drawn if visible else None
+        """Tells the ring program once for each call that its Answer button is visible: lit, on the page or on the neutral picture."""
+        if not (self.ringing_in and self._panel_lit) or self.screen_off:
+            call = None
+        elif self.cover_visible:
+            call = self._neutral_ring if self.cover_neutral else None
+        else:
+            call = self.ring_drawn
         if call and call != self._ring_on_glass:
             self._ring_screen_shown(call)
         self._ring_on_glass = call
@@ -947,6 +953,11 @@ class ScreenController:
                 return "blank"
         return None
 
+    def on_neutral_ring_screen(self, call):
+        """The neutral picture shows this call with its buttons, or None when it shows something else."""
+        self._neutral_ring = call
+        self._note_ring_screen()
+
     def on_call_ringing(self, ringing_in, now):
         return self.on_call_state(ringing_in, self.call_active, now)
 
@@ -1274,6 +1285,7 @@ class ScreenGuard:
             # Answered, and the kernel is about to say so.
             return
         self._own_picture.show(ringing=ringing, call=call, dark=self._dark)
+        self.controller.on_neutral_ring_screen(call["modem_call"] if self._own_picture.rings else None)
 
     def _note_look(self):
         dark = self._page.page_dark()
