@@ -4,16 +4,24 @@ import test from "node:test"
 import { createServer } from "node:http"
 import { spawn } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
+import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
+import { fileURLToPath } from "node:url"
 import { setupFixture } from "./fixture.mjs"
 import { installLocal } from "./installer.mjs"
 import { availablePort, stopOwned } from "./machine/process-fixture.mjs"
 const { WebSocketServer, WebSocket } = createRequire(new URL("../../packages/kernel-client/package.json", import.meta.url))("ws")
-const kernel = process.env.CHARIOX_BYOM_DRILL_KERNEL
-if (!kernel?.startsWith("/")) throw new Error("MP-07/MP-08/MP-11: choose exact built CHARIOX_BYOM_DRILL_KERNEL")
+const repoRoot = fileURLToPath(new URL("../..", import.meta.url))
+const kernel = [
+  process.env.CHARIOX_BYOM_DRILL_KERNEL,
+  ...(process.env.CARGO_TARGET_DIR ? [join(process.env.CARGO_TARGET_DIR, "release/chariox-kernel"), join(process.env.CARGO_TARGET_DIR, "debug/chariox-kernel")] : []),
+  join(repoRoot, "target/release/chariox-kernel"),
+  join(repoRoot, "target/debug/chariox-kernel"),
+].find(candidate => candidate?.startsWith("/") && existsSync(candidate))
+if (!kernel) throw new Error("MP-07/MP-08/MP-11: choose exact built CHARIOX_BYOM_DRILL_KERNEL (or build target/debug/chariox-kernel)")
 const pause = () => new Promise(r => setTimeout(r, 100))
 test("MP-07/MP-08/MP-11 real self-setup device approval, stdin ticket, idempotence, readiness and state-retaining uninstall", { timeout: 300_000 }, async t => {
   const dir = await mkdtemp(join(await realpath(process.env.CHARIOX_BYOM_TEST_STATE ?? tmpdir()), "setup-live-"))

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { access, mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -33,9 +33,31 @@ test('workflow-code artifact topology helpers keep their filesystem dependencies
 })
 
 test('workflow-code artifact drill launches the kernel binary Cargo built', async () => {
-  const kernelPath = buildKernel()
-  await access(kernelPath)
-  assert.match(kernelPath, /\/target\/debug\/chariox-kernel$/)
+  const tempTarget = await mkdtemp(path.join(os.tmpdir(), 'chariox-workflow-code-target-'))
+  try {
+    const calls = []
+    const builtBinary = path.join(tempTarget, 'debug', 'chariox-kernel')
+    const kernelPath = buildKernel({
+      env: { CARGO_TARGET_DIR: tempTarget },
+      runChecked: (command, args) => {
+        calls.push([command, args])
+      },
+    })
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0][0], 'cargo')
+    assert.deepEqual(calls[0][1].slice(0, 2), ['build', '--manifest-path'])
+    assert.match(calls[0][1][2], /\/apps\/kernel\/Cargo\.toml$/)
+    assert.deepEqual(calls[0][1].slice(3), ['--bin', 'chariox-kernel'])
+    assert.equal(kernelPath, builtBinary)
+    await mkdir(path.dirname(builtBinary), { recursive: true })
+    await writeFile(builtBinary, '#!/bin/sh\n')
+    await access(kernelPath)
+
+    const defaultPath = buildKernel({ env: {}, runChecked: () => {} })
+    assert.match(defaultPath, /\/target\/debug\/chariox-kernel$/)
+  } finally {
+    await rm(tempTarget, { recursive: true, force: true })
+  }
 })
 
 test('remote workflow-code runner covers the complete example runtime suite', () => {

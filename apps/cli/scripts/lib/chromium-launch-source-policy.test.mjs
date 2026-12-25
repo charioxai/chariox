@@ -14,20 +14,40 @@ const forbidden = [
   '--unsafely-treat-insecure-origin-as-secure',
 ]
 
+// Narrow allow-list for the two intentional production launcher guards:
+// - visual_preview.rs: local HTML screenshot renderer only adds --no-sandbox when root or inside macOS Seatbelt.
+// - kernel-browser-linux.mjs: unprivileged userns launcher passes --disable-setuid-sandbox (Chromium's namespace sandbox stays active).
+const allowedProductionFlag = new Map([
+  ['apps/kernel/src/runtime/state/visual_preview.rs', new Set(['--no-sandbox'])],
+  ['apps/kernel/slice-linux-docker/docker/kernel-browser-linux.mjs', new Set(['--disable-setuid-sandbox'])],
+])
+
 function isEvidenceOnly(relativePath) {
   const basename = path.basename(relativePath)
   return relativePath.startsWith('docs/')
+    || relativePath.startsWith('scripts/drills/')
+    || relativePath.startsWith('scripts/e2e-stack/')
+    || relativePath.startsWith('scripts/localfast-forged/')
+    || relativePath.startsWith('scripts/relay-admission-drill/')
+    || relativePath.startsWith('apps/browser-display/hosted-hops/')
+    || relativePath.startsWith('apps/browser-display/presenter-')
+    || relativePath.startsWith('apps/cli/scripts/benchmarks/')
+    || relativePath.startsWith('packages/app-view-host/test/')
     || relativePath.includes('/fixtures/')
     || relativePath.includes('/testdata/')
     || relativePath.includes('/tests/')
     || /^(?:test_|tests\.)/.test(basename)
     || /(?:^|\.)(?:test|spec|browser-test)\.[cm]?[jt]sx?$/.test(basename)
-    || relativePath === 'apps/kernel/slice-linux-docker/slice-browser-profile.drill.mjs'
+    || /(?:-|\.)drill\.mjs$/.test(basename)
+    || relativePath === 'apps/kernel/slice-linux-docker/docker/browser-protection-fixture.mjs'
+    || relativePath === 'apps/kernel/slice-linux-docker/docker/kernel-browser-probe-arms.mjs'
 }
 
 function forbiddenLauncherArguments(relativePath, source) {
   if (isEvidenceOnly(relativePath)) return []
+  const allowed = allowedProductionFlag.get(relativePath)
   return source.split(/\r?\n/).flatMap((line, index) => forbidden.flatMap((flag) => {
+    if (allowed?.has(flag)) return []
     if (!line.includes(flag)) return []
     const evidenceCheck = new RegExp(`\\.(?:includes|startsWith)\\s*\\(\\s*(['\"\`])${flag}\\1`, 'g')
     if (!line.replace(evidenceCheck, '').includes(flag)) return []

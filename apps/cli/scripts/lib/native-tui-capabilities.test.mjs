@@ -13,12 +13,25 @@ function fakeClient(requests) {
   return {
     async send(request) {
       requests.push(request)
-      if (request.InstallSkill) {
+      if (request.SkillsV2?.action === "catalog") {
+        return { SkillsV2: { result: { kind: "catalog", revision: 3, skills: [], packages: [], native: [], metadata_budget_percent: 0 } } }
+      }
+      if (request.SkillsV2?.action === "preview") {
+        const sourcePath = request.SkillsV2.mutation.actions[0].source.path
         return {
-          SkillInstalled: {
-            skill: { name: path.basename(request.InstallSkill.source_path) },
+          SkillsV2: {
+            result: {
+              kind: "preview",
+              expected_revision: request.SkillsV2.mutation.expected_revision,
+              affected: [{ name: path.basename(sourcePath) }],
+              collisions: [],
+              review_receipt: { id: "receipt-1", expires_at_ms: Date.now() + 60_000, mutation_sha256: "sha", sources: [] },
+            },
           },
         }
+      }
+      if (request.SkillsV2?.action === "mutate") {
+        return { SkillsV2: { result: { kind: "published", revision: 4, changed_skill_ids: ["skill-1"], removed_skill_ids: [] } } }
       }
       return { McpServerInstalled: {} }
     },
@@ -58,8 +71,8 @@ test("installs matching MCP and skill capabilities on a relay-addressed remote k
   })
 
   assert.equal(synced.length, 1)
-  assert.equal(homeRequests.length, 2)
-  assert.equal(workerRequests.length, 2)
+  assert.equal(homeRequests.length, 4)
+  assert.equal(workerRequests.length, 4)
   assert.deepEqual(workerRequests, homeRequests)
   assert.equal(
     workerRequests[0].InstallMcpServer.config.transport.command,
@@ -67,7 +80,11 @@ test("installs matching MCP and skill capabilities on a relay-addressed remote k
   )
   // MP-11: the scoped executable fixture is the command; no generic Node argv.
   assert.deepEqual(workerRequests[0].InstallMcpServer.config.transport.args, [])
-  assert.equal(workerRequests[1].InstallSkill.source_path, synced[0].skillSource)
+  assert.equal(workerRequests[1].SkillsV2.action, "catalog")
+  assert.equal(workerRequests[2].SkillsV2.action, "preview")
+  assert.equal(workerRequests[2].SkillsV2.mutation.actions[0].source.path, synced[0].skillSource)
+  assert.equal(workerRequests[3].SkillsV2.action, "mutate")
+  assert.equal(workerRequests[3].SkillsV2.review_receipt_id, "receipt-1")
 
   await cleanupNativeDrillCapabilities(workspace, installed)
 })

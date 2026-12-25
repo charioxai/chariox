@@ -1,11 +1,31 @@
 import path from "node:path"
 import { chmod, mkdir, rm, writeFile } from "node:fs/promises"
 
-import { LocalIpcClient } from "../../dist/ipc.js"
 import {
+  LocalIpcClient,
   installMcpServerRequest,
-  installSkillRequest,
-} from "../../dist/ipc-requests.js"
+  mutateSkillCatalogRequest,
+  previewSkillCatalogRequest,
+  skillCatalogRequest,
+  skillsV2Response,
+} from "@chariox/kernel-client"
+
+async function installDrillSkillV2(client, workspace, skillSource, fallbackName) {
+  const catalog = skillsV2Response(await client.send(skillCatalogRequest(workspace)))
+  const mutation = {
+    scope: { kind: "project", project_id: workspace },
+    expected_revision: catalog.revision,
+    actions: [{
+      action: "install",
+      source: { kind: "folder", path: skillSource },
+      collision: { action: "reject" },
+      package_id: null,
+    }],
+  }
+  const preview = skillsV2Response(await client.send(previewSkillCatalogRequest(mutation)))
+  await client.send(mutateSkillCatalogRequest(mutation, preview.review_receipt.id))
+  return preview.affected?.[0]?.name ?? fallbackName
+}
 
 export async function installNativeDrillCapabilities({
   homeClient,
@@ -38,10 +58,7 @@ export async function installNativeDrillCapabilities({
     await syncWorkerCapabilityFiles({ mcpServerPath, skillSource })
   }
   await homeClient.send(installMcpServerRequest(workspace, mcpConfig))
-  const installedSkill = unwrapVariant(
-    await homeClient.send(installSkillRequest(workspace, skillSource)),
-    "SkillInstalled",
-  ).skill
+  const installedSkillName = await installDrillSkillV2(homeClient, workspace, skillSource, skillName)
 
   if (options.standardHomeWorker && (workerClient || workerKernelUrl)) {
     const targetWorkerClient = workerClient ?? new LocalIpcClient(workerKernelUrl, {
@@ -51,12 +68,9 @@ export async function installNativeDrillCapabilities({
     })
     try {
       await targetWorkerClient.send(installMcpServerRequest(workspace, mcpConfig))
-      const workerSkill = unwrapVariant(
-        await targetWorkerClient.send(installSkillRequest(workspace, skillSource)),
-        "SkillInstalled",
-      ).skill
-      if (workerSkill?.name !== installedSkill?.name) {
-        throw new Error(`worker skill install returned ${workerSkill?.name ?? "no name"}; expected ${installedSkill?.name ?? skillName}`)
+      const workerSkillName = await installDrillSkillV2(targetWorkerClient, workspace, skillSource, skillName)
+      if (workerSkillName !== installedSkillName) {
+        throw new Error(`worker skill install returned ${workerSkillName ?? "no name"}; expected ${installedSkillName ?? skillName}`)
       }
     } finally {
       if (!workerClient) await targetWorkerClient.close().catch(() => {})
@@ -66,7 +80,7 @@ export async function installNativeDrillCapabilities({
   return {
     mcpName,
     mcpServerPath,
-    skillName: installedSkill?.name ?? skillName,
+    skillName: installedSkillName ?? skillName,
   }
 }
 
@@ -170,11 +184,4 @@ async function createNativeDrillSkill(sourceRoot, name, nativeMarker, charioxMar
     "",
   ].join("\n"))
   return skillDir
-}
-
-function unwrapVariant(response, variant) {
-  if (!response || !(variant in response)) {
-    throw new Error(`expected ${variant}, got ${JSON.stringify(response)}`)
-  }
-  return response[variant]
 }
