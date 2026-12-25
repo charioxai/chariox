@@ -42,6 +42,9 @@ type NavigationMirror = {
 const BLANK_HOLD_MS = 10_000
 // A preview rebinds a failed source within its retry backoff (at most 2 s): input waits that long and a bit more, then is refused.
 const REBIND_INPUT_MS = 5_000
+// A native mouseWheel notch animates smoothly in Chromium (~160-250 ms) after the input RPC resolves; handing over to Mirror2
+// before it settles synchronizes an intermediate scrollY and drops the remaining pixels of the notch (stripe: 1080/1096 vs 1200).
+const WHEEL_HANDOVER_SETTLE_MS = 300
 /** The Browser window's own chrome when it holds the focus (its section, or the dock's Browser button that opened it): a page
  *  it opens takes that focus, as Chrome focuses a page it loads. */
 export function browserChromeFocus(canvas:HTMLCanvasElement, includeSelectedTab=false, includeBand=false):HTMLElement|null{
@@ -66,6 +69,8 @@ export class BrowserNavigationTransition {
  // A packet during a check counts only if it is newer than the packet the check judged: its own drain is not news.
  private packetDuringCheck = false
  private retryTimer: ReturnType<typeof setTimeout> | undefined
+ private wheelHoldTimer: ReturnType<typeof setTimeout> | undefined
+ private wheelHoldUntil = 0
  private running: Promise<void> | undefined
  private warming: Promise<void> | undefined
  private closed = false
@@ -114,6 +119,7 @@ export class BrowserNavigationTransition {
   diagnostic(stage: string, error: unknown): void
   blankHoldMs?: number
   historyTimeoutMs?: number
+  wheelSettleMs?: number
   parked?(): Promise<number> // protocol 552: input the kernel holds for this observer behind a busy renderer
  }) {
   // The previous page is visible but inert until the native preview or the new mirror takes over: keep the click, never drop it.
@@ -280,6 +286,7 @@ export class BrowserNavigationTransition {
   this.markSuperseded(this.options.mirror()?.renderer.documentId)
   this.superseded.delete(documentId)
   clearTimeout(this.retryTimer);this.retryTimer=undefined
+  this.clearWheelHold()
   this.cancelBlankHold()
   this.clearPendingHistory()
   this.commitEpoch++
@@ -414,10 +421,31 @@ export class BrowserNavigationTransition {
   this.blankHold=undefined
   wake()
  }
+ private clearWheelHold():void{
+  clearTimeout(this.wheelHoldTimer);this.wheelHoldTimer=undefined;this.wheelHoldUntil=0
+ }
+ private noteWheelInput():void{
+  const settleMs=this.options.wheelSettleMs??WHEEL_HANDOVER_SETTLE_MS
+  if(settleMs<=0)return
+  this.wheelHoldUntil=Math.max(this.wheelHoldUntil,performance.now()+settleMs)
+  this.scheduleWheelHold(this.wheelHoldUntil-performance.now())
+ }
+ private scheduleWheelHold(delayMs:number):void{
+  if(this.closed)return
+  clearTimeout(this.wheelHoldTimer)
+  this.wheelHoldTimer=setTimeout(()=>{this.wheelHoldTimer=undefined;if(!this.closed&&this.active)void this.consider()},Math.max(1,Math.ceil(delayMs)))
+ }
+ private wheelSettling():boolean{
+  const left=this.wheelHoldUntil-performance.now()
+  if(left<=0){this.wheelHoldUntil=0;return false}
+  this.scheduleWheelHold(left)
+  return true
+ }
  private rebound():void{for(const wake of this.rebinding.splice(0))wake()}
  input(input:KernelBrowserInput):Promise<unknown>{
   if(!this.showing)return Promise.reject(Error('Browser navigation display unavailable'))
   this.revision++;this.touched=true;this.held.clear() // the user clicked again on the visible native page
+  if(input.kind==='scroll')this.noteWheelInput()
   // The preview stays on screen while its failed source rebinds: what the person does meanwhile waits for it (bounded), in order.
   const sent=this.display?this.display.input(input):new Promise<void>(resolve=>{
    const wake=()=>{clearTimeout(timer);resolve()}
@@ -425,7 +453,7 @@ export class BrowserNavigationTransition {
    this.rebinding.push(wake)
   }).then(()=>{if(this.closed||!this.showing||!this.display)throw Error('Browser navigation display unavailable');return this.display.input(input)})
   const pending=sent.then(reply=>{this.parked=(reply as {parked_input?:number}|null)?.parked_input??0;return reply});this.inputs.add(pending)
-  void pending.finally(()=>{this.inputs.delete(pending);void this.consider()}).catch(()=>{})
+  void pending.finally(()=>{this.inputs.delete(pending);if(input.kind==='scroll'&&this.active&&!this.closed)this.noteWheelInput();void this.consider()}).catch(()=>{})
   return pending
  }
  // A page still loading hands over once its mirrored viewport is filled; the rest streams in as normal deltas.
@@ -458,7 +486,7 @@ export class BrowserNavigationTransition {
    if(await this.parkedBarrier())return this.block('parked_input')
    const mirror=this.options.mirror();if(!mirror||!await mirror.renderer.readyForHandover?.(this.progressive)){
     // Overlap an input drain with the renderer wait.
-    if(this.touched&&mirror&&mirror.renderer.documentId===doc&&!this.inputs.size&&!this.parked&&this.revision===revision&&(this.early?.serial!==serial||this.early.revision!==revision)){
+    if(this.touched&&mirror&&mirror.renderer.documentId===doc&&!this.inputs.size&&!this.parked&&this.wheelHoldUntil<=performance.now()&&this.revision===revision&&(this.early?.serial!==serial||this.early.revision!==revision)){
      const packet=mirror.synchronize();packet.catch(()=>{});this.early={serial,revision,packet}
     }
     return this.block('renderer_first')
@@ -466,6 +494,7 @@ export class BrowserNavigationTransition {
    await Promise.allSettled([...this.inputs])
    if(await this.parkedBarrier())return this.block('parked_input')
    if(this.pointerDown||browserCanvasInputState(this.options.canvas).composing)return this.block('typing')
+   if(this.wheelSettling())return this.block('scrolling')
    const early=this.early;this.early=undefined
    // The viewport can paint before the next credit rejects an oversized subtree.
    // Confirm recovery before hiding video when the snapshot is still partial; a complete
@@ -481,6 +510,7 @@ export class BrowserNavigationTransition {
    if(this.showing&&this.presented?.documentId===doc&&!this.mirrorViewport(fresh)&&(this.presented.viewport.width!==fresh.css_width||this.presented.viewport.height!==fresh.css_height))return this.block('geometry')
    if(!await mirror.renderer.readyForHandover?.(this.progressive))return this.block('renderer_second')
    if(this.closed||this.serial!==serial||this.revision!==revision||this.inputs.size||this.parked||this.pointerDown)return this.block('input_during_proof')
+   if(this.wheelSettling())return this.block('scrolling')
    const focus=browserCanvasInputState(this.options.canvas)
    if(focus.composing)return this.block('typing')
    // W0-T2: focus on the Browser window's own chrome (where Enter in its address leaves it) is the page's, as in Chrome, and so is
@@ -526,7 +556,7 @@ export class BrowserNavigationTransition {
   })
  }
  async close():Promise<void>{
-  if(this.closed)return;this.closed=true;this.parkRequest=undefined;this.rebound();this.serial++;this.documentId=undefined;this.showingHistory=false;this.historyPaintPending=undefined;this.clearPendingHistory();clearTimeout(this.retryTimer);this.retryTimer=undefined
+  if(this.closed)return;this.closed=true;this.parkRequest=undefined;this.rebound();this.serial++;this.documentId=undefined;this.showingHistory=false;this.historyPaintPending=undefined;this.clearPendingHistory();clearTimeout(this.retryTimer);this.retryTimer=undefined;this.clearWheelHold()
   if(this.nativeRetry){clearTimeout(this.nativeRetry.timer);this.nativeRetry.resolve();this.nativeRetry=undefined}
   this.cancelBlankHold()
   const doc=this.options.canvas.ownerDocument

@@ -173,6 +173,7 @@ export function startBrowserPage(options: {
   displayReadyProbeMs?: number
 }, adapters: {mirror2?:typeof attachBrowserMirror2;display:(...args:Parameters<typeof attachBrowserDisplay>)=>Promise<Display>;preloadDisplay?:(document:Document)=>void} = {mirror2:attachBrowserMirror2,display:attachOptionalDisplay,preloadDisplay:preloadOptionalDisplay}) {
   let active=true, mirror2: Mirror2|undefined, display: NavigationDisplay|undefined, endedDisplay: NavigationDisplay|undefined
+  let displayWheelHoldUntil=0
   let resumedFrame:Promise<boolean|void>|undefined
   let resumedNext:Promise<boolean|void>|undefined
   let retiringMirror:Promise<void>|undefined
@@ -530,15 +531,22 @@ export function startBrowserPage(options: {
         bgPromoting = true
         void (async () => {
           try {
-            if (own?.renderer.readyForHandover && own.renderer.handover) {
+            const waitedWheel = displayWheelHoldUntil > 0
+            while (active && current && bgMode && (displayInputs.size || displayWheelHoldUntil > performance.now())) {
+              if (displayInputs.size) await Promise.allSettled([...displayInputs])
+              const left = displayWheelHoldUntil - performance.now()
+              if (left > 0) await new Promise<void>(resolve => setTimeout(resolve, Math.ceil(left)))
+            }
+            if (!active || !current || !bgMode || !own) return
+            if (browserCanvasInputState(options.canvas).composing) return // the next packet asks again
+            const promotedPacket = waitedWheel || displayWheelHoldUntil > 0 ? await own.synchronize() : (pendingBgPacket ?? packet)
+            displayWheelHoldUntil = 0
+            if (!active || !current || !bgMode || !own) return
+            if (own.renderer.readyForHandover && own.renderer.handover) {
               const ready = await own.renderer.readyForHandover(true)
               if (!ready || !active || !current || !bgMode) return
               own.renderer.handover()
             }
-            if (displayInputs.size) await Promise.allSettled([...displayInputs])
-            if (!active || !current || !bgMode || !own) return
-            if (browserCanvasInputState(options.canvas).composing) return // the next packet asks again
-            const promotedPacket = pendingBgPacket ?? packet
             bgMode = false
             flushDeferredHeld()
             stopBgProbe = () => {}
@@ -1076,6 +1084,7 @@ export function startBrowserPage(options: {
     const area=transition?.showing?undefined:display,page=videoDocument()
     const target=transition?.showing?transition:display!
     const pending=target.input(value)
+    if(value.kind==='scroll'&&target===display)displayWheelHoldUntil=Math.max(displayWheelHoldUntil,performance.now()+300)
     displayInputs.add(pending)
     void pending.then(()=>{
       if(active&&sizeRecovery==='waiting'&&target===display&&value.kind==='click'){
@@ -1087,7 +1096,7 @@ export function startBrowserPage(options: {
       if(!active||options.inputAllowed?.()===false)return
       if(!again&&area&&isRetiredDisplayReference(error)){keepRefused(area,{value,page,spot:spotOf(value,area.viewport)});return}
       inputLost(browserInputRefused(browserFailureReason(error)),typedInput(value),value.kind!=="scroll")
-    }).finally(()=>displayInputs.delete(pending))
+    }).finally(()=>{displayInputs.delete(pending);if(active&&value.kind==='scroll'&&target===display)displayWheelHoldUntil=Math.max(displayWheelHoldUntil,performance.now()+300)})
   }
   // The kernel no longer takes input on this video; it says so before the input has any effect. A picture of the next page
   // may be on its way, and then the refusal is right. A video that still shows the page the person pressed on a moment
