@@ -200,7 +200,7 @@ for(const stage of ['resolve','resolve-tab-retired','layout','layout-error','cur
   if(stage==='layout'||stage==='current-layout-error'){
    current=true;layoutReads=0;marks.length=0;
    const realHost=Object.assign(Object.create(KernelBrowserHost.prototype),{
-    generation:1,h264:true,activeTarget:'target',mediaPausedTargets:new Map(),tabUnwatchedAt:new Map(),frozenTargets:new Map(),start:async()=>{},protection:{unknown:false,values:[]},tabs:new Map([['t',tab]]),displays:new Map(),
+    generation:1,h264:true,activeTarget:'target',pausedMedia:new Map(),mediaPausedTargets:new Map(),tabUnwatchedAt:new Map(),frozenTargets:new Map(),start:async()=>{},protection:{unknown:false,values:[]},tabs:new Map([['t',tab]]),displays:new Map(),
     displayTarget:async()=>tab,nativeComputer:{held:new Set()},recovery:{enabled:false},stateSignal:{notify(){}},
     chromium:{display:{},desktop:{binding:()=>({})},scale:1,browserPid:42},
     chromeWindows:{current:()=>({tabbed:window}),inWindowOverNow:async()=>false},
