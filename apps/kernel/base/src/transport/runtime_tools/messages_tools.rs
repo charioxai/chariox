@@ -48,7 +48,7 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: MESSAGES_SEND.into(),
-            description: "Text an E.164 phone number or an existing thread_id. The person sees the recipient and exact text on a Send/Cancel card and nothing goes out before Send, unless the person lets agents text, or /sudo or an auto_reply rule covers it (then it sends at once). Returns approval_requested with the card_id while it waits; your inbox gets sms_send_answered when they answer.".into(),
+            description: "Text an E.164 phone number or an existing thread_id. Sends at once when agents may text (default unlocked), under /sudo, or an auto_reply rule. Otherwise returns approval_requested with card_id and sends sms_send_answered to your inbox; only mention a Send/Cancel card if approval_requested is returned.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["to", "body"],
@@ -141,4 +141,33 @@ pub fn messages_tool_specs() -> Vec<RuntimeToolSpec> {
             }),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finnish_spoken_send_descriptions_match_unlocked_default() {
+        let send_spec = messages_tool_specs()
+            .into_iter()
+            .find(|spec| spec.name == MESSAGES_SEND)
+            .expect("messages.send spec");
+        assert!(
+            !send_spec
+                .description
+                .contains("nothing goes out before Send"),
+            "stale Send/Cancel wording makes models claim a card when SMS sends immediately: {}",
+            send_spec.description
+        );
+        assert!(
+            send_spec.description.contains("approval_requested"),
+            "description must explain when a confirmation card actually applies"
+        );
+        let instructions = include_str!("../../provider/assistant_runtime_instructions.md");
+        assert!(
+            !instructions.contains("so the person confirms with a single Send/Cancel card"),
+            "stale mail_send wording makes Assistant tell the person to tap a Send/Cancel card when Mail sends immediately"
+        );
+    }
 }

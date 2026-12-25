@@ -460,6 +460,21 @@ fn catalog_pins_expected_targets_and_public_domain_voices() {
     );
 }
 
+#[test]
+fn finnish_spoken_local_catalog_resolves_fi_harri() {
+    let catalog = VoiceCatalog::pinned();
+    let fi = catalog.resolve_voice(None, Some("fi"));
+    assert_eq!(fi.id, "fi_FI-harri-medium");
+    assert_eq!(fi.language, "fi");
+    assert_eq!(fi.sample_rate_hz, 22_050);
+    assert_eq!(
+        catalog
+            .resolve_voice(Some("fi_FI-harri-medium"), Some("en"))
+            .id,
+        "fi_FI-harri-medium"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // 3. Download & safe tar extraction tests
 // ---------------------------------------------------------------------------
