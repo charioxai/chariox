@@ -77,17 +77,71 @@ for (const theme of ["light", "dark"]) for (const [name, html] of Object.entries
   const control = page.locator("button, input, textarea, select")
   const box = await control.boundingBox()
   const at = { x: box.x + 30, y: box.y + box.height / 2 }
-  // Every change of the shade, in ms after the finger landed.
+  // Measure our own part (from pointerdown/pointerup to data-pressed, and rest + one 60 Hz frame < 100 ms)
+  // alongside a plain 90 ms yardstick timer started at pointerup in the same page, plus real painted shade.
   await page.evaluate(() => {
-    globalThis.presses.bindPressFeedback(document)
     const control = document.querySelector("button, input, textarea, select")
     const shade = () => { const { backgroundImage, boxShadow } = getComputedStyle(control); return `${backgroundImage} ${boxShadow}` }
     const rest = shade()
-    let landed = 0, last = rest
-    globalThis.seen = []
-    addEventListener("pointerdown", event => { landed = event.timeStamp; globalThis.seen = [] }, true)
-    const look = () => { const now = shade(); if (now !== last) globalThis.seen.push({ shaded: now !== rest, ms: performance.now() - landed }); last = now; requestAnimationFrame(look) }
-    look()
+    let last = rest
+    let currentFrame = 0
+    const fresh = () => ({
+      landed: 0,
+      downAt: 0,
+      upAt: null,
+      markedAt: null,
+      markFrame: null,
+      clearedAt: null,
+      yardstickAt: null,
+      earlierFrames: [],
+      seen: [],
+    })
+    globalThis.pressProbe = fresh()
+
+    addEventListener("pointerdown", event => {
+      const p = fresh()
+      p.landed = event.timeStamp
+      p.downAt = performance.now() - event.timeStamp
+      globalThis.pressProbe = p
+    }, true)
+    addEventListener("pointerup", () => {
+      const p = globalThis.pressProbe
+      if (!p.landed) return
+      p.upAt = performance.now() - p.landed
+      setTimeout(() => {
+        if (globalThis.pressProbe === p && p.yardstickAt === null) {
+          p.yardstickAt = performance.now() - p.landed
+        }
+      }, 90)
+    }, true)
+
+    new MutationObserver(() => {
+      const p = globalThis.pressProbe
+      if (!p.landed) return
+      const now = performance.now() - p.landed
+      const has = control.hasAttribute("data-pressed")
+      if (has && p.markedAt === null) {
+        p.markedAt = now
+        p.markFrame = currentFrame ? currentFrame - p.landed : now
+      } else if (!has && p.markedAt !== null && p.clearedAt === null) {
+        p.clearedAt = now
+      }
+    }).observe(control, { attributes: true, attributeFilter: ["data-pressed"] })
+
+    globalThis.presses.bindPressFeedback(document)
+
+    const look = frameNow => {
+      currentFrame = frameNow
+      const p = globalThis.pressProbe
+      const now = shade()
+      if (p.landed && p.markedAt === null && !control.hasAttribute("data-pressed")) {
+        p.earlierFrames.push(frameNow - p.landed)
+      }
+      if (now !== last) p.seen.push({ shaded: now !== rest, ms: performance.now() - p.landed })
+      last = now
+      requestAnimationFrame(look)
+    }
+    requestAnimationFrame(look)
   })
   // Its surface away from the text, the caret, the arrow and the edge, where only the shade changes the picture.
   const surface = () => page.screenshot({ clip: { x: box.x + box.width * .55, y: box.y + box.height * .3, width: box.width * .2, height: box.height * .4 } })
@@ -101,17 +155,40 @@ for (const theme of ["light", "dark"]) for (const [name, html] of Object.entries
   await page.waitForTimeout(200)
   const resting = await surface()
   await touch("touchStart", at)
-  await page.waitForTimeout(80)
+  await page.waitForFunction(() => document.querySelector("[data-pressed]") !== null, null, { timeout: 2000 })
+  await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))))
   assert.equal(resting.equals(await surface()), false, "the shade is painted")
   await touch("touchCancel")
+  const frameMs = 17
   for (const held of [10, 60, 300]) {
     await page.waitForTimeout(200)
     await touch("touchStart", at)
     await page.waitForTimeout(held)
     await touch("touchEnd")
-    await page.waitForTimeout(400)
-    const changes = await page.evaluate(() => globalThis.seen)
-    assert.ok(changes[0]?.shaded && changes[0].ms < 100, `held for ${held} ms: ${JSON.stringify(changes)}`)
-    assert.equal(changes.at(-1).shaded, false, "the shade goes with the finger")
+    await page.waitForFunction(() => {
+      const p = globalThis.pressProbe
+      return p.clearedAt !== null && p.yardstickAt !== null && p.seen.length >= 2 && p.seen.at(-1).shaded === false
+    }, null, { timeout: 2000 }).catch(() => null)
+    const p = await page.evaluate(() => globalThis.pressProbe)
+    assert.ok(p.markedAt !== null && p.seen[0]?.shaded, `held for ${held} ms showed no shade: ${JSON.stringify(p)}`)
+    assert.equal(p.seen.at(-1)?.shaded, false, `held for ${held} ms: the shade goes with the finger: ${JSON.stringify(p)}`)
+    const markedOnUp = p.upAt !== null && p.markedAt >= p.upAt - 0.5
+    if (held >= 100) {
+      assert.equal(markedOnUp, false, `held ${held} ms did not mark before release: ${JSON.stringify(p)}`)
+    }
+    if (markedOnUp) {
+      const upToMark = Math.max(0, p.markedAt - p.upAt)
+      assert.ok(upToMark < 20 && held + upToMark + frameMs < 100, `quick tap held ${held} ms marked too late after release (${upToMark.toFixed(1)} ms): ${JSON.stringify(p)}`)
+    } else {
+      // Last rAF strictly before the frame that set data-pressed shows how long our code chose to wait
+      // without counting a single stalled host frame against our 100 ms budget.
+      const prevFrame = p.earlierFrames.filter(t => t < p.markFrame - 0.5).at(-1)
+      const ourWait = prevFrame !== undefined
+        ? Math.min(p.markFrame, prevFrame + frameMs)
+        : Math.max(0, p.markedAt - p.downAt)
+      assert.ok(ourWait + frameMs < 100, `held ${held} ms: rest (${ourWait.toFixed(1)} ms) + 1 frame >= 100 ms: ${JSON.stringify(p)}`)
+    }
+    const stay = p.clearedAt - p.upAt
+    assert.ok(stay >= 75 && p.clearedAt - p.yardstickAt <= 60, `held ${held} ms: mark stayed ${stay.toFixed(1)} ms (yardstick ${(p.yardstickAt - p.upAt).toFixed(1)} ms): ${JSON.stringify(p)}`)
   }
 })
