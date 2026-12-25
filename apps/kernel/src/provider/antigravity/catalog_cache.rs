@@ -59,6 +59,7 @@ struct DiskCatalogEntry {
 #[derive(Clone)]
 struct MemoryCatalogEntry {
     fetched_at: Instant,
+    initial_age: Duration,
     expires_at: Instant,
     fingerprint: AntigravityCatalogFingerprint,
     catalog: OpenCodeProviderCatalog,
@@ -101,9 +102,10 @@ fn memory_entry_fresh(
     fingerprint: &AntigravityCatalogFingerprint,
     max_age: Option<Duration>,
 ) -> bool {
+    let age = entry.fetched_at.elapsed().saturating_add(entry.initial_age);
     entry.fingerprint == *fingerprint
         && Instant::now() < entry.expires_at
-        && max_age.is_none_or(|limit| entry.fetched_at.elapsed() < limit)
+        && max_age.is_none_or(|limit| age < limit)
 }
 
 fn disk_entry_within_max_age(
@@ -366,7 +368,8 @@ where
                     state.catalog.insert(
                         mem_key,
                         MemoryCatalogEntry {
-                            fetched_at: now.checked_sub(elapsed).unwrap_or(now),
+                            fetched_at: now,
+                            initial_age: elapsed,
                             expires_at: now + remaining,
                             fingerprint,
                             catalog: disk_entry.catalog.clone(),
@@ -408,6 +411,7 @@ where
                 mem_key,
                 MemoryCatalogEntry {
                     fetched_at: now,
+                    initial_age: Duration::ZERO,
                     expires_at: now + ANTIGRAVITY_CATALOG_CACHE_TTL,
                     fingerprint,
                     catalog: catalog.clone(),

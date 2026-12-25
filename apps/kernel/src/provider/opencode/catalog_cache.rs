@@ -66,6 +66,7 @@ struct DiskCatalogEntry {
 #[derive(Clone)]
 struct MemoryCatalogEntry {
     fetched_at: Instant,
+    initial_age: Duration,
     #[cfg(test)]
     aged_by: Duration,
     expires_at: Instant,
@@ -144,10 +145,9 @@ fn memory_entry_fresh(
     fingerprint: &OpenCodeAccountFingerprint,
     max_age: Option<Duration>,
 ) -> bool {
+    let age = entry.fetched_at.elapsed().saturating_add(entry.initial_age);
     #[cfg(test)]
-    let age = entry.fetched_at.elapsed().saturating_add(entry.aged_by);
-    #[cfg(not(test))]
-    let age = entry.fetched_at.elapsed();
+    let age = age.saturating_add(entry.aged_by);
     let unexpired = {
         #[cfg(test)]
         {
@@ -518,7 +518,8 @@ where
                     state.catalog.insert(
                         mem_key,
                         MemoryCatalogEntry {
-                            fetched_at: now.checked_sub(elapsed).unwrap_or(now),
+                            fetched_at: now,
+                            initial_age: elapsed,
                             #[cfg(test)]
                             aged_by: Duration::ZERO,
                             expires_at: now + remaining,
@@ -562,6 +563,7 @@ where
                 mem_key,
                 MemoryCatalogEntry {
                     fetched_at: now,
+                    initial_age: Duration::ZERO,
                     #[cfg(test)]
                     aged_by: Duration::ZERO,
                     expires_at: now + OPENCODE_CATALOG_CACHE_TTL,
@@ -1132,5 +1134,79 @@ mod tests {
             2,
             "concurrent picker refreshes past 5m must share exactly one renewal"
         );
+    }
+
+    #[test]
+    fn disk_hydrated_old_catalog_preserves_age_for_picker_max_age() {
+        crate::test_support::isolated_env_test!();
+        let root = crate::test_support::TestTempDir::new("opencode-disk-initial-age");
+        let state_root = root.path().join("state");
+        let bin = root.path().join("opencode");
+        std::fs::write(&bin, "#!/bin/sh\necho opencode v2.6.7\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&bin, perms).unwrap();
+        }
+        std::env::set_var("CHARIOX_OPENCODE_BIN", &bin);
+
+        let env = BTreeMap::new();
+        let seeded = load_or_fetch_opencode_catalog_with_max_age(
+            &state_root,
+            "owner-disk-age",
+            "default",
+            &env,
+            None,
+            || Ok(sample_catalog("model-disk")),
+        )
+        .unwrap();
+        assert!(seeded.all[0].models.contains_key("model-disk"));
+
+        // Backdate the on-disk entry by 6 hours and drop memory so the next silent
+        // load hydrates from disk (recording `initial_age: ~6h` without clamping).
+        let disk_path = catalog_disk_path(&state_root, "owner-disk-age", "default");
+        let mut disk_entry: DiskCatalogEntry =
+            serde_json::from_slice(&std::fs::read(&disk_path).unwrap()).unwrap();
+        disk_entry.cached_at_unix_ms =
+            crate::session::unix_epoch_ms().saturating_sub(6 * 3600 * 1000);
+        std::fs::write(&disk_path, serde_json::to_vec(&disk_entry).unwrap()).unwrap();
+        {
+            let mut state = lock_cache();
+            state.catalog.clear();
+        }
+
+        // Silent hydration (max_age = None) serves the 6h-old disk copy with 0 fetches.
+        let hydrated = load_or_fetch_opencode_catalog_with_max_age(
+            &state_root,
+            "owner-disk-age",
+            "default",
+            &env,
+            None,
+            || panic!("silent hydration of 6h-old disk entry must not refetch"),
+        )
+        .unwrap();
+        assert!(hydrated.all[0].models.contains_key("model-disk"));
+
+        // Model-picker read (max_age = 5m) sees initial_age (~6h) >= 5m and refreshes.
+        let mut refreshed = false;
+        let picker = load_or_fetch_opencode_catalog_with_max_age(
+            &state_root,
+            "owner-disk-age",
+            "default",
+            &env,
+            Some(Duration::from_secs(300)),
+            || {
+                refreshed = true;
+                Ok(sample_catalog("model-picker-fresh"))
+            },
+        )
+        .unwrap();
+        assert!(
+            refreshed,
+            "6h-old disk-hydrated entry must refresh under 5m picker max_age"
+        );
+        assert!(picker.all[0].models.contains_key("model-picker-fresh"));
     }
 }

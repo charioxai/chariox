@@ -82,6 +82,7 @@ pub(crate) async fn execute_get_provider_catalog_request(
             unreachable!("only a caller holding a catalog may be answered while revalidating")
         }
     };
+    let catalog = super::client_catalog_revisions::usable_providers_only(catalog);
     // Opening the model choice lets machine login discovery run if due.
     account_profiles.request_discovery(false);
     Ok(LocalDaemonResponse::ProviderCatalog { catalog })
@@ -1370,5 +1371,63 @@ sys.exit(0)
                 .any(|m| m == "model-v4"),
             "case (c): new provider program version must return updated model-v4"
         );
+    }
+
+    #[tokio::test]
+    async fn get_provider_catalog_trims_unconnected_models_dev_providers() {
+        let dir = crate::test_support::TestTempDir::new("row2336-trim-picker-catalog");
+        let registry = crate::account_profile::ProviderAccountProfileRegistry::open(
+            dir.path().join("profiles.json"),
+        )
+        .unwrap();
+        let config = DaemonConfigProjectionStore::new(crate::config::DaemonConfig::for_tests());
+        let projection = ProviderCatalogProjectionStore::default();
+        let owner = "owner-trim";
+        let request = crate::local::GetProviderCatalogRequest::default();
+        let cache_key = provider_catalog_cache_key(owner, &request);
+        let revision = provider_catalog_revision(&registry, &request);
+        let catalog = crate::provider::OpenCodeProviderCatalog {
+            all: vec![
+                crate::provider::OpenCodeProviderInfo {
+                    id: "opencode".to_string(),
+                    name: "OpenCode".to_string(),
+                    remote_machine_aliases: Vec::new(),
+                    models: BTreeMap::new(),
+                },
+                crate::provider::OpenCodeProviderInfo {
+                    id: "unconnected-models-dev-vendor".to_string(),
+                    name: "Unconnected Vendor".to_string(),
+                    remote_machine_aliases: Vec::new(),
+                    models: BTreeMap::new(),
+                },
+            ],
+            default: BTreeMap::from([
+                ("opencode".to_string(), "big-pickle".to_string()),
+                (
+                    "unconnected-models-dev-vendor".to_string(),
+                    "big-model".to_string(),
+                ),
+            ]),
+            connected: vec!["opencode".to_string()],
+        };
+        projection.update_scoped_for_revision_if_generation(
+            &cache_key,
+            catalog,
+            projection.invalidation_generation(),
+            Some(revision),
+        );
+
+        let response =
+            execute_get_provider_catalog_request(&projection, &config, &registry, owner, request)
+                .await
+                .unwrap();
+        let LocalDaemonResponse::ProviderCatalog { catalog } = response else {
+            panic!("ProviderCatalog expected");
+        };
+        let ids: Vec<&str> = catalog.all.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, vec!["opencode"]);
+        assert!(!catalog
+            .default
+            .contains_key("unconnected-models-dev-vendor"));
     }
 }

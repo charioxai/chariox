@@ -902,7 +902,7 @@ const NewRoomSheet = memo(function NewRoomSheet(props: Extract<PhoneModelSheetPr
     if (!kernel) return
     const scope = provider && account && selection.picks.account ? { provider, account } : undefined
     navigator.warmLaunch?.(kernel, scope, undefined, { refresh: true })
-  }, [navigator, kernel])
+  }, [navigator, kernel, provider, account, selection.picks.account])
   const modelRow = form.rows.find(row => row.key === "model")!
   const variantRow = form.rows.find(row => row.key === "variant")!
   const modeRow = form.rows.find(row => row.key === "mode")!

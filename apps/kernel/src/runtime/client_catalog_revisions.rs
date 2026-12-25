@@ -139,7 +139,9 @@ fn is_backend_provider(id: &str) -> bool {
 /// machine, or a backend's own. OpenCode lists every other models.dev provider
 /// too, which made the snapshot megabytes (235 providers and 9,173 models:
 /// 3.2 MB per Room list open over the relay).
-fn usable_providers_only(mut catalog: OpenCodeProviderCatalog) -> OpenCodeProviderCatalog {
+pub(super) fn usable_providers_only(
+    mut catalog: OpenCodeProviderCatalog,
+) -> OpenCodeProviderCatalog {
     let usable = |provider: &crate::provider::OpenCodeProviderInfo| {
         catalog.connected.contains(&provider.id)
             || !provider.remote_machine_aliases.is_empty()

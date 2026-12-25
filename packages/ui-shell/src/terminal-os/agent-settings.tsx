@@ -236,8 +236,9 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
       leaving.current = setTimeout(() => { leaving.current = null; setOpen(null) }, 120)
     },
     toggle: (field: AgentMenuField, anchor: HTMLElement, unifiedModel = false) => {
+      const opening = !(open?.field === field && open.anchor === anchor)
       setOpen(previous => previous?.field === field && previous.anchor === anchor ? null : { field, anchor, focus: true, ...(unifiedModel ? { unifiedModel: true } : {}) })
-      warm(field)
+      if (opening) warm(field)
     } }
 }
 export type AgentSettings = ReturnType<typeof useAgentSettings>
