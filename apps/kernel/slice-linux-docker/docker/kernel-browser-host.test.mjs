@@ -7329,3 +7329,88 @@ test("Row 1764: over the machine's own line a sound request can be cancelled, a 
   input.end();
   await running;
 }));
+
+test("Row 2285: cold start loads only the front saved tab; background saved tabs keep url/title and load on show_tab, mirror_subscribe, or agent snapshot", () => using(async ({ host, sent, pages }, root) => {
+  const frontId = "host-tab-front-cold";
+  const videoId = "host-tab-video-cold";
+  const agentId = "host-tab-agent-cold";
+  const mirrorId = "host-tab-mirror-cold";
+  const closeId = "host-tab-close-cold";
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 2,
+    active_tab_id: frontId,
+    tabs: [
+      { tab_id: frontId, url: "https://front.example/page", title: "Front Page" },
+      { tab_id: videoId, url: "https://video.example/watch?v=1", title: "Big Film" },
+      { tab_id: agentId, url: "https://docs.example/ref", title: "Docs Ref" },
+      { tab_id: mirrorId, url: "https://news.example/home", title: "News Home" },
+      { tab_id: closeId, url: "https://unused.example/never", title: "Never Opened" },
+    ],
+  }));
+
+  await host.start();
+  const state = await host.request({ op: "state" });
+  const navUrls = () => sent.filter(m => m.method === "Page.navigate").map(m => m.params.url);
+
+  // 1. Cold start navigates ONLY the front tab; all background saved tabs stay inert at about:blank.
+  assert.deepEqual(navUrls(), ["https://front.example/page"], "only the front restored tab loads at cold start");
+  assert.equal(state.tabs.find(t => t.tab_id === videoId)?.url, "https://video.example/watch?v=1");
+  assert.equal(state.tabs.find(t => t.tab_id === videoId)?.title, "Big Film");
+  assert.equal(state.tabs.find(t => t.tab_id === agentId)?.url, "https://docs.example/ref");
+  assert.equal(state.tabs.find(t => t.tab_id === agentId)?.title, "Docs Ref");
+  // Underlying Chrome pages for background tabs are still about:blank.
+  assert.equal(pages.get(host.tabs.get(videoId).target_id)?.url, "about:blank");
+  assert.equal(pages.get(host.tabs.get(agentId).target_id)?.url, "about:blank");
+  // tabs.json still retains all saved URLs and titles before any background tab is visited.
+  const savedAfterStart = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+  assert.equal(savedAfterStart.tabs.find(t => t.tab_id === videoId)?.url, "https://video.example/watch?v=1");
+  assert.equal(savedAfterStart.tabs.find(t => t.tab_id === videoId)?.title, "Big Film");
+
+  // 2. Closing a hidden restored tab never loads its URL.
+  await host.request({ op: "close", tab_id: closeId, generation: state.generation });
+  assert.equal(navUrls().includes("https://unused.example/never"), false, "closing an unvisited restored tab must not load it");
+
+  // 3. Person switches to the video tab via show_tab -> it loads immediately; agentId and mirrorId stay unloaded.
+  await host.request({ op: "show_tab", tab_id: videoId, generation: state.generation });
+  assert.equal(navUrls().includes("https://video.example/watch?v=1"), true, "show_tab loads the restored video tab");
+  assert.equal(pages.get(host.tabs.get(agentId).target_id)?.url, "about:blank", "unvisited sibling tab stays unloaded");
+
+  // 4. Agent reads agentId directly via snapshot -> host resumes and loads it with committed document_id without an extra step.
+  const snapTargetId = host.tabs.get(agentId).target_id;
+  const blankDocId = host.tabs.get(agentId).document_id;
+  let seenBinding = null;
+  const origNav = host.browser.navigate.bind(host.browser);
+  host.browser.navigate = async (...args) => {
+    const res = await origNav(...args);
+    const nextDoc = `${blankDocId}-loaded`;
+    pages.get(snapTargetId).document_id = nextDoc;
+    return { ...res, document_id: nextDoc };
+  };
+  const origSnap = host.browser.snapshot.bind(host.browser);
+  host.browser.snapshot = async binding => { seenBinding = binding; return origSnap(binding); };
+  await host.request({ op: "snapshot", tab_id: agentId, generation: state.generation, _agent_input: true });
+  assert.equal(pages.get(snapTargetId)?.url, "https://docs.example/ref", "agent snapshot loads a lazily restored tab automatically");
+  assert.equal(seenBinding?.document_id, `${blankDocId}-loaded`, "agent snapshot binds to the newly loaded document_id, not about:blank");
+  assert.equal(pages.get(host.tabs.get(mirrorId).target_id)?.url, "about:blank", "other hidden tab stays unloaded");
+
+  // 5. Background prewarm mirror_subscribe on a non-foreground deferred tab MUST NOT wake or load it;
+  //    once it becomes the foreground tab, mirror_subscribe resumes it with _await_navigation: true.
+  let seenMirrorCmd = null;
+  const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  process.env.CHARIOX_KERNEL_BROWSER_MIRROR = "1";
+  const origSub = host.mirror.subscribe.bind(host.mirror);
+  host.mirror.subscribe = async cmd => { seenMirrorCmd = cmd; return { subscription_id: "m-sub-1", generation: state.generation }; };
+  try {
+    await host.request({ op: "mirror_subscribe", tab_id: mirrorId, generation: state.generation, wire: 2, device_scale_factor: 1 });
+    assert.equal(navUrls().includes("https://news.example/home"), false, "background prewarm mirror_subscribe must not wake a deferred restored tab");
+    assert.equal(seenMirrorCmd?._await_navigation, undefined);
+    host.activeTarget = host.tabs.get(mirrorId).target_id;
+    await host.request({ op: "mirror_subscribe", tab_id: mirrorId, generation: state.generation, wire: 2, device_scale_factor: 1 });
+  } finally {
+    host.mirror.subscribe = origSub;
+    if (prevMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+    else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirror;
+  }
+  assert.equal(navUrls().includes("https://news.example/home"), true, "foreground mirror_subscribe loads a lazily restored tab");
+  assert.equal(seenMirrorCmd?._await_navigation, true, "foreground mirror_subscribe sets _await_navigation when resuming a lazy tab");
+}));
