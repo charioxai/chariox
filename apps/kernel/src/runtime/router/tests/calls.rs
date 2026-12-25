@@ -1012,7 +1012,7 @@ fn row_2352_the_display_programs_own_picture_knows_the_caller_and_its_buttons_do
     let display_program = bind(crate::calls::kiosk_screen::KIOSK_SCREEN_SOCKET);
     let harness = LocalRouterTestHarness::new();
     let state = harness.runtime_state();
-    let (_, bridge) = state.calls().test_parts();
+    let (modem, bridge) = state.calls().test_parts();
     signal(&harness, ModemSignal::Modems);
     let follower = state.clone();
     let _following =
@@ -1038,6 +1038,11 @@ fn row_2352_the_display_programs_own_picture_knows_the_caller_and_its_buttons_do
             )
             .unwrap();
     };
+
+    // It may still remember a call of the kernel that ran before this one.
+    told("that there is no call", &|calls| {
+        calls.as_array().unwrap().is_empty()
+    });
 
     let book = state.hold_test_contacts();
     let (modem_call, _, card) = ring(&harness, ANNA);
@@ -1081,6 +1086,11 @@ fn row_2352_the_display_programs_own_picture_knows_the_caller_and_its_buttons_do
         bridge.is_bridged(answered[0]["modem_call"].as_str().unwrap()),
         "the call has its sound"
     );
+    // The modem fails: the call goes on, and the same word brings the button back.
+    modem.set_hangup_error_count("0", answered[0]["modem_call"].as_str().unwrap(), 10);
+    press(serde_json::json!({ "hang_up": again }));
+    assert_eq!(told("the button back", &|_| true), answered);
+    modem.set_hangup_error_count("0", answered[0]["modem_call"].as_str().unwrap(), 0);
     press(serde_json::json!({ "hang_up": again }));
     told("no call", &|calls| calls.as_array().unwrap().is_empty());
     assert_eq!(ended_calls(&harness, CallEndReason::HungUp).len(), 1);

@@ -61,14 +61,20 @@ class OwnPicture:
         self._box = None
         self._shown = None
         self._labels = {}
+        self._buttons = {}
+        # A press waits for the kernel's next word.
+        self._pressed_last = False
         self._tick = None
+
+    @property
+    def rings(self):
+        return bool(self._shown) and self._shown[0] == "ringing"
 
     def show(self, *, ringing, call, dark):
         """`call` is the kernel's word on the call (docs/DEVICE_SERVICE_V1.md, section 7), or None before it came."""
         # Nobody may see a ringing call that they can neither take nor refuse: until the kernel has said that a card waits for
         # the person, the clock stands. Once shown, the call stays while the kernel does what was chosen.
-        was, of = self._shown[:2] if self._shown else ("", None)
-        if ringing and call and (call["card"] or (was == "ringing" and of["id"] == call["id"])):
+        if ringing and call and (call["card"] or (self.rings and self._shown[1]["id"] == call["id"])):
             screen = "ringing"
         elif not ringing and call and call["answered_at_ms"]:
             screen = "answered"
@@ -78,6 +84,12 @@ class OwnPicture:
         if (screen, call, dark, size) != self._shown:
             self._shown = (screen, call, dark, size)
             self._draw(screen, call, "dark" if dark else "light", size)
+        elif self._pressed_last:
+            # The kernel has nothing new to say about the call: the choice did not go through.
+            for action, button in self._buttons.items():
+                button.set_sensitive(self._ready(action, call))
+            self._labels["status"].set_text(self._status(call))
+        self._pressed_last = False
         if self._tick is None:
             self._tick = self._GLib.timeout_add(1000, self._write_time)
 
@@ -91,11 +103,22 @@ class OwnPicture:
             self._box = None
         self._shown = None
         self._labels = {}
+        self._buttons = {}
+        self._pressed_last = False
+
+    @staticmethod
+    def _status(call):
+        return call_time(call["answered_at_ms"], time.time()) if call["answered_at_ms"] else call["card"] or "Incoming call"
+
+    @staticmethod
+    def _ready(action, call):
+        return action == "hang_up" or call["card"] is not None
 
     def _draw(self, screen, call, base, size):
         Gtk = self._Gtk
         before, self._box = self._box, Gtk.Fixed()
         self._labels = {}
+        self._buttons = {}
         parts = self._look[screen]
         for surface, height in (("ground", size[1]), ("bar", round(self._status_height * self._scale))):
             paper = Gtk.Box()
@@ -109,7 +132,7 @@ class OwnPicture:
             "clock": time.strftime("%H:%M"),
             "name": name or number or "Unknown caller",
             "number": number if name and number else "",
-            "status": call_time(call["answered_at_ms"], time.time()) if screen == "answered" else call and (call["card"] or "Incoming call"),
+            "status": call and self._status(call),
             "avatar": initials(name),
         }
         name_letters = self._name_letters(texts["name"], parts["name"], size) if "name" in parts else 0
@@ -121,7 +144,8 @@ class OwnPicture:
             if "svg" in look:
                 self._box.put(self._icon(part, base, place), place["x"], place["y"])
             elif part in buttons:
-                self._box.put(self._button(part, buttons[part], call, look, base, place), place["x"], place["y"])
+                self._buttons[part] = self._button(part, buttons[part], call, look, base, place)
+                self._box.put(self._buttons[part], place["x"], place["y"])
             else:
                 self._box.put(self._panel(look, base, place), place["x"], place["y"])
                 if part in texts:
@@ -207,8 +231,7 @@ class OwnPicture:
         button.set_size_request(place["width"], place["height"])
         button.set_can_focus(False)
         button.get_accessible().set_name(text or "Hang up")
-        # The kernel's next word brings the buttons back when the choice did not go through.
-        button.set_sensitive(action == "hang_up" or call["card"] is not None)
+        button.set_sensitive(self._ready(action, call))
         if action == "hang_up":
             button.set_sensitive(False)
             self._GLib.timeout_add(int(HANG_UP_AFTER_SECS * 1000), lambda: button.set_sensitive(True) or False)
@@ -216,10 +239,10 @@ class OwnPicture:
         return button
 
     def _pressed(self, _button, action, call_id):
+        self._pressed_last = True
         if self._press(action, call_id):
-            for button in self._box.get_children():
-                if isinstance(button, self._Gtk.Button):
-                    button.set_sensitive(False)
+            for button in self._buttons.values():
+                button.set_sensitive(False)
         else:
             self._labels["status"].set_text(NO_KERNEL)
 
@@ -227,6 +250,6 @@ class OwnPicture:
         for part in {"time", "clock"} & self._labels.keys():
             self._labels[part].set_text(time.strftime("%H:%M"))
         screen, call, _dark, _size = self._shown
-        if screen == "answered":
-            self._labels["status"].set_text(call_time(call["answered_at_ms"], time.time()))
+        if screen == "answered" and self._labels["status"].get_text() != NO_KERNEL:
+            self._labels["status"].set_text(self._status(call))
         return True

@@ -1265,7 +1265,14 @@ class ScreenGuard:
 
     def _show_neutral(self, ringing):
         """The page does not answer: the call, or the clock, instead of black."""
-        call = next((call for call in self._told_calls if ringing == (call["answered_at_ms"] is None)), None)
+        # The modem's word on the call comes first here: the kernel's may still name a call that has ended.
+        if ringing or self.controller.call_active:
+            call = next((call for call in self._told_calls if ringing == (call["answered_at_ms"] is None)), None)
+        else:
+            call = None
+        if call is None and self.controller.call_active and self._own_picture.rings:
+            # Answered, and the kernel is about to say so.
+            return
         self._own_picture.show(ringing=ringing, call=call, dark=self._dark)
 
     def _note_look(self):

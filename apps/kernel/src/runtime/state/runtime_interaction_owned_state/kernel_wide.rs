@@ -286,6 +286,7 @@ impl KernelRuntimeOwnedState {
     }
 
     /// What a call card says that still waits for the person.
+    #[cfg(unix)]
     pub(in crate::runtime::state) fn open_call_card_message(&self, id: &str) -> Option<String> {
         self.pending_interactions
             .write()

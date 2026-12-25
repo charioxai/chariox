@@ -6,7 +6,9 @@
 //! tells the kernel which button of its own picture the person pressed. Names and numbers go only over this socket, never
 //! into a file or a log.
 
-use serde::{Deserialize, Serialize};
+#[cfg(unix)]
+use serde::Deserialize;
+use serde::Serialize;
 
 /// The datagram socket the display program listens on, in the session's runtime directory. Each message is one `KioskWord`.
 pub(crate) const KIOSK_SCREEN_SOCKET: &str = "chariox-kiosk-screen.sock";
@@ -35,6 +37,7 @@ pub(crate) struct KioskCall {
     pub answered_at_ms: Option<u64>,
 }
 
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum KioskPress {

@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 
 LOCKDOWN = pathlib.Path(__file__).resolve().parents[1] / "bundle/lockdown"
@@ -1265,6 +1266,26 @@ class KioskScreenTests(unittest.TestCase):
                     self.assertEqual(ctrl.on_call_state(False, False, 25.0), "drawn")
                 self.assertEqual(ctrl.on_cover_release_timeout(25.0 + releases[-1][1]), "hide_cover")
                 self.assertEqual(events[-1], "hide_cover")
+
+    def test_row_2352_the_modem_decides_whether_there_is_a_call_and_the_kernel_who_it_is(self):
+        rings = {"id": "c1", "card": "Incoming call", "answered_at_ms": None}
+        runs = {"id": "c1", "card": None, "answered_at_ms": 1}
+        for what, ringing, active, told, picture_rings, wanted in (
+            ("a ringing call", True, False, [rings], False, [(True, rings)]),
+            ("an answered call", False, True, [runs], True, [(False, runs)]),
+            ("answered, the kernel has not said so yet: the call stays", False, True, [rings], True, []),
+            ("the page hangs in a call nobody has named", False, True, [], False, [(False, None)]),
+            ("the call has ended, the kernel has not said so yet: the clock", False, False, [runs], False, [(False, None)]),
+            ("a kernel that ended left its last call behind", False, False, [runs, rings], False, [(False, None)]),
+        ):
+            with self.subTest(what):
+                shown = []
+                guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
+                guard._told_calls, guard._dark = told, False
+                guard.controller = types.SimpleNamespace(call_active=active)
+                guard._own_picture = types.SimpleNamespace(rings=picture_rings, show=lambda *, ringing, call, dark: shown.append((ringing, call)))
+                guard._show_neutral(ringing)
+                self.assertEqual(shown, wanted)
 
     def test_row_1546_a_late_ringing_screen_is_never_preceded_by_what_the_page_showed_before(self):
         # A page that was busy in the dark says that its lock screen is drawn while the glass still has the open screen.
