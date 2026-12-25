@@ -866,9 +866,9 @@ fn validate_ci_rust_test_coverage(ci_yaml: &str, runner_py: &str, failures: &mut
 
     const REQUIRED_KERNEL_TARGETS: &[&str] =
         &["state", "group-state", "group-runtime", "group-surface"];
-    let mut target_shards: std::collections::BTreeMap<String, Vec<i64>> =
-        std::collections::BTreeMap::new();
-    let mut missing_shard_entries = false;
+    let mut target_present: BTreeSet<String> = BTreeSet::new();
+    let mut target_shards: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    let mut target_shard_counts: BTreeMap<String, BTreeSet<i64>> = BTreeMap::new();
     for entry in kernel_include {
         let Some(target) = entry.get("target").and_then(serde_yaml::Value::as_str) else {
             failures.push(
@@ -877,17 +877,70 @@ fn validate_ci_rust_test_coverage(ci_yaml: &str, runner_py: &str, failures: &mut
             );
             continue;
         };
+        target_present.insert(target.to_string());
         let shard = match entry.get("shard").and_then(serde_yaml::Value::as_i64) {
-            Some(shard) => shard,
+            Some(shard) => {
+                target_shards
+                    .entry(target.to_string())
+                    .or_default()
+                    .push(shard);
+                Some(shard)
+            }
             None => {
-                missing_shard_entries = true;
-                0
+                failures.push(format!(
+                    ".github/workflows/ci.yml kernel matrix entry for `{target}` is missing an integer `shard`"
+                ));
+                None
             }
         };
-        target_shards
-            .entry(target.to_string())
-            .or_default()
-            .push(shard);
+        match entry.get("shards").and_then(serde_yaml::Value::as_i64) {
+            Some(shards) if shards >= 1 => {
+                target_shard_counts
+                    .entry(target.to_string())
+                    .or_default()
+                    .insert(shards);
+            }
+            _ => {
+                let shard_label = shard
+                    .map(|value| value.to_string())
+                    .unwrap_or_else(|| "?".to_string());
+                failures.push(format!(
+                    ".github/workflows/ci.yml kernel matrix entry for `{target}` (shard {shard_label}) must set a positive integer `shards`"
+                ));
+            }
+        }
+    }
+
+    for &required in REQUIRED_KERNEL_TARGETS {
+        if !target_present.contains(required) {
+            failures.push(format!(
+                ".github/workflows/ci.yml kernel-lib matrix is missing target `{required}`"
+            ));
+            continue;
+        }
+        let Some(counts) = target_shard_counts.get(required) else {
+            continue;
+        };
+        if counts.len() > 1 {
+            failures.push(format!(
+                ".github/workflows/ci.yml kernel-lib shard matrix for `{required}` declares conflicting `shards` values {counts:?} (expected a single positive integer N)"
+            ));
+            continue;
+        }
+        if let Some(&shard_count) = counts.iter().next() {
+            let configured = target_shards
+                .get(required)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            validate_shard_set(required, configured, shard_count, failures);
+        }
+    }
+    for target in &target_present {
+        if !REQUIRED_KERNEL_TARGETS.contains(&target.as_str()) {
+            failures.push(format!(
+                ".github/workflows/ci.yml kernel-lib matrix has unknown target `{target}`"
+            ));
+        }
     }
 
     let Some(kernel_steps) = kernel_job
@@ -925,62 +978,32 @@ fn validate_ci_rust_test_coverage(ci_yaml: &str, runner_py: &str, failures: &mut
                 );
             }
 
-            let shard_arg = parse_flag_value(run, "--shard");
+            let shard_args = parse_flag_values(run, "--shard");
             let env_test_shard = step
                 .get("env")
                 .and_then(|env| env.get("TEST_SHARD"))
                 .and_then(serde_yaml::Value::as_str);
-            let shard_wired_to_matrix = matches!(
-                shard_arg.as_deref(),
-                Some("${{ matrix.shard }}") | Some("\"${{ matrix.shard }}\"")
-            ) || (matches!(
-                shard_arg.as_deref(),
-                Some("$TEST_SHARD") | Some("\"$TEST_SHARD\"")
-            ) && env_test_shard == Some("${{ matrix.shard }}"));
-            let fixed_zero_shard = matches!(shard_arg.as_deref(), Some("0") | Some("\"0\""));
+            let shard_flag_ok = shard_args.len() == 1
+                && matches!(shard_args[0].as_str(), "$TEST_SHARD" | "\"$TEST_SHARD\"");
+            if !shard_flag_ok || env_test_shard != Some("${{ matrix.shard }}") {
+                failures.push(
+                    ".github/workflows/ci.yml kernel shard step must pass `--shard \"$TEST_SHARD\"` with `env.TEST_SHARD: ${{ matrix.shard }}`"
+                        .to_string(),
+                );
+            }
 
-            match parse_flag_value(run, "--shards").and_then(|raw| raw.parse::<i64>().ok()) {
-                Some(shard_count) if shard_count >= 1 => {
-                    if shard_count > 1 && !shard_wired_to_matrix {
-                        failures.push(
-                            ".github/workflows/ci.yml kernel shard step must pass `matrix.shard` to `--shard` when `--shards > 1`"
-                                .to_string(),
-                        );
-                    }
-                    if shard_count == 1 && !fixed_zero_shard && !shard_wired_to_matrix {
-                        failures.push(
-                            ".github/workflows/ci.yml kernel shard step must pass `0` or `matrix.shard` to `--shard`"
-                                .to_string(),
-                        );
-                    }
-                    if shard_wired_to_matrix && missing_shard_entries {
-                        failures.push(
-                            ".github/workflows/ci.yml has a kernel matrix entry without an integer `shard`"
-                                .to_string(),
-                        );
-                    }
-                    for &required in REQUIRED_KERNEL_TARGETS {
-                        match target_shards.get(required) {
-                            Some(shards) => validate_shard_set(required, shards, shard_count, failures),
-                            None => failures.push(format!(
-                                ".github/workflows/ci.yml kernel-lib matrix is missing target `{required}`"
-                            )),
-                        }
-                    }
-                    for target in target_shards.keys() {
-                        if !REQUIRED_KERNEL_TARGETS.contains(&target.as_str()) {
-                            failures.push(format!(
-                                ".github/workflows/ci.yml kernel-lib matrix has unknown target `{target}`"
-                            ));
-                        }
-                    }
-                }
-                _ => {
-                    failures.push(
-                        ".github/workflows/ci.yml kernel shard step must pass a positive integer `--shards N`"
-                            .to_string(),
-                    );
-                }
+            let shards_args = parse_flag_values(run, "--shards");
+            let env_test_shards = step
+                .get("env")
+                .and_then(|env| env.get("TEST_SHARDS"))
+                .and_then(serde_yaml::Value::as_str);
+            let shards_flag_ok = shards_args.len() == 1
+                && matches!(shards_args[0].as_str(), "$TEST_SHARDS" | "\"$TEST_SHARDS\"");
+            if !shards_flag_ok || env_test_shards != Some("${{ matrix.shards }}") {
+                failures.push(
+                    ".github/workflows/ci.yml kernel shard step must pass `--shards \"$TEST_SHARDS\"` with `env.TEST_SHARDS: ${{ matrix.shards }}`"
+                        .to_string(),
+                );
             }
         }
     }
@@ -1028,32 +1051,39 @@ fn validate_shard_set(
         .collect::<Vec<_>>();
     if !missing.is_empty() {
         failures.push(format!(
-            ".github/workflows/ci.yml kernel-lib shard matrix for `{target}` is missing shard(s) {missing:?} required by `--shards {shard_count}` (configured: {configured:?})"
+            ".github/workflows/ci.yml kernel-lib shard matrix for `{target}` is missing shard(s) {missing:?} required by `shards: {shard_count}` (configured: {configured:?})"
         ));
     }
     if !duplicates.is_empty() {
         failures.push(format!(
-            ".github/workflows/ci.yml kernel-lib shard matrix for `{target}` has duplicate shard(s) {duplicates:?} for `--shards {shard_count}`"
+            ".github/workflows/ci.yml kernel-lib shard matrix for `{target}` has duplicate shard(s) {duplicates:?} for `shards: {shard_count}`"
         ));
     }
     if !out_of_range.is_empty() {
         failures.push(format!(
-            ".github/workflows/ci.yml kernel-lib shard matrix for `{target}` has out-of-range shard(s) {out_of_range:?} for `--shards {shard_count}`"
+            ".github/workflows/ci.yml kernel-lib shard matrix for `{target}` has out-of-range shard(s) {out_of_range:?} for `shards: {shard_count}`"
         ));
     }
 }
 
 fn parse_flag_value(command: &str, flag: &str) -> Option<String> {
+    parse_flag_values(command, flag).into_iter().next()
+}
+
+fn parse_flag_values(command: &str, flag: &str) -> Vec<String> {
+    let mut values = Vec::new();
     let mut tokens = command.split_whitespace();
+    let prefix = format!("{flag}=");
     while let Some(token) = tokens.next() {
         if token == flag {
-            return tokens.next().map(ToString::to_string);
-        }
-        if let Some(value) = token.strip_prefix(&format!("{flag}=")) {
-            return Some(value.to_string());
+            if let Some(next) = tokens.next() {
+                values.push(next.to_string());
+            }
+        } else if let Some(value) = token.strip_prefix(&prefix) {
+            values.push(value.to_string());
         }
     }
-    None
+    values
 }
 
 #[test]
@@ -1069,20 +1099,47 @@ fn ci_conformance_gate_fails_naming_a_dropped_kernel_lib_shard() {
     );
 
     let dropped_group_state = ci_yaml.replace(
-        "          - label: kernel library (state group)\n            target: group-state\n",
+        "          - label: kernel library (state group)\n            target: group-state\n            shard: 0\n            shards: 1\n",
         "",
     );
     assert_ne!(
         dropped_group_state, ci_yaml,
         "test fixture must remove group-state target from ci.yml"
     );
-    let mut dropped_failures = Vec::new();
-    validate_ci_rust_test_coverage(&dropped_group_state, &runner_py, &mut dropped_failures);
+    let mut dropped_target_failures = Vec::new();
+    validate_ci_rust_test_coverage(
+        &dropped_group_state,
+        &runner_py,
+        &mut dropped_target_failures,
+    );
     assert!(
-        dropped_failures
+        dropped_target_failures
             .iter()
             .any(|msg| msg.contains("missing target `group-state`")),
-        "dropping group-state must fail naming group-state, got: {dropped_failures:?}"
+        "dropping group-state must fail naming group-state, got: {dropped_target_failures:?}"
+    );
+
+    let dropped_runtime_shard_1 = ci_yaml.replace(
+        "          - label: kernel library (runtime group 2/3)\n            target: group-runtime\n            shard: 1\n            shards: 3\n",
+        "",
+    );
+    assert_ne!(
+        dropped_runtime_shard_1, ci_yaml,
+        "test fixture must remove runtime group 2/3 from ci.yml"
+    );
+    let mut dropped_shard_failures = Vec::new();
+    validate_ci_rust_test_coverage(
+        &dropped_runtime_shard_1,
+        &runner_py,
+        &mut dropped_shard_failures,
+    );
+    assert!(
+        dropped_shard_failures.iter().any(|msg| {
+            msg.contains("`group-runtime`")
+                && msg.contains("missing shard(s) [1]")
+                && msg.contains("shards: 3")
+        }),
+        "dropping runtime group 2/3 must fail naming shard 1 of group-runtime, got: {dropped_shard_failures:?}"
     );
 }
 
@@ -1091,34 +1148,168 @@ fn ci_conformance_gate_fails_on_duplicate_or_mismatched_kernel_lib_shards() {
     let ci_yaml = read_repo_file(".github/workflows/ci.yml");
     let runner_py = read_repo_file("scripts/ci/run-rust-tests.py");
 
-    let duplicated = ci_yaml.replacen(
+    let duplicated_target = ci_yaml.replacen(
         "            target: group-state\n",
         "            target: state\n",
         1,
     );
-    let mut dup_failures = Vec::new();
-    validate_ci_rust_test_coverage(&duplicated, &runner_py, &mut dup_failures);
+    assert_ne!(duplicated_target, ci_yaml);
+    let mut dup_target_failures = Vec::new();
+    validate_ci_rust_test_coverage(&duplicated_target, &runner_py, &mut dup_target_failures);
     assert!(
-        dup_failures
+        dup_target_failures
             .iter()
             .any(|msg| msg.contains("missing target `group-state`")),
-        "duplicate target fixture must report missing target group-state: {dup_failures:?}"
+        "duplicate target fixture must report missing target group-state: {dup_target_failures:?}"
     );
     assert!(
-        dup_failures
+        dup_target_failures
             .iter()
             .any(|msg| msg.contains("`state`") && msg.contains("duplicate shard(s) {0}")),
-        "duplicate target fixture must report duplicate shard 0 for state: {dup_failures:?}"
+        "duplicate target fixture must report duplicate shard 0 for state: {dup_target_failures:?}"
     );
 
-    let mismatched_count = ci_yaml.replacen("--shards 1", "--shards 2", 1);
-    let mut count_failures = Vec::new();
-    validate_ci_rust_test_coverage(&mismatched_count, &runner_py, &mut count_failures);
+    let duplicated_runtime_shard = ci_yaml.replace(
+        "          - label: kernel library (runtime group 2/3)\n            target: group-runtime\n            shard: 1\n            shards: 3\n",
+        "          - label: kernel library (runtime group 2/3)\n            target: group-runtime\n            shard: 0\n            shards: 3\n",
+    );
+    assert_ne!(duplicated_runtime_shard, ci_yaml);
+    let mut dup_shard_failures = Vec::new();
+    validate_ci_rust_test_coverage(
+        &duplicated_runtime_shard,
+        &runner_py,
+        &mut dup_shard_failures,
+    );
     assert!(
-        count_failures
+        dup_shard_failures
             .iter()
-            .any(|msg| msg.contains("missing shard(s) [1]") && msg.contains("--shards 2")),
-        "mismatched --shards 2 must report missing shard 1: {count_failures:?}"
+            .any(|msg| msg.contains("`group-runtime`") && msg.contains("duplicate shard(s) {0}")),
+        "duplicate runtime shard fixture must report duplicate shard 0 of group-runtime: {dup_shard_failures:?}"
+    );
+    assert!(
+        dup_shard_failures
+            .iter()
+            .any(|msg| msg.contains("`group-runtime`") && msg.contains("missing shard(s) [1]")),
+        "duplicate runtime shard fixture must report missing shard 1 of group-runtime: {dup_shard_failures:?}"
+    );
+
+    let conflicting_counts = ci_yaml.replace(
+        "          - label: kernel library (runtime group 2/3)\n            target: group-runtime\n            shard: 1\n            shards: 3\n",
+        "          - label: kernel library (runtime group 2/3)\n            target: group-runtime\n            shard: 1\n            shards: 4\n",
+    );
+    assert_ne!(conflicting_counts, ci_yaml);
+    let mut conflict_failures = Vec::new();
+    validate_ci_rust_test_coverage(&conflicting_counts, &runner_py, &mut conflict_failures);
+    assert!(
+        conflict_failures
+            .iter()
+            .any(|msg| msg.contains("`group-runtime`") && msg.contains("{3, 4}")),
+        "conflicting shards N for group-runtime must fail naming group-runtime and both counts: {conflict_failures:?}"
+    );
+}
+
+#[test]
+fn ci_conformance_gate_fails_on_out_of_range_or_invalid_kernel_lib_shards() {
+    let ci_yaml = read_repo_file(".github/workflows/ci.yml");
+    let runner_py = read_repo_file("scripts/ci/run-rust-tests.py");
+
+    let out_of_range_high = ci_yaml.replace(
+        "          - label: kernel library (runtime group 3/3)\n            target: group-runtime\n            shard: 2\n            shards: 3\n",
+        "          - label: kernel library (runtime group 3/3)\n            target: group-runtime\n            shard: 3\n            shards: 3\n",
+    );
+    assert_ne!(out_of_range_high, ci_yaml);
+    let mut high_failures = Vec::new();
+    validate_ci_rust_test_coverage(&out_of_range_high, &runner_py, &mut high_failures);
+    assert!(
+        high_failures
+            .iter()
+            .any(|msg| msg.contains("`group-runtime`") && msg.contains("out-of-range shard(s) [3]")),
+        "out-of-range shard 3 must fail naming group-runtime and shard 3: {high_failures:?}"
+    );
+    assert!(
+        high_failures
+            .iter()
+            .any(|msg| msg.contains("`group-runtime`") && msg.contains("missing shard(s) [2]")),
+        "out-of-range shard 3 must also report missing shard 2: {high_failures:?}"
+    );
+
+    let out_of_range_neg = ci_yaml.replace(
+        "          - label: kernel library (runtime group 1/3)\n            target: group-runtime\n            shard: 0\n            shards: 3\n",
+        "          - label: kernel library (runtime group 1/3)\n            target: group-runtime\n            shard: -1\n            shards: 3\n",
+    );
+    assert_ne!(out_of_range_neg, ci_yaml);
+    let mut neg_failures = Vec::new();
+    validate_ci_rust_test_coverage(&out_of_range_neg, &runner_py, &mut neg_failures);
+    assert!(
+        neg_failures.iter().any(
+            |msg| msg.contains("`group-runtime`") && msg.contains("out-of-range shard(s) [-1]")
+        ),
+        "negative shard -1 must fail naming group-runtime and shard -1: {neg_failures:?}"
+    );
+
+    let zero_shards = ci_yaml.replace(
+        "          - label: kernel state crate\n            target: state\n            shard: 0\n            shards: 1\n",
+        "          - label: kernel state crate\n            target: state\n            shard: 0\n            shards: 0\n",
+    );
+    assert_ne!(zero_shards, ci_yaml);
+    let mut zero_failures = Vec::new();
+    validate_ci_rust_test_coverage(&zero_shards, &runner_py, &mut zero_failures);
+    assert!(
+        zero_failures
+            .iter()
+            .any(|msg| msg.contains("`state`") && msg.contains("positive integer `shards`")),
+        "shards: 0 must fail naming state: {zero_failures:?}"
+    );
+}
+
+#[test]
+fn ci_conformance_gate_fails_when_kernel_step_unwires_shard_env_or_flags() {
+    let ci_yaml = read_repo_file(".github/workflows/ci.yml");
+    let runner_py = read_repo_file("scripts/ci/run-rust-tests.py");
+
+    let hardcoded_shards = ci_yaml.replacen("--shards \"$TEST_SHARDS\"", "--shards 3", 1);
+    assert_ne!(hardcoded_shards, ci_yaml);
+    let mut shards_flag_failures = Vec::new();
+    validate_ci_rust_test_coverage(&hardcoded_shards, &runner_py, &mut shards_flag_failures);
+    assert!(
+        shards_flag_failures
+            .iter()
+            .any(|msg| msg.contains("--shards") && msg.contains("TEST_SHARDS")),
+        "hardcoded --shards must fail naming --shards and TEST_SHARDS: {shards_flag_failures:?}"
+    );
+
+    let hardcoded_shard = ci_yaml.replacen("--shard \"$TEST_SHARD\"", "--shard 0", 1);
+    assert_ne!(hardcoded_shard, ci_yaml);
+    let mut shard_flag_failures = Vec::new();
+    validate_ci_rust_test_coverage(&hardcoded_shard, &runner_py, &mut shard_flag_failures);
+    assert!(
+        shard_flag_failures
+            .iter()
+            .any(|msg| msg.contains("--shard") && msg.contains("TEST_SHARD")),
+        "hardcoded --shard must fail naming --shard and TEST_SHARD: {shard_flag_failures:?}"
+    );
+
+    let unwired_env_shards =
+        ci_yaml.replacen("TEST_SHARDS: ${{ matrix.shards }}", "TEST_SHARDS: 3", 1);
+    assert_ne!(unwired_env_shards, ci_yaml);
+    let mut env_shards_failures = Vec::new();
+    validate_ci_rust_test_coverage(&unwired_env_shards, &runner_py, &mut env_shards_failures);
+    assert!(
+        env_shards_failures
+            .iter()
+            .any(|msg| msg.contains("TEST_SHARDS") && msg.contains("matrix.shards")),
+        "unwired env.TEST_SHARDS must fail naming TEST_SHARDS and matrix.shards: {env_shards_failures:?}"
+    );
+
+    let unwired_env_shard = ci_yaml.replacen("TEST_SHARD: ${{ matrix.shard }}", "TEST_SHARD: 0", 1);
+    assert_ne!(unwired_env_shard, ci_yaml);
+    let mut env_shard_failures = Vec::new();
+    validate_ci_rust_test_coverage(&unwired_env_shard, &runner_py, &mut env_shard_failures);
+    assert!(
+        env_shard_failures
+            .iter()
+            .any(|msg| msg.contains("TEST_SHARD") && msg.contains("matrix.shard")),
+        "unwired env.TEST_SHARD must fail naming TEST_SHARD and matrix.shard: {env_shard_failures:?}"
     );
 }
 

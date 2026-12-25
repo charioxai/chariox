@@ -722,7 +722,9 @@ test("Chrome compiles what every start and the first Room need while it loads, a
   }
   need(names.find(name => name.startsWith("main.")))
   const start = needed.size
-  need(names.find(name => files.get(name).includes("inner-panel-width-splitter")))
+  const roomParts = names.filter(name => files.get(name).includes("Resize Room panel width"))
+  assert.equal(roomParts.length, 1, `expected exactly one Room window part with "Resize Room panel width", got ${JSON.stringify(roomParts)}`)
+  need(roomParts[0])
   assert.ok(needed.size > start && needed.size < names.length, `${start}, ${needed.size} of ${names.length}`)
   assert.deepEqual(names.filter(name => files.get(name).startsWith("//# allFunctionsCalledOnLoad\n")).sort(), [...needed].sort())
 })
