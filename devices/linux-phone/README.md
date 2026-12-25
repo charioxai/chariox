@@ -11,6 +11,8 @@ NetworkManager, phoc, squeekboard, logind, PipeWire). A device pack builds a pho
 - `bundle/network/`: link watch, cellular failsafe, timezone, resolver fallback, NetworkManager connectivity check
   and mobile data.
 - `bundle/app/`, `bundle/camera/`, `bundle/polkit/`: the app unit, camera group access and the device polkit rules.
+- `callaudiod/`: pinned `callaudiod 0.1.10` patch (GPL-3.0-or-later), build kit, D-Bus override install/undo script,
+  and stand-in sound card proof.
 - `test/`: host and container tests of these files.
 
 A device pack supplies the files that differ per device, among them `phoc.ini` and `sshd-dev.conf` (which
