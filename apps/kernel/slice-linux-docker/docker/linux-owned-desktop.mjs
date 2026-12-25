@@ -251,6 +251,15 @@ export class LinuxOwnedDesktop {
         { allowHostAudio: !this.browserUser },
       );
       if(this.browserUser)env.CHARIOX_OWNED_DESKTOP_UID=String(this.browserUser.uid);
+      env.DISPLAY = `:${await this.startServer(env)}`;
+      await this.startSession(env);
+      this.current = Object.freeze({ surface_id: `desktop-${randomUUID()}`, generation: randomUUID(), screen: 'software', ownedProcesses: () => this.ownedProcesses(), browserProcesses: () => this.browserProcesses(), renderProcesses: () => this.renderProcesses(), browser: () => this.browser?.() ?? null, ...this.size, environment: Object.freeze(env) });
+      readyDesktops.add(this);
+      return this.current;
+    } catch (error) { await this.stopNow(); throw error; }
+  }
+  // Starts the X server of this desktop; the display number it took.
+  async startServer(env) {
       const cookie = randomBytes(16);
       let display;
       const authority=await open(env.XAUTHORITY,'wx',0o600);
@@ -275,7 +284,10 @@ export class LinuxOwnedDesktop {
       await authority.write(readyCookie,0,readyCookie.length,0);
       } finally {await authority.close();}
       cookie.fill(0);
-      env.DISPLAY = `:${display}`;
+      return display;
+  }
+  // The buses, the keyboard layout and the window manager on that X server.
+  async startSession(env) {
       // Filesystem socket paths fail for long kernel state roots; AT-SPI's
       // fallback listener also hardcodes /tmp. Own both EXTERNAL-authenticated
       // buses explicitly, with short unique abstract addresses.
@@ -319,10 +331,6 @@ export class LinuxOwnedDesktop {
       await delay(100);
       const failed=this.children.find(({child,core}) => core && (child.exitCode !== null || child.signalCode !== null));
       if(failed)throw new Error(`MP-08: desktop failed to become ready (${failed.name}, exit ${failed.child.exitCode ?? 'signal'})`);
-      this.current = Object.freeze({ surface_id: `desktop-${randomUUID()}`, generation: randomUUID(), ownedProcesses: () => this.ownedProcesses(), browserProcesses: () => this.browserProcesses(), renderProcesses: () => this.renderProcesses(), browser: () => this.browser?.() ?? null, ...this.size, environment: Object.freeze(env) });
-      readyDesktops.add(this);
-      return this.current;
-    } catch (error) { await this.stopNow(); throw error; }
   }
   stop() { return this.serial(() => this.stopNow()); }
   async stopNow() {
