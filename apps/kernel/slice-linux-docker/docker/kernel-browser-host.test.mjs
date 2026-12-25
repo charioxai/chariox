@@ -7550,4 +7550,19 @@ test("lazy-restore review fixes: background display_subscribe stays deferred, di
   pages.get(slowTarget).title = "BgAbort Loaded";
   await host.reconcile();
   assert.equal(host.deferredRestoreTabs.has(tAbort), false, "deferred entry clears once Chrome commits a new document");
+
+  // 6. A concurrent reconcile finishing while stopNow() is shutting down Chromium (stopping=true) must not drop tabs or overwrite tabs.json.
+  const beforeStopTabs = host.tabs.size;
+  const beforeStopDisk = await readFile(path.join(host.root, "tabs.json"), "utf8");
+  const origReconcile = host.browser.reconcile.bind(host.browser);
+  host.browser.reconcile = async () => ({ tabs: [...host.tabs.values()].slice(0, 1) });
+  host.stopping = true;
+  try {
+    await host.reconcile();
+  } finally {
+    host.stopping = false;
+    host.browser.reconcile = origReconcile;
+  }
+  assert.equal(host.tabs.size, beforeStopTabs, "reconcile during stop must not drop tabs");
+  assert.equal(await readFile(path.join(host.root, "tabs.json"), "utf8"), beforeStopDisk, "reconcile during stop must not overwrite tabs.json");
 }));

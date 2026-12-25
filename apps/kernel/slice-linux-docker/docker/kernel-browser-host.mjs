@@ -752,7 +752,7 @@ export class KernelBrowserHost {
     this.groupNeeding = new Set(groups.filter(group => group?.needs_person === true && typeof group.label === 'string').map(group => group.label.slice(0, 64)));
     this.groupLabels = labels;
     await this.applyTabGroups();
-    if (!this.restoring) await this.save();
+    if (!this.restoring && !this.stopping) await this.save();
   }
   // Each agent's group carries its status dot, and a spinner while the agent acts in one of its Tabs.
   async applyTabGroups() {
@@ -1406,6 +1406,7 @@ export class KernelBrowserHost {
       if (browser !== this.browser || generation !== this.generation) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
       return this.reconcile({ readOnly, focusWindow });
     }
+    if (this.stopping || browser !== this.browser || generation !== this.generation) return this.tabState();
     this.observed = observation;
     const byTarget = new Map([...this.tabs.values()].map(tab => [tab.target_id, tab]));
     this.tabs.clear();
@@ -1549,7 +1550,7 @@ export class KernelBrowserHost {
     const history = this.header.history(activeId);
     if (history) await withinMs(history, 10);
     const result = this.tabState();
-    if (!this.restoring) await this.save();
+    if (!this.restoring && !this.stopping) await this.save();
     return result;
   }
   /** Review #1016 P1: whether `tab` is Chrome's active Tab right now (live, not the last observation). */
