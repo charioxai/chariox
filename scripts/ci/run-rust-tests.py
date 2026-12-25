@@ -7,6 +7,7 @@ import argparse
 import base64
 from collections import Counter
 import concurrent.futures
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -18,8 +19,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+import tomllib
 from pathlib import Path
 
 
@@ -39,6 +42,21 @@ ISOLATED_APP_RUNTIME_TEST = (
     "harnesses::teardown_failure_tests::"
     "linux_abnormal_subreaper_death_with_adopted_descendant_fails_closed_and_retains_failure_across_retries"
 )
+# Long non-base test binaries sharded across workers using the same stride partition.
+BINARY_SHARD_OVERRIDES = {
+    ("chariox-kernel-device", "chariox_kernel_device", "lib"): 4,
+    ("chariox-relay", "chariox_relay", "lib"): 4,
+    ("chariox-kernel", "hot_reload", "test"): 4,
+}
+# Tests that cannot run beside concurrent test processes on the same host, with reason.
+SOLO_TESTS = {
+    (
+        ISOLATED_APP_RUNTIME_PACKAGE,
+        "chariox_app_runtime",
+        "lib",
+        ISOLATED_APP_RUNTIME_TEST,
+    ): "global /proc scan treats concurrent process churn as disappearing candidates (packages/app-runtime/src/harnesses/process.rs)",
+}
 
 KERNEL_TEST_TARGETS = {
     "base": {
@@ -163,149 +181,43 @@ DEFAULT_KERNEL_BATCH_SIZE = 250
 SHORT_DIR_MAX_LEN = 16
 
 
-def host_mem_available_mib():
-    """Return Linux MemAvailable in MiB, or None if unavailable."""
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            parts = line.split()
-            if len(parts) >= 2 and parts[0] == "MemAvailable:":
-                return int(parts[1]) // 1024
-    except OSError:
-        return None
-    return None
-
-
-def _cgroup_v2_cpu_quota_limit(proc_cgroup="/proc/self/cgroup", cgroup_root="/sys/fs/cgroup"):
-    """Return integer CPU core cap from Linux cgroup v2 cpu.max along the current cgroup chain, or None."""
-    try:
-        rel_path = None
-        for line in Path(proc_cgroup).read_text().splitlines():
-            parts = line.split(":", 2)
-            if len(parts) == 3 and parts[0] == "0":
-                rel_path = parts[2].lstrip("/")
-                break
-        if rel_path is None:
-            return None
-        root = Path(cgroup_root)
-        current = root / rel_path if rel_path else root
-        limit = None
-        while True:
-            cpu_max = current / "cpu.max"
-            try:
-                fields = cpu_max.read_text().strip().split()
-                if len(fields) >= 2 and fields[0] != "max":
-                    quota = int(fields[0])
-                    period = int(fields[1])
-                    if quota > 0 and period > 0:
-                        cores = max(1, quota // period)
-                        limit = cores if limit is None else min(limit, cores)
-            except (OSError, ValueError):
-                pass
-            if current == root or current.parent == current:
-                break
-            current = current.parent
-        return limit
-    except OSError:
-        return None
-
-
-def host_cpu_count():
-    """Return usable CPU count respecting Linux affinity (AllowedCPUs/taskset) and cgroup v2 cpu.max."""
-    try:
-        count = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        count = os.cpu_count() or 1
-    if count < 1:
-        count = 1
-    quota_limit = _cgroup_v2_cpu_quota_limit()
-    if quota_limit is not None:
-        count = min(count, quota_limit)
-    return max(1, count)
-
-
-def compute_shard_workers(shards, cpus=None, mem_avail_mib=None, max_workers=None):
-    """Choose parallel shard concurrency from host CPU cores and available memory."""
-    if shards < 1:
-        raise ValueError("shards must be at least 1")
+def worker_count(tasks, max_workers=None):
+    """Return parallel worker count bounded by tasks, max_workers, and available CPU affinity."""
+    if tasks < 1:
+        raise ValueError("tasks must be at least 1")
     if max_workers is not None:
         if max_workers < 1:
             raise ValueError("max_workers must be at least 1")
-        return min(shards, max_workers)
-    detected_cpus = cpus if cpus is not None else host_cpu_count()
-    detected_mem_mib = mem_avail_mib if mem_avail_mib is not None else host_mem_available_mib()
-    by_cpu = max(1, detected_cpus)
-    if detected_mem_mib is None:
-        by_mem = by_cpu
-    else:
-        # Reserve 3 GiB for the host and sibling tasks; budget ~1 GiB per active shard.
-        usable_mib = max(1024, detected_mem_mib - 3072)
-        by_mem = max(1, usable_mib // 1024)
-    return max(1, min(shards, by_cpu, by_mem))
+        return min(tasks, max_workers)
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count() or 1
+    return max(1, min(tasks, cpus))
 
 
-def _base36_tag(value):
-    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
-    return digits[(value // 36) % 36] + digits[value % 36]
-
-
-class ShortShardSandbox:
-    """Short per-part TMPDIR and HOME under /tmp/pNN to stay well within SUN_LEN (108 B) and argv limits."""
-
-    def __init__(self, prefix, index, root_base="/tmp"):
-        self.prefix = prefix
-        self.index = index
-        self.root_base = Path(root_base)
-        self.root = None
-        self.tmpdir = None
-        self.home = None
-
-    def __enter__(self):
-        base = self.root_base
-        candidates = [base / f"{self.prefix}{self.index:02d}"]
-        pid_tag = _base36_tag(os.getpid())
-        for salt in range(36):
-            tag = pid_tag if salt == 0 else _base36_tag(os.getpid() + salt * 37)
-            candidates.append(base / f"{self.prefix}{tag}{self.index:02d}")
-        for candidate in candidates:
-            try:
-                candidate.mkdir(mode=0o700, parents=False, exist_ok=False)
-                self.root = candidate
-                break
-            except FileExistsError:
-                continue
-        if self.root is None:
-            raise RuntimeError(f"Could not allocate short sandbox directory for {self.prefix}{self.index:02d}")
-        self.tmpdir = self.root / "t"
-        self.home = self.root / "h"
-        self.tmpdir.mkdir(mode=0o700)
-        self.home.mkdir(mode=0o700)
-        if len(str(self.tmpdir)) > SHORT_DIR_MAX_LEN or len(str(self.home)) > SHORT_DIR_MAX_LEN:
-            raise ValueError(f"Sandbox paths exceed {SHORT_DIR_MAX_LEN} chars: {self.tmpdir}, {self.home}")
-        return self
-
-    def env(self, base_env=None):
-        result = dict(os.environ if base_env is None else base_env)
-        orig_home = result.get("HOME")
-        if orig_home:
-            result.setdefault("CARGO_HOME", str(Path(orig_home) / ".cargo"))
-            result.setdefault("RUSTUP_HOME", str(Path(orig_home) / ".rustup"))
+@contextmanager
+def short_sandbox(base_env=None):
+    """Allocate short per-part TMPDIR and HOME under /tmp/p* (<=16 chars) and remove on exit."""
+    root = Path(tempfile.mkdtemp(prefix="p", dir="/tmp"))
+    try:
+        tmpdir, home = root / "t", root / "h"
+        tmpdir.mkdir(mode=0o700)
+        home.mkdir(mode=0o700)
+        (home / ".chariox").mkdir(mode=0o700)
+        env = dict(os.environ if base_env is None else base_env)
+        if orig_home := env.get("HOME"):
+            env.setdefault("CARGO_HOME", str(Path(orig_home) / ".cargo"))
+            env.setdefault("RUSTUP_HOME", str(Path(orig_home) / ".rustup"))
         for key in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
-            result.pop(key, None)
-        if "XDG_RUNTIME_DIR" in result:
-            result["XDG_RUNTIME_DIR"] = str(self.tmpdir)
-        for key in ("TMP", "TEMP", "RUNNER_TEMP"):
-            if key in result:
-                result[key] = str(self.tmpdir)
-        result["TMPDIR"] = str(self.tmpdir)
-        result["HOME"] = str(self.home)
-        result["RUST_TEST_THREADS"] = "1"
-        result["CARGO_TERM_COLOR"] = "never"
-        return result
-
-    def __exit__(self, exc_type, exc, tb):
-        if self.root is not None:
-            shutil.rmtree(self.root, ignore_errors=True)
-        return False
+            env.pop(key, None)
+        for key in ("TMP", "TEMP", "RUNNER_TEMP", "XDG_RUNTIME_DIR"):
+            if key in env:
+                env[key] = str(tmpdir)
+        env.update(TMPDIR=str(tmpdir), HOME=str(home), RUST_TEST_THREADS="1", CARGO_TERM_COLOR="never")
+        yield env
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
 
 
 def parse_libtest_batch_output(text):
@@ -455,13 +367,100 @@ def chunk_names(names, batch_size):
     return [names[offset:offset + batch_size] for offset in range(0, len(names), batch_size)]
 
 
+def list_binary_tests(listing):
+    tests = sorted(match[1] for line in listing.splitlines() if (match := LIST_ENTRY.fullmatch(line)))
+    if len(set(tests)) != len(tests):
+        raise ValueError("Test binary listing contains duplicate names")
+    return tests
+
+
 def select_kernel_lib_shard(listing, shard, count):
     if count < 1 or not 0 <= shard < count:
         raise ValueError(f"Invalid shard {shard} for shard count {count}")
-    tests = sorted(match[1] for line in listing.splitlines() if (match := LIST_ENTRY.fullmatch(line)))
-    if len(set(tests)) != len(tests) or len(tests) < count:
+    tests = list_binary_tests(listing)
+    if len(tests) < count:
         raise ValueError("Kernel library test listing is incomplete or has duplicate names")
     return tests, tests[shard::count]
+
+
+def _artifact_test_kind(kinds):
+    for kind in ("lib", "test", "bin", "example", "bench"):
+        if kind in kinds:
+            return kind
+    return kinds[0] if kinds else "test"
+
+
+def parse_artifact_test_executables(output, packages=None):
+    """Collect every compiled test executable emitted by Cargo JSON output, deduplicated by path."""
+    by_manifest = {}
+    by_target = {}
+    if packages:
+        for pkg_name, pkg in packages.items():
+            manifest_path = pkg.get("manifest_path")
+            if manifest_path:
+                by_manifest[str(Path(manifest_path).resolve())] = (pkg_name, str(Path(manifest_path).parent.resolve()))
+            for tgt in pkg.get("targets") or []:
+                by_target.setdefault(tgt["name"], []).append(
+                    (pkg_name, str(Path(manifest_path).parent.resolve()) if manifest_path else str(Path.cwd()))
+                )
+    executables = []
+    seen_paths = set()
+    for line in output.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            message = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if message.get("reason") != "compiler-artifact":
+            continue
+        profile = message.get("profile") or {}
+        if not profile.get("test"):
+            continue
+        candidate = message.get("executable")
+        if not candidate:
+            continue
+        exe_path = Path(candidate)
+        resolved = str(exe_path.resolve()) if exe_path.exists() else str(exe_path)
+        if resolved in seen_paths:
+            continue
+        target = message.get("target") or {}
+        target_name = target.get("name") or exe_path.name
+        kind = _artifact_test_kind(target.get("kind") or [])
+        manifest_path = message.get("manifest_path")
+        pkg_name = None
+        manifest_dir = None
+        if manifest_path:
+            resolved_manifest = str(Path(manifest_path).resolve())
+            if resolved_manifest in by_manifest:
+                pkg_name, manifest_dir = by_manifest[resolved_manifest]
+            else:
+                manifest_dir = str(Path(manifest_path).parent.resolve())
+        if pkg_name is None:
+            pkg_id = message.get("package_id") or ""
+            if pkg_id:
+                raw_name = pkg_id.split("#", 1)[-1].split("@", 1)[0].split(" ", 1)[0]
+                if packages is None or raw_name in packages:
+                    pkg_name = raw_name
+        if pkg_name is None and target_name in by_target and len(by_target[target_name]) == 1:
+            pkg_name, fallback_dir = by_target[target_name][0]
+            if manifest_dir is None:
+                manifest_dir = fallback_dir
+        if pkg_name is None:
+            pkg_name = target_name
+        if manifest_dir is None:
+            pkg_manifest = (packages or {}).get(pkg_name, {}).get("manifest_path")
+            manifest_dir = str(Path(pkg_manifest).parent.resolve()) if pkg_manifest else str(Path.cwd())
+        seen_paths.add(resolved)
+        executables.append({
+            "package": pkg_name,
+            "target": target_name,
+            "kind": kind,
+            "executable": exe_path,
+            "manifest_dir": manifest_dir,
+        })
+    return executables
 
 
 def parse_artifact_executable(output, target_name, require_lib_test=False):
@@ -782,26 +781,14 @@ def _with_excluded_packages(workspace_command, extra_excludes):
     return cmd
 
 
-def _run_binary_batches(
-    label,
-    test_bin,
-    names,
-    batch_size,
-    seconds,
-    cwd,
-    env,
-    sandbox_prefix,
-    sandbox_index,
-    print_lock,
-):
+def _run_binary_batches(label, test_bin, names, batch_size, seconds, cwd, env, print_lock):
     """Execute one part's exact test batches inside a short isolated TMPDIR/HOME and return by-name records."""
     started = time.monotonic()
     batches = chunk_names(names, batch_size)
     records = []
     exit_code = 0
     failed_outputs = []
-    with ShortShardSandbox(sandbox_prefix, sandbox_index) as sandbox:
-        part_env = sandbox.env(env)
+    with short_sandbox(env) as part_env:
         for batch_index, batch in enumerate(batches, start=1):
             buf = io.BytesIO()
             status = with_watchdog(
@@ -820,12 +807,10 @@ def _run_binary_batches(
                     exit_code = status
                 failed_outputs.append((part_label, status, text))
     elapsed_s = round(time.monotonic() - started, 2)
-    memory = host_memory_summary()
-    mem_suffix = f", {memory}" if memory else ""
     with print_lock:
         print(
             f"PART_DONE label={label} tests={len(names)} batches={len(batches)} "
-            f"status={exit_code} elapsed_s={elapsed_s}{mem_suffix}",
+            f"status={exit_code} elapsed_s={elapsed_s}",
             flush=True,
         )
         for part_label, status, text in failed_outputs:
@@ -837,16 +822,40 @@ def _run_binary_batches(
     return exit_code, records, elapsed_s
 
 
-def _run_command_group(label, commands, seconds, env, sandbox_prefix, sandbox_index, print_lock):
-    """Run non-sharded workspace/non-lib/doc commands sequentially inside one worker slot."""
+def _harnessless_targets(packages):
+    """Return {(package_name, target_name, kind)} for Cargo targets declaring harness = false."""
+    result = set()
+    section_kinds = (("lib", "lib"), ("test", "test"), ("bin", "bin"), ("example", "example"), ("bench", "bench"))
+    for pkg_name, pkg in packages.items():
+        manifest_path = pkg.get("manifest_path")
+        if not manifest_path:
+            continue
+        path = Path(manifest_path)
+        if not path.is_file():
+            continue
+        manifest = tomllib.loads(path.read_text(encoding="utf-8"))
+        for section, kind in section_kinds:
+            entries = manifest.get(section)
+            if isinstance(entries, dict):
+                entries = [entries]
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("harness") is False:
+                    target_name = entry.get("name") or (pkg_name.replace("-", "_") if kind == "lib" else pkg_name)
+                    result.add((pkg_name, target_name, kind))
+    return result
+
+
+def _run_command_group(label, commands, seconds, env, print_lock, cwd=None):
+    """Run whole commands sequentially inside one short isolated sandbox."""
     started = time.monotonic()
     exit_code = 0
     failed_outputs = []
-    with ShortShardSandbox(sandbox_prefix, sandbox_index) as sandbox:
-        part_env = sandbox.env(env)
+    with short_sandbox(env) as part_env:
         for cmd in commands:
             buf = io.BytesIO()
-            status = with_watchdog(cmd, seconds, env=part_env, stream=buf)
+            status = with_watchdog(cmd, seconds, cwd=cwd, env=part_env, stream=buf)
             text = buf.getvalue().decode(errors="replace")
             if status:
                 if exit_code == 0:
@@ -865,6 +874,19 @@ def _run_command_group(label, commands, seconds, env, sandbox_prefix, sandbox_in
                 sys.stdout.write("\n")
             print("::endgroup::", flush=True)
     return exit_code, elapsed_s
+
+
+def _compile_and_collect_test_binaries(cmd, env, packages):
+    """Run one cargo --no-run JSON build and return (returncode, discovered test executables)."""
+    result = subprocess.run(
+        [*cmd, "--no-run", "--message-format=json-render-diagnostics"],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    if result.returncode != 0:
+        return result.returncode, []
+    return 0, parse_artifact_test_executables(result.stdout, packages=packages)
 
 
 def _workspace_targets_sharded(
@@ -893,7 +915,8 @@ def _workspace_targets_sharded(
         extra_excludes.append(ISOLATED_APP_RUNTIME_PACKAGE)
     ws_rest_cmd = _with_excluded_packages(workspace_command, extra_excludes)
 
-    non_lib_and_doc = [ws_rest_cmd]
+    build_commands = [ws_rest_cmd]
+    doc_commands = [[*ws_rest_cmd, "--doc"]]
     for pkg_name, pkg_cmd in (
         ("chariox-kernel-base", KERNEL_BASE),
         ("chariox-kernel-state", KERNEL_STATE),
@@ -903,16 +926,29 @@ def _workspace_targets_sharded(
             continue
         if pkg_name in packages:
             targets = _non_lib_targets(packages[pkg_name])
-            if targets:
-                non_lib_and_doc.append([*pkg_cmd, "--no-fail-fast", *targets])
-            non_lib_and_doc.append([*pkg_cmd, "--doc"])
-    non_lib_and_doc.extend([
-        [*KERNEL, "--no-fail-fast", *kernel_targets],
-        [*KERNEL, "--doc"],
-    ])
+            if targets and pkg_name != ISOLATED_APP_RUNTIME_PACKAGE:
+                build_commands.append([*pkg_cmd, "--no-fail-fast", *targets])
+            doc_commands.append([*pkg_cmd, "--doc"])
+    build_commands.append([*KERNEL, "--no-fail-fast", *kernel_targets])
+    doc_commands.append([*KERNEL, "--doc"])
 
-    # Phase 0: Compile once (measured separately from test execution).
+    # Phase 0: Compile once and collect every test executable for parallel by-name execution.
     compile_started = time.monotonic()
+    discovered = []
+    seen_keys = set()
+    seen_exes = set()
+
+    def register_binary(entry):
+        key = (entry["package"], entry["target"], entry["kind"])
+        exe_key = str(entry["executable"].resolve()) if entry["executable"].exists() else str(entry["executable"])
+        if key in (("chariox-kernel", "chariox_kernel", "lib"), ("chariox-kernel-state", "chariox_kernel_state", "lib")):
+            return
+        if key in seen_keys or exe_key in seen_exes:
+            return
+        seen_keys.add(key)
+        seen_exes.add(exe_key)
+        discovered.append(entry)
+
     if prebuilt_dir:
         base_bin, worker_bin, base_manifest_dir = resolve_prebuilt_kernel_lib(prebuilt_dir, "base")
     else:
@@ -931,8 +967,14 @@ def _workspace_targets_sharded(
         base_bin = parse_artifact_executable(base_out, base_spec["lib_target"], require_lib_test=True)
         base_manifest_dir = str(Path(base_spec["manifest_dir"]).resolve())
 
-    app_runtime_bin = None
-    app_runtime_manifest_dir = None
+    register_binary({
+        "package": "chariox-kernel-base",
+        "target": "chariox_kernel_base",
+        "kind": "lib",
+        "executable": base_bin,
+        "manifest_dir": base_manifest_dir,
+    })
+
     ar_non_lib_targets = _non_lib_targets(packages[ISOLATED_APP_RUNTIME_PACKAGE]) if isolate_app_runtime else []
     if isolate_app_runtime:
         ar_out = subprocess.check_output(
@@ -940,170 +982,278 @@ def _workspace_targets_sharded(
             text=True,
             env=build_env,
         )
-        app_runtime_bin = parse_artifact_executable(ar_out, "chariox_app_runtime", require_lib_test=True)
-        ar_manifest_path = packages[ISOLATED_APP_RUNTIME_PACKAGE].get("manifest_path")
-        app_runtime_manifest_dir = str(
-            Path(ar_manifest_path).parent.resolve() if ar_manifest_path else Path("packages/app-runtime").resolve()
-        )
+        for entry in parse_artifact_test_executables(ar_out, packages=packages):
+            register_binary(entry)
+        ar_key = (ISOLATED_APP_RUNTIME_PACKAGE, "chariox_app_runtime", "lib")
+        if ar_key not in seen_keys:
+            app_runtime_bin = parse_artifact_executable(ar_out, "chariox_app_runtime", require_lib_test=True)
+            ar_manifest_path = packages[ISOLATED_APP_RUNTIME_PACKAGE].get("manifest_path")
+            register_binary({
+                "package": ISOLATED_APP_RUNTIME_PACKAGE,
+                "target": "chariox_app_runtime",
+                "kind": "lib",
+                "executable": app_runtime_bin,
+                "manifest_dir": str(
+                    Path(ar_manifest_path).parent.resolve() if ar_manifest_path else Path("packages/app-runtime").resolve()
+                ),
+            })
 
     compile_status = 0
-    for cmd in non_lib_and_doc:
-        if "--doc" not in cmd and cmd[: len(APP_RUNTIME)] != APP_RUNTIME:
-            build = subprocess.run([*cmd, "--no-run"], env=build_env)
-            if build.returncode and compile_status == 0:
-                compile_status = build.returncode
+    for cmd in build_commands:
+        rc, binaries = _compile_and_collect_test_binaries(cmd, build_env, packages)
+        if rc:
+            if compile_status == 0:
+                compile_status = rc
+            continue
+        for entry in binaries:
+            register_binary(entry)
+
     compile_elapsed_s = round(time.monotonic() - compile_started, 2)
-    print(f"WORKSPACE_TIMING phase=compile elapsed_s={compile_elapsed_s} status={compile_status}", flush=True)
+    print(
+        f"WORKSPACE_TIMING phase=compile elapsed_s={compile_elapsed_s} binaries={len(discovered)} status={compile_status}",
+        flush=True,
+    )
     if compile_status:
         return compile_status
 
-    base_env = {
-        **build_env,
-        "CARGO_MANIFEST_DIR": base_manifest_dir,
-        "CARGO_PKG_NAME": "chariox-kernel-base",
-        "CHARIOX_APP_NODE_WORKER_BIN": str(worker_bin),
-    }
-    base_listing = subprocess.check_output([str(base_bin), "--list"], text=True, cwd=base_manifest_dir, env=base_env)
-    listed_base, _ = select_kernel_lib_shard(base_listing, 0, base_shards)
-    shard_selections = []
-    for shard in range(base_shards):
-        _, selected = select_kernel_lib_shard(base_listing, shard, base_shards)
-        shard_selections.append((shard, selected))
-    # Static pre-flight guard: ensure the shard partition itself is exact before spawning workers.
-    static_names = [name for _, sel in shard_selections for name in sel]
-    if sorted(static_names) != listed_base:
-        raise ValueError("Static shard partition of chariox-kernel-base does not match --list")
+    # Authoritative --list inventory for EVERY libtest binary + static partition check.
+    # Custom harness (`harness = false`) binaries bypass --list and run whole in Phase 2.
+    harnessless = _harnessless_targets(packages)
+    inventory = {}
+    solo_queue = []
+    parallel_work = []
+    custom_harness_work = []
+    matched_solo_keys = set()
+    zero_test_binaries = 0
 
-    # Phase 1: Quiet solo phase for chariox-app-runtime teardown harness test (nothing beside it).
-    overall_status = 0
-    listed_app_runtime = []
-    remaining_app_runtime = []
-    app_runtime_records = []
-    if isolate_app_runtime:
-        ar_env = {
+    for entry in discovered:
+        key = (entry["package"], entry["target"], entry["kind"])
+        label = f"{entry['package']}:{entry['kind']}:{entry['target']}"
+        bin_env = {
             **build_env,
-            "CARGO_MANIFEST_DIR": app_runtime_manifest_dir,
-            "CARGO_PKG_NAME": ISOLATED_APP_RUNTIME_PACKAGE,
+            "CARGO_MANIFEST_DIR": entry["manifest_dir"],
+            "CARGO_PKG_NAME": entry["package"],
+            "CHARIOX_APP_NODE_WORKER_BIN": str(worker_bin),
         }
-        ar_listing = subprocess.check_output(
-            [str(app_runtime_bin), "--list"], text=True, cwd=app_runtime_manifest_dir, env=ar_env
+        if key in harnessless:
+            custom_harness_work.append({
+                "key": key,
+                "label": label,
+                "entry": entry,
+                "env": bin_env,
+            })
+            continue
+        listing = subprocess.check_output(
+            [str(entry["executable"]), "--list"],
+            text=True,
+            cwd=entry["manifest_dir"],
+            env=bin_env,
         )
-        listed_app_runtime, _ = select_kernel_lib_shard(ar_listing, 0, 1)
-        if ISOLATED_APP_RUNTIME_TEST not in listed_app_runtime:
-            raise ValueError(
-                f"Isolated test {ISOLATED_APP_RUNTIME_TEST} not found in {ISOLATED_APP_RUNTIME_PACKAGE} --list"
+        listed = list_binary_tests(listing)
+        inventory[key] = {
+            "entry": entry,
+            "label": label,
+            "env": bin_env,
+            "listed": listed,
+            "records": [],
+        }
+        if not listed:
+            zero_test_binaries += 1
+            continue
+
+        solo_names = []
+        for solo_key, reason in SOLO_TESTS.items():
+            if solo_key[:3] == key:
+                test_name = solo_key[3]
+                if test_name not in listed:
+                    raise ValueError(f"Isolated test {test_name} not found in {label} --list")
+                solo_names.append(test_name)
+                matched_solo_keys.add(solo_key)
+                solo_queue.append((key, label, entry, bin_env, test_name, reason))
+
+        remaining = [name for name in listed if name not in set(solo_names)]
+        if not remaining:
+            continue
+
+        if key == ("chariox-kernel-base", "chariox_kernel_base", "lib"):
+            shard_count = min(base_shards, len(remaining))
+        elif key in BINARY_SHARD_OVERRIDES:
+            shard_count = min(BINARY_SHARD_OVERRIDES[key], len(remaining))
+        else:
+            shard_count = 1
+
+        if shard_count > 1:
+            selected_all = []
+            for shard in range(shard_count):
+                selected = remaining[shard::shard_count]
+                selected_all.extend(selected)
+                parallel_work.append({
+                    "key": key,
+                    "label": f"{label}-shard-{shard:02d}/{shard_count}",
+                    "entry": entry,
+                    "env": bin_env,
+                    "names": selected,
+                    "priority": 0 if key[0] == "chariox-kernel-base" else 1,
+                })
+            if sorted(selected_all) != remaining:
+                raise ValueError(f"Static shard partition of {label} does not match --list")
+        else:
+            parallel_work.append({
+                "key": key,
+                "label": label,
+                "entry": entry,
+                "env": bin_env,
+                "names": remaining,
+                "priority": 2,
+            })
+
+    for solo_key in SOLO_TESTS:
+        pkg_name = solo_key[0]
+        if pkg_name in packages and pkg_name not in existing_excludes and solo_key not in matched_solo_keys:
+            raise ValueError(f"Expected solo test binary for {solo_key[:3]} was not discovered in workspace build")
+
+    # Phase 1: Quiet solo phase for tests that cannot run beside concurrent host processes.
+    overall_status = 0
+    if solo_queue:
+        solo_started = time.monotonic()
+        solo_status = 0
+        for idx, (key, label, entry, bin_env, test_name, reason) in enumerate(solo_queue):
+            print(f"WORKSPACE_SOLO label={label} test={test_name} reason={reason}", flush=True)
+            status, recs, _ = _run_binary_batches(
+                label=f"{label}-solo-{idx:02d}",
+                test_bin=entry["executable"],
+                names=[test_name],
+                batch_size=1,
+                seconds=seconds,
+                cwd=entry["manifest_dir"],
+                env=bin_env,
+                print_lock=print_lock,
             )
-        remaining_app_runtime = [name for name in listed_app_runtime if name != ISOLATED_APP_RUNTIME_TEST]
-        iso_status, iso_records, iso_elapsed_s = _run_binary_batches(
-            label="app-runtime-isolated-teardown",
-            test_bin=app_runtime_bin,
-            names=[ISOLATED_APP_RUNTIME_TEST],
-            batch_size=1,
-            seconds=seconds,
-            cwd=app_runtime_manifest_dir,
-            env=ar_env,
-            sandbox_prefix="i",
-            sandbox_index=0,
-            print_lock=print_lock,
-        )
-        app_runtime_records.extend(iso_records)
-        if iso_status and overall_status == 0:
-            overall_status = iso_status
+            inventory[key]["records"].extend(recs)
+            if status:
+                if solo_status == 0:
+                    solo_status = status
+                if overall_status == 0:
+                    overall_status = status
+        solo_elapsed_s = round(time.monotonic() - solo_started, 2)
         print(
-            f"WORKSPACE_TIMING phase=isolated_teardown elapsed_s={iso_elapsed_s} status={iso_status}",
+            f"WORKSPACE_TIMING phase=isolated_teardown elapsed_s={solo_elapsed_s} count={len(solo_queue)} status={solo_status}",
             flush=True,
         )
 
-    # Phase 2: Parallel execution pool sized from CPU cores and available memory.
-    parallel_tasks = base_shards + 1 + (1 if isolate_app_runtime and remaining_app_runtime else 0)
-    workers = compute_shard_workers(parallel_tasks, max_workers=max_workers)
+    # Phase 2: Run all binary shards, standalone binaries, custom-harness binaries, and doc tests in one pool.
+    parallel_work.sort(key=lambda item: (item["priority"], -len(item["names"]), item["label"]))
+    total_listed_all = sum(len(info["listed"]) for info in inventory.values())
+    total_tasks = len(parallel_work) + len(custom_harness_work) + 1
+    workers = worker_count(total_tasks, max_workers=max_workers)
     print(
-        f"WORKSPACE_PARALLEL target=base shards={base_shards} listed={len(listed_base)} "
-        f"workers={workers} batch_size={batch_size} cpus={host_cpu_count()} "
-        f"mem_avail_mib={host_mem_available_mib()}",
+        f"WORKSPACE_PARALLEL binaries={len(discovered) - zero_test_binaries - len(custom_harness_work)} "
+        f"custom_harness_binaries={len(custom_harness_work)} zero_test_binaries={zero_test_binaries} "
+        f"listed={total_listed_all} tasks={total_tasks} base_shards={base_shards} "
+        f"workers={workers} batch_size={batch_size}",
         flush=True,
     )
     tests_started = time.monotonic()
-    base_records = []
+    custom_executed = 0
+    custom_failed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {}
-        # Submit workspace non-lib/doc & remaining app-runtime tests alongside base shards.
-        ws_future = pool.submit(
+        doc_future = pool.submit(
             _run_command_group,
-            "workspace-rest",
-            non_lib_and_doc,
+            "workspace-doc",
+            doc_commands,
             seconds,
             build_env,
-            "w",
-            0,
             print_lock,
         )
-        futures[ws_future] = "workspace"
-        if isolate_app_runtime and remaining_app_runtime:
-            ar_rest_future = pool.submit(
-                _run_binary_batches,
-                "app-runtime-rest",
-                app_runtime_bin,
-                remaining_app_runtime,
-                batch_size,
+        futures[doc_future] = ("doc", None)
+        for item in custom_harness_work:
+            fut = pool.submit(
+                _run_command_group,
+                item["label"],
+                [[str(item["entry"]["executable"])]],
                 seconds,
-                app_runtime_manifest_dir,
-                {
-                    **build_env,
-                    "CARGO_MANIFEST_DIR": app_runtime_manifest_dir,
-                    "CARGO_PKG_NAME": ISOLATED_APP_RUNTIME_PACKAGE,
-                },
-                "a",
-                0,
+                item["env"],
                 print_lock,
+                cwd=item["entry"]["manifest_dir"],
             )
-            futures[ar_rest_future] = "app-runtime"
-        for shard, selected in shard_selections:
+            futures[fut] = ("custom", item["label"])
+        for item in parallel_work:
             fut = pool.submit(
                 _run_binary_batches,
-                f"base-shard-{shard:02d}/{base_shards}",
-                base_bin,
-                selected,
+                item["label"],
+                item["entry"]["executable"],
+                item["names"],
                 batch_size,
                 seconds,
-                base_manifest_dir,
-                base_env,
-                "p",
-                shard,
+                item["entry"]["manifest_dir"],
+                item["env"],
                 print_lock,
             )
-            futures[fut] = f"base-{shard:02d}"
+            futures[fut] = ("bin", item["key"])
 
         for fut in concurrent.futures.as_completed(futures):
-            kind = futures[fut]
-            if kind == "workspace":
+            kind, key = futures[fut]
+            if kind == "doc":
                 status, _ = fut.result()
                 if status and overall_status == 0:
                     overall_status = status
-            elif kind == "app-runtime":
-                status, recs, _ = fut.result()
-                app_runtime_records.extend(recs)
-                if status and overall_status == 0:
-                    overall_status = status
+            elif kind == "custom":
+                status, _ = fut.result()
+                custom_executed += 1
+                if status:
+                    custom_failed += 1
+                    if overall_status == 0:
+                        overall_status = status
             else:
                 status, recs, _ = fut.result()
-                base_records.extend(recs)
+                inventory[key]["records"].extend(recs)
                 if status and overall_status == 0:
                     overall_status = status
 
     tests_elapsed_s = round(time.monotonic() - tests_started, 2)
-    base_ok, _ = verify_executed_tests_by_name(listed_base, base_records, label="chariox-kernel-base")
-    if not base_ok and overall_status == 0:
-        overall_status = 1
-    if isolate_app_runtime:
-        ar_ok, _ = verify_executed_tests_by_name(
-            listed_app_runtime, app_runtime_records, label="chariox-app-runtime"
-        )
-        if not ar_ok and overall_status == 0:
+
+    # Exact by-name verification for EVERY non-empty compiled test binary.
+    agg_listed = agg_executed = agg_distinct = agg_missing = agg_extra = agg_dups = 0
+    agg_passed = agg_failed = agg_ignored = 0
+    agg_ok = True
+    checked_binaries = 0
+    for key, info in inventory.items():
+        if not info["listed"]:
+            continue
+        checked_binaries += 1
+        ok, report = verify_executed_tests_by_name(info["listed"], info["records"], label=info["label"])
+        agg_listed += report["listed"]
+        agg_executed += report["executed"]
+        agg_distinct += report["distinct"]
+        agg_missing += report["missing"]
+        agg_extra += report["extra"]
+        agg_dups += report["duplicates"]
+        agg_passed += report["passed"]
+        agg_failed += report["failed"]
+        agg_ignored += report["ignored"]
+        if not ok:
+            agg_ok = False
+            if overall_status == 0:
+                overall_status = 1
+
+    if custom_executed != len(custom_harness_work):
+        agg_ok = False
+        if overall_status == 0:
             overall_status = 1
+
+    print(
+        f"BY_NAME_PROOF label=workspace-all binaries={checked_binaries} "
+        f"custom_harness_binaries={custom_executed}/{len(custom_harness_work)} "
+        f"custom_harness_failed={custom_failed} zero_test_binaries={zero_test_binaries} "
+        f"listed={agg_listed} executed={agg_executed} distinct={agg_distinct} missing={agg_missing} "
+        f"extra={agg_extra} duplicates={agg_dups} passed={agg_passed} failed={agg_failed} "
+        f"ignored={agg_ignored} ok={agg_ok}",
+        flush=True,
+    )
     total_elapsed_s = round(time.monotonic() - total_started, 2)
     print(
-        f"WORKSPACE_TIMING phase=parallel_tests elapsed_s={tests_elapsed_s} workers={workers} status={overall_status}",
+        f"WORKSPACE_TIMING phase=parallel_tests elapsed_s={tests_elapsed_s} workers={workers} tasks={total_tasks} status={overall_status}",
         flush=True,
     )
     print(f"WORKSPACE_TIMING phase=total elapsed_s={total_elapsed_s} status={overall_status}", flush=True)
