@@ -878,10 +878,20 @@ export class MailActions {
       throw recipientAmbiguousError(said, candidates);
     }
 
-    // No direct search hit: check full contact list (up to 50) for close spelling / near matches.
+    // No direct search hit: check full contact list (up to 50) for exact punctuation-folded or near matches.
     const all = await this.#searchContactsStrict('', 50);
+    const allWithEmail = withEmail(all);
+    const exactFallback = allWithEmail.filter(
+      (p) => fold(p.name) === wanted || p.otherNames.some((n) => fold(n) === wanted),
+    );
+    if (exactFallback.length === 1) {
+      return formatSingleContactEmail(said, exactFallback[0]);
+    }
+    if (exactFallback.length > 1) {
+      throw recipientAmbiguousError(said, exactFallback);
+    }
     const near = dedupPeople(
-      withEmail(all).filter((p) => isNearNameMatch(wanted, fold(p.name), p.otherNames.map(fold))),
+      allWithEmail.filter((p) => isNearNameMatch(wanted, fold(p.name), p.otherNames.map(fold))),
     );
     if (near.length === 1) {
       throw recipientNearMatchError(said, near[0]);
