@@ -27,11 +27,6 @@ pub fn download_with(
     go_on: &dyn Fn() -> Result<(), String>,
 ) -> Result<(), String> {
     let partial = fetch(spec, dir, received, before, go_on)?;
-    if spec.id == super::parakeet::ID {
-        super::parakeet::install(&partial, &spec.path(dir))?;
-        return fs::remove_file(partial)
-            .map_err(|e| format!("Cannot remove Parakeet archive: {e}"));
-    }
     fs::rename(&partial, spec.path(dir))
         .map_err(|error| format!("cannot install the model: {error}"))
 }

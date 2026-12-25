@@ -824,7 +824,7 @@ async fn phone_stt_checks_the_model_and_the_persons_languages() {
     let (service, _) = service(dir.path(), ModelSpec::parakeet(), "");
     std::fs::write(dir.path().join("ggml-base-q5_1.bin"), MODEL_BYTES).unwrap();
     assert!(!service.model_ready());
-    assert_eq!(service.status(OWNER).model_size_bytes, 488_251_891);
+    assert_eq!(service.status(OWNER).model_size_bytes, 671_607_391);
     assert!(service
         .set_languages(OWNER, vec!["en".into(), "es".into()], false)
         .is_ok());
