@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { useEffectEvent, useLayoutEffect, type RefObject } from "react"
+import { useLayoutEffect, useRef, type RefObject } from "react"
 import {
   isPhoneSwipeTelemetryEnabled,
   PHONE_SWIPE_NO_END_MS,
@@ -66,8 +66,16 @@ export function useEdgeSwipe(
   perform: () => void,
   getDragTargets?: () => EdgeSwipeDragTargets | null,
 ) {
-  const run = useEffectEvent(perform)
-  const resolveDrag = useEffectEvent(() => getDragTargets?.() ?? null)
+  // React 19.2.6 does not refresh useEffectEvent inside React.memo components (row 2387),
+  // freezing callbacks from the first render (e.g. locked=true in PhoneStatusBar). Keep them in refs.
+  const performRef = useRef(perform)
+  const dragTargetsRef = useRef(getDragTargets)
+  useLayoutEffect(() => {
+    performRef.current = perform
+    dragTargetsRef.current = getDragTargets
+  })
+  const run = () => performRef.current()
+  const resolveDrag = () => dragTargetsRef.current?.() ?? null
   useLayoutEffect(() => {
     const element = ref.current!
     const telemetrySurface = telemetrySurfaceFor(zone)

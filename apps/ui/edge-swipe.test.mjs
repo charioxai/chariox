@@ -13,26 +13,17 @@ const origin = "http://127.0.0.1:4174"
 const phoneTimingScript = readFileSync(join(import.meta.dirname, "../kernel/src/transport/relay_client/local_browser/phone_timing.js"), "utf8")
 
 const harnessSource = `
-import { createElement, useRef, useState } from "react"
+import { createElement, memo, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { useEdgeSwipe } from "@chariox/ui-shell/terminal-os/use-edge-swipe"
 import { notePhoneKernelConnected, resetPhoneSwipeTelemetryStateForTest } from "@chariox/ui-shell/terminal-os/phone-swipe-telemetry"
 
-function EdgeHarness({ onDesk, onQuick }) {
-  const [inWindow, setInWindow] = useState(true)
-  const [quickOpen, setQuickOpen] = useState(false)
+const MemoEdgeBars = memo(function MemoEdgeBars({ locked, onDesk, onQuick, shellRef, inWindow }) {
   const barRef = useRef(null)
   const bottomRef = useRef(null)
-  const shellRef = useRef(null)
-
-  useEdgeSwipe(barRef, "top", () => {
-    setQuickOpen(true)
-    onQuick()
-  })
-  useEdgeSwipe(bottomRef, "bottom", () => {
-    setInWindow(false)
-    onDesk()
-  }, () => {
+  useEdgeSwipe(barRef, "top", () => { if (!locked) onQuick() })
+  useEdgeSwipe(bottomRef, "bottom", () => { if (!locked) onDesk() }, () => {
+    if (locked) return null
     const shell = shellRef.current
     if (!shell || shell.dataset.phoneWindow !== "true") return null
     return {
@@ -43,15 +34,40 @@ function EdgeHarness({ onDesk, onQuick }) {
       prompt: shell.querySelector(".prompt-bar"),
     }
   })
+  return createElement("div", null,
+    createElement("div", { ref: barRef, className: "phone-status-bar", style: { position: "fixed", top: 0, left: 0, right: 0, height: "32px", zIndex: 20, touchAction: "none" } }, "12:00"),
+    createElement("div", { ref: bottomRef, className: "phone-home-edge", style: { position: "fixed", bottom: 0, left: 0, right: 0, height: "16px", zIndex: 20, touchAction: "none", display: inWindow ? "grid" : "none" } }),
+  )
+})
+
+function EdgeHarness({ onDesk, onQuick, initialLocked = false }) {
+  const [inWindow, setInWindow] = useState(true)
+  const [quickOpen, setQuickOpen] = useState(false)
+  const [locked, setLocked] = useState(initialLocked)
+  const [deskVersion, setDeskVersion] = useState(1)
+  const shellRef = useRef(null)
+
+  const handleDesk = () => {
+    counts.lastDeskVersion = deskVersion
+    setInWindow(false)
+    onDesk()
+  }
+  const handleQuick = () => {
+    setQuickOpen(true)
+    onQuick()
+  }
 
   globalThis.__resetHarness = () => {
     setInWindow(true)
     setQuickOpen(false)
   }
+  globalThis.__setLocked = next => {
+    setLocked(next)
+    setDeskVersion(v => v + 1)
+  }
 
   return createElement("div", { className: "terminal-os", "data-phone-window": inWindow ? "true" : undefined },
-    createElement("div", { ref: barRef, className: "phone-status-bar", style: { position: "fixed", top: 0, left: 0, right: 0, height: "32px", zIndex: 20, touchAction: "none" } }, "12:00"),
-    createElement("div", { ref: bottomRef, className: "phone-home-edge", style: { position: "fixed", bottom: 0, left: 0, right: 0, height: "16px", zIndex: 20, touchAction: "none", display: inWindow ? "grid" : "none" } }),
+    createElement(MemoEdgeBars, { locked, onDesk: handleDesk, onQuick: handleQuick, shellRef, inWindow }),
     createElement("div", { ref: shellRef, className: "shell", "data-phone-window": inWindow ? "true" : undefined, style: { position: "fixed", inset: "32px 0 0 0" } },
       createElement("div", { className: "desktop-home", style: { position: "absolute", inset: 0 } }),
       createElement("aside", { className: "dock", style: { position: "absolute", bottom: 0, left: 0, right: 0, height: "48px" } }),
@@ -74,15 +90,16 @@ function EdgeHarness({ onDesk, onQuick }) {
   )
 }
 
-export const counts = { desk: 0, quick: 0 }
+export const counts = { desk: 0, quick: 0, lastDeskVersion: 0 }
 let root = null
 export function mountHarness(opts = {}) {
   counts.desk = 0
   counts.quick = 0
+  counts.lastDeskVersion = 0
   if (opts.resetTelemetry) resetPhoneSwipeTelemetryStateForTest()
   if (opts.connected !== undefined) notePhoneKernelConnected(Boolean(opts.connected))
   root ??= createRoot(document.getElementById("root"))
-  root.render(createElement(EdgeHarness, { onDesk: () => { counts.desk += 1 }, onQuick: () => { counts.quick += 1 } }))
+  root.render(createElement(EdgeHarness, { onDesk: () => { counts.desk += 1 }, onQuick: () => { counts.quick += 1 }, initialLocked: Boolean(opts.initialLocked) }))
 }
 `
 
@@ -293,6 +310,27 @@ test("resting finger elsewhere on glass never starts swipe home, while deliberat
   await h.swipePoints([[206, 12], [221, 14], [236, 16], [236, 90], [236, 180]], 240, { id: 103 })
   st = await h.state()
   assert.equal(st.quickOpen, true, "30px sideways then down on status bar must open Quick settings")
+})
+
+test("memo edge bars started locked work after unlock and call latest onDesk", async t => {
+  const h = await openHarness(t, { initialLocked: true })
+  if (!h) return
+  await h.swipePoints(straight(206, 792, 460), 200)
+  let st = await h.state()
+  assert.equal(st.inWindow, true, "while locked, home swipe must do nothing")
+
+  await h.page.evaluate(() => globalThis.__setLocked(false))
+  await h.page.waitForTimeout(50)
+
+  await h.swipePoints(straight(206, 792, 460), 200)
+  st = await h.state()
+  assert.equal(st.inWindow, false, "after unlock, home swipe must close window")
+  assert.equal(await h.page.evaluate(() => globalThis.edgeHarness.counts.lastDeskVersion), 2, "must call updated onDesk callback")
+
+  await h.reset()
+  await h.swipePoints(straight(206, 12, 180), 200)
+  st = await h.state()
+  assert.equal(st.quickOpen, true, "after unlock, status-bar pull-down must open Quick settings")
 })
 
 test("dev-only phone_timing telemetry for edge swipes is silent when off and logs typed outcomes when on", async t => {
