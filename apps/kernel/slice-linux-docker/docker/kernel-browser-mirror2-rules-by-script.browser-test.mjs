@@ -9,8 +9,8 @@ import test from "node:test";
 import { constants, inflateRawSync } from "node:zlib";
 import { KernelBrowserHost } from "./kernel-browser-host.mjs";
 
-const page = `<!doctype html><html style="--text: italic 700 31px/1.5 serif; --edge: 3px solid rgb(1, 2, 3); --back: rgb(255, 0, 0); --tab: rgb(0, 0, 255); --ink: rgb(255, 0, 0); --line: 1px solid; --key: rgb(0, 0, 255); --wide: oklch(0.6 0.15 250); --field: rgb(255, 255, 255); --mix: 1px solid color-mix(in srgb, currentColor 50%, transparent)"><style id="s"></style><style id="print" media="print"></style>
-<p class="title">a</p><p class="title loud">b</p><p class="title">c</p><p class="note">d</p><p class="narrow twice printed">f</p><p class="fade">i</p><button class="wide">n</button><input class="field"><input class="field"><input class="field"><div class="around">j<p class="point">k</p></div><p class="tab active">l</p><p class="tab">m</p><p class="tab">n</p><div class="ink"><p class="line">o</p></div><p class="btn">p</p><button class="key">q</button><button class="key">r</button><button class="key">s</button><button class="lone">t</button><button class="act">u</button><button class="act">v</button><p class="mix">w</p><div class="outer">g<p class="inner">h</p></div><script>
+const page = `<!doctype html><html style="--text: italic 700 31px/1.5 serif; --edge: 3px solid rgb(1, 2, 3); --back: rgb(255, 0, 0); --tab: rgb(0, 0, 255); --ink: rgb(255, 0, 0); --line: 1px solid; --key: rgb(0, 0, 255); --wide: oklch(0.6 0.15 250); --field: rgb(255, 255, 255); --fresh: rgb(10, 20, 30); --mix: 1px solid color-mix(in srgb, currentColor 50%, transparent)"><style id="s"></style><style id="print" media="print"></style>
+<p class="title">a</p><p class="title loud">b</p><p class="title">c</p><p class="note">d</p><p class="narrow twice printed">f</p><p class="fade">i</p><button class="wide">n</button><input class="field"><input class="field"><input class="field"><div class="around">j<p class="point">k</p></div><p class="tab active">l</p><p class="tab">m</p><p class="tab">n</p><div class="ink"><p class="line">o</p></div><p class="btn">p</p><button class="key">q</button><button class="key">r</button><button class="key">s</button><button class="lone">t</button><button class="act">u</button><button class="act">v</button><button class="fresh">z</button><p class="mix">w</p><div class="outer">g<p class="inner">h</p></div><script>
 const add = (id, rules) => { for (const rule of rules) document.getElementById(id).sheet.insertRule(rule, document.getElementById(id).sheet.cssRules.length); };
 add('s', ['.title{font:var(--text);line-height:2}', '.title.loud{font-size:50px}', '.note::before{content:"x";border-left:var(--edge);border-left-style:dotted}',
   '@media (min-width: 1px){.note{padding:var(--gap, 7px 9px);padding-top:0}}', '@media (max-width: 1px){.narrow{font:var(--text);line-height:9}}', '.late{font:var(--text);line-height:3}',
@@ -21,6 +21,7 @@ add('s', ['.title{font:var(--text);line-height:2}', '.title.loud{font-size:50px}
   '.act{background:var(--key);background-size:cover}', '.act:disabled{background-color:rgb(1, 1, 1)}', '.act:focus{--ring:1}',
   '.wide{background:var(--wide);background-size:cover}', '.wide:focus{color:rgb(9, 9, 9)}',
   '.field{background:var(--field);background-size:cover}', '.field:focus{background-color:rgb(255, 255, 255)}',
+  '.fresh{background:var(--fresh);background-size:cover}',
   '.mix{color:rgb(0, 0, 255);border:var(--mix);border-left-width:0}', '.mix:hover{color:rgb(0, 128, 0)}',
   '.ink{color:var(--ink);transition:color .3s}', '.line{border:var(--line);border-left-width:0}', '.btn{color:rgb(0, 0, 255);border:var(--line);border-left-width:0}', '.btn:hover{color:rgb(0, 128, 0)}', '@page{margin:var(--gap, 3px);margin-top:0}',
   '@supports (display: block){@media (max-width: 1px){.twice{font:var(--text);line-height:4}} .twice{font:var(--text);line-height:4}}',
@@ -167,16 +168,20 @@ test("rules added by script keep what Chrome does not tell of them", async t => 
   await evaluate(`document.getElementById('theme').textContent = ':root{--text:italic 700 47px/1.5 serif !important}'`);
   await until("a read while the mixed colour is pointed at", shows(47));
   assert.equal(mixed(texts.at(-1)), before);
-  // A CSSOM insertRule within <50 ms of a previous read while an element enters :focus must not bake the :focus colour into the base rule.
+  // A :focus rule inserted via CSSOM immediately (<50 ms) after a read while the lone matching element enters :focus
+  // must not be missed by a stale state-rule cache and bake the :focus colour into the base rule.
   await point(1, 1);
-  await evaluate(`document.activeElement?.blur?.(); document.documentElement.style.setProperty('--key', 'rgb(10, 20, 30)')`);
-  await until("the keys' fresh base colour before immediate focus+insertRule", back(".key", [10, 20, 30]));
+  await evaluate(`document.activeElement?.blur?.(); document.getElementById('theme').textContent = ':root{--text:italic 700 48px/1.5 serif !important}'`);
+  await until("a read immediately before inserting .fresh:focus", shows(48));
+  assert(back(".fresh", [10, 20, 30])(texts.at(-1)), rule(texts.at(-1), ".fresh"));
   await evaluate(`(() => {
     const s = document.getElementById('s').sheet;
-    s.insertRule('.probe-a { opacity: 0.9; }', s.cssRules.length);
-    document.querySelector('.key').focus();
+    s.insertRule('.fresh:focus { background-color: rgb(250, 10, 10); }', s.cssRules.length);
+    document.querySelector('.fresh').focus();
     s.insertRule('.probe-b { opacity: 0.8; }', s.cssRules.length);
+    document.getElementById('theme').textContent = ':root{--text:italic 700 49px/1.5 serif !important}';
   })()`);
-  await until("second insertRule arrived during focus within <50 ms", text => text.includes(".probe-b"));
-  assert(back(".key", [10, 20, 30])(texts.at(-1)), `base rule must keep base colour, not focus colour: ${rule(texts.at(-1), ".key")}`);
+  await until("fresh :focus rule arrived during focus within <50 ms", text => text.includes(".probe-b") && shows(49)(text));
+  assert.equal(await evaluate(`getComputedStyle(document.querySelector('.fresh')).backgroundColor`), "rgb(250, 10, 10)");
+  assert(back(".fresh", [10, 20, 30])(texts.at(-1)), `base rule must keep base colour, not :focus colour: ${rule(texts.at(-1), ".fresh")}`);
 });
