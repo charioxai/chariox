@@ -7,7 +7,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import type { KernelRequest } from "@chariox/terminal-domain"
 import { ActionNoticeProvider } from "../../data/data-context.js"
-import { readLiveVoice, type LiveVoiceChoice, type LiveVoiceStatus } from "../../data/live-voice.js"
+import { readLastLiveVoiceFailure, readLiveVoice, type LiveVoiceChoice, type LiveVoiceStatus } from "../../data/live-voice.js"
 import { id } from "../../shell-test-support.js"
 import { CallVoiceRow } from "./call-voice-row.js"
 
@@ -160,4 +160,12 @@ test("the row looks for the key that the machine would use", async t => {
   assert.deepEqual(await found(null, [], { ...locked, awaiting_passphrase: true }), ["missing", "OpenAI"], "a Vault that is not set up yet holds no key")
   state.awaiting_passphrase = false
   assert.deepEqual(await found(null, [], { unlocked: false, path: "" }), ["missing", "OpenAI"], "a Vault without a file has no lock")
+})
+
+test("row 2046: readLastLiveVoiceFailure in data/live-voice reads the latest answered agent call fallback", async t => {
+  const { state, navigator } = machine(t)
+  state.calls = [agentCall(2000, noCredit), agentCall(1000)]
+  assert.equal(await readLastLiveVoiceFailure(navigator, id("phone-k1")), noCredit)
+  state.calls = [agentCall(3000), agentCall(2000, noCredit)]
+  assert.equal(await readLastLiveVoiceFailure(navigator, id("phone-k1")), null)
 })
