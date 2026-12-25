@@ -65,6 +65,8 @@ class OwnPicture:
         # A press waits for the kernel's next word.
         self._pressed_last = False
         self._tick = None
+        # A window that is shown for the first time gets its size from the compositor only after the picture is asked for.
+        window.connect("size-allocate", self._window_has_size)
 
     @property
     def rings(self):
@@ -92,6 +94,18 @@ class OwnPicture:
         self._pressed_last = False
         if self._tick is None:
             self._tick = self._GLib.timeout_add(1000, self._write_time)
+
+    def _window_has_size(self, _window, place):
+        if self._shown and self._shown[3] != (place.width, place.height):
+            self._GLib.idle_add(self._fit)
+
+    def _fit(self):
+        size = self._window.get_allocated_width(), self._window.get_allocated_height()
+        if self._shown and self._shown[3] != size:
+            screen, call, dark, _size = self._shown
+            self._shown = (screen, call, dark, size)
+            self._draw(screen, call, "dark" if dark else "light", size)
+        return False
 
     def hide(self):
         if self._tick is not None:

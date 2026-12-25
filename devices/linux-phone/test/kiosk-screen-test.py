@@ -1194,6 +1194,31 @@ class KioskScreenTests(unittest.TestCase):
                 ctrl.on_cover_release_timeout(6.0 + ks.NEUTRAL_AFTER_SECS)
                 self.assertEqual(events, [])
 
+    def test_row_2385_each_call_gives_the_page_a_full_second(self):
+        def an_earlier_call(ctrl):
+            ctrl.on_call_ringing(True, 5.2)
+            ctrl.on_call_waits(True, 5.2)
+            ctrl.on_ring_screen_drawn("1", 5.5)
+            ctrl.on_call_waits(False, 5.6)
+            ctrl.on_ring_screen_drawn(None, 5.6)
+            ctrl.on_call_ringing(False, 5.6)
+
+        def a_wake_from_a_black_lock_screen(ctrl):
+            ctrl.on_page_lit(False, 5.0)
+            ctrl._uncover(5.2)
+            ctrl.on_page_lit(True, 5.35)
+
+        for before in (an_earlier_call, a_wake_from_a_black_lock_screen):
+            with self.subTest(before.__name__):
+                ctrl, events, _scheduled, releases = self._awake_on_drawn_lock_screen()
+                before(ctrl)
+                self.assertEqual(releases[-1], ("schedule", ks.NEUTRAL_AFTER_SECS))
+                ctrl.on_call_ringing(True, 6.0)
+                ctrl.on_call_waits(True, 6.0)
+                self.assertIsNone(ctrl.on_cover_release_timeout(6.2), "the timer of before")
+                self.assertEqual(events, [])
+                self.assertEqual(ctrl.on_cover_release_timeout(7.0), "neutral")
+
     def test_row_2385_an_unlocked_screen_is_left_to_the_page(self):
         ctrl, events, _scheduled, releases = self._make_controller()
         ctrl.on_page_shows((False, False), 0.0)
