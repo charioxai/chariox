@@ -5,6 +5,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act, cleanup, fireEvent, render } from "@testing-library/react"
 import { createDataStore, type KernelId, type Navigator } from "@chariox/terminal-domain"
+import { appAgentPermissionsResource } from "@chariox/terminal-domain/dist/data/app-agent-permissions-resource.js"
 import { DataProvider } from "../data/data-context.js"
 import { createAppChromeBridge, type AppKnownAgent, type AppPickedAgent } from "../programs/app-view-chrome-bridge.js"
 import { useAppAgentPick } from "../programs/use-app-agent-pick.js"
@@ -35,7 +36,8 @@ const answers = async (_kernel: KernelId, request: Record<string, any>) => {
   }
   return { AppAgentPermissions: { installation_id: "app-todo", permissions: [...kept].map(([agent_id, decision]) => ({ agent_id, agent_name: "", decision, decided_at_ms: 1 })) } }
 }
-test.beforeEach(() => { kept.clear(); sent.length = 0; refuses = false; apart = false })
+let store = createDataStore({ principal: "person-1", persistence: null })
+test.beforeEach(() => { kept.clear(); sent.length = 0; refuses = false; apart = false; store = createDataStore({ principal: "person-1", persistence: null }) })
 
 const navigator = {
   requestKernel: answers,
@@ -54,7 +56,6 @@ const navigator = {
   assistants: still({ [here]: [assistant("s1", "Ada", "a-ada")], [away]: [assistant("s9", "Bob", "a-bob")] }),
   prompts: { pendingDeletes: still([]) },
 } as unknown as Navigator
-const store = createDataStore({ principal: "person-1", persistence: null })
 
 const click = (selector: string) => fireEvent.click(document.querySelector(selector)!)
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
@@ -203,4 +204,17 @@ test("the App's call waits for the person, a second one is refused, and closing 
 
   const untrusted = createAppChromeBridge(callbacks).wrapCall(async () => null)
   await assert.rejects(untrusted("chariox.ui.pickAgent", {}), { code: "AGENT_PICK_NOT_ALLOWED" })
+})
+
+test("row 2046: AgentPicker reads and writes app agent permissions through the DataStore resource", async () => {
+  const { chosen } = open()
+  await settle()
+  fireEvent.input(document.querySelector(".agents-search input")!, { target: { value: "plan" } })
+  click("[data-agent]")
+  await settle()
+  assert.equal(chosen[0]?.id, "a1")
+
+  const stored = store.view(appAgentPermissionsResource, here, { installationId: "app-todo" })
+  assert.equal(stored.state, "data", "picking an agent must publish updated permissions into DataStore for peer views")
+  assert.deepEqual(stored.data.map(entry => [entry.agentId, entry.decision]), [["a1", "always"]])
 })
