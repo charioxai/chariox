@@ -21,6 +21,8 @@ GLASS_REPORT_MARK = "\u2061"
 GLASS_LOCK_MARK = "\u2062"
 GLASS_CALL_MARK = "\u2063"
 GLASS_LISTENS_MARK = "\u2064"
+# The page wears a dark look.
+GLASS_DARK_MARK = "\u206a"
 
 _ERROR_SUBSTRINGS = (
     "chrome-error:",
@@ -337,6 +339,11 @@ class ToplevelWatcher:
             h["done"] and GLASS_REPORT_MARK in h["title"] and GLASS_LISTENS_MARK in h["title"]
             for h in self._handles.values()
         )
+
+    def page_dark(self):
+        """Whether the Chariox page wears a dark look, or None while no page reports."""
+        titles = [h["title"] for h in self._handles.values() if h["done"] and GLASS_REPORT_MARK in h["title"]] if self._drain() else []
+        return any(GLASS_DARK_MARK in title for title in titles) if titles else None
 
     def browser_status(self):
         """Return True when Chromium maps a valid page, False on error/stuck page, None while loading."""

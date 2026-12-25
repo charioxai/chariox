@@ -285,6 +285,17 @@ impl KernelRuntimeOwnedState {
         });
     }
 
+    /// What a call card says that still waits for the person.
+    pub(in crate::runtime::state) fn open_call_card_message(&self, id: &str) -> Option<String> {
+        self.pending_interactions
+            .write()
+            .get(id)
+            .filter(|pending| pending.belongs_to(&self.session_store))
+            .and_then(|pending| pending.kernel_wide_interaction.as_ref())
+            .filter(|card| card.call().is_some())
+            .map(|card| card.message().to_owned())
+    }
+
     /// Changes a call card that still waits for the person; an unchanged card is not shown again.
     pub(in crate::runtime::state) fn update_call_card(
         &self,

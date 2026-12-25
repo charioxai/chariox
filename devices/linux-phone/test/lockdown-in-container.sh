@@ -48,6 +48,7 @@ check "gettys masked" "for u in getty@tty1 getty@tty6 serial-getty@ttyMSM0; do [
 check "logind keeps no VT" "grep -q '^NAutoVTs=0' /etc/systemd/logind.conf.d/chariox-lockdown.conf && grep -q '^ReserveVT=0' /etc/systemd/logind.conf.d/chariox-lockdown.conf"
 check "logind ignores short power press and keeps long-press poweroff" "grep -q '^HandlePowerKey=ignore' /etc/systemd/logind.conf.d/chariox-lockdown.conf && grep -q '^HandlePowerKeyLongPress=poweroff' /etc/systemd/logind.conf.d/chariox-lockdown.conf"
 check "kiosk screen controller installed" "[ -f /usr/local/libexec/chariox/kiosk_screen.py ] && [ \"\$(stat -c %a /usr/local/libexec/chariox/kiosk_screen.py)\" = 644 ]"
+check "the display program can draw a call in the page's letters" "(cd /usr/local/libexec/chariox && python3 -c 'import json, kiosk_own_picture as own; json.loads(own.LOOK_PATH.read_text())') && [ \"\$(ls /usr/local/libexec/chariox/call-*.png | wc -l)\" = 4 ] && fc-list | grep -q '/chariox/instrument-sans-latin\.'"
 check "kiosk unit enabled, runs phoc as mobian" "[ -L /etc/systemd/system/graphical.target.wants/chariox-kiosk.service ] && grep -q '^User=mobian' /etc/systemd/system/chariox-kiosk.service && grep -q '^ExecStart=/usr/bin/env DBUS_SESSION_BUS_ADDRESS=disabled: /usr/bin/phoc ' /etc/systemd/system/chariox-kiosk.service"
 check "kiosk unit verifies (systemd-analyze)" "systemd-analyze verify /etc/systemd/system/chariox-kiosk.service > /tmp/verify.txt 2>&1"
 check "boots to graphical.target" "[ \"\$(systemctl get-default)\" = graphical.target ]"
