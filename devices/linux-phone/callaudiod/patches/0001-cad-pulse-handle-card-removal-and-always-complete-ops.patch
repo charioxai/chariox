@@ -13,8 +13,8 @@ while the card remains present, refcount CadPulseOperation so every D-Bus
 operation completes (returning false when the card is gone or PulseAudio
 fails), and guard active_port/active_profile2 against NULL.
 
---- a/src/cad-pulse.c	2024-07-02 09:38:46.000000000 +0000
-+++ b/src/cad-pulse.c	2026-12-25 15:11:47.358006549 +0000
+--- a/src/cad-pulse.c
++++ b/src/cad-pulse.c
 @@ -51,6 +51,8 @@
      CallAudioMode audio_mode;
      CallAudioSpeakerState speaker_state;
@@ -195,16 +195,25 @@ fails), and guard active_port/active_profile2 against NULL.
          break;
      default:
          g_return_if_reached();
-@@ -667,6 +742,8 @@
+@@ -667,10 +742,14 @@
  
  static void pulseaudio_cleanup(CadPulse *self)
  {
 +    g_clear_handle_id(&self->init_idle_id, g_source_remove);
 +    clear_card_state(self);
      if (self->ctx) {
-         pa_context_disconnect(self->ctx);
-         pa_context_unref(self->ctx);
-@@ -724,11 +801,6 @@
+-        pa_context_disconnect(self->ctx);
+-        pa_context_unref(self->ctx);
+-        self->ctx = NULL;
++        pa_context *ctx = g_steal_pointer(&self->ctx);
++        pa_context_set_state_callback(ctx, NULL, NULL);
++        pa_context_set_subscribe_callback(ctx, NULL, NULL);
++        pa_context_disconnect(ctx);
++        pa_context_unref(ctx);
+     }
+ }
+ 
+@@ -724,11 +803,6 @@
      GObjectClass *parent_class = g_type_class_peek(G_TYPE_OBJECT);
      CadPulse *self = CAD_PULSE(object);
  
@@ -216,7 +225,7 @@ fails), and guard active_port/active_profile2 against NULL.
      pulseaudio_cleanup(self);
  
      if (self->loop) {
-@@ -750,6 +822,9 @@
+@@ -750,6 +824,9 @@
  static void cad_pulse_init(CadPulse *self)
  {
      self->manager = G_OBJECT(cad_manager_get_default());
@@ -226,7 +235,7 @@ fails), and guard active_port/active_profile2 against NULL.
      self->audio_mode = CALL_AUDIO_MODE_UNKNOWN;
      self->speaker_state = CALL_AUDIO_SPEAKER_UNKNOWN;
      self->mic_state = CALL_AUDIO_MIC_UNKNOWN;
-@@ -819,10 +894,10 @@
+@@ -819,10 +896,10 @@
                  }
              }
  
@@ -239,7 +248,7 @@ fails), and guard active_port/active_profile2 against NULL.
      }
  }
  
-@@ -833,23 +908,41 @@
+@@ -833,23 +910,41 @@
      pa_operation *op = NULL;
      const char *target_verb = NULL;
  
@@ -285,7 +294,7 @@ fails), and guard active_port/active_profile2 against NULL.
          g_debug("switching to voice profile");
          target_verb = SND_USE_CASE_VERB_VOICECALL;
      }
-@@ -857,8 +950,9 @@
+@@ -857,8 +952,9 @@
      if (target_verb) {
          uint32_t target_priority = 0;
          const char *target_profile = NULL;
@@ -296,7 +305,7 @@ fails), and guard active_port/active_profile2 against NULL.
              profile = info->profiles2[i];
  
              if (profile->available &&
-@@ -871,18 +965,24 @@
+@@ -871,18 +967,24 @@
  
          if (target_profile) {
              g_debug("target profile: '%s'", target_profile);
@@ -328,7 +337,7 @@ fails), and guard active_port/active_profile2 against NULL.
  }
  
  static void set_output_port(pa_context *ctx, const pa_sink_info *info, int eol, void *data)
-@@ -890,17 +990,36 @@
+@@ -890,17 +992,36 @@
      CadPulseOperation *operation = data;
      pa_operation *op = NULL;
      const gchar *target_port;
@@ -367,7 +376,7 @@ fails), and guard active_port/active_profile2 against NULL.
  
      if (operation->op && operation->op->type == CAD_OPERATION_SELECT_MODE) {
          /*
-@@ -927,21 +1046,28 @@
+@@ -927,21 +1048,28 @@
              target_port = get_available_sink_port(info, operation->pulse->speaker_port);
      }
  
@@ -405,7 +414,7 @@ fails), and guard active_port/active_profile2 against NULL.
  }
  
  /**
-@@ -952,12 +1078,13 @@
+@@ -952,12 +1080,13 @@
   */
  void cad_pulse_select_mode(CallAudioMode mode, CadOperation *cad_op)
  {
@@ -421,7 +430,7 @@ fails), and guard active_port/active_profile2 against NULL.
      }
  
      /*
-@@ -965,9 +1092,12 @@
+@@ -965,9 +1094,12 @@
       */
      g_assert(cad_op->type == CAD_OPERATION_SELECT_MODE);
  
@@ -437,7 +446,7 @@ fails), and guard active_port/active_profile2 against NULL.
  
      if (mode != CALL_AUDIO_MODE_CALL) {
          /*
-@@ -1010,29 +1140,34 @@
+@@ -1010,29 +1142,34 @@
                                                 set_output_port, operation);
      }
  
@@ -479,7 +488,7 @@ fails), and guard active_port/active_profile2 against NULL.
      }
  
      /*
-@@ -1040,42 +1175,45 @@
+@@ -1040,42 +1177,45 @@
       */
      g_assert(cad_op->type == CAD_OPERATION_ENABLE_SPEAKER);
  
@@ -537,7 +546,7 @@ fails), and guard active_port/active_profile2 against NULL.
      }
  
      /*
-@@ -1083,23 +1221,22 @@
+@@ -1083,23 +1223,22 @@
       */
      g_assert(cad_op->type == CAD_OPERATION_MUTE_MIC);
  
@@ -565,7 +574,7 @@ fails), and guard active_port/active_profile2 against NULL.
          op = pa_context_set_source_mute_by_index(operation->pulse->ctx,
                                                   operation->pulse->source_id, 1,
                                                   operation_complete_cb, operation);
-@@ -1107,6 +1244,9 @@
+@@ -1107,6 +1246,9 @@
  
      if (op) {
          pa_operation_unref(op);
@@ -575,7 +584,7 @@ fails), and guard active_port/active_profile2 against NULL.
      } else {
          g_debug("%s: nothing to be done", __func__);
          operation_complete_cb(operation->pulse->ctx, 1, operation);
-@@ -1115,13 +1255,14 @@
+@@ -1115,13 +1257,14 @@
      return;
  
  error:

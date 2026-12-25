@@ -22,7 +22,27 @@ while [[ $# -gt 0 ]]; do
 done
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/callaudiod-standin-XXXXXX")
+active_suite_pids=()
+extra_pids=()
+stop_active_suite() {
+  local p
+  for p in "${active_suite_pids[@]:-}"; do
+    [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
+  done
+  if (( ${#active_suite_pids[@]} > 0 )); then
+    sleep 0.2
+    for p in "${active_suite_pids[@]:-}"; do
+      [[ -n "$p" ]] && kill -9 "$p" 2>/dev/null || true
+    done
+  fi
+  active_suite_pids=()
+}
 cleanup_top() {
+  stop_active_suite
+  local p
+  for p in "${extra_pids[@]:-}"; do
+    [[ -n "$p" ]] && kill "$p" 2>/dev/null || true
+  done
   rm -rf "$work" 2>/dev/null || true
 }
 trap cleanup_top EXIT
@@ -120,35 +140,24 @@ run_suite() {
   export HOME="$rdir/home"
   export DBUS_SESSION_BUS_ADDRESS="unix:path=$rdir/run/bus"
 
-  local pids=()
-  stop_suite() {
-    local p
-    for p in "${pids[@]:-}"; do
-      kill "$p" 2>/dev/null || true
-    done
-    sleep 0.2
-    for p in "${pids[@]:-}"; do
-      kill -9 "$p" 2>/dev/null || true
-    done
-  }
-  trap stop_suite RETURN
+  active_suite_pids=()
 
   dbus-daemon --session --address="$DBUS_SESSION_BUS_ADDRESS" --nofork --nopidfile >"$rdir/dbus.log" 2>&1 &
-  pids+=($!)
+  active_suite_pids+=($!)
   sleep 0.3
 
   pipewire >"$rdir/pw.log" 2>&1 &
-  pids+=($!)
+  active_suite_pids+=($!)
   sleep 0.4
 
   pipewire-pulse >"$rdir/pw-pulse.log" 2>&1 &
   local pw_pulse_pid=$!
-  pids+=($pw_pulse_pid)
+  active_suite_pids+=($pw_pulse_pid)
   sleep 0.4
 
   wireplumber >"$rdir/wp.log" 2>&1 &
   local wp_pid=$!
-  pids+=($wp_pid)
+  active_suite_pids+=($wp_pid)
 
   local id1=""
   for _ in $(seq 1 40); do
@@ -162,7 +171,8 @@ run_suite() {
   echo "[$label] initial card_id=$id1 pw_pulse_pid=$pw_pulse_pid"
 
   G_MESSAGES_DEBUG=all "$bin" >"$rdir/callaudiod.log" 2>&1 &
-  pids+=($!)
+  local callaudiod_pid=$!
+  active_suite_pids+=($callaudiod_pid)
   sleep 0.8
 
   call_dbus() {
@@ -234,6 +244,7 @@ run_suite() {
     grep -E "card has no usable|no available output" "$rdir/callaudiod.log" | tail -n 10
     [[ "$rc_back" -eq 124 ]] || { echo "[$label] UNEXPECTED: expected hang (124), got rc=$rc_back out=$out_back"; return 1; }
     echo "[$label] CONFIRMED RED: unpatched callaudiod hung after card_id $id1 -> $id2"
+    stop_active_suite
     return 0
   fi
 
@@ -245,7 +256,7 @@ run_suite() {
   sleep 0.5
   wireplumber >"$rdir/wp2.log" 2>&1 &
   wp_pid=$!
-  pids+=($wp_pid)
+  active_suite_pids+=($wp_pid)
   local id3=""
   for _ in $(seq 1 40); do
     id3=$(pactl list cards short 2>/dev/null | awk '/Dummy|dummy/ {print $1; exit}' || true)
@@ -298,6 +309,15 @@ run_suite() {
   prof_end=$(pactl list cards | awk '/Active Profile:/ {print substr($0, index($0,$3)); exit}')
   echo "[$label] hang-up: $r_end AudioMode=$(get_prop AudioMode) ActiveProfile=$prof_end"
   echo "$r_end" | grep -q "(true,)" && echo "$prof_end" | grep -q "HiFi"
+
+  # Clean SIGTERM shutdown must not abort (PA_CONTEXT_TERMINATED re-entrancy regression check)
+  kill -TERM "$callaudiod_pid"
+  local term_rc=0
+  wait "$callaudiod_pid" || term_rc=$?
+  echo "[$label] clean SIGTERM exit_code=$term_rc"
+  [[ "$term_rc" -eq 0 ]] || { echo "[$label] FAIL: callaudiod exited $term_rc on SIGTERM (expected 0, not SIGABRT)"; return 1; }
+
+  stop_active_suite
 }
 
 echo "=== 3. RED proof on unpatched callaudiod 0.1.10 ==="
@@ -329,7 +349,7 @@ dbus_addr="unix:path=$work/dbus-run/bus"
 XDG_DATA_DIRS="$fakeroot/usr/local/share:$fakeroot/usr/share" \
   dbus-daemon --session --address="$dbus_addr" --nofork --nopidfile >"$work/dbus-override.log" 2>&1 &
 dpid=$!
-trap 'kill "$dpid" 2>/dev/null || true; cleanup_top' EXIT
+extra_pids+=($dpid)
 sleep 0.3
 
 DBUS_SESSION_BUS_ADDRESS="$dbus_addr" gdbus call --session \
@@ -341,6 +361,16 @@ act_pid=$(DBUS_SESSION_BUS_ADDRESS="$dbus_addr" gdbus call --session \
 act_exe=$(readlink -f "/proc/$act_pid/exe")
 echo "[dbus-override] installed -> pid=$act_pid exe=$act_exe"
 test "$act_exe" = "$(readlink -f "$fakeroot/usr/local/libexec/chariox/callaudiod")"
+
+# Verify install-callaudiod.sh check ignores an inherited DBUS_SESSION_BUS_ADDRESS when targeting another user
+other_user=$( [[ "$(id -u)" -eq 0 ]] && echo "nobody" || echo "root" )
+cross_check=$(DBUS_SESSION_BUS_ADDRESS="$dbus_addr" "$work/kit-patched/install-callaudiod.sh" check --user "$other_user" || true)
+echo "[dbus-override] cross-user check (--user $other_user): $cross_check"
+echo "$cross_check" | grep -q "running_pid=none"
+same_check=$(DBUS_SESSION_BUS_ADDRESS="$dbus_addr" "$work/kit-patched/install-callaudiod.sh" check --user "$(id -un)" || true)
+echo "[dbus-override] same-user check (--user $(id -un)): $same_check"
+echo "$same_check" | grep -q "running_pid=${act_pid}"
+
 kill "$act_pid" 2>/dev/null || true
 sleep 0.3
 

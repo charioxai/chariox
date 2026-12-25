@@ -40,15 +40,18 @@ STATE_DIR="${ROOT}/var/lib/chariox-callaudiod"
 KIT_DIR="${STATE_DIR}/kit"
 
 run_as_session() {
+  local uid=""
+  uid=$(id -u "$TARGET_USER" 2>/dev/null || true)
   if [[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ]]; then
-    "$@"
-    return $?
+    if [[ -n "$uid" && "$(id -u)" -eq "$uid" ]]; then
+      "$@"
+      return $?
+    fi
   fi
-  local uid
-  uid=$(id -u "$TARGET_USER" 2>/dev/null) || return 1
+  [[ -n "$uid" ]] || return 1
   local bus="/run/user/${uid}/bus"
   [[ -S "$bus" ]] || return 1
-  if [[ $(id -u) -eq "$uid" ]]; then
+  if [[ "$(id -u)" -eq "$uid" ]]; then
     DBUS_SESSION_BUS_ADDRESS="unix:path=${bus}" XDG_RUNTIME_DIR="/run/user/${uid}" "$@"
   else
     runuser -u "$TARGET_USER" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=${bus}" XDG_RUNTIME_DIR="/run/user/${uid}" "$@"
