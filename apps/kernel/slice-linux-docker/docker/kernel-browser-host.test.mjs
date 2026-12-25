@@ -7336,6 +7336,64 @@ test("Row 2372 v3: timed-out background pause or failed idle freeze never fails 
   assert.equal(fgRes.ok, true, `foreground request must succeed even when freezeActive rejects: ${JSON.stringify(fgRes)}`);
 }, { shownIdleMs: 10, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 60_000 }));
 
+test("Row 2372 v4: mirror_hide arriving before show_tab releases a stale viewer backgroundHold immediately so background video pauses on time", () => using(async ({ host, connection }) => {
+  const vid = await host.request({ op: "open", url: "https://video.example/r60" });
+  const form = await host.request({ op: "open", url: "https://example.test/form" });
+  const vidEntry = host.tabs.get(vid.tab_id);
+  const formEntry = host.tabs.get(form.tab_id);
+
+  // Simulate earlier background prewarm of vid (puts vid in backgroundHolds with fresh usedAt),
+  // followed by bringing vid to foreground (assertBackground releases lease but leaves entry in backgroundHolds).
+  let leaseReleased = 0;
+  host.backgroundHolds.set(vidEntry.target_id, {
+    pending: null,
+    lease: { release: async () => { leaseReleased += 1; } },
+    tabId: vid.tab_id,
+    usedAt: Date.now(),
+  });
+  host.activeTarget = vidEntry.target_id;
+  host.mirror.streams.set("mirror-vid", { id: "mirror-vid", tab_id: vid.tab_id, hiddenAt: undefined });
+
+  let pausedCalls = 0;
+  const frozenSessions = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId, options) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      pausedCalls += 1;
+      return { result: { value: { paused: 1, pausedAudible: 0, audioPlaying: 0 } } };
+    }
+    if (method === "Page.setWebLifecycleState" && params.state === "frozen") {
+      frozenSessions.push(sessionId);
+      return {};
+    }
+    return origSend(method, params, sessionId, options);
+  };
+
+  // Exact race ordering: mirror_hide arrives BEFORE show_tab(form) while vid is still activeTarget.
+  host.mirror.streams.get("mirror-vid").hiddenAt = 1;
+  host.onMirrorStreamHidden(vid.tab_id);
+  assert.equal(host.backgroundHolds.has(vidEntry.target_id), true, "while vid is still activeTarget, onMirrorStreamHidden returns early");
+
+  // Now show_tab(form) moves vid to background and invokes holdWatchedBackground(vidEntry.target_id).
+  const switched = await host.handle({
+    id: "v4-show-form",
+    method: "host.browser",
+    params: { op: "show_tab", tab_id: form.tab_id, generation: form.generation },
+  });
+  assert.equal(switched.ok, true, JSON.stringify(switched));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(host.backgroundHolds.has(vidEntry.target_id), false, "holdWatchedBackground must release stale viewer backgroundHold when leaving tab is already unwatched");
+  assert.equal(leaseReleased, 1, "stale backgroundHold lease must be released");
+  assert.equal(host.tabUnwatchedAt.has(vid.tab_id), true, "tabUnwatchedAt must be stamped immediately on switch away");
+
+  // Once unwatchedMediaPauseMs elapses (far shorter than backgroundIdleMs=60s), pauseUnwatchedMedia pauses & freezes vid immediately.
+  await new Promise(resolve => setTimeout(resolve, 40));
+  await host.pauseUnwatchedMedia();
+  assert.equal(pausedCalls, 1, "background video must pause after unwatchedMediaPauseMs without waiting 30 s for backgroundIdleMs");
+  assert.equal(host.frozenTargets.has(vidEntry.target_id), true, "background video tab must freeze immediately");
+  assert.ok(frozenSessions.includes(`session-${vidEntry.target_id}`));
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundIdleMs: 60_000, backgroundFreezeMs: 60_000 }));
+
 test("row 1374: ensureWatchedWindow and show_tab keep the active foreground tab in Chrome's main window (slot 0) so reconcile never snaps active_tab_id back to a background tab", () => using(async ({ host }) => {
   await host.request({ op: "start" });
   const tab1Open = await host.request({ op: "open", url: "https://www.google.com/" });

@@ -2024,7 +2024,10 @@ export class KernelBrowserHost {
     const previousTab = [...this.tabs.values()].find(tab => tab.target_id === previousTarget);
     if (!previousTab) return;
     if (this.isTabWatched(previousTab.tab_id)) void this.holdBackground(previousTab).catch(() => {});
-    else this.noteTabUnwatched(previousTab.tab_id);
+    else {
+      this.releaseUnwatchedBackgroundHold(previousTab.tab_id);
+      this.noteTabUnwatched(previousTab.tab_id);
+    }
   }
   // Releases the holds of idle Tabs past the linger and asserts the rest; no timer runs without a hold.
   async keepBackground() {
