@@ -17,6 +17,23 @@ test('rejects a raw card push outside the registry', () => {
   ])
 })
 
+test('rejects LiveRoomInteraction::admitted calls outside card_registry.rs across split crates', () => {
+  for (const [file, source] of [
+    ['apps/kernel/src/runtime/rogue_card.rs', 'fn bypass(i: RuntimeInteraction) { let _ = LiveRoomInteraction::admitted(i); }'],
+    ['apps/kernel/base/src/runtime/rogue_card.rs', 'fn bypass(i: RuntimeInteraction) { let _ = chariox_kernel_base::boundary_types::LiveRoomInteraction::admitted(i); }'],
+    ['apps/kernel/state/src/runtime/rogue_card.rs', 'fn bypass(i: RuntimeInteraction) { let _ = LiveRoomInteraction::admitted(i); }'],
+  ]) {
+    assert.deepEqual(check.scan({ files: [file], read: () => source }), [
+      { file, line: 1, what: 'adds a card outside its registry' },
+    ])
+  }
+  const allowed = 'apps/kernel/state/src/runtime/state/runtime_interaction_owned_state/card_registry.rs'
+  assert.deepEqual(
+    check.scan({ files: [allowed], read: () => 'fn admit(i: RuntimeInteraction) { let _ = LiveRoomInteraction::admitted(i); }' }),
+    [],
+  )
+})
+
 // Decisions in these fixtures are synthetic; they are never production approvals.
 const typesFile = 'docs/runtime-card-types.json'
 const decisionsFile = 'docs/card-decisions.json'

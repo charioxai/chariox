@@ -515,7 +515,6 @@ fn running_on(
         .person_asset_root()
         .with_file_name("address-book-copies");
     let mut app = crate::DaemonApp::bootstrap(config).unwrap();
-    use crate::app::DaemonAppUpperExt as _;
     app.set_device_services(Arc::new(services));
     let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
         Arc::new(tokio::sync::Mutex::new(app)),

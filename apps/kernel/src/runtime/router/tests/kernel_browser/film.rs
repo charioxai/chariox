@@ -43,7 +43,6 @@ async fn check() {
     let screen = root.path().join("wayland-0");
     let _screen = UnixListener::bind(&screen).unwrap();
     let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
-    use crate::app::DaemonAppUpperExt as _;
     app.set_device_services(Arc::new(DeviceServices::new(DeviceEnvironment {
         runtime_dir: Some(root.path().into()),
         ..DeviceEnvironment::without_buses(root.path())

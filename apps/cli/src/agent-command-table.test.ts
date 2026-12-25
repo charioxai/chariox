@@ -100,7 +100,7 @@ test("the exit-code table of the access guide is the table the CLI uses", () => 
   assert.match(guideText(), /\n  1 request failed/)
 })
 
-const kernelSource = new URL("../../kernel/src/", import.meta.url)
+const kernelSource = new URL("../../kernel/base/src/", import.meta.url)
 const typesDirectory = new URL("local/api/types/", kernelSource)
 const rust = [...readdirSync(typesDirectory).filter(name => name.endsWith(".rs")).map(name => readFileSync(new URL(name, typesDirectory), "utf8")),
   readFileSync(new URL("session/session_identity.rs", kernelSource), "utf8")].join("\n")

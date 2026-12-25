@@ -1056,6 +1056,10 @@ pub mod dictation_runtime;
 pub mod kernel_computer_runtime;
 pub mod leased_computer_runtime;
 pub mod notes_runtime;
+#[cfg(any(
+    any(test, feature = "test-support"),
+    all(target_os = "linux", not(chariox_device_unsupported))
+))]
 pub mod press_to_talk;
 pub mod provider_turn_adoption;
 pub mod skills_catalog_runtime;

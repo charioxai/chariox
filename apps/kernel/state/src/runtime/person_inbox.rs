@@ -1458,9 +1458,17 @@ fn interaction_agent_is_live(session: &RuntimeSession, interaction: &RuntimeInte
 }
 
 /// What a card about this machine's own device offers. Off Linux nothing raises one.
-#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+#[cfg(any(
+    all(target_os = "linux", not(chariox_device_unsupported)),
+    test,
+    feature = "test-support"
+))]
 use device::action as device_action;
-#[cfg(not(any(all(target_os = "linux", not(chariox_device_unsupported)), test)))]
+#[cfg(not(any(
+    all(target_os = "linux", not(chariox_device_unsupported)),
+    test,
+    feature = "test-support"
+)))]
 fn device_action(_notice: &StoredNotice, _kernel_id: &str) -> Option<PersonInboxNoticeAction> {
     None
 }

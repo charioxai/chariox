@@ -83,11 +83,19 @@ impl KernelRuntimeState {
         holds: bool,
     ) -> Result<(), DaemonError> {
         // The question already says that the battery is low: one card at a time.
-        #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+        #[cfg(any(
+            all(target_os = "linux", not(chariox_device_unsupported)),
+            test,
+            feature = "test-support"
+        ))]
         let asks = condition == DeviceCondition::BatteryLow
             && holds
             && self.reconcile_battery_question()?;
-        #[cfg(not(any(all(target_os = "linux", not(chariox_device_unsupported)), test)))]
+        #[cfg(not(any(
+            all(target_os = "linux", not(chariox_device_unsupported)),
+            test,
+            feature = "test-support"
+        )))]
         let asks = false;
         let card = holds.then(|| card(key(condition))).flatten();
         if holds && card.is_none() {

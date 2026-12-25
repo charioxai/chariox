@@ -194,7 +194,7 @@ pub use chariox_kernel_base::shutdown;
 pub use chariox_kernel_base::skill;
 pub use chariox_kernel_base::slice;
 pub use chariox_kernel_base::slice_provider_auth;
-#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+#[cfg(test)]
 pub(crate) use chariox_kernel_base::speech_rest;
 #[cfg(test)]
 pub(crate) use chariox_kernel_base::substitute_admission;

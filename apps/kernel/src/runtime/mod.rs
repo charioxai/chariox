@@ -46,9 +46,6 @@ pub(crate) use chariox_kernel_state::runtime::agent_utility_executor;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[cfg(test)]
 pub(crate) use chariox_kernel_state::runtime::app_agent_decision;
-#[cfg(not(test))]
-#[cfg(test)]
-pub(crate) use chariox_kernel_state::runtime::app_agents_broker;
 #[cfg(test)]
 pub(crate) mod app_agents_broker {
     #[allow(unused_imports)]
@@ -90,8 +87,6 @@ pub(crate) use chariox_kernel_state::runtime::app_backend_broker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[cfg(test)]
 pub(crate) use chariox_kernel_state::runtime::app_call_errors;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[cfg(not(test))]
 pub(crate) use chariox_kernel_state::runtime::app_control;
 #[cfg(test)]
@@ -136,7 +131,6 @@ pub(crate) mod app_control {
     #[cfg(test)]
     pub(crate) mod tests;
 }
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[cfg(test)]
 pub(crate) use chariox_kernel_state::runtime::app_device_sound_broker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
@@ -144,22 +138,13 @@ pub(crate) use chariox_kernel_state::runtime::app_event_routing_broker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[cfg(test)]
 pub(crate) use chariox_kernel_state::runtime::app_file_grant_broker;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[cfg(test)]
 pub(crate) use chariox_kernel_state::runtime::app_folder_grants;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[cfg(test)]
 pub(crate) use chariox_kernel_state::runtime::app_host_broker;
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[cfg(test)]
 pub(crate) use chariox_kernel_state::runtime::app_http;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-#[cfg(all(
-    not(test),
-    any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
-))]
-#[cfg(test)]
-pub(crate) use chariox_kernel_state::runtime::app_lifecycle;
 #[cfg(all(
     test,
     any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
@@ -202,7 +187,6 @@ pub(crate) mod app_lifecycle {
 pub(crate) use chariox_kernel_base::runtime::app_lock;
 #[cfg(test)]
 pub(crate) use chariox_kernel_base::runtime::app_operation_budget;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[cfg(test)]
 pub(crate) use chariox_kernel_state::runtime::app_memory_pressure;
 #[cfg(test)]
@@ -263,13 +247,6 @@ pub mod app_scheduled_events_runtime {
     #[cfg(test)]
     pub(crate) mod tests;
 }
-#[cfg(all(
-    not(test),
-    any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))
-))]
-#[cfg(test)]
-pub(crate) use chariox_kernel_base::runtime::app_worker;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[cfg(test)]
 pub(crate) use chariox_kernel_state::runtime::app_snapshot_broker;
@@ -277,7 +254,6 @@ pub(crate) use chariox_kernel_state::runtime::app_snapshot_broker;
 #[cfg(test)]
 pub(crate) use chariox_kernel_state::runtime::app_snapshot_restore;
 pub(crate) use chariox_kernel_state::runtime::app_sound;
-#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 #[cfg(test)]
 pub(crate) use chariox_kernel_state::runtime::app_view_authority;
 #[cfg(test)]
@@ -629,7 +605,6 @@ pub(crate) use chariox_kernel_base::runtime::owned_process_signals;
 pub(crate) use chariox_kernel_state::runtime::notes;
 pub(crate) mod pairing_invite_executor;
 pub(crate) use chariox_kernel_base::runtime::perf_timing;
-#[cfg(any(target_os = "linux", test))]
 #[cfg(not(test))]
 pub use chariox_kernel_base::runtime::process_health;
 pub(crate) use chariox_kernel_state::runtime::pane_feed;
@@ -743,9 +718,6 @@ pub(crate) use chariox_kernel_state::runtime::self_host_terminal_grants;
 pub(crate) use chariox_kernel_state::runtime::room_tool_admission;
 
 pub use chariox_kernel_state::runtime::client_app_view_handoff;
-#[cfg(not(test))]
-#[cfg(test)]
-pub(crate) use chariox_kernel_state::runtime::client_app_views;
 #[cfg(test)]
 pub(crate) mod client_app_views {
     #[allow(unused_imports)]

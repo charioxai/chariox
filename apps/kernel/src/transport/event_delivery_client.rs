@@ -67,10 +67,7 @@ impl UnackedWarningLimiter {
     }
 }
 
-use crate::boundary_stores::{
-    event_delivery_health_snapshot, record_event_delivery_connected,
-    record_event_delivery_disconnected,
-};
+use crate::boundary_stores::{record_event_delivery_connected, record_event_delivery_disconnected};
 
 /// How long the connector stops reading AEDS frames for one delivery that found the acceptance
 /// queue full. A worker that makes room sooner ends the wait; one stalled for longer costs that

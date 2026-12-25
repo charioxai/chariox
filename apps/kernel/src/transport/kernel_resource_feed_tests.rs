@@ -1617,7 +1617,6 @@ mod device {
             std::fs::write(panel.join("max_brightness"), "200\n").unwrap();
             std::fs::write(panel.join("brightness"), "100\n").unwrap();
             brightness = panel.join("brightness");
-            use crate::app::DaemonAppUpperExt as _;
             app.set_device_services(Arc::new(DeviceServices::new(DeviceEnvironment {
                 backlight_dir: root.join("backlight"),
                 ..DeviceEnvironment::without_buses(root)
@@ -1716,7 +1715,6 @@ mod device {
         let mut bus = None;
         let kernel = Kernel::with(|app, root| {
             let system = PrivateBus::start(root, "system");
-            use crate::app::DaemonAppUpperExt as _;
             app.set_device_services(Arc::new(DeviceServices::new(system.environment(root))));
             bus = Some(system);
         });
@@ -2020,7 +2018,6 @@ mod device {
         let mut bus = None;
         let kernel = Kernel::with(|app, root| {
             let system = PrivateBus::start(root, "system");
-            use crate::app::DaemonAppUpperExt as _;
             app.set_device_services(Arc::new(DeviceServices::new(system.environment(root))));
             bus = Some(system);
         });
@@ -2057,7 +2054,6 @@ mod device {
             let system = PrivateBus::start(root, "system");
             let mut environment = system.environment(root);
             environment.waits.call = Duration::from_secs(3);
-            use crate::app::DaemonAppUpperExt as _;
             app.set_device_services(Arc::new(DeviceServices::new(environment)));
             bus = Some(system);
         });

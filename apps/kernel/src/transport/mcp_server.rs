@@ -31,7 +31,6 @@ mod catalog_stream;
 #[cfg(test)]
 mod catalog_stream_tests;
 pub(crate) use crate::runtime::state::mcp_handover as handover;
-#[cfg(test)]
 pub use handover::{ConnectionFdGuard, McpCallContext, McpConnectionHandover};
 mod lean_tools;
 

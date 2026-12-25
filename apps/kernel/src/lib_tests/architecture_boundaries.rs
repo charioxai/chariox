@@ -269,6 +269,9 @@ fn strip_cfg_test_items(source: &str) -> String {
     const TEST_CFGS: &[&str] = &[
         "#[cfg(test)]",
         "#[cfg(any(test, feature = \"test-support\"))]",
+        "#[cfg(all(test, feature = \"test-group-state\"))]",
+        "#[cfg(all(test, feature = \"test-group-runtime\"))]",
+        "#[cfg(all(test, feature = \"test-group-surface\"))]",
     ];
     let mut stripped = String::with_capacity(source.len());
     let mut cursor = 0;

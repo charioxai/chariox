@@ -65,6 +65,7 @@ test("publication Rust build consumes the workspace lock and every kernel path d
     "COPY Cargo.toml Cargo.lock ./",
     "COPY .cargo .cargo",
     "COPY patches/ureq patches/ureq",
+    "COPY apps/kernel apps/kernel",
     "COPY apps/relay apps/relay",
     "COPY packages/device-interface packages/device-interface",
     "COPY packages/event-protocol packages/event-protocol",
