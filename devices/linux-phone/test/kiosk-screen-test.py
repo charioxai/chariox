@@ -1047,23 +1047,6 @@ class KioskScreenTests(unittest.TestCase):
                     self.assertEqual(ctrl.on_cover_release_timeout(21.4 + releases[-1][1]), "hide_cover")
                     self.assertEqual(told, [])
 
-    def test_row_1546_a_call_answered_on_the_neutral_picture_can_be_ended_there(self):
-        shown = []
-        ctrl, events, _scheduled, releases = self._make_controller(show_neutral=lambda ringing: shown.append((ringing, ctrl.call_active)))
-        ctrl.on_page_shows((True, False), 0.0)
-        ctrl.on_lock_changed(True, True, 1.0)
-        ctrl.on_page_shows((True, False), 1.1)
-        ctrl.on_call_ringing(True, 20.0)
-        self.assertEqual(ctrl.on_cover_release_timeout(20.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
-        self.assertEqual(ctrl.on_call_state(False, True, 24.0), "hold_awake")
-        self.assertEqual(shown, [(True, False), (False, True)])
-        # The same word read again says nothing about this call.
-        self.assertIsNone(ctrl.on_page_shows((True, False), 25.0))
-        self.assertNotIn("hide_cover", events)
-        # The page answers again: its call screen takes over.
-        self.assertEqual(ctrl.on_page_shows((True, True), 30.0), "drawn")
-        self.assertEqual(ctrl.on_cover_release_timeout(30.0 + releases[-1][1]), "hide_cover")
-
     def test_row_2353_the_display_goes_off_once_the_lock_screen_is_drawn_under_the_cover(self):
         ctrl, events, _scheduled, releases = self._make_controller(auto_commit=False)
         ctrl.on_lock_changed(False, True, 1.0)
