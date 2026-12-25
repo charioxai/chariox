@@ -503,3 +503,78 @@ fn pending_limit_and_cancelled_budget_do_not_leave_an_extra_installation() {
         9
     );
 }
+
+#[test]
+fn row_2379_failed_first_install_retries_in_same_entry_and_activates_cleanly() {
+    let fixture = Fixture::new();
+    let pre_existing: std::collections::BTreeSet<String> = fixture
+        .store
+        .list_app_installations("alice", None, 100)
+        .unwrap()
+        .installations
+        .into_iter()
+        .map(|inst| inst.installation_id)
+        .collect();
+    let app_id = fixture.candidate(false).release_metadata().app_id.clone();
+
+    let mut first_id: Option<String> = None;
+    for attempt in 1..=3u64 {
+        let req = format!("retry_fail_{attempt}");
+        let admission = fixture.admitted(&req, &format!("attempt_{attempt}"));
+        let inst_id = admission.binding.token().installation_id.clone();
+        if let Some(expected) = &first_id {
+            assert_eq!(
+                &inst_id, expected,
+                "failed first install attempt {attempt} must reuse its own installation entry"
+            );
+        } else {
+            first_id = Some(inst_id);
+        }
+        fixture
+            .store
+            .finish_first_app_install(admission, false, "app_lifecycle_preparation", budget())
+            .unwrap();
+        let rows: Vec<_> = fixture
+            .store
+            .list_app_installations("alice", None, 100)
+            .unwrap()
+            .installations
+            .into_iter()
+            .filter(|inst| inst.app_id == app_id && !pre_existing.contains(&inst.installation_id))
+            .collect();
+        assert_eq!(
+            rows.len(),
+            1,
+            "attempt {attempt}: failed first install must never create duplicate entries"
+        );
+        assert!(rows[0].active.is_none());
+        assert_eq!(rows[0].generation, 0);
+    }
+
+    // Fourth attempt succeeds: activates the same entry with zero unfinished leftovers.
+    let admission = fixture.admitted("retry_good", "attempt_good");
+    assert_eq!(
+        Some(&admission.binding.token().installation_id),
+        first_id.as_ref()
+    );
+    fixture
+        .store
+        .commit_first_app_install(admission.clone(), health(&admission), budget())
+        .unwrap();
+    let rows: Vec<_> = fixture
+        .store
+        .list_app_installations("alice", None, 100)
+        .unwrap()
+        .installations
+        .into_iter()
+        .filter(|inst| inst.app_id == app_id && !pre_existing.contains(&inst.installation_id))
+        .collect();
+    assert_eq!(
+        rows.len(),
+        1,
+        "good install must leave exactly one active installation and zero unfinished rows"
+    );
+    assert_eq!(Some(&rows[0].installation_id), first_id.as_ref());
+    assert!(rows[0].active.is_some());
+    assert!(rows[0].generation > 0);
+}

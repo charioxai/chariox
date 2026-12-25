@@ -1386,4 +1386,212 @@ mod tests {
         );
         assert_eq!(notice("bob").await, None);
     }
+
+    /// Row 2379: three starts whose built-in App worker cannot start leave one entry per App
+    /// (never duplicates) with a plain-words reason and next step in the list; a fourth good
+    /// start activates each App in that same entry with zero unfinished entries left over.
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+    #[tokio::test]
+    async fn row_2379_failed_builtin_install_retries_in_its_own_entry_and_good_start_leaves_one_app(
+    ) {
+        let root = crate::test_support::TestTempDir::new("builtin-retry-own-entry");
+        let apps = root.path().join("apps");
+        std::fs::create_dir(&apps).unwrap();
+        let key = ed25519_dalek::SigningKey::from_bytes(&[39; 32]);
+        for id in ["calendar", "mail"] {
+            let manifest: chariox_app_package::Manifest =
+                serde_json::from_value(serde_json::json!({
+                    "schema": "chariox.app.v1",
+                    "appId": format!("com.example.{id}"),
+                    "version": "1.0.0",
+                    "publisher": { "id": "com.example", "keyId": "developer-1", "name": "Developer" },
+                    "sdkVersion": chariox_app_package::SUPPORTED_SDK_VERSION,
+                    "appContractVersion": 1,
+                    "minKernelProtocol": crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+                    "resourcePolicy": "chariox.app.resources.v1",
+                    "runtime": { "engine": "node", "entry": "runtime/main.js" },
+                    "ui": { "entry": "ui/index.html" },
+                    "events": "schemas/events.json",
+                    "capabilities": {}
+                }))
+                .unwrap();
+            let events = serde_json::to_vec(&serde_json::json!({
+                "events": [{
+                    "name": "changed",
+                    "direction": "outgoing",
+                    "schemaVersion": 1,
+                    "payloadSchema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["text"],
+                        "properties": { "text": { "type": "string" } }
+                    }
+                }]
+            }))
+            .unwrap();
+            let files = std::collections::BTreeMap::from([
+                (
+                    "runtime/main.js".into(),
+                    b"export default function register() {}".to_vec(),
+                ),
+                ("ui/index.html".into(), b"<!doctype html>".to_vec()),
+                ("schemas/events.json".into(), events),
+            ]);
+            let limits = chariox_app_package::Limits::default();
+            let archive = apps.join(format!("com.example.{id}.chariox-app"));
+            let bytes = chariox_app_package::pack(&manifest, &files, &key, &limits).unwrap();
+            std::fs::write(&archive, bytes).unwrap();
+            let pin = serde_json::json!({
+                "publisher_id": "com.example",
+                "key_id": "developer-1",
+                "public_key_base64": base64::engine::general_purpose::STANDARD
+                    .encode(key.verifying_key().as_bytes()),
+            });
+            std::fs::write(archive.with_extension("publisher.json"), pin.to_string()).unwrap();
+        }
+        let db_path = root.path().join("kernel.sqlite");
+
+        let open_store = || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                match DurableKernelStateStore::open_owned(db_path.clone()) {
+                    Ok(store) => return store,
+                    Err(crate::error::DaemonError::LocalTransport {
+                        operation: "durable_state.acquire_owner",
+                        ..
+                    }) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("reopen durable store: {error}"),
+                }
+            }
+        };
+        let list_apps = |control: AppControlService| async move {
+            let request = LocalDaemonRequest::ListAppInstallations(
+                crate::local::ListAppInstallationsRequest {
+                    session_id: None,
+                    after: None,
+                    limit: None,
+                },
+            );
+            let mut command = KernelCommand::from_local_request("apps", None, None, &request);
+            command.caller.user_id = Some("alice".to_owned());
+            match control.execute(&command, &request).await {
+                Some(LocalDaemonResponse::AppInstallationsListed {
+                    installations,
+                    builtin_apps_missing,
+                    ..
+                }) => (installations, builtin_apps_missing),
+                other => panic!("unexpected ListAppInstallations reply: {other:?}"),
+            }
+        };
+
+        let mut first_ids: Option<std::collections::BTreeMap<String, String>> = None;
+        for boot in 1..=3u8 {
+            let store = open_store();
+            let control = AppControlService::new(store.clone());
+            // Without an App worker binary, staging succeeds and first-install startup fails
+            // with `app_lifecycle_preparation`.
+            install_builtin_apps_in(
+                &apps,
+                store.clone(),
+                control.clone(),
+                "alice".into(),
+                tokio::runtime::Handle::current(),
+            )
+            .await;
+
+            let (installations, missing) = list_apps(control.clone()).await;
+            assert_eq!(
+                installations.len(),
+                2,
+                "boot {boot}: each failing start must reuse the single entry per App, got: {installations:?}"
+            );
+            let ids: std::collections::BTreeMap<String, String> = installations
+                .iter()
+                .map(|app| (app.app_id.clone(), app.installation_id.clone()))
+                .collect();
+            assert_eq!(
+                ids.keys().map(String::as_str).collect::<Vec<_>>(),
+                vec!["com.example.calendar", "com.example.mail"]
+            );
+            for app in &installations {
+                assert!(
+                    app.active_release.is_none(),
+                    "boot {boot}: failed start must not activate {}",
+                    app.app_id
+                );
+                assert_eq!(app.generation, "0");
+            }
+            if let Some(expected) = &first_ids {
+                assert_eq!(
+                    &ids, expected,
+                    "boot {boot}: retry must stay in the exact same installation entries"
+                );
+            } else {
+                first_ids = Some(ids);
+            }
+            let notice =
+                missing.expect("boot {boot}: missing built-in Apps notice must be present");
+            assert!(
+                notice.contains("com.example.calendar and com.example.mail")
+                    && notice.contains("App worker")
+                    && notice.contains("Reinstall Chariox")
+                    && notice.contains("restart Chariox"),
+                "boot {boot}: notice must explain why the install did not finish and what to do next, got: {notice}"
+            );
+
+            let lifecycle = control.lifecycle().clone();
+            tokio::task::spawn_blocking(move || lifecycle.shutdown_blocking())
+                .await
+                .unwrap()
+                .unwrap();
+            drop(control);
+            drop(store);
+        }
+
+        // Fourth start: working App worker activates both Apps in their existing entries.
+        let store = open_store();
+        let control = AppControlService::new(store.clone());
+        let _observations = control.lifecycle().fixture_inbox_workers_with_mode(
+            chariox_app_runtime::worker_process::test_fixture::Mode::Health,
+        );
+        install_builtin_apps_in(
+            &apps,
+            store.clone(),
+            control.clone(),
+            "alice".into(),
+            tokio::runtime::Handle::current(),
+        )
+        .await;
+        let (installations, missing) = list_apps(control.clone()).await;
+        assert_eq!(
+            installations.len(),
+            2,
+            "good start must leave exactly one installed App each and zero unfinished leftovers: {installations:?}"
+        );
+        let ids: std::collections::BTreeMap<String, String> = installations
+            .iter()
+            .map(|app| (app.app_id.clone(), app.installation_id.clone()))
+            .collect();
+        assert_eq!(
+            Some(&ids),
+            first_ids.as_ref(),
+            "good start must activate the exact existing installation entries"
+        );
+        for app in &installations {
+            let active = app
+                .active_release
+                .as_ref()
+                .expect("good start must leave an active release");
+            assert_eq!(active.version, "1.0.0");
+        }
+        assert_eq!(missing, None, "good start clears the missing notice");
+
+        let lifecycle = control.lifecycle().clone();
+        tokio::task::spawn_blocking(move || lifecycle.shutdown_blocking())
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
