@@ -1241,6 +1241,26 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(ctrl.on_cover_release_timeout(22.0 + releases[-1][1]), "hide_cover")
         self.assertEqual(told, ["1"])
 
+    def test_row_1546_a_late_ringing_screen_is_never_preceded_by_what_the_page_showed_before(self):
+        # A page that was busy in the dark says that its lock screen is drawn while the glass still has the open screen.
+        for answered_late in (True, False):
+            with self.subTest(answered_late=answered_late):
+                ctrl, events, releases, told = self._told()
+                ctrl.on_lock_changed(True, True, 1.0)
+                ctrl.on_page_shows((True, False), 1.1)
+                ctrl.on_call_ringing(True, 20.0)
+                self.assertEqual(ctrl.on_cover_release_timeout(20.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+                self.assertNotEqual(events[-1], "hide_cover")
+                if answered_late:
+                    self.assertEqual(ctrl.on_ring_screen_drawn("1", 21.4), "drawn")
+                    self.assertEqual(ctrl.on_cover_release_timeout(21.4 + releases[-1][1]), "hide_cover")
+                    self.assertEqual(told, ["1"])
+                else:
+                    # The call ends before the page draws it: the lock screen comes.
+                    self.assertEqual(ctrl.on_call_state(False, False, 21.4), "drawn")
+                    self.assertEqual(ctrl.on_cover_release_timeout(21.4 + releases[-1][1]), "hide_cover")
+                    self.assertEqual(told, [])
+
     def test_row_1546_the_kernels_word_uncovers_the_call_and_the_ring_program_gets_its_id(self):
         class Call:
             def __init__(self, state):
