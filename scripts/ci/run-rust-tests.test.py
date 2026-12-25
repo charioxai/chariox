@@ -218,11 +218,12 @@ class KernelLibShardRunnerTests(unittest.TestCase):
             self.assertTrue((out_dir / "chariox-app-node-worker").is_file())
             self.assertEqual(
                 sorted(manifest["targets"].keys()),
-                ["base", "group-runtime", "group-state", "group-surface", "state"],
+                ["base", "device", "group-runtime", "group-state", "group-surface", "state"],
             )
 
             listings = {
                 str((out_dir / "deps" / "chariox-kernel-base-lib-test").resolve()): "base::m: test\n",
+                str((out_dir / "deps" / "chariox-kernel-device-lib-test").resolve()): "device::d: test\n",
                 str((out_dir / "deps" / "chariox-kernel-state-lib-test").resolve()): "state::a: test\nstate::b: test\n",
                 str((out_dir / "deps" / "chariox-kernel-group-state-lib-test").resolve()): "runtime::state::x: test\nruntime::state::y: test\n",
                 str((out_dir / "deps" / "chariox-kernel-group-runtime-lib-test").resolve()): "runtime::actor::z: test\n",
@@ -238,6 +239,9 @@ class KernelLibShardRunnerTests(unittest.TestCase):
                 if cmd[0].endswith("chariox-kernel-base-lib-test"):
                     self.assertEqual(cwd, str(Path("apps/kernel/base").resolve()))
                     self.assertEqual(env["CARGO_MANIFEST_DIR"], str(Path("apps/kernel/base").resolve()))
+                elif cmd[0].endswith("chariox-kernel-device-lib-test"):
+                    self.assertEqual(cwd, str(Path("apps/kernel/device").resolve()))
+                    self.assertEqual(env["CARGO_MANIFEST_DIR"], str(Path("apps/kernel/device").resolve()))
                 elif cmd[0].endswith("chariox-kernel-state-lib-test"):
                     self.assertEqual(cwd, str(Path("apps/kernel/state").resolve()))
                     self.assertEqual(env["CARGO_MANIFEST_DIR"], str(Path("apps/kernel/state").resolve()))
@@ -266,11 +270,11 @@ class KernelLibShardRunnerTests(unittest.TestCase):
 
             self.assertEqual(status, 0)
             mock_run.assert_not_called()
-            self.assertEqual(len(seen_calls), 5)
+            self.assertEqual(len(seen_calls), 6)
             executed = [name for cmd, _, _ in seen_calls for name in cmd[cmd.index("--exact") + 1:]]
             self.assertEqual(
                 sorted(executed),
-                ["base::m", "local::api::w", "runtime::actor::z", "runtime::state::x", "runtime::state::y", "state::a", "state::b"],
+                ["base::m", "device::d", "local::api::w", "runtime::actor::z", "runtime::state::x", "runtime::state::y", "state::a", "state::b"],
             )
 
             # Duplicate test name across top-shell groups must fail closed.
@@ -830,6 +834,199 @@ class KernelLibShardRunnerTests(unittest.TestCase):
             self.assertEqual(rc_fail, 101)
             self.assertTrue(any(c[0][0] == "/bin/base-test" for c in calls_fail))
             self.assertTrue(any(c[0][0] == "/bin/integ-test" for c in calls_fail))
+
+
+    def test_workspace_targets_prebuilt_reuses_worker_base_device_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "kernel-lib-bins"
+            deps = out_dir / "deps"
+            deps.mkdir(parents=True)
+            worker_path = out_dir / "chariox-app-node-worker"
+            base_path = deps / "chariox-kernel-base-lib-test"
+            device_path = deps / "chariox-kernel-device-lib-test"
+            for path, body in (
+                (worker_path, b"#!/bin/sh\necho worker\n"),
+                (base_path, b"#!/bin/sh\necho base\n"),
+                (device_path, b"#!/bin/sh\necho device\n"),
+            ):
+                path.write_bytes(body)
+                path.chmod(0o644)  # actions/download-artifact@v4 strips execute bits
+
+            def write_manifest(commit="deadbeef", extra=None):
+                manifest = {
+                    "source_commit": commit,
+                    "manifest_dir": str(Path("apps/kernel").resolve()),
+                    "base_manifest_dir": str(Path("apps/kernel/base").resolve()),
+                    "device_manifest_dir": str(Path("apps/kernel/device").resolve()),
+                    "node_worker_binary": "chariox-app-node-worker",
+                    "base_test_binary": "deps/chariox-kernel-base-lib-test",
+                    "device_test_binary": "deps/chariox-kernel-device-lib-test",
+                    "targets": {
+                        "base": {
+                            "binary": "deps/chariox-kernel-base-lib-test",
+                            "manifest_dir": str(Path("apps/kernel/base").resolve()),
+                        },
+                        "device": {
+                            "binary": "deps/chariox-kernel-device-lib-test",
+                            "manifest_dir": str(Path("apps/kernel/device").resolve()),
+                        },
+                    },
+                    "sha256": {
+                        "chariox-app-node-worker": MODULE.sha256_file(worker_path),
+                        "deps/chariox-kernel-base-lib-test": MODULE.sha256_file(base_path),
+                        "deps/chariox-kernel-device-lib-test": MODULE.sha256_file(device_path),
+                    },
+                }
+                if extra:
+                    manifest.update(extra)
+                (out_dir / "manifest.json").write_text(json.dumps(manifest))
+
+            write_manifest()
+            metadata = json.dumps({
+                "packages": [
+                    {
+                        "name": "chariox-kernel",
+                        "manifest_path": "/repo/apps/kernel/Cargo.toml",
+                        "targets": [
+                            {"name": "chariox_kernel", "kind": ["lib"], "test": True},
+                            {"name": "integration", "kind": ["test"], "test": True},
+                        ],
+                    },
+                    {
+                        "name": "chariox-kernel-state",
+                        "manifest_path": "/repo/apps/kernel/state/Cargo.toml",
+                        "targets": [{"name": "chariox_kernel_state", "kind": ["lib"], "test": True}],
+                    },
+                    {
+                        "name": "chariox-kernel-base",
+                        "manifest_path": "/repo/apps/kernel/base/Cargo.toml",
+                        "targets": [{"name": "chariox_kernel_base", "kind": ["lib"], "test": True}],
+                    },
+                    {
+                        "name": "chariox-kernel-device",
+                        "manifest_path": "/repo/apps/kernel/device/Cargo.toml",
+                        "targets": [{"name": "chariox_kernel_device", "kind": ["lib"], "test": True}],
+                    },
+                ]
+            })
+            base_tests = [f"base::t_{i:02d}" for i in range(6)]
+            device_tests = [f"dev::d_{i:02d}" for i in range(5)]
+            integ_tests = ["integ::one"]
+            ws_cmd = [
+                "cargo", "test", "--workspace",
+                "--exclude", "chariox-kernel",
+                "--exclude", "chariox-kernel-state",
+                "--locked", "--no-fail-fast",
+            ]
+
+            def run_with_prebuilt(pdir, base_shards=4, device_listing=None):
+                seen_cargo_builds = []
+                events = []
+                worker_envs = set()
+                listings = {
+                    str(base_path.resolve()): base_tests,
+                    str(device_path.resolve()): device_tests if device_listing is None else device_listing,
+                    "/bin/integ-test": integ_tests,
+                }
+
+                def fake_check_output(cmd, text=True, cwd=None, env=None):
+                    if cmd[:2] == ["cargo", "metadata"]:
+                        return metadata
+                    if cmd[:2] == ["git", "rev-parse"]:
+                        return "deadbeef\n"
+                    if cmd[0] == "cargo":
+                        raise AssertionError(f"prebuilt mode must not compile worker/base via check_output: {cmd}")
+                    if len(cmd) == 2 and cmd[1] == "--list" and cmd[0] in listings:
+                        items = listings[cmd[0]]
+                        return "\n".join(f"{n}: test" for n in items) + ("\n" if items else "0 tests, 0 benchmarks\n")
+                    raise AssertionError(f"Unexpected check_output: {cmd}")
+
+                def fake_run(cmd, stdout=None, text=True, env=None):
+                    seen_cargo_builds.append(list(cmd))
+                    if "-p" in cmd and "chariox-kernel" in cmd:
+                        out = json.dumps({
+                            "reason": "compiler-artifact",
+                            "manifest_path": "/repo/apps/kernel/Cargo.toml",
+                            "target": {"name": "integration", "kind": ["test"]},
+                            "profile": {"test": True},
+                            "executable": "/bin/integ-test",
+                        }) + "\n"
+                        return mock.Mock(returncode=0, stdout=out)
+                    return mock.Mock(returncode=0, stdout="")
+
+                def fake_watchdog(cmd, seconds, cwd=None, env=None, stream=None):
+                    if cmd[0] in listings:
+                        worker_envs.add(env["CHARIOX_APP_NODE_WORKER_BIN"])
+                        batch = cmd[cmd.index("--exact") + 1:]
+                        events.append((cmd[0], list(batch)))
+                        lines = [f"running {len(batch)} tests", *(f"test {n} ... ok" for n in batch)]
+                        lines.append(
+                            f"test result: ok. {len(batch)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s"
+                        )
+                        if stream is not None:
+                            stream.write(("\n".join(lines) + "\n").encode())
+                        return 0
+                    events.append(("cmd", list(cmd)))
+                    return 0
+
+                with (
+                    mock.patch.object(MODULE.subprocess, "check_output", side_effect=fake_check_output),
+                    mock.patch.object(MODULE.subprocess, "run", side_effect=fake_run),
+                    mock.patch.object(MODULE, "with_watchdog", side_effect=fake_watchdog),
+                ):
+                    rc = MODULE.workspace_targets(ws_cmd, 600, base_shards=base_shards, batch_size=2, prebuilt_dir=pdir, max_workers=4)
+                return rc, seen_cargo_builds, events, worker_envs
+
+            # Happy path: worker, base, and device all reused from prebuilt_dir without compiling them.
+            rc, builds, events, worker_envs = run_with_prebuilt(str(out_dir))
+            self.assertEqual(rc, 0)
+            self.assertEqual(worker_envs, {str(worker_path.resolve())})
+            for p in (worker_path, base_path, device_path):
+                self.assertEqual(p.stat().st_mode & 0o755, 0o755)
+            ws_build = [b for b in builds if "--workspace" in b]
+            self.assertEqual(len(ws_build), 1)
+            self.assertIn("chariox-kernel-base", MODULE._excluded_packages(ws_build[0]))
+            self.assertIn("chariox-kernel-device", MODULE._excluded_packages(ws_build[0]))
+            doc_cmds = [cmd for kind, cmd in events if kind == "cmd"]
+            self.assertTrue(any("chariox-kernel-device" in cmd and "--doc" in cmd for cmd in doc_cmds))
+            for exe, expected in (
+                (str(base_path.resolve()), base_tests),
+                (str(device_path.resolve()), device_tests),
+                ("/bin/integ-test", integ_tests),
+            ):
+                ran = [name for kind, batch in events if kind == exe for name in batch]
+                self.assertEqual(sorted(ran), sorted(expected))
+
+            # Fail-closed borders: NEVER silently skip or fall back to cargo compile.
+            empty_dir = Path(tmp) / "empty-upload"
+            empty_dir.mkdir()
+            with self.assertRaisesRegex(ValueError, "missing"):
+                run_with_prebuilt(str(Path(tmp) / "does-not-exist"))
+            with self.assertRaisesRegex(ValueError, "manifest missing"):
+                run_with_prebuilt(str(empty_dir))
+            with self.assertRaisesRegex(ValueError, "empty"):
+                run_with_prebuilt("")
+            with self.assertRaisesRegex(ValueError, "base-shards"):
+                run_with_prebuilt(str(out_dir), base_shards=1)
+            with self.assertRaisesRegex(ValueError, "listed 0 tests"):
+                run_with_prebuilt(str(out_dir), device_listing=[])
+
+            write_manifest(commit="othercommit")
+            with self.assertRaisesRegex(ValueError, "commit"):
+                run_with_prebuilt(str(out_dir))
+
+            write_manifest(commit="deadbeef")
+            device_path.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "empty"):
+                run_with_prebuilt(str(out_dir))
+
+            device_path.unlink()
+            with self.assertRaisesRegex(ValueError, "missing"):
+                run_with_prebuilt(str(out_dir))
+
+            device_path.write_bytes(b"#!/bin/sh\necho tampered\n")
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                run_with_prebuilt(str(out_dir))
 
 
 if __name__ == "__main__":
