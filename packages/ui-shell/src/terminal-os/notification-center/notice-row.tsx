@@ -31,13 +31,15 @@ function stripRedundantNotifiedPrefix(title: string, agentName: string | null): 
   return title
 }
 
-export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, originBadge, kindLabel, held, menu, standingAction, onOpenLink, onDismiss, onMarkRead, onAction, onOpenTarget }: {
+export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, originBadge, detailOriginBadge, kindLabel, held, menu, standingAction, onOpenLink, onDismiss, onMarkRead, onAction, onOpenTarget }: {
   readonly cardId: string
   readonly notice: PersonInboxNotice
   /** Where it comes from, in the center; null for the card in its own agent pane. */
   readonly origin: string | null
   /** Optional rich origin badge (icon + name + status dot + machine) for Notification Center cards (Row 1225). */
   readonly originBadge?: ReactNode
+  /** Origin badge for the opened notice detail overlay; defaults to originBadge when omitted. */
+  readonly detailOriginBadge?: ReactNode
   /** Optional category label for App notices (e.g. "Mail" instead of generic "App"). */
   readonly kindLabel?: string
   readonly held: boolean
@@ -89,9 +91,9 @@ export const NoticeRow = memo(function NoticeRow({ cardId, notice, origin, origi
   const actionLabel = standingAction ?? (notice.action?.kind === "open_phone"
     ? runtimeCardCopy.missed_call_notice_origin_app.call_back_label
     : notice.action?.label)
-  // The page behind is dimmed and on the phone covered, so the opened notice says itself who sent it and when.
+  // The page behind is dimmed and on the phone covered, so the opened notice says itself who sent it, from which machine, and when.
   const inCenter = origin !== null || Boolean(originBadge)
-  const source = originBadge ?? (origin || (fromKernel ? null : notice.agentName))
+  const source = detailOriginBadge ?? originBadge ?? (origin || (fromKernel ? null : notice.agentName))
   const dismissLabel = notice.action?.kind === "turn_on_battery_saving" ? notice.action.dismissLabel : "Dismiss"
   const detail = reading && notice.body ? <Overlay label={notice.title} className="app-popup work-editor-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setReading(false)}>
     <div data-notice-detail={cardId}><div className="app-popup-body">
