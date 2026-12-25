@@ -708,10 +708,14 @@ test('Rows 1667 & 1768: while isLeaving is true, region lease checks never queue
   assert.equal(boxReads, 1);
 
   leaving = true;
-  // 1. Steady publishCurrent and validate keep the lease alive without calling regionBox/regionBoxes.
+  // 1. Steady publishCurrent and isCurrent keep the lease alive without calling regionBox/regionBoxes or waiting on stream.chain.
+  let releaseChain;
+  f.stream.chain = new Promise(resolve => { releaseChain = resolve; });
   assert.equal(await lease.publishCurrent(), true);
   assert.equal(await lease.isCurrent(), true);
   assert.equal(boxReads, 1, 'steady leaving checks must not invoke regionBox/regionBoxes');
+  releaseChain();
+  await f.stream.chain;
 
   // 2. resolve() during leaving refuses fast without calling regionBoxes.
   await assert.rejects(f.regions.resolve(f.target, 'owner'), err => err?.mirrorReason === 'region_retired');
@@ -732,4 +736,14 @@ test('Rows 1667 & 1768: while isLeaving is true, region lease checks never queue
   assert.equal(await lease2.publishCurrent(), false, 'unsteady publishCurrent during leaving must retire fail-closed');
   assert.equal(boxReads, 2, 'unsteady publishCurrent during leaving must not invoke regionBox');
   assert.equal(lease2.isAlive(), false);
+
+  // 5. Scroll (root or enclosing container) during leaving ends direct leases so publishCurrent retires fail-closed.
+  leaving = false;
+  const lease3 = await f.regions.resolve(f.target, 'owner');
+  assert.equal(boxReads, 3);
+  leaving = true;
+  f.regions.endDirectLeases(f.stream);
+  assert.equal(await lease3.publishCurrent(), false, 'root scroll during leaving must retire moved lease fail-closed');
+  assert.equal(lease3.isAlive(), false);
+  assert.equal(boxReads, 3);
 });

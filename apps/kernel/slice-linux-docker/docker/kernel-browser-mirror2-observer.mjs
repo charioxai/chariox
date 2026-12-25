@@ -663,7 +663,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }, 25);
       }
     };
-    const INTERACTIVE_BOX_TAGS = new Set(['input', 'textarea', 'select', 'button', 'a', 'label', 'summary', 'option']);
+    const INTERACTIVE_BOX_TAGS = new Set(['input', 'textarea', 'select', 'button', 'a', 'label', 'summary', 'option', 'video', 'canvas']);
     const INTERACTIVE_BOX_ROLES = /^(?:button|checkbox|radio|textbox|combobox|searchbox|link|menuitem|option|switch|tab|slider|spinbutton)$/i;
     const isInteractiveBox = node => {
       if (!node || node.nodeType !== 1 || !node.isConnected || secretElement(node) || insideMask(node)) return false;

@@ -539,3 +539,151 @@ test('Rows 1667 & 1768: live region video publishCurrent and layout deltas do no
     await lease.close().catch(() => {});
   }
 });
+
+test('Rows 1667 & 1768: clicking playing video region during parked leaving mirror_next completes immediately and scrolling retires moved region lease', { timeout: 60_000 }, async t => {
+  const videoClickHtml = `<!doctype html><html><body style="margin:0;padding:12px">
+    <div id="status">clicks:0</div>
+    <video id="vid" width="160" height="120" muted autoplay playsinline style="display:block;width:160px;height:120px;background:#111"></video>
+    <div id="spacer" style="height:2400px"></div>
+    <script>
+      const src = document.createElement('canvas');
+      src.width = 160; src.height = 120;
+      const ctx = src.getContext('2d');
+      let frame = 0;
+      setInterval(() => {
+        frame++;
+        ctx.fillStyle = frame % 2 ? '#246' : '#624';
+        ctx.fillRect(0, 0, 160, 120);
+        ctx.fillStyle = '#fff';
+        ctx.fillText(String(frame), 12, 24);
+      }, 40);
+      const vid = document.getElementById('vid');
+      vid.srcObject = src.captureStream(15);
+      vid.play().catch(() => {});
+      window.__videoClicks = 0;
+      vid.addEventListener('click', () => {
+        window.__videoClicks++;
+        document.getElementById('status').textContent = 'clicks:' + window.__videoClicks;
+      });
+    </script>
+  </body></html>`;
+  const nextHtml = '<!doctype html><title>Next</title><input id="d2" autofocus>';
+  const { host, call, openMirrored, pendingSlow, origin } = await createStack(t, {
+    '/video-click': { body: videoClickHtml },
+    '/slow': { hold: true },
+  });
+  const m = await openMirrored('/video-click');
+  const statusId = findElementId(m.snap, 'status');
+  const spacerId = findElementId(m.snap, 'spacer');
+  assert.ok(statusId && spacerId, 'status and spacer exist in snapshot');
+  await settle(250);
+
+  const stream = host.mirror.streams.get(m.subscription_id);
+  let regionId = null;
+  for (let i = 0; i < 10 && !regionId; i++) {
+    for (const [id, rec] of stream?.regionRecords ?? []) if (rec.kind === 'tile') regionId = id;
+    if (!regionId) await m.next(400);
+  }
+  assert.ok(regionId, 'playing <video> tile registered for region lease');
+  await m.next(150);
+  const lease = await host.mirror.v2.regions.resolve({
+    mirror_subscription_id: m.subscription_id,
+    generation: m.generation,
+    document_id: m.document_id,
+    sequence: stream.issued,
+    region_id: regionId,
+  }, 'adapter');
+  assert.equal(lease.isAlive(), true);
+
+  // Attach a minimal region display stream so op:'display_input' exercises regionInput -> regionCurrent -> lease.resolveInput.
+  const subId = `test-region-display-${Date.now()}`;
+  const regionDisplay = {
+    subscription_id: subId,
+    binding_id: lease.binding_id,
+    observed_by: 'adapter',
+    tab_id: m.tab_id,
+    generation: m.generation,
+    source_kind: 'region',
+    css_width: Math.max(1, Math.floor(lease.rect.width)),
+    css_height: Math.max(1, Math.floor(lease.rect.height)),
+    regionTarget: { kind: 'region' },
+    regionLease: lease,
+    regionOffset: { x: 0, y: 0 },
+    regionWindow: { isCurrent: () => true },
+    regionCurrent: () => lease.isCurrent(),
+    regionSource: { closed: false, valid: () => true, wake: () => {}, close: async () => {} },
+    endLease: () => {},
+    expires: Date.now() + 60_000,
+    close: async () => {},
+  };
+  lease.attachDisplay(regionDisplay);
+
+  try {
+    const navReply = await call({ op: 'navigate', tab_id: m.tab_id, generation: m.generation, url: `${origin}/slow` });
+    assert.equal(navReply.still_loading, true, 'slow navigate answers still_loading');
+    assert.equal(pendingSlow.length, 1);
+
+    // Park a long-poll mirror_next (4.5 s) in the leaving wait loop while /slow is still pending.
+    const parkedNext = m.next(4500);
+    await settle(150);
+
+    // 1. lease.isCurrent() must not stall behind the parked leaving mirror_next credit.
+    const tCurrent = performance.now();
+    const curOk = await Promise.race([
+      lease.isCurrent(),
+      settle(1500).then(() => 'timeout'),
+    ]);
+    assert.equal(curOk, true, `lease.isCurrent() stalled behind parked leaving mirror_next (${Math.round(performance.now() - tCurrent)}ms)`);
+
+    // 2. Clicking the playing <video> region via display_input must yield stream.chain, deliver the click live, and return quickly.
+    const tClick = performance.now();
+    const clickRes = await Promise.race([
+      call({
+        op: 'input',
+        binding_id: lease.binding_id,
+        tab_id: m.tab_id,
+        document_id: lease.document_id,
+        generation: m.generation,
+        sequence: lease.sequence,
+        input: { kind: 'click', x: 40, y: 40 },
+      }),
+      settle(2000).then(() => ({ _timeout: true })),
+    ]);
+    const clickMs = Math.round(performance.now() - tClick);
+    assert.equal(Boolean(clickRes?._timeout), false, `display_input click on playing video stalled behind parked mirror_next (${clickMs}ms)`);
+    assert.ok(clickMs < 1500, `display_input click took too long during slow load (${clickMs}ms)`);
+
+    // The parked mirror_next should receive the live DOM delta ("clicks:1") produced by clicking the playing video!
+    let sawClickDelta = false;
+    const firstPkt = await Promise.race([parkedNext, settle(1500).then(() => ({ _timeout: true }))]);
+    assert.equal(Boolean(firstPkt?._timeout), false, 'parked mirror_next must deliver click delta promptly');
+    const checkOps = pkt => {
+      for (const op of pkt?.ops ?? []) {
+        if (JSON.stringify(op).includes('clicks:1')) sawClickDelta = true;
+      }
+    };
+    checkOps(firstPkt);
+    const deltaDeadline = performance.now() + 1500;
+    while (!sawClickDelta && performance.now() < deltaDeadline) {
+      const pkt = await m.next(300);
+      checkOps(pkt);
+    }
+    assert.equal(sawClickDelta, true, 'click on playing video must execute in real Chrome and echo clicks:1 live during slow load');
+
+    // 3. Scrolling the page during slow navigation must retire the moved video region lease fail-closed.
+    await m.sendMirror({ kind: 'scroll', node_id: spacerId, x: 100, y: 100, delta_x: 0, delta_y: 400 });
+    // Drain any pushed scroll delta as well.
+    await m.next(300).catch(() => {});
+    const pubAfterScroll = await lease.publishCurrent();
+    assert.equal(pubAfterScroll, false, 'scrolled video region must retire fail-closed during slow load instead of streaming stale crop');
+    assert.equal(lease.isAlive(), false, 'retired video region lease must not stay alive after scroll');
+
+    // Finish /slow with D2.
+    const slow = pendingSlow.shift();
+    slow.res.writeHead(200, { 'content-type': 'text/html' });
+    slow.res.end(nextHtml);
+  } finally {
+    host.displays.delete(subId);
+    await lease.close().catch(() => {});
+  }
+});

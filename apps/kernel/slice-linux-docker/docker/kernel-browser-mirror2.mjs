@@ -663,14 +663,20 @@ export class Mirror2 {
     }
     return null;
   }
-  leavingBoxPoint(stream, tab, found, reqX, reqY) {
+  leavingBoxPoint(stream, tab, found, reqX, reqY, { clampVisible = false } = {}) {
     const [sx, sy] = stream.sentScroll ?? [0, 0];
     const bx = found.box[0] - sx, by = found.box[1] - sy, width = found.box[2], height = found.box[3];
     if (!(width > 0 && height > 0)) return null;
+    const { width: pageW, height: pageH } = this.host.pageSize(tab.tab_id);
+    if (clampVisible && (!found.direct || !Number.isFinite(reqX) || !Number.isFinite(reqY))) {
+      const left = Math.max(0, bx), right = Math.min(pageW, bx + width);
+      const top = Math.max(0, by), bottom = Math.min(pageH, by + height);
+      if (!(right > left && bottom > top)) return null;
+      return { x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2) };
+    }
     const ox = found.direct && Number.isFinite(reqX) ? Math.min(Math.max(reqX, 0.5), width - 0.5) : width / 2;
     const oy = found.direct && Number.isFinite(reqY) ? Math.min(Math.max(reqY, 0.5), height - 0.5) : height / 2;
     const x = Math.floor(bx + ox), y = Math.floor(by + oy);
-    const { width: pageW, height: pageH } = this.host.pageSize(tab.tab_id);
     return x >= 0 && y >= 0 && x < pageW && y < pageH ? { x, y } : null;
   }
   resolveLeavingAction(stream, tab, action) {
@@ -702,7 +708,7 @@ export class Mirror2 {
     if (action.kind === 'scroll') {
       if (slotOf(action.node_id) || !Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) return null;
       const found = this.cachedLeavingBox(stream, action.node_id, { allowScrollOnly: true });
-      const pt = found && this.leavingBoxPoint(stream, tab, found, action.x, action.y);
+      const pt = found && this.leavingBoxPoint(stream, tab, found, action.x, action.y, { clampVisible: true });
       return pt ? { kind: 'scroll', pt, delta_x: action.delta_x, delta_y: action.delta_y } : null;
     }
     return null;
@@ -746,11 +752,26 @@ export class Mirror2 {
       if (stream.title !== undefined && pushed.title !== stream.title) this.host.stateSignal?.notify();
       stream.title = pushed.title;
     }
+    if (pushed.scroll !== undefined) {
+      const scrollKey = JSON.stringify(pushed.scroll);
+      if (scrollKey !== stream.pageScroll) {
+        const previous = stream.pageScroll ?? (stream.sentScroll ? JSON.stringify(stream.sentScroll) : undefined);
+        const scrolled = previous !== undefined && scrollKey !== previous;
+        stream.pageScroll = scrollKey;
+        const reconciledAt = stream.reconciledScrolls?.get(scrollKey);
+        if (scrolled && !(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
+          stream.movedAt = Date.now();
+          if (stream.hasOpaque) stream.scrollTilesPending = true;
+          this.regions?.endDirectLeases?.(stream);
+        }
+      }
+    }
     const ops = [];
     let needsResyncAfterLeave = Boolean(pushed.sheets?.length || pushed.childSheets?.length || pushed.closed_candidates);
     for (const op of pushed.ops ?? []) {
       if (op.op === 'scroll') {
         stream.scrollEpoch = (stream.scrollEpoch ?? 0) + 1;
+        this.regions?.endDirectLeases?.(stream, op.id);
         if (stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue;
         if (stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
       }
@@ -1486,7 +1507,7 @@ export class Mirror2 {
           }
           if (!this.isLeaving(tab, world)) break;
           const remaining = deadline - Date.now();
-          if (remaining <= 0 || stream.hurry !== hurry || moved()) {
+          if (remaining <= 0 || stream.hurry !== hurry || moved() || (yieldable && stream.regionWaiting > 0)) {
             leavingSource = true;
             source = this.quietLeavingSource(stream);
             break;
@@ -1585,8 +1606,10 @@ export class Mirror2 {
       }
       // If a long-poll woke with a focus/selection-only change during an active click hold, finish the hold.
       if (!leavingSource && !this.empty(stream, source)) await holdPressed();
-      yielded = !leavingSource && yieldable && stream.regionWaiting > 0 && !reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !moved();
       }
+      yielded = yieldable && stream.regionWaiting > 0 && !reset && !resources.length
+        && (leavingSource ? this.emptyDom(stream, source) : (this.empty(stream, source) && !this.sheetsDue(stream)))
+        && Date.now() < deadline && stream.hurry === hurry && !moved();
     } catch (error) {
       assertNotCancelled(signal);
       assertDocument();
@@ -2738,6 +2761,7 @@ export class Mirror2 {
         return { input: { kind: 'click', ...plan.pt }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
       }
       if (plan.kind === 'scroll') {
+        this.regions?.endDirectLeases?.(stream);
         return { input: { kind: 'scroll', ...plan.pt, delta_x: plan.delta_x, delta_y: plan.delta_y }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
       }
     }
