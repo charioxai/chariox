@@ -147,12 +147,15 @@ impl WakePauseReason {
 pub enum WakeOutcome {
     Woke {
         recorder: Box<dyn AsyncRead + Send + Unpin>,
+        /// Raw wake-word PCM (`<= 2 s`) kept strictly in memory so the whole-sentence voice check
+        /// verifies `"Hey phone"` plus the spoken request while STT sees only the request words.
+        trigger_pcm: Vec<u8>,
         /// Any post-wake speech buffered in memory during voice verification, to prepend before
         /// live dictation so no spoken words are lost.
         pre_roll: Vec<u8>,
         /// Milliseconds from `HRD0` arrival to owner-voice acceptance.
         wake_to_verified_ms: u64,
-        /// True when the wake phrase alone was too short (`NotSure`) and up to 1 s of following
+        /// True when the wake phrase alone was too short (`NotSure`) and up to 0.5 s of following
         /// speech was verified in memory before opening dictation.
         used_follow_up: bool,
     },
@@ -494,10 +497,64 @@ impl KwsWorkerFactory for ProcessKwsWorkerFactory {
 #[derive(Debug, PartialEq, Eq)]
 pub enum VoiceGateOutcome {
     Accepted {
+        trigger_pcm: Vec<u8>,
         pre_roll: Vec<u8>,
         used_follow_up: bool,
     },
     Rejected,
+}
+
+/// Prepends the wake-word trigger audio strictly in memory before running the whole-sentence
+/// `MICROPHONE` (`z >= 3.0`) owner-voice check, so short one-breath requests (`"Hey phone, ..."`)
+/// are verified on the full utterance while speech-to-text transcribes only the request words.
+pub struct PrefixedVoiceCheck {
+    prefix: Zeroizing<Vec<u8>>,
+    inner: Arc<dyn CallerVoiceCheck>,
+}
+
+impl PrefixedVoiceCheck {
+    pub fn new(prefix: Vec<u8>, inner: Arc<dyn CallerVoiceCheck>) -> Self {
+        Self {
+            prefix: Zeroizing::new(prefix),
+            inner,
+        }
+    }
+}
+
+impl CallerVoiceCheck for PrefixedVoiceCheck {
+    fn prepare(&self) {
+        self.inner.prepare();
+    }
+
+    fn compare(
+        &self,
+        speech: Vec<u8>,
+    ) -> crate::calls::agent_loop::CallFuture<'static, VoiceMatch> {
+        let mut combined = Zeroizing::new(Vec::with_capacity(self.prefix.len() + speech.len()));
+        combined.extend_from_slice(&self.prefix);
+        combined.extend_from_slice(&speech);
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move { inner.compare(std::mem::take(&mut *combined)).await })
+    }
+}
+
+/// Plain spoken refusal when the whole-sentence voice check rejects a wake-triggered request,
+/// matching the lock-screen copy so the person hears why nothing was sent instead of silence.
+pub fn refused_voice_spoken_for_language(language: &str) -> &'static str {
+    match language
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "es" => "No sonó como tu voz. Inténtalo de nuevo o desbloquea.",
+        "de" => "Das klang nicht nach deiner Stimme. Versuch es noch einmal oder entsperre.",
+        "fr" => "Cela ne ressemblait pas à ta voix. Réessaie ou déverrouille.",
+        "it" => "Non sembrava la tua voce. Riprova o sblocca.",
+        "pt" => "Não pareceu a tua voz. Tenta outra vez ou desbloqueia.",
+        _ => "That did not sound like you. Try again, or unlock.",
+    }
 }
 
 /// Verifies that the wake word (and, only when the wake phrase returns `NotSure`, up to
@@ -510,10 +567,11 @@ pub async fn verify_wake_owner_voice(
     extra_bytes: usize,
     extra_timeout: Duration,
 ) -> VoiceGateOutcome {
-    let trigger_pcm = Zeroizing::new(trigger_pcm);
+    let mut trigger_pcm = Zeroizing::new(trigger_pcm);
     match owner_voice.compare(trigger_pcm.to_vec()).await {
         Ok(VoiceMatch::Fits) => {
             return VoiceGateOutcome::Accepted {
+                trigger_pcm: std::mem::take(&mut *trigger_pcm),
                 pre_roll: Vec::new(),
                 used_follow_up: false,
             };
@@ -551,6 +609,7 @@ pub async fn verify_wake_owner_voice(
     combined.extend_from_slice(&follow_up);
     match owner_voice.compare(combined.to_vec()).await {
         Ok(VoiceMatch::Fits) => VoiceGateOutcome::Accepted {
+            trigger_pcm: std::mem::take(&mut *trigger_pcm),
             pre_roll: std::mem::take(&mut *follow_up),
             used_follow_up: true,
         },
@@ -716,6 +775,7 @@ pub async fn wait_for_wake(
                     .await
                     {
                         VoiceGateOutcome::Accepted {
+                            trigger_pcm,
                             pre_roll,
                             used_follow_up,
                         } => {
@@ -726,6 +786,7 @@ pub async fn wait_for_wake(
                             drop(worker);
                             return WakeOutcome::Woke {
                                 recorder,
+                                trigger_pcm,
                                 pre_roll,
                                 wake_to_verified_ms,
                                 used_follow_up,

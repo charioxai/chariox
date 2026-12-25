@@ -33,7 +33,7 @@ async fn row_1409_the_check_is_off_until_the_owner_records_and_off_again_after_d
     let (voice, model) = service(state.path());
     assert!(voice.check_for(OWNER).is_none(), "off by default");
 
-    voice.record(OWNER, &speech(21, false)).unwrap();
+    voice.record(OWNER, &speech(31, false)).unwrap();
     assert!(voice.check_for("someone-else").is_none());
     let check = voice.check_for(OWNER).unwrap();
     assert_eq!(
@@ -73,8 +73,8 @@ async fn row_1409_the_check_is_off_until_the_owner_records_and_off_again_after_d
 fn row_1409_deleting_one_owner_keeps_the_other() {
     let state = tempfile::tempdir().unwrap();
     let (voice, _) = service(state.path());
-    voice.record(OWNER, &speech(21, false)).unwrap();
-    voice.record("owner-2", &speech(21, false)).unwrap();
+    voice.record(OWNER, &speech(31, false)).unwrap();
+    voice.record("owner-2", &speech(31, false)).unwrap();
     voice.delete(OWNER).unwrap();
     assert!(!voice.has_print(OWNER) && voice.has_print("owner-2"));
     assert!(voice.check_for("owner-2").is_some());
@@ -87,9 +87,9 @@ fn row_1409_a_short_recording_and_two_people_are_refused() {
     // Pauses do not count as speech.
     let mut paused = speech(12, false);
     paused.extend(vec![0; 20 * 32_000]);
-    assert!(refused(voice.record(OWNER, &paused)).contains("20 are needed"));
-    let mut both = speech(11, false);
-    both.extend(speech(11, true));
+    assert!(refused(voice.record(OWNER, &paused)).contains("30 are needed"));
+    let mut both = speech(16, false);
+    both.extend(speech(16, true));
     assert!(refused(voice.record(OWNER, &both)).contains("one person"));
     assert!(!voice.has_print(OWNER));
 }
@@ -107,7 +107,7 @@ async fn row_1409_the_voice_print_never_leaves_its_file() {
     let log = crate::logging::init_process_logger("owner-voice-test").unwrap();
     assert!(log.starts_with(home.path()));
     let (voice, _) = service(&state);
-    voice.record(OWNER, &speech(21, false)).unwrap();
+    voice.record(OWNER, &speech(31, false)).unwrap();
     let check = voice.check_for(OWNER).unwrap();
     check.compare(speech(5, false)).await.unwrap();
     crate::logging::info_with_fields(
@@ -229,7 +229,7 @@ async fn row_1409_the_phones_call_voice_brings_the_check() {
     );
     let has_check = || kit.open(&handle, OWNER).unwrap().voice_check.is_some();
     assert!(!has_check());
-    voice.record(OWNER, &speech(21, false)).unwrap();
+    voice.record(OWNER, &speech(31, false)).unwrap();
     assert!(has_check());
     voice.delete(OWNER).unwrap();
     assert!(!has_check());
@@ -243,7 +243,7 @@ async fn row_1409_the_locked_phone_knows_its_owner_by_one_sentence() {
         voice.check_for_microphone("owner").is_none(),
         "no recording"
     );
-    voice.record("owner", &speech(21, true)).unwrap();
+    voice.record("owner", &speech(31, true)).unwrap();
     assert!(voice.check_for_microphone("somebody").is_none());
     let check = voice.check_for_microphone("owner").unwrap();
     // A long sentence is more than the model takes at once.
@@ -267,7 +267,7 @@ async fn row_1409_the_locked_phone_knows_its_owner_by_one_sentence() {
 async fn row_1409_a_press_loads_the_voice_check_only_when_it_is_its_turn() {
     let temp = TestTempDir::new("owner-voice-turn");
     let (voice, model) = service(temp.path());
-    voice.record("owner", &speech(21, true)).unwrap();
+    voice.record("owner", &speech(31, true)).unwrap();
     let loaded = || model.loaded.load(Ordering::SeqCst);
     let before = loaded();
     let check = voice.check_for_microphone("owner").unwrap();
@@ -282,7 +282,7 @@ async fn row_1409_a_press_loads_the_voice_check_only_when_it_is_its_turn() {
 async fn row_1409_a_press_that_nobody_follows_with_words_keeps_no_model_in_memory() {
     let temp = TestTempDir::new("owner-voice-idle");
     let (voice, model) = service(temp.path());
-    voice.record("owner", &speech(21, true)).unwrap();
+    voice.record("owner", &speech(31, true)).unwrap();
     let released = model.released.load(Ordering::SeqCst);
     let pressed = tokio::time::Instant::now();
     let check = voice.check_for_microphone("owner").unwrap();

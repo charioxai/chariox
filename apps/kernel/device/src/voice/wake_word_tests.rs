@@ -353,6 +353,7 @@ async fn row_1409_impostor_rejected_and_not_sure_verifies_follow_up_in_memory_pr
     )
     .await;
     let VoiceGateOutcome::Accepted {
+        trigger_pcm,
         pre_roll,
         used_follow_up,
     } = outcome
@@ -360,6 +361,7 @@ async fn row_1409_impostor_rejected_and_not_sure_verifies_follow_up_in_memory_pr
         panic!("expected Accepted after follow-up check");
     };
     assert!(used_follow_up);
+    assert_eq!(trigger_pcm, vec![0x10u8; 640]);
     assert_eq!(pre_roll, follow_up_bytes);
     assert_eq!(owner.seen_lengths(), vec![640, 640 + 1_280]);
 
@@ -369,6 +371,210 @@ async fn row_1409_impostor_rejected_and_not_sure_verifies_follow_up_in_memory_pr
     combined_stream.read_to_end(&mut read_all).await.unwrap();
     assert_eq!(&read_all[..1_280], &follow_up_bytes[..]);
     assert_eq!(&read_all[1_280..], &live_tail_bytes[..]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_1409_whole_sentence_check_prefixes_wake_audio_and_refuses_visibly() {
+    use crate::calls::agent_loop::CallFuture;
+    use crate::calls::CallTranscriber;
+    use crate::local::LockTalkState;
+    use crate::voice::press_to_talk::listen;
+
+    struct RecordingTranscriber(Mutex<Vec<usize>>);
+    impl CallTranscriber for RecordingTranscriber {
+        fn early_decode(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+            self.0.lock().unwrap().push(sound.len());
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok("what time is it".to_owned())
+            })
+        }
+    }
+
+    struct DelayedVoice {
+        result: VoiceMatch,
+        delay: Duration,
+        seen: Mutex<Vec<Vec<u8>>>,
+    }
+    impl CallerVoiceCheck for DelayedVoice {
+        fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            self.seen.lock().unwrap().push(speech);
+            let (result, delay) = (self.result, self.delay);
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(result)
+            })
+        }
+    }
+
+    fn spoken_stream(voice_ms: u64, silence_ms: u64) -> tokio::io::DuplexStream {
+        let (mut tx, rx) = tokio::io::duplex(VAD_FRAME_BYTES);
+        tokio::spawn(async move {
+            for (level, ms) in [(4_000i16, voice_ms), (12i16, silence_ms)] {
+                for _ in 0..(ms / 20) {
+                    let frame: Vec<u8> = (0..VAD_FRAME_BYTES / 2)
+                        .flat_map(|i| (if i % 2 == 0 { level } else { -level }).to_le_bytes())
+                        .collect();
+                    if tx.write_all(&frame).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        rx
+    }
+
+    let wake_trigger = vec![0x33u8; BYTES_PER_SECOND]; // 1.0 s wake-word PCM
+
+    // 1. Owner passes whole-sentence check: PrefixedVoiceCheck sees trigger + request while STT sees only request.
+    let stt = Arc::new(RecordingTranscriber(Mutex::new(Vec::new())));
+    let inner_ok = Arc::new(DelayedVoice {
+        result: VoiceMatch::Fits,
+        delay: Duration::from_millis(50),
+        seen: Mutex::new(Vec::new()),
+    });
+    let prefixed_ok: Arc<dyn CallerVoiceCheck> = Arc::new(PrefixedVoiceCheck::new(
+        wake_trigger.clone(),
+        inner_ok.clone(),
+    ));
+    let stream = PreRollAudio::new(Vec::new(), spoken_stream(2_000, 3_000));
+    let heard = listen(stream, stt.clone(), Some(prefixed_ok), |_| {}).await;
+    assert_eq!(heard.state, LockTalkState::Heard);
+    assert_eq!(heard.words, "what time is it");
+    let stt_len = *stt.0.lock().unwrap().last().unwrap();
+    let voice_seen = inner_ok.seen.lock().unwrap().last().unwrap().clone();
+    assert_eq!(&voice_seen[..wake_trigger.len()], &wake_trigger[..]);
+    assert!(
+        voice_seen.len() >= wake_trigger.len() + 2 * BYTES_PER_SECOND,
+        "whole-sentence voice check must include wake trigger + full 2 s spoken request (got {}, stt={stt_len})",
+        voice_seen.len()
+    );
+    assert!(
+        stt_len >= 2 * BYTES_PER_SECOND,
+        "STT must receive the spoken request without wake trigger (got {stt_len})"
+    );
+
+    // 2. Wake gate passed, but whole-sentence MICROPHONE check refuses (AnotherVoice or NotSure):
+    // must return LockTalkState::AnotherVoice with empty words (never Heard, never silent NothingHeard).
+    for rejected in [VoiceMatch::AnotherVoice, VoiceMatch::NotSure] {
+        let inner_bad = Arc::new(DelayedVoice {
+            result: rejected,
+            delay: Duration::from_millis(50),
+            seen: Mutex::new(Vec::new()),
+        });
+        let prefixed_bad: Arc<dyn CallerVoiceCheck> =
+            Arc::new(PrefixedVoiceCheck::new(wake_trigger.clone(), inner_bad));
+        let stream = PreRollAudio::new(Vec::new(), spoken_stream(2_000, 3_000));
+        let refused = listen(
+            stream,
+            Arc::new(RecordingTranscriber(Mutex::new(Vec::new()))),
+            Some(prefixed_bad),
+            |_| {},
+        )
+        .await;
+        assert_eq!(
+            refused.state,
+            LockTalkState::AnotherVoice,
+            "whole-sentence rejection ({rejected:?}) must surface AnotherVoice instead of ending silently"
+        );
+        assert!(refused.words.is_empty(), "refused words must never be sent");
+    }
+
+    assert_eq!(
+        refused_voice_spoken_for_language("en"),
+        "That did not sound like you. Try again, or unlock."
+    );
+    assert!(refused_voice_spoken_for_language("es").contains("voz"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn row_1409_whole_sentence_check_adds_no_noticeable_delay_while_stt_runs() {
+    use crate::calls::agent_loop::CallFuture;
+    use crate::calls::CallTranscriber;
+    use crate::local::LockTalkState;
+    use crate::voice::press_to_talk::listen;
+
+    struct SlowStt(Duration);
+    impl CallTranscriber for SlowStt {
+        fn early_decode(&self) -> bool {
+            false
+        }
+        fn transcribe_16khz_pcm<'a>(&'a self, _sound: &'a [u8]) -> CallFuture<'a, String> {
+            let delay = self.0;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok("read my latest email".to_owned())
+            })
+        }
+    }
+
+    struct TimedVoice(Duration);
+    impl CallerVoiceCheck for TimedVoice {
+        fn compare(&self, _speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            let delay = self.0;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(VoiceMatch::Fits)
+            })
+        }
+    }
+
+    fn spoken_stream() -> tokio::io::DuplexStream {
+        let (mut tx, rx) = tokio::io::duplex(VAD_FRAME_BYTES);
+        tokio::spawn(async move {
+            for (level, ms) in [(4_000i16, 2_500u64), (12i16, 3_000u64)] {
+                for _ in 0..(ms / 20) {
+                    let frame: Vec<u8> = (0..VAD_FRAME_BYTES / 2)
+                        .flat_map(|i| (if i % 2 == 0 { level } else { -level }).to_le_bytes())
+                        .collect();
+                    if tx.write_all(&frame).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            std::future::pending::<()>().await;
+        });
+        rx
+    }
+
+    // STT takes 300 ms; CAM++ whole-sentence check takes 250 ms and runs in parallel via tokio::join!.
+    let t0 = tokio::time::Instant::now();
+    let without = listen(
+        PreRollAudio::new(Vec::new(), spoken_stream()),
+        Arc::new(SlowStt(Duration::from_millis(300))),
+        None,
+        |_| {},
+    )
+    .await;
+    let elapsed_without = t0.elapsed();
+    assert_eq!(without.state, LockTalkState::Heard);
+
+    let t1 = tokio::time::Instant::now();
+    let voice: Arc<dyn CallerVoiceCheck> = Arc::new(PrefixedVoiceCheck::new(
+        vec![0x11u8; BYTES_PER_SECOND],
+        Arc::new(TimedVoice(Duration::from_millis(250))),
+    ));
+    let with_check = listen(
+        PreRollAudio::new(Vec::new(), spoken_stream()),
+        Arc::new(SlowStt(Duration::from_millis(300))),
+        Some(voice),
+        |_| {},
+    )
+    .await;
+    let elapsed_with = t1.elapsed();
+    assert_eq!(with_check.state, LockTalkState::Heard);
+
+    let added = elapsed_with.saturating_sub(elapsed_without);
+    assert!(
+        added <= Duration::from_millis(20),
+        "whole-sentence check must run in parallel with STT without adding noticeable delay (without={elapsed_without:?}, with={elapsed_with:?}, added={added:?})"
+    );
 }
 
 #[test]

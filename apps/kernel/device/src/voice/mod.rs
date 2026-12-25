@@ -615,6 +615,16 @@ impl VoiceService {
         Ok(self.status(owner, vault))
     }
 
+    /// Returns the owner's configured spoken language code (defaults to `"en"`).
+    pub fn owner_language(&self, owner: &str) -> String {
+        self.lock()
+            .settings
+            .languages
+            .get(owner)
+            .cloned()
+            .unwrap_or_else(|| "en".to_owned())
+    }
+
     pub fn set_language(
         &self,
         owner: &str,

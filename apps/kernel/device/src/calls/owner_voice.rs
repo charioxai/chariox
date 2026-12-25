@@ -24,7 +24,7 @@ const VECTOR: usize = 192;
 const SAMPLE_RATE: usize = 16_000;
 /// Speech a print is made of, in pieces of the length a call compares.
 const PIECE: usize = 5 * SAMPLE_RATE;
-const PIECES: usize = 4;
+const PIECES: usize = 6;
 /// How similar other people's voices on a call are to a print (mean, spread), and the two lines in spreads above that
 /// mean. All four were chosen on one set of open recordings. On another set, with 10 s of speech, the owner was called
 /// another voice in 1 of 879 tries. Speech from another day did not fit in 32 of 219 tries, so "not sure" is normal.
@@ -727,5 +727,43 @@ mod row_1409_wake_word_lines_tests {
             compare(&print, &at_080, &WAKE_WORD),
             VoiceMatch::AnotherVoice
         );
+    }
+
+    #[test]
+    fn row_1409_enrollment_uses_all_30_seconds_across_six_pieces() {
+        use super::super::owner_voice_fixture::{put_model, speech, test_service};
+        let state = tempfile::tempdir().unwrap();
+        put_model(state.path());
+        let (voice, model) = test_service(state.path());
+
+        // 25 s of speech is below the 30 s requirement (PIECES = 6).
+        let short_err = voice
+            .record("owner-30s", &speech(25, false))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            short_err.contains("30 are needed"),
+            "expected 30 s requirement, got: {short_err}"
+        );
+
+        // Pieces 5 and 6 (seconds 20..30) must be embedded and verified, not dropped.
+        let mut mixed = speech(20, false);
+        mixed.extend(speech(10, true));
+        let mixed_err = voice.record("owner-30s", &mixed).unwrap_err().to_string();
+        assert!(
+            mixed_err.contains("one person"),
+            "pieces 5-6 must be checked, got: {mixed_err}"
+        );
+        assert!(!voice.has_print("owner-30s"));
+
+        // Clean 31 s embeds all 6 five-second pieces (not 4).
+        let before = model.loaded.load(Ordering::SeqCst);
+        voice.record("owner-30s", &speech(31, false)).unwrap();
+        assert_eq!(
+            model.loaded.load(Ordering::SeqCst) - before,
+            6,
+            "all 6 five-second pieces (30 s) must be embedded into the print"
+        );
+        assert!(voice.has_print("owner-30s"));
     }
 }

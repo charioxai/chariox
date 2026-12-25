@@ -472,7 +472,7 @@ fn row_1409_a_person_records_and_deletes_how_they_sound_and_nobody_else_sees_it(
     assert_eq!(recorded("alice"), None, "off by default");
 
     put_model(&state);
-    let recording = speech(21, false);
+    let recording = speech(31, false);
     for (at, chunk) in recording.chunks(32_000).enumerate() {
         harness
             .dispatch_as_user(

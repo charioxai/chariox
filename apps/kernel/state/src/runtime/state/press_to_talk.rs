@@ -638,16 +638,23 @@ impl KernelRuntimeState {
     /// asks for the PIN. Silently skips if no speaker or voice service is available.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(super) async fn speak_pin_prompt_aloud(&self, session_id: &str, agent_id: &str) {
+        let owner = self.kernel_owner_user_id();
+        let sentence = self.spoken_pin_prompt_for_turn(session_id, agent_id);
+        self.speak_locked_notice_aloud(&owner, sentence).await;
+    }
+
+    /// Best-effort speaks a short plain notice aloud on the phone speaker while locked
+    /// (for PIN prompts or whole-sentence voice refusals). Silently skips without `pw-play`.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(super) async fn speak_locked_notice_aloud(&self, owner: &str, sentence: &str) {
         if self.device_services().sound_tool("pw-play").is_none() {
             return;
         }
-        let owner = self.kernel_owner_user_id();
-        let sentence = self.spoken_pin_prompt_for_turn(session_id, agent_id);
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let _ = tx.send(sentence.to_owned());
         drop(tx);
         let _ = self
-            .say_sentences(&owner, rx, std::time::Instant::now())
+            .say_sentences(owner, rx, std::time::Instant::now())
             .await;
     }
 

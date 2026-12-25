@@ -343,8 +343,8 @@ async fn row_1409_double_press_and_hey_phone_voice_gate_across_pin_and_print_cas
     );
     assert!(!hey_phone_has_voice());
 
-    // Record owner voice print (22 s of non-silent 16 kHz mono s16le).
-    let pcm: Vec<u8> = (0..(22 * 16_000))
+    // Record owner voice print (31 s of non-silent 16 kHz mono s16le).
+    let pcm: Vec<u8> = (0..(31 * 16_000))
         .flat_map(|i| {
             let s = if i % 40 < 20 { 12_000i16 } else { -12_000i16 };
             s.to_le_bytes()

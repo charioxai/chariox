@@ -14,12 +14,14 @@ use std::time::Duration;
 use tokio::io::AsyncRead;
 
 use super::KernelRuntimeState;
+use crate::calls::caller_voice::CallerVoiceCheck;
 use crate::device::DeviceServices;
 use crate::local::LockTalkState;
 use crate::voice::press_to_talk::record_pinned;
 use crate::voice::wake_word::{
-    wait_for_wake, BoxFuture, KwsModelPaths, PreRollAudio, ProcessKwsWorkerFactory, WakeOutcome,
-    WakePauseReason, WakeSourceMonitor, WakeTimings, KWS_ZH_EN_3M_TOTAL_BYTES,
+    refused_voice_spoken_for_language, wait_for_wake, BoxFuture, KwsModelPaths, PreRollAudio,
+    PrefixedVoiceCheck, ProcessKwsWorkerFactory, WakeOutcome, WakePauseReason, WakeSourceMonitor,
+    WakeTimings, KWS_ZH_EN_3M_TOTAL_BYTES,
 };
 
 /// Re-check interval while paused waiting for voice print / Assistant / wake-word model.
@@ -301,6 +303,7 @@ impl KernelRuntimeState {
 
             let WakeOutcome::Woke {
                 recorder,
+                trigger_pcm,
                 pre_roll,
                 wake_to_verified_ms,
                 used_follow_up,
@@ -321,6 +324,16 @@ impl KernelRuntimeState {
             self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
             let _ = *talk_stops.borrow_and_update();
             let stream = PreRollAudio::new(pre_roll, recorder);
+            // Re-verify the whole spoken sentence ("Hey phone" + request, up to 5 s) at the
+            // stricter MICROPHONE threshold (z >= 3.0) in parallel with STT before sending
+            // anything to the agent.
+            let sentence_voice = owner_voice
+                .as_ref()
+                .and_then(|v| v.check_for_microphone(&owner))
+                .map(|inner| {
+                    Arc::new(PrefixedVoiceCheck::new(trigger_pcm, inner))
+                        as Arc<dyn CallerVoiceCheck>
+                });
             let talk_result = tokio::select! {
                 biased;
                 () = self.call_opens() => None,
@@ -338,8 +351,7 @@ impl KernelRuntimeState {
                     device.show_talk(None);
                     None
                 }
-                // Owner voice already passed in memory before opening dictation.
-                heard = self.listen_on_lock_screen_from(&agent.name, stream, None) => Some(heard),
+                heard = self.listen_on_lock_screen_from(&agent.name, stream, sentence_voice) => Some(heard),
             };
 
             if let Some(heard) = talk_result {
@@ -373,6 +385,34 @@ impl KernelRuntimeState {
                                 break;
                             }
                         }
+                    }
+                } else if heard.state == LockTalkState::AnotherVoice {
+                    // Whole-sentence check refused the speaker: show it on the lock screen and say
+                    // so aloud instead of ending silently, and never send the request to the agent.
+                    if device.is_locked() {
+                        device.show_talk(Some(heard));
+                    }
+                    let lang = self.owned.voice.owner_language(&owner);
+                    let notice = refused_voice_spoken_for_language(&lang);
+                    let speak = self.speak_locked_notice_aloud(&owner, notice);
+                    tokio::pin!(speak);
+                    let mut clear_on_unlock = device.subscribe_lock_changes();
+                    tokio::select! {
+                        biased;
+                        () = self.call_opens() => {}
+                        changed = talk_stops.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            device.show_talk(None);
+                        }
+                        changed = clear_on_unlock.wait_for(|is_locked| !*is_locked) => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            device.show_talk(None);
+                        }
+                        () = &mut speak => {}
                     }
                 } else if device.is_locked() {
                     device.show_talk(Some(heard));
