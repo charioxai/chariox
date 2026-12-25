@@ -1424,6 +1424,9 @@ fn still_ending() -> DaemonError {
     refuse("call_ending", "The phone is still ending this call.", true)
 }
 
+#[cfg(test)]
+mod caller_remote_tests;
+
 fn is_call_already_gone_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("already terminated")
