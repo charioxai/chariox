@@ -42,7 +42,7 @@ export const PhoneRoomMenu = memo(function PhoneRoomMenu({ choices, close, close
     choice.open()
   }
   const agentsView = choices.find(choice => choice.attribute === "data-room-panel" && choice.value === "agents")
-  return <Overlay Sheet={PhoneSheetControls} label="Room navigation" className="phone-room-menu short-sheet" deferFocus={!visit.row && !agents && !anchor.current.returning ? "after-transition" : false} onClose={back}>
+  return <Overlay Sheet={PhoneSheetControls} label="Room navigation" className="phone-room-menu short-sheet" deferFocus={!visit.row && !agents && !anchor.current.returning ? "after-transition" : false} onClose={back} onHome={() => { visit.opened = false; close() }}>
     <div className="phone-room-menu-list" ref={list} role="menu" aria-label={agents ? "Room agents" : "Room sections"}>
       {agents && agentsView && <ActionControl action="room.view_select"><button type="button" className="nav-row" role="menuitem" data-room-menu-row={agentsView.id} onClick={() => open(agentsView)}>Open agents view</button></ActionControl>}
       {choices.filter(choice => agents === (choice.attribute === "data-room-agent" || choice.attribute === "data-room-action" && choice.value === "create-agent")).map(choice => {

@@ -36,7 +36,7 @@ export function useEdgeSwipe(
   const resolveDrag = useEffectEvent(() => getDragTargets?.() ?? null)
   useLayoutEffect(() => {
     const element = ref.current!
-    let start: { readonly id: number; readonly x: number; readonly y: number } | null = null
+    let start: { readonly id: number; readonly x: number; readonly y: number; lastY: number; lastT: number; vy: number } | null = null
     let drag: {
       readonly home: HTMLElement | null
       readonly frame: HTMLElement
@@ -131,7 +131,7 @@ export function useEdgeSwipe(
         clearSettle()
         clearInline(prev.home, prev.frame, prev.controls, prev.dock)
       }
-      start = { id: touch.identifier, x: touch.clientX, y: touch.clientY }
+      start = { id: touch.identifier, x: touch.clientX, y: touch.clientY, lastY: touch.clientY, lastT: event.timeStamp, vy: 0 }
       if (zone === "bottom") {
         const targets = resolveDrag()
         // Measure frame height before toggling data-home-dragging so touchstart never triggers read-after-write layout (Row 1394).
@@ -165,6 +165,10 @@ export function useEdgeSwipe(
     function move(event: TouchEvent) {
       const touch = event.touches[0]
       if (!start || !touch || event.touches.length !== 1) return cancel()
+      const prevY = start.lastY
+      const prevT = start.lastT
+      start.lastY = touch.clientY
+      start.lastT = event.timeStamp
       const dx = Math.abs(touch.clientX - start.x)
       const dy = Math.abs(touch.clientY - start.y)
       if (drag) {
@@ -190,6 +194,13 @@ export function useEdgeSwipe(
         drag.frame.style.transform = `translate3d(0, ${-lift}px, 0) scale(${scale})`
         drag.frame.style.opacity = String(Math.max(0.18, 1 - progress * 0.72))
         if (drag.controls) drag.controls.style.opacity = String(Math.max(0, 1 - progress * 1.6))
+        return
+      }
+      if (zone === "bottom") {
+        // Commit bottom home swipes on touchend even over overlays (drag === null) so a swipe
+        // that pulls back down leaves the sheet standing, while quick flicks still register.
+        const dt = Math.max(1, event.timeStamp - prevT)
+        start.vy = (prevY - touch.clientY) / dt
         return
       }
       if (dx > 12 && dx > dy) return cancel()
@@ -255,7 +266,12 @@ export function useEdgeSwipe(
         return
       }
       if (active) clearInline(active.home, active.frame, active.controls, active.dock)
-      if (distance < COMMIT_PX || distance <= dx * 1.5) return
+      const rawDt = Math.max(0, event.timeStamp - origin.lastT)
+      const vy = touch.clientY !== origin.lastY ? (origin.lastY - touch.clientY) / Math.max(1, rawDt) : rawDt <= 80 ? origin.vy : 0
+      const committed = zone === "bottom"
+        ? (distance >= COMMIT_PX || (distance >= FLICK_PX && vy >= FLICK_PX_PER_MS)) && distance > dx * 1.5
+        : distance >= COMMIT_PX && distance > dx * 1.5
+      if (!committed) return
       run()
     }
 

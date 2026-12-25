@@ -867,3 +867,55 @@ test("row 2249: Rooms overview shows the home bar above the sheet and closes on 
   assert.equal(Boolean(doc.querySelector('.service-window-overview [aria-label="Rooms"]')), false, "home swipe closes Rooms overview without pressing Back")
   assert.equal(host.dataset.phoneOverlay, undefined, "overlay marker clears after home swipe")
 })
+
+test("row 2405: App-opened Overlay and standalone PhoneSheet mark data-phone-overlay and close in one home swipe", async t => {
+  const { Overlay } = await import("./overlay.js")
+  const { PhoneSheet } = await import("./phone-sheet.js")
+  const { createRoot } = await import("react-dom/client")
+  const { doc, openRoom, kernel } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await openRoom()
+  const host = doc.querySelector<HTMLElement>(".terminal-os")!
+  const shell = doc.querySelector<HTMLElement>(".shell")!
+  const edge = doc.querySelector<HTMLElement>(".phone-home-edge")!
+  edge.getBoundingClientRect = () => ({ top: 896, bottom: 912, left: 0, right: 432, width: 432, height: 16, x: 0, y: 896, toJSON() {} })
+
+  // Mount an App-owned Overlay (like Browser tabs) and a standalone PhoneSheet menu inside the shell.
+  const portalContainer = doc.createElement("div")
+  shell.appendChild(portalContainer)
+  const root = createRoot(portalContainer)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    portalContainer.remove()
+  })
+
+  let overlayOpen = true
+  let menuOpen = true
+  const renderSheets = () => (
+    <>
+      {overlayOpen ? (
+        <Overlay label="App sheet" className="app-test-sheet" onClose={() => { overlayOpen = false }}>
+          <div>Sheet body</div>
+        </Overlay>
+      ) : null}
+      {menuOpen ? (
+        <div className="provider-menu" role="menu" aria-label="App menu">
+          <PhoneSheet back={() => { menuOpen = false }} />
+          <button type="button" role="menuitem">Action</button>
+        </div>
+      ) : null}
+    </>
+  )
+
+  await act(async () => root.render(renderSheets()))
+  assert.equal(host.dataset.phoneOverlay, "true", "App-opened Overlay/PhoneSheet sets data-phone-overlay")
+  assert.equal(shell.dataset.phoneWindow, "true", "window is open underneath")
+
+  // Home swipe dismisses both App-opened sheets and returns to Desk in one swipe.
+  await act(async () => { swipe(edge, 908, 720) })
+  assert.equal(overlayOpen, false, "home swipe closes App-opened Overlay")
+  assert.equal(menuOpen, false, "home swipe closes standalone PhoneSheet menu")
+  await act(async () => root.render(renderSheets()))
+  assert.equal(host.dataset.phoneOverlay, undefined, "data-phone-overlay clears once sheets unmount")
+  assert.equal(shell.dataset.phoneWindow, undefined, "home swipe returned to Desk")
+})
