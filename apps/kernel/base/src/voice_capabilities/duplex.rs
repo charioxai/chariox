@@ -30,7 +30,7 @@ pub const OPENAI_REALTIME_SAMPLE_RATE_HZ: u32 = 24_000;
 pub const OPENAI_REALTIME_VAD_EAGERNESS: &str = "high";
 /// How much silence ends the caller's turn at the service when its replies start early (row 1334). Far too short to
 /// answer on: the reply waits unheard until the call itself is certain ([`TurnEnd::Early`]).
-pub const OPENAI_REALTIME_EARLY_SILENCE_MS: u32 = 300;
+pub const OPENAI_REALTIME_EARLY_SILENCE_MS: u32 = 200;
 /// Marks our requests to drop an unheard reply: the service refusing one is not an error of the call.
 const DROP_REPLY_EVENT_ID: &str = "chariox-drop-reply";
 /// Reasoning effort for OpenAI Realtime GA (`minimal` = skip heavy internal chain-of-thought
