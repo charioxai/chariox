@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # Rule checks
 
 `pnpm lint:rules` (part of `pnpm lint`) turns rules that a text scan can decide into checks. A failure is one line: `file:line: what is wrong. Root fix: ... Rule: ...`.
@@ -31,6 +33,7 @@ node --test scripts/checks/*.test.mjs   # each check plants a violation in a thr
 | `no-spawn-in-periodic-loop` | `docs/PERFORMANCE_BUDGETS.md`, Kernel: a periodic loop does not start a subprocess on its ticks | read the value from the kernel itself (/proc, a subscription, a cached value), or start the child once outside the loop |
 | `no-polling-where-subscription` | `docs/PERFORMANCE_BUDGETS.md`, Kernel: no fixed-interval polling of a read the kernel pushes | react to the kernel event that carries the change and read once on it |
 | `no-provider-name-list` | One provider registry (row 906): the kernel provider table is the only list of providers | read the provider registry (kernel provider table / provider_commands) |
+| `script-test-shards` | CI completeness (row 2286): every tracked `*.test.{mjs,js,cjs}` file runs in CI | wire the test into `package.json` or assign its path to a shard in `scripts/ci/script-test-shards.mjs` and `.github/workflows/ci.yml` |
 
 ## Architecture rules
 
@@ -80,3 +83,4 @@ Add `<name>.mjs` exporting `{name, why, rule, rootFix, scan(ctx)}` (`scan` retur
 - `no-spawn-in-periodic-loop` treats a `loop`/`while` body as periodic when it calls `sleep`, `sleep_until`, `recv_timeout`, `interval` or `.tick()`, and a spawn as `process_spawn::command(` or `Command::new(`, also through functions of the same file. A child started through a closure parameter or a function of another file is not seen, and `cfg` branches are not told apart (a macOS-only `ps` counts on every platform).
 - `no-polling-where-subscription` reads production `.ts`/`.tsx` under `apps/*/src` and `packages/*/src` for `setInterval` callbacks and loops that `await` a `delay`, `sleep` or `setTimeout`, also through functions of the same file. The Cloud web client is in chariox-cloud and is not scanned here.
 - `no-provider-name-list` scans production source under `apps/kernel/src`, `apps/cli/src`, `packages/kernel-client/src`, `apps/setup`, `apps/server/src` and `scripts` (excluding each provider's own adapter files, `apps/kernel/src/provider/descriptors.rs`, `apps/kernel/src/provider/registry.rs`, `scripts/checks/`, tests, fixtures and docs; comments and `#[cfg(test)]`/`#[test]` items are stripped). It flags lists or clusters (within 6 lines) of three or more provider ids (`claude`, `codex`, `opencode`, `antigravity`, with launch variants folded to their family) as string literals, and two-name gates (`matches!`, `.includes`/`.contains`, `new Set`, `|` union/pattern, or `==`/`!=` boolean gates). Unquoted object keys and single-provider checks are not matched.
+- `script-test-shards` classifies every tracked `*.test.{mjs,js,cjs}` file against root/workspace `package.json` `test` scripts and `scripts/ci/script-test-shards.mjs`, and verifies that `.github/workflows/ci.yml` wires every shard and special display/kernel-binary script test without `continue-on-error: true`. It does not execute the tests; CI shards and `pnpm test` do.

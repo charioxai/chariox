@@ -109,7 +109,7 @@ async function verifyImage(image, digest, pins, stage) {
   const manifest = JSON.parse(await readFile(join(image, "usr/lib/chariox/release-manifest.json")))
   const files = new Set(manifest.artifacts.filter(a => a.name !== "chariox-slice-build-context").map(a => a.path.slice(1)))
   for (const path of ["release-manifest.json", "release-manifest.sig", "release-public-key"]) files.add(`usr/lib/chariox/${path}`)
-  const trees = manifest.artifacts.filter(a => ["chariox-slice-build-context", "chariox-slice-image"].includes(a.name)).map(a => a.path.slice(1))
+  const trees = manifest.artifacts.filter(a => ["chariox-builtin-apps", "chariox-slice-build-context", "chariox-slice-image"].includes(a.name)).map(a => a.path.slice(1))
   async function walk(dir, prefix = "") {
     for (const entry of await readdir(dir, { withFileTypes: true })) {
       const p = prefix ? `${prefix}/${entry.name}` : entry.name
