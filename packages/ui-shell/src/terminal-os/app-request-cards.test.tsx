@@ -132,6 +132,8 @@ for (const [place, view] of [["the notification center", center], ["the App's ow
   })
 }
 
+const neverLocked = { current: null }
+
 test("a folder an App asks for is named on the App's own window, and a path the machine does not take says why", async t => {
   const { navigator, sent } = machine()
   const { host, press } = await show(t, window_(navigator, [folder()]))
@@ -188,14 +190,14 @@ test("a banner for such a request opens the center, where it can be answered", a
   const went: string[] = []
   const targets = { openNotifications: () => went.push("center"), openApp: () => { went.push("app") }, openRoom: async () => { went.push("room") }, openAccounts() {}, openMessages() {} } as unknown as Parameters<typeof NotificationBanners>[0]["targets"]
   const loadedKernels = new Set([kernel.id]), quiet = { doNotDisturb: false, quietKernels: new Set<OutlineKernel["id"]>() }
-  const { press } = await show(t, <NotificationBanners waiting={[{ entries: [], loadedKernels, ...quiet }]} entries={[link()]} loadedKernels={loadedKernels} {...quiet} hidden={false} compact={false} targets={targets} />)
+  const { press } = await show(t, <NotificationBanners waiting={[{ entries: [], loadedKernels, ...quiet, call: null, hidden: false, unlocked: null }]} entries={[link()]} loadedKernels={loadedKernels} {...quiet} call={null} unlocked={neverLocked} hidden={false} compact={false} targets={targets} />)
   await press(".notification-banner-body")
   assert.deepEqual(went, ["center"])
   const asked = link()
   if (asked.card.kind !== "needs_you") throw new Error("not a request")
   const { hostAction: _, ...question } = asked.card.interaction
   const signIn = { ...asked, key: "sign-in", card: { ...asked.card, cardId: "sign-in", roomId: "room-1", interaction: { ...question, id: "sign-in" } } } as InboxEntry
-  const inRoom = await show(t, <NotificationBanners waiting={[{ entries: [], loadedKernels, ...quiet }]} entries={[signIn]} loadedKernels={loadedKernels} {...quiet} hidden={false} compact={false} targets={targets} />)
+  const inRoom = await show(t, <NotificationBanners waiting={[{ entries: [], loadedKernels, ...quiet, call: null, hidden: false, unlocked: null }]} entries={[signIn]} loadedKernels={loadedKernels} {...quiet} call={null} unlocked={neverLocked} hidden={false} compact={false} targets={targets} />)
   await inRoom.press(".notification-banner-body")
   assert.deepEqual(went, ["center", "center"], "a question in a Room that the App's window does not show")
 })
@@ -203,7 +205,7 @@ test("a banner for such a request opens the center, where it can be answered", a
 test("a request the App's window in front shows raises no banner, until that window is behind", async t => {
   const targets = {} as unknown as Parameters<typeof NotificationBanners>[0]["targets"], loadedKernels = new Set([kernel.id]), quiet = { doNotDisturb: false, quietKernels: new Set<OutlineKernel["id"]>() }
   const app = (installationId: string, kernelId = "k1") => ({ id: "w", kind: "app-view", kernel: kernelId, installationId, title: "Docs" }) as unknown as Parameters<typeof bannerEntries>[1]
-  const banner = async (front: Parameters<typeof bannerEntries>[1]) => (await show(t, <NotificationBanners waiting={[{ entries: [], loadedKernels, ...quiet }]} entries={bannerEntries([link()], front)} loadedKernels={loadedKernels} {...quiet} hidden={false} compact={false} targets={targets} />)).host.textContent ?? ""
+  const banner = async (front: Parameters<typeof bannerEntries>[1]) => (await show(t, <NotificationBanners waiting={[{ entries: [], loadedKernels, ...quiet, call: null, hidden: false, unlocked: null }]} entries={bannerEntries([link()], front)} loadedKernels={loadedKernels} {...quiet} call={null} unlocked={neverLocked} hidden={false} compact={false} targets={targets} />)).host.textContent ?? ""
   assert.equal(await banner(app("docs")), "", "its own window shows it with its buttons")
   for (const front of [null, app("other-app"), app("docs", "k2"), { id: "w", kind: "room", title: "Docs" } as unknown as Parameters<typeof bannerEntries>[1]]) assert.match(await banner(front), /wants to open a link/)
 })

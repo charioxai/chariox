@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 use crate::calls::watcher::ModemSignal;
 use crate::local::test_support::LocalRouterTestHarness;
 use crate::local::{
-    CallActor, CallCommand, CallEndReason, CallHandler, CallHandlerChoice, CallModemState,
-    CallRequest, CallResult, CallSnapshot, CallState, CallVoiceMode, GetPersonInboxRequest,
-    LocalDaemonRequest, LocalDaemonResponse, PersonInboxCardBody, RespondToInteractionRequest,
+    CallActor, CallAudioOwner, CallCommand, CallEndReason, CallHandler, CallHandlerChoice,
+    CallModemState, CallRequest, CallResult, CallSnapshot, CallState, CallVoiceMode,
+    GetPersonInboxRequest, LocalDaemonRequest, LocalDaemonResponse, PersonInboxCardBody,
+    RespondToInteractionRequest,
 };
 use crate::runtime::command::KernelCaller;
 use crate::session::RuntimeInteraction;
@@ -934,13 +935,18 @@ fn row_1546_the_first_drawn_ringing_screen_of_each_call_is_logged_once_with_its_
     assert_eq!(drawn().len(), 1, "a call that ended first is not logged");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
-fn row_1546_the_ring_program_is_told_once_which_call_has_its_screen_drawn() {
+fn row_1546_the_display_program_is_told_once_which_call_has_its_screen_drawn() {
     crate::test_support::isolated_env_test!();
-    // A socket's path must stay short; the isolated test folder's is not.
-    let session = tempfile::tempdir_in("/tmp").unwrap();
-    std::env::set_var("XDG_RUNTIME_DIR", session.path());
+    let session = tempfile::tempdir().unwrap();
+    // A deeply nested test root can exceed the Unix socket path limit.
+    let directory = std::fs::File::open(session.path()).unwrap();
+    let runtime = std::path::PathBuf::from(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&directory)
+    ));
+    std::env::set_var("XDG_RUNTIME_DIR", &runtime);
     let harness = LocalRouterTestHarness::new();
     let state = harness.runtime_state();
     signal(&harness, ModemSignal::Modems);
@@ -951,20 +957,18 @@ fn row_1546_the_ring_program_is_told_once_which_call_has_its_screen_drawn() {
         });
     };
 
-    // No ring program: nothing listens, and the call goes on.
+    // No display program: nothing listens, and the call goes on.
     let (_, scope, card) = ring(&harness, "+491705550101");
     state.call_screen_drawn(card.id(), 0);
     end(&scope, &card);
 
-    let path = session
-        .path()
-        .join(crate::calls::ring_program::RING_PROGRAM_SOCKET);
-    let ring_program = std::os::unix::net::UnixDatagram::bind(path).unwrap();
-    ring_program.set_nonblocking(true).unwrap();
+    let path = runtime.join(crate::calls::kiosk_screen::KIOSK_SCREEN_SOCKET);
+    let display_program = std::os::unix::net::UnixDatagram::bind(&path).unwrap();
+    display_program.set_nonblocking(true).unwrap();
     let told = || {
-        let mut message = [0; 64];
-        let length = ring_program.recv(&mut message).ok()?;
-        Some(String::from_utf8(message[..length].to_vec()).unwrap())
+        let mut message = [0; 128];
+        let length = display_program.recv(&mut message).ok()?;
+        Some(serde_json::from_slice::<serde_json::Value>(&message[..length]).unwrap())
     };
     let (modem_call_id, scope, card) = ring(&harness, "+491705550102");
     assert_eq!(told(), None, "a card is no drawn screen");
@@ -972,21 +976,133 @@ fn row_1546_the_ring_program_is_told_once_which_call_has_its_screen_drawn() {
     assert_eq!(told(), None);
     state.call_screen_drawn(card.id(), 0);
     state.call_screen_drawn(card.id(), 0);
-    assert_eq!(told(), Some(modem_call_id));
+    assert_eq!(told(), Some(serde_json::json!({ "drawn": modem_call_id })));
     assert_eq!(told(), None, "once for each call");
     end(&scope, &card);
 
     // Nobody reads any more: the kernel does not wait.
     let filler = std::os::unix::net::UnixDatagram::unbound().unwrap();
     filler.set_nonblocking(true).unwrap();
-    let path = session
-        .path()
-        .join(crate::calls::ring_program::RING_PROGRAM_SOCKET);
     while filler.send_to(b"0", &path).is_ok() {}
     let (_, _, card) = ring(&harness, "+491705550103");
     let started = Instant::now();
     state.call_screen_drawn(card.id(), 0);
     assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[test]
+fn row_2352_the_display_programs_own_picture_knows_the_caller_and_its_buttons_do_what_the_page_does(
+) {
+    crate::test_support::isolated_env_test!();
+    let session = tempfile::tempdir().unwrap();
+    // A deeply nested test root can exceed the Unix socket path limit.
+    let directory = std::fs::File::open(session.path()).unwrap();
+    let runtime = std::path::PathBuf::from(format!(
+        "/proc/self/fd/{}",
+        std::os::fd::AsRawFd::as_raw_fd(&directory)
+    ));
+    std::env::set_var("XDG_RUNTIME_DIR", &runtime);
+    let bind = |name: &str| {
+        let socket = std::os::unix::net::UnixDatagram::bind(runtime.join(name)).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    };
+    // What a kernel that was killed leaves behind.
+    drop(bind(crate::calls::kiosk_screen::KIOSK_PRESS_SOCKET));
+    let display_program = bind(crate::calls::kiosk_screen::KIOSK_SCREEN_SOCKET);
+    let harness = LocalRouterTestHarness::new();
+    let state = harness.runtime_state();
+    let (modem, bridge) = state.calls().test_parts();
+    signal(&harness, ModemSignal::Modems);
+    let follower = state.clone();
+    let _following =
+        harness.spawn_test_task(async move { follower.follow_display_program().await });
+    // The last word on the calls that satisfies `wanted`.
+    let told = |what: &str, wanted: &dyn Fn(&serde_json::Value) -> bool| {
+        let mut calls = serde_json::Value::Null;
+        wait_until(&harness, what, || {
+            let mut message = [0; 1024];
+            while let Ok(length) = display_program.recv(&mut message) {
+                let word: serde_json::Value = serde_json::from_slice(&message[..length]).unwrap();
+                calls = word["calls"].clone();
+            }
+            calls.is_array() && wanted(&calls)
+        });
+        calls
+    };
+    let press = |word: serde_json::Value| {
+        display_program
+            .send_to(
+                word.to_string().as_bytes(),
+                runtime.join(crate::calls::kiosk_screen::KIOSK_PRESS_SOCKET),
+            )
+            .unwrap();
+    };
+
+    // It may still remember a call of the kernel that ran before this one.
+    told("that there is no call", &|calls| {
+        calls.as_array().unwrap().is_empty()
+    });
+
+    let book = state.hold_test_contacts();
+    let (modem_call, _, card) = ring(&harness, ANNA);
+    let call_id = open_calls(&harness).remove(0).call_id;
+    let first = told("the ringing call", &|calls| calls[0]["card"].is_string());
+    assert_eq!(
+        first,
+        serde_json::json!([{
+            "id": call_id, "modem_call": modem_call, "name": null, "number": ANNA,
+            "card": card.message(), "answered_at_ms": null,
+        }])
+    );
+    book.send_replace(Some(Arc::new(anna())));
+    told("the name", &|calls| calls[0]["name"] == "Anna");
+
+    // A display program that starts now asks for the calls, and a press on a call that is gone changes nothing.
+    press("started".into());
+    told("the call once more", &|calls| calls[0]["name"] == "Anna");
+    press(serde_json::json!({ "answer": "no-such-call" }));
+    told("the buttons back", &|calls| calls[0]["card"].is_string());
+
+    // The modem refuses: the card is back and says so, and so do the buttons.
+    refuse_answers(&harness, 2);
+    press(serde_json::json!({ "answer": call_id }));
+    let failed = told("the failure", &|calls| {
+        calls[0]["card"]
+            .as_str()
+            .is_some_and(|words| words != card.message())
+    });
+    let again = failed[0]["id"].clone();
+
+    press(serde_json::json!({ "answer": again }));
+    let answered = told("the answered call", &|calls| {
+        calls[0]["answered_at_ms"].is_number()
+    });
+    assert_eq!(answered[0]["card"], serde_json::Value::Null);
+    let open = open_calls(&harness).remove(0);
+    assert_eq!(open.handler, CallHandler::Person);
+    assert_eq!(open.audio_owner, Some(CallAudioOwner::Phone));
+    assert!(
+        bridge.is_bridged(answered[0]["modem_call"].as_str().unwrap()),
+        "the call has its sound"
+    );
+    // The modem fails: the call goes on, and the same word brings the button back.
+    modem.set_hangup_error_count("0", answered[0]["modem_call"].as_str().unwrap(), 10);
+    press(serde_json::json!({ "hang_up": again }));
+    assert_eq!(told("the button back", &|_| true), answered);
+    modem.set_hangup_error_count("0", answered[0]["modem_call"].as_str().unwrap(), 0);
+    press(serde_json::json!({ "hang_up": again }));
+    told("no call", &|calls| calls.as_array().unwrap().is_empty());
+    assert_eq!(ended_calls(&harness, CallEndReason::HungUp).len(), 1);
+
+    ring(&harness, "+491705550102");
+    let second = told("the second call", &|calls| calls[0]["card"].is_string());
+    press(serde_json::json!({ "decline": second[0]["id"] }));
+    told("no call after the decline", &|calls| {
+        calls.as_array().unwrap().is_empty()
+    });
+    assert_eq!(ended_calls(&harness, CallEndReason::Declined).len(), 1);
 }
 
 #[test]

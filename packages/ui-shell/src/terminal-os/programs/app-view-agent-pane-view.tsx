@@ -16,6 +16,7 @@ import { useRoomHold } from "../data/use-room-hold.js"
 import { useOptionalResource } from "../data/use-resource.js"
 import { PaneMarkdown } from "../pane-content.js"
 import { ActionControl } from "../action-control.js"
+import { useOutsidePressDismiss } from "../dismiss-gesture.js"
 import { Icon } from "../icon.js"
 import { useCompact } from "../use-compact.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
@@ -177,6 +178,16 @@ export const AppViewAgentPane = memo(function AppViewAgentPane({
   const sending = controlledSending ?? localSendPrompt.busy
 
   // UI Rule 2: Esc and clicking outside collapse the floating drawer (after dismissing the position popup menu first).
+  useOutsidePressDismiss(
+    () => containerRef.current?.ownerDocument,
+    pane.placement === "floating" && pane.drawerOpen,
+    target => Boolean(
+      containerRef.current?.contains(target)
+      || menuPanelRef.current?.contains(target)
+      || target?.closest?.("[data-action='toggle-app-agent-pane']"),
+    ),
+    onCollapse,
+  )
   useEffect(() => {
     if (pane.placement !== "floating" || !pane.drawerOpen) return
     const doc = containerRef.current?.ownerDocument
@@ -188,19 +199,9 @@ export const AppViewAgentPane = memo(function AppViewAgentPane({
         onCollapse()
       }
     }
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null
-      if (!target || !containerRef.current) return
-      if (containerRef.current.contains(target)) return
-      if (menuPanelRef.current?.contains(target)) return
-      if (target instanceof doc.defaultView!.Element && target.closest("[data-action='toggle-app-agent-pane']")) return
-      onCollapse()
-    }
     doc.addEventListener("keydown", onKeyDown)
-    doc.addEventListener("pointerdown", onPointerDown, { passive: true })
     return () => {
       doc.removeEventListener("keydown", onKeyDown)
-      doc.removeEventListener("pointerdown", onPointerDown)
     }
   }, [pane.placement, pane.drawerOpen, menuOpen, onCollapse])
 

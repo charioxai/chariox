@@ -62,10 +62,6 @@ const GATHER_LIMIT: Duration = Duration::from_millis(64);
 /// holding them for `GATHER_FRAME`.
 const INTERACTIVE_ECHO_WINDOW: Duration = Duration::from_millis(200);
 const PUMP_INTERVAL: Duration = Duration::from_millis(100);
-/// While a person types or output flows, look at the PTY this often so an
-/// echo does not wait for a tick that only exists to notice quiet changes.
-const ACTIVE_PUMP_INTERVAL: Duration = Duration::from_millis(5);
-const ACTIVE_PUMP_WINDOW: Duration = Duration::from_millis(500);
 const PERSIST_INTERVAL: Duration = Duration::from_secs(1);
 /// Below the provider tool limit (Codex gives a tool call 300 s).
 pub const MAX_WAIT: Duration = Duration::from_secs(240);
@@ -906,8 +902,8 @@ impl RoomTerminalService {
                 "a notification needs at least one condition".to_string(),
             ));
         }
+        let owner = self.find(&scope.into(), terminal_id)?;
         let immediate = {
-            let owner = self.find(&scope.into(), terminal_id)?;
             let mut state = owner.lock_open()?;
             let TerminalState { pty, terminal, .. } = &mut *state;
             if !terminal.is_running() {
@@ -938,6 +934,8 @@ impl RoomTerminalService {
         };
         if let Some(event) = immediate {
             self.inner.events.deliver(event);
+        } else {
+            owner.pump_wake.notify_one();
         }
         Ok(())
     }
@@ -1043,6 +1041,7 @@ impl RoomTerminalService {
             waiters.insert(owner.wake_id.clone(), sender);
             (owner.wake_id, receiver)
         };
+        owner.pump_wake.notify_one();
         let fired = tokio::time::timeout(timeout.min(MAX_WAIT), receiver).await;
         let mut state = owner.lock_open()?;
         let TerminalState {

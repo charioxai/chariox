@@ -637,7 +637,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // rendered a frame later (e.g. GitHub ref picker) travels with the click's focus in one packet.
     const PRESS_HOLD_MS = 12, CLICK_HOLD_MS = 50;
     const clickHoldMs = () => Math.max(0, Math.ceil(Math.max(pressedAt + PRESS_HOLD_MS, clickedAt + CLICK_HOLD_MS) - performance.now()));
-    // `sheets`: the style element or its load changed; `cssom`: CDP reported a rule edit, or the sheet for the first time.
+    // `sheets`: the style element or its load changed; `cssom`: CDP reported a rule edit, or a non-reloading link attribute changed.
     const dirty = { children: new Set(), attrs: new Map(), text: new Set(), form: new Set(), state: new Set(), scroll: new Set(), replace: new Set(), sheets: new Set(), cssom: new Set(), frames: new Set(), masks: new Set() };
     let waiters = [];
     const wake = () => { const list = waiters; waiters = []; for (const resolve of list) resolve(true); };
@@ -2457,7 +2457,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (node.nodeType !== 1) continue;
         if ((kind === 'mask') !== secretElement(node)) { dirty.replace.add(node); continue; }
         if (kind === 'mask') continue; // protected boxes retain only their admitted mask geometry
-        if (styleNodes.has(id)) { dirty.sheets.add(node); continue; }
+        if (styleNodes.has(id)) {
+          if (node.localName !== 'link' || [...names].some(n => ['href', 'rel', 'crossorigin', 'integrity', 'type', 'as', 'referrerpolicy'].includes(n.toLowerCase()))) dirty.sheets.add(node);
+          else dirty.cssom.add(node);
+          continue;
+        }
         const image = node.namespaceURI === HTML && node.localName === 'img' && (names.has('src') || names.has('srcset') || names.has('sizes'));
         const imgChoice = image ? imageChoice(node) : NO_IMAGE_CHOICE;
         if (image) imageOp(node, id, ops, imageKey(node, imgChoice));

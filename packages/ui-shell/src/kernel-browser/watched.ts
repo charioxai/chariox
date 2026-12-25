@@ -8,7 +8,8 @@ import { onPageScreenBlanked, pageScreenIsBlanked } from "../terminal-os/page-sc
  * the incoming one that has to prepare included. A stream that feeds the element runs only while this is true.
  * Without IntersectionObserver (or a document) the viewport part stays true.
  * A `retain` element is the Tab a mounted view is showing: it stays watched while that view is hidden (another Desk, a
- * minimized window), so its stream keeps running and coming back shows the last frame at once. Only a hidden document stops it.
+ * minimized window), so its stream keeps running and coming back shows the last frame at once. Only a hidden document stops
+ * it, a host suspend (`suspended`), or a sheet of the application that covers all of it (`covered`).
  * A phone's dark screen counts as a hidden document (row 1826): its web browser calls the page visible even then. */
 export interface Watched {
   readonly value: boolean
@@ -19,6 +20,8 @@ export interface WatchOptions {
   retain?: () => boolean
   /** True while the host suspended this surface (phone off-screen, locked, or dark screen); read again on `refresh()`. */
   suspended?: () => boolean
+  /** True while a sheet covers the whole element, which no observer reports; read again on `refresh()`. */
+  covered?: () => boolean
 }
 
 function hiddenByApp(element: Element): boolean {
@@ -34,7 +37,8 @@ export function watchElement(element: Element, options: WatchOptions = {}): Watc
   let shown = pageShown(), inView = true
   let shownByAppStale = Boolean(document && (!shown || options.retain?.()))
   let shownByApp = shownByAppStale ? true : !(document && hiddenByApp(element))
-  let value = shown && !options.suspended?.() && (!!options.retain?.() || inView && shownByApp)
+  const seen = () => shown && !options.suspended?.() && !options.covered?.() && (!!options.retain?.() || inView && shownByApp)
+  let value = seen()
   const refreshHiddenByApp = () => {
     if (closed || !shownByAppStale || !document || !shown || options.retain?.()) return
     shownByAppStale = false
@@ -42,7 +46,7 @@ export function watchElement(element: Element, options: WatchOptions = {}): Watc
   }
   const update = () => {
     if (closed) return
-    const next = shown && !options.suspended?.() && (!!options.retain?.() || inView && shownByApp)
+    const next = seen()
     if (next === value) return
     value = next
     for (const listener of [...listeners]) listener(next)

@@ -2,6 +2,21 @@
 
 use super::*;
 
+pub(in crate::room_terminal) struct PumpWait {
+    /// `None` when the terminal is completely settled and idle: sleep until
+    /// `PtyOutputSignal` (new output or EOF) or `pump_wake` fires.
+    sleep: Option<Duration>,
+    pty_seq: Option<u64>,
+    full_on_timer: bool,
+}
+
+#[cfg(test)]
+impl PumpWait {
+    pub(in crate::room_terminal) fn sleep_for_test(&self) -> Option<Duration> {
+        self.sleep
+    }
+}
+
 impl RoomTerminalService {
     pub(super) fn start_pump(&self, owner: &Arc<TerminalOwner>) {
         let runtime = self
@@ -12,11 +27,12 @@ impl RoomTerminalService {
         let owner = Arc::downgrade(owner);
         runtime.spawn(async move {
             let mut last_full = Instant::now();
+            let mut next_full = true;
             loop {
                 let (Some(inner), Some(owner)) = (service.upgrade(), owner.upgrade()) else {
                     break;
                 };
-                let full = last_full.elapsed() >= PUMP_INTERVAL;
+                let full = next_full || last_full.elapsed() >= PUMP_INTERVAL;
                 if full {
                     last_full = Instant::now();
                 }
@@ -28,25 +44,29 @@ impl RoomTerminalService {
                 })
                 .await
                 .expect("terminal pump panicked");
-                let Some((interval, pty_seq)) = next_wait else {
+                let Some(wait) = next_wait else {
                     break;
                 };
-                tokio::select! {
-                    () = tokio::time::sleep(interval) => {}
-                    () = owner.pump_wake.notified() => {}
+                next_full = tokio::select! {
                     () = async {
-                        match pty_seq {
+                        match wait.sleep {
+                            Some(duration) => tokio::time::sleep(duration).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => wait.full_on_timer,
+                    () = owner.pump_wake.notified() => false,
+                    () = async {
+                        match wait.pty_seq {
                             Some(seq) => owner.pty_output_signal.wait_for_change_after(seq).await,
                             None => std::future::pending::<()>().await,
                         }
-                    } => {}
-                }
+                    } => false,
+                };
             }
         });
     }
 
     pub(super) fn pump_soon(&self, owner: &TerminalOwner) {
-        owner.lock().active_until = Instant::now() + ACTIVE_PUMP_WINDOW;
         owner.pump_wake.notify_one();
     }
 
@@ -57,41 +77,59 @@ impl RoomTerminalService {
         }
     }
 
-    pub(super) fn pump_terminal(
+    pub(in crate::room_terminal) fn pump_terminal(
         &self,
         owner: &TerminalOwner,
         full: bool,
-    ) -> Option<(Duration, Option<u64>)> {
+    ) -> Option<PumpWait> {
+        #[cfg(test)]
+        owner.record_pump_tick_for_test();
         let mut notifications = Vec::new();
         let mut wakes = Vec::new();
         let output_changed;
-        let interval;
         let pty_seq;
         let sweep_if_idle;
+        let mut sleep;
+        let was_busy = owner.is_cached_busy();
+        let mut full_ran = full;
         {
             let mut state = owner.lock();
             if state.removed || state.shutdown {
                 return None;
             }
             if state.handed_over {
-                return Some((PUMP_INTERVAL, None));
+                return Some(PumpWait {
+                    sleep: None,
+                    pty_seq: None,
+                    full_on_timer: true,
+                });
             }
             // Capture the PTY output sequence before draining so any bytes read
             // concurrently or right after drain wake the pump without waiting
-            // for the timer interval.
+            // for a timer interval.
             pty_seq = Some(owner.pty_output_signal.sequence());
             let TerminalState {
                 pty,
                 terminal,
                 waiters,
-                active_until,
                 ..
             } = &mut *state;
             let now = Instant::now();
             let pumped = if full {
                 terminal.pump(pty, now)
             } else {
-                terminal.pump_output(pty, now)
+                let out = terminal.pump_output(pty, now);
+                if out.output_closed {
+                    // PTY reached EOF during a fast output wake: run the full
+                    // pump immediately so process exit is never delayed.
+                    full_ran = true;
+                    let mut rest = terminal.pump(pty, now);
+                    rest.output_changed |= out.output_changed;
+                    rest.fired.extend(out.fired);
+                    rest
+                } else {
+                    out
+                }
             };
             output_changed = pumped.output_changed;
             if !pumped.fired.is_empty() {
@@ -106,28 +144,84 @@ impl RoomTerminalService {
             }
             self.publish_outside_jobs(terminal);
             self.persist_if_due(terminal, now);
-            if output_changed {
-                *active_until = Instant::now() + ACTIVE_PUMP_WINDOW;
-            }
-            if !terminal.is_running() {
+            let is_running = terminal.is_running();
+            let has_pending_io = terminal.pending_save.is_some()
+                || terminal.pending_outside.is_some()
+                || !terminal.outside_ends.is_empty();
+            // Do not compute a sub-interval retry while a save is already in
+            // flight, and never spin tighter than PUMP_INTERVAL when overdue.
+            let next_persist = if terminal.pending_save.is_some() {
+                None
+            } else {
+                terminal.unsaved_since.map(|since| {
+                    PERSIST_INTERVAL
+                        .checked_sub(now.duration_since(since))
+                        .filter(|remaining| !remaining.is_zero())
+                        .unwrap_or(PUMP_INTERVAL)
+                })
+            };
+            let next_first_prompt = terminal
+                .first_prompt_deadline
+                .and_then(|deadline| deadline.checked_duration_since(now));
+            let needs_unrun_settle = terminal.driver.lines_written() > terminal.commands_started;
+            let active_running =
+                output_changed || terminal.is_busy(pty) || terminal.driver.has_submission();
+            if !is_running {
                 owner.mark_exited();
                 sweep_if_idle = None;
-            } else if output_changed || terminal.is_busy(pty) || terminal.driver.has_submission() {
+                sleep = if has_pending_io || terminal.unsaved_since.is_some() {
+                    Some(PUMP_INTERVAL)
+                } else {
+                    None
+                };
+            } else if active_running {
                 owner.mark_busy();
                 sweep_if_idle = None;
+                sleep = Some(PUMP_INTERVAL);
             } else {
-                sweep_if_idle = Some((terminal.session_sweep, owner.work_epoch()));
+                // Running and quiet at prompt: check for session background jobs
+                // at most once while transitioning from busy to idle, never again
+                // while remaining idle.
+                sweep_if_idle = (full_ran && owner.is_cached_busy())
+                    .then_some((terminal.session_sweep, owner.work_epoch()));
+                let mut wait: Option<Duration> = None;
+                let mut min_wait = |d: Duration| {
+                    wait = Some(match wait {
+                        Some(cur) => cur.min(d),
+                        None => d,
+                    });
+                };
+                if has_pending_io
+                    || needs_unrun_settle
+                    || terminal.exit_swept
+                    || pumped.output_closed
+                {
+                    min_wait(PUMP_INTERVAL);
+                }
+                if let Some(d) = next_persist {
+                    min_wait(d);
+                }
+                if let Some(d) = next_first_prompt {
+                    min_wait(d);
+                }
+                if !full_ran && owner.is_cached_busy() {
+                    min_wait(PUMP_INTERVAL);
+                }
+                sleep = wait;
             }
-            interval = if Instant::now() < *active_until {
-                ACTIVE_PUMP_INTERVAL
-            } else {
-                PUMP_INTERVAL
-            };
         }
+        let mut is_busy_now = owner.is_cached_busy();
         if let Some((sweep, epoch)) = sweep_if_idle {
-            owner.record_sweep_work(epoch, sweep.is_some_and(|sweep| sweep.has_jobs()));
+            let has_jobs = sweep.is_some_and(|sweep| sweep.has_jobs());
+            is_busy_now = owner.record_sweep_work(epoch, has_jobs);
+            if is_busy_now {
+                sleep = Some(match sleep {
+                    Some(cur) => cur.min(PUMP_INTERVAL),
+                    None => PUMP_INTERVAL,
+                });
+            }
         }
-        if full {
+        if owner.take_report_needed() || was_busy != is_busy_now {
             self.report_work();
         }
         if output_changed {
@@ -139,7 +233,11 @@ impl RoomTerminalService {
         for fired in notifications {
             self.inner.events.deliver(fired);
         }
-        Some((interval, pty_seq))
+        Some(PumpWait {
+            sleep,
+            pty_seq,
+            full_on_timer: true,
+        })
     }
 
     /// Stop under this terminal's lock. A pump that already cloned its handle
