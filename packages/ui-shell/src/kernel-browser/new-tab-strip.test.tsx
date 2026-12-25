@@ -69,8 +69,17 @@ test("row 2034: pressing New tab shows the new tab slot immediately so + does no
   const tabsDuringOpen = [...dom.window.document.querySelectorAll<HTMLElement>(".kernel-browser-tab")]
   assert.equal(tabsDuringOpen.length, 2, "new tab slot appears immediately on press so + moves at press time, not 170 ms later")
   assert.equal(tabsDuringOpen[0]!.hasAttribute("data-selected"), false, "previous tab yields selection while opening")
+  assert.equal(tabsDuringOpen[0]!.querySelector('[role="tab"]')?.getAttribute("tabindex"), "0", "previous tab stays keyboard-focusable while pending tab is disabled")
   assert.equal(tabsDuringOpen[1]!.hasAttribute("data-selected"), true, "pending new tab takes selection at the end of the strip")
   assert.equal(tabsDuringOpen[1]!.querySelector('[role="tab"]')?.getAttribute("aria-busy"), "true")
+
+  // A repeated Ctrl+T while open() is still in flight must not cancel the pending tab slot.
+  const winEl = dom.window.document.querySelector<HTMLElement>(".kernel-browser-window")!
+  await act(async () => {
+    winEl.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "t", ctrlKey: true, bubbles: true, cancelable: true }))
+    await Promise.resolve()
+  })
+  assert.equal(dom.window.document.querySelectorAll(".kernel-browser-tab").length, 2, "Ctrl+T while busy keeps the pending slot intact")
 
   // Now the machine answers with the real tab-2: tab count stays 2 (0 px shift of +).
   await act(async () => {

@@ -140,8 +140,8 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const current = controller.current
   // Track an in-flight New tab click so the old Tab's URL never snaps back while open() runs
   // and typing during open() transfers to the incoming Tab instead of being overwritten by google.com.
-  const [openingFrom, setOpeningFrom] = useState<{ tabId: string | null } | null>(null)
-  const openingFromRef = useRef<{ tabId: string | null } | null>(null)
+  const [openingFrom, setOpeningFrom] = useState<{ tabId: string | null; tabs: readonly string[] } | null>(null)
+  const openingFromRef = useRef<{ tabId: string | null; tabs: readonly string[] } | null>(null)
   const awaitingNewTab = openingFrom !== null && (current?.tab.tab_id ?? null) === openingFrom.tabId
   // An address being typed belongs to the Tab it was typed in: another Tab shown never inherits it.
   const editing = editingTab !== null && (editingTab.tabId === null || editingTab.tabId === current?.tab.tab_id)
@@ -291,6 +291,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const panelId = useId()
   useEffect(() => { strip.current?.querySelector("[data-selected]")?.scrollIntoView({ block: "nearest", inline: "nearest" }) }, [current?.tab.tab_id, awaitingNewTab, open])
   const tabs = controller.closing.size === 0 ? controller.tabs : controller.tabs.filter(tab => !controller.closing.has(tab.tab_id))
+  const comingTab = awaitingNewTab && tabs.length > 0 && tabs.every(tab => openingFrom.tabs.includes(tab.tab_id))
   // (BROWSER-UX-14): with a kernel band (519), Chrome's own tab strip and
   // omnibox replace the client-built ones. The band subscription is held by one Tab per
   // window epoch (it survives that Tab's close); the kernel routes its input to the active Tab.
@@ -459,8 +460,9 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     )
   }
   const openNewTab = () => {
+    if (controller.busy || controller.homeOpening) return
     cancelPendingClaim()
-    const from = { tabId: controller.current?.tab.tab_id ?? null }
+    const from = { tabId: controller.current?.tab.tab_id ?? null, tabs: tabs.map(tab => tab.tab_id) }
     openingFromRef.current = from; setOpeningFrom(from)
     setEditing(false); setSubmitted(null); setUrl(""); selectNewTabAddress.current = true
     void controller.open().then(
@@ -548,7 +550,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
       <div className="kernel-browser-tabs" role="tablist" aria-label="Browser tabs" ref={strip} onKeyDown={event => tabStripKey(event, tab => { closeTab(tab) })}
         onWheel={event => { if (!event.deltaX) event.currentTarget.scrollLeft += event.deltaY }}>
         {tabs.map(tab => {
-          const selected = !awaitingNewTab && current?.tab.tab_id === tab.tab_id, label = tabLabel(tab)
+          const selected = !comingTab && current?.tab.tab_id === tab.tab_id, label = tabLabel(tab)
           const tabAgent = controller.agentIn(tab.tab_id)
           const tabAgentLine = tabAgent ? agentLine?.(tabAgent) : undefined
           const agentName = tabAgentLine?.name ?? tabAgent?.display_label
@@ -578,7 +580,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
               if (fromId && fromId !== tab.tab_id) controller.moveTab(fromId, tab.tab_id, place)
             }}
             onDragEnd={() => { setDraggingTabId(null); setDropTarget(null) }}>
-            <button type="button" role="tab" id={`${panelId}-${tab.tab_id}`} aria-selected={selected} aria-controls={selected ? panelId : undefined} tabIndex={(current ? selected : tab === tabs[0]) ? 0 : -1} data-tab-id={tab.tab_id} title={agentName ? `${label} (${agentName}) — ${tab.url}` : `${label} — ${tab.url}`} onClick={() => { activateTab(tab.tab_id) }}
+            <button type="button" role="tab" id={`${panelId}-${tab.tab_id}`} aria-selected={selected} aria-controls={selected ? panelId : undefined} tabIndex={(current ? current.tab.tab_id === tab.tab_id : tab === tabs[0]) ? 0 : -1} data-tab-id={tab.tab_id} title={agentName ? `${label} (${agentName}) — ${tab.url}` : `${label} — ${tab.url}`} onClick={() => { activateTab(tab.tab_id) }}
               onPointerEnter={selected ? undefined : () => { clearTimeout(hoverWarm.current); hoverWarm.current = setTimeout(() => controller.prewarm(tab.tab_id), HOVER_WARM_MS) }} onPointerLeave={() => clearTimeout(hoverWarm.current)}>
               {headerAvailable && tab.favicon_png_base64 ? <img className="kernel-browser-tab-icon" src={`data:image/png;base64,${tab.favicon_png_base64}`} width={16} height={16} alt="" /> : <IconWorld className="kernel-browser-tab-icon" size={16} aria-hidden="true" />}
               <span className="kernel-browser-tab-title">{label}</span>
@@ -592,7 +594,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
             <button type="button" className="kernel-browser-tab-close" draggable={false} aria-label={`Close tab ${label}`} aria-hidden="true" tabIndex={-1} title="Close tab" onMouseDown={event => event.stopPropagation()} onDragStart={event => { event.preventDefault(); event.stopPropagation() }} onClick={() => { closeTab(tab.tab_id) }}>×</button>
           </div>
         })}
-        {(opening && !tabs.length) || awaitingNewTab ? <div className="kernel-browser-tab" data-selected data-opening-tab><button type="button" role="tab" aria-selected aria-busy disabled><IconWorld className="kernel-browser-tab-icon" size={16} aria-hidden="true" /><span className="kernel-browser-tab-title">New Tab</span></button></div> : null}
+        {(opening && !tabs.length) || comingTab ? <div className="kernel-browser-tab" data-selected data-opening-tab><button type="button" role="tab" aria-selected aria-busy disabled><IconWorld className="kernel-browser-tab-icon" size={16} aria-hidden="true" /><span className="kernel-browser-tab-title">New Tab</span></button></div> : null}
       </div>
       <button type="button" className="kernel-browser-new-tab" aria-label="New tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={openNewTab}>+</button>
     </div>
