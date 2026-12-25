@@ -4,9 +4,10 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
+import { fireEvent } from "@testing-library/react"
 import type { AssistantView, KernelDirectory, KernelEntry, KernelId, PersonAssistantRow } from "@chariox/terminal-domain"
 import { initialShellState } from "@chariox/terminal-os-model"
-import { recipientView, UNAVAILABLE_ASSISTANT_LINE } from "./composer-recipient.js"
+import { pendingAssistantStateFromParts, recipientView, UNAVAILABLE_ASSISTANT_LINE } from "./composer-recipient.js"
 import { loadingPatience } from "./loading-patience.js"
 import { openProgram } from "./programs/open-program.js"
 import { mount } from "./shell-test-support.js"
@@ -59,6 +60,10 @@ test("Row 2401: recipientView keeps newly created assistant row even before list
   assert.equal(offline.kind, "unavailable")
   const loading = recipientView({ kind: "assistant", key: "k1/asst-old", row: null }, [], empty, () => false, nowhere, () => "loading")
   assert.equal(loading.kind, "pending")
+
+  // Failed directory load with missing kernel is offline/unavailable, never removed.
+  assert.equal(pendingAssistantStateFromParts("failed", "missing", ""), "offline")
+  assert.equal(pendingAssistantStateFromParts("ready", "missing", ""), "gone")
 })
 
 test("Row 2401: Assistants window focused with stale selected key leaves 'Loading…' once the machine lists assistants without it (desktop and phone)", async t => {
@@ -69,6 +74,7 @@ test("Row 2401: Assistants window focused with stale selected key leaves 'Loadin
         shell: openProgram(initialShellState(), { programId: "assistants", kernelId: null, assistantKey: "k1/asst-gone" }),
       })
       shell.kernel.assistants = [assistantView(1, "Chief", true)]
+      shell.kernel.startedPromptId = "prompt-1"
       await settle()
 
       // Before the machine answers, the restored key is genuinely loading.
@@ -84,19 +90,52 @@ test("Row 2401: Assistants window focused with stale selected key leaves 'Loadin
       assert.equal(promptInput(shell.doc).placeholder, "", "removed status is shown once in the note, not repeated as placeholder")
       assert.equal(promptInput(shell.doc).readOnly, false)
       assert.equal(shell.doc.querySelector("[data-recipient-removed]")?.textContent, "This assistant was removed. Choose another.")
-      assert.ok(shell.doc.querySelector("[data-assistant-removed]"), "Assistants window agrees the assistant was removed")
+      assert.equal(shell.doc.querySelector("[data-assistant-removed]") !== null, true, "Assistants window agrees the assistant was removed")
       const newButton = shell.doc.querySelector<HTMLButtonElement>('[data-action="create-first-assistant"]')
-      assert.ok(newButton?.classList.contains("button-inverted"), "New assistant button uses DESIGN_SPEC inverted button")
+      assert.equal(newButton?.classList.contains("button-inverted"), true, "New assistant button uses DESIGN_SPEC inverted button")
       assert.equal(newButton?.classList.contains("button-primary"), false, "New assistant button must not use undefined button-primary class")
 
-      // Choosing a live assistant switches cleanly to it and sends to its thread.
+      // Choosing a live assistant switches cleanly to it and sends to its thread without spawning a duplicate floating overlay on phone.
       await shell.click('[data-assistant-item="k1/asst-1"]')
       await settle()
       assert.equal(promptBar(shell.doc).dataset.composerRecipient, "assistant:k1/asst-1")
       assert.equal(promptInput(shell.doc).placeholder, "Ask Chief…")
-      assert.equal(shell.doc.querySelector("[data-recipient-removed]"), null)
+      assert.equal(shell.doc.querySelector("[data-recipient-removed]") === null, true)
+
+      const input = promptInput(shell.doc)
+      await act(async () => {
+        fireEvent.focus(input)
+        input.value = "Check status"
+        fireEvent.input(input)
+      })
+      await shell.click('[data-action="send-prompt"]')
+      await settle()
+      const submits = shell.kernel.requests.filter(request => "SubmitPrompt" in request)
+      assert.equal(submits.length, 1, "prompt submits to selected assistant")
+      assert.equal(promptInput(shell.doc).value, "", "accepted prompt clears composer and runs onAssistantPromptSubmitted")
+      if (compact) {
+        assert.equal(shell.doc.querySelector(".phone-assistant") === null, true, "sending inside full-screen phone Assistants window must not open a duplicate floating overlay")
+      }
     })
   }
+})
+
+test("Row 2401: failed directory load with missing kernel settles to unavailable instead of falsely removed", async t => {
+  const directory: KernelDirectory = {
+    list: async () => { throw new Error("network down") },
+    onChanged: () => () => {},
+  }
+  const shell = await mount(t, {
+    directory,
+    shell: openProgram(initialShellState(), { programId: "assistants", kernelId: null, assistantKey: "k1/asst-1" }),
+  })
+  await settle()
+
+  assert.equal(promptBar(shell.doc).dataset.composerRecipient, "unavailable:k1/asst-1")
+  assert.equal(promptInput(shell.doc).placeholder, UNAVAILABLE_ASSISTANT_LINE)
+  assert.equal(promptInput(shell.doc).readOnly, false)
+  assert.equal(shell.doc.querySelector("[data-recipient-removed]") === null, true, "failed directory load must not claim assistant was removed")
+  assert.equal(shell.doc.querySelector("[data-assistant-removed]") === null, true, "Assistants window must not claim assistant was removed on directory failure")
 })
 
 test("Row 2401: Assistants window focused with stale selected key leaves 'Loading…' even when the machine has zero assistants", async t => {
@@ -109,7 +148,7 @@ test("Row 2401: Assistants window focused with stale selected key leaves 'Loadin
   assert.equal(promptBar(shell.doc).dataset.composerRecipient, "removed:k1/asst-gone")
   assert.notEqual(promptInput(shell.doc).placeholder, "Loading…")
   assert.equal(promptInput(shell.doc).readOnly, false)
-  assert.ok(shell.doc.querySelector("[data-assistant-removed]"))
+  assert.equal(shell.doc.querySelector("[data-assistant-removed]") !== null, true)
 })
 
 test("Row 2401: Assistants window focused with a key from a removed machine settles out of 'Loading…'", async t => {
@@ -142,8 +181,8 @@ test("Row 2401: Assistants window focused with a key on an offline machine settl
   assert.equal(promptBar(shell.doc).dataset.composerRecipient, "unavailable:k1/asst-1")
   assert.equal(promptInput(shell.doc).placeholder, UNAVAILABLE_ASSISTANT_LINE)
   assert.equal(promptInput(shell.doc).readOnly, false)
-  assert.equal(shell.doc.querySelector("[data-recipient-removed]"), null, "offline machine must not claim assistant was removed")
-  assert.equal(shell.doc.querySelector("[data-assistant-removed]"), null, "Assistants window must not claim offline assistant was removed")
+  assert.equal(shell.doc.querySelector("[data-recipient-removed]") === null, true, "offline machine must not claim assistant was removed")
+  assert.equal(shell.doc.querySelector("[data-assistant-removed]") === null, true, "Assistants window must not claim offline assistant was removed")
 
   // Once the machine comes online and sends its snapshot, the assistant loads seamlessly.
   presence = "online"

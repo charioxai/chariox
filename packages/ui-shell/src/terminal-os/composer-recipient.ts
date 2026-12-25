@@ -112,7 +112,7 @@ export function pendingAssistantStateFromParts(
   roomsPhase: string,
 ): PendingAssistantState {
   if (directoryState === "loading") return "loading"
-  if (kernelState === "missing") return "gone"
+  if (kernelState === "missing") return directoryState === "ready" ? "gone" : "offline"
   if (kernelState === "unlisted") return "offline"
   if (roomsPhase === "loading") return "loading"
   return roomsPhase === "ready" ? "gone" : "offline"
