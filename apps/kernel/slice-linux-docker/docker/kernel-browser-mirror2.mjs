@@ -885,6 +885,11 @@ export class Mirror2 {
     if (command.flush !== undefined && command.flush !== true) throw new Error('MP-11: invalid mirror flush');
     if (command.flush && command.wait_ms !== 0) throw new Error('MP-11: invalid mirror flush wait');
     if (command.resend !== undefined && command.resend !== true) throw new Error('MP-11: invalid mirror resend');
+    if (command.materialize !== undefined && command.materialize !== true) throw new Error('MP-11: invalid mirror materialize');
+    if (command.materialize) {
+      if (stream.world) await this.evaluate(stream.world, `${stream.world.ref}.flushAll()`).catch(() => {});
+      this.hurry(stream);
+    }
     const resend = command.resend === true && command.after_sequence > 0;
     const lost = this.lost(stream, command, scope, resend);
     if (lost) return lost;
@@ -1389,7 +1394,7 @@ export class Mirror2 {
     mark('observe_resources');
     assertLiveStream();
     assertDocument();
-    if (source?.ops?.length) stream.wheelDirty = true;
+    if (source?.ops?.some(op => !op.continued)) stream.wheelDirty = true;
     if (!fallback) {
       if (!reset) this.askWheelBackground(stream, world);
     }

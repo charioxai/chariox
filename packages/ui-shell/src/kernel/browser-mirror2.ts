@@ -406,6 +406,30 @@ export class BrowserMirror2Renderer {
   private focusWithheld: string | null | undefined // a packet's focus not taken while inputs were pending
   /** Row 662: invoked when a right-click was not consumed by the page's own contextmenu handler. */
   onContextMenu?: (request: Mirror2ContextMenuRequest) => void
+  /** Protocol 1102: invoked when viewer needs all scroll-gated deferred subtrees materialized (search, select-all, cross-band selection). */
+  onMaterialize?: () => void
+  private materializeRequested = false
+  private pendingSelectAll: { doc: Document; targetId?: string } | null = null
+  private requestFullMirror(): void {
+    if (this.disposed || !this.kept.size || this.materializeRequested) return
+    this.materializeRequested = true
+    this.onMaterialize?.()
+  }
+  private selectionNearDeferred(doc: Document): boolean {
+    if (!this.kept.size) return false
+    const sel = doc.getSelection?.()
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return false
+    let rect: DOMRect
+    try { rect = sel.getRangeAt(0).getBoundingClientRect() } catch { return false }
+    if (!rect.width && !rect.height) return false
+    const margin = Math.max(doc.defaultView?.innerHeight ?? 600, 320) * 1.5
+    for (const el of this.kept.values()) {
+      if (el.ownerDocument !== doc || !el.isConnected) continue
+      const r = el.getBoundingClientRect()
+      if (r.top <= rect.bottom + margin && r.bottom >= rect.top - margin) return true
+    }
+    return false
+  }
   private selectionWithheld: { selection: Mirror2Packet['selection']; key: string } | undefined // a packet's selection withheld while inputs or focus hold were active
   private childLists: Map<string, readonly string[]> = new Map() // row 2007: the last long lists of children, as the machine remembers them
   private resetSerial = 0 // local only: IDs and cached focus never cross a snapshot
@@ -619,7 +643,12 @@ export class BrowserMirror2Renderer {
   }
   // The keys that landed on the viewer's body (the held frame lost its focus), or on the Room Browser that holds this copy: Enter
   // in its address gives it the focus until the new page takes it (c#786 review).
-  private holdKeys = (event: KeyboardEvent): void => { if (this.outerKey(event.target)) this.typedAhead(event) }
+  private holdKeys = (event: KeyboardEvent): void => {
+    if (!this.disposed && this.interactive && (event.key === 'F3' || (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && /^f$/i.test(event.key))) {
+      this.requestFullMirror()
+    }
+    if (this.outerKey(event.target)) this.typedAhead(event)
+  }
   private outerKey(target: EventTarget | null): boolean {
     if (target === this.frame.ownerDocument.body) return true
     const element = target as Element | null
@@ -1271,7 +1300,13 @@ export class BrowserMirror2Renderer {
     const doc = clicked?.ownerDocument ?? this.selectionDoc ?? this.doc
     const activeHost = !clicked ? editingHostOf(active) : null
     const target = activeHost ?? doc.body
-    if (target) selectContainer(target, doc)
+    if (target) {
+      if (!activeHost && this.kept.size > 0) {
+        this.pendingSelectAll = { doc, targetId: targetNodeId }
+        this.requestFullMirror()
+      }
+      selectContainer(target, doc)
+    }
   }
   // Rust bounds UTF-8 bytes; never split a code point across ordered actions.
   private textChunks(text: string): string[] {
@@ -1817,6 +1852,7 @@ export class BrowserMirror2Renderer {
       : { kind: 'selection', anchor_id: first.id, anchor_offset: start, focus_id: last.id, focus_offset: end }
   }
   private syncSelection(doc: Document | null, force = false): void {
+    if (doc && this.kept.size > 0 && !this.materializeRequested && this.selectionNearDeferred(doc)) this.requestFullMirror()
     const action = this.selectedText(doc)
     if (!action) { this.selectionFailure = false; return }
     this.selectionDoc = doc
@@ -2287,6 +2323,7 @@ export class BrowserMirror2Renderer {
     }
     on('pointerdown', event => {
       this.clearSelectAllContextMenuSuppression()
+      this.pendingSelectAll = null
       const e = event as PointerEvent, pid = e.pointerId ?? 0
       if (isPhoneKeyboardActive()) { const ed = this.editableMirrorControl(target(event)); if (ed) { this.suppressMirrorSystemKeyboard(ed); notifyBrowserKeyboardTap(this.phoneKeyboardTarget?.element === ed ? this.phoneKeyboardTarget : null) } }
       if (e.pointerType === 'touch') this.wheel.cancel()
@@ -2637,12 +2674,21 @@ export class BrowserMirror2Renderer {
       }
       this.syncRange()
       if (ctrlKey || metaKey || altKey) {
+        if ((ctrlKey || metaKey) && !altKey && !shiftKey && /^f$/i.test(key)) this.requestFullMirror()
         const chord = mirrorPageShortcut(event as KeyboardEvent)
         if (chord) { event.preventDefault(); this.syncSelection(doc); this.rangeHold = null; this.supersedeLocalEcho(); this.enqueue(chord); return }
-        if ((ctrlKey || metaKey) && !altKey && !shiftKey && /^a$/i.test(key)) this.markSelectAllContextMenuSuppression()
+        if ((ctrlKey || metaKey) && !altKey && !shiftKey && /^a$/i.test(key)) {
+          this.markSelectAllContextMenuSuppression()
+          if (this.kept.size > 0 && !isTextRangeField(active) && !isEditableElement(active)) {
+            this.pendingSelectAll = { doc }
+            this.requestFullMirror()
+          }
+        }
         if (isTextRangeField(active) && isInputRangeChord(event as KeyboardEvent)) this.markRangeSync(active)
         return
       }
+      if (key === 'F3') this.requestFullMirror()
+      if (!['Shift', 'Control', 'Meta', 'Alt'].includes(key)) this.pendingSelectAll = null
       // A select or picker keeps its keys (typeahead, arrows, its popup): the committed state goes as `set`.
       // Segmented temporal inputs (date/time/datetime-local/month/week) also keep Tab/Shift+Tab for internal sub-fields.
       if (active && picked(active) && key !== 'Enter' && (key !== 'Tab' || segmentedPicked(active))) return
@@ -3108,6 +3154,7 @@ export class BrowserMirror2Renderer {
     if (kept && kept[4] !== null && record.kind === 'element') {
       const style = (element as HTMLElement).style
       style.setProperty('height', `${kept[4]}px`, 'important'); style.setProperty('margin-top', `${kept[5]}px`, 'important'); style.setProperty('margin-bottom', `${kept[6]}px`, 'important')
+      element.setAttribute('data-mirror-deferred', '1')
       this.kept.set(record.id, element)
     }
     if (record.kind === 'mask' || record.kind === 'tile') {
@@ -3553,15 +3600,19 @@ export class BrowserMirror2Renderer {
     }
     return true
   }
+  private releaseKeptNode(id: string): void {
+    const element = this.kept.get(id)
+    if (!element) return
+    const record = this.records.get(id), style = (element as HTMLElement).style
+    if (record) delete record.deferred
+    element.removeAttribute('data-mirror-deferred')
+    for (const name of ['height', 'margin-top', 'margin-bottom']) style.removeProperty(name)
+    const styled = this.styled.get(`${id}#style`)
+    if (styled) this.restyle(styled); else if (!style.length) element.removeAttribute('style')
+    this.kept.delete(id)
+  }
   private releaseKept(): void {
-    for (const [id, element] of this.kept) {
-      const record = this.records.get(id), style = (element as HTMLElement).style
-      if (record) delete record.deferred
-      for (const name of ['height', 'margin-top', 'margin-bottom']) style.removeProperty(name)
-      const styled = this.styled.get(`${id}#style`)
-      if (styled) this.restyle(styled); else if (!style.length) element.removeAttribute('style')
-    }
-    this.kept.clear()
+    for (const id of [...this.kept.keys()]) this.releaseKeptNode(id)
   }
   private documentFonts(id: string, document: Document, ms: number): ReturnType<typeof mirror2FontsWithin> {
     const required = this.fontRequirements.get(id) ?? (this.fontRequirementsNegotiated || this.fontRequirements.size ? null : undefined)
@@ -3743,20 +3794,25 @@ export class BrowserMirror2Renderer {
       // A new document retires every video. Ordinary mutations keep them: the kernel re-measures each lease and
       // retires it when its region's identity or geometry changed, and a dropped tile closes its own slot.
       if (packet.reset) this.regionSlots?.retire()
-      if (packet.reset) { this.resetSerial++; this.clearFrameCursor(); this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
+      if (packet.reset) { this.resetSerial++; this.materializeRequested = false; this.pendingSelectAll = null; this.clearFrameCursor(); this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
       mark('apply_build')
       const hasDomLayoutOps = !packet.reset && (packet.ops ?? []).some(op => op.op === 'children' || op.op === 'attr' || op.op === 'css' || op.op === 'adopted' || op.op === 'size' || op.op === 'text')
       const hasLayoutOps = hasDomLayoutOps || (!packet.reset && complete.length > 0)
-      const canAnchorAtRest = this.currentSettled && packet.snapshot_complete !== false && hasDomLayoutOps
+      const releasingKept = !packet.reset && (packet.snapshot_complete === true && this.kept.size > 0 || (packet.ops ?? []).some(op => op.op === 'children' && !op.partial && this.kept.has(op.id)))
+      const canAnchorAtRest = this.currentSettled && (packet.snapshot_complete !== false && hasDomLayoutOps || releasingKept)
       if (packet.reset) this.rootScrollExpected = 0 // a rebuilt page starts at the kernel's position; a scroll still under way is sent again below
       const outdatedScroll = includedScroll !== undefined && includedScroll < this.rootScrollExpected
       const mayAnchor = !this.navigation.holding && (outdatedScroll || this.targetScrolling(this.doc) ? hasLayoutOps : canAnchorAtRest)
+      const keep = SCROLL_ANCHORING && (mayAnchor || !this.navigation.holding && this.targetScrolling(this.doc))
       // Reading the position lays the page out: a rebuilt page has its stylesheets only with the ops below, and would start its
       // transitions from the browser's own colours and sizes.
-      const anchors = mayAnchor && !SCROLL_ANCHORING ? this.pickScrollAnchors(this.doc, packet.ops) : [], placeBefore = packet.reset || this.navigation.holding ? null : this.doc.defaultView?.scrollY ?? 0
+      const anchors = mayAnchor && !SCROLL_ANCHORING ? this.pickScrollAnchors(this.doc, packet.ops) : [], placeBefore = packet.reset || this.navigation.holding || !keep ? null : this.doc.defaultView?.scrollY ?? 0
       const suppressed = this.anchorSuppression(anchors, packet.ops)
-      this.keepPlace(SCROLL_ANCHORING && (mayAnchor || !this.navigation.holding && this.targetScrolling(this.doc)))
-      for (const op of packet.ops ?? []) this.op(op, scrolls)
+      this.keepPlace(keep)
+      for (const op of packet.ops ?? []) {
+        this.op(op, scrolls)
+        if (op.op === 'children' && !op.partial && this.kept.has(op.id)) this.releaseKeptNode(op.id)
+      }
       mark('apply_ops')
       if (!packet.reset && complete.length > 0) {
         const completeKeys = new Set(complete.map(resource => resource.key))
@@ -3886,6 +3942,11 @@ export class BrowserMirror2Renderer {
       mark('apply_layout')
     } finally { this.applying = false }
     if (this.typeAhead.length) this.flushTypeAhead()
+    if (packet.snapshot_complete === true && this.pendingSelectAll && !this.disposed) {
+      const pending = this.pendingSelectAll
+      this.pendingSelectAll = null
+      if (pending.doc === this.doc) this.selectAll(pending.targetId)
+    }
     if (rangeRestored) this.syncSelection(this.doc)
     if (rootScroll && (rootScroll[0] !== packet.scroll[0] || rootScroll[1] !== packet.scroll[1])) this.enqueue({kind:'scroll_to',node_id:null,x:rootScroll[0]!,y:rootScroll[1]!})
     else if (anchoredRoot && this.acceptsInput) this.enqueue({kind:'scroll_to',node_id:null,x:anchoredRoot[0],y:anchoredRoot[1]})
@@ -3912,6 +3973,8 @@ export class BrowserMirror2Renderer {
     this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined
     this.clearRangeSync()
     this.clearSelectAllContextMenuSuppression()
+    this.pendingSelectAll = null
+    this.materializeRequested = false
     this.clearPickedIndexHolds()
     this.clearOptionHolds()
     this.clearAllCheckedHolds()
@@ -4165,6 +4228,9 @@ export class BrowserMirror2Renderer {
     this.clearEditableCaret()
     this.clearRangeSync()
     this.clearSelectAllContextMenuSuppression()
+    this.pendingSelectAll = null
+    this.materializeRequested = false
+    this.onMaterialize = undefined
     this.clearPickedIndexHolds()
     this.clearOptionHolds()
     this.clearAllCheckedHolds()
@@ -4221,7 +4287,7 @@ function mirrorTransportAction(action:Mirror2Input):Mirror2Action|null {
   if (!('modifiers' in action)) return action
   return { kind: 'key', key: mirrorChordKey(action) }
 }
-type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'pressedAt' | 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'isTextEditable' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'typeFor' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'takeTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
+type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'pressedAt' | 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'isTextEditable' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'onMaterialize' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'typeFor' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'takeTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
 // A failure streak that outlives this with no packet is terminal (the runtime then
 // shows protected video and retries later); shorter streaks back off.
 const FAILING_MS = 15_000
@@ -4238,7 +4304,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   let subscription_id = ''
   let layoutDelta = false
   // Up to eight credits while the page or the viewer is active (four once packets are big), one when idle (one heartbeat per wait).
-  let closed = false, inflight = 0, applied = 0, sentAck = 0, needAckThrough = 0, wantReset = true, resetOutstanding = false, wantResend = false, resendOutstanding = false, activeAt = -Infinity, gapSince = 0, failures = 0, failingSince = 0, failGeneration = 0
+  let closed = false, inflight = 0, applied = 0, sentAck = 0, needAckThrough = 0, wantReset = true, resetOutstanding = false, wantResend = false, resendOutstanding = false, wantMaterialize = false, activeAt = -Infinity, gapSince = 0, failures = 0, failingSince = 0, failGeneration = 0
   let refillTimer: ReturnType<typeof setTimeout> | undefined
   const buffered = new Map<number, Mirror2WirePacket>()
   const included = new Map<number, number>() // by packet sequence: the viewer's newest page scroll answered when it was asked for
@@ -4320,13 +4386,21 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   if (handlers.regions) renderer.bindRegions?.(subscription_id, handlers.regions, (id, action) => handlers.regionInput?.(id, action) ?? false)
   renderer.onInputDropped = why => handlers.diagnostic?.('mirror_input_dropped', `input_${why}`, renderer.sequence ?? 0)
   renderer.onPositionDue = () => { if (!closed && applied > 0) { credit(true); askOn() } }
+  if (transport.protocolVersion >= 1102) {
+    renderer.onMaterialize = () => {
+      if (closed || !applied) return
+      wantMaterialize = true
+      activeAt = performance.now()
+      credit()
+    }
+  }
   renderer.onTiming = sample => { if (sample.stage === 'mirror_navigation_paint') releasePriority(); handlers.timing?.(sample) }
   try { await readyPromise } catch (error) { releasePriority(); releaseRetention(); renderer.close(); await request({ op: 'mirror_close', subscription_id, generation: binding.generation }).catch(() => {}); throw error }
   // Notify consumers when the empty-page timer presents the last applied
   // frame. A silent/stalled credit must not keep the previous View attached.
   renderer.onEmptyPaint = () => {
     if (!closed && renderer.painted !== false) releasePriority()
-    if (!closed && base && !base.fallback && base.snapshot_complete === true && renderer.painted !== false && renderer.frame.dataset.mirrorSequence === String(base.sequence)) handlers.presented?.(base)
+    if (!closed && base && !base.fallback && (base.snapshot_complete === true || base.snapshot_viewport_complete === true) && renderer.painted !== false && renderer.frame.dataset.mirrorSequence === String(base.sequence)) handlers.presented?.(base)
   }
   let chain: Promise<void> = Promise.resolve()
   // Packets apply one at a time. A failed application rejects only its own
@@ -4350,10 +4424,10 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
       if (next.reset || next.fallback === 'navigation_preview' || next.ops?.length || next.resources.length || next.tiles.length) activeAt = performance.now()
       applied = next.sequence
       for (const seq of included.keys()) if (seq <= applied) included.delete(seq)
-      if (next.fallback !== 'navigation_preview' && (wireBytes(wire) >= BULK_ACK_BYTES || next.snapshot_complete === false)) {
+      if (next.fallback !== 'navigation_preview' && (wireBytes(wire) >= BULK_ACK_BYTES || next.snapshot_complete === false && next.snapshot_viewport_complete !== true)) {
         needAckThrough = Math.max(needAckThrough, applied)
       }
-      if (next.reset) { wantReset = false; wantResend = false }
+      if (next.reset) { wantReset = false; wantResend = false; wantMaterialize = false }
       if (next.fallback !== 'navigation_preview' || !handlers.preparing) handlers.packet?.(next)
       // Whole-page fallback ends this subscription. A reset on a later credit would
       // rebuild the held page while the viewer is still opening its video.
@@ -4381,11 +4455,12 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
   const terminal = (error: unknown): boolean => unavailable(error) || (error instanceof Error && ((error as Error & {code?:unknown}).code === 'user_domain_stale_reference' || /stale or foreign mirror|MD-2: (?:browser operation failed: |host browser operation failed; refresh state or check host browser readiness \()[A-Za-z0-9_ .:-]*\bmirror_subscription_retired\b/.test(error.message)))
   const retired = (error: unknown): boolean => error instanceof Error && /MD-2: (?:browser operation failed: |host browser operation failed; refresh state or check host browser readiness \()Error stale_document_reference\b/.test(error.message)
   const fatal = (error: unknown): boolean => error instanceof Error && /(invalid|unsafe|foreign|executable|active|protected|mirror resource digest|mirror packet bounds)/.test(error.message)
-  const idle = (): boolean => performance.now() - activeAt > (!base || base.snapshot_complete === true ? IDLE_AFTER_MS : INCOMPLETE_SNAPSHOT_IDLE_AFTER_MS)
+  const idle = (): boolean => performance.now() - activeAt > (!base || base.snapshot_complete === true || base.snapshot_viewport_complete === true ? IDLE_AFTER_MS : INCOMPLETE_SNAPSHOT_IDLE_AFTER_MS)
   const credit = (position = false): void => {
-    const reset = wantReset && !resetOutstanding, resend = !reset && wantResend && !resendOutstanding && applied > 0, generation = failGeneration
+    const reset = wantReset && !resetOutstanding, resend = !reset && wantResend && !resendOutstanding && applied > 0, materialize = !reset && wantMaterialize && applied > 0, generation = failGeneration
     if (reset) resetOutstanding = true
     if (resend) { resendOutstanding = true; wantResend = false }
+    if (materialize) wantMaterialize = false
     inflight++
     let answered = false
     // A credit whose request the transport neither answers nor fails (a socket replaced without failing it) would
@@ -4405,7 +4480,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
     if (afterSequence > sentAck) sentAck = afterSequence
     // A resend can return an older packet from history: it includes no scroll for certain.
     const includes = resend ? 0 : renderer.rootScrollIncluded
-    request({ op: 'mirror_next', subscription_id, generation: binding.generation, after_sequence: afterSequence, drift_nodes: [], ...(listSheets ? { known_sheets: sheets } : {}), ...(listFonts ? { known_fonts: fonts } : {}), wait_ms: wait, ...(resend ? { resend: true } : {}), ...(flush ? { flush: true } : {}) })
+    request({ op: 'mirror_next', subscription_id, generation: binding.generation, after_sequence: afterSequence, drift_nodes: [], ...(listSheets ? { known_sheets: sheets } : {}), ...(listFonts ? { known_fonts: fonts } : {}), wait_ms: wait, ...(resend ? { resend: true } : {}), ...(flush ? { flush: true } : {}), ...(materialize ? { materialize: true } : {}) })
       .then(async (packet: Mirror2WirePacket) => {
         if (closed) return
         answered = true
@@ -4424,6 +4499,7 @@ export async function attachBrowserMirror2(transport: Mirror2Transport, containe
         // (no full snapshot). A reply that could not be applied asks for a reset.
         // Credits sent before a failure that fail too (the same socket) count as that one failure for the backoff.
         if (reset) resetOutstanding = false
+        if (materialize && !answered && !retired(error)) wantMaterialize = true
         // A credit refused because a navigation retired its document was answered, not lost: the next credit
         // takes the new document's reset. A resend would fetch that reset again behind the one in flight.
         if (retired(error)) return

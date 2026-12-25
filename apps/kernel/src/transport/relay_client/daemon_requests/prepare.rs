@@ -326,6 +326,7 @@ mod tests {
                 wait_ms: Some(1500),
                 resend: None,
                 flush: None,
+                materialize: None,
             })
             .browser_input_key()
             .unwrap()
@@ -366,6 +367,7 @@ mod tests {
             wait_ms: Some(1500),
             resend: None,
             flush: None,
+            materialize: None,
         })
         .browser_input_key()
         .unwrap();

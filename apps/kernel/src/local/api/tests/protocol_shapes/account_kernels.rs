@@ -7,7 +7,7 @@ fn account_kernel_directory_protocol_shapes_and_hash() {
     let bytes = include_bytes!("account-kernels-1015.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "6e7b322423acf4c5f9017e2296415b8d38d4985b17ff034f7392e24b78f8cf77"
+        "23770dc874e932b1279e5583c32d305cb7615c92454a136484cff06f5663a55d"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);
