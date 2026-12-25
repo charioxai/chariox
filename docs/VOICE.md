@@ -420,9 +420,10 @@ microphone and speaker.
     agent keeps its `chariox.call.*` tools: `speak` returns what the caller said (`heard`) with what the voice
     answered (`voice`), its text becomes guidance the voice says next, `question` delivers the voice's
     `ask_chariox_agent` question and the agent's next words are the answer. Both sides are transcript lines.
-  - **Early replies** (row 1334, OpenAI on calls only): the service ends the caller's turn after 0.3 s of silence and
-    starts its reply, which nobody hears yet. `calls/turn_end.rs` decides when the caller has finished: after 1.0 s of
-    silence, or 2.0 s when their words lead on to more (English and Spanish) or are not written down yet. Until then
+  - **Early replies** (row 1334, OpenAI on calls only): the service ends the caller's turn after 0.2 s of silence and
+    starts its reply, which nobody hears yet. `calls/turn_end.rs` decides when the caller has finished: after 0.8 s of
+    silence on a punctuated end, 1.2 s when unclear, or 2.0 s when their words lead on to more (English and Spanish) or
+    are not written down yet. Until then
     the reply's audio, its questions to the call agent and the caller's words all wait, so the agent acts on nothing.
     When the caller goes on, the reply is stopped and removed from the service's conversation. Each call logs
     `calls.voice` "replies started early" with the number of dropped replies and their tokens, and each turn
