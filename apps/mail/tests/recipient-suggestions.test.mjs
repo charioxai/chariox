@@ -261,7 +261,9 @@ test('mail_draft resolves spoken and spelled contact names directly, and disting
     (err) => err.code === 'CONTACTS_UNAVAILABLE' && err.retryable === true,
   );
 
-  // Compose UI draft persistence (resolveContacts: false) saves unfinished/non-email chips synchronously.
+  // Compose UI draft persistence (resolveContacts: false) saves unfinished/non-email chips synchronously,
+  // and draftInput() for discard-draft Undo also preserves resolveContacts: false.
+  const { draftInput } = await import('../ui/components/utils.mjs');
   const uiSaved = brokenActions.mailDraft({
     accountId: 'acc-1',
     to: ['not-an-email-yet'],
@@ -271,6 +273,21 @@ test('mail_draft resolves spoken and spelled contact names directly, and disting
     resolveContacts: false,
   });
   assert.deepEqual(uiSaved.sendSnapshot.to, ['not-an-email-yet']);
+  const restorePayload = draftInput({
+    draftId: uiSaved.draftId,
+    accountId: 'acc-1',
+    identityId: uiSaved.sendSnapshot.identityId,
+    to: ['not-an-email-yet'],
+    cc: [],
+    bcc: [],
+    subject: 'WIP',
+    references: [],
+    textBody: 'Draft body',
+    stagedParts: [],
+  });
+  assert.equal(restorePayload.resolveContacts, false);
+  const restored = brokenActions.mailDraft(restorePayload);
+  assert.deepEqual(restored.sendSnapshot.to, ['not-an-email-yet']);
 
   // Tool descriptions tell the assistant to pass spoken names directly without checking contacts first.
   const toolsJson = JSON.parse(fs.readFileSync(new URL('../schemas/tools.json', import.meta.url), 'utf8'));
