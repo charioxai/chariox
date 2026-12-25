@@ -2284,6 +2284,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     let reported = '', reportedComplete = false;
     const failedLinks = new WeakSet();
     let blockingWaitCancel = null;
+    let reportedBlockingSheets = false;
     const BLOCKING_SHEET_HOLD_MS = 2000;
     const sheetFetchFailed = node => {
       try {
@@ -2292,8 +2293,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const entries = performance.getEntriesByName(href, 'resource');
         if (!entries.length) return false;
         const last = entries[entries.length - 1];
-        return (typeof last.responseStatus === 'number' && last.responseStatus >= 400)
-          || (last.responseEnd > 0 && performance.now() - last.responseEnd > 50);
+        return typeof last.responseStatus === 'number' && last.responseStatus >= 400;
       } catch { return false; }
     };
     const blockingSheetLink = node => {
@@ -2362,6 +2362,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const { focused, focus_visible, selection, range } = focusState(deferFocusVisible); reported = JSON.stringify([focused, focus_visible, selection, range]);
       reportedComplete = complete(); const font_failures = fontFailures(); reportedFonts = JSON.stringify(font_failures); reportedPlaying = mediaPlaying();
       const blockingSheets = blockingSheetsPending();
+      reportedBlockingSheets = blockingSheets;
       if (!skipScrollLayout) cachedScroll = [scrollX, scrollY];
       return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: (deferral ? deferral.walked : continuation === null) && document.readyState !== 'loading' && !blockingSheets } : {}), ...(blockingSheets ? { blocking_sheets: true } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying };
     };
@@ -3889,7 +3890,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       wake(); return true;
     };
     // Credit long-poll: resolves on the next page change (or the bound).
-    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuation !== null) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
+    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || (reportedBlockingSheets && !blockingSheetsPending()) || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuation !== null) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
     // Credit long-poll. The delta is taken in the wake microtask, right after our
     // capture-phase listener or MutationObserver callback, so an echo does not
     // wait for the page's own handlers to finish their task. A change flagged

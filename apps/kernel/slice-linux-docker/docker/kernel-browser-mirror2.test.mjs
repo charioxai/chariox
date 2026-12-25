@@ -8339,4 +8339,23 @@ test('initial reset waits once for render-blocking stylesheets and delivers styl
   snapCalls = 0;
   await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: packet.sequence }, 'viewer', undefined, Date.now() + 5000);
   assert.equal(waitCalls, 1, 'must wait at most once per document_id');
+
+  // Timeout fallback (waitBlockingSheets returns false) still re-snapshots so the viewer receives
+  // fresh DOM and snapshot_viewport_complete:true once the hold budget has elapsed.
+  stream.waitedBlockingSheetsFor = null;
+  stream.resetAt = stream.issued + 1;
+  snapCalls = 0;
+  let timeoutWaitCalls = 0;
+  const origEval = host.browser.connection.send;
+  host.browser.connection.send = async (method, params) => {
+    if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes('.waitBlockingSheets(')) {
+      timeoutWaitCalls++;
+      return { result: { value: false } };
+    }
+    return origEval(method, params);
+  };
+  const timeoutPacket = await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: packet.sequence }, 'viewer', undefined, Date.now() + 5000);
+  assert.equal(timeoutWaitCalls, 1, 'waitBlockingSheets ran on fresh document reset');
+  assert.equal(snapCalls, 2, 'timeout fallback must still re-snapshot instead of shipping a stale pre-wait snapshot');
+  assert.equal(timeoutPacket.snapshot_viewport_complete, true, 're-snapshot after timeout reports fresh viewport completion');
 });

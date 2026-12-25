@@ -1188,12 +1188,12 @@ export class Mirror2 {
             if (ready === MOVED) { waited.catch(() => {}); assertDocument(); }
             assertNotCancelled(signal);
             assertDocument();
-            if (ready) {
-              world.sheetReads = null;
-              this.prefetchSheets(world);
-              snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
-              if (snap.resync) return snap;
-            }
+            // Always re-snapshot after waiting (both on load and on budget expiry) so we never ship a stale
+            // pre-wait snapshot or stale snapshot_viewport_complete:false once BLOCKING_SHEET_HOLD_MS has elapsed.
+            world.sheetReads = null;
+            this.prefetchSheets(world);
+            snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
+            if (snap.resync) return snap;
           }
         }
         stream.snapshotCopy = snap.copy;
