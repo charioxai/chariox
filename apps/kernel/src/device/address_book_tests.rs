@@ -1510,6 +1510,48 @@ async fn phone_writes_go_to_address_book_only_until_takeover_and_never_sync_to_p
     );
     assert!(state.person_contacts().unwrap().people().is_empty());
 
+    // 2b. Update with `was` preserves concurrent EDS edits made while the editor was open.
+    let elena_was: ContactDetails =
+        serde_json::from_value(updated_elena["contact"]["details"].clone()).unwrap();
+    {
+        let mut guard = world.get();
+        let (_, stored) = guard
+            .cards
+            .iter_mut()
+            .find(|(uid, _)| uid == "book-elena")
+            .unwrap();
+        *stored = stored.replace(
+            "END:VCARD",
+            "TEL;TYPE=WORK,VOICE:+99 100 30888\r\nEND:VCARD",
+        );
+    }
+    let mut elena_now = elena_was.clone();
+    elena_now.note = Some("concurrent safe".into());
+    let merged_elena = ask_contacts(
+        &router,
+        PersonContactsCommand::Update {
+            id: "card-book-elena".into(),
+            was: Some(elena_was),
+            now: elena_now,
+        },
+    )
+    .await
+    .unwrap();
+    let elena_phones: Vec<&str> = merged_elena["contact"]["details"]["phones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["number"].as_str().unwrap())
+        .collect();
+    assert!(
+        elena_phones.contains(&"+99 100 30199") && elena_phones.contains(&"+99 100 30888"),
+        "concurrent EDS phone must be kept when `was` is passed: {elena_phones:?}"
+    );
+    assert_eq!(
+        merged_elena["contact"]["details"]["note"],
+        "concurrent safe"
+    );
+
     // 3. Delete phone card: removed from EDS, zero SQLite writes.
     ask_contacts(
         &router,
@@ -1549,7 +1591,7 @@ async fn phone_writes_go_to_address_book_only_until_takeover_and_never_sync_to_p
     let imported = ask_contacts(
         &router,
         PersonContactsCommand::ImportVcard {
-            vcard_text: Some(vcf),
+            vcard_text: Some(vcf.clone()),
             path: None,
         },
     )
@@ -1570,6 +1612,70 @@ async fn phone_writes_go_to_address_book_only_until_takeover_and_never_sync_to_p
             .photo_bytes()
             .is_some(),
         "imported photo must be on EDS card: {noora_card}"
+    );
+    // Re-importing the exact same vCard with photo is idempotent (unchanged, not merged).
+    let re_preview = ask_contacts(
+        &router,
+        PersonContactsCommand::PreviewImport {
+            vcard_text: Some(vcf.clone()),
+            path: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(re_preview["unchanged_count"], 1);
+    assert_eq!(re_preview["merge_count"], 0);
+    let re_imported = ask_contacts(
+        &router,
+        PersonContactsCommand::ImportVcard {
+            vcard_text: Some(vcf),
+            path: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(re_imported["unchanged"], 1);
+    assert_eq!(re_imported["merged"], 0);
+    // Importing a matching card with a different photo must NOT overwrite Elena's existing EDS photo.
+    let elena_photo_before = crate::person_contacts::vcard::Card::parse(
+        &world
+            .get()
+            .cards
+            .iter()
+            .find(|(uid, _)| uid == "book-elena")
+            .unwrap()
+            .1,
+    )
+    .photo_bytes()
+    .expect("elena photo before");
+    let other_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAQAAADZc7J/AAAAEElEQVR42mP8/5+BGYwYAAABwQAB92v5tQAAAABJRU5ErkJggg==";
+    let elena_vcf = format!(
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Elena Novak\r\nTEL;TYPE=CELL:+99 100 30199\r\nEMAIL:elena.extra@example.test\r\nPHOTO;ENCODING=b;TYPE=PNG:{other_png_b64}\r\nEND:VCARD\r\n"
+    );
+    let elena_import = ask_contacts(
+        &router,
+        PersonContactsCommand::ImportVcard {
+            vcard_text: Some(elena_vcf),
+            path: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(elena_import["merged"], 1);
+    let elena_photo_after = crate::person_contacts::vcard::Card::parse(
+        &world
+            .get()
+            .cards
+            .iter()
+            .find(|(uid, _)| uid == "book-elena")
+            .unwrap()
+            .1,
+    )
+    .photo_bytes()
+    .expect("elena photo after");
+    assert_eq!(
+        elena_photo_after, elena_photo_before,
+        "import must never overwrite an existing EDS photo"
     );
     let undone = ask_contacts(&router, PersonContactsCommand::UndoImport { batch_id })
         .await
@@ -1664,8 +1770,38 @@ async fn phone_writes_go_to_address_book_only_until_takeover_and_never_sync_to_p
     .unwrap();
     assert_eq!(world.get().cards.len(), eds_count_before);
 
-    // 8. After takeover: Create writes to Chariox SQLite as today.
+    // 8. After takeover: Create writes to Chariox SQLite as today, and stale `card-<uid>` Update/Delete
+    // are refused with `contacts_not_found` without touching EDS.
     state.take_address_book_over().await.unwrap();
+    world.get().calls.clear();
+    let stale_update_err = ask_contacts(
+        &router,
+        PersonContactsCommand::Update {
+            id: "card-book-elena".into(),
+            was: None,
+            now: ContactDetails {
+                name: "Elena Stale".into(),
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(stale_update_err).0, "contacts_not_found");
+    let stale_delete_err = ask_contacts(
+        &router,
+        PersonContactsCommand::Delete {
+            id: "card-book-elena".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(stale_delete_err).0, "contacts_not_found");
+    assert!(
+        world.get().calls.is_empty(),
+        "post-takeover stale card-<uid> writes must not touch EDS, saw {:?}",
+        world.get().calls
+    );
     let after_takeover = ask_contacts(
         &router,
         PersonContactsCommand::Create {

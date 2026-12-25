@@ -84,7 +84,7 @@ async fn run(
         PersonContactsCommand::Create { contact: details } => {
             let details = checked(details)?;
             match state.contact_write_target().await? {
-                ContactWriteTarget::PhoneAddressBook => Ok(PersonContactsResult::Contact {
+                ContactWriteTarget::PhoneAddressBook(_) => Ok(PersonContactsResult::Contact {
                     contact: state.create_book_card(&details).await?,
                 }),
                 ContactWriteTarget::CharioxStore => {
@@ -100,10 +100,14 @@ async fn run(
         }
         PersonContactsCommand::Update { id, was, now } => {
             let now = checked(now)?;
-            if let Some(uid) = id.strip_prefix(CARD_ID_PREFIX) {
-                return Ok(PersonContactsResult::Contact {
-                    contact: state.update_book_card(uid, &now).await?,
-                });
+            if !state.address_book_is_followed() {
+                if let Some(uid) = id.strip_prefix(CARD_ID_PREFIX) {
+                    return Ok(PersonContactsResult::Contact {
+                        contact: state
+                            .update_book_card(uid, was.map(Into::into), &now)
+                            .await?,
+                    });
+                }
             }
             let shown = state.change_person_contacts(|shown| {
                 let person = known(shown, &id)?;
@@ -113,9 +117,11 @@ async fn run(
             Ok(contact(known(&shown, &id)?))
         }
         PersonContactsCommand::Delete { id } => {
-            if let Some(uid) = id.strip_prefix(CARD_ID_PREFIX) {
-                state.delete_book_card(uid).await?;
-                return Ok(PersonContactsResult::Deleted { id });
+            if !state.address_book_is_followed() {
+                if let Some(uid) = id.strip_prefix(CARD_ID_PREFIX) {
+                    state.delete_book_card(uid).await?;
+                    return Ok(PersonContactsResult::Deleted { id });
+                }
             }
             state.change_person_contacts(|shown| {
                 let ids = &known(shown, &id)?.ids;

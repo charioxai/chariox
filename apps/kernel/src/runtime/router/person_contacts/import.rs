@@ -10,9 +10,9 @@ use crate::local::{
     ContactDetails, ContactImportAction, ContactImportPreviewItem, PersonContactsResult,
 };
 use crate::person_contacts::import::{plan, read, CardBecomes, ImportPlan, ImportedCard};
-use crate::person_contacts::{BookCards, ContactRecord, ShownContacts};
+use crate::person_contacts::{BookCards, ShownContacts};
 use crate::runtime::state::address_book::ContactWriteTarget;
-use crate::runtime::state::person_contacts::{records_of_cards, SavedImportUndo};
+use crate::runtime::state::person_contacts::{records_of_cards_with_photos, SavedImportUndo};
 use crate::runtime::state::KernelRuntimeState;
 
 /// The largest file, and text, one import reads.
@@ -26,9 +26,8 @@ pub(super) async fn preview(
     path: Option<String>,
 ) -> Result<PersonContactsResult, DaemonError> {
     let text = load(vcard_text, path).await?;
-    let target = state.contact_write_target().await?;
-    let book_cards = match target {
-        ContactWriteTarget::PhoneAddressBook => Some(state.book_cards_for_write().await?),
+    let book_cards = match state.contact_write_target().await? {
+        ContactWriteTarget::PhoneAddressBook(cards) => Some(cards),
         ContactWriteTarget::CharioxStore => None,
     };
     let state = state.clone();
@@ -36,7 +35,7 @@ pub(super) async fn preview(
         let (cards, skipped) = read(&text);
         let planned = match book_cards {
             Some(book_cards) => {
-                let records: Vec<ContactRecord> = records_of_cards(&book_cards).collect();
+                let records = records_of_cards_with_photos(&book_cards);
                 let shown = ShownContacts::new(&records, 0);
                 plan(shown.people(), &cards, String::new)
             }
@@ -86,8 +85,7 @@ pub(super) async fn import(
 ) -> Result<PersonContactsResult, DaemonError> {
     let text = load(vcard_text, path).await?;
     match state.contact_write_target().await? {
-        ContactWriteTarget::PhoneAddressBook => {
-            let book_cards = state.book_cards_for_write().await?;
+        ContactWriteTarget::PhoneAddressBook(book_cards) => {
             let (book_cards, planned, photos, skipped) = in_background(move || {
                 let (mut cards, skipped) = read(&text);
                 let mut photos = HashMap::new();
@@ -96,7 +94,7 @@ pub(super) async fn import(
                         photos.insert(sha.clone(), bytes);
                     }
                 }
-                let records: Vec<ContactRecord> = records_of_cards(&book_cards).collect();
+                let records = records_of_cards_with_photos(&book_cards);
                 let shown = ShownContacts::new(&records, 0);
                 let planned = plan(shown.people(), &cards, || uuid::Uuid::new_v4().to_string());
                 Ok((book_cards, planned, photos, skipped))

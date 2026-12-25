@@ -12,19 +12,20 @@ use crate::error::DaemonError;
 use crate::local::{ContactBookState, ContactDetails, PersonContact};
 use crate::person_contacts::{
     book_copy, card_with_details, changes_from_book, changes_to_book, details_on_card,
-    known_from_before, sha256_of, vcard, BookCards, BookStep, CardNow, CardsGone, Details,
-    ManyCardsGone,
+    known_from_before, sha256_of, vcard, BookCards, BookStep, CardNow, CardsGone, ContactRecord,
+    Details, ManyCardsGone,
 };
+use crate::person_doc::Stamp;
 
 use super::person_contacts::{book_missing_error, BookMissing, CARD_ID_PREFIX};
 use super::KernelRuntimeState;
 
 /// Where a contact write goes on this machine right now.
-#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ContactWriteTarget {
     /// This phone has its own address book and has not taken it over: write directly to the phone's
-    /// address book so nothing enters Chariox's store or syncs to other machines.
-    PhoneAddressBook,
+    /// address book so nothing enters Chariox's store or syncs to other machines. Holds the cards read
+    /// during the check so callers do not issue a second full D-Bus read.
+    PhoneAddressBook(Vec<CardNow>),
     /// Either the address book is taken over, or this machine has no phone address book (laptop/server):
     /// write to Chariox's own contact store.
     CharioxStore,
@@ -106,7 +107,7 @@ impl KernelRuntimeState {
             return Ok(ContactWriteTarget::CharioxStore);
         }
         match self.owned.device.address_book_cards().await {
-            Ok(_) => Ok(ContactWriteTarget::PhoneAddressBook),
+            Ok(cards) => Ok(ContactWriteTarget::PhoneAddressBook(cards)),
             Err(error) if address_book_is_absent(&error) => Ok(ContactWriteTarget::CharioxStore),
             Err(error) if no_session_yet(&error) => {
                 if self.owned.device.address_book_comes_with_a_session() {
@@ -120,7 +121,7 @@ impl KernelRuntimeState {
     }
 
     /// Reads the phone's address book cards for a direct write or import, refusing with one plain sentence if unreachable.
-    pub async fn book_cards_for_write(&self) -> Result<Vec<CardNow>, DaemonError> {
+    async fn book_cards_for_write(&self) -> Result<Vec<CardNow>, DaemonError> {
         self.owned
             .device
             .address_book_cards()
@@ -130,6 +131,10 @@ impl KernelRuntimeState {
 
     /// Creates one card directly in the phone's address book. Writes nothing to Chariox's store.
     pub async fn create_book_card(&self, details: &Details) -> Result<PersonContact, DaemonError> {
+        let _running = self.owned.address_book.running.lock().await;
+        if self.address_book_is_followed() {
+            return Err(book_card_changed());
+        }
         let photo = details
             .photo
             .as_deref()
@@ -161,23 +166,54 @@ impl KernelRuntimeState {
         })
     }
 
-    /// Updates one card directly in the phone's address book, preserving any existing photo and unknown vCard fields.
+    /// Updates one card directly in the phone's address book, preserving any existing photo, unknown vCard fields,
+    /// and (when `was` is provided) concurrent edits made while the editor was open.
     /// Writes nothing to Chariox's store.
     pub async fn update_book_card(
         &self,
         uid: &str,
+        was: Option<Details>,
         now: &Details,
     ) -> Result<PersonContact, DaemonError> {
+        let _running = self.owned.address_book.running.lock().await;
+        if self.address_book_is_followed() {
+            return Err(book_card_not_found());
+        }
         let cards = self.book_cards_for_write().await?;
         let current = cards
             .into_iter()
             .find(|card| card.uid == uid)
             .ok_or_else(book_card_not_found)?;
-        let photo = now
+        let merged = match was {
+            Some(was) => {
+                let current_details = details_on_card(&current.card);
+                let mut record = ContactRecord::new(
+                    uid.to_owned(),
+                    &current_details,
+                    &Stamp {
+                        ms: 1,
+                        n: 0,
+                        r: "0".repeat(16),
+                    },
+                );
+                record.write(
+                    &was,
+                    now,
+                    &Stamp {
+                        ms: 2,
+                        n: 0,
+                        r: "1".repeat(16),
+                    },
+                );
+                record.details()
+            }
+            None => now.clone(),
+        };
+        let photo = merged
             .photo
             .as_deref()
             .and_then(|sha256| self.contact_photo(sha256));
-        let updated = card_with_details(Some(&current.card), now, photo.as_deref());
+        let updated = card_with_details(Some(&current.card), &merged, photo.as_deref());
         let left_out = self
             .owned
             .device
@@ -205,6 +241,10 @@ impl KernelRuntimeState {
 
     /// Deletes one card directly from the phone's address book. Writes nothing to Chariox's store.
     pub async fn delete_book_card(&self, uid: &str) -> Result<(), DaemonError> {
+        let _running = self.owned.address_book.running.lock().await;
+        if self.address_book_is_followed() {
+            return Err(book_card_not_found());
+        }
         let cards = self.book_cards_for_write().await?;
         let current = cards
             .into_iter()
@@ -236,6 +276,10 @@ impl KernelRuntimeState {
         changes: Vec<ContactChange>,
         photos: &HashMap<String, Vec<u8>>,
     ) -> Result<BookImportUndo, DaemonError> {
+        let _running = self.owned.address_book.running.lock().await;
+        if self.address_book_is_followed() {
+            return Err(book_card_changed());
+        }
         let by_uid: HashMap<&str, &str> = cards
             .iter()
             .map(|card| (card.uid.as_str(), card.card.as_str()))
@@ -264,11 +308,15 @@ impl KernelRuntimeState {
                     let Some(&before) = by_uid.get(uid) else {
                         continue;
                     };
-                    let photo = now
-                        .photo
-                        .as_deref()
-                        .and_then(|sha| photos.get(sha))
-                        .map(Vec::as_slice);
+                    // Never overwrite an existing EDS card's photo during an import merge.
+                    let photo = (!vcard::Card::parse(before).has_photo_line())
+                        .then(|| {
+                            now.photo
+                                .as_deref()
+                                .and_then(|sha| photos.get(sha))
+                                .map(Vec::as_slice)
+                        })
+                        .flatten();
                     let card = card_with_details(Some(before), &now, photo);
                     before_by_uid.insert(uid.to_owned(), before.to_owned());
                     steps.push(BookStep::Change {
@@ -326,6 +374,10 @@ impl KernelRuntimeState {
         &self,
         undo: &BookImportUndo,
     ) -> Result<(usize, usize, usize), DaemonError> {
+        let _running = self.owned.address_book.running.lock().await;
+        if self.address_book_is_followed() {
+            return Err(book_card_changed());
+        }
         let mut steps = Vec::with_capacity(undo.added.len() + undo.changed.len());
         for (uid, card) in &undo.added {
             steps.push(BookStep::Remove {

@@ -432,3 +432,27 @@ pub fn records_of_cards(cards: &[CardNow]) -> impl Iterator<Item = ContactRecord
         )
     })
 }
+
+/// The address book's cards as contacts for import planning, carrying each card's existing photo
+/// fingerprint so imports keep existing photos and stay idempotent on repeat imports.
+pub fn records_of_cards_with_photos(cards: &[CardNow]) -> Vec<ContactRecord> {
+    cards
+        .iter()
+        .map(|card| {
+            let stamp = Stamp {
+                ms: 0,
+                n: 0,
+                r: "0".repeat(16),
+            };
+            let mut details = details_on_card(&card.card);
+            let parsed = crate::person_contacts::vcard::Card::parse(&card.card);
+            if let Some(bytes) = parsed.photo_bytes() {
+                details.photo = Some(crate::person_contacts::sha256_of(&bytes));
+            } else if parsed.has_photo_line() {
+                // Keep presence even if a photo is unreadable or oversized so import never overwrites it.
+                details.photo = Some(format!("book-photo-{}", card.uid));
+            }
+            ContactRecord::new(format!("{CARD_ID_PREFIX}{}", card.uid), &details, &stamp)
+        })
+        .collect()
+}
