@@ -7959,3 +7959,101 @@ test("Row 1835: after a load that comes to nothing the page that stays stands wh
   assert.ok((await to(700)).ms < 1500); assert.ok(await stands(700));
   assert.equal(host.busyInputs.parked("adapter"), 0); assert.equal((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "a" }))).outcome, "taken"); assert.equal(await evaluate("document.querySelector('#f').value"), "a");
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 3000 } }));
+
+test("decorative distorted backdrop canvas and video behind foreground content stay out of regionBoxes and keep elementPixels stills", () => mirrored(
+  `<style>
+    html,body{margin:0;padding:0;background:#111;color:#fff;font:24px sans-serif}
+    #hero-canvas-wrap{position:fixed;left:0;top:80px;width:900px;height:620px;z-index:0}
+    #bgc{display:block;width:100%;height:100%}
+    #hero-copy{position:fixed;left:40px;top:140px;width:820px;height:420px;z-index:2}
+    #cookie{position:fixed;left:0;bottom:0;width:900px;height:140px;background:#fff;color:#111;z-index:5}
+    #bgv-masked{position:fixed;left:0;top:80px;width:900px;height:620px;pointer-events:none;z-index:1;transform:translate3d(0,0,0) scale(1.02);mask-image:radial-gradient(circle,#000 70%,transparent 100%)}
+    #bgv-plain{position:fixed;left:940px;top:80px;width:240px;height:160px;z-index:0}
+    #plain-copy{position:fixed;left:950px;top:100px;width:220px;height:120px;z-index:2}
+    #standalone-aria{position:fixed;left:940px;top:280px;width:240px;height:160px;z-index:2}
+    #app{position:fixed;left:940px;top:480px;width:240px;height:180px;z-index:2}
+    #app-canvas{display:block;width:240px;height:140px}
+    #clip-wrap{position:fixed;left:940px;top:670px;width:240px;height:80px;overflow:hidden;z-index:2}
+    #clipped-aria{display:block;width:240px;height:260px}
+    #below-clip{position:fixed;left:940px;top:750px;width:240px;height:120px;background:#fff;color:#111;z-index:3}
+    #ghost-wrap{position:fixed;left:940px;top:280px;width:240px;height:160px;opacity:0;z-index:4}
+  </style>
+  <div id="hero-canvas-wrap" aria-hidden="true"><canvas id="bgc" width="900" height="620"></canvas></div>
+  <video id="bgv-masked" aria-hidden="true" muted autoplay loop playsinline></video>
+  <div id="hero-copy"><h1>Speed you can trust</h1><p>Foreground hero copy over decorative backdrop.</p><button type="button">Start free</button></div>
+  <div id="cookie">This website uses cookies</div>
+  <video id="bgv-plain" aria-hidden="true" muted autoplay loop playsinline></video>
+  <div id="plain-copy"><p>Undistorted video stays in z-order</p></div>
+  <canvas id="standalone-aria" aria-hidden="true" width="240" height="160"></canvas>
+  <div id="ghost-wrap"><p>Invisible opacity-0 ancestor text</p></div>
+  <div id="app" aria-hidden="true"><p>App shell text</p><canvas id="app-canvas" width="240" height="140"></canvas></div>
+  <div id="clip-wrap"><canvas id="clipped-aria" aria-hidden="true" width="240" height="260"></canvas></div>
+  <div id="below-clip"><p>Later sibling outside overflow clip</p></div>
+  <script>
+    for (const [id, fill] of [["bgc", "#2d1e4a"], ["standalone-aria", "#14532d"], ["app-canvas", "#1e3a8a"], ["clipped-aria", "#0f766e"]]) {
+      const c = document.getElementById(id), g = c.getContext("2d");
+      g.fillStyle = fill; g.fillRect(0, 0, c.width, c.height);
+    }
+    const src = document.createElement("canvas"); src.width = 64; src.height = 64;
+    const sg = src.getContext("2d"); sg.fillStyle = "#b45309"; sg.fillRect(0, 0, 64, 64);
+    for (const id of ["bgv-masked", "bgv-plain"]) {
+      const v = document.getElementById(id); v.srcObject = src.captureStream(5); v.play().catch(() => {});
+    }
+  </script>`,
+  async ({ next, host, subscription_id, evaluate }) => {
+    const first = await next();
+    assert(!first.fallback);
+    const idOf = domId => {
+      let id = 0;
+      for (const row of first.nodes) {
+        id += row[0];
+        if (row.some(v => v && typeof v === "object" && !Array.isArray(v) && v.id === domId)) return `n${id}`;
+      }
+      return null;
+    };
+    const ids = {
+      bgc: idOf("bgc"),
+      bgvMasked: idOf("bgv-masked"),
+      bgvPlain: idOf("bgv-plain"),
+      standaloneAria: idOf("standalone-aria"),
+      appCanvas: idOf("app-canvas"),
+      clippedAria: idOf("clipped-aria"),
+    };
+    for (const [k, v] of Object.entries(ids)) assert.ok(v, `missing mirrored id for ${k}`);
+    for (let i = 0; i < 40; i++) {
+      const ready = await evaluate("document.getElementById('bgv-masked').readyState >= 2 && document.getElementById('bgv-plain').readyState >= 2");
+      if (ready) break;
+      await settle(50);
+    }
+    const stream = host.mirror.streams.get(subscription_id);
+    const tab = [...host.tabs.values()][0];
+
+    const boxes = (await host.mirror.v2.regionBoxes(stream, tab)).map(b => b.id);
+    assert.equal(boxes.includes(ids.bgc), false, "decorative aria-hidden backdrop canvas behind hero text must be excluded from regionBoxes");
+    assert.equal(boxes.includes(ids.bgvMasked), false, "decorative aria-hidden masked backdrop video behind hero text must be excluded from regionBoxes");
+    assert.equal(boxes.includes(ids.bgvPlain), true, "undistorted video behind text paints in z-order and must stay in regionBoxes");
+    assert.equal(boxes.includes(ids.standaloneAria), true, "standalone aria-hidden canvas under an opacity:0 ancestor must stay in regionBoxes");
+    assert.equal(boxes.includes(ids.appCanvas), true, "interactive canvas inside aria-hidden app shell with text must stay in regionBoxes");
+    assert.equal(boxes.includes(ids.clippedAria), true, "overflow-clipped aria-hidden canvas with a later sibling outside its clip must stay in regionBoxes");
+
+    assert.equal((await host.mirror.v2.regionBox(stream, tab, ids.bgc)).missing, "excluded");
+    assert.equal((await host.mirror.v2.regionBox(stream, tab, ids.bgvMasked)).missing, "excluded");
+
+    // Simulate a live display host where bgc + bgvMasked exceed 60% of the viewport:
+    // tiles() must NOT drop noRegion backdrops via regionOverBudget, so elementPixels paints them in z-order.
+    const opaque = await host.mirror.v2.opaqueBoxes(stream.world, stream);
+    assert.equal(opaque.find(b => b.id === ids.bgc)?.noRegion, true, "excluded backdrop canvas must be tagged noRegion in opaqueBoxes");
+    assert.equal(opaque.find(b => b.id === ids.bgvMasked)?.noRegion, true, "excluded backdrop video must be tagged noRegion in opaqueBoxes");
+    const prevDisplay = host.chromium.display;
+    host.chromium.display = ":99";
+    try {
+      stream.tileHashes?.clear();
+      stream.tilesAt = 0;
+      const tiles = await host.mirror.v2.tiles(stream.world, tab, stream, true, true, false, true);
+      assert.ok(tiles.some(t => t.node_id === ids.bgc && t.data_base64?.length > 100), "backdrop canvas must still receive its elementPixels still even when >60% of viewport");
+      assert.ok(tiles.some(t => t.node_id === ids.bgvMasked && t.data_base64?.length > 100), "backdrop video must still receive its elementPixels still even when >60% of viewport");
+    } finally {
+      host.chromium.display = prevDisplay;
+    }
+  }
+));

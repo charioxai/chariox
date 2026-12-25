@@ -2678,7 +2678,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (fullscreenOccluded(node)) continue;
         const own = topBox(node), ink = closedInk(node, own), [x, y, width, height] = ink ?? own;
         const posterOnly = node.namespaceURI === HTML && node.localName === 'video' && node.readyState < 2 && !node.controls && Boolean(posterKey(node));
-        if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) { const cause = distorted(node), layers = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video' ? layersOver(node) : []; out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(layers.length ? { layers } : {}) }); }
+        if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) { const cause = distorted(node), noRegion = blurredAmbientCanvas(node) || decorativeBackdropBehindContent(node, cause), layers = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video' ? layersOver(node) : []; out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(noRegion ? { noRegion: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(layers.length ? { layers } : {}) }); }
       }
       return out;
     };
@@ -2962,6 +2962,74 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return false;
     };
+    // Decorative distorted <canvas>/<video> backdrops (aria-hidden="true" on self or a text-free
+    // media wrapper, painting behind foreground page content such as hero headlines, CTAs, or
+    // cookie banners) must not open a top-layer root video patch over sharp mirrored DOM text;
+    // Mirror2's opaqueBoxes() stills still paint them via elementPixels() in their real CSS z-order.
+    const hasNonMediaText = (root, skip, onLimit = false) => {
+      const stack = [root];
+      let steps = 0;
+      while (stack.length) {
+        if (steps++ >= 256) return onLimit;
+        const cur = stack.pop();
+        if (!cur || cur === skip) continue;
+        if (cur.nodeType === 3) { if (/\S/.test(cur.data)) return true; continue; }
+        if (cur.nodeType !== 1 || cur.hidden) continue;
+        if (cur.namespaceURI === HTML && (cur.localName === 'canvas' || cur.localName === 'video' || cur.localName === 'script' || cur.localName === 'style' || cur.localName === 'noscript')) continue;
+        for (let c = cur.firstChild; c; c = c.nextSibling) stack.push(c);
+      }
+      return false;
+    };
+    const decorativeMediaWrapper = node => {
+      for (let at = node, depth = 0; at && depth < DEPTH; depth++, at = flatAncestor(at)) {
+        if (at.nodeType !== 1 || at === at.ownerDocument?.body || at === at.ownerDocument?.documentElement) break;
+        if (at.getAttribute('aria-hidden') === 'true') {
+          if (at === node || !hasNonMediaText(at, node, true)) return at;
+          return null;
+        }
+      }
+      return null;
+    };
+    const hasVisibleForeground = (el, view, skip) => {
+      const st = view.getComputedStyle(el);
+      if (st.visibility !== 'visible' || effectiveOpacity(el) === 0) return false;
+      if (opaqueElementColor(st.backgroundColor)) return true;
+      if (el.namespaceURI === HTML && ['a', 'button', 'input', 'textarea', 'select', 'label', 'summary'].includes(el.localName)) return true;
+      const role = el.getAttribute('role');
+      if (role === 'button' || role === 'link') return true;
+      return hasNonMediaText(el, skip, false);
+    };
+    const decorativeBackdropBehindContent = (node, cause) => {
+      if (node.namespaceURI !== HTML || (node.localName !== 'canvas' && node.localName !== 'video')) return false;
+      const wrapper = decorativeMediaWrapper(node);
+      if (!wrapper) return false;
+      if (!(cause === undefined ? distorted(node) : cause)) return false;
+      const doc = node.ownerDocument, view = doc?.defaultView;
+      if (!view || typeof doc.elementsFromPoint !== 'function') return false;
+      const [cx, cy, cw, ch] = clipAncestors(node, box(node));
+      if (!(cw > 2 && ch > 2)) return false;
+      const left = Math.max(cx + 1, 0), top = Math.max(cy + 1, 0);
+      const right = Math.min(cx + cw - 1, view.innerWidth - 1), bottom = Math.min(cy + ch - 1, view.innerHeight - 1);
+      if (right <= left || bottom <= top) return false;
+      const w = right - left, h = bottom - top;
+      const canFallbackOrder = node.getRootNode() !== doc || styleOf(node).pointerEvents === 'none';
+      const points = [[0.5, 0.5], [0.5, 0.3], [0.5, 0.7], [0.3, 0.5], [0.7, 0.5], [0.5, 0.85]];
+      let hits = 0, centerHit = false;
+      for (let i = 0; i < points.length; i++) {
+        const [fx, fy] = points[i];
+        const stack = doc.elementsFromPoint(left + w * fx, top + h * fy);
+        const at = stack.indexOf(node);
+        if (at === 0 || (at < 0 && !canFallbackOrder)) continue;
+        const candidates = at > 0 ? stack.slice(0, at) : stack;
+        const above = candidates.some(e =>
+          e !== node && !wrapper.contains(e) && !e.contains(node)
+          && (at > 0 || paintsBehind(node, e))
+          && hasVisibleForeground(e, view, node)
+        );
+        if (above) { hits++; if (i === 0) centerHit = true; if (centerHit || hits >= 2) return true; }
+      }
+      return false;
+    };
     const measureRegion = id => {
       const node = nodes.get(id);
       if (!node?.isConnected || node.nodeType !== 1 && node.nodeType !== 3) return { missing: 'stale' };
@@ -2971,7 +3039,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (invisible(node)) return { missing: 'invisible' };
       // Row 1218 Fix 7: recheck cheap canvas exclusions on already-active leases so a canvas admitted
       // before an opaque player or playing <video> appears above it retires cleanly on validation.
-      if (blurredAmbientCanvas(node) || occludedByOpaqueElement(node)) return { missing: 'excluded' };
+      if (blurredAmbientCanvas(node) || occludedByOpaqueElement(node) || decorativeBackdropBehindContent(node)) return { missing: 'excluded' };
       let box;
       try {
         box = regionShape(id);
@@ -2998,7 +3066,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const out=[];
       for(const id of opaque) if(kindOf.get(id)==='tile'||foreign.has(id)) {
         const node = nodes.get(id);
-        if (node && (blurredAmbientCanvas(node) || occludedByOpaqueElement(node))) continue;
+        if (node && (blurredAmbientCanvas(node) || occludedByOpaqueElement(node) || decorativeBackdropBehindContent(node))) continue;
         try{out.push(regionShape(id));}catch{} // disconnected/protected/fully clipped/invisible => no capability
       }
       if (out.length <= 1) return out;
