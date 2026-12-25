@@ -41,6 +41,11 @@ VOICE = MM + ".Modem.Voice"
 # Hang up and Mute stay reachable on the lock screen (proximity still darkens at the ear).
 MM_CALL_RINGING_IN = 3
 MM_CALL_ACTIVE_STATES = frozenset({1, 2, 4, 5, 6})
+NEUTRAL_CSS = b"""
+label { color: #f2f5fa; font: bold 28px Sans; }
+button { min-width: 240px; min-height: 72px; border: none; border-radius: 36px; background: #188351; box-shadow: none; }
+button.end { background: #c0352b; }
+"""
 
 # Datagram sockets in the session's runtime directory, each message one modem call id (docs/DEVICE_SERVICE_V1.md, section 7).
 # Here the kernel says that the page has drawn a call's ringing screen. The window title would say it 200 ms later:
@@ -685,6 +690,7 @@ class ScreenController:
     def on_page_shows(self, report, now):
         """The page's own word on what it has drawn: (lock screen, call screen), or None while no page reports."""
         reported = self.page_reports
+        said = (self.page_lock, self.page_call) if reported else None
         self.page_reports = report is not None
         self.page_lock, self.page_call = report or (False, False)
         self._page_lock_is_old = self._page_lock_is_old and self.page_lock
@@ -693,6 +699,9 @@ class ScreenController:
         if self.page_lock and not self._page_lock_is_old:
             self._lock_paint_confirmed = True
         if self.screen_off:
+            return None
+        if self.cover_neutral and self.call_active and report == said:
+            # Its old word, read again as some window changed: the call still has no screen but the neutral picture.
             return None
         if not self.cover_visible:
             if self._uncovered_for_call and self.page_reports and self._waits_for_page():
@@ -881,7 +890,9 @@ class ScreenController:
         if call_active:
             self._disarm_idle()
             if self.cover_neutral:
+                # Answered on the neutral picture: it can end the call, and stays until the page says something new.
                 self._show_neutral(False)
+                return "hold_awake"
             if self.cover_visible and not self.screen_off and self.page_reports and not self._waits_for_page():
                 self._release_when_drawn(now)
                 return "drawn"
@@ -1147,23 +1158,46 @@ class ScreenGuard:
             self._idle_source = None
 
     def _show_neutral(self, ringing):
-        """The page does not answer: the clock and the mark instead of black, and that a call is ringing."""
+        """The page does not answer: the clock and the mark instead of black, and a call can be answered and ended here."""
         Gtk = self._Gtk
         if self._neutral is None:
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
             clock, call = Gtk.Label(), Gtk.Label(label="Incoming call")
+            answer, end = Gtk.Button(label="Answer"), Gtk.Button(label="Hang up")
+            end.get_style_context().add_class("end")
+            answer.connect("clicked", lambda _: self._tell_call({MM_CALL_RINGING_IN}, "Accept"))
+            end.connect("clicked", lambda _: self._tell_call(MM_CALL_ACTIVE_STATES, "Hangup"))
             css = Gtk.CssProvider()
-            css.load_from_data(b"label { color: #f2f5fa; font: bold 28px Sans; }")
-            for label in (clock, call):
-                label.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
-            for child in (clock, Gtk.Image.new_from_file("/etc/chariox/cx-monogram.png"), call):
+            css.load_from_data(NEUTRAL_CSS)
+            for part in (clock, call, answer, end, answer.get_child(), end.get_child()):
+                part.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
+            for child in (clock, Gtk.Image.new_from_file("/etc/chariox/cx-monogram.png"), call, answer, end):
                 box.add(child)
             self.window.add(box)
-            self._neutral = (box, clock, call)
-        box, clock, call = self._neutral
+            self._neutral = (box, clock, call, answer, end)
+        box, clock, call, answer, end = self._neutral
         clock.set_text(time.strftime("%H:%M"))
         box.show_all()
-        call.set_visible(ringing)
+        # Each keeps its place: a second tap on Answer must not hang up.
+        call.set_opacity(1 if ringing else 0)
+        for button, usable in ((answer, ringing), (end, self.controller.call_active and not ringing)):
+            button.set_opacity(1 if usable else 0)
+            button.set_sensitive(usable)
+
+    def _tell_call(self, states, method):
+        """Asks the modem directly, as the page does not answer. The kernel takes the call over from the modem's state.
+        A ringing call is not declined here: the modem would call it ended while the network goes on ringing."""
+        proxy = next((p for p in self._calls.values() if p and self._cached(p, "State") in states), None)
+        if proxy is None:
+            return
+
+        def done(_proxy, result):
+            try:
+                proxy.call_finish(result)
+            except self._GLib.Error as error:
+                print(f"The modem refused {method}:", error, file=sys.stderr)
+
+        proxy.call(method, None, self._Gio.DBusCallFlags.NONE, -1, None, done)
 
     def _show_cover(self):
         self._cancel_cover_commit_wait()
