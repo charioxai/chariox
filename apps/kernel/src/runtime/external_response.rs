@@ -220,9 +220,8 @@ response_policies! {
         EventGeneratorAuthorizationStarted,
         EventConnectionAuthorizationStarted,
         EventConnectionAuthorizationObserved,
-        // MP-08/MP-11: user-domain browser, Notes and App replies show page,
-        // window and App content; external grant holders use the host terminal.
-        KernelBrowser,
+        // MP-08/MP-11: user-domain Notes and App replies show window and App content;
+        // external grant holders use the host terminal.
         Notes,
         Dictation,
         Call,
@@ -231,6 +230,10 @@ response_policies! {
         VisibleRegionCaptured,
     ],
     Public => [
+        // Row 2273 (agent parity): admitted owner agents use and view the Browser on any of the
+        // owner's machines. Vault-filled fields remain masked for agent callers by the browser
+        // runtime, PasteSecret stays terminal-only, and Public still runs redact_secret_values.
+        KernelBrowser,
         // The machine's Wi-Fi, Bluetooth, mobile, sound, screen and battery state: names, switches
         // and levels. The Wi-Fi password and SIM PIN travel only in the request and are in no reply.
         // The person's contacts are in the contacts replies: reading them is what an agent the

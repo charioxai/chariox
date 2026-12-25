@@ -306,9 +306,18 @@ impl KernelRuntimeState {
             } => {
                 if !matches!(
                     *command,
-                    C::Open { .. }
+                    C::Start
+                        | C::Stop
+                        | C::Restart
+                        | C::Open { .. }
                         | C::Navigate { .. }
                         | C::Mute { .. }
+                        | C::Resize { .. }
+                        | C::Snapshot { .. }
+                        | C::Screenshot { .. }
+                        | C::PointerCursor { .. }
+                        | C::CancelDownload { .. }
+                        | C::Dialog { .. }
                         | C::Input { .. }
                         | C::MirrorInput { .. }
                         | C::DisplayInput { .. }
@@ -316,7 +325,12 @@ impl KernelRuntimeState {
                         | C::StateWait { .. }
                         | C::ShowTab { .. }
                         | C::Close { .. }
+                        | C::DisplayCapture { .. }
+                        | C::DisplayTakeover { .. }
+                        | C::DisplayRelease { .. }
+                        | C::DisplayActors
                         | C::DisplaySubscribe { .. }
+                        | C::DisplayNext { .. }
                         | C::DisplayFocus { .. }
                         | C::DisplayPark { .. }
                         | C::DisplayFilm { .. }
@@ -324,6 +338,8 @@ impl KernelRuntimeState {
                         | C::DisplayResume { .. }
                         | C::Unsubscribe { .. }
                         | C::MirrorSubscribe { .. }
+                        | C::MirrorNext { .. }
+                        | C::MirrorClose { .. }
                 ) {
                     return Err(host_error(
                         "Room browser scope requires a Room browser command".into(),
@@ -557,14 +573,15 @@ impl KernelRuntimeState {
             }
             KernelBrowserCommand::DisplayActors => KernelBrowserDisplayRequest::Actors,
             command => {
-                let (user, actor) = self.kernel_browser_terminal_context(caller)?;
                 match &command {
                     KernelBrowserCommand::GrantLeasedComputer { agent_id, target } => {
+                        let (user, _) = self.kernel_browser_terminal_context(caller)?;
                         return self
                             .grant_leased_computer(&user, agent_id, target.clone())
                             .await;
                     }
                     KernelBrowserCommand::RevokeLeasedComputer { agent_id } => {
+                        let (user, _) = self.kernel_browser_terminal_context(caller)?;
                         self.revoke_leased_computer(&user, agent_id).await?;
                         return Ok(
                             serde_json::json!({"agent_id": agent_id, "leased_computer": false}),
@@ -572,6 +589,7 @@ impl KernelRuntimeState {
                     }
                     _ => {}
                 }
+                let (user, actor) = self.kernel_browser_caller_context(caller)?;
                 let has_open_mirror = matches!(
                     &command,
                     KernelBrowserCommand::Open {
@@ -579,18 +597,25 @@ impl KernelRuntimeState {
                         ..
                     }
                 );
+                let is_screenshot = matches!(&command, KernelBrowserCommand::Screenshot { .. });
                 let mut params = serde_json::to_value(command)
                     .map_err(|_| host_error("MD-2: invalid command".into()))?;
                 params["observed_by"] = serde_json::json!(actor);
                 if has_open_mirror {
                     if features::mirror_enabled() {
                         // VAUDIT S3 / AU-03: only the kernel names audience; typed client commands never carry one.
-                        params["mirror_subscribe"]["audience"] = serde_json::json!(
-                            crate::transport::room_shared_display::RoomDisplayAudience::Owner
-                        );
+                        // Owner terminals see Vault fills unmasked; agents stay masked.
+                        if caller.is_terminal_caller() {
+                            params["mirror_subscribe"]["audience"] = serde_json::json!(
+                                crate::transport::room_shared_display::RoomDisplayAudience::Owner
+                            );
+                        }
                     } else if let Some(obj) = params.as_object_mut() {
                         obj.remove("mirror_subscribe");
                     }
+                }
+                if is_screenshot && !caller.is_terminal_caller() {
+                    params["_capture_protection"] = serde_json::json!(true);
                 }
                 if let Some(room) = &download_room {
                     params["_download_session"] = serde_json::json!(room);
@@ -691,6 +716,86 @@ impl KernelRuntimeState {
             .await?;
         Ok(binding)
     }
+    /// Row 2273 (WORK_RULES 12, agent parity): true when `caller` is an admitted agent acting
+    /// for this kernel's owner — a live local owner agent/job (`reach:` or active `/sudo`),
+    /// a live owner-approved local access grant, or an agent request forwarded through a verified
+    /// paired gateway of the same owner (`dispatch_on_behalf_of`).
+    ///
+    /// Unauthenticated callers, raw `RelayPeer` transport, foreign users, and revoked/unknown
+    /// grants return `false`.
+    pub(crate) fn is_admitted_owner_browser_agent(
+        &self,
+        caller: &crate::runtime::command::KernelCommand,
+    ) -> bool {
+        use crate::local::KernelConnectionClass;
+        let caller_user = crate::runtime::command::caller_user_id(&caller.caller);
+        if !self.is_gateway_owner(&caller_user) {
+            return false;
+        }
+        match caller.caller.connection_class {
+            Some(KernelConnectionClass::KernelAgent) => {
+                if let Some(reach) = self.reach_for_id(&caller.caller.caller_id) {
+                    return self.is_gateway_owner(&reach.owner_user_id);
+                }
+                if caller.caller.caller_id.starts_with("sudo:") {
+                    return self
+                        .sudo_window_bound(&caller.caller.caller_id)
+                        .is_ok_and(|turn| self.is_gateway_owner(&turn.owner_user_id));
+                }
+                false
+            }
+            Some(KernelConnectionClass::ExternalAgent) => {
+                if caller.forwarded_for_agent.is_some() {
+                    return true;
+                }
+                self.access_grant_summary(&caller.caller.caller_id)
+                    .is_some_and(|grant| self.is_gateway_owner(&grant.owner_user_id))
+            }
+            _ => false,
+        }
+    }
+
+    /// User and stable browser actor for either an authenticated owner terminal or an admitted
+    /// agent of this kernel's owner (row 2273).
+    pub(crate) fn kernel_browser_caller_context(
+        &self,
+        caller: &crate::runtime::command::KernelCommand,
+    ) -> Result<(String, String), DaemonError> {
+        use sha2::{Digest, Sha256};
+        if caller
+            .terminal_lifetime
+            .as_ref()
+            .is_some_and(|lifetime| !lifetime.is_live())
+        {
+            return Err(host_error("MD-3: terminal connection closed".into()));
+        }
+        if caller.caller.is_terminal_caller() {
+            return self.kernel_browser_terminal_actor(&caller.caller);
+        }
+        if self.slice_kernel_id().is_some() {
+            return Err(host_error(
+                "MD-3: the home kernel owns the user-domain browser".into(),
+            ));
+        }
+        if !self.is_admitted_owner_browser_agent(caller) {
+            return Err(host_error(
+                "MD-3: authenticated terminal or owner agent required".into(),
+            ));
+        }
+        let user = self.provider_account_authority_owner_user_id(
+            &crate::runtime::command::caller_user_id(&caller.caller),
+        );
+        let forwarded_key = match &caller.forwarded_for_agent {
+            Some(crate::runtime::command::ForwardedAgent::InChariox {
+                kernel, grant_id, ..
+            }) => Some((kernel.as_str(), grant_id.as_str())),
+            _ => None,
+        };
+        let bytes = serde_json::to_vec(&(&caller.caller, forwarded_key))
+            .map_err(|_| host_error("MD-3: invalid caller".into()))?;
+        Ok((user, format!("agent-client:{:x}", Sha256::digest(bytes))))
+    }
+
     pub(crate) fn kernel_browser_terminal_context(
         &self,
         caller: &crate::runtime::command::KernelCommand,
@@ -895,7 +1000,8 @@ impl KernelRuntimeState {
                 | KernelBrowserDisplayRequest::RegionInput { .. }
         )
         .then(std::time::Instant::now);
-        let (user, actor) = self.kernel_browser_terminal_context(caller)?;
+        let (user, actor) = self.kernel_browser_caller_context(caller)?;
+        let is_terminal = caller.is_terminal_caller();
         let host = &self.owned.kernel_browser_host;
         let admission =
             host.admit_terminal(&user, caller.terminal_lifetime.clone().unwrap_or_default());
@@ -915,6 +1021,9 @@ impl KernelRuntimeState {
                 focused,
             } => {
                 let mut params = serde_json::json!({"op":"display_subscribe","tab_id":tab_id,"generation":generation,"codecs":codecs,"bitrate":bitrate,"device_scale_factor":device_scale_factor});
+                if !is_terminal {
+                    params["_masked_display"] = true.into();
+                }
                 if tab_display {
                     params["tab_display"] = true.into();
                 }
@@ -995,7 +1104,11 @@ impl KernelRuntimeState {
                 serde_json::json!({"op":"display_focus","subscription_id":subscription_id,"generation":generation,"focused":focused})
             }
             KernelBrowserDisplayRequest::Capture { tab_id, generation } => {
-                serde_json::json!({"op":"screenshot","tab_id":tab_id,"generation":generation,"bound_frames":true})
+                let mut params = serde_json::json!({"op":"screenshot","tab_id":tab_id,"generation":generation,"bound_frames":true});
+                if !is_terminal {
+                    params["_capture_protection"] = true.into();
+                }
+                params
             }
             KernelBrowserDisplayRequest::CaptureRegion {
                 tab_id,
@@ -1027,10 +1140,15 @@ impl KernelRuntimeState {
                 serde_json::json!({"op":"input","_display_input":true,"tab_id":binding.tab_id,"generation":binding.generation,"document_id":binding.document_id,"binding_id":binding_id,"sequence":sequence,"input":input})
             }
             KernelBrowserDisplayRequest::Takeover { tab_id, generation } => {
+                let (kind, label) = if is_terminal {
+                    (EnvironmentActorKind::Human, "Human")
+                } else {
+                    (EnvironmentActorKind::Agent, "Agent")
+                };
                 let outcome = host
                     .request_takeover_admitted(
                         &user,
-                        EnvironmentActor::new(actor, EnvironmentActorKind::Human, "Human"),
+                        EnvironmentActor::new(actor, kind, label),
                         &tab_id,
                         generation,
                         Some(&admission),
@@ -1793,5 +1911,52 @@ mod document_tests {
                 "expected invalid site: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn row_2273_caller_context_admits_owner_agent_with_distinct_actor_and_refuses_others() {
+        use crate::local::KernelConnectionClass;
+        use crate::runtime::command::{ForwardedAgent, KernelCommand, KernelCommandSource};
+        use crate::runtime::router::CommandRouter;
+        let app =
+            crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+        let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+        let state = router.runtime_state();
+        let owner = router.local_owner_user_id();
+        let request =
+            crate::local::LocalDaemonRequest::KernelBrowser(crate::local::KernelBrowserRequest {
+                command: KernelBrowserCommand::State,
+            });
+
+        let mut agent_cmd = KernelCommand::from_local_request_with_source(
+            "agent-browser-ctx",
+            KernelCommandSource::RelayClient,
+            None,
+            None,
+            &request,
+        );
+        agent_cmd.caller.connection_class = Some(KernelConnectionClass::ExternalAgent);
+        agent_cmd.caller.user_id = Some(owner.clone());
+        agent_cmd.forwarded_for_agent = Some(ForwardedAgent::OutsideChariox);
+        let (user, actor) = state
+            .kernel_browser_caller_context(&agent_cmd)
+            .expect("admitted owner agent gets browser caller context");
+        assert!(actor.starts_with("agent-client:"), "{actor}");
+        assert_eq!(user, state.provider_account_authority_owner_user_id(&owner));
+        assert!(
+            state.kernel_browser_terminal_context(&agent_cmd).is_err(),
+            "terminal-only context must remain terminal-only"
+        );
+
+        let mut unauth = agent_cmd.clone();
+        unauth.forwarded_for_agent = None;
+        unauth.caller.caller_id = "revoked-grant".into();
+        let err = state.kernel_browser_caller_context(&unauth).unwrap_err();
+        assert!(matches!(
+            err,
+            DaemonError::UserDomainRefused {
+                reason: crate::error::UserDomainRefusalReason::NotGranted
+            }
+        ));
     }
 }

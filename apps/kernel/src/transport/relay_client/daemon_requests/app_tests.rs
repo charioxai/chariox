@@ -2692,3 +2692,265 @@ async fn a_browser_that_a_phone_signed_in_cannot_act_for_an_agent() {
         after.body
     );
 }
+
+#[tokio::test]
+async fn row_2273_owners_agent_on_another_machine_opens_room_browser_tab_and_sees_it() {
+    let root = TestRoot::new();
+    let app = crate::DaemonApp::bootstrap(root.config()).unwrap();
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+    let state = router.runtime_state();
+    let owner = router.local_owner_user_id();
+    let browser_user = state.provider_account_authority_owner_user_id(&owner);
+    state.install_kernel_browser_fixture(&browser_user, &root.0);
+    let cache = Arc::new(CommandResultCache::default());
+    let sequence = AtomicU64::new(1);
+    let receiver =
+        relay_crypto::public_key_from_private_key_base64(&router.relay_private_key()).unwrap();
+    let gateway_key = relay_crypto::generate_private_key_base64();
+    let work = root.0.join("room-work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let send = |user: &str, command_id: &str, request: serde_json::Value| {
+        let payload = serde_json::json!({
+            "command_id": command_id,
+            "on_behalf_of": {
+                "origin_kernel": "kernel-origin-b3",
+                "grant_id": "reach:run-2273",
+                "harness": "dev/agent (Chariox agent)",
+            },
+            "request": request,
+        });
+        let encrypted = relay_crypto::encrypt_payload_for_peer(
+            &gateway_key,
+            &receiver,
+            payload.to_string().as_bytes(),
+        )
+        .unwrap();
+        let identity = caller(user);
+        let router = &router;
+        let sequence = &sequence;
+        let cache = &cache;
+        async move {
+            handle_daemon_request(
+                router,
+                sequence,
+                Some(identity),
+                encrypted,
+                cache,
+                &Default::default(),
+                None,
+            )
+            .await
+        }
+    };
+
+    // 1. Agent on another machine creates a Room on this kernel.
+    let created = send(
+        &owner,
+        "cmd-create-2273",
+        serde_json::json!({
+            "CreateSession": {
+                "workspace_id": work.display().to_string(),
+                "worktree_id": work.display().to_string(),
+                "alias": "row2273-remote",
+            }
+        }),
+    )
+    .await;
+    assert!(
+        created.error.is_none(),
+        "CreateSession failed: {:?}",
+        created.error
+    );
+    let created_json: serde_json::Value = serde_json::from_slice(
+        &relay_crypto::decrypt_payload_for_private_key(
+            &gateway_key,
+            &created.encrypted_response.expect("encrypted CreateSession"),
+        )
+        .unwrap()
+        .plaintext,
+    )
+    .unwrap();
+    let session_id = created_json["SessionCreated"]["session_id"]
+        .as_str()
+        .or_else(|| created_json["SessionCreated"]["session"]["id"].as_str())
+        .expect("session id")
+        .to_string();
+
+    // 2. Same owner's agent opens an empty tab (about:blank) in that Room's Browser.
+    let opened = send(
+        &owner,
+        "cmd-open-blank-2273",
+        serde_json::json!({
+            "KernelBrowser": {
+                "command": {
+                    "op": "room",
+                    "session_id": session_id,
+                    "command": { "op": "open", "url": "about:blank" }
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        opened.error.is_none(),
+        "row 2273: opening an empty tab in the Room Browser must succeed for the owner's agent: {:?}",
+        opened.error
+    );
+
+    // 3. Same owner's agent can also read a screenshot in Room Browser scope.
+    let shot = send(
+        &owner,
+        "cmd-shot-2273",
+        serde_json::json!({
+            "KernelBrowser": {
+                "command": {
+                    "op": "room",
+                    "session_id": session_id,
+                    "command": { "op": "screenshot", "tab_id": "host-tab-fixture", "generation": 1 }
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        shot.error.is_none(),
+        "row 2273: Room Browser screenshot must succeed for the owner's agent: {:?}",
+        shot.error
+    );
+
+    // 3b. Same owner's agent can subscribe to the moving Browser display and pull inline frames.
+    let sub = send(
+        &owner,
+        "cmd-dsub-2273",
+        serde_json::json!({
+            "KernelBrowser": {
+                "command": {
+                    "op": "room",
+                    "session_id": session_id,
+                    "command": {
+                        "op": "display_subscribe",
+                        "tab_id": "host-tab-fixture",
+                        "generation": 1,
+                        "codecs": ["png"],
+                        "bitrate": 2_000_000,
+                        "device_scale_factor": 1
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        sub.error.is_none(),
+        "row 2273: Room Browser display_subscribe must succeed for owner's agent: {:?}",
+        sub.error
+    );
+    let next = send(
+        &owner,
+        "cmd-dnext-2273",
+        serde_json::json!({
+            "KernelBrowser": {
+                "command": {
+                    "op": "room",
+                    "session_id": session_id,
+                    "command": {
+                        "op": "display_next",
+                        "subscription_id": "host-display-fixture",
+                        "generation": 1,
+                        "after_sequence": 0
+                    }
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        next.error.is_none(),
+        "row 2273: Room Browser display_next must succeed for owner's agent: {:?}",
+        next.error
+    );
+    assert!(
+        next.display_event.is_none(),
+        "row 2273: on_behalf_of display_next must deliver frames inline, never via display_event"
+    );
+    let next_json: serde_json::Value = serde_json::from_slice(
+        &relay_crypto::decrypt_payload_for_private_key(
+            &gateway_key,
+            &next.encrypted_response.expect("encrypted DisplayNext"),
+        )
+        .unwrap()
+        .plaintext,
+    )
+    .unwrap();
+    assert_eq!(
+        next_json["KernelBrowser"]["result"]["display_frame"]["sequence"],
+        1
+    );
+
+    // 4. Direct PasteSecret stays terminal-only with a clear reason.
+    let paste = send(
+        &owner,
+        "cmd-paste-2273",
+        serde_json::json!({
+            "KernelBrowser": {
+                "command": {
+                    "op": "paste_secret",
+                    "credential_id": "cred-1",
+                    "tab_id": "host-tab-fixture",
+                    "generation": 1
+                }
+            }
+        }),
+    )
+    .await;
+    let paste_err = paste.error.expect("PasteSecret must stay terminal-only");
+    assert_eq!(paste_err.code, "unauthorized");
+    assert!(
+        paste_err
+            .message
+            .contains("authenticated terminal required"),
+        "{paste_err:?}"
+    );
+
+    // 5. A foreign user stays refused.
+    let foreign = send(
+        "bob",
+        "cmd-foreign-2273",
+        serde_json::json!({
+            "KernelBrowser": {
+                "command": { "op": "state" }
+            }
+        }),
+    )
+    .await;
+    assert!(foreign.error.is_some(), "foreign user must be refused");
+
+    // 6. relay_request_kind names KernelBrowser requests clearly instead of "other".
+    assert_eq!(
+        relay_request_kind(&LocalDaemonRequest::KernelBrowser(
+            crate::local::KernelBrowserRequest {
+                command: crate::local::KernelBrowserCommand::Open {
+                    url: "about:blank".into(),
+                    mirror_subscribe: None,
+                },
+            }
+        )),
+        "kernel_browser"
+    );
+    assert_eq!(
+        relay_request_kind(&LocalDaemonRequest::KernelBrowser(
+            crate::local::KernelBrowserRequest {
+                command: crate::local::KernelBrowserCommand::Room {
+                    session_id: "s".into(),
+                    command: Box::new(crate::local::KernelBrowserCommand::Screenshot {
+                        tab_id: "t".into(),
+                        generation: 1,
+                    }),
+                },
+            }
+        )),
+        "screenshot.capture"
+    );
+}

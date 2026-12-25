@@ -88,3 +88,61 @@ test('Row 1449: NativeRegionProtection fences concurrent refresh() monotonically
   source.retire();
   assert.equal(source.beforeAt, -Infinity, 'retire() must reset fencedAt to -Infinity');
 });
+
+test('Row 2273: displayCredit forces protected masking and bypasses unmasked compositor when stream.masked is true', async () => {
+  const { displayCredit } = await import('./kernel-browser-display-credit.mjs');
+  const { DisplayStream } = await import('./kernel-browser-display.mjs');
+  const { encodePng } = await import('./kernel-browser-pixels.mjs');
+  const screenshotCalls = [];
+  let compositorLookups = 0;
+  const pixels = Buffer.alloc(64 * 64 * 4, 200);
+  const fullPng = encodePng(64, 64, pixels);
+  const thumbPng = encodePng(8, 8, Buffer.alloc(8 * 8 * 4, 200));
+  const tab = { tab_id: 'tab-1', target_id: 'target-1', document_id: 'doc-1', input_epoch: 0 };
+  const stream = new DisplayStream(
+    { subscription_id: 'sub-1', tab_id: 'tab-1', device_scale_factor: 1, bitrate: 2_000_000, codec: 'png', css_width: 64, css_height: 64 },
+    { now: () => 0, wait: async () => {}, encoder: { close: async () => {} } }
+  );
+  stream.masked = true;
+  const host = {
+    generation: 1,
+    protection: { display_masked: false, unknown: false, targets: [{ kind: 'browser' }], values: [] },
+    inputEpochs: new Map(),
+    inputChangedAt: new Map(),
+    scrolling: new Map(),
+    compositors: new Map(),
+    browser: {
+      fillTargets: new Map(),
+      resolvePageTarget: async () => ({
+        connection: {
+          send: async (method) => method === 'Page.getFrameTree'
+            ? { frameTree: { frame: { loaderId: 'doc-1' } } }
+            : { cssVisualViewport: { pageX: 0, pageY: 0 }, visualViewport: { scale: 1 } },
+        },
+        sessionId: 'sess-1',
+      }),
+    },
+    timing: () => {},
+    pageSize: () => ({ width: 64, height: 64 }),
+    displayTarget: async () => tab,
+    compositorFor: async () => { compositorLookups++; return { native: true, attested: true, sample: () => null }; },
+    displayScreenshot: async (_tab, clip, display, forceMask) => {
+      screenshotCalls.push({ clip, display, forceMask });
+      return {
+        generation: 1,
+        tab_id: 'tab-1',
+        document_id: 'doc-1',
+        data_base64: clip ? thumbPng : fullPng,
+      };
+    },
+  };
+  try {
+    const res = await displayCredit(host, stream, { generation: 1, after_sequence: 0 }, new AbortController().signal);
+    assert.equal(res.frame_sent, true);
+    assert.equal(compositorLookups, 0, 'masked agent display stream must bypass unmasked native compositor when Vault targets exist');
+    assert.ok(screenshotCalls.length >= 1, 'must capture through displayScreenshot');
+    assert.ok(screenshotCalls.every(c => c.forceMask === true), 'every capture for a masked agent display stream must pass forceMask=true');
+  } finally {
+    await stream.close();
+  }
+});

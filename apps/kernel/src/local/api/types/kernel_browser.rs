@@ -344,6 +344,61 @@ pub enum KernelBrowserCommand {
     },
 }
 
+impl KernelBrowserCommand {
+    /// Row 2273 (WORK_RULES 12, agent parity): Browser operations an admitted agent of this
+    /// kernel's owner may run on any of the owner's machines, matching what the owner may do and
+    /// see in the Browser. Direct payment-unaware `PasteSecret` and desktop `Computer` leases
+    /// stay on their dedicated terminal/MCP paths.
+    pub(crate) fn open_to_owner_agent(&self) -> bool {
+        match self {
+            Self::Room { command, .. } => command.open_to_owner_agent(),
+            Self::PasteSecret { .. }
+            | Self::GrantLeasedComputer { .. }
+            | Self::RevokeLeasedComputer { .. }
+            | Self::Computer { .. } => false,
+            Self::DownloadsWait { .. }
+            | Self::RevealDownload { .. }
+            | Self::Restart
+            | Self::SignedInSites
+            | Self::SignOutSite { .. }
+            | Self::StateWait { .. }
+            | Self::MirrorSubscribe { .. }
+            | Self::MirrorNext { .. }
+            | Self::MirrorClose { .. }
+            | Self::MirrorInput { .. }
+            | Self::DisplayCapture { .. }
+            | Self::DisplayTakeover { .. }
+            | Self::DisplayRelease { .. }
+            | Self::DisplayActors
+            | Self::DisplaySubscribe { .. }
+            | Self::DisplayNext { .. }
+            | Self::DisplaySuspend { .. }
+            | Self::DisplayResume { .. }
+            | Self::DisplayPark { .. }
+            | Self::DisplayFilm { .. }
+            | Self::DisplayFocus { .. }
+            | Self::DisplayAck { .. }
+            | Self::DisplayInput { .. }
+            | Self::Start
+            | Self::State
+            | Self::Stop
+            | Self::Open { .. }
+            | Self::Close { .. }
+            | Self::Resize { .. }
+            | Self::Navigate { .. }
+            | Self::ShowTab { .. }
+            | Self::Mute { .. }
+            | Self::Snapshot { .. }
+            | Self::PointerCursor { .. }
+            | Self::CancelDownload { .. }
+            | Self::Input { .. }
+            | Self::Dialog { .. }
+            | Self::Screenshot { .. }
+            | Self::Unsubscribe { .. } => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KernelBrowserOwnerScope {

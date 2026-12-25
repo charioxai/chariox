@@ -45,7 +45,11 @@ impl KernelRuntimeState {
         let LocalDaemonRequest::KernelBrowser(request) = request else {
             return Ok(None);
         };
-        let (user, _) = self.kernel_browser_terminal_context(caller)?;
+        let (user, _) = if request.command.open_to_owner_agent() {
+            self.kernel_browser_caller_context(caller)?
+        } else {
+            self.kernel_browser_terminal_context(caller)?
+        };
         if matches!(
             request.command,
             KernelBrowserCommand::Stop
@@ -68,7 +72,11 @@ impl KernelRuntimeState {
         let LocalDaemonRequest::KernelBrowser(request) = request else {
             return Ok(());
         };
-        let (user, _) = self.kernel_browser_terminal_context(caller)?;
+        let (user, _) = if request.command.open_to_owner_agent() {
+            self.kernel_browser_caller_context(caller)?
+        } else {
+            self.kernel_browser_terminal_context(caller)?
+        };
         if matches!(
             request.command,
             KernelBrowserCommand::Stop
@@ -87,7 +95,11 @@ impl KernelRuntimeState {
             ));
         }
         // The caller may have disconnected while waiting for secret input to finish.
-        self.kernel_browser_terminal_context(caller)?;
+        if request.command.open_to_owner_agent() {
+            self.kernel_browser_caller_context(caller)?;
+        } else {
+            self.kernel_browser_terminal_context(caller)?;
+        }
         Ok(())
     }
     #[cfg(test)]
@@ -138,6 +150,8 @@ while IFS= read -r request; do
   *'"op":"state"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":[{"tab_id":"host-tab-fixture","document_id":"document"}]}}\n' "$id" ;;
   *'"op":"open"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"host-tab-new","tabs":[{"tab_id":"host-tab-fixture","document_id":"document"},{"tab_id":"host-tab-new","document_id":"new-document"}]}}\n' "$id" ;;
   *'"op":"snapshot"'*) printf '{"id":%s,"ok":true,"result":{"snapshot":{"browser_generation":1,"target_id":"target","document_id":"document","snapshot_revision":1,"accessibility_nodes":[],"dom_nodes":[{"node_ref":"backend:1","parent_ref":null,"document_index":0,"node_type":3,"node_name":"#text","text":"MD5-sensitive-fixture","attributes":{},"bounds":null}]}}}\n' "$id" ;;
+  *'"op":"display_subscribe"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"subscription_id":"host-display-fixture","codec":"png","bitrate":2000000,"device_scale_factor":1,"css_width":1280,"css_height":800}}\n' "$id" ;;
+  *'"display_subscription_id"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"frame_sent":true,"display_frame":{"subscription_id":"host-display-fixture","sequence":1,"kind":"png","data_base64":"cGl4ZWxzLWZpeHR1cmU="}}}\n' "$id" ;;
   *'"op":"screenshot"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"host-tab-fixture","document_id":"document","mime_type":"image/png","data_base64":"%s","width":2560,"height":1600}}\n' "$id" "$(cat "$1/screenshot.b64" 2>/dev/null || echo cGl4ZWxzLWZpeHR1cmU=)" ;;
   *'"op":"wait"'*) if test -e "$1/matched"; then m=true; else m=false; fi; printf '{"id":%s,"ok":true,"result":{"generation":1,"matched":%s,"waited_ms":0,"tabs":[{"tab_id":"host-tab-fixture","document_id":"document"}]}}\n' "$id" "$m" ;;
   *'"op":"save"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"host-tab-fixture","document_id":"document","path":"images/logo.png","bytes":4,"mime_type":"image/png","sha256":"00"}}\n' "$id" ;;

@@ -2031,7 +2031,7 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
             }
             if let Ok(context) = router
                 .runtime_state()
-                .kernel_browser_terminal_context(&command)
+                .kernel_browser_caller_context(&command)
             {
                 let lease = router
                     .runtime_state()

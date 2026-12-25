@@ -61,9 +61,14 @@ impl KernelRuntimeState {
         if !crate::runtime::kernel_browser_features::mirror_enabled() {
             return Err(host_error("MP-08: DOM mirroring disabled".into()));
         }
-        let (user, actor) = self.kernel_browser_terminal_context(caller)?;
+        let (user, actor) = self.kernel_browser_caller_context(caller)?;
         let input = matches!(command, KernelBrowserCommand::MirrorInput { .. });
-        let mut params = mirror_host_params(command, &actor, &caller.command_id)?;
+        let mut params = mirror_host_params(
+            command,
+            &actor,
+            &caller.command_id,
+            caller.is_terminal_caller(),
+        )?;
         if let Some(room) = download_room {
             params["_download_session"] = json!(room);
         }
@@ -84,6 +89,7 @@ fn mirror_host_params(
     command: KernelBrowserCommand,
     actor: &str,
     command_id: &str,
+    owner_audience: bool,
 ) -> Result<Value, DaemonError> {
     let subscribe = matches!(command, KernelBrowserCommand::MirrorSubscribe { .. });
     let next = matches!(command, KernelBrowserCommand::MirrorNext { .. });
@@ -118,11 +124,11 @@ fn mirror_host_params(
         _ => return Err(host_error("MP-11: mirror command required".into())),
     };
     params["observed_by"] = json!(actor);
-    if subscribe {
+    if subscribe && owner_audience {
         // VAUDIT S3 / AU-03: a user-domain browser belongs to its user, so an
         // authenticated terminal of that user is its owner and sees Vault
         // fills and captures unmasked, as on the desktop's owner feed. Only
-        // the kernel names the audience; model observations stay masked.
+        // the kernel names the audience; agent and model observations stay masked.
         params["audience"] = json!(RoomDisplayAudience::Owner);
     }
     if next {
@@ -176,14 +182,20 @@ mod tests {
             json!({"op":"mirror_subscribe","tab_id":"t","generation":1,"device_scale_factor":1,"wire":2}),
         )
         .unwrap();
-        let params = mirror_host_params(subscribe, "terminal:owner", "c1").unwrap();
+        let params = mirror_host_params(subscribe.clone(), "terminal:owner", "c1", true).unwrap();
         assert_eq!(params["audience"], "owner");
         assert_eq!(params["observed_by"], "terminal:owner");
+        let agent_params =
+            mirror_host_params(subscribe, "agent-client:owner", "c1-agent", false).unwrap();
+        assert!(
+            agent_params.get("audience").is_none(),
+            "an agent mirror subscription must stay masked"
+        );
         let next: KernelBrowserCommand = serde_json::from_value(
             json!({"op":"mirror_next","subscription_id":"s","generation":1,"after_sequence":0}),
         )
         .unwrap();
-        assert!(mirror_host_params(next, "terminal:owner", "c2")
+        assert!(mirror_host_params(next, "terminal:owner", "c2", true)
             .unwrap()
             .get("audience")
             .is_none());

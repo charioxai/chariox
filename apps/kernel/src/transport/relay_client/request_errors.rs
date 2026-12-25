@@ -299,10 +299,24 @@ pub(super) fn relay_request_kind(request: &LocalDaemonRequest) -> &'static str {
         LocalDaemonRequest::KernelBrowser(KernelBrowserRequest {
             command:
                 KernelBrowserCommand::Screenshot { .. }
+                | KernelBrowserCommand::DisplayCapture { .. }
+                | KernelBrowserCommand::DisplayNext { .. }
                 | KernelBrowserCommand::Computer {
                     command: KernelComputerCommand::Screenshot { .. },
                 },
         }) => "screenshot.capture",
+        LocalDaemonRequest::KernelBrowser(KernelBrowserRequest {
+            command: KernelBrowserCommand::Room { command, .. },
+        }) if matches!(
+            command.as_ref(),
+            KernelBrowserCommand::Screenshot { .. }
+                | KernelBrowserCommand::DisplayCapture { .. }
+                | KernelBrowserCommand::DisplayNext { .. }
+        ) =>
+        {
+            "screenshot.capture"
+        }
+        LocalDaemonRequest::KernelBrowser(_) => "kernel_browser",
         LocalDaemonRequest::SubmitRoomEnvironmentAction(_) => "environment.action.submit",
         LocalDaemonRequest::SubmitRoomEnvironmentBrowserAction(_) => {
             "environment.browser_action.submit"

@@ -65,7 +65,7 @@ impl KernelRuntimeState {
                 "MP-08: state wait exceeds {MAX_WAIT_MS} ms"
             )));
         }
-        let (user, actor) = self.kernel_browser_terminal_context(caller)?;
+        let (user, actor) = self.kernel_browser_caller_context(caller)?;
         let known = parse(after);
         let deadline = Instant::now() + Duration::from_millis(wait_ms.into());
         let mut signal = known.as_ref().map(|known| known.signal);
