@@ -50,6 +50,7 @@ import { renderCenterInteractionCard } from "./center-interaction-card.js"
 import { NoticeRow } from "./notice-row.js"
 import { openInboxTarget } from "./open-inbox-target.js"
 import { OriginBadge, originIconName } from "./origin-badge.js"
+import { MachineName } from "../machine-name.js"
 import { SourcesPane, type SourcesView } from "./sources-pane.js"
 import { useHeadStyle, warmHeadStyle } from "../head-style.js"
 
@@ -726,7 +727,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
             aria-expanded={openFilter === "machine"}
             onClick={() => setOpenFilter(current => current === "machine" ? null : "machine")}
           >
-            <span className="center-filter-menu-label">{selectedMachineLabel}</span>
+            <MachineName name={selectedMachineLabel} className="center-filter-menu-label" />
             <Icon name="chevron" className="center-filter-chevron" />
           </button>
           <button
@@ -769,7 +770,7 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
                     data-machine-filter={machine.id}
                     onClick={() => { setMachineFilter(machine.id); setOpenFilter(null); machineTriggerRef.current?.focus() }}
                   >
-                    <span>{machineDisplayName(machine)}</span>
+                    <MachineName name={machineDisplayName(machine)} />
                   </button>
                 )
               })}
