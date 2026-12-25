@@ -812,6 +812,63 @@ for (const device_scale_factor of [1, 2]) test(`MP-10: the still of a closed roo
   assert.equal(await evaluate("window.clicked === 1"), true, "a click on the still reaches the closed content");
 }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
 
+// Row 1944 / Row 1449 (oracle.com): a translucent page overlay (e.g. cookie backdrop) above a closed shadow root
+// is already baked into the screenshot still; withoutLayers must remove it so the viewer does not dim the still twice,
+// and a viewport-anchored 0x0 closed host must reset margin/transform so the ink tile stays aligned with the host box.
+const dimmedClosedFixture = '<style>body{margin:0;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<div id="h" style="position:fixed;margin-top:20px;transform:translateY(12px);z-index:5"></div>'
+  + '<div id="scrim" style="position:fixed;inset:0;background:rgb(0,0,0);opacity:0.4;z-index:10"></div>'
+  + '<script>document.querySelector("#h").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:fixed;left:100px;top:200px;width:240px;height:120px;border-radius:16px;background:rgb(255,255,255)"></div>\'</script>';
+test("Row 1944: closed-shadow still under a translucent overlay strips the overlay once and resets viewport-host offsets", () => mirrored(dimmedClosedFixture, async ({ subscribe }) => {
+  const { next } = await subscribe({ device_scale_factor: 1 });
+  let closed = null, still = null;
+  for (let i = 0; i < 8 && !still; i++) {
+    const packet = await next(1100);
+    closed ??= [...packet.nodes ?? [], ...packet.ops.flatMap(op => op.op === "children" ? op.nodes : [])].find(n => n[4]?.reason === "closed_shadow");
+    still = packet.tiles[0] ?? null;
+  }
+  assert(closed, "the closed host is an opaque region");
+  assert(still, "the closed content still reaches the viewer");
+  const style = closed[3]?.style ?? "";
+  assert.match(style, /margin:0!important;padding:0!important;border:0!important;transform:none!important;translate:none!important;scale:none!important;rotate:none!important;position:fixed!important;inset:0 auto auto 0!important$/, "viewport-anchored host clears author offsets before pinning to origin");
+  const pixels = decodePng(still.data_base64, 1);
+  const mid = (Math.floor(pixels.height / 2) * pixels.width + Math.floor(pixels.width / 2)) * 4;
+  const rgb = [...pixels.pixels.subarray(mid, mid + 3)];
+  assert(rgb.every(v => v >= 245), `expected un-dimmed white (~255) after stripping 0.4 scrim, got ${JSON.stringify(rgb)}`);
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+const aboveScrimClosedFixture = '<style>body{margin:0;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<div id="scrim" style="position:fixed;inset:0;background:rgb(0,0,0);opacity:0.4;z-index:10"></div>'
+  + '<div id="h" style="position:fixed;z-index:20"></div>'
+  + '<script>document.querySelector("#h").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:fixed;left:100px;top:200px;width:240px;height:120px;background:rgb(150,150,150)"></div>\'</script>';
+test("Row 1944: closed-shadow still above a translucent overlay is not stripped", () => mirrored(aboveScrimClosedFixture, async ({ subscribe }) => {
+  const { next } = await subscribe({ device_scale_factor: 1 });
+  let still = null;
+  for (let i = 0; i < 8 && !still; i++) still = (await next(1100)).tiles[0] ?? null;
+  assert(still, "the closed content still reaches the viewer");
+  const pixels = decodePng(still.data_base64, 1);
+  const mid = (Math.floor(pixels.height / 2) * pixels.width + Math.floor(pixels.width / 2)) * 4;
+  const rgb = [...pixels.pixels.subarray(mid, mid + 3)];
+  assert(rgb.every(v => Math.abs(v - 150) <= 3), `expected untouched gray (~150) above scrim, got ${JSON.stringify(rgb)}`);
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+// Row 1944 (ibm.com): a region hosted inside an open shadow root under a light-DOM translucent backdrop
+// must also see the outer-document backdrop so screenshot stills are not dimmed twice.
+const shadowHostDimmedFixture = '<style>body{margin:0;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<div id="outer" style="position:relative;z-index:1"></div>'
+  + '<div id="scrim" style="position:fixed;inset:0;background:rgb(0,0,0);opacity:0.4;z-index:10"></div>'
+  + '<script>const o=document.querySelector("#outer").attachShadow({mode:"open"});o.innerHTML=\'<div id="inner" style="position:fixed;left:100px;top:200px;width:240px;height:120px"></div>\';o.querySelector("#inner").attachShadow({mode:"closed"}).innerHTML=\'<div style="width:240px;height:120px;background:rgb(255,255,255)"></div>\'</script>';
+test("Row 1944: shadow-hosted closed-shadow still strips a light-DOM translucent backdrop above its shadow host", () => mirrored(shadowHostDimmedFixture, async ({ subscribe }) => {
+  const { next } = await subscribe({ device_scale_factor: 1 });
+  let still = null;
+  for (let i = 0; i < 8 && !still; i++) still = (await next(1100)).tiles[0] ?? null;
+  assert(still, "shadow-hosted closed content still reaches the viewer");
+  const pixels = decodePng(still.data_base64, 1);
+  const mid = (Math.floor(pixels.height / 2) * pixels.width + Math.floor(pixels.width / 2)) * 4;
+  const rgb = [...pixels.pixels.subarray(mid, mid + 3)];
+  assert(rgb.every(v => v >= 245), `expected un-dimmed white (~255) under outer-document 0.4 scrim, got ${JSON.stringify(rgb)}`);
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
 // Row 1449 (datadoghq.com): cropped Page.captureScreenshot stills must offset viewport boxes by scrollX/scrollY so
 // both fixed closed-shadow overlays and scrolled-into-view opaque tiles capture their real pixels instead of blank/wrong areas.
 const scrolledClosedFixture = '<style>html,body{margin:0;width:2400px;height:3600px;background:rgb(16,32,48)}</style><div style="height:2400px"></div><div id="flow" style="position:absolute;left:280px;top:1380px;width:200px;height:100px"></div><div id="h" style="position:fixed;z-index:9"></div><script>document.querySelector("#h").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:fixed;left:100px;top:400px;width:300px;height:120px;background:rgb(255,0,0)"><b style="display:block;width:40px;height:20px;background:rgb(0,0,255)"></b></div>\';document.querySelector("#flow").attachShadow({mode:"closed"}).innerHTML=\'<div style="width:200px;height:100px;background:rgb(17,170,68)"></div>\';</script>';

@@ -1717,7 +1717,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       const waapi = waapiByNode.get(node);
       if (waapi) attrs.style = `${attrs.style ? `${attrs.style.replace(/;+$/, '')};` : ''}${waapi}`;
-      if (viewportHost(node)) attrs.style = `${attrs.style ? `${attrs.style};` : ''}position:fixed!important;inset:0 auto auto 0!important`;
+      if (viewportHost(node)) attrs.style = `${attrs.style ? `${attrs.style};` : ''}margin:0!important;padding:0!important;border:0!important;transform:none!important;translate:none!important;scale:none!important;rotate:none!important;position:fixed!important;inset:0 auto auto 0!important`;
       if (node.hasAttribute('contenteditable')) attrs.contenteditable = ['true', 'false', 'plaintext-only'].includes(node.contentEditable) ? node.contentEditable : (node.isContentEditable ? 'true' : 'false');
       return attrs;
     };
@@ -2904,7 +2904,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (fullscreenOccluded(node)) continue;
         const own = topBox(node), ink = closedInk(node, own), [x, y, width, height] = ink ?? own;
         const posterOnly = node.namespaceURI === HTML && node.localName === 'video' && node.readyState < 2 && !node.controls && Boolean(posterKey(node));
-        if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) { const cause = distorted(node), video = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video'; out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(video ? { video: true } : {}) }); }
+        if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) { const cause = distorted(node), video = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video', layers = (!cause || cause === 'canvas') && !posterOnly && !video && (node.namespaceURI === HTML && node.localName === 'canvas' || closedHosts.has(node) || foreign.has(id)) ? layersOver(node) : []; out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(video ? { video: true } : {}), ...(layers.length ? { layers } : {}) }); }
       }
       return out;
     };
@@ -3329,11 +3329,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // predicts (side x 0.9 x sqrt(budget / bytes), drawn again from the full-size pixels), again until it fits. Halving left a
     // video frame that missed the budget by 1% at a quarter of its density (subvysion, T3).
     const drawnCanvases = new WeakSet();
-    // The plain see-through layers a page lays over the whole of a video (a dark one under a title, anthropic.com; the one behind a
-    // cookie window, cnn.com), lowest first, as [red, green, blue, alpha]. A still taken from the screen already holds them, and the
-    // viewer's own copy draws them again. Only what is certain counts: one even colour over all of the video that shows.
+    // The plain see-through layers a page lays over the whole of a screenshot-backed region (a dark one under a title,
+    // anthropic.com; the one behind a cookie window, cnn.com / oracle.com), lowest first, as [red, green, blue, alpha]. A still
+    // taken from the screen already holds them, and the viewer's own copy draws them again. Only what is certain counts: one even
+    // colour over all of the region that shows.
     const layersOver = node => {
-      const own = clipAncestors(node, box(node)), left = Math.max(0, own[0]), top = Math.max(0, own[1]), right = Math.min(innerWidth, own[0] + own[2]), bottom = Math.min(innerHeight, own[1] + own[3]);
+      const view = node.ownerDocument?.defaultView ?? window, area = closedInk(node, hostBox(node)) ?? box(node);
+      const own = clipAncestors(node, area), left = Math.max(0, own[0]), top = Math.max(0, own[1]), right = Math.min(view.innerWidth, own[0] + own[2]), bottom = Math.min(view.innerHeight, own[1] + own[3]);
       if (!(right - left > 2 && bottom - top > 2)) return [];
       const styleAt = at => (at.ownerDocument?.defaultView ?? window).getComputedStyle(at), level = style => style.position === 'static' ? 0 : Number(style.zIndex) || 0;
       const layer = at => {
@@ -3342,31 +3344,56 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const colour = /^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/.exec(style.backgroundColor), wide = colour ? null : /^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)$/.exec(style.backgroundColor);
         const parts = colour?.slice(1, 4).map(Number) ?? wide?.slice(1, 4).map(v => v * 255);
         let alpha = Number((colour ?? wide)?.[4] ?? 1);
-        // What the layer shares with the video is not its own: a region faded by an ancestor is told by distorted().
-        for (let up = at; up?.nodeType === 1 && !up.contains(node); up = up.parentElement) {
+        // What the layer shares with the region is not its own: a region faded by an ancestor is told by distorted().
+        for (let up = at; up?.nodeType === 1 && !inSubtree(up, node); up = up.parentElement) {
           const outer = styleAt(up);
           if (outer.filter !== 'none' || outer.mixBlendMode !== 'normal' || outer.clipPath !== 'none' || outer.maskImage && outer.maskImage !== 'none' || linear(outer.transform)) return null;
           alpha *= Number(outer.opacity);
         }
         return parts && alpha > 0.004 && alpha < 0.9 ? [...parts, alpha] : null;
       };
-      // Layers that take no pointer are not in a hit test: a positioned box that comes after the video and is not below it.
+      // Layers that take no pointer are not in a hit test: a positioned box that comes after the region (or its shadow host) and is not below it.
       const found = [];
-      for (let at = node, depth = 0, base = 0; at?.nodeType === 1 && depth < 8; depth++, at = at.parentElement) {
-        // The video stands at its own level until a box above it orders its content by itself.
-        const own = styleAt(at);
-        if (at === node || own.position !== 'static' && own.zIndex !== 'auto' || own.position === 'fixed' || own.position === 'sticky' || Number(own.opacity) < 1 || own.transform !== 'none' || own.isolation === 'isolate') base = level(own);
-        for (let next = at.nextElementSibling, n = 0; next && n < 32; n++, next = next.nextElementSibling) {
-          const style = styleAt(next);
-          if (style.position !== 'static' && style.pointerEvents === 'none' && level(style) >= base) found.push(next);
+      const closedStack = root => {
+        let topZ = 0, seen = 0;
+        for (const el of root.querySelectorAll('*')) {
+          if (++seen > 4096) break;
+          const r = el.getBoundingClientRect();
+          if (!(r.width > 0 && r.height > 0) || invisible(el)) continue;
+          const z = level(styleAt(el));
+          if (z > topZ) topZ = z;
         }
+        return topZ;
+      };
+      // Walk the region's own root and any enclosing shadow host roots so a light-DOM backdrop above a
+      // shadow-hosted video/canvas/closed-shadow region is detected too.
+      for (let cur = node, rootDepth = 0; cur?.nodeType === 1 && rootDepth < 8; rootDepth++) {
+        for (let at = cur, depth = 0, base = 0; at?.nodeType === 1 && depth < 8; depth++, at = at.parentElement) {
+          // The region stands at its own level until a box above it orders its content by itself.
+          const own = styleAt(at), stacked = own.position !== 'static' && own.zIndex !== 'auto' || own.position === 'fixed' || own.position === 'sticky' || Number(own.opacity) < 1 || own.transform !== 'none' || own.isolation === 'isolate';
+          if (at === cur || stacked) base = level(own);
+          if (at === node && !stacked && closedRoots.has(node)) base = Math.max(base, closedStack(closedRoots.get(node)));
+          for (let next = at.nextElementSibling, n = 0; next && n < 32; n++, next = next.nextElementSibling) {
+            const style = styleAt(next);
+            if (style.position !== 'static' && style.pointerEvents === 'none' && level(style) >= base && !found.includes(next)) found.push(next);
+          }
+        }
+        // The others stand above the region (or its enclosing shadow host) in hit tests at its middle and near its corners.
+        // For a closed shadow host whose painted bounding box can include transparent corners around a rounded
+        // card or disjoint children, a corner miss still constrains overlays to those present at that corner as
+        // long as at least one sample hits the host.
+        const root = cur.getRootNode();
+        if (typeof root?.elementsFromPoint === 'function') {
+          let anyHit = false;
+          const over = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95]].map(([x, y]) => {
+            const hits = root.elementsFromPoint(left + (right - left) * x, top + (bottom - top) * y), at = hits.indexOf(cur);
+            if (at >= 0) { anyHit = true; return hits.slice(0, at); }
+            return cur === node && closedRoots.has(node) ? hits : [];
+          });
+          if (anyHit) for (const at of over[0].reverse()) if (!found.includes(at) && over.every(hits => hits.includes(at))) found.push(at);
+        }
+        cur = root?.nodeType === 11 ? root.host : null;
       }
-      // The others stand above the video in the hit tests at its middle and near its corners.
-      const over = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95]].map(([x, y]) => {
-        const hits = node.getRootNode().elementsFromPoint(left + (right - left) * x, top + (bottom - top) * y), at = hits.indexOf(node);
-        return at < 0 ? [] : hits.slice(0, at);
-      });
-      for (const at of over[0].reverse()) if (!found.includes(at) && over.every(hits => hits.includes(at))) found.push(at);
       return found.map(layer).filter(Boolean);
     };
     const elementPixels = async (id, scale, budget) => {
