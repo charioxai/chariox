@@ -126,29 +126,6 @@ pub(super) enum CatalogRead {
     Revalidating,
 }
 
-// Both ordinary full reads and rare revision checks use the same scoped loader.
-// A revision check reconciles stale provider metadata before comparing hashes;
-// the client keeps its stored catalog visible while that work runs.
-pub(super) async fn load_catalog(
-    provider_catalog_projection: &ProviderCatalogProjectionStore,
-    config_projection: &DaemonConfigProjectionStore,
-    account_profiles: &crate::account_profile::ProviderAccountProfileRegistry,
-    owner_user_id: &str,
-    request: crate::local::GetProviderCatalogRequest,
-    allow_stale: bool,
-) -> Result<crate::provider::OpenCodeProviderCatalog, DaemonError> {
-    load_catalog_with_freshness(
-        provider_catalog_projection,
-        config_projection,
-        account_profiles,
-        owner_user_id,
-        request,
-        allow_stale,
-    )
-    .await
-    .map(|(catalog, _)| catalog)
-}
-
 pub(super) async fn load_catalog_with_freshness(
     provider_catalog_projection: &ProviderCatalogProjectionStore,
     config_projection: &DaemonConfigProjectionStore,

@@ -10,6 +10,12 @@ use crate::runtime::projection::{DaemonConfigProjectionStore, ProviderCatalogPro
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+struct SnapshotRead<'a> {
+    mode: CatalogReadMode,
+    allow_stale: bool,
+    known: Option<&'a ClientCatalogRevisions>,
+}
+
 pub(super) async fn catalog_revisions(
     providers: &ProviderCatalogProjectionStore,
     config: &DaemonConfigProjectionStore,
@@ -23,9 +29,11 @@ pub(super) async fn catalog_revisions(
         accounts,
         owner,
         request,
-        CatalogReadMode::Silent,
-        false,
-        None,
+        SnapshotRead {
+            mode: CatalogReadMode::Silent,
+            allow_stale: false,
+            known: None,
+        },
     )
     .await?;
     Ok(LocalDaemonResponse::ClientCatalogRevisions {
@@ -47,9 +55,11 @@ pub(super) async fn catalog_snapshot(
         accounts,
         owner,
         request.scope,
-        CatalogReadMode::Passive,
-        true,
-        known.as_ref(),
+        SnapshotRead {
+            mode: CatalogReadMode::Passive,
+            allow_stale: true,
+            known: known.as_ref(),
+        },
     )
     .await?;
     // Unlocking, reconnecting, or reloading a page must never wake machine
@@ -77,9 +87,7 @@ async fn load(
     accounts: &crate::account_profile::ProviderAccountProfileRegistry,
     owner: &str,
     request: GetProviderCatalogRequest,
-    mode: CatalogReadMode,
-    allow_stale: bool,
-    known: Option<&ClientCatalogRevisions>,
+    read: SnapshotRead<'_>,
 ) -> Result<ClientCatalogSnapshot, DaemonError> {
     let owner =
         crate::account_profile::provider_account_authority_owner_user_id(&config.snapshot(), owner);
@@ -90,9 +98,9 @@ async fn load(
         accounts,
         &owner,
         request,
-        mode,
-        allow_stale,
-        known.is_some(),
+        read.mode,
+        read.allow_stale,
+        read.known.is_some(),
     )
     .await?;
     // Accounts are read after discovery: a rename during a slow read is never missed.
@@ -105,7 +113,7 @@ async fn load(
     let terminal = super::terminal_command_catalog::terminal_command_catalog()?;
     // A scope still being discovered keeps the caller's copy; the change event
     // that ends discovery makes it ask again.
-    let (catalog_revision, catalog) = match (catalog, known) {
+    let (catalog_revision, catalog) = match (catalog, read.known) {
         (CatalogRead::Loaded(catalog) | CatalogRead::LoadedStale(catalog), _) => {
             let catalog = usable_providers_only(catalog);
             (revision(&catalog)?, Some(catalog))
