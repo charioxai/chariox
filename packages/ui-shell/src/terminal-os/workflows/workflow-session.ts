@@ -231,8 +231,13 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
         bridge.reconcileSessionSnapshot({ ...session, workflows: definitions.workflows })
         const activeInventoryIds = roomWorkflowsActiveRunIds(statePayload?.room_workflows)
         const currentRuns = store.findRouteSession(roomId)?.workflow_runs ?? []
-        // Ended here but active on the machine is a resumed run; active here but ended there is a missed stop.
-        const runsDisagree = activeInventoryIds !== null && currentRuns.some(run => isTerminalWorkflowRunStatus(run.status) === activeInventoryIds.has(run.id))
+        const currentRunIds = new Set(currentRuns.map(run => run.id))
+        // Ended here but active on the machine is a resumed run; active here but ended there is a missed stop;
+        // an active id missing here is a run started while the stream was away.
+        const runsDisagree = activeInventoryIds !== null && (
+          currentRuns.some(run => isTerminalWorkflowRunStatus(run.status) === activeInventoryIds.has(run.id))
+          || [...activeInventoryIds].some(id => !currentRunIds.has(id))
+        )
         if (historyGeneration !== epoch || runsDisagree) {
           // The Room snapshot omits workflow_runs (without_room_workflow_details). Hydrate on first
           // load and whenever room_workflows disagrees with a run held here.
@@ -267,7 +272,10 @@ export function startWorkflowSession(link: KernelLink, roomId: string, room?: Ro
       return
     }
     if (announcesMissedEvents(event)) {
-      if ((event.event === "transport_reconnect_completed" || event.event === "transport_resumed") && pending !== null && pendingForRecovery) return
+      const cursorless = event.event === "replay_gap"
+        || (event.event === "transport_resumed" && (event as { readonly resumed_from_event_id?: unknown }).resumed_from_event_id == null)
+      if (cursorless) historyGeneration = -1
+      if (!cursorless && (event.event === "transport_reconnect_completed" || event.event === "transport_resumed") && pending !== null && pendingForRecovery) return
       pendingForRecovery = true
       void refresh()
       return

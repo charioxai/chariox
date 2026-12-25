@@ -277,3 +277,58 @@ test("row 2335: recoverable lock/unlock keeps workflow attachment and avoids red
     assert.equal(counts.AttachToSession, (before.AttachToSession ?? 0) + 1, "unrecoverable close creates a fresh workflow attachment")
   } finally { await session.close() }
 })
+
+test("row 2335: workflow-session hydrates ListWorkflowRuns when a new active run appears or on replay_gap and cursorless resume", async () => {
+  const listeners = new Set<(event: Record<string, unknown>) => void>()
+  let listRunsCalls = 0
+  let activeRuns: Array<{ run_id: string; status: string }> = []
+  let runHistory: RuntimeWorkflowRunSummary[] = []
+  const link = {
+    kernelId: "kernel-1",
+    status: () => ({ state: "ready" }),
+    onStatus: () => () => {},
+    onEvent: (handler: (event: Record<string, unknown>) => void) => { listeners.add(handler); return () => { listeners.delete(handler) } },
+    watchSession: async () => {},
+    unwatchSession: async () => {},
+    close: async () => {},
+    send: async (request: Record<string, unknown>) => {
+      if ("AttachToSession" in request) return { SessionAttached: { attachment: { id: "att-wf", session_id: "room-1" } } }
+      if ("GetSessionState" in request) {
+        return {
+          SessionState: {
+            session: { id: "room-1", agents: [] },
+            room_workflows: { revision: "rev-1", workflows: [{ workflow_id: "wf-1", runs: activeRuns }] },
+          },
+        }
+      }
+      if ("ListWorkflows" in request) return { WorkflowsListed: { workflows: [{ id: "wf-1", alias: "demo", nodes: [], edges: [], endpoints: [] }] } }
+      if ("ListWorkflowRuns" in request) {
+        listRunsCalls += 1
+        return { WorkflowRunsListed: { workflow_runs: runHistory } }
+      }
+      return {}
+    },
+  } as unknown as KernelLink
+  const session = startWorkflowSession(link, "room-1")
+  try {
+    await settled(() => session.state.get().phase === "ready")
+    const afterBoot = listRunsCalls
+
+    // 1. A new active run starts while locked (absent from currentRuns): cursor-resumed unlock must hydrate ListWorkflowRuns.
+    activeRuns = [{ run_id: "run-new", status: "Running" }]
+    runHistory = [makeRun("run-new", "Running")]
+    for (const listener of [...listeners]) listener({ event: "transport_resumed", session_id: "room-1", resumed_from_event_id: 5, source: "client_reconnect" })
+    await settled(() => listRunsCalls === afterBoot + 1)
+    assert.equal(listRunsCalls, afterBoot + 1, "new active run missing from currentRuns must trigger ListWorkflowRuns")
+
+    // 2. replay_gap forces run-history hydration even when activeRuns is unchanged.
+    for (const listener of [...listeners]) listener({ event: "replay_gap", session_id: "room-1" })
+    await settled(() => listRunsCalls === afterBoot + 2)
+    assert.equal(listRunsCalls, afterBoot + 2, "replay_gap must hydrate ListWorkflowRuns")
+
+    // 3. Cursorless transport_resumed (resumed_from_event_id: null) also forces run-history hydration.
+    for (const listener of [...listeners]) listener({ event: "transport_resumed", session_id: "room-1", resumed_from_event_id: null })
+    await settled(() => listRunsCalls === afterBoot + 3)
+    assert.equal(listRunsCalls, afterBoot + 3, "cursorless transport_resumed must hydrate ListWorkflowRuns")
+  } finally { await session.close() }
+})

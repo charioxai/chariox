@@ -1375,3 +1375,46 @@ test("row 2335: ending room_list on device lock keeps kernel_resources live and 
     source: "device_unlocked",
   }])
 })
+
+test("row 2335: noteDeviceUnlocked clears deviceLockedPause when no subscriptions are pending resume", async () => {
+  const harness = reconnectHarness({
+    random: () => 0,
+    sendRelaySubscribe: async (subscription) => {
+      harness.directory.bindRelay(subscription, fakeRelayKeypair(), "sender")
+    },
+  })
+  const ctrl = harness.controller as unknown as {
+    noteDeviceLocked(): void
+    noteDeviceUnlocked(): void
+    handleSubscriptionEnded(input: {
+      lane: "inventory_event"
+      subscription: KernelSubscriptionState
+      message: string
+      recoverable: boolean
+      diagnostic: { code: number; reason: string; wasClean: boolean }
+    }): void
+  }
+  // Boot while locked (nothing in directory yet), then unlock.
+  ctrl.noteDeviceLocked()
+  ctrl.noteDeviceUnlocked()
+
+  // Later while unlocked, room_list ends and resumes: must NOT be tagged device_unlocked.
+  const roomList = inventorySubscription()
+  harness.directory.set(roomList)
+  harness.directory.bindRelay(roomList, fakeRelayKeypair(), "sender")
+  ctrl.handleSubscriptionEnded({
+    lane: "inventory_event",
+    subscription: roomList,
+    message: "kernel subscription ended",
+    recoverable: true,
+    diagnostic: { code: 4000, reason: "kernel subscription ended", wasClean: false },
+  })
+  harness.timer.scheduled.shift()!.callback()
+  await harness.controller.resumeKernelSubscriptions()
+  const resumed = harness.events.filter(entry => entry.event.event === "transport_resumed")
+  assert.deepEqual(resumed.map(entry => entry.event), [{
+    event: "transport_resumed",
+    session_id: "__room_list__",
+    resumed_from_event_id: null,
+  }])
+})

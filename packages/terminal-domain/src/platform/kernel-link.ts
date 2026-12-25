@@ -116,7 +116,9 @@ export function announcesMissedEvents(event: KernelEventRecord): boolean {
 
 /** Whether the event is the shared link's word that this device's own screen was unlocked, so its kernel answers and sends again. */
 export const announcesUnlock = (event: KernelEventRecord): boolean =>
-  event.event === "transport_resumed" && (event as { readonly source?: unknown }).source === "device_unlocked"
+  event.event === "transport_resumed"
+  && (event as { readonly session_id?: unknown }).session_id === kernelResourcesSentinel
+  && (event as { readonly source?: unknown }).source === "device_unlocked"
 
 /** The state of a device's own screen lock that a `kernel_resource_changed` event carries; null for every other event. */
 export function deviceLockedIn(event: KernelEventRecord): boolean | null {

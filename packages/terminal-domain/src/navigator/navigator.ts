@@ -822,6 +822,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       connection.inventory.linkChanged(true)
       if (launchWanted.has(kernelId)) connection.launch.linkReturned()
     } else {
+      connection.lastCatalogRevision = null
       connection.inventory.linkChanged(false)
       if (status.state === "unreachable") retryLater(kernelId)
     }

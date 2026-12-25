@@ -331,7 +331,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
   }
   return {
     warm,
-    linkReturned() { forgive(); warm() },
+    linkReturned() { lastCatalogRevision = null; forgive(); warm() },
     hear(event) {
       // Unlocking the device screen only retries reads that failed or were withheld while locked; already-confirmed catalog and defaults stay quiet.
       if (announcesUnlock(event)) { forgive(); warm(); return }

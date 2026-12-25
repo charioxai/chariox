@@ -190,6 +190,14 @@ export class BrowserKernelReconnectController {
     this.deviceLockedPause = true
   }
 
+  /** Wakes any lock-paused subscriptions on unlock, or clears the lock flag if none are waiting to resume. */
+  noteDeviceUnlocked(): void {
+    if (this.reconnectTimer === null && this.recoverableSubscriptions().length === 0) {
+      this.deviceLockedPause = false
+    }
+    this.linkRestored()
+  }
+
   schedule(delayMs = this.reconnectDelayMs, maxDelayMs = reconnectMaxDelayMs, holdOffMs = this.holdOffMs()): void {
     if (!this.canRecover() || this.reconnectTimer !== null) {
       return

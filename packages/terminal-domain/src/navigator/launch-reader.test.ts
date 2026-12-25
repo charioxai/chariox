@@ -579,4 +579,10 @@ test("row 2335: device unlock keeps confirmed catalog and defaults quiet, retrie
   assert.equal(requests.length, afterRev1, "same client_catalog_changed revision must not re-read catalog or defaults")
   reader.hear({ event: "client_catalog_changed", revision: 2 } as KernelEventRecord); await settle()
   assert.ok(requests.length > afterRev1, "higher client_catalog_changed revision must refresh catalog")
+
+  // After a link reconnect (e.g. kernel restart while locked), process-local revision 1 must be accepted again.
+  reader.linkReturned(); await settle()
+  const afterLinkReturn = requests.length
+  reader.hear({ event: "client_catalog_changed", revision: 1 } as KernelEventRecord); await settle()
+  assert.ok(requests.length > afterLinkReturn, "linkReturned resets lastCatalogRevision so a restarted kernel's revision 1 refreshes")
 })
