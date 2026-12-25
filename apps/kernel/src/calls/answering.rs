@@ -23,19 +23,56 @@ const LOOK_EVERY: Duration = Duration::from_millis(100);
 const SECOND_TRY_AFTER: Duration = Duration::from_millis(500);
 /// Someone declined the call while its answer was still running.
 pub(crate) const DECLINED_FIRST: &str = "call_declined_first";
+/// The person answered or took over the call while the agent's answer was still running.
+pub(crate) const PERSON_TOOK_OVER: &str = "call_person_took_over";
+
+/// How a person's action interrupted a running agent answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AnswerInterrupt {
+    None,
+    Declined,
+    TakenOver,
+}
+
+pub(super) fn interrupt_error(interrupt: AnswerInterrupt) -> DaemonError {
+    match interrupt {
+        AnswerInterrupt::Declined => refuse(DECLINED_FIRST, "The call was declined.", false),
+        AnswerInterrupt::TakenOver => refuse(PERSON_TOOK_OVER, "The person took the call.", false),
+        AnswerInterrupt::None => {
+            refuse("call_not_ringing", "This call is no longer ringing.", false)
+        }
+    }
+}
 
 /// What became of an Answer to a call that still rings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum AnswerStep {
     #[default]
     None,
-    /// On its way to the modem. `declined`: someone declined meanwhile, so nothing more is answered.
-    Running { declined: bool, refused: bool },
+    /// On its way to the modem. `declined`: someone declined meanwhile; `taken_over`: the person
+    /// took over an agent's running answer meanwhile.
+    Running {
+        agent: bool,
+        declined: bool,
+        taken_over: bool,
+        refused: bool,
+    },
     /// The modem refused it. ModemManager may still list the ringing call again as a new one.
     Refused,
 }
 
 impl AnswerStep {
+    /// Whether a decline or take-over interrupted this running answer.
+    pub(super) fn interrupt(self) -> AnswerInterrupt {
+        match self {
+            Self::Running { declined: true, .. } => AnswerInterrupt::Declined,
+            Self::Running {
+                taken_over: true, ..
+            } => AnswerInterrupt::TakenOver,
+            _ => AnswerInterrupt::None,
+        }
+    }
+
     /// The step once the action is over; `ringing` says that the call was left as it was.
     pub(super) fn settled(self, ringing: bool) -> Self {
         match self {
@@ -193,7 +230,8 @@ impl CallService {
                     // Declined before a try or after a refused one, or it rings on under a new id: not connected.
                     let not_connected = matches!(
                         &error,
-                        DaemonError::RelayTransport { code, .. } if code == DECLINED_FIRST
+                        DaemonError::RelayTransport { code, .. }
+                            if code == DECLINED_FIRST || code == PERSON_TOOK_OVER
                     ) || tracked.modem_call_id != audio_of;
                     if not_connected {
                         self.stop_unaccepted_audio(&audio_of).await;
@@ -356,11 +394,34 @@ impl CallService {
     }
 
     fn not_declined(&self, call_id: &str) -> Result<(), DaemonError> {
-        match self.lock().calls.get(call_id).map(|tracked| tracked.answer) {
-            Some(AnswerStep::Running { declined: true, .. }) => {
-                Err(refuse(DECLINED_FIRST, "The call was declined.", false))
+        let interrupt = self
+            .lock()
+            .calls
+            .get(call_id)
+            .map(|tracked| tracked.answer.interrupt())
+            .unwrap_or(AnswerInterrupt::None);
+        match interrupt {
+            AnswerInterrupt::None => Ok(()),
+            other => Err(interrupt_error(other)),
+        }
+    }
+
+    /// Waits until a decline or person take-over interrupts a running agent answer on `call_id`.
+    pub(super) async fn wait_for_answer_interrupt(&self, call_id: &str) -> AnswerInterrupt {
+        loop {
+            let interrupted = self.answer_interrupted.notified();
+            tokio::pin!(interrupted);
+            interrupted.as_mut().enable();
+            let interrupt = self
+                .lock()
+                .calls
+                .get(call_id)
+                .map(|tracked| tracked.answer.interrupt())
+                .unwrap_or(AnswerInterrupt::None);
+            if interrupt != AnswerInterrupt::None {
+                return interrupt;
             }
-            _ => Ok(()),
+            interrupted.await;
         }
     }
 
@@ -377,7 +438,39 @@ impl CallService {
                 .get_mut(call_id)
                 .map(|tracked| &mut tracked.answer)
             {
-                Some(AnswerStep::Running { declined, .. }) => *declined = true,
+                Some(AnswerStep::Running { declined, .. }) => {
+                    *declined = true;
+                    self.answer_interrupted.notify_waiters();
+                }
+                _ => return told,
+            }
+            told = true;
+            over.await;
+        }
+    }
+
+    /// Tells a running agent answer that the person answered or took over the call, and waits until
+    /// it finishes settling. False when no agent answer was running.
+    pub(super) async fn take_over_running_answer(&self, call_id: &str) -> bool {
+        let mut told = false;
+        loop {
+            let over = self.answer_over.notified();
+            tokio::pin!(over);
+            over.as_mut().enable();
+            match self
+                .lock()
+                .calls
+                .get_mut(call_id)
+                .map(|tracked| &mut tracked.answer)
+            {
+                Some(AnswerStep::Running {
+                    agent: true,
+                    taken_over,
+                    ..
+                }) => {
+                    *taken_over = true;
+                    self.answer_interrupted.notify_waiters();
+                }
                 _ => return told,
             }
             told = true;

@@ -11,7 +11,7 @@ use crate::local::{
     CallHandler, CallModemState, CallSnapshot, CallState, CallVoiceMode,
 };
 
-use super::answering::{ended_by_refusal, listed_again, AnswerStep};
+use super::answering::{ended_by_refusal, listed_again, AnswerInterrupt, AnswerStep};
 use super::bridge::CallAudioUse;
 use super::emergency::normalize_dial_number;
 use super::modem::{ModemCall, ModemCallDirection, ModemCallState};
@@ -96,7 +96,12 @@ fn new_snapshot(call: &ModemCall, direction: CallDirection, now_ms: u64) -> Call
     }
 }
 
-fn end(snapshot: &mut CallSnapshot, reason: CallEndReason, by: Option<CallActor>, now_ms: u64) {
+pub(super) fn end(
+    snapshot: &mut CallSnapshot,
+    reason: CallEndReason,
+    by: Option<CallActor>,
+    now_ms: u64,
+) {
     snapshot.state = CallState::Ended { reason };
     snapshot.ended_at_ms = Some(now_ms);
     if snapshot.audit.ended_by.is_none() {
@@ -655,7 +660,7 @@ impl CallService {
     }
 
     /// Stops the call audio of a call that ended by itself (a no-op when it had none).
-    async fn release_bridge(&self, modem_id: String, modem_call_id: String) {
+    pub(super) async fn release_bridge(&self, modem_id: String, modem_call_id: String) {
         let had_audio = self
             .lock()
             .active_calls
@@ -716,10 +721,21 @@ impl CallService {
         self.take_action(call_id, false, AnswerStep::None, ready)
     }
 
-    /// Takes a ringing call for an answer. A decline meanwhile stops it (`decline_over_answer`).
+    /// Takes a ringing call for a person's answer. A decline meanwhile stops it (`decline_over_answer`).
     pub(super) fn begin_answer(&self, call_id: &str) -> Result<TrackedCall, DaemonError> {
+        self.begin_answer_for(call_id, false)
+    }
+
+    /// Takes a ringing call for an agent's answer. Both decline and a person taking over interrupt it.
+    pub(super) fn begin_agent_answer(&self, call_id: &str) -> Result<TrackedCall, DaemonError> {
+        self.begin_answer_for(call_id, true)
+    }
+
+    fn begin_answer_for(&self, call_id: &str, agent: bool) -> Result<TrackedCall, DaemonError> {
         let running = AnswerStep::Running {
+            agent,
             declined: false,
+            taken_over: false,
             refused: false,
         };
         self.take_action(call_id, false, running, |call| match call.state {
@@ -773,11 +789,23 @@ impl CallService {
         call_id: &str,
         snapshot: Option<CallSnapshot>,
     ) -> Option<CallSnapshot> {
+        self.finish_answer_action(call_id, snapshot).0
+    }
+
+    /// Ends an answer action and atomically returns any decline or take-over recorded while it ran.
+    pub(super) fn finish_answer_action(
+        &self,
+        call_id: &str,
+        snapshot: Option<CallSnapshot>,
+    ) -> (Option<CallSnapshot>, AnswerInterrupt) {
         let mut state = self.lock();
         if snapshot.is_none() {
             state.let_go_of_the_same_caller(call_id);
         }
-        let tracked = state.calls.get_mut(call_id)?;
+        let Some(tracked) = state.calls.get_mut(call_id) else {
+            return (None, AnswerInterrupt::None);
+        };
+        let interrupt = tracked.answer.interrupt();
         tracked.acting = false;
         tracked.routing = false;
         tracked.answer = tracked.answer.settled(snapshot.is_none());
@@ -793,11 +821,54 @@ impl CallService {
                     .insert((ended.modem_id, ended.modem_call_id));
             }
         }
-        Some(snapshot)
+        (Some(snapshot), interrupt)
+    }
+
+    /// Called when an agent answer accepted on the modem but failed to open voice: atomically checks
+    /// whether a person decline or take-over is already waiting on `answer_over`.
+    /// - If interrupted (`Declined` or `TakenOver`), publishes `active_snapshot`, releases `acting`,
+    ///   and wakes the waiter so it hangs up or takes over exactly once.
+    /// - If not interrupted (`None`), clears `tracked.answer` while keeping `tracked.acting = true`
+    ///   so the caller owns the single modem hang-up without racing a late decline.
+    pub(super) fn claim_failed_answer_hangup(
+        &self,
+        call_id: &str,
+        active_snapshot: CallSnapshot,
+    ) -> AnswerInterrupt {
+        let mut state = self.lock();
+        let Some(tracked) = state.calls.get_mut(call_id) else {
+            return AnswerInterrupt::None;
+        };
+        let interrupt = tracked.answer.interrupt();
+        if interrupt != AnswerInterrupt::None {
+            tracked.acting = false;
+            tracked.routing = false;
+            tracked.answer = AnswerStep::None;
+            tracked.snapshot = active_snapshot;
+            self.answer_over.notify_waiters();
+        } else {
+            tracked.answer = AnswerStep::None;
+        }
+        interrupt
     }
 
     /// The person answers a ringing call from a client or the ringing card.
     pub async fn answer(
+        &self,
+        call_id: &str,
+        actor: CallActor,
+    ) -> Result<CallSnapshot, DaemonError> {
+        if self.take_over_running_answer(call_id).await
+            && self.open_call(call_id).is_some_and(|call| {
+                call.state == CallState::Active && matches!(call.handler, CallHandler::Agent { .. })
+            })
+        {
+            return self.take_over_active(call_id, actor).await;
+        }
+        self.answer_ringing_for_person(call_id, actor).await
+    }
+
+    pub(super) async fn answer_ringing_for_person(
         &self,
         call_id: &str,
         actor: CallActor,
