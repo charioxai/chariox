@@ -3366,12 +3366,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         return topZ;
       };
       // Walk the region's own root and any enclosing shadow host roots so a light-DOM backdrop above a
-      // shadow-hosted video/canvas/closed-shadow region is detected too.
+      // shadow-hosted video/canvas/closed-shadow region is detected too. Keep `base` across non-stacking
+      // shadow hosts so a higher-z region inside a non-stacking shadow host does not falsely match a
+      // pointer-events:none backdrop behind it in the outer document.
+      let base = 0;
       for (let cur = node, rootDepth = 0; cur?.nodeType === 1 && rootDepth < 8; rootDepth++) {
-        for (let at = cur, depth = 0, base = 0; at?.nodeType === 1 && depth < 8; depth++, at = at.parentElement) {
+        for (let at = cur, depth = 0; at?.nodeType === 1 && depth < 8; depth++, at = at.parentElement) {
           // The region stands at its own level until a box above it orders its content by itself.
           const own = styleAt(at), stacked = own.position !== 'static' && own.zIndex !== 'auto' || own.position === 'fixed' || own.position === 'sticky' || Number(own.opacity) < 1 || own.transform !== 'none' || own.isolation === 'isolate';
-          if (at === cur || stacked) base = level(own);
+          if (at === node || stacked) base = level(own);
           if (at === node && !stacked && closedRoots.has(node)) base = Math.max(base, closedStack(closedRoots.get(node)));
           for (let next = at.nextElementSibling, n = 0; next && n < 32; n++, next = next.nextElementSibling) {
             const style = styleAt(next);
@@ -3388,7 +3391,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           const over = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95]].map(([x, y]) => {
             const hits = root.elementsFromPoint(left + (right - left) * x, top + (bottom - top) * y), at = hits.indexOf(cur);
             if (at >= 0) { anyHit = true; return hits.slice(0, at); }
-            return cur === node && closedRoots.has(node) ? hits : [];
+            return closedRoots.has(node) ? hits : [];
           });
           if (anyHit) for (const at of over[0].reverse()) if (!found.includes(at) && over.every(hits => hits.includes(at))) found.push(at);
         }
