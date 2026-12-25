@@ -52,5 +52,5 @@ test("MP-07 generic unsigned Setup verifies and installs with system Python and 
   const result = await execute(binary, ["--install-only", "--port", String(port), "--release-base", `http://127.0.0.1:${server.address().port}`, "--api-url", "http://127.0.0.1:1"], { env, timeout: 30_000 })
   assert.match(result.stdout, /Chariox is installed on /)
   assert.equal(await readFile(join(home, ".local/share/chariox/machines/local/current/bin/chariox-kernel"), "utf8"), await readFile(join(f.bundle, "bin/chariox-kernel"), "utf8"))
-  assert.equal((await execute(binary, ["--uninstall"], { env, timeout: 30_000 })).stdout.includes("Chariox is removed from "), true)
+  assert.equal((await execute(binary, ["--uninstall", "--port", String(port)], { env, timeout: 30_000 })).stdout.includes("Chariox is removed from "), true)
 })
