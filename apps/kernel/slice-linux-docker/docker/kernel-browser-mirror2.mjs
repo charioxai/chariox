@@ -16,7 +16,7 @@ import { captureRegionMasks } from './kernel-browser-region-protection.mjs';
 import { worldContext } from './browser-focus-world.mjs';
 // VAUDIT S3 / AU-03: the owner's own view shows Vault fills and captures as the page does. Only the
 // mask inputs change; staleness still follows the live protection policy's identity.
-const OWNER_VIEW = Object.freeze({ unknown: false, values: Object.freeze([]), targets: Object.freeze([]) });
+const OWNER_VIEW = Object.freeze({ display_masked: false, unknown: false, values: Object.freeze([]), targets: Object.freeze([]) });
 export const maskPolicy = (stream, policy) => stream.audience === 'owner' ? OWNER_VIEW : (policy ? { ...policy, display_masked: true } : policy);
 import { decodePng, encodePng, halvePixels, maskPixels, regionPixels, withoutLayers } from './kernel-browser-pixels.mjs';
 // YM-C1: one transparent pixel, stretched over a canvas whose own pixels read clear.

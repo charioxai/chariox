@@ -163,7 +163,16 @@ test('Row 2273: maskPolicy forces display_masked=true for non-owner mirror strea
   assert.equal(measured, 2, 'masked agent mirror stream must measure protected Vault targets');
 
   const ownerView = maskPolicy({ audience: 'owner' }, ownerBrowserPolicy);
+  assert.equal(ownerView.display_masked, false, 'owner mirror view must explicitly disable display_masked');
   assert.deepEqual(ownerView.targets, []);
+  let ownerMeasured = 0;
+  const ownerGuard = await captureRegionMasks(null, 'S', {
+    targetId: 'T',
+    policy: ownerView,
+    measure: async () => { ownerMeasured++; throw new Error('owner view must never run protection measuring'); },
+  });
+  assert.deepEqual(await ownerGuard.afterCapture({ width: 1280, height: 800 }), []);
+  assert.equal(ownerMeasured, 0, 'owner mirror view must skip captureProtectionFence measuring');
 });
 
 test('Row 2273: _masked_display refuses native region/window display targets', async () => {
