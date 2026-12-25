@@ -3730,6 +3730,30 @@ test("Row 1811: active call over locked phone screen hides the DTMF keypad and c
   }
 })
 
+test("row 2370: a known caller shows their initials while it rings, and a caller without a name the phone sign", async t => {
+  const phoneKernel = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  phoneKernel.kernelAccessInteractions = [incomingCallInteraction("c-anna", "+491705550101", "Anna Example")]
+  const shell = await mount(t, { kernels: [phoneKernel], entries, compact: true })
+  await act(async () => { phoneKernel.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+  const badge = () => shell.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen] .incoming-call-screen-badge")!
+  assert.equal(badge().textContent, "AE")
+  assert.equal(badge().querySelector(".icon-phone"), null)
+  assert.equal(badge().getAttribute("aria-hidden"), "true", "the name beside it is what is read out")
+
+  const unknown = new FakeKernel(id("phone-1"))
+  unknown.kernelAccessInteractions = [incomingCallInteraction("c-number", "+491705550102")]
+  const other = await mount(t, { kernels: [unknown], entries, compact: true })
+  await act(async () => { unknown.setStatus({ state: "ready", protocol: 1037 }) })
+  await settle()
+  const sign = other.doc.querySelector<HTMLElement>("[data-incoming-call-fullscreen] .incoming-call-screen-badge")!
+  assert.ok(sign.querySelector(".icon-phone"))
+  assert.equal(sign.textContent, "")
+})
+
 test("row 1553 failed Answer or Decline shows a plain-language alert on the phone call screen and clears on retry", async t => {
   const phoneKernel = new FakeKernel(id("phone-1"))
   const entries: KernelEntry[] = [
