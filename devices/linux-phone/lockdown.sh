@@ -103,9 +103,12 @@ booted() { [[ -d /run/systemd/system ]]; }
 [[ $(id -u) == 0 ]] || die "run as root"
 id "$U" >/dev/null 2>&1 || die "no user $U"
 HOME_=$(getent passwd "$U" | cut -d: -f6)
+# What the display program draws itself while the page hangs, in the letters of the page.
+OWN_PICTURE=(call-look.json call-{badge,hang-up}-icon-{light,dark}.png)
+FONTS=(instrument-sans-latin.9a91efaa3599a6ef.ttf instrument-sans-latin-ext.a7bedd76b981e6cc.ttf OFL-InstrumentSans.txt)
 for f in chariox-kiosk.service chariox-kiosk.pam chariox-kiosk-headless.conf kiosk-session kiosk-start kiosk-osk-gate kiosk_bootstrap.py kiosk_screen.py kiosk_toplevel.py kiosk_wifi.py cx-monogram.png chariox-vt-guard.service vt-guard \
          phoc.ini chromium-policy.json sign-in-hosts logind-lockdown.conf sshd-dev.conf dconf-keyboard dconf-keyboard.locks \
-         kiosk_proximity.py squeekboard/us.yaml squeekboard/email/us.yaml \
+         kiosk_proximity.py kiosk_own_picture.py "${OWN_PICTURE[@]}" "${FONTS[@]/#/fonts/}" squeekboard/us.yaml squeekboard/email/us.yaml \
          plymouth/chariox.plymouth plymouth/chariox.script; do
   [[ -f $files/$f ]] || die "missing $files/$f"
 done
@@ -124,7 +127,8 @@ OWNED=(/etc/systemd/system/chariox-kiosk.service /etc/systemd/system/chariox-kio
        /usr/local/libexec/chariox/kiosk-session /usr/local/libexec/chariox/kiosk-start /usr/local/libexec/chariox/kiosk-osk-gate /usr/local/libexec/chariox/kiosk_bootstrap.py /usr/local/libexec/chariox/kiosk_screen.py /usr/local/libexec/chariox/kiosk_toplevel.py /usr/local/libexec/chariox/kiosk_wifi.py /usr/local/libexec/chariox/vt-guard
        /usr/local/share/chariox/squeekboard/keyboards/us.yaml /usr/local/share/chariox/squeekboard/keyboards/email/us.yaml
        /etc/chariox/cx-monogram.png /etc/chariox/phoc.ini /etc/chariox/kiosk.env /etc/chromium/policies/managed/chariox.json
-       /usr/local/libexec/chariox/kiosk_proximity.py
+       /usr/local/libexec/chariox/kiosk_proximity.py /usr/local/libexec/chariox/kiosk_own_picture.py
+       "${OWN_PICTURE[@]/#//usr/local/libexec/chariox/}" "${FONTS[@]/#//usr/local/share/fonts/chariox/}"
        /etc/dconf/db/local.d/50-chariox-keyboard /etc/dconf/db/local.d/locks/50-chariox-keyboard
        /etc/systemd/logind.conf.d/chariox-lockdown.conf
        /usr/share/plymouth/themes/chariox/chariox.plymouth /usr/share/plymouth/themes/chariox/chariox.script)
@@ -137,6 +141,10 @@ put() {
   local file=$1 mode=$2 content=$3
   if [[ -f $file && "$(cat "$file")" == "$content" && $(stat -c %a "$file") == "$mode" ]]; then ok "$file current"; return; fi
   act "write $file" bash -c 'install -d -m 0755 "$(dirname "$1")" && printf "%s\n" "$3" > "$1.new" && chmod "$2" "$1.new" && mv -f "$1.new" "$1"' _ "$file" "$mode" "$content"
+}
+# copy FROM FILE: a file that is no text for `put`.
+copy() {
+  if cmp -s "$1" "$2" && [[ $(stat -c %a "$2") == 644 ]]; then ok "$2 current"; else act "write $2" install -D -m 644 "$1" "$2"; fi
 }
 mask() {
   local unit=$1
@@ -217,9 +225,10 @@ apply() {
   put /usr/local/libexec/chariox/kiosk_proximity.py 644 "$(cat "$files/kiosk_proximity.py")"
   put /usr/local/libexec/chariox/kiosk_screen.py 644 "$(cat "$files/kiosk_screen.py")"
   put /usr/local/libexec/chariox/kiosk-session 755 "$(cat "$files/kiosk-session")"
-  local logo=/etc/chariox/cx-monogram.png
-  if cmp -s "$files/cx-monogram.png" "$logo" && [[ $(stat -c %a "$logo") == 644 ]]; then ok "$logo current"
-  else act "write $logo" install -D -m 644 "$files/cx-monogram.png" "$logo"; fi
+  put /usr/local/libexec/chariox/kiosk_own_picture.py 644 "$(cat "$files/kiosk_own_picture.py")"
+  copy "$files/cx-monogram.png" /etc/chariox/cx-monogram.png
+  for p in "${OWN_PICTURE[@]}"; do copy "$files/$p" "/usr/local/libexec/chariox/$p"; done
+  for p in "${FONTS[@]}"; do copy "$files/fonts/$p" "/usr/local/share/fonts/chariox/$p"; done
   put /usr/local/libexec/chariox/kiosk_wifi.py 644 "$(cat "$files/kiosk_wifi.py")"
   put /usr/local/libexec/chariox/kiosk-start 755 "$(cat "$files/kiosk-start")"
   put /usr/local/libexec/chariox/kiosk-osk-gate 755 "$(cat "$files/kiosk-osk-gate")"

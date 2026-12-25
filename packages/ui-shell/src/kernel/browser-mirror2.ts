@@ -468,7 +468,10 @@ export class BrowserMirror2Renderer {
           return
         }
         this.syncRange()
-        this.enqueueText(text)
+        const chunks = this.textChunks(text)
+        const echoed = chunks.length ? this.applyLocalTextEcho(el, text, chunks.length) : undefined
+        if (!echoed) this.supersedeLocalEcho()
+        for (const chunk of chunks) this.enqueue({ kind: 'text', text: chunk }, echoed)
       },
       sendKey: key => {
         if (this.disposed || !this.acceptsInput || !key) return
@@ -503,6 +506,7 @@ export class BrowserMirror2Renderer {
           }
         }
         const autoCap = (el.getAttribute('autocapitalize') ?? '').toLowerCase()
+        const dictationKey = this.currentProtected || type === 'password' || type === 'email' || orig === 'email' ? 'at' : 'dictate'
         return {
           value: smartTextDisabled ? '' : field.value,
           caret,
@@ -511,9 +515,11 @@ export class BrowserMirror2Renderer {
           mode,
           enterLabel,
           autocapitalizeOff: smartTextDisabled || autoCap === 'off' || autoCap === 'none',
+          dictationKey,
         }
       },
       isConnected: () => !this.disposed && el.isConnected,
+      isFocused: () => !this.disposed && el.isConnected && this.phoneKeyboardTarget === target && this.active() === el,
       dismiss: () => { el.blur?.() },
     }
     this.phoneKeyboardTarget = target
@@ -2489,7 +2495,7 @@ export class BrowserMirror2Renderer {
         setTimeout(() => {
           if (this.disposed || this.phoneKeyboardTarget !== prevTarget) return
           const parentActive = this.container.ownerDocument.activeElement
-          if (parentActive && (parentActive === this.frame || parentActive.closest?.('[data-phone-keyboard]'))) {
+          if (parentActive && (parentActive === this.frame || parentActive.closest?.('[data-phone-keyboard], [data-phone-field-dictation]'))) {
             const active = this.active()
             if (active && this.editableMirrorControl(active)) return
           }

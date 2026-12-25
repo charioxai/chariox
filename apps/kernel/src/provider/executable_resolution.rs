@@ -2,7 +2,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -14,14 +14,48 @@ struct CachedVersionEntry {
     recorded_at: Instant,
 }
 
-static VERSION_PROBE_CACHE: OnceLock<Mutex<HashMap<(String, String), CachedVersionEntry>>> =
+type VersionProbeKey = (String, String);
+type VersionProbeFlightTable = HashMap<VersionProbeKey, Weak<Mutex<()>>>;
+
+static VERSION_PROBE_CACHE: OnceLock<Mutex<HashMap<VersionProbeKey, CachedVersionEntry>>> =
     OnceLock::new();
+static VERSION_PROBE_IN_FLIGHT: OnceLock<Mutex<VersionProbeFlightTable>> = OnceLock::new();
+
+fn version_probe_flight_lock(key: &VersionProbeKey) -> Arc<Mutex<()>> {
+    let table = VERSION_PROBE_IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut locks = table.lock().unwrap_or_else(|error| error.into_inner());
+    locks.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key.clone(), Arc::downgrade(&lock));
+    lock
+}
+
+fn lookup_cached_version_probe<E>(
+    cache: &Mutex<HashMap<VersionProbeKey, CachedVersionEntry>>,
+    key: &VersionProbeKey,
+    from_cached_error: &mut Option<impl FnOnce(String) -> E>,
+) -> Option<Result<String, E>> {
+    let map = cache.lock().unwrap_or_else(|error| error.into_inner());
+    let entry = map.get(key)?;
+    match &entry.value {
+        Ok(version) => Some(Ok(version.clone())),
+        Err(message) if entry.recorded_at.elapsed() < VERSION_PROBE_NEGATIVE_TTL => {
+            let convert = from_cached_error.take()?;
+            Some(Err(convert(message.clone())))
+        }
+        Err(_) => None,
+    }
+}
 
 /// Runs a provider CLI `--version` probe at most once per `(namespace, binary_revision)`.
 /// `provider_executable_revision` fingerprints the canonical binary (`dev`, `ino`, `len`,
 /// `mtime`) and sibling `package.json`, so an in-place upgrade invalidates the cache
-/// immediately without restarting the kernel. Failed probes are cached briefly so a broken
-/// binary cannot hot-loop child spawns on idle polls.
+/// immediately without restarting the kernel. Concurrent misses for the same key share
+/// one in-flight probe. Failed probes are cached briefly so a broken binary cannot
+/// hot-loop child spawns on idle polls.
 pub(crate) fn cached_provider_version_probe<E>(
     namespace: &'static str,
     executable: &Path,
@@ -36,17 +70,16 @@ where
     };
     let key = (namespace.to_owned(), revision);
     let cache = VERSION_PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    {
-        let map = cache.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(entry) = map.get(&key) {
-            match &entry.value {
-                Ok(version) => return Ok(version.clone()),
-                Err(message) if entry.recorded_at.elapsed() < VERSION_PROBE_NEGATIVE_TTL => {
-                    return Err(from_cached_error(message.clone()));
-                }
-                Err(_) => {}
-            }
-        }
+    let mut from_cached_error = Some(from_cached_error);
+    if let Some(hit) = lookup_cached_version_probe(cache, &key, &mut from_cached_error) {
+        return hit;
+    }
+    let flight_lock = version_probe_flight_lock(&key);
+    let _flight = flight_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(hit) = lookup_cached_version_probe(cache, &key, &mut from_cached_error) {
+        return hit;
     }
     let result = probe();
     let recorded_at = Instant::now();
@@ -476,5 +509,48 @@ mod tests {
                 "retargeting symlink to a new version directory must change executable revision"
             );
         }
+    }
+
+    #[test]
+    fn cached_provider_version_probe_coalesces_concurrent_misses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let root = crate::test_support::TestTempDir::new("provider-version-single-flight");
+        let bin = root.path().join("opencode");
+        std::fs::write(&bin, "#!/bin/sh\necho opencode v2.6.7\n").unwrap();
+
+        let probes = Arc::new(AtomicUsize::new(0));
+        let barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let bin = bin.clone();
+                let probes = Arc::clone(&probes);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    super::cached_provider_version_probe(
+                        "row2336_version_single_flight",
+                        &bin,
+                        || {
+                            probes.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(80));
+                            Ok::<_, String>("opencode v2.6.7".to_string())
+                        },
+                        |message| message,
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), "opencode v2.6.7");
+        }
+        assert_eq!(
+            probes.load(Ordering::SeqCst),
+            1,
+            "concurrent version probes for the same binary must share one start"
+        );
     }
 }

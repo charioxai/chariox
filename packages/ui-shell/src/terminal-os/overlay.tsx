@@ -2,7 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // A modal panel over the shell. It takes keyboard focus when it opens, keeps
 // Tab inside, closes on Escape, and gives focus back to what had it.
+import { useBackdropDismiss } from "./dismiss-gesture.js"
 import { PhoneSheet } from "./phone-sheet.js"
+import { usePhoneOverlay } from "./phone-overlay.js"
+import { useCompact } from "./use-compact.js"
 import { memo, useEffect, useRef, type ComponentProps, type ComponentType, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react"
 import { createPortal } from "react-dom"
 import { outOfReach } from "./out-of-reach.js"
@@ -49,7 +52,8 @@ function hasOtherOpenModal(current: Element | null): boolean {
   return false
 }
 
-export const Overlay = memo(function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, beside = false, deferFocus = false, prewarm = false, Sheet = PhoneSheet, onClose, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; /** Waits beside what the person does: it takes no focus and a press outside it does not close it. */ readonly beside?: boolean; readonly deferFocus?: boolean | "after-transition"; readonly prewarm?: boolean; readonly Sheet?: ComponentType<ComponentProps<typeof PhoneSheet>>; readonly host?: HTMLElement; readonly onClose: () => void; readonly children: ReactNode }) {
+export const Overlay = memo(function Overlay({ label, className, layer = "", host, open = true, dismissible = true, scoped = false, beside = false, deferFocus = false, prewarm = false, Sheet = PhoneSheet, onClose, onHome, children }: { readonly label: string; readonly className: string; readonly layer?: string; readonly open?: boolean; readonly dismissible?: boolean; readonly scoped?: boolean; /** Waits beside what the person does: it takes no focus and a press outside it does not close it. */ readonly beside?: boolean; readonly deferFocus?: boolean | "after-transition"; readonly prewarm?: boolean; readonly Sheet?: ComponentType<ComponentProps<typeof PhoneSheet>>; readonly host?: HTMLElement; readonly onClose: () => void; readonly onHome?: () => void; readonly children: ReactNode }) {
+  const compact = useCompact()
   const active = open && !prewarm
   const panel = useRef<HTMLDivElement | null>(null)
   const opener = useRef(document.activeElement as HTMLElement | null)
@@ -60,6 +64,14 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
   previousActive.current = active
   const close = useRef(onClose)
   close.current = onClose
+  const home = useRef(onHome)
+  home.current = onHome
+  usePhoneOverlay(
+    () => panel.current ?? host ?? null,
+    active && compact && !scoped && !beside,
+    dismissible ? () => (home.current ?? close.current)() : undefined,
+  )
+  const backdropDismiss = useBackdropDismiss(() => close.current(), { enabled: active && !beside })
   // A provider can replace a focused startup control. Dismissal still belongs to its modal.
   const key = (event: KeyboardEvent | ReactKeyboardEvent) => {
     if (event.defaultPrevented || !active || !panel.current || takesNoInput(panel.current)) return
@@ -152,7 +164,7 @@ export const Overlay = memo(function Overlay({ label, className, layer = "", hos
     }
   }, [active, scoped, beside, deferFocus])
   return createPortal(
-    <div hidden={!open} inert={prewarm || undefined} data-phone-prewarm={prewarm ? "true" : undefined} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (active && !beside && event.target === event.currentTarget) { if (hasOtherOpenModal(panel.current)) event.preventDefault(); onClose() } }}>
+    <div hidden={!open} inert={prewarm || undefined} data-phone-prewarm={prewarm ? "true" : undefined} className={`shell-overlay ${layer}`.trim()} onPointerDown={event => { if (active && !beside && event.target === event.currentTarget && hasOtherOpenModal(panel.current)) event.preventDefault() }} {...backdropDismiss}>
       <div ref={panel} tabIndex={-1} className={className} role={prewarm ? undefined : "dialog"} aria-modal={scoped || prewarm ? undefined : (open || undefined)} aria-hidden={prewarm || undefined} aria-label={label} onKeyDown={key}>
         {active && !scoped && className !== "phone-switcher" && <Sheet back={dismissible ? onClose : undefined} deferFocus={Boolean(deferFocus)} />}
         {children}

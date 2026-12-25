@@ -3,6 +3,7 @@
 import { memo, useEffect, useLayoutEffect, useRef } from "react"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { leaveMoving, stopLeaving } from "./phone-leave.js"
+import { acquirePhoneOverlay } from "./phone-overlay.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
 import { ActionControl } from "./action-control.js"
 import { phoneWorkSheetStyles } from "./phone-work-sheet-styles.js"
@@ -14,6 +15,7 @@ warmHeadStyle("phone-work-sheet", phoneWorkSheetStyles)
 const controls = "button:not(:disabled), input:not(:disabled):not([type=hidden]), textarea:not(:disabled), select:not(:disabled), [href], [tabindex='0']"
 const sheets: HTMLElement[] = []
 const covered = new Set<HTMLElement>()
+let lastContainedFocus: HTMLElement | null = null
 
 function coverBackground() {
   const next = new Set<HTMLElement>()
@@ -32,7 +34,8 @@ function coverBackground() {
     for (let node: HTMLElement | undefined = modalBase; node && shell && node !== shell; node = node.parentElement ?? undefined) {
       for (const sibling of node.parentElement?.children ?? []) {
         const element = sibling as HTMLElement
-        if (element === node || element.tagName === "STYLE" || element.hasAttribute("data-phone-field-dictation") || element.hasAttribute("data-phone-keyboard") || element.hasAttribute("data-notification-banner-layer") || element.contains(top)) continue
+        // An open native dialog, such as a ringing call, lies above every sheet.
+        if (element === node || element.tagName === "STYLE" || element.matches("dialog[open]") || element.hasAttribute("data-phone-field-dictation") || element.hasAttribute("data-phone-keyboard") || element.hasAttribute("data-notification-banner-layer") || element.contains(top)) continue
         next.add(element)
       }
     }
@@ -57,12 +60,20 @@ function coverBackground() {
   }
 }
 
+const isInert = (node: HTMLElement) => {
+  for (let at: HTMLElement | null = node; at; at = at.parentElement) if (at.inert) return true
+  return false
+}
+
 /** The existing dialog or picker keeps its contents, actions and caller. Only the top sheet takes keyboard input. */
-const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, deferFocus = false }: { back?: (() => void) | undefined; opener?: HTMLElement | null; deferFocus?: boolean | undefined }) {
+const PhoneSheetControls = memo(function PhoneSheetControls({ back, onHome, opener, deferFocus = false }: { back?: (() => void) | undefined; onHome?: (() => void) | undefined; opener?: HTMLElement | null; deferFocus?: boolean | undefined }) {
   const grip = useRef<HTMLDivElement>(null)
   const scrimRef = useRef<HTMLDivElement | null>(null)
+  const activeAtClose = useRef<Element | null>(null)
   const backRef = useRef(back)
   backRef.current = back
+  const onHomeRef = useRef(onHome)
+  onHomeRef.current = onHome
   const dragRef = useRef<ReturnType<typeof createSheetDrag> | null>(null)
   if (!dragRef.current) {
     dragRef.current = createSheetDrag(
@@ -123,6 +134,11 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
     // A nested picker may be a sibling portal. Its layer belongs above its caller's overlay.
     const level = sheets.length
     dress(level)
+    // Standalone sheets (not wrapped in Overlay) register themselves so the home edge lifts above them and home swipe dismisses them.
+    const terminalHost = !overlay ? sheet.closest<HTMLElement>(".terminal-os") : null
+    const releasePhoneOverlay = terminalHost
+      ? acquirePhoneOverlay(terminalHost, () => { (onHomeRef.current ?? backRef.current)?.() })
+      : null
     const shell = sheet.closest<HTMLElement>(".shell")
     let shellObserver: MutationObserver | null = null
     if (shell && sheet.matches(".short-sheet, .provider-menu[role=menu]")) {
@@ -160,12 +176,24 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
     scrimRef.current = scrim
     viewport?.addEventListener("resize", resize)
     viewport?.addEventListener("scroll", resize, { passive: true })
-    const focus = () => (sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet).focus({ preventScroll: true })
+    const focus = () => {
+      const target = sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet
+      target.focus({ preventScroll: true })
+      return target
+    }
+    // A native dialog above the sheet, such as a ringing call before it is modal, keeps its focus.
+    const underDialog = (target: EventTarget | null) => {
+      const dialog = (target as Element | null)?.closest?.("dialog[open]")
+      return Boolean(dialog && !dialog.contains(sheet))
+    }
     const contain = (event: FocusEvent) => {
-      if (sheets.at(-1) === sheet && sheet.isConnected && !sheet.closest(outOfReach) && !sheet.contains(event.target as Node) && !(event.target as Element | null)?.closest?.("[data-phone-field-dictation]")) focus()
+      if (!underDialog(event.target) && sheets.at(-1) === sheet && sheet.isConnected && !sheet.closest(outOfReach) && !sheet.contains(event.target as Node) && !(event.target as Element | null)?.closest?.("[data-phone-field-dictation]")) {
+        const target = focus()
+        lastContainedFocus = target.matches("[data-autofocus], [autofocus]") ? null : target
+      }
     }
     const tab = (event: KeyboardEvent) => {
-      if (event.key !== "Tab" || sheets.at(-1) !== sheet || sheet.closest(outOfReach)) return
+      if (event.key !== "Tab" || underDialog(event.target) || sheets.at(-1) !== sheet || sheet.closest(outOfReach)) return
       const items = [...sheet.querySelectorAll<HTMLElement>(controls)].filter(item => !item.closest("[inert], [hidden]") && item.checkVisibility?.() !== false)
       const index = items.indexOf(doc.activeElement as HTMLElement)
       event.preventDefault()
@@ -197,6 +225,7 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
         } })
       }
       delete sheet.dataset.sheetGone
+      releasePhoneOverlay?.()
       scrim?.remove()
       shellObserver?.disconnect()
       sheets.splice(sheets.indexOf(sheet), 1)
@@ -206,8 +235,27 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
       viewport?.removeEventListener("scroll", resize)
       doc.removeEventListener("focusin", contain)
       doc.removeEventListener("keydown", tab, true)
-      const target = opener?.matches("[data-phone-service-menu]") ? opener.closest(".shell")?.querySelector<HTMLElement>("[data-phone-window-menu]") ?? opener : opener
-      if (target?.isConnected && !target.closest(outOfReach)) target.focus({ preventScroll: true })
+      lastContainedFocus = null
+      activeAtClose.current = doc.activeElement
+    }
+  }, [opener])
+  // Restore opener focus after commitMutationEffects/resetAfterCommit so React 19's restoreSelection
+  // cannot overwrite it when a deferred-focus sheet closes before its first animation frame, while
+  // yielding to any newly mounted field that claimed focus in the same commit.
+  useEffect(() => () => {
+    if (grip.current) return
+    const contained = lastContainedFocus
+    lastContainedFocus = null
+    const target = opener?.matches("[data-phone-service-menu]") ? opener.closest(".shell")?.querySelector<HTMLElement>("[data-phone-window-menu]") ?? opener : opener
+    if (!target?.isConnected || target.closest(outOfReach) || isInert(target)) return
+    // If another sheet opened in the same commit above target, leave focus management to the new top sheet (preserving deferFocus).
+    const top = sheets.at(-1)
+    if (top && !top.contains(target)) return
+    const doc = target.ownerDocument
+    const active = doc.activeElement as HTMLElement | null
+    if (active === target) return
+    if (!active || active === doc.body || active === doc.documentElement || active === activeAtClose.current || (contained !== null && active === contained)) {
+      target.focus({ preventScroll: true })
     }
   }, [opener])
   // Defer initial sheet focus to a passive effect (or rAF when deferFocus is set) so mounting a phone sheet does not force synchronous UpdateLayoutTree + Layout inside click.
