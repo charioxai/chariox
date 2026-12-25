@@ -164,11 +164,27 @@ export function installScriptFontRecorder(bindingName) {
       }
       return -1;
     };
+    const stripComments = text => {
+      let out = '', quote = '';
+      for (let i = 0; i < text.length; i++) {
+        const c = text[i];
+        if (quote) { out += c; if (c === '\\' && i + 1 < text.length) out += text[++i]; else if (c === quote) quote = ''; }
+        else if (c === '\\' && i + 1 < text.length) { out += c + text[++i]; }
+        else if (c === '"' || c === "'") { quote = c; out += c; }
+        else if (c === '/' && text[i + 1] === '*') { const end = text.indexOf('*/', i + 2); if (end < 0) break; out += ' '; i = end + 1; }
+        else out += c;
+      }
+      return out;
+    };
+    const GROUPING_AT = /^\s*@(?:media|supports|layer|container|starting-style)\b/i;
     const splitChunks = text => {
       const out = []; let depth = 0, start = 0;
       scanCss(text, (c, i) => {
         if (c === '{') depth++;
-        else if ((c === '}' && !--depth) || (c === ';' && !depth)) { out[out.length] = text.slice(start, i + 1); start = i + 1; }
+        else if (c === '}') {
+          if (depth > 0) { if (--depth === 0) { out[out.length] = text.slice(start, i + 1); start = i + 1; } }
+          else { out[out.length] = text.slice(start, i + 1); start = i + 1; }
+        } else if (c === ';' && depth === 0) { out[out.length] = text.slice(start, i + 1); start = i + 1; }
       });
       if (text.slice(start).trim()) out[out.length] = text.slice(start);
       return out;
@@ -183,15 +199,18 @@ export function installScriptFontRecorder(bindingName) {
     };
     const serializeInner = text => {
       const parsed = parseChunk(text);
+      if (parsed.count === 0) return text;
       if (!LOSSY.test(parsed.text)) return parsed.text;
       let result = '';
       for (const chunk of splitChunks(text)) {
         const one = parseChunk(chunk);
+        if (one.count === 0) { result += chunk; continue; }
         if (!LOSSY.test(one.text)) { result += one.text; continue; }
-        const open = scanCss(chunk, c => c === '{'), close = chunk.lastIndexOf('}');
-        result += /^\s*@/.test(chunk) && open >= 0 && close > open
-          ? chunk.slice(0, open + 1) + serializeInner(chunk.slice(open + 1, close)) + '}\n'
-          : chunk + '\n';
+        const stripped = stripComments(chunk);
+        const open = scanCss(stripped, c => c === '{'), close = stripped.lastIndexOf('}');
+        result += GROUPING_AT.test(stripped) && open >= 0 && close > open
+          ? stripped.slice(0, open + 1) + serializeInner(stripped.slice(open + 1, close)) + '}\n'
+          : stripped + '\n';
       }
       return result;
     };
@@ -239,7 +258,7 @@ export function installScriptFontRecorder(bindingName) {
     };
     const recordReplaced = (sheet, rawArg) => {
       const raw = typeof rawArg === 'string' ? rawArg : toStringValue(rawArg ?? '');
-      if (raw.length > MAX_LOSSY_SHEET_BYTES || !VAR_REF.test(raw) || LOSSY.test(raw)) {
+      if (raw.length > MAX_LOSSY_SHEET_BYTES || !VAR_REF.test(raw)) {
         if (Reflect.apply(wmGet, sheetLossy, [sheet])) syncSheet(sheet);
         return;
       }
@@ -256,11 +275,13 @@ export function installScriptFontRecorder(bindingName) {
       for (const chunk of splitChunks(raw)) {
         const parsed = parseChunk(chunk);
         if (parsed.count === 0) continue;
-        if (parsed.count === 1 && ruleIndex < list.length && LOSSY.test(parsed.text)) {
-          const open = scanCss(chunk, c => c === '{'), close = chunk.lastIndexOf('}');
-          const cleanChunk = /^\s*@/.test(chunk) && open >= 0 && close > open
-            ? chunk.slice(0, open + 1) + serializeInner(chunk.slice(open + 1, close)) + '}'
-            : chunk.trim();
+        if (parsed.count === 1 && ruleIndex < list.length && LOSSY.test(parsed.text)
+            && Reflect.apply(cssTextGet, list[ruleIndex], []) + '\n' === parsed.text) {
+          const stripped = stripComments(chunk);
+          const open = scanCss(stripped, c => c === '{'), close = stripped.lastIndexOf('}');
+          const cleanChunk = GROUPING_AT.test(stripped) && open >= 0 && close > open
+            ? stripped.slice(0, open + 1) + serializeInner(stripped.slice(open + 1, close)) + '}'
+            : stripped.trim();
           if (!LOSSY.test(cleanChunk) && balancedCss(cleanChunk) && parseChunk(cleanChunk).count === 1) {
             Reflect.apply(wmSet, ruleSources, [list[ruleIndex], cleanChunk]);
           }

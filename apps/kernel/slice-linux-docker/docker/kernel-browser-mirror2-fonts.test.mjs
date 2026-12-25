@@ -365,3 +365,110 @@ test('installScriptFontRecorder records lossy constructed stylesheets on replace
  await new Promise(r=>setTimeout(r,20));
  assert.equal(reports.length,beforeUnbalanced);
 });
+
+test('installScriptFontRecorder preserves non-grouping @-rules, tolerates stray top-level }, and verifies cssText alignment',async()=>{
+ const reports=[];
+ class FakeFontFace{constructor(family,src){this.family=family;this._src=src;}}
+ class FakeCSSRule{constructor(text){this._text=text;} get cssText(){return this._text;}}
+ class FakeStyleSheet{get ownerNode(){return this._owner??null;}}
+ const splitTop=text=>{
+  const out=[];let d=0,s=0;
+  for(let i=0;i<text.length;i++){
+   const c=text[i];
+   if(c==='{')d++;
+   else if(c==='}'){if(d>0&&--d===0){out.push(text.slice(s,i+1).trim());s=i+1;}else if(d===0){s=i+1;}}
+   else if(c===';'&&d===0){out.push(text.slice(s,i+1).trim());s=i+1;}
+  }
+  if(text.slice(s).trim())out.push(text.slice(s).trim());
+  return out.filter(Boolean);
+ };
+ const toLossy=text=>text
+  .replace(/background:\s*var\([^)]+\)\s*;\s*background-size:\s*([^;}]+)/g,'background-image: ; background-size: $1')
+  .replace(/margin:\s*var\([^)]+\)\s*;\s*margin-top:\s*([^;}]+)/g,'margin-top: ; margin-top: $1');
+ // Faithfully simulates Chromium CSSOM: bare declarations and keyframe blocks (0% { ... })
+ // produce 0 top-level rules when parsed outside their enclosing @-rule.
+ const parseFake=(text,{dropFirstRule=false}={})=>{
+  const out=[];
+  for(const part of splitTop(String(text).replace(/\/\*[\s\S]*?\*\//g,' '))){
+   if(part.startsWith('@keyframes ')||part.startsWith('@page')){
+    out.push(new FakeCSSRule(toLossy(part)));
+   }else if(part.startsWith('@media ')){
+    const open=part.indexOf('{'),close=part.lastIndexOf('}');
+    const inner=parseFake(part.slice(open+1,close)).map(r=>r.cssText).join(' ');
+    out.push(new FakeCSSRule(`${part.slice(0,open+1)} ${inner} }`));
+   }else if(/^\d+%|^(from|to)\b/.test(part)||!part.includes('{')){
+    continue;
+   }else{
+    out.push(new FakeCSSRule(toLossy(part)));
+   }
+  }
+  if(dropFirstRule&&out.length>0)out.shift();
+  return out;
+ };
+ class FakeCSSStyleSheet extends FakeStyleSheet{
+  constructor(){super();this._rules=[];}
+  get cssRules(){return this._rules;}
+  replaceSync(text){
+   // Simulate a whole-sheet vs chunk parse mismatch on sheets containing "@drift;".
+   this._rules=parseFake(text,{dropFirstRule:String(text).includes('@drift;')});
+  }
+  replace(text){this.replaceSync(text);return Promise.resolve(this);}
+  insertRule(rule,index=0){this._rules.splice(index,0,...parseFake(rule));return index;}
+  deleteRule(index){this._rules.splice(index,1);}
+ }
+ const sandbox={
+  [scriptFontsBinding]:payload=>reports.push(JSON.parse(payload)),
+  FontFace:FakeFontFace,
+  StyleSheet:FakeStyleSheet,
+  CSSStyleSheet:FakeCSSStyleSheet,
+  CSSRule:FakeCSSRule,
+  document:{fonts:new Set(),baseURI:'https://example.test/'},
+  btoa:s=>Buffer.from(s,'binary').toString('base64'),
+  queueMicrotask:fn=>Promise.resolve().then(fn),
+ };
+ const ctx=vm.createContext(sandbox);
+ vm.runInContext(`(${installScriptFontRecorder})(${JSON.stringify(scriptFontsBinding)})`,ctx);
+
+ // 1. Non-grouping @-rules (@keyframes, @page) must keep their bodies instead of becoming empty blocks.
+ vm.runInContext(`
+  const sk = new CSSStyleSheet();
+  sk.replaceSync('@keyframes k { 0% { background: var(--bg); background-size: cover; } 100% { opacity: 1; } } @page { margin: var(--m); margin-top: 1cm; }');
+ `,ctx);
+ await new Promise(r=>setTimeout(r,20));
+ const kfEntry=reports.at(-1)?.lossySheets.find(([,c])=>c.includes('@keyframes k'));
+ assert.ok(kfEntry,'@keyframes sheet must be recorded');
+ assert.match(kfEntry[1],/0%\s*\{\s*background:\s*var\(--bg\)/,'@keyframes body must not be emptied');
+ assert.match(kfEntry[1],/100%\s*\{\s*opacity:\s*1/,'@keyframes 100% keyframe must be preserved');
+ assert.match(kfEntry[1],/@page\s*\{\s*margin:\s*var\(--m\)/,'@page declarations must not be emptied');
+
+ // 2. Stray top-level '}' must not drive depth negative or break recovery of subsequent lossy rules.
+ vm.runInContext(`
+  const ss = new CSSStyleSheet();
+  ss.replaceSync('.first{color:red} } .after{background:var(--stray);background-size:cover} .tail{color:blue}');
+ `,ctx);
+ await new Promise(r=>setTimeout(r,20));
+ const strayEntry=reports.at(-1)?.lossySheets.find(([,c])=>c.includes('.after'));
+ assert.ok(strayEntry,'lossy rule after stray top-level } must still recover cleanly');
+ assert.match(strayEntry[1],/\.after\{background:var\(--stray\);background-size:cover\}/);
+ assert.match(strayEntry[1],/\.tail\{color:blue\}/);
+
+ // 3. Rule-index drift must never attach one rule's source onto a different lossy rule.
+ vm.runInContext(`
+  const sd = new CSSStyleSheet();
+  sd.replaceSync('@drift; .one{background:var(--one);background-size:cover} .two{background:var(--two);background-size:contain}');
+ `,ctx);
+ await new Promise(r=>setTimeout(r,20));
+ const drifted=reports.at(-1)?.lossySheets.find(([d,c])=>d.includes('.two')&&c.includes('var(--one)'));
+ assert.equal(drifted,undefined,'drifted ruleIndex must never substitute .one source onto .two');
+
+ // 4. Nested @media wrapping @keyframes and a sheet with a comment matching LOSSY still recover cleanly.
+ vm.runInContext(`
+  const sm = new CSSStyleSheet();
+  sm.replaceSync('/* ; color: ; */ @media (min-width: 1px) { @keyframes inner { 0% { background: var(--m); background-size: cover; } } .ok { color: green; } }');
+ `,ctx);
+ await new Promise(r=>setTimeout(r,20));
+ const mediaEntry=reports.at(-1)?.lossySheets.find(([,c])=>c.includes('@keyframes inner'));
+ assert.ok(mediaEntry,'@media wrapping @keyframes after lossy-looking comment must still recover');
+ assert.match(mediaEntry[1],/0%\s*\{\s*background:\s*var\(--m\)/);
+ assert.match(mediaEntry[1],/\.ok\s*\{\s*color:\s*green/);
+});
