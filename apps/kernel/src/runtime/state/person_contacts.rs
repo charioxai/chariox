@@ -25,8 +25,11 @@ pub(crate) struct PersonContactsLive {
     changes: RuntimeChangeSignal,
     /// Moves when photos of contacts that are here already came from another machine: a window asks for those again.
     photos: AtomicU64,
+    /// Moves when a write goes directly to the phone's address book (not Chariox's store), so local windows refresh
+    /// without advancing the durable store sequence that peer sync watches.
+    book_writes: AtomicU64,
     /// The latest imports, for an undo. In memory only.
-    imports: Mutex<VecDeque<(String, ImportUndo)>>,
+    imports: Mutex<VecDeque<(String, SavedImportUndo)>>,
     #[cfg(test)]
     test_contacts: Mutex<Option<TestContacts>>,
 }
@@ -237,7 +240,7 @@ impl KernelRuntimeState {
     }
 
     /// Answers the id an undo names the import by.
-    pub(crate) fn remember_contact_import(&self, undo: ImportUndo) -> String {
+    pub(crate) fn remember_contact_import(&self, undo: SavedImportUndo) -> String {
         let id = format!("imp-{}", uuid::Uuid::new_v4());
         let mut imports = self.contact_imports();
         imports.push_back((id.clone(), undo));
@@ -249,30 +252,57 @@ impl KernelRuntimeState {
 
     /// How many contacts were removed, restored and kept because they were changed since; `None` for an import that
     /// is not known any more.
-    pub(crate) fn undo_contact_import(
+    pub(crate) async fn undo_contact_import(
         &self,
         id: &str,
     ) -> Result<Option<(usize, usize, usize)>, DaemonError> {
-        let mut imports = self.contact_imports();
-        let Some(index) = imports.iter().position(|(known, _)| known == id) else {
+        let saved = {
+            let mut imports = self.contact_imports();
+            let Some(index) = imports.iter().position(|(known, _)| known == id) else {
+                return Ok(None);
+            };
+            imports.remove(index).map(|(_, undo)| undo)
+        };
+        let Some(saved) = saved else {
             return Ok(None);
         };
-        let mut done = (0, 0, 0);
-        self.change_contact_records(|records| {
-            let plan = imports[index].1.plan(records);
-            done = (plan.removed, plan.restored, plan.kept);
-            Ok(plan.changes)
-        })?;
-        imports.remove(index);
-        Ok(Some(done))
+        let result = match &saved {
+            SavedImportUndo::Chariox(undo) => {
+                let mut done = (0, 0, 0);
+                self.change_contact_records(|records| {
+                    let plan = undo.plan(records);
+                    done = (plan.removed, plan.restored, plan.kept);
+                    Ok(plan.changes)
+                })
+                .map(|_| done)
+            }
+            SavedImportUndo::PhoneBook(undo) => self.undo_book_import(undo).await,
+        };
+        match result {
+            Ok(done) => Ok(Some(done)),
+            Err(error) => {
+                // Keep the undo handle available when the store or phone address book failed.
+                self.contact_imports().push_back((id.to_owned(), saved));
+                Err(error)
+            }
+        }
     }
 
-    fn contact_imports(&self) -> std::sync::MutexGuard<'_, VecDeque<(String, ImportUndo)>> {
+    fn contact_imports(&self) -> std::sync::MutexGuard<'_, VecDeque<(String, SavedImportUndo)>> {
         self.owned
             .person_contacts
             .imports
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Notes a direct write to the phone's address book so local Contacts windows refresh without touching SQLite.
+    pub(super) fn record_book_write(&self) {
+        self.owned
+            .person_contacts
+            .book_writes
+            .fetch_add(1, Ordering::SeqCst);
+        self.person_contacts_moved();
     }
 
     /// Wakes those who watch the contacts, also when only the state of the phone's address book moved.
@@ -291,8 +321,14 @@ impl KernelRuntimeState {
 
     /// What the `person_contacts` resource says: that something moved, and nothing of a contact.
     pub(crate) fn person_contacts_resource(&self) -> Result<serde_json::Value, DaemonError> {
+        let sequence = self.person_contacts()?.sequence.saturating_add(
+            self.owned
+                .person_contacts
+                .book_writes
+                .load(Ordering::SeqCst),
+        );
         Ok(serde_json::json!({
-            "sequence": self.person_contacts()?.sequence,
+            "sequence": sequence,
             "photos": self.owned.person_contacts.photos.load(Ordering::SeqCst),
             "book": self.address_book_state()?,
         }))
@@ -345,16 +381,21 @@ pub(crate) fn book_missing_error(missing: BookMissing) -> (&'static str, &'stati
     match missing {
         BookMissing::NotLoadedYet => (
             "contacts_book_not_loaded",
-            "The phone's address book is not loaded yet. Try again.",
+            "The phone's address book is not loaded yet. Wait a moment and try again.",
         ),
         BookMissing::Unreadable => (
             "contacts_book_unreadable",
-            "The phone's address book could not be read right now. Try again.",
+            "The phone's address book could not be reached right now. Wait a moment and try again.",
         ),
     }
 }
 
-const CARD_ID_PREFIX: &str = "card-";
+pub(crate) enum SavedImportUndo {
+    Chariox(ImportUndo),
+    PhoneBook(super::address_book::BookImportUndo),
+}
+
+pub(crate) const CARD_ID_PREFIX: &str = "card-";
 
 /// The id a person is shown by: when a contact exists in both Chariox and the phone's address book,
 /// keep the stored Chariox id so edits and deletes still refer to the stored contact.
@@ -372,7 +413,7 @@ enum NamesFrom {
 }
 
 /// The address book's cards as contacts for one reading; nothing of them is stored.
-fn records_of_cards(cards: &[CardNow]) -> impl Iterator<Item = ContactRecord> + '_ {
+pub(crate) fn records_of_cards(cards: &[CardNow]) -> impl Iterator<Item = ContactRecord> + '_ {
     cards.iter().map(|card| {
         let stamp = Stamp {
             ms: 0,
@@ -385,4 +426,28 @@ fn records_of_cards(cards: &[CardNow]) -> impl Iterator<Item = ContactRecord> + 
             &stamp,
         )
     })
+}
+
+/// The address book's cards as contacts for import planning, carrying each card's existing photo
+/// fingerprint so imports keep existing photos and stay idempotent on repeat imports.
+pub(crate) fn records_of_cards_with_photos(cards: &[CardNow]) -> Vec<ContactRecord> {
+    cards
+        .iter()
+        .map(|card| {
+            let stamp = Stamp {
+                ms: 0,
+                n: 0,
+                r: "0".repeat(16),
+            };
+            let mut details = details_on_card(&card.card);
+            let parsed = crate::person_contacts::vcard::Card::parse(&card.card);
+            if let Some(bytes) = parsed.photo_bytes() {
+                details.photo = Some(crate::person_contacts::sha256_of(&bytes));
+            } else if parsed.has_photo_line() {
+                // Keep presence even if a photo is unreadable or oversized so import never overwrites it.
+                details.photo = Some(format!("book-photo-{}", card.uid));
+            }
+            ContactRecord::new(format!("{CARD_ID_PREFIX}{}", card.uid), &details, &stamp)
+        })
+        .collect()
 }

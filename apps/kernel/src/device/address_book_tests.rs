@@ -972,15 +972,20 @@ async fn contacts_list_get_and_by_number_read_kernel_and_address_book_together_a
     // 2. Contact only in kernel (Kalle Virtanen),
     // 3. Same contact in kernel (Aino Laine),
     // 4. Similar name in kernel (Riia Korhonen).
-    for (name, number, email) in [
+    // Seeded directly in Chariox's own store (pre-existing contacts from another machine).
+    let mut seed_changes = Vec::new();
+    for (idx, (name, number, email)) in [
         (
             "Kalle Virtanen",
             "+99 100 20102",
             Some("kalle@example.test"),
         ),
         ("Aino Laine", "+99 100 20103", None),
-        ("Riia Korhonen", "+99 100 20105", None),
-    ] {
+        ("Riika Korhonen", "+99 100 20105", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let details = crate::local::ContactDetails {
             name: name.into(),
             phones: vec![crate::local::ContactPhone {
@@ -996,10 +1001,17 @@ async fn contacts_list_get_and_by_number_read_kernel_and_address_book_together_a
                 .collect(),
             ..Default::default()
         };
-        ask_contacts(&router, PersonContactsCommand::Create { contact: details })
-            .await
-            .unwrap();
+        seed_changes.push(
+            crate::durable_state::person_contacts::ContactChange::Create {
+                id: format!("stored-{idx}"),
+                details: details.into(),
+            },
+        );
     }
+    router
+        .runtime_state()
+        .change_person_contacts(|_| Ok(seed_changes))
+        .unwrap();
 
     // Contact only in address book: found by list(query), list(email), get(id), by_number; number and email present.
     let bruno_list = ask_contacts(
@@ -1175,7 +1187,7 @@ async fn contacts_list_get_and_by_number_read_kernel_and_address_book_together_a
             "Aino Laine",
             "Bruno Alvarez",
             "Kalle Virtanen",
-            "Riia Korhonen",
+            "Riika Korhonen",
             "Riikka Korhonen",
         ]
     );
@@ -1198,7 +1210,7 @@ async fn contacts_list_get_and_by_number_read_kernel_and_address_book_together_a
         .map(|c| c["details"]["name"].as_str().unwrap())
         .collect();
     assert!(
-        similar_names.contains(&"Riikka Korhonen") && similar_names.contains(&"Riia Korhonen"),
+        similar_names.contains(&"Riikka Korhonen") && similar_names.contains(&"Riika Korhonen"),
         "similar names across both stores must both surface, got {similar_names:?}"
     );
 
@@ -1347,4 +1359,518 @@ async fn contacts_list_get_and_by_number_read_kernel_and_address_book_together_a
     assert_eq!(names.contacts.with_number("+99 100 20106").len(), 1);
     assert_eq!(names.contacts.with_email("aino@example.test").len(), 1);
     assert_eq!(names.contacts.with_number("+99 100 20103").len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn phone_writes_go_to_address_book_only_until_takeover_and_never_sync_to_peers() {
+    use crate::local::{
+        ContactDetails, ContactEmail, ContactPhone, LocalDaemonRequest, LocalDaemonResponse,
+        PersonContactsCommand,
+    };
+    use crate::runtime::command::KernelCommand;
+    use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
+    use serde_json::Value;
+
+    async fn ask_contacts(
+        router: &crate::runtime::router::CommandRouter,
+        command: PersonContactsCommand,
+    ) -> Result<Value, DaemonError> {
+        let request =
+            LocalDaemonRequest::PersonContacts(crate::local::PersonContactsRequest { command });
+        let cmd = KernelCommand::from_local_request("contacts-write-test", None, None, &request);
+        match router.dispatch(cmd, request).await? {
+            LocalDaemonResponse::PersonContacts { contacts } => {
+                Ok(serde_json::to_value(contacts).unwrap())
+            }
+            other => panic!("expected PersonContacts response, got {other:?}"),
+        }
+    }
+
+    let machine = machine_with(Eds::Phone, |waits| {
+        waits.call = Duration::from_millis(250);
+    })
+    .await;
+    // Existing card on the phone with a real PNG photo, group (CATEGORIES), and birthday (BDAY).
+    let tiny_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    machine.seed(&[card(&[
+        "UID:book-elena",
+        "FN:Elena Novak",
+        "TEL;TYPE=CELL:+99 100 30101",
+        "EMAIL:elena@example.test",
+        "CATEGORIES:Friends",
+        "BDAY:1990-01-02",
+        &format!("PHOTO;ENCODING=b;TYPE=PNG:{tiny_png_b64}"),
+    ])]);
+    let world = machine.world.clone();
+    let (router, _, _served) = running_on(machine);
+    let state = router.runtime_state();
+
+    // 1. Create on phone while not taken over: lands in EDS only, nothing in Chariox SQLite.
+    let created = ask_contacts(
+        &router,
+        PersonContactsCommand::Create {
+            contact: ContactDetails {
+                name: "Sami Koskinen".into(),
+                phones: vec![ContactPhone {
+                    number: "+99 100 30102".into(),
+                    label: None,
+                }],
+                emails: vec![ContactEmail {
+                    address: "sami@example.test".into(),
+                    label: None,
+                }],
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let sami_id = created["contact"]["id"].as_str().unwrap().to_owned();
+    assert!(
+        sami_id.starts_with("card-"),
+        "new contact on phone must live in EDS, got {sami_id}"
+    );
+    assert!(
+        state.person_contacts().unwrap().people().is_empty(),
+        "Chariox SQLite must remain empty while not taken over"
+    );
+    assert_eq!(
+        state
+            .durable_state_store()
+            .person_contacts_here()
+            .unwrap()
+            .sequence,
+        0
+    );
+    // Found by list, call/text/mail shared reader (number AND email).
+    let names = state.names_now().await.expect("names_now");
+    assert_eq!(names.contacts.with_number("+99 100 30102").len(), 1);
+    assert_eq!(names.contacts.with_email("sami@example.test").len(), 1);
+
+    // 2. Edit + Star (favourite) on an existing phone card: keeps photo, CATEGORIES, BDAY; zero SQLite writes.
+    let updated_elena = ask_contacts(
+        &router,
+        PersonContactsCommand::Update {
+            id: "card-book-elena".into(),
+            was: None,
+            now: ContactDetails {
+                name: "Elena Novak".into(),
+                phones: vec![ContactPhone {
+                    number: "+99 100 30199".into(),
+                    label: None,
+                }],
+                emails: vec![ContactEmail {
+                    address: "elena.new@example.test".into(),
+                    label: None,
+                }],
+                favorite: true,
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(updated_elena["contact"]["details"]["favorite"], true);
+    assert_eq!(
+        updated_elena["contact"]["details"]["phones"][0]["number"],
+        "+99 100 30199"
+    );
+    assert_eq!(
+        updated_elena["contact"]["details"]["emails"][0]["address"],
+        "elena.new@example.test"
+    );
+    let elena_card = world
+        .get()
+        .cards
+        .iter()
+        .find(|(uid, _)| uid == "book-elena")
+        .map(|(_, text)| text.clone())
+        .expect("elena card still in EDS");
+    let elena_parsed = crate::person_contacts::vcard::Card::parse(&elena_card);
+    assert!(
+        elena_parsed.photo_bytes().is_some(),
+        "photo must be kept on edit: {elena_card}"
+    );
+    assert!(
+        elena_card.contains("CATEGORIES:Friends"),
+        "group must be kept on edit: {elena_card}"
+    );
+    assert!(
+        elena_card.contains("BDAY:1990-01-02"),
+        "unknown fields must be kept on edit: {elena_card}"
+    );
+    assert!(
+        elena_card.contains("X-FOLKS-FAVOURITE:true"),
+        "star must be written on EDS card: {elena_card}"
+    );
+    assert!(state.person_contacts().unwrap().people().is_empty());
+
+    // 2b. Update with `was` preserves concurrent EDS edits made while the editor was open.
+    let elena_was: ContactDetails =
+        serde_json::from_value(updated_elena["contact"]["details"].clone()).unwrap();
+    {
+        let mut guard = world.get();
+        let (_, stored) = guard
+            .cards
+            .iter_mut()
+            .find(|(uid, _)| uid == "book-elena")
+            .unwrap();
+        *stored = stored.replace(
+            "END:VCARD",
+            "TEL;TYPE=WORK,VOICE:+99 100 30888\r\nEND:VCARD",
+        );
+    }
+    let mut elena_now = elena_was.clone();
+    elena_now.note = Some("concurrent safe".into());
+    let merged_elena = ask_contacts(
+        &router,
+        PersonContactsCommand::Update {
+            id: "card-book-elena".into(),
+            was: Some(elena_was),
+            now: elena_now,
+        },
+    )
+    .await
+    .unwrap();
+    let elena_phones: Vec<&str> = merged_elena["contact"]["details"]["phones"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["number"].as_str().unwrap())
+        .collect();
+    assert!(
+        elena_phones.contains(&"+99 100 30199") && elena_phones.contains(&"+99 100 30888"),
+        "concurrent EDS phone must be kept when `was` is passed: {elena_phones:?}"
+    );
+    assert_eq!(
+        merged_elena["contact"]["details"]["note"],
+        "concurrent safe"
+    );
+
+    // 3. Delete phone card: removed from EDS, zero SQLite writes.
+    ask_contacts(
+        &router,
+        PersonContactsCommand::Delete {
+            id: sami_id.clone(),
+        },
+    )
+    .await
+    .unwrap();
+    let after_del = ask_contacts(
+        &router,
+        PersonContactsCommand::List {
+            query: Some("Sami".into()),
+            limit: None,
+            offset: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_del["total"], 0);
+    assert!(state.person_contacts().unwrap().people().is_empty());
+
+    // 4. Import vCard (with photo) + UndoImport: writes to EDS only, zero SQLite writes.
+    let vcf = format!(
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Noora Mäkinen\r\nTEL;TYPE=CELL:+99 100 30103\r\nEMAIL:noora@example.test\r\nPHOTO;ENCODING=b;TYPE=PNG:{tiny_png_b64}\r\nEND:VCARD\r\n"
+    );
+    let preview = ask_contacts(
+        &router,
+        PersonContactsCommand::PreviewImport {
+            vcard_text: Some(vcf.clone()),
+            path: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(preview["new_count"], 1);
+    let imported = ask_contacts(
+        &router,
+        PersonContactsCommand::ImportVcard {
+            vcard_text: Some(vcf.clone()),
+            path: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(imported["created"], 1);
+    let batch_id = imported["batch_id"].as_str().unwrap().to_owned();
+    assert!(state.person_contacts().unwrap().people().is_empty());
+    let noora_card = world
+        .get()
+        .cards
+        .iter()
+        .find(|(_, text)| text.contains("Noora"))
+        .map(|(_, text)| text.clone())
+        .expect("imported card in EDS");
+    assert!(
+        crate::person_contacts::vcard::Card::parse(&noora_card)
+            .photo_bytes()
+            .is_some(),
+        "imported photo must be on EDS card: {noora_card}"
+    );
+    // Re-importing the exact same vCard with photo is idempotent (unchanged, not merged).
+    let re_preview = ask_contacts(
+        &router,
+        PersonContactsCommand::PreviewImport {
+            vcard_text: Some(vcf.clone()),
+            path: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(re_preview["unchanged_count"], 1);
+    assert_eq!(re_preview["merge_count"], 0);
+    let re_imported = ask_contacts(
+        &router,
+        PersonContactsCommand::ImportVcard {
+            vcard_text: Some(vcf),
+            path: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(re_imported["unchanged"], 1);
+    assert_eq!(re_imported["merged"], 0);
+    // Importing a matching card with a different photo must NOT overwrite Elena's existing EDS photo.
+    let elena_photo_before = crate::person_contacts::vcard::Card::parse(
+        &world
+            .get()
+            .cards
+            .iter()
+            .find(|(uid, _)| uid == "book-elena")
+            .unwrap()
+            .1,
+    )
+    .photo_bytes()
+    .expect("elena photo before");
+    let other_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAQAAADZc7J/AAAAEElEQVR42mP8/5+BGYwYAAABwQAB92v5tQAAAABJRU5ErkJggg==";
+    let elena_vcf = format!(
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Elena Novak\r\nTEL;TYPE=CELL:+99 100 30199\r\nEMAIL:elena.extra@example.test\r\nPHOTO;ENCODING=b;TYPE=PNG:{other_png_b64}\r\nEND:VCARD\r\n"
+    );
+    let elena_import = ask_contacts(
+        &router,
+        PersonContactsCommand::ImportVcard {
+            vcard_text: Some(elena_vcf),
+            path: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(elena_import["merged"], 1);
+    let elena_photo_after = crate::person_contacts::vcard::Card::parse(
+        &world
+            .get()
+            .cards
+            .iter()
+            .find(|(uid, _)| uid == "book-elena")
+            .unwrap()
+            .1,
+    )
+    .photo_bytes()
+    .expect("elena photo after");
+    assert_eq!(
+        elena_photo_after, elena_photo_before,
+        "import must never overwrite an existing EDS photo"
+    );
+    let undone = ask_contacts(&router, PersonContactsCommand::UndoImport { batch_id })
+        .await
+        .unwrap();
+    assert_eq!(undone["removed"], 1);
+    assert!(world
+        .get()
+        .cards
+        .iter()
+        .all(|(_, text)| !text.contains("Noora")));
+
+    // 5. Peer machine asking for contact changes sees NOTHING from any phone-address-book write.
+    let RelayPeerResponse::ContactChanges {
+        contacts: peer_records,
+        ..
+    } = state
+        .serve_contacts_peer(
+            "peer-laptop",
+            RelayPeerRequest::ReadContactChanges { after: None },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected ContactChanges");
+    };
+    assert!(
+        peer_records.0.is_empty(),
+        "no phone-book contact may ever sync to another machine, got {}",
+        peer_records.0.len()
+    );
+
+    // 6. Unreachable address book on write: clear refusal, NEVER silently saves to Chariox SQLite.
+    world.get().hangs = true;
+    let create_err = ask_contacts(
+        &router,
+        PersonContactsCommand::Create {
+            contact: ContactDetails {
+                name: "Lost Never".into(),
+                phones: vec![ContactPhone {
+                    number: "+99 100 30109".into(),
+                    label: None,
+                }],
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(create_err).0, "contacts_book_unreadable");
+    assert!(
+        state.person_contacts().unwrap().people().is_empty(),
+        "unreachable address book must never silently write to Chariox SQLite"
+    );
+    world.get().hangs = false;
+
+    // 7. Pre-existing Chariox contact stays readable and editing it stays in Chariox only (not duplicated to EDS).
+    state
+        .change_person_contacts(|_| {
+            Ok(vec![
+                crate::durable_state::person_contacts::ContactChange::Create {
+                    id: "cloud-only-1".into(),
+                    details: ContactDetails {
+                        name: "Mikko Stored".into(),
+                        phones: vec![ContactPhone {
+                            number: "+99 100 30110".into(),
+                            label: None,
+                        }],
+                        ..Default::default()
+                    }
+                    .into(),
+                },
+            ])
+        })
+        .unwrap();
+    let eds_count_before = world.get().cards.len();
+    ask_contacts(
+        &router,
+        PersonContactsCommand::Update {
+            id: "cloud-only-1".into(),
+            was: None,
+            now: ContactDetails {
+                name: "Mikko Stored".into(),
+                phones: vec![ContactPhone {
+                    number: "+99 100 30111".into(),
+                    label: None,
+                }],
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(world.get().cards.len(), eds_count_before);
+
+    // 8. After takeover: Create writes to Chariox SQLite as today, and stale `card-<uid>` Update/Delete
+    // are refused with `contacts_not_found` without touching EDS.
+    state.take_address_book_over().await.unwrap();
+    world.get().calls.clear();
+    let stale_update_err = ask_contacts(
+        &router,
+        PersonContactsCommand::Update {
+            id: "card-book-elena".into(),
+            was: None,
+            now: ContactDetails {
+                name: "Elena Stale".into(),
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(stale_update_err).0, "contacts_not_found");
+    let stale_delete_err = ask_contacts(
+        &router,
+        PersonContactsCommand::Delete {
+            id: "card-book-elena".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(code(stale_delete_err).0, "contacts_not_found");
+    assert!(
+        world.get().calls.is_empty(),
+        "post-takeover stale card-<uid> writes must not touch EDS, saw {:?}",
+        world.get().calls
+    );
+    let after_takeover = ask_contacts(
+        &router,
+        PersonContactsCommand::Create {
+            contact: ContactDetails {
+                name: "Olli Taken".into(),
+                phones: vec![ContactPhone {
+                    number: "+99 100 30112".into(),
+                    label: None,
+                }],
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!after_takeover["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .starts_with("card-"));
+
+    // 9. After put_book_back: Create writes directly to EDS again, not Chariox SQLite.
+    state.put_address_book_back().await.unwrap();
+    let seq_before_back_create = state
+        .durable_state_store()
+        .person_contacts_here()
+        .unwrap()
+        .sequence;
+    let after_back = ask_contacts(
+        &router,
+        PersonContactsCommand::Create {
+            contact: ContactDetails {
+                name: "Katri Back".into(),
+                phones: vec![ContactPhone {
+                    number: "+99 100 30113".into(),
+                    label: None,
+                }],
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(after_back["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .starts_with("card-"));
+    assert_eq!(
+        state
+            .durable_state_store()
+            .person_contacts_here()
+            .unwrap()
+            .sequence,
+        seq_before_back_create
+    );
+
+    // 10. Non-phone machine without EDS: Create writes to Chariox SQLite as today.
+    let (desktop_router, _, _desktop_served) = running_on(machine_with(Eds::Missing, |_| {}).await);
+    let desktop_created = ask_contacts(
+        &desktop_router,
+        PersonContactsCommand::Create {
+            contact: ContactDetails {
+                name: "Desk Person".into(),
+                phones: vec![ContactPhone {
+                    number: "+99 100 30114".into(),
+                    label: None,
+                }],
+                ..Default::default()
+            },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!desktop_created["contact"]["id"]
+        .as_str()
+        .unwrap()
+        .starts_with("card-"));
 }

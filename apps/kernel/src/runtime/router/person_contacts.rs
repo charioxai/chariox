@@ -7,8 +7,9 @@ use crate::local::{
 };
 use crate::person_contacts::{Details, Item, Person, ShownContacts};
 use crate::runtime::command::KernelCommand;
+use crate::runtime::state::address_book::ContactWriteTarget;
 use crate::runtime::state::person_contacts::{
-    book_missing_error, primary_contact_id, BookMissing, NamesNow,
+    book_missing_error, primary_contact_id, BookMissing, NamesNow, CARD_ID_PREFIX,
 };
 use crate::runtime::state::KernelRuntimeState;
 
@@ -82,16 +83,32 @@ async fn run(
         }
         PersonContactsCommand::Create { contact: details } => {
             let details = checked(details)?;
-            let id = uuid::Uuid::new_v4().to_string();
-            let created = ContactChange::Create {
-                id: id.clone(),
-                details,
-            };
-            let shown = state.change_person_contacts(|_| Ok(vec![created]))?;
-            Ok(contact(known(&shown, &id)?))
+            match state.contact_write_target().await? {
+                ContactWriteTarget::PhoneAddressBook(_) => Ok(PersonContactsResult::Contact {
+                    contact: state.create_book_card(&details).await?,
+                }),
+                ContactWriteTarget::CharioxStore => {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let created = ContactChange::Create {
+                        id: id.clone(),
+                        details,
+                    };
+                    let shown = state.change_person_contacts(|_| Ok(vec![created]))?;
+                    Ok(contact(known(&shown, &id)?))
+                }
+            }
         }
         PersonContactsCommand::Update { id, was, now } => {
             let now = checked(now)?;
+            if !state.address_book_is_followed() {
+                if let Some(uid) = id.strip_prefix(CARD_ID_PREFIX) {
+                    return Ok(PersonContactsResult::Contact {
+                        contact: state
+                            .update_book_card(uid, was.map(Into::into), &now)
+                            .await?,
+                    });
+                }
+            }
             let shown = state.change_person_contacts(|shown| {
                 let person = known(shown, &id)?;
                 let was = was.unwrap_or_else(|| ContactDetails::from(&person.details));
@@ -100,6 +117,12 @@ async fn run(
             Ok(contact(known(&shown, &id)?))
         }
         PersonContactsCommand::Delete { id } => {
+            if !state.address_book_is_followed() {
+                if let Some(uid) = id.strip_prefix(CARD_ID_PREFIX) {
+                    state.delete_book_card(uid).await?;
+                    return Ok(PersonContactsResult::Deleted { id });
+                }
+            }
             state.change_person_contacts(|shown| {
                 let ids = &known(shown, &id)?.ids;
                 Ok(ids
@@ -134,7 +157,7 @@ async fn run(
         PersonContactsCommand::ImportVcard { vcard_text, path } => {
             import::import(state, vcard_text, path).await
         }
-        PersonContactsCommand::UndoImport { batch_id } => import::undo(state, batch_id),
+        PersonContactsCommand::UndoImport { batch_id } => import::undo(state, batch_id).await,
         PersonContactsCommand::ExportVcard { ids, offset } => {
             import::export(state, ids, offset).await
         }

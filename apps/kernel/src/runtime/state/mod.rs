@@ -193,7 +193,7 @@ mod passkey_prompts;
 pub(crate) use passkey_prompts::INTERACTION_CLOSED;
 #[cfg(test)]
 pub(crate) use passkey_prompts::PASSKEY_ALREADY_ANSWERED;
-mod address_book;
+pub(crate) mod address_book;
 mod contact_sync;
 mod legacy_room_owner;
 mod metadata_utility_scratch;

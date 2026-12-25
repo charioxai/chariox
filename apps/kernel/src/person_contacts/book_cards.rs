@@ -5,6 +5,58 @@ use super::{Cards, Details, Item};
 /// Cards with the photos this machine keeps: the photo's bytes for its sha256.
 pub(crate) struct BookCards<'a>(pub(crate) &'a dyn Fn(&str) -> Option<Vec<u8>>);
 
+/// Builds or updates a phone address book vCard without stamping `X-CHARIOX-ID`.
+/// When updating an existing card, preserves unknown vCard properties (`CATEGORIES`, `ADR`, `BDAY`,
+/// `X-*`) and keeps any existing `PHOTO` unless `photo` explicitly provides replacement bytes.
+pub(crate) fn card_with_details(
+    existing: Option<&str>,
+    details: &Details,
+    photo: Option<&[u8]>,
+) -> String {
+    let mut fields = Fields {
+        name: details.name.clone(),
+        phones: Vec::new(),
+        emails: Vec::new(),
+        note: details.note.clone(),
+        organization: details.organization.clone(),
+        favorite: details.favorite,
+        is_me: details.is_me,
+    };
+    let mut aliases = Vec::new();
+    let mut lines = Vec::new();
+    for item in &details.items {
+        match item {
+            Item::Phone(phone) => fields.phones.push(phone.clone()),
+            Item::Email(email) => fields.emails.push(email.clone()),
+            Item::Alias(alias) => aliases.push(alias.clone()),
+            Item::CardLine(line) => lines.push(line.clone()),
+            Item::Handle(_) | Item::NotSameAs(_) | Item::JoinedId(_) => {}
+        }
+    }
+    let mut card = match existing {
+        Some(existing) => {
+            let mut card = Card::parse(existing);
+            card.set(&fields);
+            card
+        }
+        None => Card::new(&fields),
+    };
+    card.set_aliases(&aliases);
+    if !lines.is_empty() {
+        let mut merged = card.other_lines();
+        for line in lines {
+            if !merged.contains(&line) {
+                merged.push(line);
+            }
+        }
+        card.set_other_lines(&merged);
+    }
+    if let Some(bytes) = photo {
+        card.set_photo(Some(bytes));
+    }
+    card.to_text()
+}
+
 /// What a card says, without its photo.
 pub(crate) fn details_on_card(card: &str) -> Details {
     let card = Card::parse(card);
