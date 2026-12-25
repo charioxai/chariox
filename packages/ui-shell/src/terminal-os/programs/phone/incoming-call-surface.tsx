@@ -117,7 +117,7 @@ export const incomingCallStyles = `
 .terminal-os .incoming-call-screen-badge { display: grid; place-items: center; width: calc(var(--px) * 64); height: calc(var(--px) * 64); border-radius: calc(var(--px) * 999); border: var(--rule); background: var(--panel); color: var(--ink); }
 .terminal-os .incoming-call-screen-badge > .icon { width: calc(var(--px) * 28); height: calc(var(--px) * 28); }
 .terminal-os .incoming-call-screen-badge[data-known-caller] { border: 0; }
-.terminal-os .incoming-call-screen-badge > .contacts-avatar { width: 100%; height: 100%; }
+.terminal-os .incoming-call-screen-badge[data-known-caller] > .contacts-avatar { width: 100%; height: 100%; }
 .terminal-os .incoming-call-screen-head { display: grid; width: 100%; min-width: 0; gap: var(--density-gap); }
 .terminal-os .incoming-call-screen-kicker { color: var(--ink); font-weight: 500; }
 .terminal-os dialog.call-layer.incoming-call-screen[data-agent-call-fullscreen][open] { padding-inline: calc(var(--density-gap) * 2); padding-bottom: calc(24 * var(--px) + env(safe-area-inset-bottom, 0px)); }

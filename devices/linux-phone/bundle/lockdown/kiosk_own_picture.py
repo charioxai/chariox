@@ -119,14 +119,14 @@ class OwnPicture:
         before, self._box = self._box, Gtk.Fixed()
         self._labels = {}
         self._buttons = {}
-        parts = self._look["ringing_unknown" if screen == "ringing" and not call["name"] else screen]
+        name = call and (call["name"] or "").strip()
+        parts = self._look["ringing_unknown" if screen == "ringing" and not name else screen]
         for surface, height in (("ground", size[1]), ("bar", round(self._status_height * self._scale))):
             paper = Gtk.Box()
             paper.set_size_request(size[0], height)
             self._style(paper, f"* {{ background: {parts[surface][base]['background']}; }}")
             self._box.put(paper, 0, 0)
         number = call and call["number"] and dial_number(call["number"], self._look["twoDigitCountryCodes"])
-        name = call and call["name"]
         texts = {
             "time": time.strftime("%H:%M"),
             "clock": time.strftime("%H:%M"),
