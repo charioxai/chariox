@@ -7,7 +7,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node build.mjs",
     "lint": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test dist-test/*.test.js browser.test.mjs start-reload.test.mjs capture.test.mjs app-request-place.test.mjs lock-swipe.test.mjs page-pinch.test.mjs assistant-window.test.mjs call-screen.test.mjs lock-shell.test.mjs prompt-window-focus-send.test.mjs steady-titles.test.mjs press-feedback.test.mjs fixed-sizes.test.mjs"
+    "test": "node --test dist-test/*.test.js browser.test.mjs start-reload.test.mjs capture.test.mjs app-request-place.test.mjs lock-swipe.test.mjs phone-cold-start.test.mjs page-pinch.test.mjs assistant-window.test.mjs call-screen.test.mjs lock-shell.test.mjs prompt-window-focus-send.test.mjs steady-titles.test.mjs press-feedback.test.mjs fixed-sizes.test.mjs"
   },
   "dependencies": {
     "@chariox/control-plane-none": "workspace:*",

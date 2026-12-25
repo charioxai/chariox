@@ -1079,7 +1079,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const talkingTo = assistantFocus?.row?.session_id && assistantFocus.row.agent_id
     ? { kernelId: assistantFocus.row.kernel_id, sessionId: assistantFocus.row.session_id, agentId: assistantFocus.row.agent_id }
     : promptWindow?.kind === "room" && focusedAgentId ? { kernelId: promptWindow.room.kernelId, sessionId: promptWindow.room.sessionId, agentId: focusedAgentId } : null
-  const asksAboutTalk = useTalkWhileLocked(navigator, kernelChoicesOutline, kiosk ? localKernelId : null, talkingTo)
+  useTalkWhileLocked(navigator, kernelChoicesOutline, kiosk ? localKernelId : null, talkingTo)
   const [pendingLockCard, setPendingLockCard] = useState<{
     readonly kernelId: KernelId
     readonly cardId: string
@@ -1519,7 +1519,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           targets={bannerTargets}
         />
       ) : null}
-      {asksAboutTalk && !incomingCallSurface && localKernelId && session.status === "ready" ? <Suspense fallback={null}><LazyTalkQuestion navigator={navigator} kernelId={localKernelId} /></Suspense> : null}
       <ShellToasts
         host={host}
         navigator={navigator}
@@ -1585,7 +1584,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
 
 const PhoneStatusBar = lazy(() => withWindowDecoders(import("./phone-status-bar.js")))
 const LazyBrowserAudioPill = lazy(() => import("./browser-audio-indicator.js").then(m => ({ default: m.BrowserAudioPill })))
-const LazyTalkQuestion = lazy(() => import("./talk-question.js"))
 const LazyDeviceLockScreen = lazy(() => import("./lock-screen.js"))
 const phoneAssistantHost = deferredChunk("phone-assistant-host", () => import("./phone-assistant-host.js"))
 export const loadPhoneAssistantHost = phoneAssistantHost.load
