@@ -165,7 +165,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell .files-transfer-spinner,
   .terminal-os .shell .store-progress-ring[data-indeterminate="true"],
   .terminal-os .workspace-panel-button-spinner,
-  .terminal-os .extension-row[aria-busy="true"] .extension-row-main strong::after,
+  .terminal-os .extension-row[aria-busy="true"] .extension-row-main .extension-row-name::after,
   .terminal-os .kernel-browser-tab-loading-bar,
   .terminal-os .kernel-browser-tab-loading-spinner,
   .terminal-os .shell .workspace-app-view .app-view-progress.is-indeterminate .app-view-progress-bar { will-change: transform; }

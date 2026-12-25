@@ -13,6 +13,7 @@ import { screenshotStyles } from "../styles/screenshot.js"
 import { hiddenAnimationStyles } from "./hidden-animation-styles.js"
 import { NotificationBanners, type BannerTargets } from "./notification-banner.js"
 import { notificationBannerStyles } from "./notification-banner-styles.js"
+import { outOfReach } from "./out-of-reach.js"
 import { CARD_OPENING_WAIT_MS, useCardOnScreen } from "./passkey-card-on-screen.js"
 import { ChunkedPasskeyPopup } from "./passkey-popup-chunk.js"
 import { phoneFloatingStyles } from "./phone-floating-styles.js"
@@ -128,8 +129,8 @@ test("row 1912: a card's sheet that opens with the banner leaves the banner alon
   document.body.append(page)
   t.after(async () => { await act(async () => root.unmount()); page.remove() })
   await act(async () => root.render(<div className="shell"><div className="desktop" /><div data-notification-banner-layer /><div className="shell-overlay"><section role="dialog" aria-modal="true"><PhoneSheetControls back={() => {}} /></section></div></div>))
-  assert.equal(page.querySelector<HTMLElement>(".desktop")!.inert, true, "what the sheet covers takes no input")
-  assert.notEqual(page.querySelector<HTMLElement>("[data-notification-banner-layer]")!.inert, true)
+  assert.ok(page.querySelector(".desktop")!.matches(outOfReach), "what the sheet covers takes no input")
+  assert.equal(page.querySelector("[data-notification-banner-layer]")!.closest(outOfReach), null)
 })
 
 test("row 1912: what leaves takes no input and still moves", () => {
