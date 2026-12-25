@@ -112,3 +112,60 @@ fn an_early_start_stays_inside_the_first_sentence_and_waits_for_the_first_words(
         ["Well, you have 1,500 unread letters,"]
     );
 }
+
+#[test]
+fn streaming_fenced_code_blocks_are_skipped_without_splitting_or_reading_code_aloud() {
+    let mut splitter = SentenceSplitter::starting_early();
+    assert_eq!(
+        splitter.push(&added("a", "Here is the patch.\n\n``")),
+        ["Here is the patch."],
+        "incomplete backtick opener waits for newline"
+    );
+    assert!(
+        splitter
+            .push(&added(
+                "a",
+                "`python\ndef greet(name):\n    return f'hi {name}. '\n"
+            ))
+            .is_empty(),
+        "punctuation and colons inside an open code fence must never split or emit"
+    );
+    assert!(
+        splitter
+            .push(&added("a", "print('still inside.')\n```"))
+            .is_empty(),
+        "closing fence waits for newline or flush"
+    );
+    assert_eq!(
+        splitter.push(&added("a", "\n\nNow run the tests. ")),
+        ["Now run the tests."],
+        "prose after the closed fence resumes cleanly"
+    );
+    assert!(splitter.flush().is_empty());
+}
+
+#[test]
+fn unclosed_fenced_code_block_at_eof_is_dropped_on_flush() {
+    let mut splitter = SentenceSplitter::default();
+    assert_eq!(
+        splitter.push(&added("a", "Intro sentence.\n~~~sh\necho secret. next\n")),
+        ["Intro sentence."]
+    );
+    assert!(
+        splitter.flush().is_empty(),
+        "unclosed fence must not be spoken on flush"
+    );
+}
+
+#[test]
+fn prose_immediately_before_code_fence_without_trailing_punctuation_is_emitted_and_code_skipped() {
+    let mut splitter = SentenceSplitter::default();
+    assert_eq!(
+        splitter.push(&added(
+            "a",
+            "Run this command\n```bash\ncargo test\n```\nThen restart."
+        )),
+        ["Run this command"]
+    );
+    assert_eq!(splitter.flush(), ["Then restart."]);
+}

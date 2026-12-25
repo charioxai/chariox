@@ -1093,10 +1093,19 @@ impl KernelRuntimeOwnedState {
         entry: &crate::history::SessionHistoryEntry,
         merge_key: &str,
     ) -> Option<crate::history::HistoryEvent> {
+        self.upsert_operational_history_row_with_prompt(entry, merge_key, None)
+    }
+
+    pub fn upsert_operational_history_row_with_prompt(
+        &self,
+        entry: &crate::history::SessionHistoryEntry,
+        merge_key: &str,
+        prompt_id: Option<&str>,
+    ) -> Option<crate::history::HistoryEvent> {
         let entry = self
             .room_secret_observations
             .protect_transcript_entry(entry.clone());
-        let context = self.operational_history_context(&entry, None, None, None);
+        let context = self.operational_history_context(&entry, prompt_id, None, None);
         let _append_guard = self.transcript_history_append_guard();
         let stored = self
             .operational_history_store

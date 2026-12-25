@@ -23,6 +23,7 @@ class FakeAudioContext implements VoiceAudioContext {
   destination = { kind: "destination" }
   state: "running" | "suspended" | "closed" = "running"
   resumed = 0
+  suspended = 0
   closed = 0
   resumeGate: Promise<void> | null = null
   readonly buffers: { channels: number; length: number; sampleRate: number; data: Float32Array; duration: number }[] = []
@@ -39,6 +40,11 @@ class FakeAudioContext implements VoiceAudioContext {
     this.resumed++
     if (this.resumeGate) await this.resumeGate
     this.state = "running"
+  }
+
+  async suspend(): Promise<void> {
+    this.suspended++
+    this.state = "suspended"
   }
 
   async close(): Promise<void> {
@@ -137,6 +143,7 @@ test("stop() halts active playback immediately and cancels playback waiting on r
   assert.ok(elapsedMs < 20, `stop took ${elapsedMs}ms`)
   assert.equal(ctx.sources[0]!.stoppedAt, 0)
   assert.equal(ctx.sources[0]!.disconnected, true)
+  assert.equal(ctx.suspended, 1, "stop() suspends running AudioContext so PipeWire sink-input corks immediately")
 
   // If stop() runs while waiting for a suspended AudioContext to resume, no source starts.
   let releaseResume = () => {}
