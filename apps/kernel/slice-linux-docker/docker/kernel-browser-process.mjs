@@ -1,4 +1,4 @@
-import {displayGeometry as geometry, pageBound, chromeBandHeight, featureOn} from './kernel-browser-geometry.mjs';
+import {displayGeometry as geometry, pageBound, boundedPage, chromeBandHeight, featureOn} from './kernel-browser-geometry.mjs';
 // MD-2: host Chromium lifetime. Never touches a slice or an existing Chrome.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -72,7 +72,8 @@ export const launchFlagVisibility = {
 
 // MP-08/MP-10: a private owned window renders at the viewer's device scale
 // natively (emulated view scaling renders text differently from CDP).
-export function launchArguments(profile, headless, display = false, scale = 1, videoDecode = [], identity = [], ownedDesktop = false, platformDisableFeatures = []) {
+export function launchArguments(profile, headless, display = false, scale = 1, videoDecode = [], identity = [], ownedDesktop = false, platformDisableFeatures = [], windowLayout = null) {
+  const initialSize = windowLayout ?? geometry;
   // Chrome takes the last --enable-features, so the decode features and the overlay scrollbars travel in one flag. Overlay scrollbars
   // take no room: a page sized to 100vw (a banner, an ad) fits the window instead of scrolling sideways, as it does in the Chrome of
   // a person on a Mac, and the viewer's mirror lays the page out without a gutter too (browser-mirror2-scrollbar.ts in the web app).
@@ -100,7 +101,7 @@ export function launchArguments(profile, headless, display = false, scale = 1, v
     "--disable-blink-features=AutomationControlled",
     // Without a usable GPU Chromium refuses WebGL unless software GL is opted in; real GPUs still win.
     "--enable-unsafe-swiftshader", `--enable-features=${features.join(",")}`,
-    `--window-size=${geometry.width},${geometry.height+(display?chromeBandHeight:0)}`, ...(headless ? ["--headless=new"] : []),
+    `--window-size=${initialSize.width},${initialSize.height+(display?chromeBandHeight:0)}`, ...(headless ? ["--headless=new"] : []),
     // Row 665: keep background tabs' timers and renderers unthrottled on both headed Linux and headless/macOS.
     "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
     // MP-08/MP-10: remote panels have no shared physical LCD subpixel order.
@@ -140,6 +141,7 @@ export class HostChromium {
     this.browserPid = null;
     this.lastExit = null;
     this.activeLaunch = null;
+    this.launchWindowSize = null;
     // A resized browser window must remain inside its owned screen. Its page
     // renders at native density; screenshot DPR does not enlarge this desktop.
     // Headless Linux has no owned X11 desktop and keeps native displayGeometry.dpr (2x).
@@ -182,7 +184,7 @@ export class HostChromium {
     };
     watch.timer = setTimeout(check, interval); watch.timer.unref?.();
   }
-  async start({ preserveDesktop = false } = {}) {
+  async start({ preserveDesktop = false, windowLayout = null } = {}) {
     const keepDesktop = preserveDesktop && this.desktop?.isLive?.() === true;
     if (this.child && this.child.exitCode === null && this.child.signalCode === null) {
       if (this.connection?.isOpen()) return this.connection;
@@ -246,9 +248,15 @@ export class HostChromium {
       const headless = headlessLaunch(process.platform, environment);
       const identity = headless ? headlessIdentityArguments(process.platform, await readBrowserMajor(binary, environment)) : [];
       const ownedDesktop = Boolean(this.desktop?.binding());
+      const headed = Boolean(ownedDesktop || this.display);
+      const initialWindow = Number.isSafeInteger(windowLayout?.width) && Number.isSafeInteger(windowLayout?.height)
+        && windowLayout.width >= 320 && windowLayout.height >= 200
+        ? boundedPage(windowLayout.width, windowLayout.height, headed ? pageBound.headed : pageBound.headless)
+        : null;
+      this.launchWindowSize = initialWindow;
       const args = launchArguments(profile,
         headless, featureOn("CHARIOX_KERNEL_BROWSER_DISPLAY",environment) || featureOn("CHARIOX_KERNEL_BROWSER_MIRROR",environment), ownedDesktop ? 1 : this.scale,
-        platformPolicy(process.platform).videoDecodeArguments(environment), identity, ownedDesktop, platformPolicy(process.platform).disableFeatures());
+        platformPolicy(process.platform).videoDecodeArguments(environment), identity, ownedDesktop, platformPolicy(process.platform).disableFeatures(), initialWindow);
       this.policy = (this.browserUser || process.platform === "linux" && linux.policyNamespaceAvailable()) ? "managed" : "unavailable";
       if (process.platform === "linux" && this.appStorageRoot && this.policy !== "managed") throw new Error("MP-11: browser isolation unavailable; run Chariox browser Setup to enable private namespaces");
       if (this.policy === "managed") linux.requirePivotRoot();
@@ -414,6 +422,7 @@ export class HostChromium {
     this.child = null;
     this.browserPid = null;
     this.connection = null;
+    this.launchWindowSize = null;
     const releaseResources = async () => {
       try { await this.temporaryDirectory?.close(); this.temporaryDirectory = null; }
       finally { await this.retireNamespace(); }

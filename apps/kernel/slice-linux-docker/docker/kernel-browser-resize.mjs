@@ -76,7 +76,7 @@ export async function resizeBrowserPage(host,tab,command,signal){
  }else{
   // Headless Tabs can retain different emulated layouts. Only the shared
   // window's last size (or its launch size) describes its actual content area.
-  page=host.windowLayout??displayGeometry;
+  page=host.windowLayout??host.chromium?.launchWindowSize??displayGeometry;
  }
  const {windowId,bounds}=await connection.send('Browser.getWindowForTarget',{targetId:tab.target_id});current();
  if(bounds?.windowState!=='normal')throw new ResizeRefusal('window_not_normal');
@@ -133,18 +133,21 @@ export async function resizeBrowserPage(host,tab,command,signal){
   throw new ResizeRefusal('window_lease_retired',lastError);
  };
  const hasActiveDisplay=[...(host.displays?.values()??[])].some(stream=>!stream.parked);
+ const hasViewer=hasActiveDisplay||(host.mirror?.streams?.size??0)>0;
  if(hasActiveDisplay&&hasNativeWindows){await rebindAfterResize();current();}
  else if(hasNativeWindows)void Promise.resolve(host.rebindWindows?.()).catch(()=>{});
  // Row 487: visible pages that asked to follow a resize are admitted on the new window now; delivery waits for it.
  void rebindResizedDisplays(host);
  // A headed Chrome reports the new window and page sizes at once, but routes input by the last frame it drew: until it
  // draws one at the new size, a click or wheel in the newly exposed area is dropped or reaches the frame that was there
- // before (real Chromium: 200-500 ms). A capture of the shown Tab's viewport draws that frame before the answer. It is
- // unclipped (a clip is in document coordinates and would move a scrolled page) at the page's own scale, so it changes
- // no presentation and bypasses the presentation fence. A hidden or minimized Tab, or a renderer too busy to say, draws
- // nothing to wait for. The wait is best-effort and bounded: the resize is already applied, so a frame not drawn within a
- // second, or a failed read, is recorded and the resize answered.
- if(headed){
+ // before (real Chromium: 200-500 ms). A capture of the shown Tab's viewport draws that frame before the answer when a
+ // viewer is watching. When nobody is looking yet (cold start, agent-only resize) no input is routed to a drawn frame,
+ // so skipping the capture avoids a 1 s wait on a loading page. It is unclipped (a clip is in document coordinates and
+ // would move a scrolled page) at the page's own scale, so it changes no presentation and bypasses the presentation
+ // fence. A hidden or minimized Tab, or a renderer too busy to say, draws nothing to wait for. The wait is best-effort
+ // and bounded: the resize is already applied, so a frame not drawn within a second, or a failed read, is recorded and
+ // the resize answered.
+ if(headed&&hasViewer){
   let answered=false;
   const frame=(async()=>{
    if(await browser.inputCapture?.visibility?.(connection,sessionId,true)!==true||answered)return null;

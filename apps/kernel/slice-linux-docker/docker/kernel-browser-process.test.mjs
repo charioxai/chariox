@@ -708,3 +708,14 @@ test('row 2072 at rest the host asks its helper threads for nothing', linuxOnly,
   assert(seen.length <= 1, `${seen.length - 1} looks in 1.3 seconds`);
  });
 });
+
+test('row 2406: launchArguments passes saved windowLayout to --window-size and keeps default geometry when absent', async () => {
+ const {launchArguments} = await import('./kernel-browser-process.mjs');
+ const {displayGeometry} = await import('./kernel-browser-geometry.mjs');
+ const withSaved = launchArguments('/private', false, true, 1, [], [], true, [], {width: 390, height: 704});
+ assert(withSaved.includes(`--window-size=390,${704 + chromeBandHeight}`), `expected saved --window-size in ${JSON.stringify(withSaved)}`);
+ const headlessSaved = launchArguments('/private', true, false, 1, [], [], false, [], {width: 900, height: 600});
+ assert(headlessSaved.includes('--window-size=900,600'), `expected headless saved --window-size in ${JSON.stringify(headlessSaved)}`);
+ const defaultArgs = launchArguments('/private', false, true, 1, [], [], true, [], null);
+ assert(defaultArgs.includes(`--window-size=${displayGeometry.width},${displayGeometry.height + chromeBandHeight}`));
+});
