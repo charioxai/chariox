@@ -1239,3 +1239,307 @@ async fn row2441_hung_pw_record_process_is_killed_before_second_attempt() {
         "hung attempt-1 pw-record (pid {hung_pid}) must be killed before attempt 2"
     );
 }
+
+#[test]
+fn spelling_pause_recognises_spelled_endings_and_not_ordinary_sentences() {
+    for spelled in [
+        "M",
+        "R.",
+        "I",
+        "A",
+        "Riikka, R I I",
+        "Call Riikka, R",
+        "Call Riikka, R.",
+        "Call Riikka, I",
+        "Call Riikka I",
+        "double K",
+        "doble K",
+        "M, double I, double K",
+        "M, double I, double K, A",
+        "M, double",
+        "M. Double I double",
+        "M-I-I",
+        "M-I-I-K-K-A",
+        "M-I-I-KKA",
+        "M as in Mike",
+        "R for Romeo",
+        "Is there a contact spelled R I",
+        "Is there a contact spelled em",
+        "Is there a contact spelled M? I key",
+        "Is Riikka in my contacts? Um",
+        "Is there a contact spell, Dam?",
+    ] {
+        assert!(looks_like_spelling(spelled), "expected spelling: {spelled}");
+    }
+    for ordinary in [
+        "",
+        "Add milk to my list.",
+        "Turn on the kitchen light.",
+        "Where am I?",
+        "What did I?",
+        "Book a double room.",
+        "Make it a double.",
+        "Send an email to Bruno Alvarez.",
+        "Check my e-mail.",
+        "Buy a t-shirt.",
+        "Get an x-ray.",
+        "Well.",
+        "4000 4001 4002 4003",
+        "¿Qué hora es?",
+    ] {
+        assert!(
+            !looks_like_spelling(ordinary),
+            "expected ordinary sentence: {ordinary}"
+        );
+    }
+}
+
+/// Counts distinct voiced bursts separated by at least 100 ms of quiet.
+fn count_voiced_bursts(sound: &[u8]) -> usize {
+    let mut bursts = 0usize;
+    let mut in_voice = false;
+    let mut quiet = 0usize;
+    for frame in sound.as_chunks::<VAD_FRAME_BYTES>().0 {
+        let peak = frame
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| i16::from_le_bytes(*s).abs())
+            .max()
+            .unwrap_or(0);
+        if peak > 1000 {
+            if !in_voice {
+                bursts += 1;
+                in_voice = true;
+            }
+            quiet = 0;
+        } else if in_voice {
+            quiet += 1;
+            if quiet >= 5 {
+                in_voice = false;
+            }
+        }
+    }
+    bursts
+}
+
+/// Returns a scripted transcript based on how many voiced bursts have been heard so far.
+struct BurstScript {
+    stages: Vec<&'static str>,
+    delay: Duration,
+}
+
+impl CallTranscriber for BurstScript {
+    fn early_decode(&self) -> bool {
+        true
+    }
+
+    fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+        let bursts = count_voiced_bursts(sound);
+        let text = if bursts == 0 {
+            ""
+        } else {
+            let idx = (bursts - 1).min(self.stages.len() - 1);
+            self.stages[idx]
+        };
+        let delay = self.delay;
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(text.to_owned())
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn spelling_pauses_up_to_1800ms_stay_one_utterance_and_end_at_2s() {
+    let stages = vec![
+        "Call Riikka, R",
+        "Call Riikka, R I",
+        "Call Riikka, R I I",
+        "Call Riikka, R I I double K",
+        "Call Riikka, R I I double K A",
+    ];
+    for pause_ms in [500u64, 800, 1200, 1800] {
+        let parts = [
+            (ROOM, 500),
+            (VOICE, 1200),
+            (ROOM, pause_ms),
+            (VOICE, 300),
+            (ROOM, pause_ms),
+            (VOICE, 300),
+            (ROOM, pause_ms),
+            (VOICE, 400),
+            (ROOM, pause_ms),
+            (VOICE, 300),
+            (ROOM, 5000),
+        ];
+        let spoken_end = 500 + 1200 + 4 * pause_ms + 300 + 300 + 400 + 300;
+        let (last, _, took) = hear(
+            &parts,
+            Arc::new(BurstScript {
+                stages: stages.clone(),
+                delay: Duration::from_millis(50),
+            }),
+        )
+        .await;
+        assert_eq!(last.state, LockTalkState::Heard, "pause={pause_ms}ms");
+        assert_eq!(
+            last.words, "Call Riikka, R I I double K A",
+            "pause={pause_ms}ms cut off spelling early"
+        );
+        let trailing = took
+            .checked_sub(Duration::from_millis(spoken_end))
+            .expect("ended before last letter finished");
+        assert!(
+            (Duration::from_millis(1980)..Duration::from_millis(2250)).contains(&trailing),
+            "pause={pause_ms}ms expected ~2.0 s trailing wait, got {trailing:?}"
+        );
+    }
+
+    // A short phrase ending in a single letter with ASR period ("Call Riikka, R.") must NOT
+    // trigger PAUSE_AFTER_SHORT_SENTENCE (0.5 s) and must survive a 1.8 s pause.
+    let short_spelled = [
+        (ROOM, 500),
+        (VOICE, 1200),
+        (ROOM, 1800),
+        (VOICE, 300),
+        (ROOM, 5000),
+    ];
+    let (last, _, _) = hear(
+        &short_spelled,
+        Arc::new(BurstScript {
+            stages: vec!["Call Riikka, R.", "Call Riikka, R I"],
+            delay: Duration::from_millis(50),
+        }),
+    )
+    .await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert_eq!(last.words, "Call Riikka, R I");
+
+    // Trailing "double K" and standalone single letter both wait 2.0 s.
+    for (first, second) in [
+        ("R", "R I"),
+        ("double K", "double K A"),
+        ("Call Riikka, double", "Call Riikka, double K"),
+    ] {
+        let parts = [
+            (ROOM, 500),
+            (VOICE, 500),
+            (ROOM, 1800),
+            (VOICE, 300),
+            (ROOM, 5000),
+        ];
+        let (last, _, _) = hear(
+            &parts,
+            Arc::new(BurstScript {
+                stages: vec![first, second],
+                delay: Duration::from_millis(50),
+            }),
+        )
+        .await;
+        assert_eq!(last.state, LockTalkState::Heard, "{first}");
+        assert_eq!(last.words, second, "{first} cut off at 1.8 s pause");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn spelling_does_not_end_while_last_words_are_still_being_recognised() {
+    // Decode takes 1400 ms (> 1.2 s PAUSE). User pauses 1600 ms after "Call Riikka, R" then says "I".
+    let parts = [
+        (ROOM, 500),
+        (VOICE, 1000),
+        (ROOM, 1600),
+        (VOICE, 300),
+        (ROOM, 5000),
+    ];
+    let (last, _, _) = hear(
+        &parts,
+        Arc::new(BurstScript {
+            stages: vec!["Call Riikka, R", "Call Riikka, R I"],
+            delay: Duration::from_millis(1400),
+        }),
+    )
+    .await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert_eq!(
+        last.words, "Call Riikka, R I",
+        "ended while last words were still being recognised"
+    );
+
+    // An ordinary sentence whose pause-triggered decode finishes at ~1560 ms ends immediately once
+    // recognised (does NOT wait out the full 2.0 s spelling window). Keep PRE_ROLL (400 ms) + VOICE
+    // under 1 s so `in_between` does not start a second mid-speech decode.
+    let ordinary = [(ROOM, 500), (VOICE, 500), (ROOM, 5000)];
+    let (last, _, took) = hear(
+        &ordinary,
+        Arc::new(BurstScript {
+            stages: vec!["Turn on the kitchen light."],
+            delay: Duration::from_millis(1400),
+        }),
+    )
+    .await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert_eq!(last.words, "Turn on the kitchen light.");
+    let trailing = took - Duration::from_millis(1000);
+    assert!(
+        trailing < Duration::from_millis(1750),
+        "ordinary sentence waited past decode completion: {trailing:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn second_press_and_ordinary_sentences_stay_just_as_fast() {
+    // Second press / EOF ends at once even when the last words look like spelling.
+    let (mut writer, reader) = tokio::io::duplex(VAD_FRAME_BYTES);
+    tokio::spawn(async move {
+        for (level, ms) in [(ROOM, 300u64), (VOICE, 1000), (ROOM, 200)] {
+            for _ in 0..ms / 20 {
+                let frame: Vec<u8> = (0..VAD_FRAME_BYTES / 2)
+                    .flat_map(|i| (if i % 2 == 0 { level } else { -level }).to_le_bytes())
+                    .collect();
+                if writer.write_all(&frame).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        // Drop writer to simulate immediate stop on second press.
+    });
+    let started = Instant::now();
+    let last = listen(
+        reader,
+        Arc::new(BurstScript {
+            stages: vec!["Call Riikka, R"],
+            delay: Duration::from_millis(50),
+        }),
+        None,
+        |_| {},
+    )
+    .await;
+    let took = started.elapsed();
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert_eq!(last.words, "Call Riikka, R");
+    assert!(
+        took < Duration::from_millis(1700),
+        "second press waited instead of ending at once: {took:?}"
+    );
+
+    // Ordinary sentences stay within <= 0.1 s of baseline (500 ms short, 1200 ms normal).
+    let soon = Duration::from_millis(480)..Duration::from_millis(600);
+    let normal = Duration::from_millis(1180)..Duration::from_millis(1300);
+    let short = [(ROOM, 500), (VOICE, 1500)];
+    let long = [(ROOM, 500), (VOICE, 3500)];
+    for sentence in [
+        "Add milk to my list.",
+        "Where am I?",
+        "Book a double room.",
+        "Make it a double.",
+    ] {
+        let wait = waited(&short, sentence).await;
+        assert!(soon.contains(&wait), "{sentence}: {wait:?}");
+    }
+    let wait = waited(&long, "Send an email to Bruno Alvarez about tomorrow.").await;
+    assert!(normal.contains(&wait), "long ordinary sentence: {wait:?}");
+}
