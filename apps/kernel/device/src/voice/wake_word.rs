@@ -68,14 +68,21 @@ pub struct KwsModelFile {
 
 impl KwsModelFile {
     pub fn file_spec(&self) -> crate::voice::catalog::FileSpec {
+        self.file_spec_from(KWS_ZH_EN_3M_BASE_URL)
+    }
+
+    pub fn file_spec_from(&self, base_url: &str) -> crate::voice::catalog::FileSpec {
         crate::voice::catalog::FileSpec {
             file_name: self.name.to_owned(),
-            url: format!("{KWS_ZH_EN_3M_BASE_URL}/{}", self.remote_name),
+            url: format!("{base_url}/{}", self.remote_name),
             sha256: self.sha256.to_owned(),
             size_bytes: self.size_bytes,
         }
     }
 }
+
+/// Combined byte size of the 4 pinned `zh-en-3M` files (5.45 MB).
+pub const KWS_ZH_EN_3M_TOTAL_BYTES: u64 = 4_599_656 + 759_829 + 86_629 + 1_928;
 
 pub const KWS_ZH_EN_3M_FILES: &[KwsModelFile] = &[
     KwsModelFile {
@@ -346,6 +353,24 @@ impl KwsModelPaths {
     /// Downloads any missing pinned `zh-en-3M` files (5.4 MB total) into `<state_root>/dictation/wake-word`
     /// using atomic `.part` writes and strict SHA-256 verification.
     pub fn install_missing(state_root: &Path) -> Result<Self, String> {
+        let downloaded = std::sync::atomic::AtomicU64::new(0);
+        Self::install_missing_with_progress(state_root, &downloaded)
+    }
+
+    /// Same as [`Self::install_missing`], reporting cumulative bytes into `downloaded`.
+    pub fn install_missing_with_progress(
+        state_root: &Path,
+        downloaded: &std::sync::atomic::AtomicU64,
+    ) -> Result<Self, String> {
+        Self::install_missing_from_base(state_root, KWS_ZH_EN_3M_BASE_URL, downloaded)
+    }
+
+    /// Downloads missing `zh-en-3M` files from an explicit base URL (used by unit tests with a local server).
+    pub fn install_missing_from_base(
+        state_root: &Path,
+        base_url: &str,
+        downloaded: &std::sync::atomic::AtomicU64,
+    ) -> Result<Self, String> {
         let model_dir = std::env::var_os("CHARIOX_WAKE_WORD_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| state_root.join("dictation/wake-word"));
@@ -356,11 +381,11 @@ impl KwsModelPaths {
             let present = std::fs::metadata(&dest)
                 .is_ok_and(|meta| meta.is_file() && meta.len() == file.size_bytes);
             if present {
+                downloaded.fetch_add(file.size_bytes, std::sync::atomic::Ordering::Relaxed);
                 continue;
             }
-            let spec = file.file_spec();
-            let downloaded = std::sync::atomic::AtomicU64::new(0);
-            crate::voice::download::download_file(&spec, &dest, &downloaded, 0)?;
+            let spec = file.file_spec_from(base_url);
+            crate::voice::download::download_file(&spec, &dest, downloaded, 0)?;
         }
         Self::discover(state_root)
             .ok_or_else(|| "wake-word model files or speech runtime missing after download".into())

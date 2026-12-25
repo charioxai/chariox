@@ -175,23 +175,28 @@ impl OwnerVoice {
         self.writing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn model_ready(&self) -> bool {
+    pub fn model_ready(&self) -> bool {
         std::fs::metadata(self.model_path())
             .is_ok_and(|file| file.is_file() && file.len() == self.model_file.size_bytes)
     }
 
+    pub fn model_size_bytes(&self) -> u64 {
+        self.model_file.size_bytes
+    }
+
     /// Fetches the 28 MB model once; the file is checked before it is used.
     pub fn install_model(&self) -> Result<(), DaemonError> {
+        self.install_model_with_progress(&AtomicU64::new(0))
+    }
+
+    /// Fetches the 28 MB model once, reporting live downloaded bytes into `downloaded`.
+    pub fn install_model_with_progress(&self, downloaded: &AtomicU64) -> Result<(), DaemonError> {
         if self.model_ready() {
+            downloaded.fetch_add(self.model_file.size_bytes, Ordering::Relaxed);
             return Ok(());
         }
-        crate::voice::download::download_file(
-            &self.model_file,
-            &self.model_path(),
-            &AtomicU64::new(0),
-            0,
-        )
-        .map_err(|message| refuse("owner_voice_download_failed", message, true))
+        crate::voice::download::download_file(&self.model_file, &self.model_path(), downloaded, 0)
+            .map_err(|message| refuse("owner_voice_download_failed", message, true))
     }
 
     pub fn has_print(&self, owner: &str) -> bool {

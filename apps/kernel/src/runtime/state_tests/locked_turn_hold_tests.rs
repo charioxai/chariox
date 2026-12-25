@@ -276,3 +276,101 @@ fn row_1409_spoken_pin_prompt_matches_conversation_language() {
         "Introduce tu PIN para continuar."
     );
 }
+
+#[tokio::test]
+async fn row_1409_double_press_and_hey_phone_voice_gate_across_pin_and_print_cases() {
+    use crate::calls::owner_voice::{OwnerVoice, VoiceModel};
+    use crate::local::{DeviceCommand, DevicePin, LockCommand};
+    use crate::voice::catalog::FileSpec;
+    use std::path::Path;
+    use std::sync::Arc;
+    use zeroize::Zeroizing;
+
+    struct FixedVoiceModel;
+    impl VoiceModel for FixedVoiceModel {
+        fn vector(
+            &self,
+            _model: &Path,
+            _speech: &[f32],
+            _microphone: bool,
+        ) -> Result<Zeroizing<Vec<f32>>, String> {
+            let mut v = vec![0.0_f32; 192];
+            v[0] = 1.0;
+            Ok(Zeroizing::new(v))
+        }
+        fn release(&self) {}
+    }
+
+    let dir = crate::test_support::TestTempDir::new("chariox-row1409-pin-print-matrix");
+    let model_dir = dir.path().join("owner-voice");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let model_bytes = b"stub-model";
+    std::fs::write(model_dir.join("campplus-zh-en-16k.onnx"), model_bytes).unwrap();
+    let spec = FileSpec {
+        file_name: "campplus-zh-en-16k.onnx".into(),
+        url: "http://127.0.0.1/stub".into(),
+        sha256: "stub".into(),
+        size_bytes: model_bytes.len() as u64,
+    };
+    let voice = OwnerVoice::with_model(dir.path(), Arc::new(FixedVoiceModel), spec);
+    let owner = "owner-1";
+
+    // Helper mirroring press_to_talk.rs:349-361 (double press) vs state/wake_word.rs:95-100 (Hey phone).
+    let double_press_requires_voice = |pin_configured: bool| -> Option<bool> {
+        if pin_configured {
+            Some(voice.check_for_microphone(owner).is_some())
+        } else {
+            None
+        }
+    };
+    let hey_phone_has_voice = || voice.check_for_wake_word(owner).is_some();
+
+    let f = Fixture::with_child_provider("dev-stub");
+    let device = f.runtime.device_services();
+
+    // Case 1: PIN set + NO voice print -> double press refuses (Some(false)), Hey phone refuses (false).
+    device
+        .handle(DeviceCommand::Lock(LockCommand::SetPin {
+            current_pin: None,
+            new_pin: DevicePin::new("2468"),
+        }))
+        .await
+        .unwrap();
+    assert!(device.is_pin_configured());
+    assert_eq!(
+        double_press_requires_voice(device.is_pin_configured()),
+        Some(false)
+    );
+    assert!(!hey_phone_has_voice());
+
+    // Record owner voice print (22 s of non-silent 16 kHz mono s16le).
+    let pcm: Vec<u8> = (0..(22 * 16_000))
+        .flat_map(|i| {
+            let s = if i % 40 < 20 { 12_000i16 } else { -12_000i16 };
+            s.to_le_bytes()
+        })
+        .collect();
+    voice.record(owner, &pcm).unwrap();
+
+    // Case 2: PIN set + voice print -> BOTH double press (Some(true)) AND Hey phone (true) check owner voice.
+    assert_eq!(
+        double_press_requires_voice(device.is_pin_configured()),
+        Some(true)
+    );
+    assert!(hey_phone_has_voice());
+
+    // Case 3: NO PIN + voice print -> double press skips voice check (None, open to test voices);
+    // Hey phone STILL requires owner voice (true).
+    device
+        .handle(DeviceCommand::Lock(LockCommand::ClearPin {
+            current_pin: DevicePin::new("2468"),
+        }))
+        .await
+        .unwrap();
+    assert!(!device.is_pin_configured());
+    assert_eq!(
+        double_press_requires_voice(device.is_pin_configured()),
+        None
+    );
+    assert!(hey_phone_has_voice());
+}

@@ -370,3 +370,75 @@ async fn row_1409_impostor_rejected_and_not_sure_verifies_follow_up_in_memory_pr
     assert_eq!(&read_all[..1_280], &follow_up_bytes[..]);
     assert_eq!(&read_all[1_280..], &live_tail_bytes[..]);
 }
+
+#[test]
+fn row_1409_mid_download_cut_leaves_nothing_half_installed_and_recovers_on_retry() {
+    use crate::test_support::TestTempDir;
+    use crate::voice::catalog::FileSpec;
+    use crate::voice::download::download_file;
+    use sha2::{Digest, Sha256};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    let payload = vec![0x5Au8; 64 * 1024];
+    let sha = format!("{:x}", Sha256::digest(&payload));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+    let payload_srv = payload.clone();
+
+    let server = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload_srv.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            if n == 0 {
+                // Simulate network cut halfway through the download.
+                let _ = stream.write_all(&payload_srv[..payload_srv.len() / 2]);
+            } else {
+                let _ = stream.write_all(&payload_srv);
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let dir = TestTempDir::new("chariox-row1409-dl-cut");
+    let dest = dir.path().join("model.onnx");
+    let spec = FileSpec {
+        file_name: "model.onnx".into(),
+        url: format!("http://{addr}/model.onnx"),
+        sha256: sha,
+        size_bytes: payload.len() as u64,
+    };
+
+    // 1. Mid-download cut fails cleanly and leaves no destination file half-installed
+    //    (keeping only the resumable `.part` file until retry completes and verifies SHA-256).
+    let progress1 = AtomicU64::new(0);
+    let err = download_file(&spec, &dest, &progress1, 0).unwrap_err();
+    assert!(!err.is_empty());
+    assert!(
+        !dest.exists(),
+        "cut download must not leave destination file"
+    );
+
+    // 2. Retry downloads full payload, verifies SHA-256, removes `.part`, and reports 100% progress.
+    let progress2 = AtomicU64::new(0);
+    download_file(&spec, &dest, &progress2, 0).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), payload);
+    assert!(
+        !spec.partial_path(dir.path()).exists(),
+        "completed download must remove .part file"
+    );
+    assert_eq!(progress2.load(Ordering::Relaxed), payload.len() as u64);
+
+    server.join().unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+}

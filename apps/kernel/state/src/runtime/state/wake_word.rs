@@ -7,6 +7,7 @@
 //! and the local wake-word model is present. Hands verified wake triggers straight into the
 //! existing lock-screen dictation and spoken-answer pipeline with zero words lost.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +19,7 @@ use crate::local::LockTalkState;
 use crate::voice::press_to_talk::record_pinned;
 use crate::voice::wake_word::{
     wait_for_wake, BoxFuture, KwsModelPaths, PreRollAudio, ProcessKwsWorkerFactory, WakeOutcome,
-    WakePauseReason, WakeSourceMonitor, WakeTimings,
+    WakePauseReason, WakeSourceMonitor, WakeTimings, KWS_ZH_EN_3M_TOTAL_BYTES,
 };
 
 /// Re-check interval while paused waiting for voice print / Assistant / wake-word model.
@@ -79,8 +80,129 @@ impl KernelRuntimeState {
                 continue;
             }
 
+            let owner = self.kernel_owner_user_id();
+            let state_root = self
+                .owned
+                .config_projection
+                .snapshot()
+                .private_runtime_state_root();
+            let owner_voice = self.owned.calls.owner_voice().cloned();
+
+            // Fetch BOTH models (wake word 5.4 MB + speaker print 28.3 MB) as soon as "Hey phone"
+            // is turned on—even while unlocked and even when no voice print exists yet—with live
+            // size/progress reporting and clean retry on failure.
+            let kws_ready = KwsModelPaths::discover(&state_root);
+            let speaker_ready = owner_voice.as_ref().is_none_or(|v| v.model_ready());
+            let model_paths = match (kws_ready, speaker_ready) {
+                (Some(paths), true) => paths,
+                _ if crate::dictation::phone_runtime(&state_root).is_some() => {
+                    let total_bytes = KWS_ZH_EN_3M_TOTAL_BYTES
+                        + owner_voice
+                            .as_ref()
+                            .map_or(0, |voice| voice.model_size_bytes());
+                    let downloaded = Arc::new(AtomicU64::new(0));
+                    let progress_bytes = Arc::clone(&downloaded);
+                    let root = state_root.clone();
+                    let voice_for_dl = owner_voice.clone();
+                    let mut download = tokio::task::spawn_blocking(move || {
+                        let paths =
+                            KwsModelPaths::install_missing_with_progress(&root, &downloaded)?;
+                        if let Some(voice) = voice_for_dl {
+                            voice
+                                .install_model_with_progress(&downloaded)
+                                .map_err(|error| error.to_string())?;
+                        }
+                        Ok::<KwsModelPaths, String>(paths)
+                    });
+
+                    let mut ticker = tokio::time::interval(Duration::from_millis(250));
+                    let total_mb = (total_bytes as f64) / 1_000_000.0;
+                    let fetched = loop {
+                        tokio::select! {
+                            biased;
+                            changed = policy.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                if !device.hey_phone_while_locked() {
+                                    pinned_source = None;
+                                    device.set_hey_phone_status(None);
+                                    break None;
+                                }
+                            }
+                            result = &mut download => {
+                                break Some(result);
+                            }
+                            _ = ticker.tick() => {
+                                let done = progress_bytes.load(Ordering::Relaxed).min(total_bytes);
+                                let done_mb = (done as f64) / 1_000_000.0;
+                                let pct = if total_bytes > 0 {
+                                    ((done.saturating_mul(100)) / total_bytes).min(100)
+                                } else {
+                                    0
+                                };
+                                device.set_hey_phone_status(Some(format!(
+                                    "Downloading voice models ({done_mb:.1} / {total_mb:.1} MB, {pct}%)"
+                                )));
+                            }
+                        }
+                    };
+
+                    match fetched {
+                        None => continue,
+                        Some(Ok(Ok(paths))) => paths,
+                        Some(Ok(Err(error))) => {
+                            crate::logging::warn_with_fields(
+                                "voice.wake_word",
+                                "wake-word or voice-print model download failed",
+                                serde_json::json!({ "error": error }),
+                            );
+                            device.set_hey_phone_status(Some(format!(
+                                "Could not download voice models: {error}"
+                            )));
+                            tokio::select! {
+                                changed = policy.changed() => if changed.is_err() { return; },
+                                () = tokio::time::sleep(Duration::from_secs(60)) => {}
+                            }
+                            continue;
+                        }
+                        Some(Err(_)) => {
+                            device.set_hey_phone_status(Some(
+                                "Could not download voice models: download interrupted.".to_owned(),
+                            ));
+                            tokio::select! {
+                                changed = policy.changed() => if changed.is_err() { return; },
+                                () = tokio::time::sleep(Duration::from_secs(60)) => {}
+                            }
+                            continue;
+                        }
+                    }
+                }
+                _ => {
+                    device.set_hey_phone_status(Some(
+                        WakePauseReason::ModelMissing.message().to_owned(),
+                    ));
+                    tokio::select! {
+                        changed = policy.changed() => if changed.is_err() { return; },
+                        changed = locked.changed() => if changed.is_err() { return; },
+                        () = tokio::time::sleep(PAUSE_RECHECK) => {}
+                    }
+                    continue;
+                }
+            };
+
             if !device.is_locked() || self.owned.calls.call_open() || press_active {
-                device.set_hey_phone_status(None);
+                let has_print = owner_voice
+                    .as_ref()
+                    .is_some_and(|voice| voice.has_print(&owner));
+                let status = if self.owned.calls.call_open() {
+                    "Paused during call".to_owned()
+                } else if has_print {
+                    "Ready".to_owned()
+                } else {
+                    "Ready — record your voice in Settings → Voice.".to_owned()
+                };
+                device.set_hey_phone_status(Some(status));
                 tokio::select! {
                     changed = policy.changed() => if changed.is_err() { return; },
                     changed = locked.changed() => if changed.is_err() { return; },
@@ -90,13 +212,10 @@ impl KernelRuntimeState {
                 continue;
             }
 
-            let owner = self.kernel_owner_user_id();
             // "Hey phone" ALWAYS checks the owner's voice, even on a phone without a PIN, so
             // nobody else can wake the phone or send audio off-device.
-            let Some(voice) = self
-                .owned
-                .calls
-                .owner_voice()
+            let Some(voice) = owner_voice
+                .as_ref()
                 .and_then(|voice| voice.check_for_wake_word(&owner))
             else {
                 device.set_hey_phone_status(Some(
@@ -118,65 +237,6 @@ impl KernelRuntimeState {
                     () = tokio::time::sleep(PAUSE_RECHECK) => {}
                 }
                 continue;
-            };
-
-            let state_root = self
-                .owned
-                .config_projection
-                .snapshot()
-                .private_runtime_state_root();
-            let model_paths = match KwsModelPaths::discover(&state_root) {
-                Some(paths) => paths,
-                None if crate::dictation::phone_runtime(&state_root).is_some() => {
-                    device.set_hey_phone_status(Some(
-                        WakePauseReason::ModelDownloading.message().to_owned(),
-                    ));
-                    let root = state_root.clone();
-                    let fetched =
-                        tokio::task::spawn_blocking(move || KwsModelPaths::install_missing(&root))
-                            .await;
-                    match fetched {
-                        Ok(Ok(paths)) => paths,
-                        Ok(Err(error)) => {
-                            crate::logging::warn_with_fields(
-                                "voice.wake_word",
-                                "wake-word model download failed",
-                                serde_json::json!({ "error": error }),
-                            );
-                            device.set_hey_phone_status(Some(
-                                WakePauseReason::ModelMissing.message().to_owned(),
-                            ));
-                            tokio::select! {
-                                changed = policy.changed() => if changed.is_err() { return; },
-                                changed = locked.changed() => if changed.is_err() { return; },
-                                () = tokio::time::sleep(Duration::from_secs(30)) => {}
-                            }
-                            continue;
-                        }
-                        Err(_) => {
-                            device.set_hey_phone_status(Some(
-                                WakePauseReason::ModelMissing.message().to_owned(),
-                            ));
-                            tokio::select! {
-                                changed = policy.changed() => if changed.is_err() { return; },
-                                changed = locked.changed() => if changed.is_err() { return; },
-                                () = tokio::time::sleep(Duration::from_secs(30)) => {}
-                            }
-                            continue;
-                        }
-                    }
-                }
-                None => {
-                    device.set_hey_phone_status(Some(
-                        WakePauseReason::ModelMissing.message().to_owned(),
-                    ));
-                    tokio::select! {
-                        changed = policy.changed() => if changed.is_err() { return; },
-                        changed = locked.changed() => if changed.is_err() { return; },
-                        () = tokio::time::sleep(PAUSE_RECHECK) => {}
-                    }
-                    continue;
-                }
             };
 
             let monitor = DeviceWakeSourceMonitor {

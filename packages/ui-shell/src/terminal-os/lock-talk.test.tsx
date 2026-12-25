@@ -240,3 +240,57 @@ test("an unlocked phone asks once whether it may be talked to while locked, and 
   assert.deepEqual(asked.at(-1), { op: "lock", action: "set_talk_while_locked", on: true })
   assert.equal(question(), null, "it is answered")
 })
+
+test("Lock settings shows compact inline rows, hides record-voice once a print exists, and offers Try again on download error", async t => {
+  const shell = await mount(t, { compact: true, localKernelId: id("k1"), url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=28" })
+  shell.kernel.ownerVoice = { recorded_at_ms: Date.UTC(2026, 11, 25, 12) }
+  const asked: Record<string, unknown>[] = []
+  let lock: Record<string, unknown> = {
+    ...locked,
+    locked: false,
+    chariox_locked: false,
+    talk_while_locked: true,
+    hey_phone_while_locked: true,
+    hey_phone_status: "Could not download voice models: connection reset",
+  }
+  const send = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    const command = (request as { Device?: { command?: Record<string, unknown> } }).Device?.command
+    if (command?.op === "lock") {
+      asked.push(command)
+      return { Device: { result: { op: "lock", lock } } } as T
+    }
+    return send<T>(request)
+  }
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1101 }))
+  await shell.openRoom()
+  await shell.kernel.pushResources()
+  await act(async () => {
+    shell.kernel.emit({
+      event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: JSON.stringify(lock),
+      body: { snapshot: { data: { result: { op: "lock", lock } } } },
+    } as never)
+  })
+  const openSettings = shell.doc.querySelector<HTMLButtonElement>("[data-action='open-settings'], [aria-label='Settings'], button[title='Settings']")
+  assert.ok(openSettings)
+  await act(async () => { openSettings.click() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 120)) })
+  const lockTab = [...shell.doc.querySelectorAll("button")].find(b => (b.textContent ?? "").includes("Lock screen"))
+  assert.ok(lockTab)
+  await act(async () => { lockTab.click() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 180)) })
+
+  const talkRow = shell.doc.querySelector("[data-lock-talk-row]")
+  const heyRow = shell.doc.querySelector("[data-lock-hey-phone-row]")
+  assert.ok(talkRow && heyRow, "both settings render as compact rows")
+  assert.doesNotMatch(talkRow.textContent ?? "", /record your voice/i, "must not ask to record voice when a print already exists")
+  assert.match(heyRow.textContent ?? "", /listens only on this phone/i, "uses phone, not device")
+  assert.doesNotMatch(heyRow.textContent ?? "", /\bdevice\b/i)
+  assert.match(heyRow.querySelector("[data-lock-hey-phone-status]")?.textContent ?? "", /Could not download voice models/)
+
+  const retry = heyRow.querySelector<HTMLButtonElement>("[data-action='lock-hey-phone-retry']")
+  assert.ok(retry, "download error shows Try again button")
+  await act(async () => { retry.click() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.deepEqual(asked.at(-1), { op: "lock", action: "set_hey_phone_while_locked", on: true })
+})
