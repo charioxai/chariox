@@ -3172,7 +3172,7 @@ async fn row1334_a_reply_made_in_a_pause_is_never_heard_when_the_caller_goes_on(
     let stopped = || json!({"type": "input_audio_buffer.speech_stopped"});
     let words = |text: &str| json!({"type": "conversation.item.input_audio_transcription.completed", "transcript": text});
 
-    // The caller goes on 0.2 s after the service ended their turn, before the hold is over.
+    // The caller goes on 0.1 s after the service ended their turn, before the hold is over.
     let audio = reply("I do not know that yet.")[1].clone();
     say(vec![
         started(),
@@ -3184,7 +3184,7 @@ async fn row1334_a_reply_made_in_a_pause_is_never_heard_when_the_caller_goes_on(
         json!({"type": "response.function_call_arguments.done", "call_id": "early",
                "name": "ask_chariox_agent", "arguments": "{\"prompt\": \"Who is Alex?\"}"}),
     ]);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
     say(vec![
         started(),
         json!({"type": "response.done", "response": {"status": "cancelled", "usage": {
@@ -3228,7 +3228,8 @@ async fn row1334_a_reply_made_in_a_pause_is_never_heard_when_the_caller_goes_on(
     let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
 }
 
-/// Row 1334: a reply that is ready early waits for one second of silence, and two when the words lead on to more.
+/// Row 1334: a reply that is ready early waits for 0.8 s of silence on a punctuated end, 1.2 s when unclear, and 2.0 s
+/// when the words lead on to more.
 #[tokio::test]
 async fn row1334_a_reply_that_is_ready_early_waits_until_the_caller_has_finished() {
     let voice = LoopbackVoice::start(Service::Talks).await;
@@ -3262,9 +3263,10 @@ async fn row1334_a_reply_that_is_ready_early_waits_until_the_caller_has_finished
     let unclear =
         json!({"type": "conversation.item.input_audio_transcription.failed", "error": {}});
     for (text, then, at_least, at_most) in [
-        ("Can he call me back?", vec![], 480, 1_200),
-        ("Can he call me today?", click(empty), 480, 1_200),
-        ("Can he call me soon?", click(unclear), 480, 1_200),
+        ("Can he call me back?", vec![], 280, 1_000),
+        ("Can he call me today?", click(empty), 280, 1_000),
+        ("Can he call me soon?", click(unclear), 280, 1_000),
+        ("Can he call me back", vec![], 680, 1_400),
         ("Mi número es.", vec![], 1_480, 2_400),
     ] {
         let before = phone.voice.sink.pcm_bytes().len();

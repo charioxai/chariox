@@ -3,13 +3,18 @@
 //! this says so.
 use std::time::{Duration, Instant};
 
-/// The caller has finished when they were silent this long and their words can stand as they are.
-const FINISHED_SILENCE: Duration = Duration::from_millis(1_000);
+/// Wait thresholds for [`CallerTurn`] in one place so tuning is a single change.
+const FINISHED_SILENCE: Duration = Duration::from_millis(800);
+/// How long to wait when the words are not obviously open, but lack terminal punctuation.
+const UNCLEAR_SILENCE: Duration = Duration::from_millis(1_200);
 /// How long to wait when the words sound unfinished, or are not known yet.
 const UNFINISHED_SILENCE: Duration = Duration::from_millis(2_000);
-/// The silence the service has heard when we learn that it ended the turn: the 0.3 s it waits, and the way to it and
-/// back. A caller whose last words were too quiet for us was silent for that long, however long ago we heard them.
+/// Fallback silence assumed at `speech_stopped` when the caller's tail was too quiet for local VAD
+/// (`last_voiced` is missing or older than [`FRESH_VOICE_WINDOW`]).
 const SERVICE_SILENCE: Duration = Duration::from_millis(500);
+/// Maximum gap between the phone's last locally voiced frame and `speech_stopped` for local silence
+/// to be treated as fresh (covers cellular/Wi-Fi RTT + server VAD without double-waiting).
+const FRESH_VOICE_WINDOW: Duration = Duration::from_millis(1_200);
 
 /// `off` ends the caller's turn as before row 1334: the service waits until it is certain and only then starts its
 /// reply.
@@ -82,18 +87,23 @@ impl CallerTurn {
         now: Instant,
     ) -> Option<FinishedTurn> {
         let stopped_at = self.stopped_at?;
-        let words_stand =
-            self.written >= self.parts && self.lines.last().is_some_and(|line| !unfinished(line));
-        let needed = if words_stand {
-            FINISHED_SILENCE
+        let needed = if self.written >= self.parts {
+            self.lines
+                .last()
+                .map_or(UNFINISHED_SILENCE, |line| silence_needed(line))
         } else {
             UNFINISHED_SILENCE
         };
         let since_service = now.saturating_duration_since(stopped_at);
         let heard_by_service = since_service + SERVICE_SILENCE;
-        let silent = last_voiced.map_or(heard_by_service, |at| {
-            now.saturating_duration_since(at).min(heard_by_service)
-        });
+        let silent = match last_voiced {
+            Some(at) if stopped_at.saturating_duration_since(at) <= FRESH_VOICE_WINDOW => {
+                now.saturating_duration_since(at)
+            }
+            // Quiet caller whose trailing words stayed below local VAD: bound by the service's clock.
+            Some(at) => now.saturating_duration_since(at).min(heard_by_service),
+            None => heard_by_service,
+        };
         // A loud line never falls silent for us; the service, which hears through noise, then decides alone.
         if silent < needed && since_service < needed {
             return None;
@@ -123,9 +133,34 @@ const LEADS_ON: &[&str] = &[
     "hmm",
     // Spanish
     "el", "la", "los", "las", "un", "una", "unos", "unas", "y", "e", "o", "u", "pero", "porque", "si", "cuando",
-    "que", "de", "del", "al", "en", "con", "para", "por", "mi", "tu", "su", "mis", "tus", "sus", "es", "son", "era",
-    "soy", "estoy", "está", "eh", "ehm", "em", "este", "pues", "entonces",
+    "donde", "mientras", "aunque", "como", "sin", "que", "de", "del", "al", "en", "con", "para", "por", "mi", "tu",
+    "su", "mis", "tus", "sus", "es", "son", "era", "soy", "estoy", "está", "eh", "ehm", "em", "este", "pues",
+    "bueno", "entonces",
 ];
+
+/// How long to wait after the caller's latest recognized words:
+/// - `UNFINISHED_SILENCE` (2.0 s) when the words trail off open (`LEADS_ON`, comma/ellipsis, partial number),
+/// - `FINISHED_SILENCE` (0.8 s) when they are closed and carry terminal punctuation (`.`, `?`, `!`),
+/// - `UNCLEAR_SILENCE` (1.2 s) when they are not obviously open, yet lack terminal punctuation.
+fn silence_needed(text: &str) -> Duration {
+    if unfinished(text) {
+        UNFINISHED_SILENCE
+    } else if has_terminal_punctuation(text) {
+        FINISHED_SILENCE
+    } else {
+        UNCLEAR_SILENCE
+    }
+}
+
+fn has_terminal_punctuation(text: &str) -> bool {
+    let trimmed = text
+        .trim()
+        .trim_end_matches(['"', '\'', '”', '’', ')', ']']);
+    if trimmed.ends_with("...") || trimmed.ends_with('…') {
+        return false;
+    }
+    trimmed.ends_with(['.', '?', '!'])
+}
 
 /// Whether the caller's words sound as if more follows. The service ends every piece with a full stop, so that says
 /// nothing; a question mark does.
@@ -185,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn row1334_a_finished_sentence_is_over_after_one_second_an_unfinished_one_after_two() {
+    fn row1334_punctuated_ends_at_800_unclear_at_1200_and_unfinished_at_2000() {
         for finished in [
             "Can Miguel meet tomorrow at 10 in the morning?",
             "Could you also ask him to call me back this afternoon.",
@@ -197,7 +232,15 @@ mod tests {
             "¿Puede llamarme mañana?",
             "Quiero hablar con Miguel.",
         ] {
-            assert_eq!(over_at(&[finished], 1), 1_000, "{finished}");
+            assert_eq!(over_at(&[finished], 1), 800, "{finished}");
+        }
+        for unclear in [
+            "Tomorrow at ten",
+            "Yes I think so",
+            "Quiero hablar con Miguel",
+            "At 10:30",
+        ] {
+            assert_eq!(over_at(&[unclear], 1), 1_200, "{unclear}");
         }
         for unfinished in [
             "My number is.",
@@ -211,6 +254,7 @@ mod tests {
             "Quería preguntarle si.",
             "Puedo el lunes, pero…",
             "Es para el.",
+            "Quiero ir aunque",
         ] {
             assert_eq!(over_at(&[unfinished], 1), 2_000, "{unfinished}");
         }
@@ -241,7 +285,8 @@ mod tests {
                 .find(|at| turn.finished(None, base + ms(*at)).is_some())
                 .expect("the turn ends")
         };
-        assert_eq!(over_at(Some("Can he call me back?")), 500);
+        assert_eq!(over_at(Some("Can he call me back?")), 300);
+        assert_eq!(over_at(Some("Can he call me back")), 700);
         assert_eq!(over_at(Some("My number is")), 1_500);
         // Nothing at all was understood: what they said is not known.
         assert_eq!(over_at(None), 1_500);
@@ -250,7 +295,7 @@ mod tests {
         let mut turn = CallerTurn::default();
         turn.wordless();
         turn.service_stopped(base);
-        assert_eq!(turn.finished(None, base + ms(500)), None);
+        assert_eq!(turn.finished(None, base + ms(300)), None);
     }
 
     #[test]
@@ -268,12 +313,13 @@ mod tests {
         let last = base + ms(3_000);
         turn.service_stopped(last + ms(500));
         assert_eq!(turn.caller_said("Can he call me?".to_owned()), None);
-        assert_eq!(turn.finished(Some(last), last + ms(980)), None);
+        assert_eq!(turn.finished(Some(last), last + ms(550)), None);
+        assert_eq!(turn.finished(Some(last), last + ms(780)), None);
         assert_eq!(
-            turn.finished(Some(last), last + ms(1_000)),
+            turn.finished(Some(last), last + ms(800)),
             Some(FinishedTurn {
                 text: Some("Hi, this is Alex. Can he call me?".to_owned()),
-                since_service: ms(500),
+                since_service: ms(300),
             })
         );
         // Once: and words that come late are passed on at once.
@@ -290,9 +336,9 @@ mod tests {
         assert_eq!(turn.caller_said("This is Alex.".to_owned()), None);
         let long_ago = base.checked_sub(ms(4_000));
         for last_voiced in [long_ago, None] {
-            assert_eq!(turn.finished(last_voiced, base + ms(480)), None);
+            assert_eq!(turn.finished(last_voiced, base + ms(280)), None);
         }
-        assert!(turn.finished(long_ago, base + ms(500)).is_some());
+        assert!(turn.finished(long_ago, base + ms(300)).is_some());
     }
 
     #[test]
@@ -303,8 +349,8 @@ mod tests {
         assert_eq!(turn.caller_said("That is all.".to_owned()), None);
         // Every frame is loud.
         let at = |value| base + ms(value);
-        assert_eq!(turn.finished(Some(at(980)), at(980)), None);
-        assert!(turn.finished(Some(at(1_000)), at(1_000)).is_some());
+        assert_eq!(turn.finished(Some(at(780)), at(780)), None);
+        assert!(turn.finished(Some(at(800)), at(800)).is_some());
     }
 
     #[test]
@@ -314,5 +360,24 @@ mod tests {
         for off in ["off", " 0 ", "false", "no"] {
             assert!(!early_replies_enabled(Some(off)), "{off}");
         }
+    }
+
+    /// Real-call RTT puts `speech_stopped` 650-920 ms after `last_voiced`. When local voice was heard
+    /// within `FRESH_VOICE_WINDOW`, do not double-wait another 500 ms after `speech_stopped`.
+    #[test]
+    fn row1334_fresh_local_silence_does_not_double_wait_after_late_service_stop() {
+        let base = Instant::now();
+        let mut turn = CallerTurn::default();
+        turn.service_stopped(base + ms(700));
+        assert_eq!(
+            turn.caller_said("What did I ask you first?".to_owned()),
+            None
+        );
+        assert_eq!(turn.finished(Some(base), base + ms(550)), None);
+        assert_eq!(turn.finished(Some(base), base + ms(780)), None);
+        let done = turn
+            .finished(Some(base), base + ms(800))
+            .expect("must end at FINISHED_SILENCE without extra 200 ms clamp");
+        assert_eq!(done.since_service, ms(100));
     }
 }
