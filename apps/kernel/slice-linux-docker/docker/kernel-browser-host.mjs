@@ -1769,41 +1769,46 @@ export class KernelBrowserHost {
     const entry = this.deferredRestoreTabs?.get(tabId);
     return Boolean(entry && !entry.navigated);
   }
+  async waitForDeferredCommit(tabId, signal) {
+    assertNotCancelled(signal);
+    const live = this.tabs.get(tabId);
+    if (!live || !this.browser) return;
+    const deferred = this.deferredRestoreTabs?.get(tabId);
+    const blankDoc = deferred?.blankDocId;
+    const currentDoc = this.browser.documentIdsByTarget?.get(live.target_id) ?? live.document_id;
+    if (deferred && blankDoc && currentDoc === blankDoc && typeof this.browser.whenDocumentMoves === "function") {
+      const watch = this.browser.whenDocumentMoves(live.target_id, blankDoc);
+      let onAbort;
+      const aborted = signal
+        ? new Promise((_, reject) => {
+            onAbort = () => reject(Object.assign(new Error("MD-3: browser action cancelled"), { code: "browser_action_cancelled" }));
+            if (signal.aborted) onAbort();
+            else signal.addEventListener("abort", onAbort, { once: true });
+          })
+        : null;
+      try {
+        await (aborted ? Promise.race([withinMs(watch.promise, 5_000), aborted]) : withinMs(watch.promise, 5_000));
+      } finally {
+        watch.cancel();
+        if (onAbort) signal?.removeEventListener("abort", onAbort);
+      }
+      assertNotCancelled(signal);
+    }
+    const updated = this.tabs.get(tabId) ?? live;
+    const liveDoc = this.browser.documentIdsByTarget?.get(updated.target_id);
+    if (typeof liveDoc === "string" && liveDoc) updated.document_id = liveDoc;
+  }
   async resumeDeferredRestore(tabId, { waitForCommit = false, signal } = {}) {
     if (!this.deferredRestoreTabs?.size && !this.resumingRestoreTabs?.size) return false;
     const pending = this.resumingRestoreTabs?.get(tabId);
     if (pending) {
       const done = await pending;
-      if (waitForCommit && done) {
-        const live = this.tabs.get(tabId);
-        if (live && this.browser) {
-          const frame = this.browser.pageFramesByTarget?.get(live.target_id);
-          const beforeDoc = this.browser.documentIdsByTarget?.get(live.target_id) ?? live.document_id;
-          if ((!frame?.frame?.url || frame.frame.url === "about:blank") && beforeDoc && typeof this.browser.whenDocumentMoves === "function") {
-            const watch = this.browser.whenDocumentMoves(live.target_id, beforeDoc);
-            try { await withinMs(watch.promise, 5_000); } finally { watch.cancel(); }
-          }
-          const liveDoc = this.browser.documentIdsByTarget?.get(live.target_id);
-          if (typeof liveDoc === "string" && liveDoc) live.document_id = liveDoc;
-        }
-      }
+      if (waitForCommit && done) await this.waitForDeferredCommit(tabId, signal);
       return done;
     }
     const deferred = this.deferredRestoreTabs?.get(tabId);
     if (!deferred || deferred.navigated) {
-      if (deferred?.navigated && waitForCommit) {
-        const live = this.tabs.get(tabId);
-        if (live && this.browser) {
-          const frame = this.browser.pageFramesByTarget?.get(live.target_id);
-          const beforeDoc = this.browser.documentIdsByTarget?.get(live.target_id) ?? live.document_id;
-          if ((!frame?.frame?.url || frame.frame.url === "about:blank") && beforeDoc && typeof this.browser.whenDocumentMoves === "function") {
-            const watch = this.browser.whenDocumentMoves(live.target_id, beforeDoc);
-            try { await withinMs(watch.promise, 5_000); } finally { watch.cancel(); }
-          }
-          const liveDoc = this.browser.documentIdsByTarget?.get(live.target_id);
-          if (typeof liveDoc === "string" && liveDoc) live.document_id = liveDoc;
-        }
-      }
+      if (deferred?.navigated && waitForCommit) await this.waitForDeferredCommit(tabId, signal);
       return false;
     }
     const run = (async () => {
@@ -2663,8 +2668,8 @@ export class KernelBrowserHost {
     assertNotCancelled(signal);
     const skipBgDisplayWake = command.op === 'display_subscribe' && !this.isForegroundTarget(tab) && (this.isDeferredUnloaded(tab.tab_id) || this.resumingRestoreTabs?.has(tab.tab_id));
     if (!skipBgDisplayWake) await this.wakeTarget(tab.target_id);
-    if ((this.isDeferredUnloaded(tab.tab_id) || this.resumingRestoreTabs?.has(tab.tab_id)) && !['close', 'mute', 'resize', 'navigate', 'show_tab', 'display_subscribe'].includes(command.op)) {
-      const waitForCommit = ['snapshot', 'screenshot', 'note_selection', 'pointer_cursor', 'save'].includes(command.op);
+    const waitForCommit = ['snapshot', 'screenshot', 'note_selection', 'pointer_cursor', 'save'].includes(command.op);
+    if ((this.isDeferredUnloaded(tab.tab_id) || this.resumingRestoreTabs?.has(tab.tab_id) || (waitForCommit && this.deferredRestoreTabs?.has(tab.tab_id))) && !['close', 'mute', 'resize', 'navigate', 'show_tab', 'display_subscribe'].includes(command.op)) {
       await this.resumeDeferredRestore(tab.tab_id, { waitForCommit, signal });
       tab = this.tabs.get(tab.tab_id) ?? tab;
       const liveDoc = this.browser.documentIdsByTarget?.get(tab.target_id);

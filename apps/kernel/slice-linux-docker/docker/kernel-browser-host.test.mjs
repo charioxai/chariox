@@ -7566,3 +7566,95 @@ test("lazy-restore review fixes: background display_subscribe stays deferred, di
   assert.equal(host.tabs.size, beforeStopTabs, "reconcile during stop must not drop tabs");
   assert.equal(await readFile(path.join(host.root, "tabs.json"), "utf8"), beforeStopDisk, "reconcile during stop must not overwrite tabs.json");
 }));
+
+test("lazy-restore v5: waitForCommit awaits deferred.navigated commit and pending joiner never stalls after navigate commit", () => using(async ({ host, pages, connection }) => {
+  const tFront = "host-tab-20000000-0000-4000-8000-000000000001";
+  const tNav = "host-tab-20000000-0000-4000-8000-000000000002";
+  const tJoin = "host-tab-20000000-0000-4000-8000-000000000003";
+  await writeFile(path.join(host.root, "tabs.json"), JSON.stringify({
+    generation: 11,
+    active_tab_id: tFront,
+    tabs: [
+      { tab_id: tFront, url: "https://front.example/page", title: "Front" },
+      { tab_id: tNav, url: "https://nav.example/slow", title: "NavSlow" },
+      { tab_id: tJoin, url: "https://join.example/fast", title: "JoinFast" },
+    ],
+  }));
+  const state = await host.request({ op: "start" });
+
+  // Case A: show_tab sends non-commit navigation (deferred.navigated = true), then snapshot arrives before commit.
+  const navTab = host.tabs.get(tNav);
+  const navBlankDoc = navTab.document_id;
+  host.browser.documentIdsByTarget ??= new Map();
+  host.browser.documentIdsByTarget.set(navTab.target_id, navBlankDoc);
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Page.navigate" && sessionId === `session-${navTab.target_id}`) {
+      return { frameId: navTab.target_id, loaderId: "pending-loader" };
+    }
+    return origSend(method, params, sessionId);
+  };
+  let moveCalls = [];
+  let resolveMove;
+  host.browser.whenDocumentMoves = (targetId, beforeDoc) => {
+    moveCalls.push([targetId, beforeDoc]);
+    return {
+      promise: new Promise(resolve => { resolveMove = resolve; }),
+      cancel() {},
+    };
+  };
+  await host.resumeDeferredRestore(tNav);
+  assert.equal(host.deferredRestoreTabs.get(tNav)?.navigated, true);
+  assert.equal(host.resumingRestoreTabs.has(tNav), false);
+
+  let snapBinding = null;
+  const origSnap = host.browser.snapshot.bind(host.browser);
+  host.browser.snapshot = async binding => { snapBinding = binding; return origSnap(binding); };
+
+  const pSnap = host.request({ op: "snapshot", tab_id: tNav, generation: state.generation, _agent_input: true });
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(moveCalls, [[navTab.target_id, navBlankDoc]], "snapshot must await whenDocumentMoves with blankDocId while deferred.navigated is pending");
+  const navCommittedDoc = `${navBlankDoc}-committed`;
+  pages.get(navTab.target_id).url = "https://nav.example/slow";
+  pages.get(navTab.target_id).document_id = navCommittedDoc;
+  host.browser.documentIdsByTarget.set(navTab.target_id, navCommittedDoc);
+  resolveMove(navCommittedDoc);
+  await pSnap;
+  assert.equal(snapBinding?.document_id, navCommittedDoc, "snapshot binds to committed document_id, not about:blank");
+
+  // Case B: concurrent waitForCommit joiner on a pending browser.navigate() commit must NOT call whenDocumentMoves (0 ms wait).
+  moveCalls = [];
+  const joinTab = host.tabs.get(tJoin);
+  const joinBlankDoc = joinTab.document_id;
+  host.browser.documentIdsByTarget.set(joinTab.target_id, joinBlankDoc);
+  host.browser.pageFramesByTarget ??= new Map();
+  // Leave pageFramesByTarget pointing at about:blank even after browser.navigate commits (mimics CDP race).
+  host.browser.pageFramesByTarget.set(joinTab.target_id, { frame: { url: "about:blank" } });
+  let releaseJoinNav;
+  const origNav = host.browser.navigate.bind(host.browser);
+  host.browser.navigate = async (params, opts) => {
+    if (params.target_id === joinTab.target_id) {
+      await new Promise(resolve => { releaseJoinNav = resolve; });
+      const res = await origNav(params, opts);
+      const committed = `${joinBlankDoc}-committed`;
+      pages.get(joinTab.target_id).document_id = committed;
+      host.browser.documentIdsByTarget.set(joinTab.target_id, committed);
+      return { ...res, document_id: committed };
+    }
+    return origNav(params, opts);
+  };
+  let joinSnapBinding = null;
+  host.browser.snapshot = async binding => { joinSnapBinding = binding; return origSnap(binding); };
+
+  const pFirst = host.resumeDeferredRestore(tJoin, { waitForCommit: true });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  const t0 = Date.now();
+  const pJoin = host.request({ op: "snapshot", tab_id: tJoin, generation: state.generation, _agent_input: true });
+  await new Promise(resolve => setTimeout(resolve, 15));
+  releaseJoinNav();
+  await Promise.all([pFirst, pJoin]);
+  const elapsed = Date.now() - t0;
+  assert.deepEqual(moveCalls, [], "post-commit pending joiner must not wait in whenDocumentMoves");
+  assert.ok(elapsed < 1000, `post-commit pending joiner must not stall 5 s (took ${elapsed} ms)`);
+  assert.equal(joinSnapBinding?.document_id, `${joinBlankDoc}-committed`, "pending joiner observes committed document_id");
+}));
