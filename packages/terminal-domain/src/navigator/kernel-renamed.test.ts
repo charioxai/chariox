@@ -5,7 +5,7 @@ import test from "node:test"
 
 import { createDataStore } from "../data/store.js"
 import { kernelsResource } from "../data/resources.js"
-import { applyDirectory, applyKernelRenamed, applyMachineNames, noKernels } from "./kernels-store.js"
+import { applyDirectory, applyKernelRenamed, applyLinkStatus, applyMachineNames, noKernels } from "./kernels-store.js"
 import { applyMachines } from "./machines-store.js"
 import { startNavigator } from "./navigator.js"
 import { entry, FakeDirectory, FakeLink, kernelId, manualTimers, reply, snapshot } from "./test-support.js"
@@ -434,6 +434,116 @@ test("row 2346: four machines of one name keep directory short endings across co
     } as never)
     assert.equal(navigator.kernels.get().byId["k-20a7"]?.name, "ns3042610 (20A7)")
     assert.equal(navigator.kernels.get().byId["k-aee8"]?.name, "ns3042610 (AEE8)")
+  } finally {
+    await navigator.close()
+  }
+})
+
+test("row 2346 review 1: non-colliding secondary kernel ordinal keeps ubuntu-2 without doubling or spurious rename", () => {
+  const initial = applyDirectory(noKernels, [
+    entry("k-1", { displayName: "ubuntu", machineId: "m-1", machineName: "ubuntu", presence: "online" }),
+    entry("k-2", { displayName: "ubuntu-2", machineId: "m-1", machineName: "ubuntu-2", presence: "online" }),
+  ])
+  assert.equal(initial.byId["k-1"]?.name, "ubuntu")
+  assert.equal(initial.byId["k-2"]?.name, "ubuntu-2")
+  assert.equal(initial.byId["k-2"]?.machineName, "ubuntu-2")
+
+  const connected = applyLinkStatus(initial, kernelId("k-2"), { state: "ready", protocol: 1100, machineName: "ubuntu" } as never)
+  assert.equal(connected.byId["k-2"]?.name, "ubuntu-2")
+  assert.equal(connected.byId["k-2"]?.machineName, "ubuntu-2")
+  assert.equal(connected.byId["k-2"]?.renamed, undefined)
+})
+
+test("row 2346 review 2: live machine rename updates machineName without overwriting a distinct per-kernel displayName", async () => {
+  const host = new FakeLink(kernelId("k-host"))
+  const peer = new FakeLink(kernelId("k-peer"))
+  host.answer = request => "GetRoomListSnapshot" in request ? reply(snapshot([])) : {}
+  peer.answer = request => "GetRoomListSnapshot" in request ? reply(snapshot([])) : {}
+  const entries = [
+    entry("k-host", { displayName: "Host", machineId: "m-host", machineName: "Host", presence: "online" }),
+    entry("k-peer", { displayName: "Reviewer", machineId: "m-peer", machineName: "Mac", presence: "online" }),
+  ]
+  const navigator = startNavigator({
+    directory: { list: async () => entries, onChanged: () => () => {} },
+    openKernelLink(id) { return id === "k-host" ? host : peer },
+  })
+  try {
+    await settle()
+    host.setStatus({ state: "ready", protocol: 1100, machineName: "Host" } as never)
+    peer.setStatus({ state: "ready", protocol: 1100, machineName: "Mac" } as never)
+    await settle()
+    // Rename via remote_machines_changed (populated machines.renamedFrom["m-peer"] = ["Mac"]).
+    host.emit({
+      event: "remote_machines_changed",
+      machines: [{ machine_id: "m-peer", machine_alias: "Mac", display_name: "Mac", presence: "online", kernels: [{ kernel_id: "k-peer", local_protocol: 1100 }] }],
+      offline_machines: [],
+    } as never)
+    host.emit({
+      event: "remote_machines_changed",
+      machines: [{ machine_id: "m-peer", machine_alias: "Studio", display_name: "Studio", presence: "online", kernels: [{ kernel_id: "k-peer", local_protocol: 1100 }] }],
+      offline_machines: [],
+    } as never)
+    assert.equal(navigator.kernels.get().byId["k-peer"]?.name, "Reviewer", "distinct per-kernel display name must not be clobbered")
+    assert.equal(navigator.kernels.get().byId["k-peer"]?.machineName, "Studio")
+
+    // Rename again via direct relay_status_changed from the peer itself.
+    peer.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "k-peer", machine_id: "m-peer", machine_alias: "Lab", os_machine_name: "Mac", machine_name_chosen: true },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["k-peer"]?.name, "Reviewer", "direct relay_status_changed must keep distinct per-kernel display name")
+    assert.equal(navigator.kernels.get().byId["k-peer"]?.machineName, "Lab")
+  } finally {
+    await navigator.close()
+  }
+})
+
+test("row 2346: paired self-hosted kernels without machineId disambiguate when answering, survive offline/online, and update on live rename", async () => {
+  const k1 = new FakeLink(kernelId("kernel-cbab2a6809dc3beb"))
+  const k2 = new FakeLink(kernelId("kernel-7822330e7475bb43"))
+  const entries = [
+    entry("kernel-cbab2a6809dc3beb", { displayName: "box-node", issuer: "pasted", presence: "unknown" }),
+    entry("kernel-7822330e7475bb43", { displayName: "box-node", issuer: "pasted", presence: "unknown" }),
+  ]
+  const navigator = startNavigator({
+    directory: { list: async () => entries, onChanged: () => () => {} },
+    openKernelLink(id) { return id === "kernel-cbab2a6809dc3beb" ? k1 : k2 },
+  })
+  try {
+    await settle()
+    k1.setStatus({ state: "ready", protocol: 1100, machineName: "box-node" } as never)
+    k2.setStatus({ state: "ready", protocol: 1100, machineName: "box-node" } as never)
+    await settle()
+    assert.equal(navigator.kernels.get().byId["kernel-cbab2a6809dc3beb"]?.name, "box-node (3BEB)")
+    assert.equal(navigator.kernels.get().byId["kernel-7822330e7475bb43"]?.name, "box-node (BB43)")
+
+    // Taking k2 offline keeps both disambiguated.
+    k2.setStatus({ state: "unreachable", reason: "offline" })
+    await settle()
+    assert.equal(navigator.kernels.get().byId["kernel-cbab2a6809dc3beb"]?.name, "box-node (3BEB)")
+    assert.equal(navigator.kernels.get().byId["kernel-7822330e7475bb43"]?.name, "box-node (BB43)")
+
+    // Bringing k2 back keeps both disambiguated.
+    k2.setStatus({ state: "ready", protocol: 1100, machineName: "box-node" } as never)
+    await settle()
+    assert.equal(navigator.kernels.get().byId["kernel-cbab2a6809dc3beb"]?.name, "box-node (3BEB)")
+    assert.equal(navigator.kernels.get().byId["kernel-7822330e7475bb43"]?.name, "box-node (BB43)")
+
+    // Renaming k1 live makes k1 "build-box" and k2 stand alone as "box-node".
+    k1.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "kernel-cbab2a6809dc3beb", machine_id: "m-shared", machine_alias: "build-box", os_machine_name: "box-node", machine_name_chosen: true },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["kernel-cbab2a6809dc3beb"]?.name, "build-box")
+    assert.equal(navigator.kernels.get().byId["kernel-7822330e7475bb43"]?.name, "box-node")
+
+    // Resetting k1 back to OS name re-disambiguates both.
+    k1.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "kernel-cbab2a6809dc3beb", machine_id: "m-shared", machine_alias: "box-node", os_machine_name: "box-node", machine_name_chosen: false },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["kernel-cbab2a6809dc3beb"]?.name, "box-node (3BEB)")
+    assert.equal(navigator.kernels.get().byId["kernel-7822330e7475bb43"]?.name, "box-node (BB43)")
   } finally {
     await navigator.close()
   }

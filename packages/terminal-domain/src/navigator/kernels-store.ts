@@ -40,6 +40,8 @@ export interface KernelItem {
   readonly machineName: string | null
   /** Undisambiguated machine base name, so raw kernel/relay reports never strip directory clash suffixes. */
   readonly rawMachineName?: string | null
+  /** Undisambiguated display base name when the directory omitted machineName (e.g. self-hosted pairing). */
+  readonly rawDisplayName?: string | null
   /** Short machine ID ending supplied by the directory when multiple machines share a name. */
   readonly directorySuffix?: string | null
   /** Secondary kernel ordinal on the same physical machine (e.g. "-2"). */
@@ -167,24 +169,33 @@ function formatMachineDisplayName(base: string, ordinal: string | null | undefin
  * and a base name that exists once stands alone.
  */
 function disambiguateMachineNames(state: KernelsState): KernelsState {
-  const machineIdsByBase = new Map<string, Set<string>>()
-  const directorySuffixByMachine = new Map<string, string>()
+  const baseOf = (item: KernelItem) => (item.rawMachineName ?? item.rawDisplayName ?? item.name).trim()
+  // Cloud machines carry machineId and always participate (online and offline alike).
+  // Paired/self-hosted kernels without machineId participate once they have actually answered
+  // (keeping unreached stale enrollment namesakes collapsible by listedKernels).
+  const isDisambiguatedPeer = (item: KernelItem) => Boolean(item.machineId) || item.lastSeenAt !== null || item.connectivity.state === "connected"
+
+  const idsByBase = new Map<string, Set<string>>()
+  const directorySuffixByIdentity = new Map<string, string>()
   for (const id of state.order) {
     const item = state.byId[id]
-    const base = item?.rawMachineName?.trim()
-    if (!item || !base || !item.machineId) continue
-    let ids = machineIdsByBase.get(base)
-    if (!ids) { ids = new Set(); machineIdsByBase.set(base, ids) }
-    ids.add(item.machineId)
-    if (item.directorySuffix && !directorySuffixByMachine.has(item.machineId)) {
-      directorySuffixByMachine.set(item.machineId, item.directorySuffix)
+    if (!item || !isDisambiguatedPeer(item)) continue
+    const base = baseOf(item)
+    if (!base) continue
+    if (item.machineName !== null && !item.rawMachineName) continue
+    const identityKey = item.machineId ?? item.id
+    let ids = idsByBase.get(base)
+    if (!ids) { ids = new Set(); idsByBase.set(base, ids) }
+    ids.add(identityKey)
+    if (item.directorySuffix && !directorySuffixByIdentity.has(identityKey)) {
+      directorySuffixByIdentity.set(identityKey, item.directorySuffix)
     }
   }
   const clashSuffixes = new Map<string, ReadonlyMap<string, string>>()
-  for (const [base, ids] of machineIdsByBase) {
+  for (const [base, ids] of idsByBase) {
     if (ids.size <= 1) continue
     const list = [...ids]
-    const dirEntries = list.map(machineId => [machineId, directorySuffixByMachine.get(machineId)] as const)
+    const dirEntries = list.map(identityKey => [identityKey, directorySuffixByIdentity.get(identityKey)] as const)
     const dirSuffixes = dirEntries.map(([, suffix]) => suffix).filter((suffix): suffix is string => Boolean(suffix))
     if (dirSuffixes.length === list.length && new Set(dirSuffixes).size === list.length) {
       clashSuffixes.set(base, new Map(dirEntries as readonly (readonly [string, string])[]))
@@ -196,11 +207,18 @@ function disambiguateMachineNames(state: KernelsState): KernelsState {
   const byId: Record<string, KernelItem> = { ...state.byId }
   for (const id of state.order) {
     const item = byId[id]
-    const base = item?.rawMachineName?.trim()
-    if (!item || !base) continue
-    const suffix = item.machineId ? clashSuffixes.get(base)?.get(item.machineId) ?? null : null
-    const nextMachineName = formatMachineDisplayName(base, item.kernelOrdinal, suffix)
-    const nextName = item.nameTracksMachine ? nextMachineName : item.name
+    if (!item || !isDisambiguatedPeer(item)) continue
+    const base = baseOf(item)
+    if (!base) continue
+    if (item.machineName !== null && !item.rawMachineName) continue
+    const identityKey = item.machineId ?? item.id
+    const suffix = clashSuffixes.get(base)?.get(identityKey) ?? null
+    const hasMachine = item.rawMachineName != null
+    const nextMachineName = hasMachine ? formatMachineDisplayName(base, item.kernelOrdinal, suffix) : item.machineName
+    const nextName = hasMachine
+      ? (item.nameTracksMachine ? nextMachineName! : item.name)
+      : formatMachineDisplayName(base, null, suffix)
+    const nextRawDisplayName = !hasMachine ? (item.rawDisplayName ?? base) : item.rawDisplayName
     const nextRenamed = item.renamed
       ? {
           to: nextName,
@@ -217,12 +235,13 @@ function disambiguateMachineNames(state: KernelsState): KernelsState {
         || (item.renamed.fromMachine?.length ?? 0) !== (nextRenamed!.fromMachine?.length ?? 0)
       ),
     )
-    if (nextName === item.name && nextMachineName === item.machineName && !renamedChanged) continue
+    if (nextName === item.name && nextMachineName === item.machineName && nextRawDisplayName === item.rawDisplayName && !renamedChanged) continue
     changed = true
     byId[id] = {
       ...item,
       name: nextName,
       machineName: nextMachineName,
+      ...(nextRawDisplayName !== undefined ? { rawDisplayName: nextRawDisplayName } : {}),
       ...(nextRenamed ? { renamed: nextRenamed } : {}),
     }
   }
@@ -246,8 +265,8 @@ export function applyKernelRenamed(state: KernelsState, id: KernelId, to: string
   const nextRaw = hasMachine ? trimmed : null
   const oldName = kernel.name
   const oldMachineName = kernel.machineName
-  const oldRaw = kernel.rawMachineName ?? oldMachineName
-  let changed = kernel.name !== trimmed || kernel.machineName !== nextRaw || (hasMachine && kernel.rawMachineName !== trimmed)
+  const oldRaw = kernel.rawMachineName ?? kernel.rawDisplayName ?? oldMachineName ?? oldName
+  let changed = kernel.name !== trimmed || kernel.machineName !== nextRaw || (hasMachine ? kernel.rawMachineName !== trimmed : kernel.rawDisplayName !== trimmed)
   const byId: Record<string, KernelItem> = { ...state.byId }
   if (changed) {
     const from = nextSuperseded(kernel.renamed?.from, [kernel.name, oldRaw], trimmed)
@@ -256,7 +275,7 @@ export function applyKernelRenamed(state: KernelsState, id: KernelId, to: string
       ...kernel,
       name: trimmed,
       machineName: nextRaw,
-      ...(hasMachine ? { rawMachineName: trimmed, nameTracksMachine: true } : {}),
+      ...(hasMachine ? { rawMachineName: trimmed, nameTracksMachine: true } : { rawDisplayName: trimmed }),
       renamed: { to: trimmed, from, ...(fromMachine.length ? { fromMachine } : {}) },
     }
   }
@@ -307,12 +326,12 @@ export function applyObservedMachineName(
     // Initial report for a kernel whose directory entry omitted machineName: do not clobber a distinct kernel display name.
     return state
   }
-  const currentRaw = item.rawMachineName ?? item.machineName
+  const currentRaw = item.rawMachineName ?? item.machineName ?? item.rawDisplayName
   if (currentRaw === trimmed) return state
   const tracksMachine = Boolean(item.nameTracksMachine)
     || (machineNameKnown && item.name === item.machineName)
+    || (!machineNameKnown && item.rawDisplayName != null && priorMachineNames.includes(item.rawDisplayName))
     || priorMachineNames.includes(item.name)
-    || (currentRaw != null && priorMachineNames.includes(currentRaw))
     || item.name === trimmed
   if (tracksMachine) {
     return applyKernelRenamed(state, id, trimmed)
@@ -405,7 +424,7 @@ export function applyDirectory(state: KernelsState, entries: readonly KernelEntr
         || (previous?.rawMachineName === row.candidateBase && previous.directorySuffix === row.suffix)
       ),
     )
-    const entryRawMachine = label ? (suffixIsDisambiguator ? row.candidateBase : label) : null
+    const entryRawMachine = label ? (suffixIsDisambiguator || row.ordinal ? row.candidateBase : label) : null
     const entrySuffix = suffixIsDisambiguator ? row.suffix : null
     const entryOrdinal = suffixIsDisambiguator || row.ordinal ? row.ordinal : null
     const entryTracksMachine = entry.machineName != null && entry.displayName === entry.machineName
@@ -440,6 +459,7 @@ export function applyDirectory(state: KernelsState, entries: readonly KernelEntr
       machineId: entry.machineId ?? null,
       machineName: staleMachine ? (previous!.machineName ?? previous!.renamed!.to) : (entry.machineName ?? null),
       rawMachineName: staleMachine ? (previous!.rawMachineName ?? previous!.machineName ?? previous!.renamed!.to) : entryRawMachine,
+      rawDisplayName: entryRawMachine ? null : (staleName ? (previous!.rawDisplayName ?? previous!.renamed!.to) : entry.displayName),
       directorySuffix: entrySuffix ?? previous?.directorySuffix ?? null,
       kernelOrdinal: staleMachine ? (previous!.kernelOrdinal ?? entryOrdinal) : entryOrdinal,
       nameTracksMachine: keepRename ? (previous!.nameTracksMachine ?? entryTracksMachine) : entryTracksMachine,
@@ -484,6 +504,9 @@ export function applyLinkStatus(state: KernelsState, kernelId: KernelId, status:
   let updated: KernelsState = { ...state, byId: { ...state.byId, [kernelId]: next } }
   if (ready && typeof status.machineName === "string" && status.machineName.trim()) {
     updated = applyObservedMachineName(updated, kernelId, status.machineName.trim())
+  }
+  if (ready) {
+    updated = disambiguateMachineNames(updated)
   }
   return advanceConnectivity(updated, now)
 }

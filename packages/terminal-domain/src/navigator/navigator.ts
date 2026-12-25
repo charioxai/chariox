@@ -835,8 +835,9 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       const name = [status?.machine_alias, status?.os_machine_name].find((value): value is string => typeof value === "string" && Boolean(value.trim()))?.trim()
       if (name) {
         const prior = lastRelayMachineName.get(kernelId)
+        const osName = typeof status?.os_machine_name === "string" ? status.os_machine_name.trim() : ""
         lastRelayMachineName.set(kernelId, name)
-        const priors = prior && prior !== name ? [prior] : []
+        const priors = [prior, osName].filter((value): value is string => Boolean(value) && value !== name)
         updateKernels(state => applyObservedMachineName(state, kernelId, name, priors))
       }
       return
