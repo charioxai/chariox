@@ -4402,7 +4402,8 @@ async fn row_2374_pty_eof_before_exit_still_reaps_child_without_hanging() {
                 outcome: RoomTerminalOutcome::ProgramExited {
                     exit_code: Some(0),
                     ..
-                }
+                },
+                ..
             }
         ) {
             break;
