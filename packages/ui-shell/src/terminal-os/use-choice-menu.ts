@@ -3,6 +3,12 @@
 import { flushSync } from "react-dom"
 import { useEffect, useLayoutEffect, useRef, type RefObject } from "react"
 import { useOutsidePressDismiss } from "./dismiss-gesture.js"
+import { outOfReach } from "./out-of-reach.js"
+
+const isInert = (node: HTMLElement) => {
+  for (let at: HTMLElement | null = node; at; at = at.parentElement) if (at.inert) return true
+  return false
+}
 
 /** The menus whose rows open a second level: the pane's options and the Room panel's agent details, as the prototype's `compact` choices. */
 export const submenuParents = ".agent-options-menu, .session-flyout-panel, .prompt-plus-menu"
@@ -171,7 +177,7 @@ export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLEle
     doc.addEventListener("keydown", key, true)
     return () => {
       doc.removeEventListener("keydown", key, true)
-      if (!dismissedOutsideRef.current && !panel.current?.isConnected && doc.activeElement === doc.body && !opener.closest(".shell[data-phone-window='true'] .dock")) opener.focus({ preventScroll: true })
+      if (!dismissedOutsideRef.current && !panel.current?.isConnected && doc.activeElement === doc.body && !opener.closest(".shell[data-phone-window='true'] .dock") && !opener.closest(outOfReach) && !isInert(opener)) opener.focus({ preventScroll: true })
     }
   }, [anchor, panel, close, navigation, returnFocus])
 }
