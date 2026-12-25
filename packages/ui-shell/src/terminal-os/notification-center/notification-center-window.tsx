@@ -132,6 +132,10 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
     : <ActionControl key="open-in-room" action="notifications.card"><button type="button" role="menuitem" className="agent-option-choice" data-action="open-in-room" onClick={() => { close(); actionsRef.current.openRoom(entry) }}>Open in Room</button></ActionControl>
   const rowMenu = (items: readonly ((close: () => void) => ReactNode)[]) => <MachineRowMenu label="More for this card">{close => items.map(render => render(close))}</MachineRowMenu>
   const originBadge = <OriginBadge origin={entry.card.origin} machineName={machineDisplayName(entry.kernel)} kernelId={entry.kernel.id} kernelsById={kernelsById} roomTitle={entry.roomTitle} appIcon={entry.appIcon} showMachine={!grouped} />
+  // Row 2069: the opened notice detail covers/dims the group heading, so it always names its machine.
+  const detailOriginBadge = grouped
+    ? <OriginBadge origin={entry.card.origin} machineName={machineDisplayName(entry.kernel)} kernelId={entry.kernel.id} kernelsById={kernelsById} roomTitle={entry.roomTitle} appIcon={entry.appIcon} showMachine />
+    : originBadge
   if (entry.card.kind === "notice") {
     const { notice } = entry.card
     if (isSavingStopped(entry)) return <NoticeRow
@@ -139,6 +143,7 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
       notice={notice}
       origin={null}
       originBadge={originBadge}
+      detailOriginBadge={detailOriginBadge}
       held={!entry.answerable}
       onOpenLink={() => {}}
       standingAction={runtimeCardCopy.notify_person_notice_origin_agent.kernel_saving_stopped_action}
@@ -170,6 +175,7 @@ export const NotificationCenterCard = memo(function NotificationCenterCard({ ent
       notice={notice}
       origin={origin}
       originBadge={originBadge}
+      detailOriginBadge={detailOriginBadge}
       kindLabel={entry.card.origin.kind === "app" ? (entry.card.origin.appName ?? entry.card.origin.label) : undefined}
       held={!entry.answerable}
       onOpenLink={() => { if (!notice.read) void actionsRef.current.change.run([entry], { read: true }) }}

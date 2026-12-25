@@ -4,8 +4,11 @@ import "../test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act, cleanup, fireEvent, render } from "@testing-library/react"
-import type { PersonInboxNotice } from "@chariox/terminal-domain"
+import { createDataStore, type Navigator, type OutlineKernel, type PersonInboxNotice } from "@chariox/terminal-domain"
+import { DataProvider } from "../data/data-context.js"
+import type { InboxEntry } from "../data/use-person-inbox.js"
 import { NoticeRow } from "./notice-row.js"
+import { NotificationCenterWindow } from "./notification-center-window.js"
 
 test.afterEach(cleanup)
 
@@ -42,4 +45,43 @@ test("a notice opened in its agent's pane names the agent", async () => {
   await act(async () => { fireEvent.click(view.container.querySelector("[data-action='read-notice']")!) })
   assert.equal(detail()!.querySelector(".notice-detail-source")!.textContent, "Watcher")
   assert.equal(detail()!.querySelector("h2")!.textContent, "The nightly check is done")
+})
+
+test("row 2069: in Notification Center grouped by machine, an opened notice still names its machine while the grouped card omits it", async () => {
+  const kernel = { id: "k1", name: "builder-box", machineName: "builder-box", shared: false, availability: { listed: true, state: "ready" }, connectivity: { state: "connected", protocol: 1053 }, projects: [] } as unknown as OutlineKernel
+  const navigator = {
+    data: { subscribe: () => () => {}, view: () => undefined, invalidate() {}, command: async () => ({ ok: true }) },
+    forKernel: () => undefined,
+    requestKernel: async () => ({}),
+  } as unknown as Navigator
+  const entry: InboxEntry = {
+    key: "k1:c1",
+    kernel,
+    card: {
+      cardId: "c1",
+      roomId: "r1",
+      kind: "notice",
+      snoozedUntilMs: null,
+      delivery: "banner_and_sound",
+      origin: { kind: "room_agent", label: "Watcher", agentId: "a1", agentName: "Watcher", roomId: "r1", roomTitle: "release", appId: null, appName: null, itemTarget: null },
+      notice,
+    } as unknown as InboxEntry["card"],
+    roomTitle: "release",
+    reconnecting: false,
+    answerable: true,
+    muted: false,
+  }
+  const view = render(
+    <DataProvider store={createDataStore({ principal: "person-1", persistence: null })}>
+      <NotificationCenterWindow navigator={navigator} kernels={[kernel]} machines={undefined} entries={[entry]} openRoom={() => {}} openPage={() => {}} openTurn={() => {}} roomBrowser={undefined} notify={() => {}} active />
+    </DataProvider>,
+  )
+  await act(async () => { fireEvent.click(view.container.querySelector("[data-action='group']")!) })
+  const cardOrigin = view.container.querySelector("[data-card-id='c1'] .center-origin")?.textContent ?? ""
+  assert.doesNotMatch(cardOrigin, /builder-box/, "the grouped card leaves the machine name to the group heading")
+  await act(async () => { fireEvent.click(view.container.querySelector("[data-action='read-notice-action']")!) })
+  const detailSource = detail()!.querySelector(".notice-detail-source")?.textContent ?? ""
+  assert.match(detailSource, /Watcher/, "the opened notice names the sender")
+  assert.match(detailSource, /release/, "the opened notice names the Room")
+  assert.match(detailSource, /builder-box/, "the opened notice names the machine even when grouped by machine")
 })
