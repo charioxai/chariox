@@ -5,10 +5,10 @@
 // sends down: state, captions, audio, barge-in and the end. Nothing is buffered beyond the playback lead.
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
+  MonoStreamResampler,
   REMOTE_CALL_AUDIO_FRAME_SAMPLES,
   float32ToPcm16LeBase64,
   pcm16LeBase64ToFloat32,
-  resampleMonoFloat32,
 } from "@chariox/terminal-domain/phone/call-audio-pcm"
 import {
   deviceLockRefusal,
@@ -218,10 +218,11 @@ export function useVoiceConversation(
     })
 
     if (!listens) return
+    const uplinkResampler = new MonoStreamResampler()
     try {
       const uplink = await driverRef.current.startUplink((chunk, inputRate) => {
         if (session.closed || session.micMuted) return
-        const resampled = inputRate === VOICE_CONVERSATION_INPUT_RATE_HZ ? chunk : resampleMonoFloat32(chunk, inputRate, VOICE_CONVERSATION_INPUT_RATE_HZ)
+        const resampled = inputRate === VOICE_CONVERSATION_INPUT_RATE_HZ ? chunk : uplinkResampler.process(chunk, inputRate, VOICE_CONVERSATION_INPUT_RATE_HZ)
         const combined = new Float32Array(session.pending.length + resampled.length)
         combined.set(session.pending, 0)
         combined.set(resampled, session.pending.length)
