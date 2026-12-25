@@ -11,6 +11,9 @@ import { dirname, join, posix } from 'node:path'
 const GROUPS = ['test-group-state', 'test-group-runtime', 'test-group-surface']
 const KERNEL_SRC = 'apps/kernel/src'
 const KERNEL_CARGO = 'apps/kernel/Cargo.toml'
+const ROOT_CARGO = 'Cargo.toml'
+const CI_WORKFLOW = '.github/workflows/ci.yml'
+const RUN_RUST_TESTS = 'scripts/ci/run-rust-tests.py'
 
 function expectedGroupForModule(modPath) {
   if (
@@ -280,9 +283,10 @@ function lineOfOffset(text, offset) {
 
 export default {
   name: 'kernel-test-groups',
-  why: 'every unit test in apps/kernel/src must belong to exactly one module test group (test-group-state, test-group-runtime, test-group-surface)',
-  rule: 'apps/kernel/Cargo.toml: runtime::state (except provider_output_runtime_tests) -> test-group-state; other runtime::* + provider_output_runtime_tests -> test-group-runtime; non-runtime -> test-group-surface',
-  rootFix: 'gate the enclosing #[cfg(test)] module with #[cfg(all(test, feature = "<expected-group>"))] matching its module path',
+  ratchet: 'diff',
+  why: 'every unit test in apps/kernel/src must belong to exactly one module test group (test-group-state, test-group-runtime, test-group-surface), and CI must build and run every kernel crate and test group exactly once',
+  rule: 'apps/kernel/Cargo.toml: runtime::state (except provider_output_runtime_tests) -> test-group-state; other runtime::* + provider_output_runtime_tests -> test-group-runtime; non-runtime -> test-group-surface; CI (.github/workflows/ci.yml + scripts/ci/run-rust-tests.py) must cover every kernel workspace crate and every test-group-* feature once',
+  rootFix: 'gate the enclosing #[cfg(test)] module with #[cfg(all(test, feature = "<expected-group>"))] matching its module path, and wire every kernel crate and test-group-* feature into .github/workflows/ci.yml and scripts/ci/run-rust-tests.py',
   scan(ctx) {
     const findings = []
     const fileSet = new Set(ctx.files)
@@ -292,6 +296,62 @@ export default {
     for (const g of GROUPS) {
       if (!new RegExp(`^\\s*${g}\\s*=`, 'm').test(cargoText)) {
         findings.push({ file: KERNEL_CARGO, line: 1, what: `missing Cargo feature "${g}" in [features]` })
+      }
+    }
+
+    if (fileSet.has(CI_WORKFLOW) && fileSet.has(RUN_RUST_TESTS)) {
+      const ciText = ctx.read(CI_WORKFLOW) ?? ''
+      const runnerText = ctx.read(RUN_RUST_TESTS) ?? ''
+      const featuresStart = cargoText.indexOf('[features]\n')
+      const featuresRest = featuresStart >= 0 ? cargoText.slice(featuresStart + '[features]\n'.length) : ''
+      const nextSection = featuresRest.search(/\n\[/)
+      const featuresSection = nextSection >= 0 ? featuresRest.slice(0, nextSection) : featuresRest
+      const declaredGroups = [...featuresSection.matchAll(/^\s*(test-group-[a-z0-9_-]+)\s*=/gm)].map(m => m[1])
+      const kernelJobIdx = ciText.indexOf('  rust-kernel:\n')
+      const kernelJobEnd = kernelJobIdx >= 0 ? ciText.indexOf('\n  rust:\n', kernelJobIdx) : -1
+      const kernelJob = kernelJobIdx >= 0 ? ciText.slice(kernelJobIdx, kernelJobEnd >= 0 ? kernelJobEnd : undefined) : ''
+      const ciTargets = [...kernelJob.matchAll(/^\s+target:\s*([a-z0-9_-]+)\s*$/gm)].map(m => m[1])
+      const seenTargets = new Set()
+      for (const target of ciTargets) {
+        if (seenTargets.has(target)) {
+          findings.push({ file: CI_WORKFLOW, line: 1, what: `duplicate rust-kernel matrix target "${target}"` })
+        }
+        seenTargets.add(target)
+      }
+      for (const group of declaredGroups) {
+        const target = `group-${group.slice('test-group-'.length)}`
+        if (!seenTargets.has(target)) {
+          findings.push({ file: CI_WORKFLOW, line: 1, what: `rust-kernel matrix is missing target "${target}" for Cargo feature "${group}"` })
+        }
+        if (!runnerText.includes(`"${group}"`)) {
+          findings.push({ file: RUN_RUST_TESTS, line: 1, what: `run-rust-tests.py is missing Cargo feature "${group}"` })
+        }
+      }
+      if (fileSet.has(ROOT_CARGO)) {
+        const rootCargo = ctx.read(ROOT_CARGO) ?? ''
+        const members = rootCargo.match(/members\s*=\s*\[([\s\S]*?)\]/)?.[1] ?? ''
+        const kernelCrates = [...members.matchAll(/"(apps\/kernel(?:\/([^"]+))?)"/g)].map(m =>
+          m[2] ? `chariox-kernel-${m[2]}` : 'chariox-kernel',
+        )
+        const wsLine = ciText.match(/--workspace-command\s+([^\n]+)/)?.[1] ?? ''
+        const excluded = new Set([...wsLine.matchAll(/--exclude\s+([a-z0-9_-]+)/g)].map(m => m[1]))
+        if (kernelCrates.includes('chariox-kernel-state')) {
+          if (!seenTargets.has('state')) {
+            findings.push({ file: CI_WORKFLOW, line: 1, what: 'rust-kernel matrix is missing target "state" for chariox-kernel-state' })
+          }
+          if (!runnerText.includes('"chariox-kernel-state"')) {
+            findings.push({ file: RUN_RUST_TESTS, line: 1, what: 'run-rust-tests.py is missing crate "chariox-kernel-state"' })
+          }
+          if (!excluded.has('chariox-kernel-state')) {
+            findings.push({ file: CI_WORKFLOW, line: 1, what: 'workspace command must pass --exclude chariox-kernel-state so its lib tests do not run twice' })
+          }
+        }
+        const dedicated = new Set(['chariox-kernel', ...(seenTargets.has('state') ? ['chariox-kernel-state'] : [])])
+        for (const pkg of excluded) {
+          if (kernelCrates.includes(pkg) && !dedicated.has(pkg)) {
+            findings.push({ file: CI_WORKFLOW, line: 1, what: `workspace command excludes ${pkg} without a dedicated rust-kernel target` })
+          }
+        }
       }
     }
 

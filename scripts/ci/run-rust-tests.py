@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
 """Run hosted Rust tests with a named deadline for serial libtest cases."""
 
 import argparse
@@ -22,6 +25,57 @@ LIST_ENTRY = re.compile(r"^(.+): (?:test|benchmark)$")
 KERNEL = ["cargo", "test", "--locked", "-p", "chariox-kernel"]
 KERNEL_BASE = ["cargo", "test", "--locked", "-p", "chariox-kernel-base"]
 KERNEL_DEVICE = ["cargo", "test", "--locked", "-p", "chariox-kernel-device"]
+KERNEL_STATE = ["cargo", "test", "--locked", "-p", "chariox-kernel-state"]
+
+KERNEL_TEST_TARGETS = {
+    "state": {
+        "package": "chariox-kernel-state",
+        "lib_target": "chariox_kernel_state",
+        "manifest_dir": "apps/kernel/state",
+        "feature": None,
+        "cargo_args": [*KERNEL_STATE, "--lib"],
+        "binary_rel": "deps/chariox-kernel-state-lib-test",
+        "manifest_binary_key": "state_test_binary",
+        "manifest_dir_key": "state_manifest_dir",
+    },
+    "group-state": {
+        "package": "chariox-kernel",
+        "lib_target": "chariox_kernel",
+        "manifest_dir": "apps/kernel",
+        "feature": "test-group-state",
+        "cargo_args": [*KERNEL, "--lib", "--no-default-features", "--features", "test-group-state"],
+        "binary_rel": "deps/chariox-kernel-group-state-lib-test",
+        "manifest_binary_key": "group_state_test_binary",
+        "manifest_dir_key": "manifest_dir",
+    },
+    "group-runtime": {
+        "package": "chariox-kernel",
+        "lib_target": "chariox_kernel",
+        "manifest_dir": "apps/kernel",
+        "feature": "test-group-runtime",
+        "cargo_args": [*KERNEL, "--lib", "--no-default-features", "--features", "test-group-runtime"],
+        "binary_rel": "deps/chariox-kernel-group-runtime-lib-test",
+        "manifest_binary_key": "group_runtime_test_binary",
+        "manifest_dir_key": "manifest_dir",
+    },
+    "group-surface": {
+        "package": "chariox-kernel",
+        "lib_target": "chariox_kernel",
+        "manifest_dir": "apps/kernel",
+        "feature": "test-group-surface",
+        "cargo_args": [*KERNEL, "--lib", "--no-default-features", "--features", "test-group-surface"],
+        "binary_rel": "deps/chariox-kernel-group-surface-lib-test",
+        "manifest_binary_key": "group_surface_test_binary",
+        "manifest_dir_key": "manifest_dir",
+    },
+}
+
+
+def cargo_build_env(base_env=None):
+    """Disable Cargo pipelining by default so chariox-kernel-base codegen never overlaps chariox-kernel-state."""
+    env = dict(os.environ if base_env is None else base_env)
+    env.setdefault("CARGO_BUILD_PIPELINING", "false")
+    return env
 
 
 def with_watchdog(command, seconds, cwd=None, env=None):
@@ -148,62 +202,77 @@ def build_kernel_lib_artifacts(out_dir):
     deps_dir = out_path / "deps"
     deps_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
+    build_env = cargo_build_env()
 
     worker_out = subprocess.check_output(
         ["cargo", "build", "--locked", "-p", "chariox-app-node-worker", "--message-format=json-render-diagnostics"],
         text=True,
+        env=build_env,
     )
     worker_src = parse_artifact_executable(worker_out, "chariox-app-node-worker", require_lib_test=False)
-
-    kernel_out = subprocess.check_output(
-        [*KERNEL, "--lib", "--no-run", "--message-format=json-render-diagnostics"],
-        text=True,
-    )
-    kernel_src = parse_artifact_executable(kernel_out, "chariox_kernel", require_lib_test=True)
 
     base_out = subprocess.check_output(
         [*KERNEL_BASE, "--lib", "--no-run", "--message-format=json-render-diagnostics"],
         text=True,
+        env=build_env,
     )
     base_src = parse_artifact_executable(base_out, "chariox_kernel_base", require_lib_test=True)
 
     device_out = subprocess.check_output(
         [*KERNEL_DEVICE, "--lib", "--no-run", "--message-format=json-render-diagnostics"],
         text=True,
+        env=build_env,
     )
     device_src = parse_artifact_executable(device_out, "chariox_kernel_device", require_lib_test=True)
 
-    elapsed_s = round(time.monotonic() - started, 2)
-    peak_rss_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-
+    copied = {}
     worker_dst = out_path / "chariox-app-node-worker"
-    kernel_dst = deps_dir / "chariox-kernel-lib-test"
     base_dst = deps_dir / "chariox-kernel-base-lib-test"
     device_dst = deps_dir / "chariox-kernel-device-lib-test"
-    shutil.copy2(worker_src, worker_dst)
-    shutil.copy2(kernel_src, kernel_dst)
-    shutil.copy2(base_src, base_dst)
-    shutil.copy2(device_src, device_dst)
-    worker_dst.chmod(0o755)
-    kernel_dst.chmod(0o755)
-    base_dst.chmod(0o755)
-    device_dst.chmod(0o755)
+    for src, dst, rel in (
+        (worker_src, worker_dst, "chariox-app-node-worker"),
+        (base_src, base_dst, "deps/chariox-kernel-base-lib-test"),
+        (device_src, device_dst, "deps/chariox-kernel-device-lib-test"),
+    ):
+        shutil.copy2(src, dst)
+        dst.chmod(0o755)
+        copied[rel] = sha256_file(dst)
+
+    targets_receipt = {}
+    target_binary_keys = {}
+    for name, spec in KERNEL_TEST_TARGETS.items():
+        output = subprocess.check_output(
+            [*spec["cargo_args"], "--no-run", "--message-format=json-render-diagnostics"],
+            text=True,
+            env=build_env,
+        )
+        src = parse_artifact_executable(output, spec["lib_target"], require_lib_test=True)
+        rel = spec["binary_rel"]
+        dst = out_path / rel
+        shutil.copy2(src, dst)
+        dst.chmod(0o755)
+        copied[rel] = sha256_file(dst)
+        target_binary_keys[spec["manifest_binary_key"]] = rel
+        targets_receipt[name] = {
+            "binary": rel,
+            "manifest_dir": str(Path(spec["manifest_dir"]).resolve()),
+        }
+
+    elapsed_s = round(time.monotonic() - started, 2)
+    peak_rss_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
 
     receipt = {
         "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "manifest_dir": str(Path("apps/kernel").resolve()),
         "base_manifest_dir": str(Path("apps/kernel/base").resolve()),
         "device_manifest_dir": str(Path("apps/kernel/device").resolve()),
+        "state_manifest_dir": str(Path("apps/kernel/state").resolve()),
         "node_worker_binary": "chariox-app-node-worker",
-        "test_binary": "deps/chariox-kernel-lib-test",
         "base_test_binary": "deps/chariox-kernel-base-lib-test",
         "device_test_binary": "deps/chariox-kernel-device-lib-test",
-        "sha256": {
-            "chariox-app-node-worker": sha256_file(worker_dst),
-            "deps/chariox-kernel-lib-test": sha256_file(kernel_dst),
-            "deps/chariox-kernel-base-lib-test": sha256_file(base_dst),
-            "deps/chariox-kernel-device-lib-test": sha256_file(device_dst),
-        },
+        **target_binary_keys,
+        "targets": targets_receipt,
+        "sha256": copied,
         "elapsed_s": elapsed_s,
         "peak_rss_kib": peak_rss_kib,
         "peak_rss_gib": round(peak_rss_kib / (1024 * 1024), 2),
@@ -213,7 +282,10 @@ def build_kernel_lib_artifacts(out_dir):
     return 0
 
 
-def resolve_prebuilt_kernel_lib(prebuilt_dir):
+def resolve_prebuilt_kernel_lib(prebuilt_dir, target):
+    if target not in KERNEL_TEST_TARGETS:
+        raise ValueError(f"Unknown kernel test target: {target}")
+    spec = KERNEL_TEST_TARGETS[target]
     root = Path(prebuilt_dir).resolve()
     manifest = json.loads((root / "manifest.json").read_text())
     current_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
@@ -221,13 +293,16 @@ def resolve_prebuilt_kernel_lib(prebuilt_dir):
         raise ValueError(
             f"Prebuilt kernel test artifact commit {manifest.get('source_commit')} != HEAD {current_head}"
         )
-    expected_manifest_dir = str(Path("apps/kernel").resolve())
-    if manifest.get("manifest_dir") != expected_manifest_dir:
+    expected_manifest_dir = str(Path(spec["manifest_dir"]).resolve())
+    recorded_dir = manifest.get("targets", {}).get(target, {}).get("manifest_dir") or manifest.get(spec["manifest_dir_key"])
+    if recorded_dir != expected_manifest_dir:
         raise ValueError(
-            f"Prebuilt kernel test manifest_dir {manifest.get('manifest_dir')} != {expected_manifest_dir}"
+            f"Prebuilt kernel test manifest_dir for {target}: {recorded_dir} != {expected_manifest_dir}"
         )
     worker_rel = manifest["node_worker_binary"]
-    test_rel = manifest["test_binary"]
+    test_rel = manifest.get("targets", {}).get(target, {}).get("binary") or manifest.get(spec["manifest_binary_key"])
+    if not test_rel:
+        raise ValueError(f"Prebuilt kernel test manifest missing binary for target {target}")
     worker_bin = root / worker_rel
     test_bin = root / test_rel
     for rel, path in ((worker_rel, worker_bin), (test_rel, test_bin)):
@@ -241,18 +316,21 @@ def resolve_prebuilt_kernel_lib(prebuilt_dir):
     return test_bin, worker_bin, expected_manifest_dir
 
 
-def kernel_lib_shard(
+def _run_kernel_target_shard(
+    target,
     shard,
     count,
     seconds,
     record_inventory=False,
     batch_size=DEFAULT_KERNEL_BATCH_SIZE,
     prebuilt_dir=None,
+    build_worker=True,
 ):
+    spec = KERNEL_TEST_TARGETS[target]
     run_cwd = None
     run_env = None
     if prebuilt_dir:
-        test_bin, worker_bin, manifest_dir = resolve_prebuilt_kernel_lib(prebuilt_dir)
+        test_bin, worker_bin, manifest_dir = resolve_prebuilt_kernel_lib(prebuilt_dir, target)
         run_cwd = manifest_dir
         run_env = {
             **os.environ,
@@ -262,40 +340,84 @@ def kernel_lib_shard(
         listing = subprocess.check_output([str(test_bin), "--list"], text=True, cwd=run_cwd, env=run_env)
         batch_prefix = [str(test_bin), "--exact"]
     else:
-        # node_v2 kernel library tests execute the sibling worker binary from target/debug.
-        subprocess.run(["cargo", "build", "--locked", "-p", "chariox-app-node-worker"], check=True)
-        command = [*KERNEL, "--lib"]
-        subprocess.run([*command, "--no-run"], check=True)
-        listing = subprocess.check_output([*command, "--", "--list"], text=True)
+        build_env = cargo_build_env()
+        if build_worker:
+            # node_v2 kernel library tests execute the sibling worker binary from target/debug.
+            subprocess.run(["cargo", "build", "--locked", "-p", "chariox-app-node-worker"], check=True, env=build_env)
+        command = list(spec["cargo_args"])
+        subprocess.run([*command, "--no-run"], check=True, env=build_env)
+        listing = subprocess.check_output([*command, "--", "--list"], text=True, env=build_env)
         batch_prefix = [*command, "--", "--exact"]
+        run_env = build_env
     tests, names = select_kernel_lib_shard(listing, shard, count)
     batches = chunk_names(names, batch_size)
     if record_inventory:
         print("KERNEL_LIB_INVENTORY " + json.dumps({
             "source": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-            "shard": shard, "shards": count, "batch_size": batch_size, "tests": tests, "selected": names,
+            "target": target, "shard": shard, "shards": count, "batch_size": batch_size, "tests": tests, "selected": names,
         }), flush=True)
     print(
-        f"Kernel library shard {shard + 1}/{count}: {len(names)} of {len(tests)} named tests "
+        f"Kernel library target {target} shard {shard + 1}/{count}: {len(names)} of {len(tests)} named tests "
         f"in {len(batches)} process batches (batch_size={batch_size})",
         flush=True,
     )
     # Run each shard in bounded subprocesses so the OS reclaims glibc malloc arenas
     # (the libtest counting allocator forwards to std::alloc::System), 16 MiB thread
     # stacks, Wasmtime arenas, and SQLite caches between batches instead of growing
-    # RSS monotonically across ~4,900 tests inside one 45-minute process.
+    # RSS monotonically across ~3,000 tests inside one process.
     exit_code = 0
     for index, batch in enumerate(batches, start=1):
-        print(f"Kernel library shard {shard + 1}/{count} batch {index}/{len(batches)} ({len(batch)} tests)", flush=True)
+        print(f"Kernel library target {target} shard {shard + 1}/{count} batch {index}/{len(batches)} ({len(batch)} tests)", flush=True)
         if prebuilt_dir:
             status = with_watchdog([*batch_prefix, *batch], seconds, cwd=run_cwd, env=run_env)
         else:
-            status = with_watchdog([*batch_prefix, *batch], seconds)
+            status = with_watchdog([*batch_prefix, *batch], seconds, env=run_env)
         if status and exit_code == 0:
             exit_code = status
         memory = host_memory_summary()
         if memory:
-            print(f"Kernel library shard {shard + 1}/{count} batch {index}/{len(batches)} done (status={status}, {memory})", flush=True)
+            print(f"Kernel library target {target} shard {shard + 1}/{count} batch {index}/{len(batches)} done (status={status}, {memory})", flush=True)
+    return exit_code, tests
+
+
+def kernel_lib_shard(
+    shard,
+    count,
+    seconds,
+    record_inventory=False,
+    batch_size=DEFAULT_KERNEL_BATCH_SIZE,
+    prebuilt_dir=None,
+    target="all",
+):
+    if target == "all":
+        targets = list(KERNEL_TEST_TARGETS)
+    elif target in KERNEL_TEST_TARGETS:
+        targets = [target]
+    else:
+        raise ValueError(f"Unknown kernel test target: {target}")
+
+    exit_code = 0
+    seen_top_shell = {}
+    for index, name in enumerate(targets):
+        status, tests = _run_kernel_target_shard(
+            name,
+            shard,
+            count,
+            seconds,
+            record_inventory=record_inventory,
+            batch_size=batch_size,
+            prebuilt_dir=prebuilt_dir,
+            build_worker=(index == 0),
+        )
+        if KERNEL_TEST_TARGETS[name]["package"] == "chariox-kernel":
+            for test_name in tests:
+                if test_name in seen_top_shell:
+                    raise ValueError(
+                        f"Duplicate top-shell kernel test {test_name} in both {seen_top_shell[test_name]} and {name}"
+                    )
+                seen_top_shell[test_name] = name
+        if status and exit_code == 0:
+            exit_code = status
     return exit_code
 
 
@@ -333,27 +455,44 @@ def protocol_snapshots():
     return status
 
 
+def _non_lib_targets(package):
+    selectors = [("--test", "test"), ("--bin", "bin"), ("--example", "example"), ("--bench", "bench")]
+    return [
+        value
+        for option, kind in selectors
+        for target in package["targets"]
+        if kind in target["kind"] and target["test"]
+        for value in (option, target["name"])
+    ]
+
+
 def workspace_targets(workspace_command, seconds):
     metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
-    kernel = next(package for package in metadata["packages"] if package["name"] == "chariox-kernel")
-    selectors = [("--test", "test"), ("--bin", "bin"), ("--example", "example"), ("--bench", "bench")]
-    targets = [value for option, kind in selectors for target in kernel["targets"]
-               if kind in target["kind"] and target["test"] for value in (option, target["name"])]
-    if not targets:
+    packages = {package["name"]: package for package in metadata["packages"]}
+    kernel = packages["chariox-kernel"]
+    kernel_targets = _non_lib_targets(kernel)
+    if not kernel_targets:
         raise ValueError("No chariox-kernel non-library tests found")
-    commands = [
-        workspace_command,
-        [*KERNEL, "--no-fail-fast", *targets],
+
+    build_env = cargo_build_env()
+    commands = [workspace_command]
+    if "chariox-kernel-state" in packages:
+        state_targets = _non_lib_targets(packages["chariox-kernel-state"])
+        if state_targets:
+            commands.append([*KERNEL_STATE, "--no-fail-fast", *state_targets])
+        commands.append([*KERNEL_STATE, "--doc"])
+    commands.extend([
+        [*KERNEL, "--no-fail-fast", *kernel_targets],
         [*KERNEL, "--doc"],
-    ]
+    ])
     status = 0
     for command in commands:
         if "--doc" not in command:
-            build = subprocess.run([*command, "--no-run"])
+            build = subprocess.run([*command, "--no-run"], env=build_env)
             if build.returncode:
                 status = 1
                 continue
-        if with_watchdog(command, seconds):
+        if with_watchdog(command, seconds, env=build_env):
             status = 1
     return status
 
@@ -361,8 +500,9 @@ def workspace_targets(workspace_command, seconds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=["kernel", "kernel-build", "workspace", "protocol"])
+    parser.add_argument("--target", choices=["all", *KERNEL_TEST_TARGETS], default="all")
     parser.add_argument("--shard", type=int, default=0)
-    parser.add_argument("--shards", type=int, default=3)
+    parser.add_argument("--shards", type=int, default=None)
     parser.add_argument("--batch-size", type=int, default=DEFAULT_KERNEL_BATCH_SIZE)
     parser.add_argument("--timeout", type=int, default=600)
     parser.add_argument("--record-inventory", action="store_true")
@@ -370,7 +510,8 @@ def main():
     parser.add_argument("--prebuilt-dir")
     parser.add_argument("--workspace-command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    if not 0 <= args.shard < args.shards or args.timeout < 1 or args.batch_size < 1:
+    shards = args.shards if args.shards is not None else 1
+    if not 0 <= args.shard < shards or args.timeout < 1 or args.batch_size < 1:
         parser.error("require 0 <= shard < shards and positive timeout and batch-size")
     os.environ.update(RUST_TEST_THREADS="1", CARGO_TERM_COLOR="never")
     if args.suite == "kernel-build":
@@ -380,11 +521,12 @@ def main():
     if args.suite == "kernel":
         return kernel_lib_shard(
             args.shard,
-            args.shards,
+            shards,
             args.timeout,
             args.record_inventory,
             args.batch_size,
             args.prebuilt_dir,
+            target=args.target,
         )
     if args.suite == "protocol":
         return protocol_snapshots()

@@ -32,6 +32,7 @@ function workspaceKernelSrcRoots() {
   assert.ok(roots.includes('apps/kernel/src'), 'expected apps/kernel/src in workspace')
   assert.ok(roots.includes('apps/kernel/base/src'), 'expected apps/kernel/base/src in workspace')
   assert.ok(roots.includes('apps/kernel/device/src'), 'expected apps/kernel/device/src in workspace')
+  assert.ok(roots.includes('apps/kernel/state/src'), 'expected apps/kernel/state/src in workspace')
   return roots
 }
 
@@ -44,7 +45,7 @@ function makeMemoryCtx(filesMap) {
   }
 }
 
-const TARGET_ROOTS = [...workspaceKernelSrcRoots(), 'apps/kernel/state/src']
+const TARGET_ROOTS = [...new Set([...workspaceKernelSrcRoots(), 'apps/kernel/state/src'])]
 
 test('runtime-card-registry scans every kernel crate including device and future subcrates', () => {
   for (const root of TARGET_ROOTS) {

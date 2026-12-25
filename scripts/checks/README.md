@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+
 # Rule checks
 
 `pnpm lint:rules` (part of `pnpm lint`) turns rules that a text scan can decide into checks. A failure is one line: `file:line: what is wrong. Root fix: ... Rule: ...`.
@@ -33,6 +36,7 @@ node --test scripts/checks/*.test.mjs   # each check plants a violation in a thr
 | `no-provider-name-list` | One provider registry (row 906): the kernel provider table is the only list of providers | read the provider registry (kernel provider table / provider_commands) |
 | `no-test-support-in-release` | The Cargo feature `"test-support"` opens test helpers in `chariox-kernel-base` and is never on in a released program | enable `"test-support"` only under `[dev-dependencies]` and never in default/non-test features, normal dependencies, or release build commands |
 | `no-test-support-behavior-flip` | The Cargo feature `"test-support"` may add test hooks, never change what the started kernel binary does | keep test-only code behind `#[cfg(any(test, feature = "test-support"))]` and decide runtime behavior with `is_test_harness()` (replace dual-value constants with small functions beside their use) |
+| `kernel-test-groups` | Every unit test in `apps/kernel/src` belongs to exactly one `test-group-*` feature matching its module path, and CI covers every kernel crate and test group once | gate each `#[cfg(test)]` module with its module's `test-group-*` feature and wire every kernel crate and test group into `.github/workflows/ci.yml` and `scripts/ci/run-rust-tests.py` |
 
 ## Architecture rules
 
