@@ -1,18 +1,21 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// The browser's live audio for calls and voice conversations: microphone capture with echo cancellation, noise
-// suppression and gain control, and gap-free playback of PCM frames with a small jitter lead.
+// The browser's live audio for calls and voice conversations: microphone capture using the browser's own echo
+// cancellation and noise suppression with automatic gain control off (so loud echo is not pumped above speech),
+// and gap-free playback of PCM frames directly to the hardware audio context with a small jitter lead.
 import { dictationMessage, DictationRecorderError } from "@chariox/terminal-domain"
 import { openRealMicrophoneStream } from "@chariox/ui-web-platform/browser-microphone"
 import { compactScreen } from "../use-compact.js"
-import { FullDuplexEchoCanceller, type FullDuplexAecStats } from "./full-duplex-aec.js"
 
 function isCompactPhoneViewport(): boolean {
   const view = globalThis.document?.defaultView ?? (typeof window !== "undefined" ? window : undefined)
   return Boolean(view?.matchMedia?.(compactScreen)?.matches)
 }
 
-export interface LiveVoicePageTelemetry extends FullDuplexAecStats {
+export interface LiveVoicePageTelemetry {
+  preAecRmsDb: number
+  postAecRmsDb: number
+  uplinkBlocks: number
   stopPlaybackCount: number
   updatedAtMs: number
 }
@@ -21,12 +24,22 @@ function liveVoiceTelemetryHost(): { __charioxLiveVoiceStats?: LiveVoicePageTele
   return globalThis as unknown as { __charioxLiveVoiceStats?: LiveVoicePageTelemetry }
 }
 
-export function publishLiveVoiceAecStats(stats: FullDuplexAecStats, resetStopCount = false): void {
+function rmsDb(samples: Float32Array): number {
+  let sq = 0
+  for (let i = 0; i < samples.length; i++) sq += samples[i]! * samples[i]!
+  const rms = Math.sqrt(sq / Math.max(1, samples.length))
+  return rms > 1e-6 ? Math.round(200 * Math.log10(rms)) / 10 : -120
+}
+
+function publishLiveVoiceTelemetry(samples: Float32Array, reset = false): void {
   const host = liveVoiceTelemetryHost()
-  const prevStops = resetStopCount ? 0 : (host.__charioxLiveVoiceStats?.stopPlaybackCount ?? 0)
+  const prev = host.__charioxLiveVoiceStats
+  const db = samples.length > 0 ? rmsDb(samples) : -120
   host.__charioxLiveVoiceStats = {
-    ...stats,
-    stopPlaybackCount: prevStops,
+    preAecRmsDb: db,
+    postAecRmsDb: db,
+    uplinkBlocks: reset ? 0 : (prev?.uplinkBlocks ?? 0) + (samples.length > 0 ? 1 : 0),
+    stopPlaybackCount: reset ? 0 : (prev?.stopPlaybackCount ?? 0),
     updatedAtMs: Date.now(),
   }
 }
@@ -37,9 +50,6 @@ export function recordLiveVoiceStopPlayback(): void {
   host.__charioxLiveVoiceStats = {
     preAecRmsDb: prev?.preAecRmsDb ?? -120,
     postAecRmsDb: prev?.postAecRmsDb ?? -120,
-    maxPostAecDbDuringFarSpeech: prev?.maxPostAecDbDuringFarSpeech ?? -120,
-    erleDb: prev?.erleDb ?? 0,
-    farActive: prev?.farActive ?? false,
     uplinkBlocks: prev?.uplinkBlocks ?? 0,
     stopPlaybackCount: (prev?.stopPlaybackCount ?? 0) + 1,
     updatedAtMs: Date.now(),
@@ -57,33 +67,49 @@ export interface LiveAudioDriver {
 
 const JITTER_LEAD_SECS = 0.04
 const MAX_PLAYOUT_DRIFT_SECS = 0.25
+const UPLINK_WORKLET_NAME = "chariox-live-capture"
+const UPLINK_WORKLET_SOURCE = `
+class CharioxLiveCapture extends AudioWorkletProcessor {
+  constructor() {
+    super()
+    this.buf = new Float32Array(512)
+    this.pos = 0
+  }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0]
+    if (!ch) return true
+    let i = 0
+    while (i < ch.length) {
+      const take = Math.min(ch.length - i, 512 - this.pos)
+      this.buf.set(ch.subarray(i, i + take), this.pos)
+      this.pos += take
+      i += take
+      if (this.pos === 512) {
+        const frame = this.buf.slice()
+        this.port.postMessage(frame, [frame.buffer])
+        this.pos = 0
+      }
+    }
+    return true
+  }
+}
+registerProcessor("${UPLINK_WORKLET_NAME}", CharioxLiveCapture)
+`
 
 export function createBrowserLiveAudioDriver(): LiveAudioDriver {
-  const aec = new FullDuplexEchoCanceller()
   return {
-    startDownlink(defaultSampleRateHz) {
+    startDownlink(_defaultSampleRateHz) {
       const AudioCtx = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
         ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
       if (!AudioCtx) {
         return { playFrame() {}, stop() {} }
       }
-      const ctx = new AudioCtx({ sampleRate: defaultSampleRateHz })
+      // Run downlink on the hardware AudioContext directly (no ScriptProcessorNode tap) so the browser's
+      // native echo canceller sees a low-jitter playback reference at the hardware clock.
+      const ctx = new AudioCtx()
       const bus = ctx.createGain()
       bus.gain.value = 1
-      let tap: ScriptProcessorNode | null = null
-      if (typeof ctx.createScriptProcessor === "function") {
-        tap = ctx.createScriptProcessor(512, 1, 1)
-        tap.onaudioprocess = event => {
-          const input = event.inputBuffer.getChannelData(0)
-          const output = event.outputBuffer.getChannelData(0)
-          output.set(input)
-          aec.feedDownlink(input, ctx.sampleRate)
-        }
-        bus.connect(tap)
-        tap.connect(ctx.destination)
-      } else {
-        bus.connect(ctx.destination)
-      }
+      bus.connect(ctx.destination)
       let nextStart = 0
       let closed = false
       return {
@@ -105,11 +131,6 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
         stop() {
           if (closed) return
           closed = true
-          aec.clearDownlink()
-          if (tap) {
-            tap.onaudioprocess = null
-            try { tap.disconnect() } catch { /* already disconnected */ }
-          }
           try { bus.disconnect() } catch { /* already disconnected */ }
           void ctx.close().catch(() => {})
         },
@@ -125,7 +146,7 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
         stream = await openRealMicrophoneStream({
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: true,
+          autoGainControl: false,
           channelCount: 1,
         })
       } catch (error) {
@@ -143,48 +164,79 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
       }
       let ctx: AudioContext | null = null
       let source: MediaStreamAudioSourceNode | null = null
+      let workletNode: AudioWorkletNode | null = null
       let processor: ScriptProcessorNode | null = null
       let silentGain: GainNode | null = null
       try {
-        aec.reset()
-        publishLiveVoiceAecStats(aec.stats(), true)
+        publishLiveVoiceTelemetry(new Float32Array(0), true)
         ctx = new AudioCtx()
         if (ctx.state === "suspended") await ctx.resume().catch(() => {})
         source = ctx.createMediaStreamSource(stream)
-        processor = ctx.createScriptProcessor(2048, 1, 1)
         silentGain = ctx.createGain()
         silentGain.gain.value = 0
         let stopped = false
         const activeCtx = ctx
         const activeSource = source
-        const activeProcessor = processor
         const activeGain = silentGain
-        activeProcessor.onaudioprocess = event => {
-          if (stopped) return
-          const input = event.inputBuffer.getChannelData(0)
-          if (input.length === 0) return
-          const cleaned = aec.processUplink(input, activeCtx.sampleRate)
-          publishLiveVoiceAecStats(aec.stats())
-          if (cleaned.length > 0) onChunk(cleaned, activeCtx.sampleRate)
+        const emitChunk = (input: Float32Array) => {
+          if (stopped || input.length === 0) return
+          publishLiveVoiceTelemetry(input)
+          onChunk(input, activeCtx.sampleRate)
         }
-        activeSource.connect(activeProcessor)
-        activeProcessor.connect(activeGain)
-        activeGain.connect(activeCtx.destination)
+
+        // Prefer audio-thread AudioWorklet capture to eliminate main-thread ScriptProcessorNode jitter;
+        // fall back cleanly when AudioWorklet or Blob module loading is unavailable.
+        const WorkletNodeCtor = (globalThis as { AudioWorkletNode?: typeof AudioWorkletNode }).AudioWorkletNode
+        if (activeCtx.audioWorklet && WorkletNodeCtor && typeof Blob === "function" && typeof URL?.createObjectURL === "function") {
+          const blobUrl = URL.createObjectURL(new Blob([UPLINK_WORKLET_SOURCE], { type: "application/javascript" }))
+          try {
+            await activeCtx.audioWorklet.addModule(blobUrl)
+            workletNode = new WorkletNodeCtor(activeCtx, UPLINK_WORKLET_NAME)
+            workletNode.port.onmessage = event => {
+              const frame = event.data
+              if (frame instanceof Float32Array) emitChunk(frame)
+            }
+            activeSource.connect(workletNode)
+            workletNode.connect(activeGain)
+            activeGain.connect(activeCtx.destination)
+          } catch {
+            workletNode = null
+          } finally {
+            URL.revokeObjectURL(blobUrl)
+          }
+        }
+
+        if (!workletNode) {
+          processor = activeCtx.createScriptProcessor(1024, 1, 1)
+          processor.onaudioprocess = event => {
+            emitChunk(event.inputBuffer.getChannelData(0))
+          }
+          activeSource.connect(processor)
+          processor.connect(activeGain)
+          activeGain.connect(activeCtx.destination)
+        }
+
+        const activeWorklet = workletNode
+        const activeProcessor = processor
         return {
           stop() {
             if (stopped) return
             stopped = true
-            activeProcessor.onaudioprocess = null
+            if (activeWorklet) activeWorklet.port.onmessage = null
+            if (activeProcessor) activeProcessor.onaudioprocess = null
             try { activeSource.disconnect() } catch { /* already disconnected */ }
-            try { activeProcessor.disconnect() } catch { /* already disconnected */ }
+            try { activeWorklet?.disconnect() } catch { /* already disconnected */ }
+            try { activeProcessor?.disconnect() } catch { /* already disconnected */ }
             try { activeGain.disconnect() } catch { /* already disconnected */ }
             for (const track of stream.getTracks()) track.stop()
             void activeCtx.close().catch(() => {})
           },
         }
       } catch (err) {
+        if (workletNode) workletNode.port.onmessage = null
         if (processor) processor.onaudioprocess = null
         try { source?.disconnect() } catch { /* ignore */ }
+        try { workletNode?.disconnect() } catch { /* ignore */ }
         try { processor?.disconnect() } catch { /* ignore */ }
         try { silentGain?.disconnect() } catch { /* ignore */ }
         for (const track of stream.getTracks()) track.stop()
