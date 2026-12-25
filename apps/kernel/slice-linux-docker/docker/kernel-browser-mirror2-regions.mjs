@@ -365,14 +365,15 @@ export class Mirror2Regions {
           throw error;
         }
       };
+      const validateLeaving = async () => {
+        if (!leavingStillValid()) { await retire('leaving_stale_doc'); return false; }
+        if (attrStamp() === verifiedAttrSeq && leaseMoved === verifiedMoved) return true;
+        await retire('leaving_unverified'); return false;
+      };
       const validate=async()=>{
         const dead=aliveReason();
         if(dead){await retire(dead);return false;}
-        if(this.mirror.isLeaving?.(tab,stream.world)){
-          if(!leavingStillValid()){await retire('leaving_stale_doc');return false;}
-          if(attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved)return true;
-          await retire('leaving_unverified');return false;
-        }
+        if(this.mirror.isLeaving?.(tab,stream.world))return validateLeaving();
         try {
           const movedSnap=leaseMoved;
           const {page_origin:nowOrigin,...now}=await measureCurrent();
@@ -427,11 +428,7 @@ export class Mirror2Regions {
         if(dead){await retire(dead);return false;}
         // Rows 1667 & 1768: while a slow cross-document navigation is in flight, Chrome blocks Page.getFrameTree and
         // Runtime.evaluate; never queue validate() onto stream.chain (which would stall pushed DOM deltas in Mirror2.next).
-        if(this.mirror.isLeaving?.(tab,stream.world)){
-          if(!leavingStillValid()){await retire('leaving_stale_doc');return false;}
-          if(attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved)return true;
-          await retire('leaving_unverified');return false;
-        }
+        if(this.mirror.isLeaving?.(tab,stream.world))return validateLeaving();
         if(attrStamp()===verifiedAttrSeq&&leaseMoved===verifiedMoved&&performance.now()-verifiedAt<250)return true;
         return this.locked(stream,validate);
       };
@@ -453,7 +450,12 @@ export class Mirror2Regions {
         device_scale_factor:scale,source_revision:stream.issued,input_epoch:request.sequence,
         // isAlive is a cheap synchronous fence; isCurrent re-measures live bounds.
         // A native consumer MUST await isCurrent before readback/delivery/input.
-        isAlive:alive,isCurrent:()=>this.locked(stream,validate),pageOrigin:()=>sampledOrigin,
+        isAlive:alive,isCurrent:()=>{
+          const dead=aliveReason();
+          if(dead)return retire(dead).then(()=>false);
+          if(this.mirror.isLeaving?.(tab,stream.world))return validateLeaving();
+          return this.locked(stream,validate);
+        },pageOrigin:()=>sampledOrigin,
         flushScroll:async (timeoutMs=60)=>{
           const chain=[];
           let slot=slotOf(request.region_id);
@@ -520,6 +522,25 @@ export class Mirror2Regions {
             input.x < 0 || input.y < 0 || input.x >= measured.rect.width || input.y >= measured.rect.height) refuse('region_input');
           if(!await validate()) refuse('region_retired');
           const applied={...request,sequence:input.sequence}; this.check(applied,scope,stream);
+          if(this.mirror.isLeaving?.(tab,stream.world)){
+            if(input.kind === 'scroll' && (!Number.isInteger(input.delta_x) || !Number.isInteger(input.delta_y))) refuse('region_input');
+            const x = Math.floor(measured.rect.x + input.x), y = Math.floor(measured.rect.y + input.y);
+            if(x < 0 || y < 0 || x >= measured.viewport.width || y >= measured.viewport.height) refuse('region_input');
+            const resolvedInput = input.kind === 'scroll'
+              ? { kind: 'scroll', x, y, delta_x: input.delta_x, delta_y: input.delta_y }
+              : { kind: 'click', x, y };
+            return {
+              input: resolvedInput,
+              fenced: true,
+              visible: true,
+              resumeFocus: false,
+              leaving: true,
+              guard: async () => {
+                if (!await lease.isCurrent()) refuse('region_retired');
+                assertNotCancelled(inputSignal);
+              },
+            };
+          }
           const action={kind:input.kind,node_id:request.region_id,x:measured.rect.x+input.x-measured.box[0],y:measured.rect.y+input.y-measured.box[1]};
           if(input.kind === 'scroll'){action.delta_x=input.delta_x;action.delta_y=input.delta_y;}
           const resolved=await this.mirror.resolveInput(stream,tab,{subscription_id:stream.id,sequence:input.sequence,action},scope,inputSignal);

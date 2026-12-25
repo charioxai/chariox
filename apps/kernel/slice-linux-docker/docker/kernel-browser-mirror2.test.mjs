@@ -8361,4 +8361,13 @@ test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Ru
   assert.equal(resolved.input.kind, 'click', 'text targeting another node uses click path for atomic mousePressed+mouseReleased');
   assert.equal(typeof resolved.after, 'function', 'text insertion runs in click after hook with guard');
   assert.equal(evalCalls, 0);
+
+  // r3-F3: adoptLeavingPushed root and container scroll end direct region leases so moved crops retire fail-closed.
+  const ended = [];
+  mirror.regions = { endDirectLeases: (_s, scrollerId = null) => ended.push(scrollerId) };
+  stream.ownScrolls = new Map();
+  stream.pageScroll = JSON.stringify([0, 0]);
+  stream.scrollEpoch = 0;
+  mirror.adoptLeavingPushed(stream, { scroll: [0, 300], ops: [{ op: 'scroll', id: 'n1', scroll: [0, 50] }] });
+  assert.deepEqual(ended, [null, 'n1'], 'adoptLeavingPushed must end direct leases on both root and container scroll');
 });
