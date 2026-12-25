@@ -4402,7 +4402,8 @@ async fn row_2374_pty_eof_before_exit_still_reaps_child_without_hanging() {
                 outcome: RoomTerminalOutcome::ProgramExited {
                     exit_code: Some(0),
                     ..
-                }
+                },
+                ..
             }
         ) {
             break;
@@ -4425,7 +4426,7 @@ async fn row_2374_managed_idle_transition_is_reported_after_external_has_running
         root.path().join("managed-activity.sqlite"),
     )
     .unwrap();
-    let gate = crate::runtime::state::ManagedKernelQuiescenceGate::restore(
+    let gate = crate::boundary_stores::ManagedKernelQuiescenceGate::restore(
         store,
         "row-2374-kernel".into(),
         Arc::new(std::sync::Mutex::new(())),
