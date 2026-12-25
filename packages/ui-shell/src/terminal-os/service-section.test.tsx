@@ -45,15 +45,15 @@ test("row 1869: phone ServiceSection row renders a trailing disclosure chevron s
   }
 })
 
-test("row 2178: phone workflow run card stacks labels above values instead of crushing dt beside long dd", () => {
+test("row 2178: phone workflow run card portaled into phone-service-section stacks labels above values instead of crushing dt beside long dd", () => {
   assert.match(
     phoneServiceStyles,
-    /\.workflow-surface-page :is\(\.workflow-code-facts,\.workflow-run-card dl\) > div \{[^}]*display:\s*grid/,
-    "two-column workflow run facts on a phone must stack dt above dd so INSTANCE and QUEUE do not break mid-word",
+    /\.terminal-os \.shell \.phone-service-section \.workflow-run-card dl > div \{[^}]*display:\s*grid/,
+    "portaled workflow run facts inside phone-service-section must stack dt above dd so INSTANCE and QUEUE do not break mid-word",
   )
   assert.match(
     phoneServiceStyles,
-    /\.workflow-surface-page :is\(\.workflow-code-facts,\.workflow-run-card dl\) dt \{[^}]*overflow-wrap:\s*normal/,
-    "fact labels must keep normal word wrapping",
+    /\.terminal-os \.shell \.phone-service-section \.workflow-run-card dt \{[^}]*overflow-wrap:\s*normal/,
+    "portaled fact labels must keep normal word wrapping",
   )
 })
