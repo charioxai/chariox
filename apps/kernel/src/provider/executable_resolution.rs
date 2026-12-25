@@ -14,12 +14,14 @@ struct CachedVersionEntry {
     recorded_at: Instant,
 }
 
-static VERSION_PROBE_CACHE: OnceLock<Mutex<HashMap<(String, String), CachedVersionEntry>>> =
-    OnceLock::new();
-static VERSION_PROBE_IN_FLIGHT: OnceLock<Mutex<HashMap<(String, String), Weak<Mutex<()>>>>> =
-    OnceLock::new();
+type VersionProbeKey = (String, String);
+type VersionProbeFlightTable = HashMap<VersionProbeKey, Weak<Mutex<()>>>;
 
-fn version_probe_flight_lock(key: &(String, String)) -> Arc<Mutex<()>> {
+static VERSION_PROBE_CACHE: OnceLock<Mutex<HashMap<VersionProbeKey, CachedVersionEntry>>> =
+    OnceLock::new();
+static VERSION_PROBE_IN_FLIGHT: OnceLock<Mutex<VersionProbeFlightTable>> = OnceLock::new();
+
+fn version_probe_flight_lock(key: &VersionProbeKey) -> Arc<Mutex<()>> {
     let table = VERSION_PROBE_IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()));
     let mut locks = table.lock().unwrap_or_else(|error| error.into_inner());
     locks.retain(|_, lock| lock.strong_count() > 0);
@@ -32,8 +34,8 @@ fn version_probe_flight_lock(key: &(String, String)) -> Arc<Mutex<()>> {
 }
 
 fn lookup_cached_version_probe<E>(
-    cache: &Mutex<HashMap<(String, String), CachedVersionEntry>>,
-    key: &(String, String),
+    cache: &Mutex<HashMap<VersionProbeKey, CachedVersionEntry>>,
+    key: &VersionProbeKey,
     from_cached_error: &mut Option<impl FnOnce(String) -> E>,
 ) -> Option<Result<String, E>> {
     let map = cache.lock().unwrap_or_else(|error| error.into_inner());

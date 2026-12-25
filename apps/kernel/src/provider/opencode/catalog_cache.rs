@@ -420,29 +420,9 @@ pub(crate) fn age_opencode_catalog_cache_for_test(
 /// account environment, auth/config file stamps, and TTL all match; otherwise
 /// runs `fetch` and caches any non-empty successful catalog in memory and on disk.
 /// Concurrent misses for the same account share one in-flight fetch.
-pub(crate) fn load_or_fetch_opencode_catalog<F>(
-    state_root: &Path,
-    owner_user_id: &str,
-    account_profile: &str,
-    environment: &BTreeMap<String, String>,
-    fetch: F,
-) -> Result<OpenCodeProviderCatalog, DaemonError>
-where
-    F: FnOnce() -> Result<OpenCodeProviderCatalog, DaemonError>,
-{
-    load_or_fetch_opencode_catalog_with_max_age(
-        state_root,
-        owner_user_id,
-        account_profile,
-        environment,
-        None,
-        fetch,
-    )
-}
-
-/// Like `load_or_fetch_opencode_catalog`, but treats cached entries older than
-/// `max_age` as stale so an explicit model-picker open can renew the list once
-/// while keeping the 24-hour TTL for silent reads.
+/// When `max_age` is set, entries older than `max_age` are treated as stale so
+/// an explicit model-picker open can renew the list once while keeping the
+/// 24-hour TTL for silent reads.
 pub(crate) fn load_or_fetch_opencode_catalog_with_max_age<F>(
     state_root: &Path,
     owner_user_id: &str,
@@ -813,10 +793,17 @@ mod tests {
 
         let fetches = AtomicUsize::new(0);
         let run_fetch = |model: &str| {
-            load_or_fetch_opencode_catalog(&state_root, "owner-1", "default", &env, || {
-                fetches.fetch_add(1, Ordering::SeqCst);
-                Ok(sample_catalog(model))
-            })
+            load_or_fetch_opencode_catalog_with_max_age(
+                &state_root,
+                "owner-1",
+                "default",
+                &env,
+                None,
+                || {
+                    fetches.fetch_add(1, Ordering::SeqCst);
+                    Ok(sample_catalog(model))
+                },
+            )
             .unwrap()
         };
 
@@ -1008,18 +995,32 @@ mod tests {
         env.insert("XDG_CONFIG_HOME".into(), config_home.display().to_string());
 
         // In-flight invalidation during fetch() must prevent caching the stale result.
-        let stale = load_or_fetch_opencode_catalog(&state_root, "owner-3", "default", &env, || {
-            invalidate_opencode_catalog_and_skills_cache("owner-3", "default");
-            Ok(sample_catalog("stale-model"))
-        })
+        let stale = load_or_fetch_opencode_catalog_with_max_age(
+            &state_root,
+            "owner-3",
+            "default",
+            &env,
+            None,
+            || {
+                invalidate_opencode_catalog_and_skills_cache("owner-3", "default");
+                Ok(sample_catalog("stale-model"))
+            },
+        )
         .unwrap();
         assert!(stale.all[0].models.contains_key("stale-model"));
 
         let fetches = AtomicUsize::new(0);
-        let fresh = load_or_fetch_opencode_catalog(&state_root, "owner-3", "default", &env, || {
-            fetches.fetch_add(1, Ordering::SeqCst);
-            Ok(sample_catalog("fresh-model"))
-        })
+        let fresh = load_or_fetch_opencode_catalog_with_max_age(
+            &state_root,
+            "owner-3",
+            "default",
+            &env,
+            None,
+            || {
+                fetches.fetch_add(1, Ordering::SeqCst);
+                Ok(sample_catalog("fresh-model"))
+            },
+        )
         .unwrap();
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
         assert!(fresh.all[0].models.contains_key("fresh-model"));
@@ -1063,11 +1064,18 @@ mod tests {
                 let barrier = Arc::clone(&barrier);
                 std::thread::spawn(move || {
                     barrier.wait();
-                    load_or_fetch_opencode_catalog(&state_root, "owner-sf", "default", &env, || {
-                        fetches.fetch_add(1, Ordering::SeqCst);
-                        std::thread::sleep(Duration::from_millis(80));
-                        Ok(sample_catalog("model-v1"))
-                    })
+                    load_or_fetch_opencode_catalog_with_max_age(
+                        &state_root,
+                        "owner-sf",
+                        "default",
+                        &env,
+                        None,
+                        || {
+                            fetches.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(80));
+                            Ok(sample_catalog("model-v1"))
+                        },
+                    )
                     .unwrap()
                 })
             })
@@ -1090,12 +1098,18 @@ mod tests {
             "default",
             Duration::from_secs(600),
         );
-        let silent =
-            load_or_fetch_opencode_catalog(&state_root, "owner-sf", "default", &env, || {
+        let silent = load_or_fetch_opencode_catalog_with_max_age(
+            &state_root,
+            "owner-sf",
+            "default",
+            &env,
+            None,
+            || {
                 fetches.fetch_add(1, Ordering::SeqCst);
                 Ok(sample_catalog("unexpected"))
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
         assert!(silent.all[0].models.contains_key("model-v1"));
         assert_eq!(fetches.load(Ordering::SeqCst), 1);
 
