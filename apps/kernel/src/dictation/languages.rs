@@ -1,5 +1,6 @@
-//! The languages a person's speech is recognized in (row 1246): their own list, the phone's language until they
-//! choose, and automatic detection only when they turn it on (docs/VOICE.md, Recognition quality).
+//! The languages a person's speech is recognized in (rows 1246, 2446): automatic detection by
+//! default when nobody has chosen yet, or the person's own saved list (one forced, several
+//! detected among themselves, or explicit automatic detection).
 
 use serde::{Deserialize, Serialize};
 
@@ -27,7 +28,9 @@ impl RecognitionLanguages {
         match choice {
             Some(choice) if choice.auto_detect => Self::Auto,
             Some(choice) => Self::Only(choice.languages.clone()),
-            None => Self::Only(vec![phone_language()]),
+            // Row 2446: nothing chosen -> detect automatically across dictation, double-press,
+            // and phone calls rather than forcing English when the phone has LANG=C.UTF-8.
+            None => Self::Auto,
         }
     }
 
@@ -50,14 +53,14 @@ impl RecognitionLanguages {
     }
 }
 
-/// The kernel host's language (the phone's on a phone): the locale's primary subtag, else English.
-pub(crate) fn phone_language() -> String {
+/// The kernel host's locale primary language when explicitly set by the person (never `C` or
+/// `POSIX`, and never falling back to English). Used only as a non-forcing hint.
+pub(crate) fn phone_language_hint() -> Option<String> {
     ["LC_ALL", "LC_MESSAGES", "LANG"]
         .iter()
         .filter_map(|name| std::env::var(name).ok())
         .find(|value| !value.is_empty())
         .and_then(|locale| language_of_locale(&locale))
-        .unwrap_or_else(|| "en".to_string())
 }
 
 fn language_of_locale(locale: &str) -> Option<String> {

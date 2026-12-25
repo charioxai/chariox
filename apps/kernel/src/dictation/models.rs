@@ -307,20 +307,24 @@ impl Download {
     }
 }
 
-/// Whether the better model knows every language chosen on this machine. The phone's own language counts only for
-/// `owner`, and only if they chose none.
-pub(super) fn better_knows(
-    chosen: &HashMap<String, LanguageChoice>,
-    owner: &str,
-    phone_language: &str,
-) -> bool {
-    let of_phone = (!chosen.contains_key(owner)).then(|| vec![phone_language.to_owned()]);
-    chosen
-        .values()
-        .filter(|choice| !choice.auto_detect)
-        .map(|choice| &choice.languages)
-        .chain(&of_phone)
-        .all(|codes| parakeet::validate(codes).is_ok())
+/// Whether the better model knows the resolved recognition languages. Both `better_for`
+/// (before downloading/enabling) and `better_knows` (when switching over after download)
+/// ask this one question so an unset owner (`Auto`) is never offered a download that
+/// `let_better_work` then silently refuses.
+pub(super) fn better_knows_languages(
+    languages: &super::languages::RecognitionLanguages,
+) -> Result<(), String> {
+    match languages {
+        super::languages::RecognitionLanguages::Auto => Ok(()),
+        super::languages::RecognitionLanguages::Only(codes) => parakeet::validate(codes),
+    }
+}
+
+/// Whether the better model knows every explicit language chosen on this machine.
+pub(super) fn better_knows(chosen: &HashMap<String, LanguageChoice>) -> bool {
+    chosen.values().all(|choice| {
+        better_knows_languages(&super::languages::RecognitionLanguages::of(Some(choice))).is_ok()
+    })
 }
 
 /// The library this machine's speech programs use: the one the phone came with, or the one that was fetched.

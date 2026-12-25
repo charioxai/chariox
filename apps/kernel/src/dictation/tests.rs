@@ -316,13 +316,10 @@ async fn chunks_are_assembled_in_order_and_transcribed_once() {
         panic!("transcript")
     };
     assert_eq!(text, "Hello world");
-    // Nobody chose: the phone's language, never automatic detection (row 1246).
+    // Row 2446: nobody chose -> automatic detection (never forces English).
     assert_eq!(
         *engine.heard.lock().unwrap(),
-        vec![(
-            16000 + 2 * WHISPER_PAD_SAMPLES,
-            Some(crate::dictation::languages::phone_language())
-        )]
+        vec![(16000 + 2 * WHISPER_PAD_SAMPLES, None)]
     );
     assert_eq!(
         code(
@@ -343,14 +340,15 @@ async fn chunks_are_assembled_in_order_and_transcribed_once() {
 async fn the_chosen_languages_are_saved_used_and_validated() {
     let (dir, service, engine) = ready_service("language", "hola");
     let status = service.status(OWNER);
+    let expected_hint: Vec<String> = languages::phone_language_hint().into_iter().collect();
     assert_eq!(
         (
-            status.languages.len(),
+            status.languages,
             status.auto_detect,
             status.languages_chosen
         ),
-        (1, false, false),
-        "the phone's language until the person chooses"
+        (expected_hint, true, false),
+        "automatic detection with optional locale hint until the person chooses (row 2446)"
     );
     let DictationResult::Status { status } = service
         .set_languages(OWNER, vec!["es".into()], false)
@@ -652,8 +650,13 @@ async fn a_recording_and_a_language_belong_to_the_user_who_made_them() {
     let bob_after = service.status("bob");
     assert!(!bob_after.languages_chosen);
     assert_eq!(bob_after.languages, bob_before.languages);
-    assert_eq!(bob_after.languages, vec![languages::phone_language()]);
-    assert!(!bob_after.auto_detect);
+    assert_eq!(
+        bob_after.languages,
+        languages::phone_language_hint()
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
+    assert!(bob_after.auto_detect);
     service.transcribe("alice", "rec-1", None).await.unwrap();
     assert_eq!(engine.heard.lock().unwrap()[0].1.as_deref(), Some("es"));
     let _ = std::fs::remove_dir_all(&dir);
@@ -805,6 +808,87 @@ async fn phone_stt_recognizes_for_the_call_owner_through_dictations_engine() {
     );
     assert_eq!(engine.heard.lock().unwrap()[0].1.as_deref(), Some("es"));
     assert_eq!(service.recognition_languages("bob").forced(), Some("en"));
+}
+
+#[tokio::test]
+async fn row_2446_unselected_uses_auto_across_dictation_and_phone_call_and_whisper_guesses_once_on_whole_recording(
+) {
+    use crate::calls::{CallTranscriber, LocalCallTranscriber};
+    use crate::dictation::languages::RecognitionLanguages;
+
+    // 1. Both phone calls (`agent_call.rs`) and double-press (`press_to_talk.rs`) use
+    //    `LocalCallTranscriber::for_phone_call`, which resolves Auto when nobody chose.
+    let dir = crate::test_temp_dir::TestTempDir::new("row2446-call-auto");
+    let spec = spec_for(String::new(), MODEL_BYTES);
+    std::fs::write(spec.path(dir.path()), MODEL_BYTES).unwrap();
+    let (service, engine) = service(dir.path(), spec, "hola");
+    let unselected_caller = LocalCallTranscriber::for_phone_call(service.clone(), OWNER);
+    unselected_caller
+        .transcribe_16khz_pcm(&[1; 32000])
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.choices.lock().unwrap().as_slice(),
+        &[RecognitionLanguages::Auto],
+        "unselected phone call / double-press must pass Auto, never forced English"
+    );
+    assert_eq!(engine.heard.lock().unwrap()[0].1, None);
+    assert_eq!(
+        parakeet_call_languages(service.recognition_languages(OWNER)),
+        RecognitionLanguages::Auto,
+        "unselected Parakeet phone call / double-press also resolves Auto"
+    );
+
+    // Explicit choice still forces the chosen single language.
+    service
+        .set_languages(OWNER, vec!["es".into()], false)
+        .unwrap();
+    let chosen_caller = LocalCallTranscriber::for_phone_call(service.clone(), OWNER);
+    chosen_caller
+        .transcribe_16khz_pcm(&[1; 32000])
+        .await
+        .unwrap();
+    assert_eq!(engine.heard.lock().unwrap()[1].1.as_deref(), Some("es"));
+
+    // 2. Local Whisper resolves at most one language pass per recording everywhere:
+    //    0 extra LID calls for forced single language or Auto (delegated to whisper_full(None)),
+    //    and exactly 1 whole-recording candidate LID call for Only(2+).
+    let mut detect_calls = 0usize;
+    assert_eq!(
+        engine::resolve_whisper_language(&RecognitionLanguages::Only(vec!["es".into()]), |_| {
+            detect_calls += 1;
+            Ok("en".into())
+        })
+        .unwrap(),
+        Some("es".to_string())
+    );
+    assert_eq!(detect_calls, 0);
+
+    assert_eq!(
+        engine::resolve_whisper_language(&RecognitionLanguages::Auto, |_| {
+            detect_calls += 1;
+            Ok("en".into())
+        })
+        .unwrap(),
+        None
+    );
+    assert_eq!(detect_calls, 0);
+
+    let mut seen_candidates = Vec::new();
+    assert_eq!(
+        engine::resolve_whisper_language(
+            &RecognitionLanguages::Only(vec!["en".into(), "es".into()]),
+            |candidates| {
+                detect_calls += 1;
+                seen_candidates = candidates.to_vec();
+                Ok("es".into())
+            },
+        )
+        .unwrap(),
+        Some("es".to_string())
+    );
+    assert_eq!(detect_calls, 1);
+    assert_eq!(seen_candidates, vec!["en".to_string(), "es".to_string()]);
 }
 
 #[tokio::test]
@@ -1173,31 +1257,6 @@ fn split_pause_segments_handles_short_clauses_tight_pauses_and_deepest_valley_nm
 }
 
 #[test]
-fn merge_same_language_spans_collapses_monolingual_and_preserves_switches() {
-    let spans = vec![(0, 40_000), (39_680, 90_000), (89_680, 140_000)];
-    let mono = audio::merge_same_language_spans(&spans, &["en".into(), "en".into(), "en".into()]);
-    assert_eq!(mono, vec![(0, 140_000, "en".to_string())]);
-
-    let switched = audio::merge_same_language_spans(
-        &[
-            (0, 40_000),
-            (39_680, 75_000),
-            (74_680, 110_000),
-            (109_680, 150_000),
-        ],
-        &["en".into(), "es".into(), "es".into(), "en".into()],
-    );
-    assert_eq!(
-        switched,
-        vec![
-            (0, 40_000, "en".to_string()),
-            (39_680, 110_000, "es".to_string()),
-            (109_680, 150_000, "en".to_string()),
-        ]
-    );
-}
-
-#[test]
 fn parakeet_multilang_splits_clauses_only_when_multiple_languages_allowed() {
     let bilingual = synthetic_voiced_buffer(&[
         (4_000, 0.14),
@@ -1229,71 +1288,19 @@ fn parakeet_multilang_splits_clauses_only_when_multiple_languages_allowed() {
 }
 
 #[test]
-fn whisper_multilang_collapses_monolingual_to_single_decode_and_splits_code_switches() {
-    let samples = synthetic_voiced_buffer(&[
-        (4_000, 0.14),
-        (160, 0.0),
-        (4_500, 0.14),
-        (160, 0.0),
-        (4_000, 0.14),
-    ]);
-    let spans = audio::split_pause_segments(&samples);
-    assert_eq!(spans.len(), 3);
-
-    // Monolingual utterance: all 3 spans detect "en" -> collapses to 1 whole-buffer decode.
-    let mut mono_calls = Vec::new();
-    let mut unit_ctx = ();
-    let mono_out = engine::transcribe_multilang_spans(
-        &mut unit_ctx,
-        &samples,
-        &spans,
-        |_ctx, _span| Ok("en".to_string()),
-        |_ctx, slice, lang| {
-            mono_calls.push((slice.len(), lang.to_string()));
-            Ok(Transcription {
-                text: "whole utterance".to_string(),
-                language: lang.to_string(),
-            })
+fn whisper_single_pass_resolution_never_loops_over_clauses() {
+    let mut calls = 0usize;
+    let detected = engine::resolve_whisper_language(
+        &languages::RecognitionLanguages::Only(vec!["en".into(), "es".into()]),
+        |candidates| {
+            calls += 1;
+            assert_eq!(candidates, &["en", "es"]);
+            Ok("es".to_string())
         },
     )
     .unwrap();
-    assert_eq!(mono_calls, vec![(samples.len(), "en".to_string())]);
-    assert_eq!(mono_out.text, "whole utterance");
-    assert_eq!(mono_out.language, "en");
-
-    // Code-switched EN -> ES -> EN: decodes each language run separately with its own language.
-    let detected_seq = ["en", "es", "en"];
-    let mut detect_idx = 0usize;
-    let mut switch_calls = Vec::new();
-    let switch_out = engine::transcribe_multilang_spans(
-        &mut unit_ctx,
-        &samples,
-        &spans,
-        |_ctx, _span| {
-            let lang = detected_seq[detect_idx].to_string();
-            detect_idx += 1;
-            Ok(lang)
-        },
-        |_ctx, _slice, lang| {
-            switch_calls.push(lang.to_string());
-            let phrase = match lang {
-                "es" => "Esto parece tener sentido.",
-                _ if switch_calls.len() == 1 => "Many people don't think about them.",
-                _ => "The find also grants insight.",
-            };
-            Ok(Transcription {
-                text: phrase.to_string(),
-                language: lang.to_string(),
-            })
-        },
-    )
-    .unwrap();
-    assert_eq!(switch_calls, vec!["en", "es", "en"]);
-    assert_eq!(
-        switch_out.text,
-        "Many people don't think about them. Esto parece tener sentido. The find also grants insight."
-    );
-    assert_eq!(switch_out.language, "es");
+    assert_eq!(calls, 1);
+    assert_eq!(detected.as_deref(), Some("es"));
 }
 
 // tracker 1136: the speech library held only the build computer's instructions, and the kernel ended on other processors.

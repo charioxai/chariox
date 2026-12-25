@@ -750,37 +750,38 @@ fn row2432_phone_whisper_uses_single_pass_for_multilang_and_multi_span() {
     );
 
     let bilingual = RecognitionLanguages::Only(vec!["en".into(), "es".into()]);
-    // Desktop (few_cores = false) keeps per-span multilang detection untouched.
-    assert!(matches!(
-        engine::whisper_pass_strategy(&samples, &bilingual, false),
-        engine::WhisperPassStrategy::MultilangSpans(ref s) if s.len() >= 3
-    ));
+    // Desktop (few_cores = false) never splits pauses into per-span LID passes (row 2446);
+    // it runs one whole-recording candidate-LID pass instead.
+    assert_eq!(
+        engine::whisper_pass_strategy(&bilingual, false),
+        engine::WhisperPassStrategy::DetectAmongCandidates
+    );
+    // Auto is always a single pass on both desktop and phone.
+    assert_eq!(
+        engine::whisper_pass_strategy(&RecognitionLanguages::Auto, false),
+        engine::WhisperPassStrategy::SinglePass(None)
+    );
     // Phone small cores (few_cores = true) MUST run one single Whisper pass (not 4 passes = 53 s).
     assert_eq!(
-        engine::whisper_pass_strategy(&samples, &bilingual, true),
+        engine::whisper_pass_strategy(&bilingual, true),
         engine::WhisperPassStrategy::SinglePass(None)
     );
     assert_eq!(
-        engine::whisper_pass_strategy(&samples, &RecognitionLanguages::Auto, true),
+        engine::whisper_pass_strategy(&RecognitionLanguages::Auto, true),
         engine::WhisperPassStrategy::SinglePass(None)
     );
     assert_eq!(
-        engine::whisper_pass_strategy(
-            &samples,
-            &RecognitionLanguages::Only(vec!["es".into()]),
-            true
-        ),
+        engine::whisper_pass_strategy(&RecognitionLanguages::Only(vec!["es".into()]), true),
         engine::WhisperPassStrategy::SinglePass(Some("es".into()))
     );
 
     // Even on a single continuous span with 2+ languages, phone avoids the extra most_likely pass.
-    let single_span = voiced_chunk(16_000 * 2);
     assert_eq!(
-        engine::whisper_pass_strategy(&single_span, &bilingual, false),
+        engine::whisper_pass_strategy(&bilingual, false),
         engine::WhisperPassStrategy::DetectAmongCandidates
     );
     assert_eq!(
-        engine::whisper_pass_strategy(&single_span, &bilingual, true),
+        engine::whisper_pass_strategy(&bilingual, true),
         engine::WhisperPassStrategy::SinglePass(None)
     );
 }

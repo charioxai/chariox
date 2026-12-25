@@ -117,16 +117,6 @@ pub(crate) trait SpeechEngine: Send + Sync {
         true
     }
 
-    /// Picks the most likely language among `candidates` when this engine supports fast local
-    /// language identification; returns `None` when unsupported (e.g. Parakeet).
-    fn detect_language(
-        &self,
-        _model: &Path,
-        _samples: &[f32],
-        _candidates: &[String],
-    ) -> Option<String> {
-        None
-    }
     fn transcribe(
         &self,
         model: &Path,
@@ -190,22 +180,6 @@ impl SpeechEngine for WhisperEngine {
             .is_some()
     }
 
-    fn detect_language(
-        &self,
-        model: &Path,
-        samples: &[f32],
-        candidates: &[String],
-    ) -> Option<String> {
-        if candidates.is_empty() || !has_whisper_speech(samples) {
-            return None;
-        }
-        let context = self.context(model).ok()?;
-        let _held = self.cores.hold_this_thread();
-        let mut state = context.create_state().ok()?;
-        let threads = std::thread::available_parallelism().map_or(2, |count| count.get().min(4));
-        most_likely(&mut state, samples, candidates, threads).ok()
-    }
-
     fn transcribe(
         &self,
         model: &Path,
@@ -221,62 +195,23 @@ impl SpeechEngine for WhisperEngine {
         let context = self.context(model)?;
         let _held = self.cores.hold_this_thread();
         let threads = std::thread::available_parallelism().map_or(2, |count| count.get().min(4));
-        match whisper_pass_strategy(samples, languages, self.cores.are_few()) {
-            WhisperPassStrategy::MultilangSpans(spans) => {
-                // Fresh WhisperState per LID/decode call: reusing a single state across
-                // short-span `pcm_to_mel` + `lang_detect` and a subsequent `full` decode can
-                // leak stale mel/no-speech state in whisper.cpp and drop the next span.
-                let mut ctx = context.as_ref();
-                transcribe_multilang_spans(
-                    &mut ctx,
-                    samples,
-                    &spans,
-                    |ctx, span| {
-                        let mut lid_state = ctx
-                            .create_state()
-                            .map_err(|error| format!("cannot start the speech model: {error}"))?;
-                        let padded = super::audio::pad_segment_silence(
-                            span,
-                            super::audio::WHISPER_PAD_SAMPLES,
-                        );
-                        detect_whisper_span_language(&mut lid_state, &padded, languages, threads)
-                    },
-                    |ctx, span, lang| {
-                        let mut decode_state = ctx
-                            .create_state()
-                            .map_err(|error| format!("cannot start the speech model: {error}"))?;
-                        if span.len() == samples.len() {
-                            transcribe_whisper_span(&mut decode_state, span, Some(lang), threads)
-                        } else {
-                            let padded = super::audio::pad_segment_silence(
-                                span,
-                                super::audio::WHISPER_PAD_SAMPLES,
-                            );
-                            transcribe_whisper_span(&mut decode_state, &padded, Some(lang), threads)
-                        }
-                    },
-                )
-            }
+        // Rows 2432, 2446: decode the full recording in one Whisper pass (never split per-pause
+        // for multiple LID passes). On few-core phones, avoid the extra `most_likely` pass too.
+        let language = match whisper_pass_strategy(languages, self.cores.are_few()) {
+            WhisperPassStrategy::SinglePass(language) => language,
             WhisperPassStrategy::DetectAmongCandidates => {
-                let RecognitionLanguages::Only(candidates) = languages else {
-                    unreachable!("DetectAmongCandidates only returned for Only(2+)");
-                };
-                let mut lid_state = context
-                    .create_state()
-                    .map_err(|error| format!("cannot start the speech model: {error}"))?;
-                let language = most_likely(&mut lid_state, samples, candidates, threads)?;
-                let mut decode_state = context
-                    .create_state()
-                    .map_err(|error| format!("cannot start the speech model: {error}"))?;
-                transcribe_whisper_span(&mut decode_state, samples, Some(&language), threads)
+                resolve_whisper_language(languages, |candidates| {
+                    let mut lid_state = context
+                        .create_state()
+                        .map_err(|error| format!("cannot start the speech model: {error}"))?;
+                    most_likely(&mut lid_state, samples, candidates, threads)
+                })?
             }
-            WhisperPassStrategy::SinglePass(language) => {
-                let mut decode_state = context
-                    .create_state()
-                    .map_err(|error| format!("cannot start the speech model: {error}"))?;
-                transcribe_whisper_span(&mut decode_state, samples, language.as_deref(), threads)
-            }
-        }
+        };
+        let mut decode_state = context
+            .create_state()
+            .map_err(|error| format!("cannot start the speech model: {error}"))?;
+        transcribe_whisper_span(&mut decode_state, samples, language.as_deref(), threads)
     }
 
     fn release(&self) {
@@ -287,18 +222,16 @@ impl SpeechEngine for WhisperEngine {
     }
 }
 
-/// How many Whisper encoder passes to run for one utterance. On phone small cores (`few_cores`),
-/// each extra 30 s encoder pass adds ~12.5 s of wall-clock latency, so bilingual/auto utterances
-/// run a single `state.full(language = None)` pass instead of per-span language-detection passes.
+/// How many Whisper encoder passes to run for one utterance. Never splits pauses into per-span
+/// LID passes (row 2446). On phone small cores (`few_cores`), also avoids the extra candidate-LID
+/// pass so bilingual/auto utterances run a single `state.full(language = None)` pass (row 2432).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum WhisperPassStrategy {
-    MultilangSpans(Vec<(usize, usize)>),
     DetectAmongCandidates,
     SinglePass(Option<String>),
 }
 
 pub(super) fn whisper_pass_strategy(
-    samples: &[f32],
     languages: &RecognitionLanguages,
     few_cores: bool,
 ) -> WhisperPassStrategy {
@@ -308,86 +241,29 @@ pub(super) fn whisper_pass_strategy(
     if few_cores {
         return WhisperPassStrategy::SinglePass(None);
     }
-    let spans = super::audio::split_pause_segments(samples);
-    if spans.len() > 1 {
-        return WhisperPassStrategy::MultilangSpans(spans);
-    }
     match languages {
         RecognitionLanguages::Auto => WhisperPassStrategy::SinglePass(None),
         RecognitionLanguages::Only(_) => WhisperPassStrategy::DetectAmongCandidates,
     }
 }
 
-/// Detects per-span languages, merges consecutive same-language spans so monolingual recordings
-/// decode whole-utterance in one pass, and decodes each language run separately when code-switching
-/// occurs.
-pub(super) fn transcribe_multilang_spans<C, D, T>(
-    ctx: &mut C,
-    samples: &[f32],
-    spans: &[(usize, usize)],
-    mut detect_lang: D,
-    mut decode_run: T,
-) -> Result<Transcription, String>
-where
-    D: FnMut(&mut C, &[f32]) -> Result<String, String>,
-    T: FnMut(&mut C, &[f32], &str) -> Result<Transcription, String>,
-{
-    let mut span_langs = Vec::with_capacity(spans.len());
-    for &(start, end) in spans {
-        span_langs.push(detect_lang(ctx, &samples[start..end])?);
-    }
-    let runs = super::audio::merge_same_language_spans(spans, &span_langs);
-    if runs.len() <= 1 {
-        let lang = runs.first().map(|r| r.2.as_str()).unwrap_or("en");
-        return decode_run(ctx, samples, lang);
-    }
-    let mut parts = Vec::with_capacity(runs.len());
-    let mut primary_lang = String::new();
-    let mut longest_samples = 0usize;
-    for (start, end, lang) in runs {
-        let slice = &samples[start..end];
-        if !has_whisper_speech(slice) {
-            continue;
-        }
-        let heard = decode_run(ctx, slice, &lang)?;
-        let trimmed = heard.text.trim();
-        if !trimmed.is_empty() {
-            if slice.len() > longest_samples {
-                longest_samples = slice.len();
-                primary_lang = if heard.language.is_empty() {
-                    lang
-                } else {
-                    heard.language
-                };
-            }
-            parts.push(trimmed.to_string());
-        }
-    }
-    Ok(Transcription {
-        text: parts.join(" "),
-        language: primary_lang,
-    })
-}
-
-fn detect_whisper_span_language(
-    state: &mut WhisperState,
-    samples: &[f32],
+/// Resolves the language passed to a single whole-recording Whisper decode pass:
+/// - `Auto` -> `None` (Whisper detects language inside the decode pass itself, zero extra LID pass)
+/// - `Only([one])` -> `Some(one)` (forced, zero extra LID pass)
+/// - `Only(2+)` -> calls `detect_among` once over the whole recording to pick the likeliest code
+pub(super) fn resolve_whisper_language<F>(
     languages: &RecognitionLanguages,
-    threads: usize,
-) -> Result<String, String> {
+    detect_among: F,
+) -> Result<Option<String>, String>
+where
+    F: FnOnce(&[String]) -> Result<String, String>,
+{
     match languages {
-        RecognitionLanguages::Only(candidates) => most_likely(state, samples, candidates, threads),
-        RecognitionLanguages::Auto => {
-            state
-                .pcm_to_mel(samples, threads)
-                .map_err(|error| format!("language detection failed: {error}"))?;
-            let (lang_id, _) = state
-                .lang_detect(0, threads)
-                .map_err(|error| format!("language detection failed: {error}"))?;
-            Ok(whisper_rs::get_lang_str(lang_id)
-                .unwrap_or("en")
-                .to_string())
-        }
+        RecognitionLanguages::Auto => Ok(None),
+        RecognitionLanguages::Only(candidates) => match languages.forced() {
+            Some(forced) => Ok(Some(forced.to_string())),
+            None => detect_among(candidates).map(Some),
+        },
     }
 }
 

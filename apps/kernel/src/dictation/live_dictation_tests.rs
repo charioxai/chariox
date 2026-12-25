@@ -904,22 +904,15 @@ async fn remote_quiet_noise_gate_rejects_room_floor_and_clicks_while_agc_lifts_s
     );
 }
 
-struct StubLidEngine {
-    detected: &'static str,
+struct CountingLocalEngine {
+    warm_calls: AtomicUsize,
     transcribe_calls: AtomicUsize,
 }
 
-impl SpeechEngine for StubLidEngine {
-    fn detect_language(
-        &self,
-        _model: &Path,
-        _samples: &[f32],
-        candidates: &[String],
-    ) -> Option<String> {
-        candidates
-            .iter()
-            .find(|c| c.as_str() == self.detected)
-            .cloned()
+impl SpeechEngine for CountingLocalEngine {
+    fn warm(&self, _model: &Path) -> Result<(), String> {
+        self.warm_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     fn transcribe(
@@ -939,7 +932,7 @@ impl SpeechEngine for StubLidEngine {
 }
 
 #[tokio::test]
-async fn remote_multi_language_constrains_openai_prompt_filters_unexpected_script_and_uses_local_lid(
+async fn remote_multi_language_constrains_openai_prompt_filters_unexpected_script_without_local_lid(
 ) {
     // 1. Without a local Whisper model ready: OpenAI receives a language-constraint prompt for
     //    Only(["en", "es"]), preserves Spanish text, and drops non-Latin phantom hallucinations.
@@ -1031,7 +1024,7 @@ async fn remote_multi_language_constrains_openai_prompt_filters_unexpected_scrip
     );
     assert!(
         !body0.contains("name=\"language\"\r\n"),
-        "must not force a single language without local LID"
+        "must not force a single language when multiple languages are configured"
     );
 
     // Non-Latin script stays allowed under Auto or when a non-Latin language is configured.
@@ -1050,13 +1043,14 @@ async fn remote_multi_language_constrains_openai_prompt_filters_unexpected_scrip
         "ご視聴ありがとうございました"
     );
 
-    // 2. When local Whisper is ready on host, local LID picks strictly among ["en", "es"] and
-    //    forces language=es directly on the remote OpenAI request.
+    // 2. Even when local Whisper is ready on host, remote OpenAI with Only(["en", "es"]) runs
+    //    NO local guess before sending: audio goes straight to OpenAI with the hint prompt and
+    //    no forced language field.
     let (url2, _accepts2, server2) = scripted_keep_alive_server(vec![(
         Duration::ZERO,
-        r#"{"text":"Hola mundo"}"#.to_string(),
+        r#"{"text":"Check the report y mándalo hoy."}"#.to_string(),
     )]);
-    let dir2 = TestTempDir::new("dictation-live-lid");
+    let dir2 = TestTempDir::new("dictation-live-no-local-lid");
     let spec2 = ModelSpec {
         id: "test-whisper".into(),
         file_name: "model.bin".into(),
@@ -1065,15 +1059,16 @@ async fn remote_multi_language_constrains_openai_prompt_filters_unexpected_scrip
         size_bytes: 16,
     };
     std::fs::write(spec2.path(dir2.path()), vec![0x5Au8; 16]).unwrap();
-    let engine2 = Arc::new(StubLidEngine {
-        detected: "es",
+    let engine2 = Arc::new(CountingLocalEngine {
+        warm_calls: AtomicUsize::new(0),
         transcribe_calls: AtomicUsize::new(0),
     });
-    let mut service2 = DictationService::with_parts(dir2.path().to_path_buf(), spec2, engine2);
+    let mut service2 =
+        DictationService::with_parts(dir2.path().to_path_buf(), spec2, engine2.clone());
     Arc::get_mut(&mut service2).unwrap().services = remote::SpeechServices::for_test(url2);
     let vault2 = UserCredentialVaultConfig {
         backend: CredentialVaultBackend::CharioxEncrypted,
-        service: "dictation-live-lid".into(),
+        service: "dictation-live-no-local-lid".into(),
         path: dir2.path().join("vault.json").display().to_string(),
         ..Default::default()
     };
@@ -1112,12 +1107,20 @@ async fn remote_multi_language_constrains_openai_prompt_filters_unexpected_scrip
         .await
         .unwrap();
 
-    append(&service2, OWNER, "lid-1", 0, &clip).await;
+    // Multi-clause recording goes straight to OpenAI without touching the ready local model.
+    let mut mixed_pcm = pcm_tone(2_200, 6_000);
+    mixed_pcm.extend(vec![0u8; 120 * 32]);
+    mixed_pcm.extend(pcm_tone(2_200, 6_000));
+    let mut off = 0u64;
+    for chunk in mixed_pcm.chunks(32_000) {
+        append(&service2, OWNER, "no-lid-1", off, chunk).await;
+        off += chunk.len() as u64;
+    }
     let DictationResult::Transcript { text, language } = service2
         .handle_with_vault(
             OWNER,
             DictationCommand::Transcribe {
-                upload_id: "lid-1".into(),
+                upload_id: "no-lid-1".into(),
                 context: None,
             },
             Some(vault2),
@@ -1127,153 +1130,29 @@ async fn remote_multi_language_constrains_openai_prompt_filters_unexpected_scrip
     else {
         panic!("expected Transcript");
     };
-    assert_eq!(text, "Hola mundo");
-    assert_eq!(language, "es");
+    assert_eq!(text, "Check the report y mándalo hoy.");
+    assert_eq!(language, "");
+    assert_eq!(
+        engine2.warm_calls.load(Ordering::SeqCst),
+        0,
+        "remote transcription must never warm local Whisper for LID"
+    );
+    assert_eq!(
+        engine2.transcribe_calls.load(Ordering::SeqCst),
+        0,
+        "remote transcription must never invoke local Whisper before OpenAI"
+    );
     let received2 = server2.join().unwrap();
     let body2 = String::from_utf8_lossy(&received2[0].1);
     assert!(
-        body2.contains("name=\"language\"\r\n\r\nes\r\n"),
-        "local LID must force exact candidate ISO language=es on OpenAI request: {body2}"
-    );
-    assert!(!body2.contains("name=\"prompt\"\r\n"));
-
-    // 3. When a multi-clause recording switches languages (span 0 = "en", span 1 = "es"),
-    //    local LID must NOT force a single language on OpenAI and instead keep both languages
-    //    with the verbatim code-switching prompt.
-    struct SequenceLidEngine {
-        sequence: Vec<&'static str>,
-        calls: AtomicUsize,
-    }
-    impl SpeechEngine for SequenceLidEngine {
-        fn detect_language(
-            &self,
-            _model: &Path,
-            _samples: &[f32],
-            candidates: &[String],
-        ) -> Option<String> {
-            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
-            let want = self.sequence.get(idx).copied()?;
-            candidates.iter().find(|c| c.as_str() == want).cloned()
-        }
-        fn transcribe(
-            &self,
-            _model: &Path,
-            _samples: &[f32],
-            _languages: &languages::RecognitionLanguages,
-        ) -> Result<Transcription, String> {
-            Ok(Transcription {
-                text: String::new(),
-                language: "en".into(),
-            })
-        }
-        fn release(&self) {}
-    }
-
-    let (url3, _accepts3, server3) = scripted_keep_alive_server(vec![(
-        Duration::ZERO,
-        r#"{"text":"Check the report y mándalo hoy."}"#.to_string(),
-    )]);
-    let dir3 = TestTempDir::new("dictation-live-lid-codeswitch");
-    let spec3 = ModelSpec {
-        id: "test-whisper".into(),
-        file_name: "model.bin".into(),
-        url: "http://127.0.0.1:1/unused".into(),
-        sha256: "0".repeat(64),
-        size_bytes: 16,
-    };
-    std::fs::write(spec3.path(dir3.path()), vec![0x5Au8; 16]).unwrap();
-    let engine3 = Arc::new(SequenceLidEngine {
-        sequence: vec!["en", "es"],
-        calls: AtomicUsize::new(0),
-    });
-    let mut service3 =
-        DictationService::with_parts(dir3.path().to_path_buf(), spec3, engine3.clone());
-    Arc::get_mut(&mut service3).unwrap().services = remote::SpeechServices::for_test(url3);
-    let vault3 = UserCredentialVaultConfig {
-        backend: CredentialVaultBackend::CharioxEncrypted,
-        service: "dictation-live-lid-codeswitch".into(),
-        path: dir3.path().join("vault.json").display().to_string(),
-        ..Default::default()
-    };
-    crate::secret::create_chariox_encrypted_vault_for_test(
-        Path::new(&vault3.path),
-        "synthetic-passphrase",
-    )
-    .unwrap();
-    crate::secret::unlock_chariox_encrypted_vault(
-        &vault3.path,
-        "synthetic-passphrase",
-        crate::secret::VaultUnlockLease::KernelShutdown,
-    )
-    .unwrap();
-    crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &vault3)
-        .unwrap()
-        .set_vault_secret(&key, "synthetic-openai-key")
-        .unwrap();
-    service3
-        .handle(
-            OWNER,
-            DictationCommand::SetService {
-                service: DictationProvider::Openai,
-            },
-        )
-        .await
-        .unwrap();
-    service3
-        .handle(
-            OWNER,
-            DictationCommand::SetLanguages {
-                languages: vec!["en".into(), "es".into()],
-                auto_detect: false,
-            },
-        )
-        .await
-        .unwrap();
-
-    // Build a 2.2 s clause + 120 ms silence + 2.2 s clause recording.
-    let mut mixed_pcm = pcm_tone(2_200, 6_000);
-    mixed_pcm.extend(vec![0u8; 120 * 32]);
-    mixed_pcm.extend(pcm_tone(2_200, 6_000));
-    let mut off = 0u64;
-    for chunk in mixed_pcm.chunks(32_000) {
-        append(&service3, OWNER, "lid-cs-1", off, chunk).await;
-        off += chunk.len() as u64;
-    }
-    let DictationResult::Transcript { text, language } = service3
-        .handle_with_vault(
-            OWNER,
-            DictationCommand::Transcribe {
-                upload_id: "lid-cs-1".into(),
-                context: None,
-            },
-            Some(vault3),
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("expected Transcript");
-    };
-    assert_eq!(text, "Check the report y mándalo hoy.");
-    assert_eq!(
-        language, "",
-        "mixed-language recording must not claim a single forced language"
-    );
-    assert_eq!(
-        engine3.calls.load(Ordering::SeqCst),
-        2,
-        "expected per-span LID to inspect both clauses before detecting code-switch"
-    );
-    let received3 = server3.join().unwrap();
-    let body3 = String::from_utf8_lossy(&received3[0].1);
-    assert!(
-        !body3.contains("name=\"language\"\r\n"),
-        "mixed-language code-switch recording must NOT force a single remote language: {body3}"
+        !body2.contains("name=\"language\"\r\n"),
+        "multi-language OpenAI request must NOT force a single language: {body2}"
     );
     assert!(
-        body3.contains(
+        body2.contains(
             "name=\"prompt\"\r\n\r\nTranscribe verbatim in English and Spanish, preserving switches between them.\r\n"
         ),
-        "mixed-language code-switch recording must send bilingual prompt to OpenAI: {body3}"
+        "multi-language OpenAI request must send bilingual prompt: {body2}"
     );
 }
 
@@ -1310,8 +1189,8 @@ async fn local_whisper_silence_gate_and_no_speech_probability_cutoff() {
         size_bytes: 16,
     };
     std::fs::write(spec.path(dir.path()), vec![0x5Au8; 16]).unwrap();
-    let stub = Arc::new(StubLidEngine {
-        detected: "en",
+    let stub = Arc::new(CountingLocalEngine {
+        warm_calls: AtomicUsize::new(0),
         transcribe_calls: AtomicUsize::new(0),
     });
     let service = DictationService::with_parts(dir.path().to_path_buf(), spec, stub.clone());
