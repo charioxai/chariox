@@ -69,6 +69,16 @@ KERNEL_TEST_TARGETS = {
         "manifest_binary_key": "base_test_binary",
         "manifest_dir_key": "base_manifest_dir",
     },
+    "device": {
+        "package": "chariox-kernel-device",
+        "lib_target": "chariox_kernel_device",
+        "manifest_dir": "apps/kernel/device",
+        "feature": None,
+        "cargo_args": [*KERNEL_DEVICE, "--lib"],
+        "binary_rel": "deps/chariox-kernel-device-lib-test",
+        "manifest_binary_key": "device_test_binary",
+        "manifest_dir_key": "device_manifest_dir",
+    },
     "state": {
         "package": "chariox-kernel-state",
         "lib_target": "chariox_kernel_state",
@@ -513,23 +523,11 @@ def build_kernel_lib_artifacts(out_dir):
     )
     worker_src = parse_artifact_executable(worker_out, "chariox-app-node-worker", require_lib_test=False)
 
-    device_out = subprocess.check_output(
-        [*KERNEL_DEVICE, "--lib", "--no-run", "--message-format=json-render-diagnostics"],
-        text=True,
-        env=build_env,
-    )
-    device_src = parse_artifact_executable(device_out, "chariox_kernel_device", require_lib_test=True)
-
     copied = {}
     worker_dst = out_path / "chariox-app-node-worker"
-    device_dst = deps_dir / "chariox-kernel-device-lib-test"
-    for src, dst, rel in (
-        (worker_src, worker_dst, "chariox-app-node-worker"),
-        (device_src, device_dst, "deps/chariox-kernel-device-lib-test"),
-    ):
-        shutil.copy2(src, dst)
-        dst.chmod(0o755)
-        copied[rel] = sha256_file(dst)
+    shutil.copy2(worker_src, worker_dst)
+    worker_dst.chmod(0o755)
+    copied["chariox-app-node-worker"] = sha256_file(worker_dst)
 
     targets_receipt = {}
     target_binary_keys = {}
@@ -561,7 +559,6 @@ def build_kernel_lib_artifacts(out_dir):
         "device_manifest_dir": str(Path("apps/kernel/device").resolve()),
         "state_manifest_dir": str(Path("apps/kernel/state").resolve()),
         "node_worker_binary": "chariox-app-node-worker",
-        "device_test_binary": "deps/chariox-kernel-device-lib-test",
         **target_binary_keys,
         "targets": targets_receipt,
         "sha256": copied,
@@ -577,34 +574,60 @@ def build_kernel_lib_artifacts(out_dir):
 def resolve_prebuilt_kernel_lib(prebuilt_dir, target):
     if target not in KERNEL_TEST_TARGETS:
         raise ValueError(f"Unknown kernel test target: {target}")
+    if prebuilt_dir is None or not str(prebuilt_dir).strip():
+        raise ValueError("Prebuilt kernel test artifact directory is empty")
     spec = KERNEL_TEST_TARGETS[target]
     root = Path(prebuilt_dir).resolve()
-    manifest = json.loads((root / "manifest.json").read_text())
+    if not root.is_dir():
+        raise ValueError(f"Prebuilt kernel test artifact directory missing: {root}")
+    manifest_path = root / "manifest.json"
+    if not manifest_path.is_file():
+        raise ValueError(f"Prebuilt kernel test manifest missing: {manifest_path}")
+    try:
+        manifest = json.loads(manifest_path.read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Prebuilt kernel test manifest unreadable: {manifest_path}: {exc}") from exc
+    if not isinstance(manifest, dict):
+        raise ValueError(f"Prebuilt kernel test manifest is not a JSON object: {manifest_path}")
     current_head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     if manifest.get("source_commit") != current_head:
         raise ValueError(
             f"Prebuilt kernel test artifact commit {manifest.get('source_commit')} != HEAD {current_head}"
         )
     expected_manifest_dir = str(Path(spec["manifest_dir"]).resolve())
-    recorded_dir = manifest.get("targets", {}).get(target, {}).get("manifest_dir") or manifest.get(spec["manifest_dir_key"])
+    targets = manifest.get("targets") if isinstance(manifest.get("targets"), dict) else {}
+    target_entry = targets.get(target) if isinstance(targets.get(target), dict) else {}
+    recorded_dir = target_entry.get("manifest_dir") or manifest.get(spec["manifest_dir_key"])
     if recorded_dir != expected_manifest_dir:
         raise ValueError(
             f"Prebuilt kernel test manifest_dir for {target}: {recorded_dir} != {expected_manifest_dir}"
         )
-    worker_rel = manifest["node_worker_binary"]
-    test_rel = manifest.get("targets", {}).get(target, {}).get("binary") or manifest.get(spec["manifest_binary_key"])
-    if not test_rel:
+    worker_rel = manifest.get("node_worker_binary")
+    if not isinstance(worker_rel, str) or not worker_rel:
+        raise ValueError("Prebuilt kernel test manifest missing node_worker_binary")
+    test_rel = target_entry.get("binary") or manifest.get(spec["manifest_binary_key"])
+    if not isinstance(test_rel, str) or not test_rel:
         raise ValueError(f"Prebuilt kernel test manifest missing binary for target {target}")
+    sha_map = manifest.get("sha256")
+    if not isinstance(sha_map, dict):
+        raise ValueError("Prebuilt kernel test manifest missing sha256 table")
     worker_bin = root / worker_rel
     test_bin = root / test_rel
     for rel, path in ((worker_rel, worker_bin), (test_rel, test_bin)):
-        if not path.is_file():
-            raise ValueError(f"Prebuilt artifact binary missing: {path}")
-        expected_sha = manifest["sha256"][rel]
-        actual_sha = sha256_file(path)
+        resolved_path = path.resolve()
+        if root not in resolved_path.parents:
+            raise ValueError(f"Prebuilt artifact path escapes artifact root: {rel}")
+        if not resolved_path.is_file():
+            raise ValueError(f"Prebuilt artifact binary missing: {resolved_path}")
+        if resolved_path.stat().st_size == 0:
+            raise ValueError(f"Prebuilt artifact binary is empty: {resolved_path}")
+        expected_sha = sha_map.get(rel)
+        if not isinstance(expected_sha, str) or not expected_sha:
+            raise ValueError(f"Prebuilt artifact checksum missing for {rel}")
+        actual_sha = sha256_file(resolved_path)
         if actual_sha != expected_sha:
             raise ValueError(f"Prebuilt artifact checksum mismatch for {rel}: {actual_sha} != {expected_sha}")
-        path.chmod(0o755)
+        resolved_path.chmod(0o755)
     return test_bin, worker_bin, expected_manifest_dir
 
 
@@ -621,7 +644,7 @@ def _run_kernel_target_shard(
     spec = KERNEL_TEST_TARGETS[target]
     run_cwd = None
     run_env = None
-    if prebuilt_dir:
+    if prebuilt_dir is not None:
         test_bin, worker_bin, manifest_dir = resolve_prebuilt_kernel_lib(prebuilt_dir, target)
         run_cwd = manifest_dir
         run_env = {
@@ -660,7 +683,7 @@ def _run_kernel_target_shard(
     exit_code = 0
     for index, batch in enumerate(batches, start=1):
         print(f"Kernel library target {target} shard {shard + 1}/{count} batch {index}/{len(batches)} ({len(batch)} tests)", flush=True)
-        if prebuilt_dir:
+        if prebuilt_dir is not None:
             status = with_watchdog([*batch_prefix, *batch], seconds, cwd=run_cwd, env=run_env)
         else:
             status = with_watchdog([*batch_prefix, *batch], seconds, env=run_env)
@@ -907,21 +930,31 @@ def _workspace_targets_sharded(
         raise ValueError("No chariox-kernel non-library tests found")
 
     existing_excludes = _excluded_packages(workspace_command)
+    use_prebuilt_device = (
+        prebuilt_dir is not None
+        and "chariox-kernel-device" in packages
+        and "chariox-kernel-device" not in existing_excludes
+    )
     isolate_app_runtime = (
         ISOLATED_APP_RUNTIME_PACKAGE in packages and ISOLATED_APP_RUNTIME_PACKAGE not in existing_excludes
     )
     extra_excludes = ["chariox-kernel-base"]
+    if use_prebuilt_device:
+        extra_excludes.append("chariox-kernel-device")
     if isolate_app_runtime:
         extra_excludes.append(ISOLATED_APP_RUNTIME_PACKAGE)
     ws_rest_cmd = _with_excluded_packages(workspace_command, extra_excludes)
 
     build_commands = [ws_rest_cmd]
     doc_commands = [[*ws_rest_cmd, "--doc"]]
-    for pkg_name, pkg_cmd in (
+    extra_pkg_cmds = [
         ("chariox-kernel-base", KERNEL_BASE),
         ("chariox-kernel-state", KERNEL_STATE),
         ("chariox-app-runtime", APP_RUNTIME),
-    ):
+    ]
+    if use_prebuilt_device:
+        extra_pkg_cmds.append(("chariox-kernel-device", KERNEL_DEVICE))
+    for pkg_name, pkg_cmd in extra_pkg_cmds:
         if pkg_name == ISOLATED_APP_RUNTIME_PACKAGE and not isolate_app_runtime:
             continue
         if pkg_name in packages:
@@ -937,6 +970,7 @@ def _workspace_targets_sharded(
     discovered = []
     seen_keys = set()
     seen_exes = set()
+    prebuilt_keys = set()
 
     def register_binary(entry):
         key = (entry["package"], entry["target"], entry["kind"])
@@ -949,8 +983,19 @@ def _workspace_targets_sharded(
         seen_exes.add(exe_key)
         discovered.append(entry)
 
-    if prebuilt_dir:
+    if prebuilt_dir is not None:
         base_bin, worker_bin, base_manifest_dir = resolve_prebuilt_kernel_lib(prebuilt_dir, "base")
+        prebuilt_keys.add(("chariox-kernel-base", "chariox_kernel_base", "lib"))
+        if use_prebuilt_device:
+            device_bin, _, device_manifest_dir = resolve_prebuilt_kernel_lib(prebuilt_dir, "device")
+            prebuilt_keys.add(("chariox-kernel-device", "chariox_kernel_device", "lib"))
+            register_binary({
+                "package": "chariox-kernel-device",
+                "target": "chariox_kernel_device",
+                "kind": "lib",
+                "executable": device_bin,
+                "manifest_dir": device_manifest_dir,
+            })
     else:
         worker_out = subprocess.check_output(
             ["cargo", "build", "--locked", "-p", "chariox-app-node-worker", "--message-format=json-render-diagnostics"],
@@ -1010,7 +1055,8 @@ def _workspace_targets_sharded(
 
     compile_elapsed_s = round(time.monotonic() - compile_started, 2)
     print(
-        f"WORKSPACE_TIMING phase=compile elapsed_s={compile_elapsed_s} binaries={len(discovered)} status={compile_status}",
+        f"WORKSPACE_TIMING phase=compile elapsed_s={compile_elapsed_s} binaries={len(discovered)} "
+        f"prebuilt={len(prebuilt_keys)} status={compile_status}",
         flush=True,
     )
     if compile_status:
@@ -1058,6 +1104,8 @@ def _workspace_targets_sharded(
             "records": [],
         }
         if not listed:
+            if key in prebuilt_keys:
+                raise ValueError(f"Prebuilt binary {label} listed 0 tests")
             zero_test_binaries += 1
             continue
 
@@ -1284,6 +1332,10 @@ def workspace_targets(
             prebuilt_dir=prebuilt_dir,
             max_workers=max_workers,
         )
+    if prebuilt_dir is not None:
+        raise ValueError(
+            "--prebuilt-dir requires --base-shards > 1 with chariox-kernel-base included in the workspace command"
+        )
     kernel = packages["chariox-kernel"]
     kernel_targets = _non_lib_targets(kernel)
     if not kernel_targets:
@@ -1336,6 +1388,8 @@ def main():
         or (args.max_workers is not None and args.max_workers < 1)
     ):
         parser.error("require 0 <= shard < shards and positive timeout, batch-size, base-shards, and max-workers")
+    if args.prebuilt_dir is not None and not args.prebuilt_dir.strip():
+        parser.error("--prebuilt-dir must be a non-empty path")
     os.environ.update(RUST_TEST_THREADS="1", CARGO_TERM_COLOR="never")
     if args.suite == "kernel-build":
         if not args.out_dir:

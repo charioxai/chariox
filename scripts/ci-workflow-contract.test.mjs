@@ -275,11 +275,26 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
     )
   }
 
-  const wsMatch = rustJob.match(/--workspace-command\s+([^\n]+)/)
-  assert.ok(wsMatch, "rust job must declare --workspace-command")
+  const wsJob = yamlJobBlock(ciYml, "rust-workspace-integration")
+  assert.match(
+    wsJob,
+    /^\s*needs:\s*\[rust-kernel-build\]\s*$/m,
+    "rust-workspace-integration must wait for rust-kernel-build to upload kernel-lib-bins",
+  )
   assert.ok(
-    /run-rust-tests\.py\s+workspace[\s\S]*--base-shards\s+16[\s\S]*--workspace-command/.test(rustJob),
-    "rust workspace job must shard chariox-kernel-base into 16 parts via --base-shards 16",
+    wsJob.includes("uses: actions/download-artifact@v4") && wsJob.includes("name: kernel-lib-bins"),
+    "rust-workspace-integration must download kernel-lib-bins",
+  )
+  assert.ok(
+    wsJob.includes("sudo apt-get install -y bubblewrap") &&
+      wsJob.indexOf("sudo apt-get install -y bubblewrap") < wsJob.indexOf("run-rust-tests.py workspace"),
+    "rust-workspace-integration must install Bubblewrap before running workspace tests",
+  )
+  const wsMatch = wsJob.match(/--workspace-command\s+([^\n]+)/)
+  assert.ok(wsMatch, "rust-workspace-integration job must declare --workspace-command")
+  assert.ok(
+    /run-rust-tests\.py\s+workspace[\s\S]*--base-shards\s+16[\s\S]*--prebuilt-dir\s+"\$RUNNER_TEMP\/kernel-lib-bins"[\s\S]*--workspace-command/.test(wsJob),
+    "rust-workspace-integration must pass --base-shards 16 and --prebuilt-dir \"$RUNNER_TEMP/kernel-lib-bins\" to run-rust-tests.py workspace",
   )
   const excluded = [...wsMatch[1].matchAll(/--exclude\s+([a-z0-9_-]+)/g)].map(m => m[1])
   assert.ok(
@@ -404,6 +419,20 @@ test("Cut 2 CI contract fails when any test group or kernel crate is forgotten o
     [
       "base-shards 16 dropped from ci.yml workspace job",
       { ...base, ciYml: workflow.replace("--base-shards 16", "") },
+    ],
+    [
+      "prebuilt-dir dropped from ci.yml workspace job",
+      { ...base, ciYml: workflow.replace('--prebuilt-dir "$RUNNER_TEMP/kernel-lib-bins"\n          --workspace-command', "--workspace-command") },
+    ],
+    [
+      "needs rust-kernel-build dropped from rust-workspace-integration",
+      {
+        ...base,
+        ciYml: workflow.replace(
+          "  rust-workspace-integration:\n    name: Rust (workspace and kernel integration)\n    needs: [rust-kernel-build]\n",
+          "  rust-workspace-integration:\n    name: Rust (workspace and kernel integration)\n",
+        ),
+      },
     ],
   ]
 
