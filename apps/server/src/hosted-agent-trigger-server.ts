@@ -1,6 +1,9 @@
 import Fastify, {type FastifyRequest, type FastifyReply} from "fastify"
 import {AgentTriggerIngressClient, type AgentTriggerRelayBootstrap} from "@chariox/kernel-client/agent-trigger-ingress-client"
-import {agentTriggerPage} from "@chariox/agent-trigger-gateway/page"
+import {agentTriggerErrorPage, agentTriggerPage} from "@chariox/agent-trigger-gateway/page"
+import {servePageAssets} from "@chariox/agent-trigger-gateway/page-assets"
+import {visitorTicket} from "./hosted-visitor-ticket.js"
+import {TokenBuckets, visitorNetwork} from "./token-buckets.js"
 import {invokeAgentTrigger, type TriggerIngressConnection} from "./hosted-agent-trigger-invoke.js"
 import type {TriggerAdmission, TriggerDeployment} from "./agent-trigger-admission.js"
 
@@ -13,7 +16,6 @@ type Options = {
   connect?: typeof AgentTriggerIngressClient.connect
 }
 const securityHeaders = ["content-security-policy", "content-security-policy-report-only", "x-content-type-options", "x-frame-options", "referrer-policy", "cross-origin-opener-policy", "strict-transport-security"]
-const MAX_LIMIT_BUCKETS = 10_000
 
 function isValidHttpErrorStatus(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value >= 400 && value <= 599
@@ -26,15 +28,19 @@ export function buildHostedAgentTriggerServer(options: Options) {
   if (options.signInPath !== undefined && (!options.signInPath.startsWith("/") || options.signInPath.startsWith("//") || /[?#\\\r\n]/.test(options.signInPath))) {
     throw Error("signInPath must be a clean root-relative path")
   }
-  const app = Fastify({logger: false, bodyLimit: 65_536})
+  // The edge in front of this process names the caller; one on a public address cannot.
+  const app = Fastify({logger: false, bodyLimit: 65_536, trustProxy: "loopback,uniquelocal"})
   app.removeAllContentTypeParsers()
   app.addContentTypeParser("*", {parseAs: "buffer"}, (_request, body, done) => done(null, body))
   const admitted = new WeakMap<FastifyRequest, {row: TriggerDeployment; program: boolean; headers: Record<string, string>; setCookies: string[]}>()
-  const limits = new Map<string, {tokens: number; at: number}>()
-  // Reading the page at the base is "read"; any other request may fire the trigger.
+  const limits = new TokenBuckets(3, 10_000)
+  // One visitor cannot take the tickets of all others. A page asks for one every few minutes; an office shares one address.
+  const tickets = new TokenBuckets(30, 2_000)
+  // Reading the page at the base is "read", asking for a browser's relay ticket is "visit"; any other request may fire the trigger.
   const access = (request: FastifyRequest) => {
     const path = (request.params as {"*"?: string})["*"] ?? ""
     const prefetch = String(request.headers["sec-purpose"] ?? request.headers.purpose ?? "").toLowerCase().includes("prefetch")
+    if (path === "ticket") return "visit"
     return !path && (request.method === "HEAD" || (request.method === "GET" && (prefetch || !request.url.includes("?")))) ? "read" : "operate"
   }
   const metadata = async (request: FastifyRequest, reply: FastifyReply, thumbprint?: string): Promise<Admission | undefined> => {
@@ -66,7 +72,7 @@ export function buildHostedAgentTriggerServer(options: Options) {
       headers.cookie = [...jar.values()].join("; ")
       if (saved) saved.setCookies = nextCookies
     }
-    if (response.status < 200 || response.status > 299) throw Object.assign(Error("admission refused"), {statusCode: [400, 401, 403, 404, 429, 503].includes(response.status) ? response.status : 503})
+    if (response.status < 200 || response.status > 299) throw Object.assign(Error("admission refused"), {statusCode: [400, 401, 403, 404, 429, 503].includes(response.status) ? response.status : 503, ...(response.status === 403 && response.reason ? {reason: response.reason} : {})})
     const value = response.value
     if (!value?.deployment || value.deployment.id !== id || ![value.deployment.kernelId, value.deployment.sessionId, value.deployment.triggerId].every(item => typeof item === "string" && item.length > 0 && item.length < 256)) throw Error("admission returned an invalid agent binding")
     if (saved && JSON.stringify(saved.row) !== JSON.stringify(value.deployment)) throw Error("Agent deployment changed; reopen its address")
@@ -75,30 +81,25 @@ export function buildHostedAgentTriggerServer(options: Options) {
     admitted.set(request, {row: value.deployment, program, headers, setCookies: saved ? saved.setCookies : [...response.cookies]})
     return value as Admission
   }
-  app.addHook("onClose", async () => {limits.clear()})
+  app.addHook("onClose", async () => {limits.clear();tickets.clear()})
   app.get("/ready", async () => ({status: "ready"}))
+  // The script is the same for every address. "assets" is no address's name: names are made by the admission service.
+  void app.register(async scripts => servePageAssets(scripts, "/agent-triggers/assets/"))
   for (const url of ["/agent-triggers/:id", "/agent-triggers/:id/", "/agent-triggers/:id/*"]) app.route({method: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], url, logLevel: "silent", exposeHeadRoute: false,
-    onRequest: async (request, reply) => {await metadata(request, reply)},
+    onRequest: async (request, reply) => {
+      if (access(request) === "visit" && !tickets.take(visitorNetwork(request.ip))) return reply.code(429).header("Retry-After", "10").send({error: "too many requests; retry shortly"})
+      await metadata(request, reply)
+    },
     handler: async (request, reply) => {
       const row = admitted.get(request)!.row, base = `/agent-triggers/${encodeURIComponent(row.id)}/`
       const path = (request.params as {"*"?: string})["*"] ?? ""
       if (["events", "history", "resend"].includes(path)) return reply.code(410).send({error: "Runtime history uses the browser's encrypted kernel connection"})
-      if (access(request) === "read") return reply.header("Cache-Control", "private, no-cache").type("text/html; charset=utf-8").send(agentTriggerPage({alias: "Chariox", online: false, enabled: true, takesVisitors: true, activity: "idle", entries: [], turns: [], nextBefore: null, unconfirmed: [], pictures: []}, base, undefined, {scriptUrl: "/assets/agent-trigger-viewer.js", deploymentId: row.id}))
-      const now = performance.now(), limit = limits.get(row.id) ?? {tokens: 3, at: now}
-      limit.tokens = Math.min(3, limit.tokens + Math.max(0, now - limit.at) / 10_000); limit.at = now
-      if (!limits.has(row.id) && limits.size >= MAX_LIMIT_BUCKETS) {
-        for (const [key, bucket] of limits) {
-          if (bucket.tokens + Math.max(0, now - bucket.at) / 10_000 >= 3) limits.delete(key)
-          if (limits.size < MAX_LIMIT_BUCKETS) break
-        }
-        if (limits.size >= MAX_LIMIT_BUCKETS) {
-          const oldest = limits.keys().next().value
-          if (oldest !== undefined) limits.delete(oldest)
-        }
+      if (path === "ticket") {
+        if (request.method !== "POST") return reply.code(405).header("Allow", "POST").send({error: "use POST"})
+        return reply.header("Cache-Control", "no-store").send(await visitorTicket(request.body, row, async thumbprint => (await metadata(request, reply, thumbprint))?.bootstrap))
       }
-      limits.set(row.id, limit)
-      if (limit.tokens < 1) return reply.code(429).header("Retry-After", "10").send({error: "too many requests; retry shortly"})
-      limit.tokens--
+      if (access(request) === "read") return reply.header("Cache-Control", "private, no-cache").type("text/html; charset=utf-8").send(agentTriggerPage({alias: "Chariox", online: false, enabled: true, takesVisitors: true, activity: "idle", entries: [], turns: [], nextBefore: null, unconfirmed: [], pictures: []}, base, undefined, "/agent-triggers/assets/public-viewer.js"))
+      if (!limits.take(row.id)) return reply.code(429).header("Retry-After", "10").send({error: "too many requests; retry shortly"})
       return invokeAgentTrigger(request, reply, row, base, path, async (): Promise<TriggerIngressConnection> => {
         const connect = options.connect ?? AgentTriggerIngressClient.connect
         const client = await connect(row.kernelId, async thumbprint => {
@@ -115,6 +116,13 @@ export function buildHostedAgentTriggerServer(options: Options) {
     const rawStatus = (error as {statusCode?: unknown}).statusCode
     const status = isValidHttpErrorStatus(rawStatus) ? rawStatus : 503
     if (status === 401 && options.signInPath && request.method === "GET" && String(request.headers.accept).includes("text/html")) return reply.redirect(`${options.signInPath}?returnTo=${encodeURIComponent(request.url.split("?")[0]!)}`)
+    // A caller who may read this address but not use it this way reads why, and what to do instead.
+    const {reason} = error as {reason?: unknown}
+    if (status === 403 && typeof reason === "string") {
+      reply.code(status).header("Cache-Control", "no-store")
+      if (!String(request.headers.accept).includes("text/html")) return reply.send({error: reason})
+      return reply.type("text/html; charset=utf-8").send(agentTriggerErrorPage("Not possible here", `/agent-triggers/${encodeURIComponent((request.params as {id: string}).id)}/`, reason, "Open the page"))
+    }
     return reply.code(status).header("Cache-Control", "no-store").header("Retry-After", "5").send({error: status === 401 ? "Sign in to open this agent" : status === 403 ? "agent access denied" : status === 404 ? "trigger not found" : status === 413 ? "payload too large" : "agent offline"})
   })
   return app

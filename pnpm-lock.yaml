@@ -203,6 +203,9 @@ importers:
 
   packages/agent-trigger-gateway:
     dependencies:
+      '@chariox/kernel-client':
+        specifier: workspace:*
+        version: link:../kernel-client
       '@chariox/transcript-view':
         specifier: workspace:*
         version: link:../transcript-view
