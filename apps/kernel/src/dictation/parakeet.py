@@ -1,4 +1,4 @@
-"""Private pipe for one warm CPU recognizer. The kernel checks the archive pin before install."""
+"""Private pipe for one warm CPU recognizer. The kernel checks every file pin before install."""
 import json
 from pathlib import Path
 import signal
@@ -12,34 +12,6 @@ def end_with_caller():
 
     PR_SET_PDEATHSIG = 1
     ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
-
-
-def install(archive, directory):
-    import shutil
-    import tarfile
-
-    names = {"encoder.int8.onnx", "decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt"}
-    staging = directory.with_name(directory.name + ".new")
-    end_with_caller()
-    # Left by an installation that was interrupted.
-    shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir()
-    try:
-        with tarfile.open(archive, "r|bz2") as bundle:
-            for member in bundle:
-                name = Path(member.name).name
-                if member.isfile() and name in names:
-                    with bundle.extractfile(member) as src, (staging / name).open("xb") as dst:
-                        shutil.copyfileobj(src, dst)
-                    names.remove(name)
-        if names:
-            raise ValueError("Incomplete Parakeet archive")
-        # A damaged installation may have left an incomplete directory. Only replace it after all four files have
-        # been read from the pinned archive.
-        shutil.rmtree(directory, ignore_errors=True)
-        staging.rename(directory)
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
 
 
 def library(directory, *wheels):
@@ -96,5 +68,5 @@ def serve(directory, runtime, threads):
 
 
 if __name__ == "__main__":
-    signal.alarm({"install": 1740, "library": 240}.get(sys.argv[1], 120))
-    {"install": install, "library": library, "check": check, "serve": serve}[sys.argv[1]](*map(Path, sys.argv[2:]))
+    signal.alarm({"library": 240}.get(sys.argv[1], 120))
+    {"library": library, "check": check, "serve": serve}[sys.argv[1]](*map(Path, sys.argv[2:]))

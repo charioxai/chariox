@@ -25,9 +25,9 @@ async function openDictation(t: TestContext, better: Shell["kernel"]["betterDict
 
 test("Row 1974: a phone offers the better model with its size, space and memory, and fetches nothing unasked", async t => {
   const { sent, text, press } = await openDictation(t, { state: "not_downloaded", inUse: false, smallReady: true, onWifi: true })
-  assert.match(text(), /2\.5 GB of free space, and 1\.2 GB of memory/)
+  assert.match(text(), /2\.0 GB of free space, and 1\.2 GB of memory/)
   assert.match(text(), /Parakeet v3 by NVIDIA, licence CC BY 4\.0/)
-  assert.match(text(), /Download the better model \(499 MiB\)/)
+  assert.match(text(), /Download the better model \(674 MiB\)/)
   assert.deepEqual(sent(), [])
   await press("download-better-dictation-model")
   assert.deepEqual(sent(), [{ op: "download_better_model", mobile_data: false }])
@@ -38,7 +38,7 @@ test("Row 1974: off Wi-Fi the phone asks before it uses mobile data", async t =>
   const { sent, text, press } = await openDictation(t, { state: "not_downloaded", inUse: false, smallReady: true, onWifi: false })
   await press("download-better-dictation-model")
   assert.match(text(), /This phone is not on Wi-Fi\./)
-  assert.match(text(), /Download over mobile data \(499 MiB\)/)
+  assert.match(text(), /Download over mobile data \(674 MiB\)/)
   assert.doesNotMatch(text(), /Couldn’t download/)
   await press("download-better-dictation-model")
   assert.deepEqual(sent().map(command => command.mobile_data), [false, true])
@@ -65,12 +65,6 @@ test("Row 1974: a stopped download says why and can be started again", async t =
   const { text, button } = await openDictation(t, { state: "failed", inUse: false, smallReady: true, onWifi: true })
   assert.match(text(), /The download stopped for a call\. Start it again to go on\./)
   assert.ok(button("download-better-dictation-model"))
-})
-
-test("Row 1974: when everything is fetched, the phone says that it unpacks", async t => {
-  const { text, button } = await openDictation(t, { state: "unpacking", inUse: false, smallReady: true, onWifi: true })
-  assert.match(text(), /Unpacking the better model, this takes a few minutes\. The small one works until then\./)
-  assert.equal(button("download-better-dictation-model"), null)
 })
 
 test("Row 1974: a machine with one model offers nothing", async t => {
