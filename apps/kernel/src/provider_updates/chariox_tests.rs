@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::PermissionsExt as _;
@@ -500,4 +503,69 @@ fn c1042_3_post_exec_serve_settles_applying_immediately_when_target_version_runs
     let entry = kernel.entry(&served[0], settled);
     assert_eq!(entry.status, ComponentUpdateStatus::Current);
     assert_eq!(entry.installed_version.as_deref(), Some("0.19.0"));
+}
+
+#[test]
+fn row_2344_self_update_prepares_opencode_2_only_when_missing_or_old() {
+    let _guard = crate::env_lock::lock();
+    let temp = TestTempDir::new("chariox-row2344-prepare-opencode");
+    let home = temp.path().join("home");
+    let old_bin_dir = home.join(".opencode/bin");
+    fs::create_dir_all(&old_bin_dir).unwrap();
+    let old_opencode = old_bin_dir.join("opencode");
+    fs::write(&old_opencode, "#!/bin/sh\nprintf '1.19.0\\n'\n").unwrap();
+    fs::set_permissions(&old_opencode, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let calls_file = temp.path().join("prepare-calls.txt");
+    let setup_script = format!(
+        "#!/bin/sh\nset -e\nif [ \"$1\" = \"--prepare-opencode\" ]; then\n  printf 'called\\n' >> \"{}\"\n  /bin/mkdir -p \"$HOME/.local/share/chariox/providers/opencode/package/bin\"\n  printf '#!/bin/sh\\nprintf \"opencode v2.6.7\\\\n\"\\n' > \"$HOME/.local/share/chariox/providers/opencode/package/bin/opencode\"\n  /bin/chmod 0755 \"$HOME/.local/share/chariox/providers/opencode/package/bin/opencode\"\nfi\nexit 0\n",
+        calls_file.display()
+    );
+    let setup_bin = temp.path().join("chariox-setup");
+    fs::write(&setup_bin, setup_script).unwrap();
+    fs::set_permissions(&setup_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let prev_home = std::env::var_os("HOME");
+    let prev_path = std::env::var_os("PATH");
+    let prev_override = std::env::var_os("CHARIOX_OPENCODE_BIN");
+    let empty_path = temp.path().join("empty-path");
+    fs::create_dir_all(&empty_path).unwrap();
+    std::env::set_var("HOME", &home);
+    std::env::set_var("PATH", &empty_path);
+    std::env::set_var("CHARIOX_OPENCODE_BIN", &old_opencode);
+
+    // 1. With CHARIOX_OPENCODE_BIN pointing to 1.19.0, self-update invokes --prepare-opencode
+    //    and the kernel then resolves Chariox's managed OpenCode 2 without touching 1.19.0.
+    prepare_managed_opencode_if_needed(&setup_bin);
+    assert_eq!(fs::read_to_string(&calls_file).unwrap(), "called\n");
+    let managed = home.join(".local/share/chariox/providers/opencode/package/bin/opencode");
+    assert!(
+        managed.is_file(),
+        "staged Setup must install managed OpenCode 2"
+    );
+    assert_eq!(
+        crate::provider::peek_opencode_executable_unlocked(),
+        Some(managed)
+    );
+    assert_eq!(
+        fs::read_to_string(&old_opencode).unwrap(),
+        "#!/bin/sh\nprintf '1.19.0\\n'\n"
+    );
+
+    // 2. Once managed OpenCode 2 is present (or any OpenCode 2 is resolved), self-update skips it.
+    prepare_managed_opencode_if_needed(&setup_bin);
+    assert_eq!(fs::read_to_string(&calls_file).unwrap(), "called\n");
+
+    match prev_home {
+        Some(v) => std::env::set_var("HOME", v),
+        None => std::env::remove_var("HOME"),
+    }
+    match prev_path {
+        Some(v) => std::env::set_var("PATH", v),
+        None => std::env::remove_var("PATH"),
+    }
+    match prev_override {
+        Some(v) => std::env::set_var("CHARIOX_OPENCODE_BIN", v),
+        None => std::env::remove_var("CHARIOX_OPENCODE_BIN"),
+    }
 }

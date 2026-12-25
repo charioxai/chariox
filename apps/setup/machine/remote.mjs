@@ -209,7 +209,7 @@ async function preflightMachine(r, home, stage, serviceManager, control) {
   return prior
 }
 // serviceManager and control are test seams, never supplied by serialized requests or environment flags.
-export async function runMachine(r, { home = process.env.HOME, stage = here, enrollment, enrollKernel, kernelCommand, releaseAdapter, serviceDefinition, prepareServiceEnvironment, hostPreparation = prepareHost, control = userControl(), serviceManager = (args, capture) => command("systemctl", ["--user", ...args], capture) } = {}) {
+export async function runMachine(r, { home = process.env.HOME, stage = here, enrollment, enrollKernel, kernelCommand, releaseAdapter, serviceDefinition, prepareServiceEnvironment, upgradeServiceUnit, hostPreparation = prepareHost, control = userControl(), serviceManager = (args, capture) => command("systemctl", ["--user", ...args], capture) } = {}) {
   validateRequest(r)
   const verify = releaseAdapter?.verify ?? verifyImage
   const kernelPath = releaseAdapter?.kernelPath ?? "usr/local/bin/chariox-kernel"
@@ -227,7 +227,7 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
     await hostPreparation()
   }
   const service = serviceDefinition?.name ?? `chariox-machine-${r.installId}.service`
-  const renderUnit = environment => serviceDefinition?.render(home, r, root, kernelPath) ?? unitFor(home, r, root, kernelPath, environment)
+  const renderUnit = environment => serviceDefinition?.render(home, r, root, kernelPath, environment) ?? unitFor(home, r, root, kernelPath, environment)
   const installParent = await tree(home, ".local/share/chariox/machines", installing)
   const root = join(installParent, r.installId)
   const unitDir = await tree(home, serviceDefinition?.relativeDirectory ?? ".config/systemd/user", installing)
@@ -271,12 +271,22 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
       if (fields.FragmentPath && fields.FragmentPath !== unitPath) foreignUnit()
       removing = await pendingRemoval(root, marker, serviceManager)
       if (removing && r.action !== "remove") fail("removal in progress; retry remove before reinstalling")
+      let pendingUpgradeUnitDigest = null
+      if (await metadata(join(root, "upgrade.json"))) {
+        try {
+          const journal = JSON.parse(await regular(join(root, "upgrade.json")))
+          if (typeof journal?.nextUnitDigest === "string") pendingUpgradeUnitDigest = journal.nextUnitDigest
+        } catch { /* recoverUpgrade validates the journal */ }
+      }
       const missingUnit = !await metadata(unitPath)
-      if (!(missingUnit && (removing || r.action === "repair")) && digestOf(await regular(unitPath)) !== marker.unitDigest) fail("user service was changed; refusing to control it")
+      if (!(missingUnit && (removing || r.action === "repair"))) {
+        const actualUnitDigest = digestOf(await regular(unitPath))
+        if (actualUnitDigest !== marker.unitDigest && actualUnitDigest !== pendingUpgradeUnitDigest) fail("user service was changed; refusing to control it")
+      }
       await directory(join(root, "releases"), false)
       const releases = await readdir(join(root, "releases"))
       if (releases.some(digest => !/^[a-f0-9]{64}$/.test(digest))) fail("unexpected release material")
-      marker = await recoverUpgrade({ root, markerPath, marker, r, service, stage, verify, serviceManager })
+      marker = await recoverUpgrade({ root, markerPath, marker, r, service, unitPath, stage, verify, serviceManager })
       const current = await lstat(join(root, "current"))
       if (!current.isSymbolicLink() || await readlink(join(root, "current")) !== `releases/${marker.releaseDigest.slice(7)}`) fail("active release pointer was changed")
       await directory(join(root, "releases"), false)
@@ -346,7 +356,10 @@ export async function runMachine(r, { home = process.env.HOME, stage = here, enr
     if (!/^\d+$/.test(protocol) || Number(protocol) < 479) fail("chosen release requires owner-managed bootstrap protocol 479 or newer")
     const manifest = JSON.parse(await readFile(join(image, manifestPath)))
     // Keep staging and the exclusive install lock through activation or rollback.
-    if (marker) return await upgradeRelease({ root, markerPath, marker, r, image, manifest, stage, verify, serviceManager, kernelCommand, kernelPath, env: kernelEnvironment(home, stateRelative, r), service })
+    if (marker) {
+      const nextUnit = await upgradeServiceUnit?.(marker)
+      return await upgradeRelease({ root, markerPath, marker, r, image, manifest, stage, verify, serviceManager, kernelCommand, kernelPath, env: kernelEnvironment(home, stateRelative, r), service, unitPath, nextUnit })
+    }
     const unit = renderUnit(await prepareServiceEnvironment?.())
     const state = await tree(home, stateRelative)
     if (!oldState) await writeFile(join(state, "machine-install-owner.json"), JSON.stringify({ format: FORMAT, installId: r.installId, port: r.port, service }), { flag: "wx", mode: 0o600 })

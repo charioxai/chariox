@@ -43,16 +43,21 @@ When the machine is ready, Setup says so with the machine's name and the address
 the Cloud it signed in to, and opens that page if the person has a screen (not over SSH). One more
 line tells an agent how to start. What Setup prints carries no internal codes; no program reads it,
 the exit status is the result.
-A fresh Linux installation provisions Claude Code, Codex CLI (including its
-code-mode host, rg and bwrap), and OpenCode before starting the kernel. Setup
-uses an explicit provider executable selection first, then the first match in
-the invoking user's PATH, then standard user and system locations. It prints the
-selected path and version and records the path in the kernel's user service.
-An existing executable stays where it is. If its version is older than Chariox's
-tested version, Setup shows how to update that installation through the
-provider. Missing CLIs are installed under `~/.local/share/chariox/providers`
-from the official platform packages pinned in the toolchain lockfile. Setup
-does not sign in to providers or change their configuration or account files.
+A fresh Linux x86_64 installation provisions Claude Code, Codex CLI (including its
+code-mode host, rg and bwrap), and OpenCode before starting the kernel; Linux arm64
+and macOS arm64 provision OpenCode the same way. Setup uses an explicit provider
+executable selection first, then the first match in the invoking user's PATH, then
+standard user and system locations. It prints the selected path and version and
+records the path in the kernel's user service. An existing executable stays where it
+is. When an existing OpenCode is older than version 2 (which the kernel refuses),
+Setup skips it and installs Chariox's own pinned OpenCode 2 beside it under
+`~/.local/share/chariox/providers/opencode`, leaving the person's installation
+untouched; `--upgrade` and kernel self-update do the same when upgrading an install
+that used OpenCode 1. For other providers whose version is older than Chariox's
+tested version, Setup shows how to update that installation through the provider.
+Missing CLIs are installed under `~/.local/share/chariox/providers` from the
+official platform packages pinned in the toolchain lockfile. Setup does not sign in
+to providers or change their configuration or account files.
 The Codex package's bwrap is for Codex. The kernel still needs the host's
 Bubblewrap and namespace support for its own agent confinement.
 

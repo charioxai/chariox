@@ -692,3 +692,216 @@ test("row 2300: a removal that was cut off still clears the kernel's MemoryMin",
   assert.equal((await installLocal({ ...h.options, action: "remove", serviceManager })).status, "removed")
   assert.deepEqual(await readdir(h.control), [])
 })
+
+test("row 2344: fresh Setup skips OpenCode 1.x on all platforms, installs Chariox's OpenCode 2 beside it, and leaves 1.x untouched", async t => {
+  for (const platform of ["linux-x64", "linux-arm64", "darwin-arm64"]) {
+    await t.test(platform, async t => {
+      const h = await harness(t, { platform })
+      const notices = []
+      const localBin = join(h.home, ".local/bin")
+      const systemBin = join(h.dir, "usr/local/bin")
+      const userOpencode = join(h.home, ".opencode/bin/opencode")
+      const systemOpencode = join(systemBin, "opencode")
+      const writeExecutable = async (file, version) => {
+        await mkdir(dirname(file), { recursive: true })
+        await writeFile(file, `#!/bin/sh\nprintf "%s\\n" "${version}"\n`, { mode: 0o755 })
+      }
+      await writeExecutable(userOpencode, platform === "darwin-arm64" ? "1.19.5" : "1.19.0")
+      await writeExecutable(systemOpencode, "1.19.6")
+      const beforeUser = await readFile(userOpencode)
+      const beforeSystem = await readFile(systemOpencode)
+
+      const pkgDir = join(h.dir, "opencode-pkg")
+      await writeExecutable(join(pkgDir, "package/bin/opencode"), "opencode v2.6.7")
+      const archive = join(h.dir, "opencode-2.tgz")
+      execFileSync("tar", ["-czf", archive, "-C", pkgDir, "package"])
+      const bytes = await readFile(archive)
+      h.responses.set("/opencode-2.tgz", bytes)
+      const providerArtifacts = {
+        opencode: {
+          version: "2.6.7",
+          url: `${h.options.releaseBase}/opencode-2.tgz`,
+          integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+        },
+      }
+      await installLocal({
+        ...h.options,
+        providerArtifacts,
+        providerSystemBins: [systemBin],
+        providerEnv: { HOME: h.home, PATH: `${join(h.home, ".opencode/bin")}:${localBin}:${systemBin}` },
+        notice: line => notices.push(line),
+      })
+      const managed = join(h.home, ".local/share/chariox/providers/opencode/package/bin/opencode")
+      const unitPath = platform === "darwin-arm64"
+        ? join(h.home, "Library/LaunchAgents/com.chariox.kernel.local.plist")
+        : join(h.home, ".config/systemd/user/chariox-machine-local.service")
+      const unit = await readFile(unitPath, "utf8")
+      if (platform === "darwin-arm64") {
+        assert.ok(unit.includes(`<key>CHARIOX_OPENCODE_BIN</key><string>${managed}</string>`), unit)
+      } else {
+        assert.ok(unit.includes(`Environment="CHARIOX_OPENCODE_BIN=${managed}"`), unit)
+      }
+      assert.deepEqual(await readFile(userOpencode), beforeUser, "user OpenCode 1.x must remain byte-for-byte untouched")
+      assert.deepEqual(await readFile(systemOpencode), beforeSystem, "system OpenCode 1.x must remain byte-for-byte untouched")
+      assert.equal(notices.find(line => line.startsWith("OpenCode ")), `OpenCode 2.6.7: using ${managed}`)
+      assert.ok(!notices.some(line => /recommended|Update this installation/i.test(line)), `unexpected update warning: ${notices.join("; ")}`)
+      assert.ok(h.requests.includes("/opencode-2.tgz"))
+    })
+  }
+})
+
+test("row 2344: Setup skips OpenCode 1.x earlier in PATH and picks an existing OpenCode 2 later without downloading", async t => {
+  const h = await providerHarness(t)
+  const oldBin = join(h.home, ".opencode/bin/opencode")
+  const goodBin = join(h.systemBin, "opencode")
+  await h.writeExecutable(oldBin, "1.19.0")
+  await h.writeExecutable(goodBin, "opencode v2.6.7")
+  const beforeOld = await readFile(oldBin)
+  h.options.providerEnv.PATH = `${join(h.home, ".opencode/bin")}:${h.localBin}:${h.systemBin}`
+  await installLocal(h.options)
+  assert.ok((await readFile(h.unit, "utf8")).includes(`CHARIOX_OPENCODE_BIN=${goodBin}`))
+  assert.deepEqual(await readFile(oldBin), beforeOld)
+  assert.ok(!h.requests.includes("/opencode.tgz"))
+})
+
+test("row 2344: Setup --upgrade migrates a service pinned to OpenCode 1.x (and macOS without a pin) to managed OpenCode 2 with full rollback", async t => {
+  for (const platform of ["linux-x64", "darwin-arm64"]) {
+    await t.test(platform, async t => {
+      const h = await harness(t, { platform })
+      const systemBin = join(h.dir, "usr/local/bin")
+      const userOpencode = join(h.home, ".opencode/bin/opencode")
+      const writeExecutable = async (file, version) => {
+        await mkdir(dirname(file), { recursive: true })
+        await writeFile(file, `#!/bin/sh\nprintf "%s\\n" "${version}"\n`, { mode: 0o755 })
+      }
+      await writeExecutable(userOpencode, "1.19.5")
+      const beforeUser = await readFile(userOpencode)
+
+      // Initial install without providerArtifacts simulates an older Setup install:
+      // on Linux rewrite the unit/marker to look like v0.1.1 pinned to 1.19.5; on macOS no pin was written.
+      await installLocal(h.options)
+      const unitPath = platform === "darwin-arm64"
+        ? join(h.home, "Library/LaunchAgents/com.chariox.kernel.local.plist")
+        : join(h.home, ".config/systemd/user/chariox-machine-local.service")
+      if (platform === "linux-x64") {
+        const oldUnit = (await readFile(unitPath, "utf8")).replace(
+          /^UnsetEnvironment=/m,
+          `Environment="CHARIOX_OPENCODE_BIN=${userOpencode}"\nUnsetEnvironment=`,
+        )
+        await writeFile(unitPath, oldUnit, { mode: 0o600 })
+        const markerPath = join(h.root, "install.json")
+        const marker = JSON.parse(await readFile(markerPath, "utf8"))
+        marker.unitContent = oldUnit
+        marker.unitDigest = `sha256:${createHash("sha256").update(oldUnit).digest("hex")}`
+        await writeFile(markerPath, JSON.stringify(marker), { mode: 0o600 })
+      }
+      const unitBeforeUpgrade = await readFile(unitPath, "utf8")
+      const markerBeforeUpgrade = await readFile(join(h.root, "install.json"), "utf8")
+
+      const pkgDir = join(h.dir, "opencode-pkg")
+      await writeExecutable(join(pkgDir, "package/bin/opencode"), "opencode v2.6.7")
+      const archive = join(h.dir, "opencode-2.tgz")
+      execFileSync("tar", ["-czf", archive, "-C", pkgDir, "package"])
+      const bytes = await readFile(archive)
+      h.responses.set("/opencode-2.tgz", bytes)
+      const providerArtifacts = {
+        opencode: {
+          version: "2.6.7",
+          url: `${h.options.releaseBase}/opencode-2.tgz`,
+          integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+        },
+      }
+      const nextDir = join(h.dir, "next"); await mkdir(nextDir)
+      const next = await setupFixture(nextDir, { version: "0.4.0", platform, keys: h.f.keys }); await h.serve(next)
+      const upgradeBase = {
+        ...h.options,
+        version: next.version,
+        action: "upgrade",
+        providerArtifacts,
+        providerSystemBins: [systemBin],
+        providerEnv: { HOME: h.home, PATH: `${join(h.home, ".opencode/bin")}:${systemBin}` },
+        notice: () => {},
+      }
+
+      // 1. Failed readiness during upgrade rolls back the service unit and marker cleanly.
+      let readyCalls = 0
+      await assert.rejects(
+        installLocal({ ...upgradeBase, kernelCommand: async () => { if (++readyCalls === 1) return { connected: true }; throw new Error("not ready") } }),
+        /not ready/,
+      )
+      assert.equal(await readFile(unitPath, "utf8"), unitBeforeUpgrade, "rollback must restore previous service unit")
+      assert.equal(await readFile(join(h.root, "install.json"), "utf8"), markerBeforeUpgrade, "rollback must restore previous install.json")
+
+      // 2. Interrupted upgrade after writing the new service unit recovers cleanly on next repair,
+      //    both before and after install.json is updated with the new unitDigest.
+      const managed = join(h.home, ".local/share/chariox/providers/opencode/package/bin/opencode")
+      const previous = JSON.parse(markerBeforeUpgrade)
+      const simulatedUnit = platform === "darwin-arm64"
+        ? unitBeforeUpgrade.replace("</dict><key>RunAtLoad</key>", `<key>CHARIOX_OPENCODE_BIN</key><string>${managed}</string></dict><key>RunAtLoad</key>`)
+        : unitBeforeUpgrade.replace(`CHARIOX_OPENCODE_BIN=${userOpencode}`, `CHARIOX_OPENCODE_BIN=${managed}`)
+      const simulatedUnitDigest = `sha256:${createHash("sha256").update(simulatedUnit).digest("hex")}`
+      for (const updatedMarker of [false, true]) {
+        await writeFile(unitPath, simulatedUnit, { mode: 0o600 })
+        if (updatedMarker) {
+          await writeFile(
+            join(h.root, "install.json"),
+            JSON.stringify({ ...previous, releaseDigest: next.digest, unitDigest: simulatedUnitDigest, unitContent: simulatedUnit }),
+            { mode: 0o600 },
+          )
+        }
+        await writeFile(
+          join(h.root, "upgrade.json"),
+          JSON.stringify({ previous, target: next.digest, nextUnitDigest: simulatedUnitDigest }),
+          { mode: 0o600 },
+        )
+        assert.equal((await installLocal({ ...h.options, action: "repair" })).releaseDigest, previous.releaseDigest)
+        assert.equal(await readFile(unitPath, "utf8"), unitBeforeUpgrade, `journal recovery (updatedMarker=${updatedMarker}) must restore previous unit`)
+        assert.equal(await readFile(join(h.root, "install.json"), "utf8"), markerBeforeUpgrade, `journal recovery (updatedMarker=${updatedMarker}) must restore previous install.json`)
+      }
+
+      // 3. Successful upgrade updates service unit & install.json to managed OpenCode 2 and leaves 1.x untouched.
+      assert.equal((await installLocal({ ...upgradeBase, kernelCommand: async () => ({ connected: true }) })).status, "upgraded")
+      const unitAfter = await readFile(unitPath, "utf8")
+      if (platform === "darwin-arm64") {
+        assert.ok(unitAfter.includes(`<key>CHARIOX_OPENCODE_BIN</key><string>${managed}</string>`), unitAfter)
+      } else {
+        assert.ok(unitAfter.includes(`Environment="CHARIOX_OPENCODE_BIN=${managed}"`), unitAfter)
+      }
+      const markerAfter = JSON.parse(await readFile(join(h.root, "install.json"), "utf8"))
+      assert.equal(markerAfter.unitContent, unitAfter)
+      assert.equal(markerAfter.unitDigest, `sha256:${createHash("sha256").update(unitAfter).digest("hex")}`)
+      assert.deepEqual(await readFile(userOpencode), beforeUser, "user OpenCode 1.x must remain untouched")
+    })
+  }
+})
+
+test("row 2344: --prepare-opencode installs or replaces managed OpenCode 1.x with pinned OpenCode 2 without touching user OpenCode 1.x", async t => {
+  const { runSetup } = await import("./main.mjs")
+  const h = await harness(t)
+  const userOpencode = join(h.home, ".opencode/bin/opencode")
+  const managedOpencode = join(h.home, ".local/share/chariox/providers/opencode/package/bin/opencode")
+  const writeExecutable = async (file, version) => {
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(file, `#!/bin/sh\nprintf "%s\\n" "${version}"\n`, { mode: 0o755 })
+  }
+  await writeExecutable(userOpencode, "1.19.0")
+  await writeExecutable(managedOpencode, "1.18.0")
+  const beforeUser = await readFile(userOpencode)
+
+  const pkgDir = join(h.dir, "opencode-pkg")
+  await writeExecutable(join(pkgDir, "package/bin/opencode"), "opencode v2.6.7")
+  const archive = join(h.dir, "opencode-2.tgz")
+  execFileSync("tar", ["-czf", archive, "-C", pkgDir, "package"])
+  const bytes = await readFile(archive)
+  h.responses.set("/opencode-2.tgz", bytes)
+  const providerArtifacts = {
+    opencode: {
+      version: "2.6.7",
+      url: `${h.options.releaseBase}/opencode-2.tgz`,
+      integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
+    },
+  }
+  await runSetup({ home: h.home, providerArtifacts }, ["--prepare-opencode"])
+  assert.equal(execFileSync(managedOpencode, ["--version"], { encoding: "utf8" }).trim(), "opencode v2.6.7")
+  assert.deepEqual(await readFile(userOpencode), beforeUser)
+})
