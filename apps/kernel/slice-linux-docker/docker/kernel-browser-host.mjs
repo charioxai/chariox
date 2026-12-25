@@ -2100,6 +2100,16 @@ export class KernelBrowserHost {
     const pausedCount = Number(raw ?? 0);
     return { pausedCount, pausedAudibleCount: pausedCount, audioPlaying: 0 };
   }
+  releaseParkedDisplayRenders(tabId) {
+    if (!tabId) return Promise.resolve();
+    const waits = [];
+    for (const stream of this.displays.values()) {
+      if (stream.tab_id === tabId && (stream.parked || stream.suspended) && typeof stream.releaseRegionRender === 'function') {
+        waits.push(Promise.resolve(stream.releaseRegionRender()).catch(() => {}));
+      }
+    }
+    return Promise.allSettled(waits);
+  }
   async pauseUnwatchedMedia() {
     if (this.running || !this.browser) return;
     const now = Date.now();
@@ -2141,6 +2151,7 @@ export class KernelBrowserHost {
           this.freezingTargets.add(tab.target_id);
           try {
             await this.mirror.releaseHiddenRender?.(tab.tab_id);
+            await this.releaseParkedDisplayRenders(tab.tab_id);
             await this.releasingBackground.get(tab.target_id);
             if (this.running || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
             await this.mirror.endTabWaits?.(tab.tab_id);
@@ -2198,6 +2209,7 @@ export class KernelBrowserHost {
         this.freezingTargets.add(tab.target_id);
         try {
           await this.mirror.releaseHiddenRender?.(tab.tab_id);
+          await this.releaseParkedDisplayRenders(tab.tab_id);
           await this.releasingBackground.get(tab.target_id);
           if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
           await this.mirror.endTabWaits?.(tab.tab_id);
@@ -2228,6 +2240,11 @@ export class KernelBrowserHost {
     if (this.frozen || this.running || !this.browser || !target || this.watched() || Date.now() - this.usedAt < this.shownIdleMs) return;
     const activeTab = [...this.tabs.values()].find(tab => tab.target_id === target);
     if (activeTab && (this.isTabActiveOrProtected(activeTab) || this.isTabPlayingBackgroundAudio(activeTab))) return;
+    if (activeTab) {
+      await this.mirror.releaseHiddenRender?.(activeTab.tab_id);
+      await this.releaseParkedDisplayRenders(activeTab.tab_id);
+    }
+    if (this.frozen || this.running || !this.browser || this.activeTarget !== target || this.watched()) return;
     const { connection, sessionId } = await this.browser.resolvePageTarget(target);
     await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
     const entry = { connection, sessionId, targetId: target };
@@ -2424,10 +2441,14 @@ export class KernelBrowserHost {
       if (command.op === 'display_resume') {
         const stream = this.displays.get(command.subscription_id);
         if (stream?.tab_id) await this.wakeTarget(this.tabs.get(stream.tab_id)?.target_id);
-        return this.displaySessions.resume(command.subscription_id,scope,command.generation,binding);
+        const resumed = await this.displaySessions.resume(command.subscription_id,scope,command.generation,binding);
+        await stream?.ensureRegionRender?.();
+        return resumed;
       }
       const stream = this.displays.get(command.subscription_id);
       const suspended = await this.displaySessions.suspend(command.subscription_id,scope,command.generation,binding);
+      await stream?.releaseRegionRender?.();
+      this.releaseViewerBackgroundHold(stream?.tab_id);
       this.noteTabUnwatched(stream?.tab_id);
       return suspended;
     }
@@ -2445,11 +2466,18 @@ export class KernelBrowserHost {
       if(typeof command.parked!=='boolean')throw new UserDomainRefusal('stale_reference','display_retired');
       // The kernel pump parks an unwatched display (`watch`): no capture, source paused, and each park renews the host
       // binding's 60 s expiry. A viewer's own park (DOM mirror painting) is the Tab's next commit to clear.
+      const willUnpark = !command.parked && !(command.watch === true ? stream.viewParked : stream.watchParked);
+      if (willUnpark && stream.tab_id) await this.wakeTarget(this.tabs.get(stream.tab_id)?.target_id);
       if(stream.source_kind==='desktop')await this.desktopDisplay.park(stream,command.parked);
       else stream.park(command.parked,command.watch===true);
       this.cpuGovernor?.setParked(stream.subscription_id, Boolean(stream.parked));
-      if (command.parked) this.noteTabUnwatched(stream.tab_id);
-      else if (stream.tab_id) await this.wakeTarget(this.tabs.get(stream.tab_id)?.target_id);
+      if (stream.parked) {
+        await stream.releaseRegionRender?.();
+        this.releaseViewerBackgroundHold(stream.tab_id);
+        this.noteTabUnwatched(stream.tab_id);
+      } else {
+        await stream.ensureRegionRender?.();
+      }
       stream.lastCreditAt=Date.now();stream.expires=Date.now()+60_000;this.armDisplayExpiry(stream);
       return {generation:this.generation,parked:Boolean(stream.parked)};
     }
@@ -2509,7 +2537,7 @@ export class KernelBrowserHost {
       if (stream && stream.observed_by !== scope) throw new UserDomainRefusal("not_granted");
       if (!stream || command.generation !== this.generation) throw new UserDomainRefusal(command.push ? 'stale_epoch' : 'stale_reference', 'display_retired');
       if(stream.source_kind==='desktop')return this.desktopDisplay.request(command,scope,{signal});
-      if (command.op === "unsubscribe") { const tabId = stream.tab_id; await this.removeDisplay(stream); this.noteTabUnwatched(tabId); return { generation: this.generation, unsubscribed: true }; }
+      if (command.op === "unsubscribe") { const tabId = stream.tab_id; await this.removeDisplay(stream); this.releaseViewerBackgroundHold(tabId); this.noteTabUnwatched(tabId); return { generation: this.generation, unsubscribed: true }; }
       if(stream.suspended)throw new UserDomainRefusal('stale_reference','display_suspended');
       stream.lastCreditAt=Date.now();
       stream.expires = Date.now() + 60_000;
@@ -3243,7 +3271,7 @@ export class KernelBrowserHost {
       }
       if (request.method === "host.browser" && request.params?.op === "audio_unsubscribe") {
         const { unsubscribed, tab_id } = await this.audio.unsubscribe(request.params?.subscription_id);
-        if (tab_id) this.noteTabUnwatched(tab_id);
+        if (tab_id) { this.releaseViewerBackgroundHold(tab_id); this.noteTabUnwatched(tab_id); }
         return { id: request.id, ok: true, result: { unsubscribed } };
       }
       if (request.method === "host.browser") {

@@ -10,6 +10,7 @@ import { mkdtemp, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { KernelBrowserHost } from './kernel-browser-host.mjs';
+import { createRegionDisplay } from './kernel-browser-region-display.mjs';
 import { connectCdpPipe } from './kernel-browser-cdp-pipe.mjs';
 
 const CHROME_BIN = [
@@ -109,8 +110,8 @@ async function withHost(options, run) {
     await host.stop();
     if (host.chromium.browserUser) await rm(host.chromium.browserUser.root, { recursive: true, force: true });
     await new Promise(resolve => server.close(resolve));
-    await rm(root, { recursive: true, force: true });
-    await rm(apps, { recursive: true, force: true });
+    await rm(root, { recursive: true, force: true, maxRetries: 5 });
+    await rm(apps, { recursive: true, force: true, maxRetries: 5 });
   }
 }
 
@@ -312,5 +313,89 @@ test('Row 1826: resting Mirror2 stream on activeTarget (dark screen) stays watch
     await new Promise(resolve => setTimeout(resolve, 2_200));
     assert.equal(host.frozenTargets.has(fgTargetId), false, 'activeTarget with dark-screen resting stream must not freeze');
     await call({ op: 'mirror_close', subscription_id: fgSub.subscription_id, generation: host.generation, observed_by: 'viewer:main' });
+  },
+));
+
+test('Row 1484: parked tab_display (visible_page region) releases inputCapture focus emulation so real Chrome actually freezes the background tab', () => withHost(
+  { shownIdleMs: 60_000, unwatchedMediaPauseMs: 500, backgroundFreezeMs: 1_200, backgroundIdleMs: 30_000 },
+  async ({ host, call, evaluate, waitFor, origin }) => {
+    const bgOpen = await call({ op: 'open', url: `${origin}/tick` });
+    const bgTabId = bgOpen.tab_id;
+    const bgTab = host.tabs.get(bgTabId);
+    const bgTargetId = bgTab.target_id;
+    assert.ok(await waitFor(() => evaluate(bgTabId, 'window.__ticks >= 3').catch(() => false)), 'tick page started');
+
+    const bgSub = await call({
+      op: 'mirror_subscribe', tab_id: bgTabId, generation: host.generation,
+      device_scale_factor: 1, wire: 2, observed_by: 'viewer:main',
+    });
+    const bgP1 = await call({
+      op: 'mirror_next', subscription_id: bgSub.subscription_id, generation: host.generation,
+      after_sequence: 0, drift_nodes: [], wait_ms: 2_000, observed_by: 'viewer:main',
+    });
+
+    // Warm a headed-style tab_display (visible_page) via createRegionDisplay, which acquires inputCapture.hold(),
+    // then park it via display_park(true) exactly as BrowserNavigationTransition.warm() does in the real UI.
+    class FakeCapture {
+      constructor() { this.region = { css_width: 1280, css_height: 800 }; this.parked = false; }
+      async start() {}
+      park(value) { this.parked = Boolean(value); }
+      async close() {}
+    }
+    const tabDisplayRes = await createRegionDisplay({
+      host,
+      command: { codecs: ['png', 'avc1.420033'], bitrate: 2_000_000, device_scale_factor: 1, tab_display: true },
+      scope: 'viewer:main',
+      target: { kind: 'visible_page' },
+      lease: { binding_id: 'b-tab-display', document_id: bgTab.document_id, sequence: 1, isAlive: () => true, isCurrent: async () => true, close: async () => {} },
+      args: {},
+      window: { scale: 1, isCurrent: () => true },
+      tab: bgTab,
+      policy: host.protection,
+      generation: host.generation,
+      Capture: FakeCapture,
+    });
+    const tabDisplayStream = host.displays.get(tabDisplayRes.subscription_id);
+    tabDisplayStream.tabDisplay = true;
+    await call({
+      op: 'display_park', subscription_id: tabDisplayRes.subscription_id, generation: host.generation,
+      parked: true, observed_by: 'viewer:main',
+    });
+
+    // Switch to foreground Tab B and rest Tab A's Mirror2 stream.
+    const fgOpen = await call({ op: 'open', url: `${origin}/fg` });
+    const fgTabId = fgOpen.tab_id;
+    await call({ op: 'show_tab', tab_id: fgTabId, generation: host.generation });
+    await call({
+      op: 'mirror_next', subscription_id: bgSub.subscription_id, generation: host.generation,
+      after_sequence: bgP1.sequence, drift_nodes: [], wait_ms: 0, flush: true, observed_by: 'viewer:main',
+    });
+
+    const { sessionId: bgSessionId } = await host.browser.resolvePageTarget(bgTargetId);
+    try {
+      const froze = await waitFor(() => host.frozenTargets.has(bgTargetId), 5_000, 100);
+      assert.equal(froze, true, 'background tab with parked tab_display must freeze');
+      assert.equal(host.browser.inputCapture.isHeld(bgSessionId), false, 'parked tab_display must not keep focus emulation held while background tab is frozen');
+
+      // Dwell 2.2 s while frozen: real Chrome timers AND rAF must actually stop!
+      await new Promise(resolve => setTimeout(resolve, 2_200));
+
+      // Wake Tab A and verify real Chrome had a >= 1500 ms timer freeze gap.
+      await call({ op: 'show_tab', tab_id: bgTabId, generation: host.generation });
+      const statsAfterWake = await evaluate(bgTabId, '({ ticks: window.__ticks, raf: window.__raf, maxGapMs: Math.round(window.__maxGapMs) })');
+      assert.ok(statsAfterWake.maxGapMs >= 1_500, `real Chrome timers must actually freeze with parked tab_display (maxGapMs=${statsAfterWake.maxGapMs}ms, ticks=${statsAfterWake.ticks}, raf=${statsAfterWake.raf})`);
+
+      // Unparking tab_display re-acquires inputCapture.hold cleanly; closing releases it.
+      await call({
+        op: 'display_park', subscription_id: tabDisplayRes.subscription_id, generation: host.generation,
+        parked: false, observed_by: 'viewer:main',
+      });
+      assert.equal(host.browser.inputCapture.isHeld(bgSessionId), true, 'unparked tab_display re-acquires render hold');
+    } finally {
+      await call({ op: 'unsubscribe', subscription_id: tabDisplayRes.subscription_id, generation: host.generation, observed_by: 'viewer:main' }).catch(() => {});
+      await call({ op: 'mirror_close', subscription_id: bgSub.subscription_id, generation: host.generation, observed_by: 'viewer:main' }).catch(() => {});
+    }
+    const cleared = await waitFor(() => !host.browser.inputCapture.displayLeases.has(bgSessionId), 2_000, 25);
+    assert.equal(cleared, true, 'closing both streams leaves zero inputCapture leases');
   },
 ));
