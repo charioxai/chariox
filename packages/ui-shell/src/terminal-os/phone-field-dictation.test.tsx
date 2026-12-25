@@ -5,7 +5,17 @@ import test from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
+import type { DictationRecorder, KernelId, Navigator } from "@chariox/terminal-domain"
+import {
+  notifyBrowserKeyboardFocus,
+  registerBrowserKeyboardTarget,
+  type BrowserKeyboardTarget,
+} from "../kernel-browser/phone-keyboard-sink.js"
+import { bindBrowserCanvasInput } from "../kernel-browser/canvas-text-input.js"
+import type { KernelBrowserInput } from "../kernel/kernel-types-kernel-browser.js"
 import { isDictatableField, PhoneFieldDictation } from "./phone-field-dictation.js"
+import { computeKeyRects } from "./phone-keyboard/hit-resolver.js"
+import PhoneKeyboardHost from "./phone-keyboard/keyboard-view.js"
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
 
@@ -143,4 +153,238 @@ test("Row 1650: the Dictate pill lies above the prompt and its Send button, and 
   shell.getBoundingClientRect = () => ({ top: -210, height: 844, bottom: 634, left: 0, right: 390, width: 390, x: 0, y: -210, toJSON: () => ({}) })
   await resized()
   assert.equal(foot(), String(472 + 210), "Row 1654: in a shell the keyboard moved up by 210 it still lies right above the field")
+})
+
+function makeDictationDeps(words: string) {
+  const speech = new Uint8Array(16_000 * 2).fill(5)
+  const recorder: DictationRecorder = {
+    async begin(onPcm) {
+      onPcm?.(new Uint8Array(640).fill(9))
+      return { stop: async () => speech, abort() {} }
+    },
+  }
+  const navigator = {
+    openViewLink: () => () => {},
+    dictation: {
+      status: async () => ({
+        configured: true,
+        keyState: "notRequired",
+        service: "local",
+        vaultKey: null,
+        modelId: "whisper-base",
+        languages: ["en"],
+        autoDetect: false,
+        languagesChosen: false,
+        modelSizeBytes: 5,
+        better: null,
+        model: { state: "ready" },
+      }),
+      transcribe: async () => words,
+      setService: async () => {},
+      downloadModel: async () => {},
+      setKey: async () => {},
+    },
+  } as unknown as Pick<Navigator, "dictation" | "openViewLink">
+  return { recorder, navigator, kernelId: "k-1" as KernelId }
+}
+
+async function tapKey(grid: HTMLElement, win: InstanceType<typeof JSDOM>["window"], actionOrId: string, mode: "alpha" | "symbols" = "alpha") {
+  const rect = { left: 0, top: 0, width: 360, height: 238, right: 360, bottom: 238, x: 0, y: 0, toJSON: () => ({}) } as DOMRect
+  grid.getBoundingClientRect = () => rect
+  const keys = computeKeyRects(mode, "en", rect)
+  const hit = keys.find(k => k.key.id === actionOrId || k.key.action === actionOrId || k.key.value === actionOrId)
+  assert.ok(hit, `key ${actionOrId} exists in ${mode}`)
+  await act(async () => {
+    grid.dispatchEvent(new win.MouseEvent("pointerdown", { clientX: hit.cx, clientY: hit.cy, bubbles: true, cancelable: true }))
+    grid.dispatchEvent(new win.MouseEvent("pointerup", { clientX: hit.cx, clientY: hit.cy, bubbles: true, cancelable: true }))
+  })
+}
+
+test("Row 2430: Browser page fields dictate via phone keyboard mic -> BrowserKeyboardTarget.sendText at cursor, preserve lost words, and respect email/password/canvas/address neighbours", async t => {
+  const dom = new JSDOM(`<!doctype html><body><div class="terminal-os"><div class="shell"></div></div></body>`, { url: "https://chariox.test/", pretendToBeVisual: true })
+  const win = dom.window, doc = win.document
+  const previous = { window: globalThis.window, document: globalThis.document, HTMLElement: globalThis.HTMLElement, IS_REACT_ACT_ENVIRONMENT: (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT }
+  Object.assign(globalThis, { window: win, document: doc, HTMLElement: win.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true })
+  const host = doc.createElement("div")
+  doc.body.appendChild(host)
+  const root = createRoot(host)
+  t.after(() => {
+    notifyBrowserKeyboardFocus(null)
+    act(() => { root.unmount() })
+    Object.assign(globalThis, previous)
+    dom.window.close()
+  })
+
+  const deps = makeDictationDeps("there")
+  const shellEl = doc.querySelector<HTMLElement>(".shell")!
+  const address = doc.createElement("input")
+  address.className = "kernel-browser-omnibox"
+  address.setAttribute("aria-label", "Browser address")
+  address.value = "https://example.com/"
+  const email = doc.createElement("input")
+  email.type = "email"
+  email.value = "user"
+  const password = doc.createElement("input")
+  password.type = "password"
+  password.value = "sec"
+  const canvas = doc.createElement("canvas")
+  shellEl.append(address, email, password, canvas)
+
+  const canvasSent: KernelBrowserInput[] = []
+  const unbindCanvas = bindBrowserCanvasInput(canvas, input => { canvasSent.push(input) })
+  t.after(unbindCanvas)
+  const canvasSink = canvas.nextElementSibling as HTMLTextAreaElement
+  assert.equal(isDictatableField(canvasSink), false, "Canvas hidden sink must not use synthetic DOM input dictation")
+
+  await act(async () => {
+    root.render(
+      <>
+        <PhoneKeyboardHost enabled initialLang="en" />
+        <PhoneFieldDictation navigator={deps.navigator} kernelId={deps.kernelId} dictationRecorder={deps.recorder} />
+      </>,
+    )
+  })
+  await settle()
+
+  const grid = () => doc.querySelector<HTMLElement>("[data-kbd-grid]")!
+  const kbd = () => doc.querySelector<HTMLElement>("[data-phone-keyboard]")!
+  const dictateKey = () => doc.querySelector<HTMLElement>('[data-key-action="dictate"]')!
+
+  // 1. Mirror2 page field with caret in the middle: shows mic, hides keyboard without blur, inserts at cursor with spacing.
+  const pageInput = doc.createElement("input")
+  pageInput.type = "search"
+  pageInput.value = "hello world"
+  shellEl.append(pageInput)
+  const mirrorSent: string[] = []
+  let mirrorFocused = true
+  let mirrorConnected = true
+  let mirrorDismissed = 0
+  const mirrorTarget: BrowserKeyboardTarget = {
+    element: pageInput,
+    sendText: text => { mirrorSent.push(text) },
+    sendKey: () => {},
+    readContext: () => ({
+      value: "hello world",
+      caret: 5,
+      selectionEnd: 5,
+      smartTextDisabled: false,
+      mode: "alpha",
+      enterLabel: "Go",
+      autocapitalizeOff: false,
+      dictationKey: "dictate",
+    }),
+    isConnected: () => mirrorConnected,
+    isFocused: () => mirrorConnected && mirrorFocused,
+    dismiss: () => { mirrorDismissed += 1 },
+  }
+  await act(async () => { notifyBrowserKeyboardFocus(mirrorTarget) })
+  await settle()
+  assert.equal(kbd().hidden, false)
+  assert.equal(dictateKey().dataset.dictateKey, "dictate", "Browser search field shows microphone key")
+  assert.ok(dictateKey().querySelector("svg"), "Microphone key renders mic icon")
+  assert.equal(doc.querySelector("[data-action='field-dictation-mic']"), null, "No duplicate floating Dictate pill while keyboard is visible")
+
+  await tapKey(grid(), win, "dictate")
+  await settle()
+  assert.equal(kbd().hidden, true, "Tapping mic hides phone keyboard")
+  assert.equal(mirrorDismissed, 0, "Browser field stays focused while listening")
+  assert.ok(doc.querySelector("[data-dictation-inline='listening']"), "Shared listening row appears")
+  assert.ok(doc.querySelector("[data-action='field-dictation-cancel']"), "Listening row has X cancel")
+
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='field-dictation-stop']")!.click() })
+  await settle()
+  assert.deepEqual(mirrorSent, [" there"], "Dictated words deliver via BrowserKeyboardTarget.sendText with cursor spacing")
+
+  // 2. If the browser field is gone before words arrive, words are NOT sent and NOT lost (shown in DictationBanner with Copy).
+  await act(async () => { notifyBrowserKeyboardFocus(mirrorTarget) })
+  await settle()
+  await tapKey(grid(), win, "dictate")
+  await settle()
+  mirrorFocused = false
+  mirrorConnected = false
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='field-dictation-stop']")!.click() })
+  await settle()
+  assert.deepEqual(mirrorSent, [" there"], "Disconnected browser field receives no text")
+  const banner = doc.querySelector<HTMLElement>("[data-dictation-problem]")
+  assert.ok(banner, "DictationBanner appears when field is gone")
+  assert.match(banner.textContent ?? "", /there/, "Lost dictated words are preserved in banner")
+  assert.ok(doc.querySelector("[data-action='copy-dictated-words']"), "Banner offers one-tap Copy for preserved words")
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='dismiss-dictation-error']")!.click() })
+  await act(async () => { notifyBrowserKeyboardFocus(null) })
+
+  // 3. Video/Canvas hidden editing sink dictates via trusted BrowserKeyboardTarget.sendText.
+  await act(async () => {
+    canvasSink.focus()
+    canvasSink.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true }))
+  })
+  await settle()
+  assert.equal(dictateKey().dataset.dictateKey, "dictate", "Canvas browser sink shows microphone key")
+  await tapKey(grid(), win, "dictate")
+  await settle()
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='field-dictation-stop']")!.click() })
+  await settle()
+  assert.deepEqual(canvasSent, [{ kind: "text", text: "there" }], "Canvas dictation delivers trusted KernelBrowserInput text")
+
+  // 4. Mirror2 password and email fields show @ instead of microphone.
+  const mirrorPw: BrowserKeyboardTarget = {
+    element: pageInput,
+    sendText: text => { mirrorSent.push(`pw:${text}`) },
+    sendKey: () => {},
+    readContext: () => ({ value: "", caret: 0, selectionEnd: 0, smartTextDisabled: true, mode: "alpha", enterLabel: "↵", autocapitalizeOff: true, dictationKey: "at" }),
+    isConnected: () => true,
+    isFocused: () => true,
+  }
+  await act(async () => { notifyBrowserKeyboardFocus(mirrorPw) })
+  await settle()
+  assert.equal(dictateKey().dataset.dictateKey, "at", "Mirror2 password/email field shows @ instead of mic")
+  assert.equal(dictateKey().textContent, "@")
+  await tapKey(grid(), win, "dictate")
+  assert.equal(mirrorSent.at(-1), "pw:@", "Tapping @ key on Mirror2 email/password types @")
+  await act(async () => { notifyBrowserKeyboardFocus(null) })
+
+  // 5. Chariox neighbours: email shows @, password shows no mic, address box dictates into itself and reaches @ on 123.
+  await act(async () => { email.focus(); email.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
+  await settle()
+  assert.equal(dictateKey().dataset.dictateKey, "at", "Email input shows @ directly on alpha row")
+  await tapKey(grid(), win, "dictate")
+  assert.equal(email.value, "user@", "@ inserts into email input")
+
+  await act(async () => { password.focus(); password.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
+  await settle()
+  assert.equal(dictateKey().dataset.dictateKey, "at", "Password input gets no microphone")
+  assert.equal(doc.querySelector("[data-action='field-dictation-mic']"), null, "Password input gets no floating Dictate pill")
+
+  await act(async () => { address.focus(); address.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
+  await settle()
+  assert.equal(dictateKey().dataset.dictateKey, "dictate", "Browser address box shows microphone")
+  await tapKey(grid(), win, "mode-symbols")
+  await tapKey(grid(), win, "@", "symbols")
+  assert.equal(address.value, "https://example.com/@", "@ stays reachable in Browser address box via 123 symbols")
+  await tapKey(grid(), win, "mode-alpha", "symbols")
+  await tapKey(grid(), win, "dictate")
+  await settle()
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='field-dictation-stop']")!.click() })
+  await settle()
+  assert.equal(address.value, "https://example.com/@ there", "Address box mic dictates into the address box itself")
+
+  // 6. Terminal keeps @ and never dictates into PhoneFieldDictation.
+  const term = doc.createElement("div")
+  term.setAttribute("data-room-terminal-screen", "term-2")
+  const termArea = doc.createElement("textarea")
+  term.append(termArea)
+  shellEl.append(term)
+  const termSent: string[] = []
+  const unregTerm = registerBrowserKeyboardTarget(termArea, {
+    element: termArea,
+    sendText: text => { termSent.push(text) },
+    sendKey: () => {},
+    isConnected: () => termArea.isConnected,
+    dictationKey: "at",
+  })
+  t.after(unregTerm)
+  await act(async () => { termArea.focus(); termArea.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
+  await settle()
+  assert.equal(dictateKey().dataset.dictateKey, "at", "Terminal keeps @ on keyboard")
+  await tapKey(grid(), win, "dictate")
+  assert.deepEqual(termSent, ["@"])
 })
