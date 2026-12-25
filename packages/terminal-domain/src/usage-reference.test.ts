@@ -809,3 +809,26 @@ test("row 2368: usage read withheld by device_locked does not retry while locked
     assert.equal(usage.state.get().providers.length, 1)
   } finally { usage.close() }
 })
+
+test("row 2368: unlock overtaking an in-flight device_locked usage read immediately refreshes once the refusal settles", async () => {
+  let rejectInFlight!: (error: Error) => void
+  let calls = 0
+  const link = new FakeLink(kernelId("k"))
+  link.setStatus({ state: "ready", protocol: 1041 })
+  link.answer = () => {
+    calls++
+    if (calls === 1) return new Promise((_, reject) => { rejectInFlight = reject })
+    return accountsReply()
+  }
+  const usage = providerUsageReference(link)
+  try {
+    await settle()
+    assert.equal(calls, 1)
+    link.emit({ event: "transport_resumed", session_id: "__kernel_resources__", resumed_from_event_id: null, source: "device_unlocked" } as never)
+    rejectInFlight(Object.assign(new Error("This device is locked."), { code: "device_locked", kernelRefused: true }))
+    await settle()
+    assert.equal(calls, 2, "unlock while in-flight triggers a fresh usage read after the stale refusal")
+    assert.equal(usage.state.get().snapshot?.length, 1)
+    assert.equal(usage.state.get().error, null)
+  } finally { usage.close() }
+})

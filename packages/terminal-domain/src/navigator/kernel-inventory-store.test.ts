@@ -173,3 +173,29 @@ test("row 2368: a read withheld by device_locked pauses retries while locked and
   assert.equal(store.state().phase, "fresh")
   store.stop()
 })
+
+test("row 2368: unlock overtaking an in-flight device_locked Room-list read immediately re-reads instead of staying locked", async () => {
+  const clock = virtualClock()
+  let rejectInFlight!: (error: Error) => void
+  let reads = 0, applied = 0
+  const store = startKernelInventoryStore({
+    now: clock.now, schedule: clock.schedule, jitter: delay => delay, retryDelaysMs: [1_000], visibility: undefined,
+    linkReady: () => true, live: () => true,
+    read: () => {
+      reads++
+      if (reads === 1) return new Promise((_, reject) => { rejectInFlight = reject })
+      return Promise.resolve({ kind: "snapshot", snapshot: snapshot([{ id: "r1" }]) })
+    },
+    apply: () => { applied++ }, failed: () => {}, readStarted: () => {}, readEnded: () => {},
+  })
+  store.linkChanged(true); await clock.advance(10)
+  assert.equal(reads, 1)
+  // Unlock arrives while the pre-unlock read is still in flight.
+  store.revalidate("changed")
+  rejectInFlight(Object.assign(new Error("This device is locked."), { code: "device_locked", kernelRefused: true }))
+  await clock.advance(10)
+  assert.equal(reads, 2, "stale pre-unlock refusal must not block the post-unlock read")
+  assert.equal(applied, 1)
+  assert.equal(store.state().phase, "fresh")
+  store.stop()
+})
