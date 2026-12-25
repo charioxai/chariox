@@ -6,7 +6,7 @@
 import { updateAgentConfigRequest } from "@chariox/kernel-transport/agent-configuration"
 import { respondToInteractionRequest } from "@chariox/kernel-transport/interaction"
 import type { KernelId, Navigator, UsageLimitAction } from "../index.js"
-import { requestVisitorAccess, type VisitorPermission } from "../requests/agent-trigger-requests.js"
+import { requestPublicAddress, requestVisitorAccess, type VisitorPermission } from "../requests/agent-trigger-requests.js"
 import { isPaymentCardInteraction } from "../passkeys/passkey-prompts.js"
 import { isAppConfirmationInteraction } from "../room/app-confirmation.js"
 
@@ -129,6 +129,22 @@ export async function changeVisitorAccess(
   try {
     await requestVisitorAccess(navigator, kernelId, sessionId, triggerId, permission, allowed)
     return { ok: true, detail: { trigger_id: triggerId, permission, allowed } }
+  } catch (error) {
+    return { ok: false, code: "trigger_change_failed", reason: error instanceof Error ? error.message : String(error) }
+  }
+}
+
+/** Opens or closes an HTTP trigger's public address for everybody, as the address's Visitors menu does. */
+export async function changePublicAddress(
+  navigator: Pick<Navigator, "requestKernel">,
+  kernelId: KernelId,
+  sessionId: string,
+  triggerId: string,
+  open: boolean,
+): Promise<ActionOutcome> {
+  try {
+    await requestPublicAddress(navigator, kernelId, sessionId, triggerId, open)
+    return { ok: true, detail: { trigger_id: triggerId, open_to_everybody: open } }
   } catch (error) {
     return { ok: false, code: "trigger_change_failed", reason: error instanceof Error ? error.message : String(error) }
   }

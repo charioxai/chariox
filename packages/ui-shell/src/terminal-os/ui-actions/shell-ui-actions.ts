@@ -9,7 +9,7 @@ import { UiActionFailure } from "@chariox/terminal-domain/dist/ui-surface/ui-sur
 import { archivedRoomsResource, restoreArchivedRoom, type ArchivedRoom } from "@chariox/terminal-domain/dist/room/archived-rooms.js"
 import { endOwnerViewSession } from "@chariox/terminal-domain/dist/data/owner-view-end.js"
 import { setRoomAgentExtension, setRoomRemoteJobPolicy } from "@chariox/terminal-domain/dist/data/room-ui-actions.js"
-import { answerRoomInteraction, changeAgentTrigger, changeVisitorAccess, decideAgentUsageLimit, revokeRoomSudo, stopRoomProcess } from "@chariox/terminal-domain/dist/data/pane-ui-actions.js"
+import { answerRoomInteraction, changeAgentTrigger, changePublicAddress, changeVisitorAccess, decideAgentUsageLimit, revokeRoomSudo, stopRoomProcess } from "@chariox/terminal-domain/dist/data/pane-ui-actions.js"
 import {
   activeDesk, activeTabForFrame, arrangeWindowTabs, assignWindowToSlot, closeWindowTab, focusWindow, makeArrangementDraft, minimizeWindow, moveWindowInTiling, openRoomView, removeDesk, removeRoomView, resizeCustomArrangement, revealWindow, runDeskShortcut, selectArrangement, selectRoomView, selectWindowPromptTarget, selectWindowTab, settingsSections, shortcutLabels, switchDesk, addDesk, tabArrangementOf, tabsForFrame, toggleWindowMaximized,
   type RoomCatalogView, type SettingsSection, type ShellState, type ShortcutAction, type WindowFrame, type WindowTab,
@@ -1115,7 +1115,13 @@ export function runShellUiAction(context: ShellUiContext, action: string, input:
     }
     case "agent.trigger": {
       const { kernel, entry } = roomNamed(context, text(input, "machine"), required(input, "room"))
-      const triggerId = required(input, "trigger_id"), actionArg = required(input, "action") as "enable" | "disable" | "delete" | "allow_visitors" | "refuse_visitors"
+      const triggerId = required(input, "trigger_id"), actionArg = required(input, "action") as "enable" | "disable" | "delete" | "allow_visitors" | "refuse_visitors" | "open_to_everybody" | "close_to_everybody"
+      if (actionArg === "open_to_everybody" || actionArg === "close_to_everybody") {
+        return changePublicAddress(context.navigator, kernel.id, entry.room.id, triggerId, actionArg === "open_to_everybody").then(result => {
+          if (!result.ok) fail(result.code, result.reason)
+          return { room: entry.room.title, trigger_id: triggerId, action: actionArg }
+        })
+      }
       if (actionArg === "allow_visitors" || actionArg === "refuse_visitors") {
         const permission = visitorPermissions.find(name => name === text(input, "permission")) ?? fail("invalid_input", `permission is required when action is ${actionArg}: ${visitorPermissions.join(", ")}`)
         return changeVisitorAccess(context.navigator, kernel.id, entry.room.id, triggerId, permission, actionArg === "allow_visitors").then(result => {

@@ -1950,7 +1950,9 @@ export const shellUiDeclarations = [
             "disable",
             "delete",
             "allow_visitors",
-            "refuse_visitors"
+            "refuse_visitors",
+            "open_to_everybody",
+            "close_to_everybody"
           ]
         },
         "permission": {

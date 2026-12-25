@@ -34,3 +34,13 @@ test("an answer that does not say it was done is a failure, in both directions",
   }
   await assert.rejects(shell(() => { throw Error("offline") }).run({ action: "allow_visitors", permission: "change_files" }), { code: "trigger_change_failed", message: /offline/ })
 })
+
+test("an owner's agent opens and closes a public address through agent.trigger and hears refusals", async () => {
+  const { asked, run } = shell(request => ({ AgentTriggerUpdated: { trigger: { open_to_everybody: request.UpdateAgentTrigger.open_to_everybody } } }))
+  assert.deepEqual(await run({ action: "open_to_everybody" }), { room: "Desk", trigger_id: "t1", action: "open_to_everybody" })
+  assert.deepEqual(await run({ action: "close_to_everybody" }), { room: "Desk", trigger_id: "t1", action: "close_to_everybody" })
+  assert.deepEqual(asked, [true, false].map(open => ["k", { UpdateAgentTrigger: { session_id: "s1", trigger_id: "t1", open_to_everybody: open } }]))
+
+  const unconfirmed = shell(() => ({ AgentTriggerUpdated: { trigger: { open_to_everybody: false } } }))
+  await assert.rejects(unconfirmed.run({ action: "open_to_everybody" }), { code: "trigger_change_failed" })
+})

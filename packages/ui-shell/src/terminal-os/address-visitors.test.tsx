@@ -209,3 +209,21 @@ test("an older machine would refuse the change, so it has no switch", async t =>
     assert.deepEqual(Object.keys(states()), ["change_files", "apps", "browser"], "the single permissions stay")
   })
 })
+
+test("an already-open public address stays visible while visitors are refused so the owner can close it", async t => {
+  const closed: boolean[] = []
+  const { show } = await pane(t, {
+    refused: "visitors' agents can only be kept apart from your files with Claude",
+    change: async (request: Record<string, any>) => {
+      closed.push(request.open_to_everybody)
+      return { AgentTriggerUpdated: { trigger: { open_to_everybody: request.open_to_everybody } } }
+    },
+  })
+  await show(withPublicAddress({ open: true, url: "https://chariox.example/agent-triggers/d1/" }))
+  await press("[data-action=address-visitors]")
+  assert.match(sentence()!, /Only programs can use this address/)
+  assert.equal(everybody(), "true", "open public switch stays visible even when visitors are refused")
+  assert.deepEqual(states(), {}, "visitor permission switches remain hidden while refused")
+  await press("[data-open-to-everybody]")
+  assert.deepEqual(closed, [false], "owner can close the open address while visitors are refused")
+})
