@@ -27,7 +27,7 @@ export function isFullscreenAvailable(): boolean {
   return desktopFullscreenBridge() !== null || Boolean(document.fullscreenEnabled)
 }
 
-export function useFullscreen(): { readonly active: boolean; readonly toggle: () => void; readonly change: (wanted: boolean) => Promise<void> } {
+export function useFullscreen(): { readonly active: boolean; readonly native: boolean; readonly toggle: () => void; readonly change: (wanted: boolean) => Promise<void> } {
   const bridge = desktopFullscreenBridge()
   const [active, setActive] = useState(() => (bridge ? false : Boolean(document.fullscreenElement)))
   // Guard against an initial `bridge.active()` IPC read resolving after a newer `change()` or `subscribe()` update.
@@ -78,5 +78,5 @@ export function useFullscreen(): { readonly active: boolean; readonly toggle: ()
     }
     change(!document.fullscreenElement).catch(error => reportUiError("fullscreen", error))
   }
-  return { active, toggle, change }
+  return { active, native: bridge !== null, toggle, change }
 }

@@ -252,3 +252,40 @@ test("Row 2467: shell.fullscreen still uses document.documentElement.requestFull
     await act(async () => { root.unmount() })
   }
 })
+
+test("Row 2467 P3: Desktop native bridge refusal reports window failure instead of browser user-click message", async t => {
+  const dom = setupDom(t)
+  ;(globalThis as { __charioxDesktopFullscreen?: FullscreenBridge }).__charioxDesktopFullscreen = {
+    active: async () => false,
+    change: async () => false,
+    subscribe: () => () => {},
+  }
+
+  let current!: ReturnType<typeof useFullscreen>
+  function Harness() {
+    current = useFullscreen()
+    return null
+  }
+  const host = dom.window.document.createElement("div")
+  dom.window.document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => { root.render(<Harness />) })
+    assert.equal(current.native, true)
+    await assert.rejects(
+      async () => {
+        await act(async () => {
+          await runShellUiAction(minimalContext(current), "shell.fullscreen", { fullscreen: true })
+        })
+      },
+      (err: { code?: string; message?: string }) => {
+        assert.equal(err.code, "fullscreen_refused")
+        assert.match(err.message ?? "", /window did not enter full screen/i)
+        assert.doesNotMatch(err.message ?? "", /browser|click/i)
+        return true
+      },
+    )
+  } finally {
+    await act(async () => { root.unmount() })
+  }
+})
