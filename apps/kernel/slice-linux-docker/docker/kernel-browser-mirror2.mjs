@@ -1370,8 +1370,8 @@ export class Mirror2 {
       // Prune large delta-loaded external stylesheets to currently matched rules (reading fresh
       // responses, never stale sheetSources) so multi-chunk SSR/Next.js bundles ship together
       // in one packet instead of splitting across RTTs via sheetsWithinBudget.
-      if (reset) stream.deliveredSheets = new Map();
-      else if (stream.deliveredSheets) for (const op of source?.ops ?? []) if (op.op === 'css') stream.deliveredSheets.delete(op.id);
+      if (fallback) stream.deliveredSheets = new Map();
+      else if (!reset && stream.deliveredSheets) for (const op of source?.ops ?? []) if (op.op === 'css') stream.deliveredSheets.delete(op.id);
       const deltaSheets = await this.sheetOps(world, source?.sheets, !reset, reset, reset ? null : (stream.deliveredSheets ??= new Map()));
       const newDeferred = [];
       if (!reset && deltaSheets.length) {
@@ -1411,7 +1411,7 @@ export class Mirror2 {
       }
     } catch (error) {
       if (error?.mirrorReason !== 'css_incomplete') throw error;
-      fallback = error.mirrorReason; source = null; reset = true; resources = []; sheets = [];
+      fallback = error.mirrorReason; source = null; reset = true; resources = []; sheets = []; stream.deliveredSheets = new Map();
       this.host.timing?.(`mirror2_fallback_${fallback}`, timestamp());
     }
     let tiles = [];
@@ -2104,16 +2104,26 @@ export class Mirror2 {
     const ops = [], reads = new Map();
     // A page may link one sheet several times (github.com: a 330 KB sheet six times). A first paint prunes it against its
     // root, so only links of the top document share a read; a later change carries the full text, the same for every root.
+    // Every link sharing a read records its own delivered signature once the read emits a result.
     const read = sheet => {
-      const key = firstPaint && !sheet.top ? sheet.id : `${sheet.url}\0${sheet.text ?? ''}\0${delivered?.get(sheet.id) ?? ''}`;
-      if (!reads.has(key)) reads.set(key, this.crossOriginSheet(world, sheet.url, firstPaint ? sheet.id : null, reuseSource, sheet.text, delivered ? { map: delivered, id: sheet.id } : null));
+      const priorSig = delivered?.get(sheet.id) ?? '';
+      const key = firstPaint && !sheet.top ? sheet.id : `${sheet.url}\0${sheet.text ?? ''}\0${priorSig}`;
+      if (!reads.has(key)) {
+        const delivery = delivered ? { skipSig: priorSig || null, sig: null } : null;
+        reads.set(key, {
+          delivery,
+          promise: this.crossOriginSheet(world, sheet.url, firstPaint ? sheet.id : null, reuseSource, sheet.text, delivery),
+        });
+      }
       return reads.get(key);
     };
     for (let at = 0; at < sheets.length; at += 4) {
       const batch = await Promise.all(sheets.slice(at, at + 4).map(async sheet => {
         // An unreadable sheet keeps its last copy; an incomplete one is never published (the stream selects video).
-        const text = await read(sheet).catch(error => { if (error?.mirrorReason === 'css_incomplete') throw error; return null; });
+        const slot = read(sheet);
+        const text = await slot.promise.catch(error => { if (error?.mirrorReason === 'css_incomplete') throw error; return null; });
         if (text === null) return [];
+        if (delivered && slot.delivery?.sig) delivered.set(sheet.id, slot.delivery.sig);
         const [css, used] = Array.isArray(text) ? text : [text, null];
         return [typeof used === 'string' && used.length < css.length ? { op: 'css', id: sheet.id, css: used, full: css } : { op: 'css', id: sheet.id, css }];
       }));
@@ -2127,7 +2137,7 @@ export class Mirror2 {
   // the same way (depth-first, bounded), each under its conditions and sanitized
   // against its own URL, after the importing sheet's leading layer statements.
   // `inline`: an inline sheet's own text, whose imports are read here; `url` is then what its addresses are relative to.
-  async crossOriginSheet(world, url, usedBy = null, reuseSource = usedBy !== null, inline = null, delivered = null) {
+  async crossOriginSheet(world, url, usedBy = null, reuseSource = usedBy !== null, inline = null, delivery = null) {
     let frameOf;
     const frames = async () => {
       if (!frameOf) {
@@ -2182,8 +2192,8 @@ export class Mirror2 {
     world.quirks ??= await this.evaluate(world, "document.compatMode === 'BackCompat'");
     const origin = (() => { try { return new URL(world.frame?.url ?? '').origin; } catch { return ''; } })();
     const keys = sheets.map(sheet => createHash('sha256').update(JSON.stringify([origin, world.quirks, sheet.open, sheet.close, sheet.text])).digest('base64'));
-    const deliveredSig = delivered ? `${keys.join('|')}\0${sheets.map(s => s.url).join('|')}` : null;
-    if (delivered && delivered.map.get(delivered.id) === deliveredSig) return null;
+    const deliveredSig = delivery ? `${keys.join('|')}\0${sheets.map(s => s.url).join('|')}` : null;
+    if (delivery?.skipSig && delivery.skipSig === deliveredSig) return null;
     const bodies = keys.map(key => this.parsedSheets.take(key));
     const misses = sheets.flatMap(({ text, open, close }, i) => bodies[i] === undefined ? [{ i, text, open, close }] : []);
     if (misses.length) {
@@ -2245,7 +2255,7 @@ export class Mirror2 {
         used = drafts.map((entry, i) => applyKeys(prunedCss(entry.rules ??= cssRules(entry.css), selector => keep.get(selector)), resourceKeys[i])).join('');
       }
     }
-    if (delivered) delivered.map.set(delivered.id, deliveredSig);
+    if (delivery) delivery.sig = deliveredSig;
     return used === null ? css : [css, used];
   }
   // Opaque regions as lossless stills, refreshed at most once a second until phase 3
