@@ -40,7 +40,6 @@ class KernelLibShardRunnerTests(unittest.TestCase):
 
         def fake_watchdog(command, seconds, env=None):
             self.assertEqual(seconds, 600)
-            self.assertEqual(env["CARGO_BUILD_PIPELINING"], "false")
             self.assertIn("--no-default-features", command)
             self.assertIn("test-group-runtime", command)
             sep = command.index("--exact")
@@ -175,7 +174,6 @@ class KernelLibShardRunnerTests(unittest.TestCase):
             def fake_build_check_output(cmd, text=True, env=None):
                 if cmd[0] == "git":
                     return "deadbeef\n"
-                self.assertEqual(env["CARGO_BUILD_PIPELINING"], "false")
                 seen_build_cmds.append(cmd)
                 if "chariox-app-node-worker" in cmd:
                     return artifact_line("chariox-app-node-worker", "bin", False, binaries["worker"])
@@ -327,12 +325,10 @@ class KernelLibShardRunnerTests(unittest.TestCase):
         seen_runs = []
 
         def fake_run(cmd, env=None):
-            self.assertEqual(env["CARGO_BUILD_PIPELINING"], "false")
             seen_runs.append(("build", cmd))
             return mock.Mock(returncode=0)
 
         def fake_watchdog(cmd, seconds, env=None):
-            self.assertEqual(env["CARGO_BUILD_PIPELINING"], "false")
             seen_runs.append(("run", cmd))
             return 0
 

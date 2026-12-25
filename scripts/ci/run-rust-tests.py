@@ -72,10 +72,7 @@ KERNEL_TEST_TARGETS = {
 
 
 def cargo_build_env(base_env=None):
-    """Disable Cargo pipelining by default so chariox-kernel-base codegen never overlaps chariox-kernel-state."""
-    env = dict(os.environ if base_env is None else base_env)
-    env.setdefault("CARGO_BUILD_PIPELINING", "false")
-    return env
+    return dict(os.environ if base_env is None else base_env)
 
 
 def with_watchdog(command, seconds, cwd=None, env=None):

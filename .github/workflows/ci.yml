@@ -187,12 +187,10 @@ jobs:
     runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || fromJSON('["self-hosted","chariox-oss-big"]') }}
     timeout-minutes: 120
     # MP-08/MP-10: CI does not consume DWARF; compile the kernel lib test binaries once and share them across legs.
-    # Disable Cargo pipelining so chariox-kernel-base codegen never overlaps chariox-kernel-state (< 16 GB cold peak).
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
       CARGO_INCREMENTAL: 0
-      CARGO_BUILD_PIPELINING: false
       CARGO_BUILD_JOBS: ${{ github.event_name == 'pull_request' && '2' || '8' }}
 
     steps:
@@ -392,7 +390,6 @@ jobs:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
-      CARGO_BUILD_PIPELINING: false
 
     steps:
       - name: Check out repository

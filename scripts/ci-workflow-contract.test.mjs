@@ -181,11 +181,6 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
   )
 
   const buildJob = yamlJobBlock(ciYml, "rust-kernel-build")
-  assert.match(
-    buildJob,
-    /^\s*CARGO_BUILD_PIPELINING:\s*['"]?false['"]?\s*$/m,
-    "rust-kernel-build must disable Cargo pipelining to stay under 16 GB",
-  )
   assert.ok(
     buildJob.includes('python3 scripts/ci/run-rust-tests.py kernel-build --out-dir "$RUNNER_TEMP/kernel-lib-bins"'),
     "rust-kernel-build must build prebuilt kernel test artifacts",
@@ -236,11 +231,6 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
   }
 
   const rustJob = yamlJobBlock(ciYml, "rust")
-  assert.match(
-    rustJob,
-    /^\s*CARGO_BUILD_PIPELINING:\s*['"]?false['"]?\s*$/m,
-    "rust job must disable Cargo pipelining to avoid base+state overlap",
-  )
   assert.ok(
     rustJob.includes("cargo test --locked -p chariox-kernel --no-default-features --features test-group-surface client_protocol_conformance"),
     "Client protocol conformance gate must compile only test-group-surface",
@@ -284,10 +274,6 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
     )
   }
 
-  assert.ok(
-    runRustTestsPy.includes("CARGO_BUILD_PIPELINING"),
-    "run-rust-tests.py must disable Cargo pipelining for kernel builds",
-  )
   assert.ok(
     runRustTestsPy.includes('"chariox-kernel-state"'),
     "run-rust-tests.py must build and run chariox-kernel-state",
@@ -373,10 +359,6 @@ test("Cut 2 CI contract fails when any test group or kernel crate is forgotten o
     [
       "chariox-kernel-state dropped from off-Linux check",
       { ...base, ciYml: workflow.replace(" -p chariox-kernel-state", "") },
-    ],
-    [
-      "pipelining guard removed from rust-kernel-build",
-      { ...base, ciYml: workflow.replace("      CARGO_BUILD_PIPELINING: false\n", "") },
     ],
     [
       "group-runtime missing from run-rust-tests.py",
