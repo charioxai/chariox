@@ -216,6 +216,8 @@ impl DeviceServices {
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_call_active(&self, _active: bool) {}
 
+    pub async fn watch_quiet_playback(&self) {}
+
     /// Nothing is followed off Linux, where no area has a service: the watch hears only of
     /// the requests made through the kernel, which are all refused.
     pub fn follow(&self, followed: Followed) -> PanelWatch {
