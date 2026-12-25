@@ -2124,5 +2124,19 @@ test("Row 2285 v6: hasActiveUpload tracks in-flight POST/PUT/PATCH bodies, ignor
     params: { requestId: "ul-child" },
   });
   assert.equal(browser.hasActiveUpload("target-u"), false, "loadingFailed clears child upload");
+
+  // Detaching a child OOPIF session (handled by frameSessions.observe) clears uploadRequestsBySession without leaking.
+  browser.recordConnectionEvent({
+    method: "Network.requestWillBeSent",
+    sessionId: "child-u",
+    params: { requestId: "ul-child-2", type: "XHR", request: { method: "POST", hasPostData: true } },
+  });
+  assert.equal(browser.uploadRequestsBySession.has("child-u"), true);
+  browser.recordConnectionEvent({
+    method: "Target.detachedFromTarget",
+    params: { sessionId: "child-u", targetId: "child-target" },
+  });
+  assert.equal(browser.uploadRequestsBySession.has("child-u"), false, "child OOPIF detach clears uploadRequestsBySession");
+  assert.equal(browser.hasActiveUpload("target-u"), false);
   await browser.close();
 });

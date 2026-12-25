@@ -1931,6 +1931,10 @@ export class BrowserCdpClient {
     this.passiveCapture.record(redactObservation(message, this.protectedValues), {
       targetId: observedTarget, documentId: this.documentIdsByTarget.get(observedTarget),
     });
+    if (message?.method === "Target.detachedFromTarget") {
+      const detachedSession = message.params?.sessionId ?? message.sessionId;
+      if (typeof detachedSession === "string") this.uploadRequestsBySession.delete(detachedSession);
+    }
     if (this.frameSessions.observe(message, this.connection)) return;
     const dialogTargetId = this.targetsBySession.get(message?.sessionId) ?? message?.params?.targetId;
     this.dialogDefaults.observe(redactObservation(message, this.protectedValues), dialogTargetId, this.documentIdsByTarget.get(dialogTargetId));
