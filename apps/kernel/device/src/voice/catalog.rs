@@ -181,13 +181,13 @@ impl VoiceSpec {
             model: FileSpec {
                 file_name: "fi_FI-harri-medium.onnx".to_string(),
                 url: "https://huggingface.co/rhasspy/piper-voices/resolve/0e65c26a78e9a841beb05f417d0240aca74d38cb/fi/fi_FI/harri/medium/fi_FI-harri-medium.onnx".to_string(),
-                sha256: "a44167faa34caed940e4fcad139fcc35922266b2593bcebe77701774c0fb2389".to_string(),
+                sha256: "315cd970fc5e3dbae98998cbe9926527196c0a3ebdc7e02e21bd9e7325fd085b".to_string(),
                 size_bytes: 63_221_984,
             },
             config: FileSpec {
                 file_name: "fi_FI-harri-medium.onnx.json".to_string(),
                 url: "https://huggingface.co/rhasspy/piper-voices/resolve/0e65c26a78e9a841beb05f417d0240aca74d38cb/fi/fi_FI/harri/medium/fi_FI-harri-medium.onnx.json".to_string(),
-                sha256: "3f9c9f76f74adf1fbe7279e41eea17d6610757e45effd6808bbea6be74b8916d".to_string(),
+                sha256: "716ad6fd8cadcdf2f926e76d6f5ce757a93a3fe55e78077319006ea27e60777f".to_string(),
                 size_bytes: 6_079,
             },
         }
