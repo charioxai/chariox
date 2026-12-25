@@ -683,9 +683,11 @@ export class Mirror2 {
   // once per change; the observer adds them to the document as its last adopted sheet.
   async syncScriptFonts(world, tab) {
     const fonts = this.host.browser.pageFonts?.of(tab.target_id);
-    if (!fonts || fonts.serial <= (world.scriptFontsSerial ?? 0)) return;
-    await this.evaluate(world, `globalThis.__charioxMirror2.scriptFonts(${fonts.serial},${JSON.stringify(fonts.css)})`);
+    if (!fonts || fonts.serial <= (world.scriptFontsSerial ?? 0)) return false;
+    const adopted = fonts.adopted?.length ? `,${JSON.stringify(fonts.adopted)}` : '';
+    await this.evaluate(world, `globalThis.__charioxMirror2.scriptFonts(${fonts.serial},${JSON.stringify(fonts.css)}${adopted})`);
     world.scriptFontsSerial = fonts.serial;
+    return true;
   }
   async watchCss(world, frameId, streamId, patience, precheckedLarge) {
     const large = typeof precheckedLarge === 'boolean' ? precheckedLarge : await this.evaluate(world, "document.readyState !== 'complete' || document.getElementsByTagName('*').length > 10000", false, patience?.());
@@ -1215,6 +1217,11 @@ export class Mirror2 {
       await this.keepFullSheets(stream, world, delta);
       // New/upgraded custom hosts trigger trusted discovery before their final projection. Steady-state credits add no round trip.
       if (delta.closed_candidates && await this.markClosedHosts(world, delta)) {
+        const more = await drain();
+        await this.keepFullSheets(stream, world, more);
+        delta = this.merge(delta, more);
+      }
+      if (!delta.resync && await this.syncScriptFonts(world, tab)) {
         const more = await drain();
         await this.keepFullSheets(stream, world, more);
         delta = this.merge(delta, more);

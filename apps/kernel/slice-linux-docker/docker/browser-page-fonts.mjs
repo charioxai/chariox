@@ -4,6 +4,24 @@ import { installScriptFontRecorder } from './browser-page-font-recorder.mjs';
 // document as one more adopted sheet (kernel-browser-mirror2.mjs), so their bytes travel the font path of any sheet.
 export const scriptFontsBinding = '__charioxScriptFonts';
 const MAX_FACES = 256, MAX_PROPERTIES = 512, MAX_CSS = 24 * 1024 * 1024, MAX_SRC = 4 * 1024 * 1024; // MAX_SRC: a data: URL of a 3 MB font (the bytes limit)
+const LOSSY_CSS = /[;{]\s*(?!--)[a-z][a-z-]*:\s*;/;
+const MAX_LOSSY_SHEETS = 64, MAX_LOSSY_SHEET_BYTES = 512 * 1024, MAX_LOSSY_TOTAL_BYTES = 2 * 1024 * 1024;
+function validLossySheets(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  let bytes = 0;
+  for (const pair of raw.slice(0, MAX_LOSSY_SHEETS)) {
+    if (!Array.isArray(pair) || pair.length !== 2) continue;
+    const [dumped, clean] = pair;
+    if (typeof dumped !== 'string' || typeof clean !== 'string') continue;
+    if (!dumped.length || !clean.length || dumped.length > MAX_LOSSY_SHEET_BYTES || clean.length > MAX_LOSSY_SHEET_BYTES) continue;
+    if (!LOSSY_CSS.test(dumped) || LOSSY_CSS.test(clean)) continue;
+    if (bytes + dumped.length + clean.length > MAX_LOSSY_TOTAL_BYTES) break;
+    bytes += dumped.length + clean.length;
+    out.push([dumped, clean]);
+  }
+  return out;
+}
 const propertyName = /^--[^\s{};<\\/*"'(),:[\]\x00-\x1f\x7f]+$/;
 const unsafePropertyValue = /[{};<\\]|\/\*|[\n\r\f]|@import|expression\s*\(|javascript:|-moz-binding|(?:^|[;{\s])behavior\s*:/i;
 function balancedPropertyValue(value) {
@@ -109,37 +127,82 @@ export function scriptFontsCss(faces, properties = []) {
 // Owned by the kernel browser's CDP client, beside BrowserPagePermissions. Only the main frame's page world reports: a page
 // target's main frame id is its target id. A new document starts empty; `serial` grows with every change of any target.
 export class BrowserPageFonts {
-  constructor(owner) { this.owner = owner; this.contexts = new Map(); this.byTarget = new Map(); this.serial = 0; }
+  constructor(owner) { this.owner = owner; this.contexts = new Map(); this.lossyByContext = new Map(); this.byTarget = new Map(); this.serial = 0; }
   async install(connection, sessionId) {
     await Promise.all([
       connection.send('Runtime.addBinding', { name: scriptFontsBinding }, sessionId),
       connection.send('Page.addScriptToEvaluateOnNewDocument', { source: `(${installScriptFontRecorder})(${JSON.stringify(scriptFontsBinding)})`, runImmediately: true }, sessionId),
     ]);
   }
+  mergedAdopted(target) {
+    const merged = new Map();
+    let bytes = 0;
+    for (const entry of this.lossyByContext.values()) {
+      if (entry.target !== target) continue;
+      for (const [dumped, clean] of entry.entries) {
+        if (!merged.has(dumped) && merged.size >= MAX_LOSSY_SHEETS) break;
+        const prev = merged.get(dumped);
+        const delta = prev === undefined ? dumped.length + clean.length : clean.length - prev.length;
+        if (bytes + delta > MAX_LOSSY_TOTAL_BYTES) continue;
+        merged.set(dumped, clean);
+        bytes = Math.max(0, bytes + delta);
+      }
+    }
+    return [...merged.entries()];
+  }
   observe(message) {
     const { method, params = {}, sessionId } = message ?? {};
     if (method === 'Runtime.executionContextCreated') {
       const context = params.context, target = this.owner.targetsBySession?.get(sessionId);
-      if (target && context?.auxData?.isDefault && context.auxData.frameId === target) this.contexts.set(`${sessionId}:${context.id}`, target);
+      if (target && context?.auxData?.isDefault) this.contexts.set(`${sessionId}:${context.id}`, { target, main: context.auxData.frameId === target });
     } else if (method === 'Runtime.executionContextDestroyed') this.dropContext(`${sessionId}:${params.executionContextId}`);
     else if (method === 'Runtime.executionContextsCleared') { for (const key of [...this.contexts.keys()]) if (key.startsWith(`${sessionId}:`)) this.dropContext(key); }
     else if (method === 'Runtime.bindingCalled' && params.name === scriptFontsBinding) {
-      const key = `${sessionId}:${params.executionContextId}`, target = this.contexts.get(key);
-      if (!target || typeof params.payload !== 'string' || params.payload.length > MAX_CSS) return;
+      const key = `${sessionId}:${params.executionContextId}`, ctx = this.contexts.get(key);
+      if (!ctx || typeof params.payload !== 'string' || params.payload.length > MAX_CSS) return;
       let payload; try { payload = JSON.parse(params.payload); } catch { return; }
       const faces = Array.isArray(payload) ? payload : Array.isArray(payload?.faces) ? payload.faces : null;
       const properties = Array.isArray(payload?.properties) ? payload.properties : [];
+      const lossy = validLossySheets(payload?.lossySheets);
+      if (lossy.length) this.lossyByContext.set(key, { target: ctx.target, entries: lossy });
+      else this.lossyByContext.delete(key);
+      const current = this.byTarget.get(ctx.target);
+      const adopted = this.mergedAdopted(ctx.target);
+      const adoptedKey = adopted.length ? JSON.stringify(adopted) : '';
+      if (!ctx.main) {
+        if ((current?.adoptedKey ?? '') !== adoptedKey) {
+          this.byTarget.set(ctx.target, { context: current?.context ?? null, serial: ++this.serial, css: current?.css ?? '', adopted, adoptedKey });
+        }
+        return;
+      }
       if (!faces) return;
-      const css = scriptFontsCss(faces, properties), current = this.byTarget.get(target);
-      if (current?.context !== key || current.css !== css) this.byTarget.set(target, { context: key, serial: ++this.serial, css });
+      const css = scriptFontsCss(faces, properties);
+      if (current?.context !== key || current.css !== css || (current.adoptedKey ?? '') !== adoptedKey) {
+        this.byTarget.set(ctx.target, { context: key, serial: ++this.serial, css, adopted, adoptedKey });
+      }
     }
   }
   dropContext(key) {
-    const target = this.contexts.get(key); this.contexts.delete(key);
-    if (target && this.byTarget.get(target)?.context === key) this.byTarget.set(target, { context: null, serial: ++this.serial, css: '' });
+    const ctx = this.contexts.get(key); this.contexts.delete(key);
+    const hadLossy = this.lossyByContext.delete(key);
+    if (!ctx) return;
+    const current = this.byTarget.get(ctx.target);
+    if (!current) return;
+    const mainDropped = current.context === key;
+    if (!mainDropped && !hadLossy) return;
+    const adopted = this.mergedAdopted(ctx.target);
+    const adoptedKey = adopted.length ? JSON.stringify(adopted) : '';
+    const css = mainDropped ? '' : current.css;
+    if (mainDropped || (current.adoptedKey ?? '') !== adoptedKey) {
+      this.byTarget.set(ctx.target, { context: mainDropped ? null : current.context, serial: ++this.serial, css, adopted, adoptedKey });
+    }
   }
-  dropTarget(target) { this.byTarget.delete(target); for (const [key, owner] of this.contexts) if (owner === target) this.contexts.delete(key); }
+  dropTarget(target) {
+    this.byTarget.delete(target);
+    for (const [key, ctx] of this.contexts) if (ctx.target === target) this.contexts.delete(key);
+    for (const [key, entry] of this.lossyByContext) if (entry.target === target) this.lossyByContext.delete(key);
+  }
   /** The target's current script-made faces as CSS and the serial of that state, or null when its page made none. */
   of(target) { return this.byTarget.get(target) ?? null; }
-  clear() { this.contexts.clear(); this.byTarget.clear(); }
+  clear() { this.contexts.clear(); this.lossyByContext.clear(); this.byTarget.clear(); }
 }
