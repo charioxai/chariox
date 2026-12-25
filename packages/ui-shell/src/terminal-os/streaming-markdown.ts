@@ -4,6 +4,14 @@
 // -, =, *, 1., >, #, a list item with no text yet ("- ", "- *"), or a fence or <svg being typed.
 const unfinished = /^(?=\s*\S)\s*(?:(?:[-*+>]|\d+[.)])\s+)*(?:[-=*_+]{1,3}|\d+[.)]?|>|#{1,6}|`{1,2}|~{1,2}|<(?:s(?:vg?)?)?)?\s*$/
 
+const fenceMarkerLine = /^\s*(?:(`{3,})|(~{3,}))/
+
+function isFenceMarkerLine(line: string): boolean {
+  const m = fenceMarkerLine.exec(line)
+  if (!m) return false
+  return m[1] ? !line.slice(m[0].length).includes("`") : true
+}
+
 /**
  * The text of a reply that is still streaming, made safe to render: the unfinished end never shows markdown syntax
  * and never takes a shape it will lose a moment later (a lone "-" making the line above a heading, a half link, an open code span).
@@ -17,13 +25,13 @@ export function settleStreamingMarkdown(text: string): string {
   while (start > 0 && /^\s*\|/.test(lines[start - 1]!)) start--
   const complete = end - start - (end === lines.length ? 1 : 0)
   if (end > start && complete < 2) lines.splice(start)
-  const fences = lines.filter(line => /^\s*(?:```|~~~)/.test(line)).length
+  const fences = lines.filter(isFenceMarkerLine).length
   // Inside an unclosed fence the code block already renders as code; a closing marker still being typed is not a code line,
   // and a fence that opens on the last line waits for its line to end, since its language may still be arriving.
   if (fences % 2 === 1) return (/^\s*(?:`{1,2}|~{1,2}|```.*|~~~.*)$/.test(lines.at(-1) ?? "") ? lines.slice(0, -1) : lines).join("\n")
   let last = lines.pop() ?? ""
   // A fence marker line opens or closes its block as it is.
-  if (/^\s*(?:```|~~~)/.test(last)) return [...lines, last].join("\n")
+  if (isFenceMarkerLine(last)) return [...lines, last].join("\n")
   // An image whose target is still arriving is held back whole: it becomes a picture, never its "!" and alt text.
   // A link whose target is still arriving shows as its text; a bracket not yet closed is held back.
   last = last.replace(/!\[[^\]\n]*\]\([^)\n]*$/, "").replace(/\[([^\]\n]*)\]\([^)\n]*$/, "$1").replace(/!?\[[^\]\n]*$/, "")
@@ -36,11 +44,22 @@ export function settleStreamingMarkdown(text: string): string {
   return [...lines, ...unfinished.test(last) ? [] : [last]].join("\n")
 }
 
-const fenceLine = /^\s{0,3}(`{3,}|~{3,})/
+const topFenceLine = /^\s{0,3}(`{3,}|~{3,})/
+const indentedFenceLine = /^\s*(`{3,}|~{3,})/
+const markerFenceLine = /^\s{0,3}(?:(?:[-*+>]|\d+[.)])\s+)+(`{3,}|~{3,})/
+const closingFenceLine = /^\s*(?:>\s*)*(`{3,}|~{3,})\s*$/
 const refDefLine = /^\s{0,3}\[[^\]]+\]:/m
 // Matches a list/quote start or an unfinished marker being typed char-by-char (e.g. "-", "*", "+", ">", "2", "2.").
 const listOrQuoteStart = /^\s{0,3}(?:[-*+>]|\d+[.)]?)(?:\s|$)/
 const alwaysContinueLine = /^(?:[ \t]+|\s*\||\s*[-=]+\s*$)/
+
+function validFenceOpening(line: string, match: RegExpExecArray): { readonly char: string; readonly len: number } | null {
+  const marker = match[1]!
+  const char = marker[0]!
+  // CommonMark §4.5: backtick fence info strings cannot contain backticks (e.g. "```foo``` inline code" is a paragraph).
+  if (char === "`" && line.slice(match[0].length).includes("`")) return null
+  return { char, len: marker.length }
+}
 
 /** True when `text` contains a Markdown link reference definition (`[id]: url`) that can affect earlier blocks. */
 export function hasMarkdownRefDef(text: string): boolean {
@@ -55,7 +74,7 @@ export function hasMarkdownRefDef(text: string): boolean {
 export function findStableMarkdownSplit(text: string): number {
   if (!text.includes("\n\n")) return 0
   const lines = text.split("\n")
-  let inFence: { char: string; len: number } | null = null
+  let inFence: { readonly char: string; readonly len: number; readonly inList: boolean } | null = null
   let inMath = false
   let inSvg = false
   let inListOrQuote = false
@@ -64,30 +83,40 @@ export function findStableMarkdownSplit(text: string): number {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!
     const nextOffset = offset + line.length + (i < lines.length - 1 ? 1 : 0)
+    const indented = /^[ \t]/.test(line)
     if (inFence) {
-      const m = fenceLine.exec(line)
-      if (m && m[1]![0] === inFence.char && m[1]!.length >= inFence.len && /^\s*$/.test(line.slice(m[0].length))) {
+      const m = inFence.inList ? closingFenceLine.exec(line) : topFenceLine.exec(line)
+      if (m && m[1]![0] === inFence.char && m[1]!.length >= inFence.len && (inFence.inList || /^\s*$/.test(line.slice(m[0].length)))) {
         inFence = null
       }
       offset = nextOffset
       continue
     }
-    const fm = fenceLine.exec(line)
-    if (fm) {
-      inFence = { char: fm[1]![0]!, len: fm[1]!.length }
-      inListOrQuote = false
+    const mfm = markerFenceLine.exec(line)
+    const markerFence = mfm ? validFenceOpening(line, mfm) : null
+    if (markerFence) {
+      inListOrQuote = true
+      inFence = { ...markerFence, inList: true }
       offset = nextOffset
       continue
     }
-    if (/^\s{0,3}\$\$\s*$/.test(line)) {
+    const fm = (inListOrQuote ? indentedFenceLine : topFenceLine).exec(line)
+    const fence = fm ? validFenceOpening(line, fm) : null
+    if (fence) {
+      if (!indented) inListOrQuote = false
+      inFence = { ...fence, inList: inListOrQuote }
+      offset = nextOffset
+      continue
+    }
+    if (/^\s*\$\$\s*$/.test(line) && (!indented || inListOrQuote)) {
       inMath = !inMath
-      inListOrQuote = false
+      if (!indented) inListOrQuote = false
       offset = nextOffset
       continue
     }
-    if (!inSvg && /^\s{0,3}<svg[\s>]/.test(line) && !/<\/svg>\s*$/.test(line)) {
+    if (!inSvg && /^\s*<svg[\s>]/.test(line) && (!indented || inListOrQuote) && !/<\/svg>\s*$/.test(line)) {
       inSvg = true
-      inListOrQuote = false
+      if (!indented) inListOrQuote = false
       offset = nextOffset
       continue
     }
@@ -105,7 +134,7 @@ export function findStableMarkdownSplit(text: string): number {
     } else if (line !== "") {
       if (listOrQuoteStart.test(line)) {
         inListOrQuote = true
-      } else if (!/^[ \t]/.test(line)) {
+      } else if (!indented) {
         inListOrQuote = false
       }
     }

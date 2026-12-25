@@ -9,7 +9,7 @@ import { createRoot } from "react-dom/client"
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 import { findStableMarkdownSplit, hasMarkdownRefDef } from "./streaming-markdown.js"
-import { PaneMarkdown, PaneStreamingContext } from "./pane-content.js"
+import { PaneMarkdown, PaneStreamingContext, parseMarkdownBlocksFull, renderMarkdownBlocksView } from "./pane-content.js"
 import { loadMarkdownLibrary } from "./markdown-library-chunk.js"
 
 test("Row 2476: findStableMarkdownSplit cuts only after safe blank-line boundaries outside fences, math, svg, lists, and tables", () => {
@@ -110,14 +110,15 @@ test("Row 2476: PaneMarkdown incrementally parses only the active tail while str
   assert.equal(streamingHtml, host.innerHTML, "incremental streaming output must match settled full parse")
 })
 
-test("Row 2476: incremental streaming matches full parse at every single character across lists, tables, code blocks, quotes, and deferred link definitions", async t => {
-  await loadMarkdownLibrary()
+test("Row 2476: incremental streaming matches unsplit full parse at every single character across lists, tables, code blocks, quotes, fences in lists, inline backticks, and deferred link definitions", async t => {
+  const lib = await loadMarkdownLibrary()
   const incHost = document.createElement("div")
   const fullHost = document.createElement("div")
   document.body.append(incHost, fullHost)
   const incRoot = createRoot(incHost)
+  const refRoot = createRoot(fullHost)
   t.after(async () => {
-    await act(async () => { incRoot.unmount() })
+    await act(async () => { incRoot.unmount(); refRoot.unmount() })
     incHost.remove()
     fullHost.remove()
   })
@@ -182,6 +183,56 @@ test("Row 2476: incremental streaming matches full parse at every single charact
         "[ref-2]: https://example.com/two",
       ].join("\n"),
     },
+    {
+      name: "list-with-indented-fence-and-marker-fence",
+      text: [
+        "Intro before numbered list.",
+        "",
+        "1. Run the command:",
+        "",
+        "   ```sh",
+        "   echo first",
+        "",
+        "   echo second",
+        "   ```",
+        "",
+        "1. Next auto-numbered item.",
+        "",
+        "10. Two-digit item with 4-space fence:",
+        "",
+        "    ```sh",
+        "    cat <<EOF",
+        "",
+        "EOF",
+        "    ```",
+        "",
+        "11. Following two-digit item.",
+        "",
+        "- ```sh",
+        "  echo marker-line",
+        "",
+        "  echo done",
+        "  ```",
+        "",
+        "- next bullet after marker fence",
+      ].join("\n"),
+    },
+    {
+      name: "inline-triple-backtick-before-bare-fence",
+      text: [
+        "Lead paragraph.",
+        "",
+        "```foo``` is inline code, not a fence.",
+        "",
+        "```",
+        "line one",
+        "",
+        "line two",
+        "```",
+        "",
+        "After real fence.",
+      ].join("\n"),
+    },
   ]
 
   for (const sample of samples) {
@@ -199,21 +250,19 @@ test("Row 2476: incremental streaming matches full parse at every single charact
           </PaneStreamingContext.Provider>,
         )
       })
-      // Fresh full-parse reference render (brand-new component instance => empty prefix cache => single-shot parse)
-      const refRoot = createRoot(fullHost)
+      // True unsplit single-shot streaming reference parse (bypasses findStableMarkdownSplit & prefix cache)
+      const fullBlocks = parseMarkdownBlocksFull(lib.paneMarkdown, slice, true)
       await act(async () => {
         refRoot.render(
           <PaneStreamingContext.Provider value={true}>
-            <PaneMarkdown text={slice} />
+            {renderMarkdownBlocksView(fullBlocks, true)}
           </PaneStreamingContext.Provider>,
         )
       })
-      const expected = fullHost.innerHTML
-      await act(async () => { refRoot.unmount() })
       assert.equal(
         incHost.innerHTML,
-        expected,
-        `${sample.name}: mismatch at char ${n}/${sample.text.length} (tail=${JSON.stringify(slice.slice(-24))})`,
+        fullHost.innerHTML,
+        `${sample.name}: mismatch at char ${n}/${sample.text.length} (tail=${JSON.stringify(slice.slice(-28))})`,
       )
     }
 

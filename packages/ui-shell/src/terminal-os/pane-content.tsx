@@ -87,6 +87,17 @@ function mergeImageSets(a: ReadonlySet<string>, b: ReadonlySet<string>): { reado
   return { set: merged, key: [...merged].join("\0") }
 }
 
+/** Pure full-document markdown block parser (used directly by non-streaming renders and streaming equivalence checks). */
+export function parseMarkdownBlocksFull(markdown: MarkdownIt, text: string, streaming: boolean): readonly MarkdownBlockProps[] {
+  return markdownBlocks(markdown, prepareMarkdownText(text, streaming))
+}
+
+export function renderMarkdownBlocksView(blocks: readonly MarkdownBlockProps[], streaming: boolean): ReactNode {
+  // A stopped answer's mark follows its last line of text; one that ends in code, a table or a quote takes it on a line of its own.
+  const endsInText = ["paragraph_open", "heading_open", "bullet_list_open", "ordered_list_open"].includes(blocks.at(-1)?.tokens[0]?.type ?? "paragraph_open")
+  return <div className={`ap-md${endsInText ? "" : " ap-ends-block"}`}>{blocks.map((block, index) => <MarkdownBlock key={index} streaming={streaming} writing={streaming && index === blocks.length - 1} {...block} />)}</div>
+}
+
 const ParsedMarkdown = memo(function ParsedMarkdown({ markdown, text }: { readonly markdown: MarkdownIt; readonly text: string }) {
   const streaming = useContext(PaneStreamingContext)
   const streamCacheRef = useRef<StreamingMarkdownCache | null>(null)
@@ -158,9 +169,7 @@ const ParsedMarkdown = memo(function ParsedMarkdown({ markdown, text }: { readon
     streamCacheRef.current = { markdown, prefix: "", prefixBlocks: [], prefixImages: EMPTY_IMAGES, hasRef }
     return markdownBlocks(markdown, prepareMarkdownText(text, true))
   }, [markdown, text, streaming])
-  // A stopped answer's mark follows its last line of text; one that ends in code, a table or a quote takes it on a line of its own.
-  const endsInText = ["paragraph_open", "heading_open", "bullet_list_open", "ordered_list_open"].includes(blocks.at(-1)?.tokens[0]?.type ?? "paragraph_open")
-  return <div className={`ap-md${endsInText ? "" : " ap-ends-block"}`}>{blocks.map((block, index) => <MarkdownBlock key={index} streaming={streaming} writing={streaming && index === blocks.length - 1} {...block} />)}</div>
+  return renderMarkdownBlocksView(blocks, streaming)
 })
 
 // An agent asked for an inline chart often writes the <svg> element itself rather than a ```svg fence; one starting a line
