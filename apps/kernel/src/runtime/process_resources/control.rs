@@ -45,6 +45,9 @@ pub(super) enum WatchCommand {
     },
     /// Admission changed one of its commands: apply it now.
     Apply,
+    /// Activity began on this workload (an agent turn or a terminal line):
+    /// leave idle backoff at once.
+    Wake,
     /// The owner took its result before its run's end was over: the watch
     /// takes the registered end further on its ticks
     /// (`ProcessDomain::finish_end_later`).

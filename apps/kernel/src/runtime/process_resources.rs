@@ -201,6 +201,8 @@ const KEPT_SAMPLE_MS: u64 = IDLE_MAX_INTERVAL.as_millis() as u64 + FRESH_SAMPLE_
 const IDLE_MAX_BACKOFF_SHIFT: u8 = 6;
 /// Per-process RSS change below which a tick counts as steady.
 const IDLE_RESIDENT_DELTA: u64 = MIB;
+/// Per-process CPU time change below which a tick counts as steady.
+const IDLE_CPU_DELTA_MS: u64 = 50;
 /// Per-command written-bytes change below which a tick counts as steady.
 const IDLE_WRITE_DELTA: u64 = 64 * 1024;
 
@@ -983,8 +985,9 @@ impl PreparedDomain {
         // Per command: process-table time, resident and written bytes, and
         // their growth per second.
         let mut previous = std::collections::BTreeMap::<u32, Rates>::new();
-        // Resident bytes of each process at the last sample, and when.
+        // Resident bytes and CPU time of each process at the last sample, and when.
         let mut last_resident = (0u64, std::collections::BTreeMap::<u32, u64>::new());
+        let mut last_cpu = std::collections::BTreeMap::<u32, u64>::new();
         let mut write_growth_cache =
             std::collections::BTreeMap::<u32, disk_use::WriteGrowth>::new();
         // Per command: its written bytes over the last two seconds.
@@ -1146,6 +1149,8 @@ impl PreparedDomain {
                     && samples.iter().all(|sample| {
                         last_resident.1.get(&sample.pid).is_some_and(|before| {
                             sample.resident_set_bytes.abs_diff(*before) < IDLE_RESIDENT_DELTA
+                        }) && last_cpu.get(&sample.pid).is_some_and(|before| {
+                            sample.cpu_millis.saturating_sub(*before) < IDLE_CPU_DELTA_MS
                         })
                     });
                 let commands_quiet = !commands.is_empty()
@@ -1168,6 +1173,10 @@ impl PreparedDomain {
                 if sampled_at.saturating_sub(last_resident.0) >= RATE_MIN_MS
                     || last_resident.0 == 0
                 {
+                    last_cpu = samples
+                        .iter()
+                        .map(|sample| (sample.pid, sample.cpu_millis))
+                        .collect();
                     last_resident = (
                         sampled_at,
                         samples
@@ -1221,15 +1230,24 @@ impl PreparedDomain {
                             drop(admission::release_unprotected(std::slice::from_ref(&watched), protection.memory, true, protection.disk));
                             admit(&tree, &watched);
                         }
-                        let holds_idle = {
-                            let observation = watched.lock().unwrap_or_else(|e| e.into_inner());
-                            observation.frozen.is_empty()
+                        let (holds_idle, work_active) = {
+                            let mut observation = watched.lock().unwrap_or_else(|e| e.into_inner());
+                            let holds_idle = observation.frozen.is_empty()
                                 && observation
                                     .admission
                                     .values()
-                                    .all(|entry| entry.wait.is_none())
+                                    .all(|entry| entry.wait.is_none());
+                            let work_active = observation.active
+                                || observation
+                                    .submissions
+                                    .line_active(std::time::Instant::now());
+                            (holds_idle, work_active)
                         };
-                        if tick_steady && holds_idle && !self.pool.is_busy_for_idle_backoff() {
+                        if tick_steady
+                            && holds_idle
+                            && !work_active
+                            && !self.pool.is_busy_for_idle_backoff()
+                        {
                             quiet_ticks = quiet_ticks
                                 .saturating_add(1)
                                 .min(IDLE_BACKOFF_TICKS + IDLE_MAX_BACKOFF_SHIFT);
@@ -1291,7 +1309,8 @@ impl PreparedDomain {
                 // Keep the normal sampling cadence when handling control
                 // commands (e.g. Apply resuming a paused command) so a
                 // millisecond-later sample cannot spike measured_growth.
-                let mut next_sample = std::time::Instant::now() + tick_interval;
+                let sample_done = std::time::Instant::now();
+                let mut next_sample = sample_done + tick_interval;
                 loop {
                     let remaining =
                         next_sample.saturating_duration_since(std::time::Instant::now());
@@ -1476,6 +1495,10 @@ impl PreparedDomain {
                         let protection = self.pool.protection();
                         drop(admission::release_unprotected(std::slice::from_ref(&watched), protection.memory, true, protection.disk));
                         admit(&tree, &watched);
+                    }
+                    Ok(WatchCommand::Wake) => {
+                        quiet_ticks = 0;
+                        next_sample = next_sample.min(sample_done + INTERVAL);
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => break,
                     _ => {
@@ -1853,6 +1876,9 @@ struct Observation {
     /// Whether each command may wait for room follows who submitted the line
     /// that started it: a person's own terminal command never does.
     submissions: submissions::Submissions,
+    /// Whether an agent turn is currently running on this workload, keeping
+    /// the watch at full cadence instead of backing off.
+    active: bool,
     control: Option<mpsc::Sender<WatchCommand>>,
     outside_ended: bool,
     samples: Vec<ProcessSample>,
@@ -2614,6 +2640,23 @@ pub(crate) fn bind_terminal_for_key(key: &str, reports_lines: bool) {
     with_submissions_for_key(key, |lines| lines.for_terminal(reports_lines));
 }
 
+/// Tells the workload bound to `key` whether an agent turn is currently
+/// running: active turns wake a backed-off watch at once and keep full cadence
+/// until the turn ends.
+pub(crate) fn set_activity_for_key(key: &str, active: bool) {
+    let Some(state) = observation_for_key(key) else {
+        return;
+    };
+    let control = {
+        let mut observation = state.lock().unwrap_or_else(|e| e.into_inner());
+        observation.active = active;
+        active.then(|| observation.control.clone()).flatten()
+    };
+    if let Some(control) = control {
+        let _ = control.send(WatchCommand::Wake);
+    }
+}
+
 /// An Enter was accepted at the prompt of the terminal bound to `key`: the
 /// command its line starts may wait for room unless a person submitted it.
 pub(crate) fn submit_line_for_key(key: &str, holdable: bool) {
@@ -2629,16 +2672,33 @@ pub(crate) fn submit_line_for_key(key: &str, holdable: bool) {
     };
     // Read outside the lock: the sampler waits for it.
     let alive = root.map(sampling::live_groups).unwrap_or_default();
-    state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .submissions
-        .submit(holdable, std::time::Instant::now(), &alive);
+    let control = {
+        let mut observation = state.lock().unwrap_or_else(|e| e.into_inner());
+        observation
+            .submissions
+            .submit(holdable, std::time::Instant::now(), &alive);
+        observation.control.clone()
+    };
+    if let Some(control) = control {
+        let _ = control.send(WatchCommand::Wake);
+    }
 }
 
 /// The shell of the terminal bound to `key` started the next accepted line.
 pub(crate) fn line_started_for_key(key: &str) {
-    with_submissions_for_key(key, |lines| lines.line_started(std::time::Instant::now()));
+    let Some(state) = observation_for_key(key) else {
+        return;
+    };
+    let control = {
+        let mut observation = state.lock().unwrap_or_else(|e| e.into_inner());
+        observation
+            .submissions
+            .line_started(std::time::Instant::now());
+        observation.control.clone()
+    };
+    if let Some(control) = control {
+        let _ = control.send(WatchCommand::Wake);
+    }
 }
 
 /// The shell is back at its prompt; `jobs` are the process groups of its job
