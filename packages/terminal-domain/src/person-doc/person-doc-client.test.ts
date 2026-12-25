@@ -221,3 +221,87 @@ test("B3 a person's own theme keeps its token values in the record: `tokens` is 
   assert.ok(cleaned && !("api_key" in cleaned.themes) && !("count" in cleaned.themes), "non-record entries on themes are dropped")
   assert.deepEqual(cleaned.themes.harbour?.tokens.global, { accent: "#2f7d78" }, "valid theme records remain")
 })
+
+test("row 2368: SyncPersonDoc stops retrying on device_locked and resumes when unlock is announced (including unlock overtaking an in-flight refusal)", async () => {
+  const time = manualTime()
+  const kernelId = id("phone")
+  let calls = 0
+  let locked = true
+  let pendingRefuse: (() => void) | null = null
+  const unlockListeners = new Set<() => void>()
+  const reports: string[] = []
+  const kernels = {
+    ready: () => new Map([[kernelId, 1100]]),
+    onChange: () => () => {},
+    watch: () => () => {},
+    onUnlock: (_k: ReturnType<typeof id>, listener: () => void) => {
+      unlockListeners.add(listener)
+      return () => { unlockListeners.delete(listener) }
+    },
+    send: async () => {
+      calls += 1
+      if (locked) {
+        const err = new Error("screen locked") as Error & { code?: string }
+        err.code = "device_locked"
+        throw err
+      }
+      if (pendingRefuse) {
+        await new Promise<void>(resolve => { const release = pendingRefuse!; pendingRefuse = () => { release(); resolve() } })
+        const err = new Error("stale screen locked") as Error & { code?: string }
+        err.code = "device_locked"
+        throw err
+      }
+      return { PersonDocSynced: { sequence: 1, entries: [], missing: [] } }
+    },
+  }
+  const data = createDataStore({ principal: "person-1", persistence: null })
+  const client = startPersonDocClient({
+    data,
+    resource: personDocResource,
+    persistence: memoryPersonDocPersistence(),
+    assets: memoryPersonAssetStore(),
+    objectUrls: noUrls,
+    kernels,
+    replica: nextReplica,
+    now: time.now,
+    schedule: time.schedule,
+    report: msg => reports.push(msg),
+  })
+  await flushPromises()
+  assert.equal(calls, 1, "initial SyncPersonDoc tried once on connect")
+  // Advance 65 seconds while locked: must NOT retry on device_locked!
+  time.advance(65_000)
+  await flushPromises()
+  assert.equal(calls, 1, "no SyncPersonDoc retries fire while device_locked")
+  assert.equal(reports.length, 0, "device_locked refusal is quiet while locked")
+
+  // Local edit while locked must not fire a request either
+  await client.set([{ path: "appearance.active", value: "nord" }])
+  time.advance(5_000)
+  await flushPromises()
+  assert.equal(calls, 1, "local edit defers SyncPersonDoc while locked")
+
+  // Unlock resumes sync immediately (and then sends the edited entry)
+  locked = false
+  for (const listener of unlockListeners) listener()
+  await flushPromises()
+  time.advance(1_000)
+  await flushPromises()
+  assert.ok(calls >= 2, "unlock resumes SyncPersonDoc")
+
+  // Unlock overtaking an in-flight stale device_locked refusal still triggers a fresh sync
+  const beforeRace = calls
+  let releaseStale = () => {}
+  pendingRefuse = () => { releaseStale() }
+  await client.set([{ path: "appearance.active", value: "dracula" }])
+  time.advance(500)
+  await flushPromises()
+  assert.equal(calls, beforeRace + 1, "in-flight request started")
+  for (const listener of unlockListeners) listener()
+  const finish = pendingRefuse
+  pendingRefuse = null
+  finish()
+  await flushPromises()
+  assert.equal(calls, beforeRace + 2, "unlock arriving while device_locked refusal is in flight immediately retries once settled")
+  client.close()
+})

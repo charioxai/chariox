@@ -10,7 +10,7 @@
 // Failures are background ones (UI rule 1): the copy keeps what it has, the sync is tried again later, and the reason is logged.
 import { PERSON_DOC_NOT_OWNER, readPersonDocResource, readPersonDocSynced, syncPersonDocRequest, type PersonDocPreview, type PersonDocSynced } from "@chariox/kernel-client/person-doc"
 
-import type { KernelId, KernelRequest } from "../platform/kernel-link.js"
+import { withheldByDeviceLock, type KernelId, type KernelRequest } from "../platform/kernel-link.js"
 import { startPersonAssetCarrier, type CarriedFiles } from "./person-asset-carrier.js"
 import type { PersonDocOutgoing } from "./person-doc-copy.js"
 import { supportsPersonDoc } from "./person-doc-protocol.js"
@@ -23,6 +23,8 @@ export interface PersonDocKernels {
   send(kernel: KernelId, request: KernelRequest): Promise<unknown>
   /** Follows the kernel's `person_doc` resource; `moved` gets its data at once and after every change. */
   watch(kernel: KernelId, moved: (data: unknown) => void): () => void
+  /** Called when the kernel unlocks or misses events so a sync paused by `device_locked` can resume. */
+  onUnlock?(kernel: KernelId, listener: () => void): () => void
 }
 
 /** The client's copy as the carrier changes it. Both return null when nobody is signed in. */
@@ -46,10 +48,13 @@ const retryDelaysMs = [1_000, 2_000, 5_000, 10_000, 30_000]
 
 interface KernelState {
   stopWatch: () => void
+  stopUnlock: () => void
   /** The kernel's sequence this page last synced up to; a resource change to it needs no sync. */
   after: number | null
   running: boolean
   again: boolean
+  /** True while this kernel withholds `SyncPersonDoc` behind a screen lock; cleared when unlock is announced. */
+  locked: boolean
   /** A sequence the kernel's resource reported while a sync was running; another sync follows when it is not the one that sync reached. */
   heard: number | null
   failures: number
@@ -109,6 +114,7 @@ export function startPersonDocCarrier(options: {
       owned.add(kernel)
       if (firstContact && outgoing.entries.length > 0) state.again = true
       state.failures = 0
+      state.locked = false
       state.after = synced.sequence
       kernelReset = result?.kernelReset === true
       if (kernelReset) report(`kernel ${kernel} lost its copy of the person document; it gets this one again`)
@@ -117,13 +123,19 @@ export function startPersonDocCarrier(options: {
       if (result?.received) for (const other of linked.keys()) if (other !== kernel) void sync(other)
     } catch (error) {
       if ((error as { readonly code?: unknown } | null)?.code === PERSON_DOC_NOT_OWNER) { notOwner(kernel); return }
+      if (withheldByDeviceLock(error)) {
+        // The kernel withholds person_doc sync while its screen is locked; unlock announces missed events and resumes it.
+        state.failures = 0
+        if (!state.again) state.locked = true
+        return
+      }
       report(`the person document was not synced with kernel ${kernel}`, error)
       if (linked.get(kernel) === state) state.cancelRetry = schedule(() => { state.cancelRetry = null; void sync(kernel) }, retryDelaysMs[Math.min(state.failures++, retryDelaysMs.length - 1)]!)
     } finally {
       state.running = false
       const missed = state.heard !== null && state.heard !== state.after
       state.heard = null
-      if (linked.get(kernel) === state && (state.again || kernelReset || missed)) { state.again = false; void sync(kernel) }
+      if (linked.get(kernel) === state && !state.locked && (state.again || kernelReset || missed)) { state.again = false; void sync(kernel) }
     }
   }
 
@@ -134,6 +146,7 @@ export function startPersonDocCarrier(options: {
     assets.dropped(kernel)
     state.cancelRetry?.()
     state.stopWatch()
+    state.stopUnlock()
     options.onPreview?.(kernel, null)
   }
 
@@ -143,10 +156,16 @@ export function startPersonDocCarrier(options: {
     for (const kernel of [...linked.keys()]) if (!ready.has(kernel)) drop(kernel)
     for (const [kernel, protocol] of ready) {
       if (linked.has(kernel) || refused.has(kernel) || !supportsPersonDoc(protocol)) continue
-      const state: KernelState = { stopWatch: () => {}, after: null, running: false, again: false, heard: null, failures: 0, cancelRetry: null }
+      const state: KernelState = { stopWatch: () => {}, stopUnlock: () => {}, after: null, running: false, again: false, locked: false, heard: null, failures: 0, cancelRetry: null }
       linked.set(kernel, state)
       // On connect; then each time the kernel's copy moves past what this page synced.
       void sync(kernel)
+      state.stopUnlock = kernels.onUnlock?.(kernel, () => {
+        if (linked.get(kernel) !== state) return
+        state.locked = false
+        if (state.running) state.again = true
+        else void sync(kernel)
+      }) ?? (() => {})
       state.stopWatch = kernels.watch(kernel, data => {
         let sequence: number
         try {
@@ -166,7 +185,10 @@ export function startPersonDocCarrier(options: {
   return {
     edited() {
       cancelEdit?.()
-      cancelEdit = schedule(() => { cancelEdit = null; for (const kernel of linked.keys()) void sync(kernel) }, editPauseMs)
+      cancelEdit = schedule(() => {
+        cancelEdit = null
+        for (const [kernel, state] of linked) if (!state.locked) void sync(kernel)
+      }, editPauseMs)
     },
     assetBytes: sha256 => assets.bytes(sha256),
     close() {
