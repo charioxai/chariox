@@ -220,12 +220,13 @@ impl KernelRuntimeState {
         let changed = {
             let mut store = self.owned.session_store.write();
             store
-                .update_agent_trigger(
+                .update_agent_trigger_and_visitor_access(
                     &request.session_id,
                     &request.trigger_id,
                     request.busy_policy,
                     request.prompt,
                     request.enabled,
+                    request.visitor_access.as_ref(),
                 )
                 .and_then(|updated| match request.open_to_everybody {
                     Some(open) => store.open_agent_trigger_to_everybody(
@@ -251,6 +252,13 @@ impl KernelRuntimeState {
         let session = self
             .owned
             .persist_agent_trigger_session(&request.session_id, "agent_trigger_updated")?;
+        if request.visitor_access.is_some() {
+            self.keep_visitors_agents_to_the_owners_choice(
+                &request.session_id,
+                &request.trigger_id,
+            )
+            .await?;
+        }
         Ok(crate::local::LocalDaemonResponse::AgentTriggerUpdated { trigger, session })
     }
 
@@ -3686,6 +3694,7 @@ pub(super) mod tests {
                             prompt: None,
                             enabled: Some(enabled),
                             open_to_everybody: None,
+                            visitor_access: None,
                         },
                         owner.owner_user_id(),
                     )
@@ -3732,6 +3741,7 @@ pub(super) mod tests {
                         prompt: None,
                         enabled: None,
                         open_to_everybody: None,
+                        visitor_access: None,
                     },
                     owner.owner_user_id(),
                 )
@@ -3756,6 +3766,7 @@ pub(super) mod tests {
                             prompt: None,
                             enabled: Some(enabled),
                             open_to_everybody: None,
+                            visitor_access: None,
                         },
                         owner.owner_user_id(),
                     )

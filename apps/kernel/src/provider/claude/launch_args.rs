@@ -43,7 +43,12 @@ pub(super) fn claude_launch_args(
                     message: "a visitor's launch has no folder of its own".to_string(),
                 })?;
         args = claude_args_without_execution_config(&args);
-        args.extend(crate::provider::visitor_place::claude_args(shared, files));
+        args.extend(crate::provider::visitor_place::claude_args(
+            shared,
+            files,
+            crate::provider::visitor_place::started_with(&request.provider_config_overrides)
+                .change_files,
+        ));
     } else if request_uses_metaagent_tools_only(request) {
         args.extend(["--tools".to_string(), String::new()]);
     } else if overrides_mark_sub_agent(&request.provider_config_overrides) {

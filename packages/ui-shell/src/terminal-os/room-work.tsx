@@ -8,7 +8,7 @@ import { reportUiError } from "./ui-error.js"
 import { useActionFailureNotice } from "./data/data-context.js"
 import { formatRollbackReason, useAction } from "./data/use-action.js"
 import { MachineContributionsContext } from "./machine-contributions.js"
-import { formatSentAt, type AgentRef, type Navigator, type RoomBanner, type RoomSudoWindow } from "@chariox/terminal-domain"
+import { formatSentAt, machineOpensAddresses, type AgentRef, type Navigator, type RoomBanner, type RoomSudoWindow, type VisitorPermission } from "@chariox/terminal-domain"
 import { useSessionProcessActions } from "./data/use-remote-jobs.js"
 import { useAgentTriggers } from "./data/use-agent-triggers.js"
 
@@ -16,7 +16,7 @@ import type { PasskeyPopupEntry } from "@chariox/terminal-domain"
 import { ActionControl } from "./action-control.js"
 import { PhoneLocalButton } from "./phone-local-button.js"
 import { Icon } from "./icon.js"
-import { NoticeRow } from "./lazy-surfaces.js"
+import { AddressVisitors, AddressVisitorsMenu, NoticeRow } from "./lazy-surfaces.js"
 import { useAgentNotices } from "./data/person-notices.js"
 import { InteractionStripes, type InteractionActions } from "./interaction-stripes.js"
 import { cancelPhoneField } from "./phone-sheet.js"
@@ -46,6 +46,7 @@ function kindAndDetail(label: string): { readonly kind: string; readonly detail:
 export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, agent, name, banners, requests = null, hasWorkChoice = false, usageLimit = null, sudoWindows = [], passkeys = [], interactionActions, subAgents, revokeSudo, readOnly = false, canControlGoal = false }: { /** A pane the person only reads: its rows show, and none of them can be edited, sent, stopped or revoked. */ readonly readOnly?: boolean; /** Only the Room's owner controls a goal; collaborators read its state and reason without action buttons. */ readonly canControlGoal?: boolean; /** The request stripes of this agent: every question or permission the pane waits on. */ readonly requests?: ReactNode; /** Whether `requests` renders a `.work-choice` action row so the stack can drop CSS `:has(.work-choice)`. */ readonly hasWorkChoice?: boolean; /** The stripe of a usage limit that stopped the agent. */ readonly usageLimit?: ReactNode; readonly deskActive?: boolean; readonly revokeSudo?: (id: string) => Promise<void>; readonly navigator: Navigator; readonly agent: AgentRef; readonly name: string; readonly banners: readonly RoomBanner[]; readonly sudoWindows?: readonly RoomSudoWindow[]; readonly passkeys?: readonly PasskeyPopupEntry[]; readonly interactionActions?: InteractionActions; /** The room agent's sub-agents and what a click on one does; the stripe shows only in the panel of the tree's root agent. */ readonly subAgents?: { readonly tree: AgentTree; readonly open: (agentId: string) => void } }) {
   const phone = useCompact()
   const [inspecting, inspect] = useState<string | null>(null)
+  const [visitorsOf, setVisitorsOf] = useState<{ readonly triggerId: string; readonly anchor: HTMLElement } | null>(null)
   const notices = useAgentNotices(agent.kernelId, agent.sessionId, agent.agentId)
   const [editing, setEditing] = useState<RoomBanner | null>(null)
   const [editingGoal, setEditingGoal] = useState<RoomBanner | null>(null)
@@ -54,7 +55,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
   const triggers = useAgentTriggers(navigator, agent, banners)
   const machines = useContext(MachineContributionsContext)
   const openMachinesRow = useContext(OpenMachinesRowContext)
-  useEffect(() => { if (!deskActive) { setEditing(null); setEditingGoal(null) } }, [deskActive])
+  useEffect(() => { if (!deskActive) { setEditing(null); setEditingGoal(null); setVisitorsOf(null) } }, [deskActive])
   const stack = useRef<HTMLElement | null>(null)
   // A prompt still on its way to the kernel's queue is a queue row already (`queue:` id): the same element, without the controls the kernel's id gives it.
   const inQueue = (banner: RoomBanner) => banner.queuedPromptId !== undefined || banner.id.startsWith("queue:")
@@ -98,6 +99,9 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
   useEffect(() => {
     if (!selected) { inspect(null); if (phone) { setEditing(null); setEditingGoal(null) } }
   }, [phone, selected])
+  const address = !phone && !readOnly && visitorsOf ? current.find(banner => banner.triggerId === visitorsOf.triggerId && banner.visitorAccess) : undefined
+  useEffect(() => { if (visitorsOf && !address) setVisitorsOf(null) }, [visitorsOf, address])
+  const visitors = (banner: RoomBanner) => ({ agent, ask: (request: Record<string, unknown>) => navigator.requestKernel(agent.kernelId, request), access: banner.visitorAccess!, allow: (permission: VisitorPermission, on: boolean) => { void triggers.allow(banner.triggerId!, permission, on) }, publicAddress: machineOpensAddresses(navigator.kernels?.get().byId[agent.kernelId]) ? banner.publicAddress : undefined, openToEverybody: (open: boolean) => { void triggers.openToEverybody(banner.triggerId!, open) } })
   const isUnfinishedGoal = (goal: RoomBanner["goal"]) => goal !== undefined && goal.state !== "completed" && goal.state !== "cancelled"
   const workActions = (banner: RoomBanner) => {
     const queued = banner.queuedPromptId
@@ -118,6 +122,7 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
           {!readOnly && queued && banner.canCancel !== false ? <ActionControl action="agent.queue"><button type="button" className="work-icon-action work-delete" data-action="cancel-queued-prompt" aria-label={`Remove ${banner.label} from the queue`} data-tooltip="Remove from queue" onClick={() => { void run(() => navigator.prompts.cancelQueued(agent, queued)) }}><Icon name="close" /></button></ActionControl> : null}
           {banner.counts ? <span className="work-countdown">{banner.counts}</span> : null}
           {banner.triggerId ? <span className="work-state" data-trigger-state>{banner.triggerEnabled ? "On" : "Off"}</span> : null}
+          {!readOnly && !phone && banner.visitorAccess ? <ActionControl action="agent.trigger"><button type="button" className="button-ghost button-compact" data-action="address-visitors" aria-haspopup="dialog" aria-expanded={address?.id === banner.id} aria-label={`Visitors of ${banner.text}`} onClick={event => { const anchor = event.currentTarget; setVisitorsOf(open => open?.triggerId === banner.triggerId ? null : { triggerId: banner.triggerId!, anchor }) }}>Visitors</button></ActionControl> : null}
           {!readOnly && banner.triggerId ? <><ActionControl action="agent.trigger"><button type="button" className="button-ghost button-compact" data-action="toggle-trigger" aria-label={`${banner.triggerEnabled ? "Turn off" : "Turn on"} ${banner.label} ${banner.text}`} onClick={() => { void triggers.toggle(banner.triggerId!, !banner.triggerEnabled) }}>{banner.triggerEnabled ? "Turn off" : "Turn on"}</button></ActionControl><ActionControl action="agent.trigger"><button type="button" className="work-icon-action work-delete" data-action="delete-trigger" aria-label={`Delete ${banner.label} ${banner.text}`} onClick={() => { void triggers.remove(banner.triggerId!) }}><Icon name="trash" /></button></ActionControl></> : null}
           {banner.processId && banner.waitingSinceMs !== undefined && openMachinesRow && now - banner.waitingSinceMs >= LONG_WAIT_MS ? <><span className="work-countdown">{Math.floor((now - banner.waitingSinceMs) / 60000)} min</span><ActionControl action="room.job"><button type="button" className="work-icon-action" data-action="open-machines-row" aria-label={`Waiting ${Math.floor((now - banner.waitingSinceMs) / 60000)} min: show in Machines`} title="Show in Machines" onClick={() => openMachinesRow(banner.processId!)}><Icon name="desktop" /></button></ActionControl></> : null}
           {!readOnly && banner.processId && banner.remoteAvailable && processes.available ? <ActionControl action="room.job"><button type="button" className="work-icon-action" data-action="run-queued-job-remotely" aria-label={`Run on a VM now: ${banner.text}`} title="Run it on a VM" disabled={processes.remote.busy} onClick={() => { void processes.remote.run(banner.processId!) }}><Icon name="cloud" /></button></ActionControl> : null}
@@ -183,8 +188,10 @@ export const RoomWork = memo(function RoomWork({ deskActive = true, navigator, a
             : selected.need && selected.need !== selected.text ? <p>{selected.need}</p> : null}
           {selected.queuedPromptId && !readOnly && <ActionControl action="agent.queue"><button type="button" className="work-icon-action" data-action="edit-queued-prompt" onClick={() => setEditing(selected)}>Edit</button></ActionControl>}
           {workActions(selected)}
+          {phone && !readOnly && selected.visitorAccess ? <AddressVisitors {...visitors(selected)} /> : null}
         </div>
       </Overlay>}
+      {address && visitorsOf ? <AddressVisitorsMenu {...visitors(address)} anchor={visitorsOf.anchor} address={address.text} close={() => setVisitorsOf(null)} /> : null}
       {deskActive && editing?.queuedPromptId && (!phone || selected?.id === editing.id) ? <QueuedPromptEditor banner={editing} queuedId={editing.queuedPromptId} onSave={prompt => run(() => navigator.prompts.updateQueued(agent, editing.queuedPromptId!, prompt))} onDelete={() => run(() => navigator.prompts.cancelQueued(agent, editing.queuedPromptId!))} onClose={() => setEditing(null)} /> : null}
       {deskActive && editingGoal?.goal && (!phone || selected?.id === editingGoal.id) ? <GoalObjectiveEditor banner={editingGoal} goalId={editingGoal.goal.id} busy={goalAction.busy} onSave={async objective => { await goalAction.run("edit", () => navigator.prompts.editGoal(agent, editingGoal.goal!, objective)) }} onClose={() => setEditingGoal(null)} /> : null}
     </>

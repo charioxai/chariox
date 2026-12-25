@@ -390,6 +390,7 @@ async fn only_a_person_at_their_own_client_opens_an_address() {
                 prompt: None,
                 enabled: None,
                 open_to_everybody: Some(open),
+                visitor_access: None,
             });
         let command = KernelCommand::from_local_request_with_caller(
             uuid::Uuid::new_v4().to_string(),

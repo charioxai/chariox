@@ -180,6 +180,7 @@ fn only_the_pages_own_requests_for_its_own_address_are_taken() {
         prompt: None,
         enabled: None,
         open_to_everybody: Some(true),
+        visitor_access: None,
     });
     let mut refused = vec![
         ("a program's request", with(|r| r.visitor = None)),
@@ -551,6 +552,7 @@ async fn only_an_http_trigger_opens_and_a_refused_change_changes_nothing() {
                 prompt: prompt.map(str::to_string),
                 enabled: None,
                 open_to_everybody: open,
+                visitor_access: None,
             },
             "local",
         )

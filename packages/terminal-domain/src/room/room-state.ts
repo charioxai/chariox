@@ -5,6 +5,7 @@ export type { RoomBrowserBinding, RoomBrowserRegion } from "@chariox/kernel-tran
 import { runtimeCardClass } from "@chariox/kernel-client/runtime-card-types"
 import { readTurnOutcome, turnOutcomeFailed, type TurnOutcome } from "./turn-outcome.js"
 import { agentStatusState, type AgentStatus } from "../agent-status.js"
+import { readPublicAddress, readVisitorPermissions, type PublicAddress, type VisitorPermissions } from "../requests/agent-trigger-requests.js"
 import { parseVaultUnlockDuration, type VaultUnlockDuration } from "../vault/unlock-duration.js"
 import { isPaymentCardInteraction, readPaymentApproval, type PaymentApproval } from "../vault/payment-approval.js"
 import { isAppConfirmationInteraction, readAppConfirmation, type AppConfirmation } from "./app-confirmation.js"
@@ -36,6 +37,10 @@ export interface RoomBanner {
   /** Set on an agent trigger: the id the kernel turns it off, on and deletes it by. */
   readonly triggerId?: string
   readonly triggerEnabled?: boolean
+  /** Set on an HTTP trigger of a machine that lets the owner choose: what its visitors' agents may use. */
+  readonly visitorAccess?: VisitorPermissions
+  /** Beside `visitorAccess`: the address anybody can open. `changing` while the machine has not confirmed the switch. */
+  readonly publicAddress?: PublicAddress & { readonly changing?: boolean }
   readonly notificationOffline?: boolean
   /** A trigger's firings so far, and "Done" once a schedule fired its max runs. */
   readonly counts?: string
@@ -468,7 +473,8 @@ function agentBanners(session: Record<string, unknown>, agent: Record<string, un
     const fired = Number(trigger.fired) || 0, skipped = Number(trigger.coalesced) || 0
     const done = typeof source.max_runs === "number" && fired >= source.max_runs
     const counts = done ? "Done" : `${fired} fired${skipped ? ` · ${skipped} skipped` : ""}`
-    if (source.kind === "http") banners.push({ ...row, label: "HTTP", text: `${(Array.isArray(source.methods) ? source.methods.map(text) : []).join(" and ")} ${text(source.route)}`, counts })
+    const visitorAccess = readVisitorPermissions(source.visitor_access)
+    if (source.kind === "http") banners.push({ ...row, label: "HTTP", text: `${(Array.isArray(source.methods) ? source.methods.map(text) : []).join(" and ")} ${text(source.route)}`, counts, ...(visitorAccess ? { visitorAccess, publicAddress: readPublicAddress(trigger) } : {}) })
 
   }
   // The kernel projects task executions in creation order. A new task replaces
