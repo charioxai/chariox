@@ -8,7 +8,7 @@ import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState, type FormEvent } from "react"
 import { kernelTalksWhileLocked, type ClientStorage, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { kioskWindow } from "./kiosk-links.js"
-import { talkWhileLockedRisk, talkWhileLockedUse } from "./talk-while-locked.js"
+import { talkWhileLockedUse } from "./talk-while-locked.js"
 import { ChoiceRow } from "./choice-row.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
@@ -268,7 +268,7 @@ export const LockSettingsPage = memo(function LockSettingsPage({
           change={value => { void handleTalkChange(value) }}
         />
         <p className="settings-note" data-lock-talk-note>
-          {talkWhileLockedUse} {talkWhileLockedRisk}
+          {talkWhileLockedUse}
         </p>
       </> : null}
 
