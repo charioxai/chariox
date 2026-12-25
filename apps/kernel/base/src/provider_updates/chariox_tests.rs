@@ -542,7 +542,7 @@ fn row_2317_a_staging_machine_updates_to_the_next_staging_release() {
     let (old, new) = ("0.1.0-staging.16", "0.1.1-staging.1");
     let (root, exe, _) = create_setup_install(&parent, "local", old, platform, &key, &pub_hex);
     let (setup, installed) = detect_setup_install_for_platform(&exe, platform).unwrap();
-    assert_eq!(installed, old);
+    assert_eq!(installed.as_deref(), Some(old));
     let server = BinaryHttpServer::start();
     let bundle = build_signed_bundle(
         new,
@@ -556,7 +556,7 @@ fn row_2317_a_staging_machine_updates_to_the_next_staging_release() {
     let feed_url = format!("{}/latest.json", server.base);
 
     let latest = latest_release(&feed_url, &setup).unwrap();
-    assert!(crate::provider_updates::newer(&latest, &installed));
+    assert!(crate::provider_updates::newer(&latest, old));
     stage_and_activate(&feed_url, &setup, &latest).unwrap();
     assert_eq!(
         fs::read_link(root.join("current")).unwrap(),
