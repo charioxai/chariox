@@ -312,18 +312,17 @@ fn classify_failure(error: &AppEventDeliveryError) -> Option<AppEventClassificat
         ) => Some(Failed),
         // The target's publication was disabled, or its workflow, endpoint or
         // queue no longer exists: nothing the App or a retry can fix.
-        AppEventDeliveryError::Target(
+        AppEventDeliveryError::Target(target) => match target.as_ref() {
             AppAutomationError::InvalidTarget
             | AppAutomationError::Storage(
                 DaemonError::WorkflowNotFound { .. }
                 | DaemonError::WorkflowEndpointNotFound { .. }
                 | DaemonError::WorkflowPublicationNotFound { .. }
                 | DaemonError::InvalidWorkflowGraphReference { .. },
-            ),
-        ) => Some(TargetGone),
-        AppEventDeliveryError::Target(
-            AppAutomationError::NotOwner | AppAutomationError::TargetChanged,
-        ) => Some(Failed),
+            ) => Some(TargetGone),
+            AppAutomationError::NotOwner | AppAutomationError::TargetChanged => Some(Failed),
+            _ => None,
+        },
         // Lifecycle cancellation, current-generation/signer fencing, paused
         // bindings, concurrent revision changes and storage uncertainty do not
         // spend retry attempts or assert permanent domain failure.
@@ -360,7 +359,7 @@ mod tests {
     fn a_target_that_no_longer_resolves_is_gone() {
         let gone = |error: AppAutomationError| {
             matches!(
-                classify_failure(&AppEventDeliveryError::Target(error)),
+                classify_failure(&AppEventDeliveryError::Target(Box::new(error))),
                 Some(AppEventClassification::TargetGone)
             )
         };

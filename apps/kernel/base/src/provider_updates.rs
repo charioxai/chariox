@@ -33,6 +33,12 @@ pub struct ProviderUpdates {
     check_requested: Notify,
 }
 
+impl Default for ProviderUpdates {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProviderUpdates {
     pub fn new() -> Self {
         Self {

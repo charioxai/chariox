@@ -35,6 +35,11 @@ fn write_skill(root: &Path, path: &str, name: &str) {
 pub struct Repo {
     pub root: std::path::PathBuf,
 }
+impl Default for Repo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Repo {
     pub fn new() -> Self {
         let root =

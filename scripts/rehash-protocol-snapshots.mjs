@@ -39,7 +39,7 @@ export function modulePath(file) {
   // Rust registers this sibling file under relay_peer's explicit module alias.
   // Verify the declaration so collection and failure ownership cannot silently
   // authorize the physical filename if that wiring changes.
-  if (file === 'apps/kernel/base/src/transport/room_browser_snapshot_wire.rs' || file === 'apps/kernel/src/transport/room_browser_snapshot_wire.rs') {
+  if (file === 'apps/kernel/base/src/transport/room_browser_snapshot_wire.rs') {
     const peerFile = file.replace(/room_browser_snapshot_wire\.rs$/, 'relay_peer.rs')
     const source = readFileSync(new URL(peerFile, repositoryRoot), 'utf8')
     const declaration = /#\[\s*path\s*=\s*"room_browser_snapshot_wire\.rs"\s*\]\s*mod\s+snapshot_wire\s*;/g

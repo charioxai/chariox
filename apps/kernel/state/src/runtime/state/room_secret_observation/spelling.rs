@@ -22,6 +22,10 @@ impl Spelling {
         self.text.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
     /// `text` with every redactable occurrence of this spelling replaced.
     pub fn redact_in(&self, text: &str) -> String {
         if !self.whole_word {

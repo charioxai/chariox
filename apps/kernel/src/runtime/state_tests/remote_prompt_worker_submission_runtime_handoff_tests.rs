@@ -249,7 +249,7 @@ async fn assert_home_handoff_scenario(
         PromptStatus::Running,
     );
 
-    let relay_state = Arc::clone(&runtime.owned.relay_state());
+    let relay_state = Arc::clone(runtime.owned.relay_state());
     let (outgoing_tx, mut peer_requests, _event_rx) =
         crate::transport::relay_client::RelayOutgoingSender::channel(8);
     {

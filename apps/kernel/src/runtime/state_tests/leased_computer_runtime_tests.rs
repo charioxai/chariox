@@ -106,7 +106,7 @@ async fn mp11_computer_checks_use_connected_peer_and_reject_forged_replies() {
             )
             .unwrap();
             relay_client::resolve_pending_peer_response_for_test(
-                &state.owned.relay_state(),
+                state.owned.relay_state(),
                 request_id,
                 if mode == "wrong-kernel" {
                     "foreign".into()

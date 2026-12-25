@@ -184,6 +184,13 @@ pub async fn bootstrap_after_test_owner_exit(config: DaemonConfig) -> DaemonApp 
 pub struct TestSocketDirectory(PathBuf);
 
 #[cfg(unix)]
+impl Default for TestSocketDirectory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(unix)]
 impl TestSocketDirectory {
     pub fn new() -> Self {
         let path = PathBuf::from("/tmp").join(format!("cx-sock-{:032x}", rand::random::<u128>()));

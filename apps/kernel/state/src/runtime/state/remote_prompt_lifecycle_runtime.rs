@@ -1422,37 +1422,6 @@ pub fn is_terminal_inline_successor_ack_error(error: &DaemonError) -> bool {
     )
 }
 
-#[cfg(test)]
-pub mod row_923_tests {
-    use super::*;
-
-    #[test]
-    fn row_923_terminal_inline_successor_ack_errors_stop_retry() {
-        assert!(is_terminal_inline_successor_ack_error(
-            &DaemonError::SessionNotFound {
-                session_id: "gone-room".into(),
-            }
-        ));
-        assert!(is_terminal_inline_successor_ack_error(
-            &DaemonError::AgentNotFound {
-                agent_id: "gone-agent".into(),
-            }
-        ));
-        assert!(is_terminal_inline_successor_ack_error(
-            &DaemonError::AgentNotInSession {
-                session_id: "room".into(),
-                agent_id: "gone-agent".into(),
-            }
-        ));
-        assert!(!is_terminal_inline_successor_ack_error(
-            &DaemonError::LocalTransport {
-                operation: "sqlite",
-                message: "database is locked".into(),
-            }
-        ));
-    }
-}
-
 /// The worker-side end of one leased home prompt.
 pub struct RemotePromptReceipt<'a> {
     pub prompt_id: &'a str,
@@ -1514,4 +1483,35 @@ pub fn remote_prompt_completion_should_wait_for_binding_repair(
     };
     current_binding.leased_agent_id != attempted_binding.leased_agent_id
         || current_binding.active_worker_provider_run_id.is_none()
+}
+
+#[cfg(test)]
+pub mod row_923_tests {
+    use super::*;
+
+    #[test]
+    fn row_923_terminal_inline_successor_ack_errors_stop_retry() {
+        assert!(is_terminal_inline_successor_ack_error(
+            &DaemonError::SessionNotFound {
+                session_id: "gone-room".into(),
+            }
+        ));
+        assert!(is_terminal_inline_successor_ack_error(
+            &DaemonError::AgentNotFound {
+                agent_id: "gone-agent".into(),
+            }
+        ));
+        assert!(is_terminal_inline_successor_ack_error(
+            &DaemonError::AgentNotInSession {
+                session_id: "room".into(),
+                agent_id: "gone-agent".into(),
+            }
+        ));
+        assert!(!is_terminal_inline_successor_ack_error(
+            &DaemonError::LocalTransport {
+                operation: "sqlite",
+                message: "database is locked".into(),
+            }
+        ));
+    }
 }

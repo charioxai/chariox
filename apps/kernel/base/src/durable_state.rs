@@ -1865,16 +1865,22 @@ impl DurableKernelStateStore {
             })
     }
 
-    pub fn enqueue_custom_write(&self, op: Box<dyn DurableWriterCustomOp>) -> Result<(), ()> {
+    pub fn enqueue_custom_write(
+        &self,
+        op: Box<dyn DurableWriterCustomOp>,
+    ) -> Result<(), DurableWriterClosed> {
         self.writer
             .enqueue(DurableWriterRequest::Custom(op))
-            .map_err(|_| ())
+            .map_err(|_| DurableWriterClosed)
     }
 
     pub fn app_wake_changed_signal(&self) -> Arc<tokio::sync::Notify> {
         self.app_wake_changed.clone()
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DurableWriterClosed;
 
 fn reclaim_unused_pages_on_connection(
     connection: &Connection,

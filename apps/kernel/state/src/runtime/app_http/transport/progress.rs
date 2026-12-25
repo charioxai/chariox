@@ -12,6 +12,12 @@ use tokio::{
 
 #[derive(Clone)]
 pub struct Progress(Arc<Mutex<Instant>>);
+impl Default for Progress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Progress {
     pub fn new() -> Self {
         Self(Arc::new(Mutex::new(Instant::now())))

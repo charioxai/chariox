@@ -31,6 +31,14 @@ impl ApprovedOperations {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn is_empty(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
     pub fn covers(&self, operation_id: &str) -> bool {
         self.0
             .lock()

@@ -6,12 +6,6 @@
     "reason": "known, tracked: submit_line_for_key marks a submitted terminal line under the registry mutex on the runtime thread when input is written"
   },
   {
-    "path": "apps/kernel/src/runtime/state/agent_archive_runtime_state.rs",
-    "fn": "finish_agent_archive",
-    "call": "remove_run",
-    "reason": "known, tracked (healthnext r2 gap): remove_run -> remove_provider_pty_process -> PtyManager::remove_process -> unbind_key takes the registry mutex inline on the runtime thread; moving the removal to with_app_side_effect_blocking needs a Send + 'static closure, not a one-liner"
-  },
-  {
     "path": "apps/kernel/state/src/runtime/state/agent_config_runtime_state.rs",
     "fn": "remove_terminated_provider_processes",
     "call": "remove_run",

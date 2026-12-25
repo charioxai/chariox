@@ -781,6 +781,112 @@ pub mod fault {
     }
 }
 
+/// Spawns `current_process -> priv_parent (sh) -> session (PR_SET_DUMPABLE=0) -> shell (sh) -> child (sleep)`
+/// on Linux so tests can exercise `/proc/<pid>/exe` EACCES on a same-UID non-dumpable ancestor
+/// without faulting `std::process::id()`.
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+pub struct NonDumpableTree {
+    _dir: crate::test_temp_dir::TestTempDir,
+    priv_child: std::process::Child,
+    pub priv_parent: u32,
+    pub session: u32,
+    pub shell: u32,
+    pub child: u32,
+}
+
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+impl NonDumpableTree {
+    pub fn start(label: &str) -> Self {
+        let dir = crate::test_temp_dir::TestTempDir::new(label);
+        let probe_script = format!(
+            "import ctypes, os, pathlib, subprocess, sys; \
+             d = pathlib.Path(sys.argv[1]); \
+             assert ctypes.CDLL(None).prctl({}, 0, 0, 0, 0) == 0; \
+             (d / 'session').write_text(f'{{os.getpid()}}\\n'); \
+             subprocess.run(['sh', '-c', 'echo $$ >\"$0/shell\"; sleep 60 & echo $! >\"$0/child\"; wait', str(d)])",
+            libc::PR_SET_DUMPABLE,
+        );
+        let priv_child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"python3 -c "$0" "$KA_PROBE_DIR" >/dev/null 2>&1; true"#,
+            ])
+            .arg(&probe_script)
+            .env("KA_PROBE_DIR", dir.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let priv_parent = priv_child.id();
+        let read_pid = |name: &str| -> u32 {
+            let path = dir.path().join(name);
+            let started = std::time::Instant::now();
+            loop {
+                if let Some(pid) = std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|s| s.trim().parse().ok())
+                {
+                    return pid;
+                }
+                assert!(
+                    started.elapsed() < std::time::Duration::from_secs(5),
+                    "{name} pid file not written"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let session = read_pid("session");
+        assert_ne!(
+            priv_parent, session,
+            "priv_parent wrapper must stay a distinct process above session"
+        );
+        let shell = read_pid("shell");
+        let child = read_pid("child");
+        // Wait for `sleep` to finish exec so its identity is stable.
+        let started = std::time::Instant::now();
+        while !inspect(child).is_ok_and(|(id, _)| id.executable.ends_with("/sleep")) {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(5),
+                "child did not exec sleep"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Self {
+            _dir: dir,
+            priv_child,
+            priv_parent,
+            session,
+            shell,
+            child,
+        }
+    }
+
+    /// On an unprivileged Linux host, `PR_SET_DUMPABLE(0)` causes the kernel itself to return
+    /// `EACCES` on `/proc/<session>/exe`. If the test runner holds `CAP_SYS_PTRACE` (e.g. a
+    /// privileged root container), inject that exact `EACCES` on `/proc/<session>/exe` so the
+    /// non-dumpable boundary logic is still exercised.
+    pub fn ensure_unreadable_exe(&self) -> Option<fault::ExeFault> {
+        if std::fs::read_link(format!("/proc/{}/exe", self.session)).is_ok() {
+            Some(fault::inject_exe(self.session, libc::EACCES))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
+impl Drop for NonDumpableTree {
+    fn drop(&mut self) {
+        for pid in [self.child, self.shell, self.session] {
+            if pid > 1 {
+                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            }
+        }
+        let _ = self.priv_child.kill();
+        let _ = self.priv_child.wait();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1120,111 +1226,5 @@ mod tests {
             classify_linux_peer_credentials(same_uid_valid_pid, 1000),
             Ok(4242)
         );
-    }
-}
-
-/// Spawns `current_process -> priv_parent (sh) -> session (PR_SET_DUMPABLE=0) -> shell (sh) -> child (sleep)`
-/// on Linux so tests can exercise `/proc/<pid>/exe` EACCES on a same-UID non-dumpable ancestor
-/// without faulting `std::process::id()`.
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
-pub struct NonDumpableTree {
-    _dir: crate::test_temp_dir::TestTempDir,
-    priv_child: std::process::Child,
-    pub priv_parent: u32,
-    pub session: u32,
-    pub shell: u32,
-    pub child: u32,
-}
-
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
-impl NonDumpableTree {
-    pub fn start(label: &str) -> Self {
-        let dir = crate::test_temp_dir::TestTempDir::new(label);
-        let probe_script = format!(
-            "import ctypes, os, pathlib, subprocess, sys; \
-             d = pathlib.Path(sys.argv[1]); \
-             assert ctypes.CDLL(None).prctl({}, 0, 0, 0, 0) == 0; \
-             (d / 'session').write_text(f'{{os.getpid()}}\\n'); \
-             subprocess.run(['sh', '-c', 'echo $$ >\"$0/shell\"; sleep 60 & echo $! >\"$0/child\"; wait', str(d)])",
-            libc::PR_SET_DUMPABLE,
-        );
-        let priv_child = std::process::Command::new("sh")
-            .args([
-                "-c",
-                r#"python3 -c "$0" "$KA_PROBE_DIR" >/dev/null 2>&1; true"#,
-            ])
-            .arg(&probe_script)
-            .env("KA_PROBE_DIR", dir.path())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let priv_parent = priv_child.id();
-        let read_pid = |name: &str| -> u32 {
-            let path = dir.path().join(name);
-            let started = std::time::Instant::now();
-            loop {
-                if let Some(pid) = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|s| s.trim().parse().ok())
-                {
-                    return pid;
-                }
-                assert!(
-                    started.elapsed() < std::time::Duration::from_secs(5),
-                    "{name} pid file not written"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        };
-        let session = read_pid("session");
-        assert_ne!(
-            priv_parent, session,
-            "priv_parent wrapper must stay a distinct process above session"
-        );
-        let shell = read_pid("shell");
-        let child = read_pid("child");
-        // Wait for `sleep` to finish exec so its identity is stable.
-        let started = std::time::Instant::now();
-        while !inspect(child).is_ok_and(|(id, _)| id.executable.ends_with("/sleep")) {
-            assert!(
-                started.elapsed() < std::time::Duration::from_secs(5),
-                "child did not exec sleep"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        Self {
-            _dir: dir,
-            priv_child,
-            priv_parent,
-            session,
-            shell,
-            child,
-        }
-    }
-
-    /// On an unprivileged Linux host, `PR_SET_DUMPABLE(0)` causes the kernel itself to return
-    /// `EACCES` on `/proc/<session>/exe`. If the test runner holds `CAP_SYS_PTRACE` (e.g. a
-    /// privileged root container), inject that exact `EACCES` on `/proc/<session>/exe` so the
-    /// non-dumpable boundary logic is still exercised.
-    pub fn ensure_unreadable_exe(&self) -> Option<fault::ExeFault> {
-        if std::fs::read_link(format!("/proc/{}/exe", self.session)).is_ok() {
-            Some(fault::inject_exe(self.session, libc::EACCES))
-        } else {
-            None
-        }
-    }
-}
-
-#[cfg(all(any(test, feature = "test-support"), target_os = "linux"))]
-impl Drop for NonDumpableTree {
-    fn drop(&mut self) {
-        for pid in [self.child, self.shell, self.session] {
-            if pid > 1 {
-                unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-            }
-        }
-        let _ = self.priv_child.kill();
-        let _ = self.priv_child.wait();
     }
 }

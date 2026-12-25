@@ -263,7 +263,7 @@ async fn cancelling_accepted_remote_prompt_never_sends_submit_request() {
         .begin_remote_prompt_cancellation(&session_id, &agent_id, &attachment_id)
         .expect("cancellation intent should persist before dispatch begins");
 
-    let relay_state = Arc::clone(&runtime.owned.relay_state());
+    let relay_state = Arc::clone(runtime.owned.relay_state());
     let (outgoing_tx, mut peer_requests, _event_rx) =
         crate::transport::relay_client::RelayOutgoingSender::channel(8);
     {
@@ -399,7 +399,7 @@ async fn connected_held_prompt_response_does_not_block_remote_manifest_sync() {
         PromptStatus::Running,
     );
 
-    let relay_state = Arc::clone(&runtime.owned.relay_state());
+    let relay_state = Arc::clone(runtime.owned.relay_state());
     let (outgoing_tx, mut peer_requests, _event_rx) =
         crate::transport::relay_client::RelayOutgoingSender::channel(8);
     {
@@ -626,7 +626,7 @@ impl NoRoomWorker {
 
     async fn fail(&self, request_id: String, code: &str) {
         crate::transport::relay_client::resolve_pending_peer_error_for_test(
-            &self.runtime.owned.relay_state(),
+            self.runtime.owned.relay_state(),
             request_id,
             CANCELLATION_GUARD_WORKER_ID.to_string(),
             chariox_relay::protocol::RelayError {
@@ -646,7 +646,7 @@ impl NoRoomWorker {
         )
         .unwrap();
         crate::transport::relay_client::resolve_pending_peer_response_for_test(
-            &self.runtime.owned.relay_state(),
+            self.runtime.owned.relay_state(),
             request_id,
             CANCELLATION_GUARD_WORKER_ID.to_string(),
             encrypted,
@@ -1025,7 +1025,7 @@ async fn stop_ends_a_prompt_refused_for_lack_of_room_and_leaves_the_next_one() {
 async fn a_question_refused_for_lack_of_room_is_asked_again_in_its_time() {
     let mut world = NoRoomWorker::new().await;
     let _ = world.request().await;
-    let relay = Arc::clone(&world.runtime.owned.relay_state());
+    let relay = Arc::clone(world.runtime.owned.relay_state());
     let config = world.runtime.config_snapshot().await;
     let key = world.worker.relay_public_key.clone();
     let asked = tokio::spawn(async move {
@@ -1168,7 +1168,7 @@ async fn trigger_origin_peer_submission(
         PromptStatus::Running,
     );
 
-    let relay_state = Arc::clone(&runtime.owned.relay_state());
+    let relay_state = Arc::clone(runtime.owned.relay_state());
     let (outgoing_tx, mut peer_requests, _event_rx) =
         crate::transport::relay_client::RelayOutgoingSender::channel(8);
     {
@@ -2406,7 +2406,7 @@ async fn trigger_resend_idle_remote_admission_failure_retries_one_peer_submissio
         )
         .unwrap();
     let worker_config = crate::config::DaemonConfig::for_tests();
-    let relay_state = Arc::clone(&runtime.owned.relay_state());
+    let relay_state = Arc::clone(runtime.owned.relay_state());
     let (outgoing_tx, mut peer_requests, _event_rx) =
         crate::transport::relay_client::RelayOutgoingSender::channel(8);
     {

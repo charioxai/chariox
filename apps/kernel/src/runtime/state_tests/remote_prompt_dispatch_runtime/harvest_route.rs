@@ -71,12 +71,9 @@ async fn harvest_over_current_thread_runtime(late: bool) {
         actual_worker_output_then_completion(session.id(), agent.id(), prompt.id());
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
-    let mut rig = ConnectedWorkerRig::connect(
-        &runtime.owned.relay_state(),
-        &config,
-        "ws://fixture.invalid",
-    )
-    .await;
+    let mut rig =
+        ConnectedWorkerRig::connect(runtime.owned.relay_state(), &config, "ws://fixture.invalid")
+            .await;
     runtime
         .owned
         .agent_store

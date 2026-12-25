@@ -29,7 +29,7 @@ pub struct ProviderOutputFanout {
     terminal: TerminalStreamStore,
     metaagent_trace_subscriptions: crate::runtime::metaagent_trace::MetaagentTraceSubscriptionStore,
     voice_replies: std::sync::Arc<crate::device_shared::voice_replies::ReplyListeners>,
-    call_agent_flags: std::sync::Arc<dyn Fn(&str, &str) -> (bool, bool) + Send + Sync>,
+    call_agent_flags: crate::app::upper_services::CallAgentFlagsFn,
 }
 
 /// Where `ProviderOutputFanout::append_history_entry` stored a row.

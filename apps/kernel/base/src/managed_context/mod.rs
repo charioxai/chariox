@@ -24,6 +24,9 @@ use std::pin::Pin;
 use crate::error::DaemonError;
 use crate::managed_context::package::ManagedContextDevelopmentSelection;
 
+pub type VaultExportFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Box<dyn Any + Send>, DaemonError>> + Send + 'a>>;
+
 /// Narrow runtime port used by `managed_context` to query Projects, Event Connections,
 /// owner context review, and Vault unlock holds without depending on upper `KernelRuntimeState`.
 pub trait ManagedContextRuntimePort: Send + Sync {
@@ -44,5 +47,5 @@ pub trait ManagedContextRuntimePort: Send + Sync {
         &'a self,
         session_id: Option<&'a str>,
         launch_id: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Result<Box<dyn Any + Send>, DaemonError>> + Send + 'a>>;
+    ) -> VaultExportFuture<'a>;
 }

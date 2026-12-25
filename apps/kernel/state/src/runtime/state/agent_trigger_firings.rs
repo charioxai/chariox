@@ -162,7 +162,7 @@ impl KernelRuntimeState {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(runner_task.abort_handle());
-            let _ = runner_task;
+            drop(runner_task);
         }
     }
 

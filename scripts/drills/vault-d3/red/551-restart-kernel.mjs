@@ -15,6 +15,6 @@ const walk = dir => readdirSync(dir).flatMap(n => { const p = path.join(dir, n);
 const protocolFiles = walk(path.join(repo, "apps/kernel/base/src/local/api/types")).filter(f => f.endsWith(".rs"))
 const requestText = protocolFiles.map(f => readFileSync(f, "utf8")).join("\n")
 r.check("kernel protocol has an owner request to restart/hot-reload a kernel", /\b(RestartKernel|HotReloadKernel|ReloadKernel)\b/.test(requestText))
-const agentTools = walk(path.join(repo, "apps/kernel/src/transport/runtime_tools")).filter(f => true && f.endsWith(".rs")).map(f => readFileSync(f, "utf8")).join("\n")
+const agentTools = walk(path.join(repo, "apps/kernel/base/src/transport/runtime_tools")).filter(f => true && f.endsWith(".rs")).map(f => readFileSync(f, "utf8")).join("\n")
 r.check("agents have a restart-kernel tool (parity)", /chariox\.kernels\.restart|kernels_restart/.test(agentTools))
 r.done()

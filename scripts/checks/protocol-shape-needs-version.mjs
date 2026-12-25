@@ -7,9 +7,9 @@ import { declarationWireShape, declaresType, u32Constant, wireShapes } from '../
 // The version must be strictly higher than at ctx.base (even when targeting a non-main landing branch that already bumped above main):
 // an unchanged or lowered value, or a reformatted declaration, is not a bump.
 // Only the local protocol pins its shapes in snapshots; the relay peer protocol has the bump alone.
-const LOCAL = { constant: 'LOCAL_DAEMON_PROTOCOL_VERSION', snapshot: true, shapes: /^apps\/kernel\/(?:base\/)?src\/local\/api\/types(\.rs|\/.*\.rs)$/ }
-const RELAY_PEER = { constant: 'RELAY_PEER_PROTOCOL_VERSION', snapshot: false, shapes: /^apps\/kernel\/(?:base\/)?src\/transport\/relay_peer(\.rs|\/.*\.rs)$/ }
-const SNAPSHOT = /^apps\/kernel\/(?:base\/)?src\/(local\/api\/tests\/protocol_shapes\/|agent_move\/protocol-)/
+const LOCAL = { constant: 'LOCAL_DAEMON_PROTOCOL_VERSION', snapshot: true, shapes: /^apps\/kernel\/(?:(?:base|device|state)\/)?src\/local\/api\/types(\.rs|\/.*\.rs)$/ }
+const RELAY_PEER = { constant: 'RELAY_PEER_PROTOCOL_VERSION', snapshot: false, shapes: /^apps\/kernel\/(?:(?:base|device|state)\/)?src\/transport\/relay_peer(\.rs|\/.*\.rs)$/ }
+const SNAPSHOT = /^apps\/kernel\/(?:(?:base|device|state)\/)?src\/(local\/api\/tests\/protocol_shapes\/|agent_move\/protocol-)/
 // Only intra-kernel `crate::...::TypeName` paths can match a verified type move; external crate paths are never rewritten.
 const CRATE_TYPE_PATH = /\bcrate::((?:[a-z_]\w*::)+)([A-Z]\w*)\b/g
 
@@ -57,7 +57,7 @@ export default {
 
 function moduleFilesPattern(modPath) {
   const rel = modPath.replace(/::$/, '').split('::').join('/')
-  return new RegExp(`^apps/kernel/(?:base/)?src/${rel}(?:\\.rs|/.*\\.rs)$`)
+  return new RegExp(`^apps/kernel/(?:(?:base|device|state)/)?src/${rel}(?:\\.rs|/.*\\.rs)$`)
 }
 
 function makeMoveChecker(ctx) {
@@ -65,7 +65,7 @@ function makeMoveChecker(ctx) {
   const baseKernelFiles = () => {
     if (cachedBaseFiles !== null) return cachedBaseFiles
     try {
-      const out = gitOut(ctx.root, 'ls-tree', '-r', '--name-only', ctx.base, '--', 'apps/kernel/src', 'apps/kernel/base/src')
+      const out = gitOut(ctx.root, 'ls-tree', '-r', '--name-only', ctx.base, '--', 'apps/kernel/src', 'apps/kernel/base/src', 'apps/kernel/device/src', 'apps/kernel/state/src')
       cachedBaseFiles = out ? out.split('\n').filter(f => f.endsWith('.rs')) : []
     } catch {
       cachedBaseFiles = []
@@ -132,19 +132,22 @@ function cancelVerifiedCrateTypeMoves(count, typeReallyMoved) {
   }
 }
 
-// The counterpart path across the split kernel halves (apps/kernel/src/... <-> apps/kernel/base/src/...).
-function counterpart(file) {
-  if (file.startsWith('apps/kernel/base/src/')) return file.replace('apps/kernel/base/src/', 'apps/kernel/src/')
-  if (file.startsWith('apps/kernel/src/')) return file.replace('apps/kernel/src/', 'apps/kernel/base/src/')
-  return null
+// Counterpart paths across split kernel crates (src, base/src, device/src, state/src).
+function counterparts(file) {
+  const match = /^apps\/kernel\/(?:(base|device|state)\/)?src\/(.*)$/.exec(file)
+  if (!match) return []
+  const rel = match[2]
+  return ['apps/kernel/src/', 'apps/kernel/base/src/', 'apps/kernel/device/src/', 'apps/kernel/state/src/']
+    .map(prefix => `${prefix}${rel}`)
+    .filter(candidate => candidate !== file)
 }
 
-// The constant's value now and at ctx.base, read where it is declared (following moves across kernel halves or protocol files).
+// The constant's value now and at ctx.base, read where it is declared (following moves across kernel crates or protocol files).
 function versions(ctx, constant, shapes, changes) {
   const declaring = ctx.files.filter(f => shapes.test(f)).find(f => u32Constant(ctx.read(f) ?? '', constant) !== null)
   if (!declaring) return { now: null, before: null }
   const now = u32Constant(ctx.read(declaring), constant)
-  const candidates = [declaring, counterpart(declaring), ...[...changes.keys()].filter(f => shapes.test(f))]
+  const candidates = [declaring, ...counterparts(declaring), ...[...changes.keys()].filter(f => shapes.test(f))]
   let before = null
   for (const file of new Set(candidates.filter(Boolean))) {
     const value = u32Constant(ctx.readAtBase(file) ?? '', constant)

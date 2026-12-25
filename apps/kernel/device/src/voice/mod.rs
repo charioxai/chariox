@@ -966,8 +966,7 @@ fn run_download(
     download::download_voice_model(voice, dir, received, base_received)
 }
 
-/// Owner-scoped Vault handle for a cloud voice provider (`voice-<sha256(owner)>-<provider>`).
-// Re-exported above from `crate::device_shared::voice_types::vault_key`.
+// `vault_key` is re-exported above from `crate::device_shared::voice_types::vault_key`.
 
 fn read_key(
     vault: Option<&UserCredentialVaultConfig>,

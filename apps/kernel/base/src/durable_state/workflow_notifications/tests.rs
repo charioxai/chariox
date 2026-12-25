@@ -12,6 +12,11 @@ pub struct Fixture {
     pub session: String,
     _owner: crate::test_support::TestTempDir,
 }
+impl Default for Fixture {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Fixture {
     pub fn new() -> Self {
         Self::for_kernel("daemon-test")

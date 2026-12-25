@@ -193,7 +193,7 @@ async fn sudo_windows_are_projected_only_to_their_owner() {
     let projected = f.state.owned.update_session_projection(session(&f));
     assert_eq!(
         projected.clone().redacted_for_user("local").sudo_windows(),
-        &[window.clone()]
+        std::slice::from_ref(&window)
     );
     assert!(
         projected
@@ -219,7 +219,7 @@ async fn app_session_snapshots_keep_the_current_kernel_sudo_window() {
         .unwrap();
     assert_eq!(
         snapshot.sudo_windows(),
-        &[window.clone()],
+        std::slice::from_ref(&window),
         "App snapshots must carry the kernel window on late attach"
     );
     app.update_session_projection(session(&f));

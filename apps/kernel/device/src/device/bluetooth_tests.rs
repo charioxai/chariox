@@ -61,8 +61,10 @@ enum BluezError {
 enum Link {
     Works,
     /// The device refuses the pairing or the codes do not match.
+    #[cfg(test)]
     RefusesPairing,
     /// Nobody confirms the pairing on the phone shell's prompt.
+    #[cfg(test)]
     Unconfirmed,
     /// The device is off or out of range.
     Unreachable,
@@ -74,6 +76,7 @@ enum Link {
     /// The phone shows a code the person types on the device, which types it after a moment.
     TypeOnDevice,
     /// The same with a PIN code shown as text (DisplayPinCode).
+    #[cfg(test)]
     TypePinOnDevice,
 }
 
@@ -321,9 +324,11 @@ impl Device {
         let no_agent = || BluezError::AuthenticationCanceled("Authentication Canceled".into());
         match self.link {
             Link::Works => self.bonded(),
+            #[cfg(test)]
             Link::RefusesPairing => Err(BluezError::AuthenticationFailed(
                 "Authentication Failed".into(),
             )),
+            #[cfg(test)]
             Link::Unconfirmed => Err(BluezError::AuthenticationCanceled(
                 "Authentication Canceled".into(),
             )),
@@ -348,6 +353,7 @@ impl Device {
                 )),
                 Some(Err(answer)) => Err(agent_refused(&answer)),
             },
+            #[cfg(test)]
             Link::TypeOnDevice | Link::TypePinOnDevice => {
                 let shown = if self.link == Link::TypeOnDevice {
                     self.ask_agent(&sender, "DisplayPasskey", &(device, PASSKEY, 0u16))
@@ -357,6 +363,27 @@ impl Device {
                         .await
                 };
                 match shown {
+                    None => return Err(no_agent()),
+                    Some(Err(answer)) => return Err(agent_refused(&answer)),
+                    Some(Ok(_)) => {}
+                }
+                // The person types on the device; CancelPairing stops it first.
+                for _ in 0..30 {
+                    if self.cancelled.load(Ordering::SeqCst) {
+                        return Err(BluezError::AuthenticationCanceled(
+                            "Authentication Canceled".into(),
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                self.bonded()
+            }
+            #[cfg(not(test))]
+            Link::TypeOnDevice => {
+                match self
+                    .ask_agent(&sender, "DisplayPasskey", &(device, PASSKEY, 0u16))
+                    .await
+                {
                     None => return Err(no_agent()),
                     Some(Err(answer)) => return Err(agent_refused(&answer)),
                     Some(Ok(_)) => {}
@@ -495,9 +522,9 @@ impl Default for Setup {
 /// laptop, nearby unpaired devices and a beacon that never told its name; a second adapter knows
 /// one more speaker.
 pub struct Phone {
-    temp: TestTempDir,
+    _temp: TestTempDir,
     _bus: PrivateBus,
-    service: zbus::Connection,
+    _service: zbus::Connection,
     pub services: Arc<DeviceServices>,
     calls: Recorder,
 }
@@ -662,9 +689,9 @@ async fn phone(setup: Setup) -> Phone {
     environment.rfkill_dir = rfkill_dir;
     (setup.shorten)(&mut environment.waits);
     Phone {
-        temp,
+        _temp: temp,
         _bus: bus,
-        service,
+        _service: service,
         services: Arc::new(DeviceServices::new(environment)),
         calls,
     }
@@ -699,6 +726,7 @@ impl Phone {
         self.log()
     }
 
+    #[cfg(test)]
     async fn bluetooth(&self, command: BluetoothCommand) -> Result<BluetoothState, DaemonError> {
         bluetooth(&self.services, command).await
     }
@@ -707,16 +735,19 @@ impl Phone {
         self.calls.0.lock().unwrap().log.clone()
     }
 
+    #[cfg(test)]
     fn scanners(&self) -> Vec<String> {
         self.calls.0.lock().unwrap().scanners.clone()
     }
 
+    #[cfg(test)]
     fn rfkill(&self) -> Vec<u8> {
-        std::fs::read(self.temp.path().join("rfkill")).unwrap()
+        std::fs::read(self._temp.path().join("rfkill")).unwrap()
     }
 
+    #[cfg(test)]
     async fn on_bus(&self, client: &str) -> bool {
-        zbus::fdo::DBusProxy::new(&self.service)
+        zbus::fdo::DBusProxy::new(&self._service)
             .await
             .unwrap()
             .name_has_owner(BusName::try_from(client).unwrap())
@@ -725,6 +756,7 @@ impl Phone {
     }
 }
 
+#[cfg(test)]
 async fn bluetooth(
     services: &DeviceServices,
     command: BluetoothCommand,
@@ -735,6 +767,7 @@ async fn bluetooth(
     }
 }
 
+#[cfg(test)]
 fn device(
     address: &str,
     name: &str,
@@ -753,6 +786,7 @@ fn device(
     }
 }
 
+#[cfg(test)]
 fn code(error: DaemonError) -> (String, String) {
     match error {
         DaemonError::MachineRequest { code, message } => (code, message),
@@ -1324,18 +1358,22 @@ async fn a_device_that_is_off_or_far_says_to_turn_it_on_and_bring_it_closer() {
     assert_eq!(connecting, unreachable("Kitchen Speaker"));
 }
 
+#[cfg(test)]
 const KERNEL_AGENT: &str = "/ai/chariox/bluetooth/agent";
 
+#[cfg(test)]
 fn registered() -> String {
     format!("RegisterAgent {KERNEL_AGENT} KeyboardDisplay")
 }
 
+#[cfg(test)]
 fn unregistered() -> String {
     format!("UnregisterAgent {KERNEL_AGENT}")
 }
 
 /// The person's side of a pairing: what each question asked and whether it was withdrawn
 /// unanswered.
+#[cfg(test)]
 #[derive(Clone, Default)]
 struct Person {
     asked: Arc<Mutex<Vec<PairingQuestion>>>,
@@ -1343,11 +1381,13 @@ struct Person {
 }
 
 /// Withdrawn when the question is dropped before it is answered.
+#[cfg(test)]
 struct Open {
     withdrawn: Arc<AtomicBool>,
     answered: bool,
 }
 
+#[cfg(test)]
 impl Drop for Open {
     fn drop(&mut self) {
         if !self.answered {
@@ -1356,6 +1396,7 @@ impl Drop for Open {
     }
 }
 
+#[cfg(test)]
 impl Person {
     /// Answers every question with `answer`; `None` never answers.
     fn answering(&self, answer: Option<PairingAnswer>) -> PairingAsker {
@@ -1388,6 +1429,7 @@ impl Person {
     }
 }
 
+#[cfg(test)]
 impl Phone {
     async fn pair_asking(
         &self,
@@ -1408,6 +1450,7 @@ impl Phone {
     }
 }
 
+#[cfg(test)]
 fn paired(state: &BluetoothState, address: &str) -> bool {
     state
         .devices
@@ -1417,6 +1460,7 @@ fn paired(state: &BluetoothState, address: &str) -> bool {
         .paired
 }
 
+#[cfg(test)]
 fn question(ask: PairingAsk) -> PairingQuestion {
     PairingQuestion {
         device: "Keyboard K380".into(),
@@ -1641,6 +1685,7 @@ async fn without_anyone_to_answer_a_pairing_that_asks_does_not_happen() {
 
 /// The card showing the code runs out of time while the device still waits for it: the
 /// pairing ends with the card, as "not confirmed in time", and nothing is trusted.
+#[cfg(test)]
 async fn an_unanswered_code_to_type_on_the_device_ends_the_pairing(link: Link) {
     let phone = phone(Setup {
         link,

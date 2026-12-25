@@ -36,7 +36,7 @@ pub(super) async fn leased_home(name: &str) -> LeasedHome {
     let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
     let state = router.runtime_state();
     let rig =
-        ConnectedWorkerRig::connect(&state.owned.relay_state(), &config, "ws://fixture.invalid")
+        ConnectedWorkerRig::connect(state.owned.relay_state(), &config, "ws://fixture.invalid")
             .await;
     state
         .owned

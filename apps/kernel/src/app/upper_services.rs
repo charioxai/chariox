@@ -31,7 +31,7 @@ pub(crate) fn upper_app_bootstrap(
         Arc::clone(voice_replies),
     );
     let calls_for_flags = Arc::clone(&device_bundle.calls);
-    let call_agent_flags: Arc<dyn Fn(&str, &str) -> (bool, bool) + Send + Sync> =
+    let call_agent_flags: chariox_kernel_base::app::upper_services::CallAgentFlagsFn =
         Arc::new(move |session_id, agent_id| {
             (
                 calls_for_flags

@@ -82,7 +82,7 @@ async fn leased_sudo_fence_goes_over_the_connected_relay_that_reaches_the_worker
         )
         .unwrap();
         relay_client::resolve_pending_peer_response_for_test(
-            &state.owned.relay_state(),
+            state.owned.relay_state(),
             request_id,
             worker.daemon_id.clone(),
             encrypted,

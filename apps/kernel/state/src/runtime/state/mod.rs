@@ -296,6 +296,13 @@ impl Drop for InboxDeliveryGuard {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+impl Default for InboxDeliveryTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 impl InboxDeliveryTracker {
     pub fn new() -> Self {
         let (done, _) = tokio::sync::watch::channel(0u64);

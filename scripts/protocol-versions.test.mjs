@@ -13,7 +13,7 @@ test("generated protocol consumers match the two runtime constants", () => {
 
 test("MP-08/MP-10/MP-11 protocol tests use the generated pair instead of landing-number literals", () => {
   const pins = []
-  for (const directory of ["apps/kernel/src", "apps/cli/src", "packages/kernel-client/src"]) {
+  for (const directory of ["apps/kernel/src", "apps/kernel/base/src", "apps/kernel/device/src", "apps/kernel/state/src", "apps/cli/src", "packages/kernel-client/src"]) {
     const root = new URL(directory + "/", repositoryRoot)
     for (const file of readdirSync(root, { recursive: true })) {
       if (!file.endsWith(".rs") && !file.endsWith(".test.ts")) continue

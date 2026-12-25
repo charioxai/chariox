@@ -34,6 +34,12 @@ pub const SECRET_FILES: &[&str] = &[
     "private/local-ui.json",
 ];
 
+impl Default for DummyKernelHome {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl DummyKernelHome {
     pub fn new() -> Self {
         let env = crate::env_lock::lock();

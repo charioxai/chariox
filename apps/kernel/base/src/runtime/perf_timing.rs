@@ -64,6 +64,12 @@ pub struct Phases {
     phases_cpu: Vec<(&'static str, u128)>,
 }
 
+impl Default for Phases {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Phases {
     pub fn new() -> Self {
         let previous = enabled().then(std::time::Instant::now);

@@ -171,19 +171,19 @@ impl LinuxCameraBackend {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn with_thermal_guard(mut self, thermal: CameraThermalGuard) -> Self {
         self.thermal = thermal;
         self
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn with_viewfinder_idle(mut self, idle: Duration) -> Self {
         self.viewfinder = ViewfinderStream::new(idle);
         self
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn with_preview_timeout(mut self, timeout: Duration) -> Self {
         self.preview_timeout = timeout;
         self
@@ -196,7 +196,7 @@ impl LinuxCameraBackend {
         self
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn with_flash_leds(mut self, flash_leds: Vec<PathBuf>) -> Self {
         self.flash_leds = flash_leds;
         self
@@ -327,7 +327,7 @@ impl LinuxCameraBackend {
     }
 
     /// Test helper: make the stored list `by` old.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn age_node_list(&self, by: Duration) {
         if let Ok(mut last) = self.last_pipewire_nodes.lock() {
             if let Some((at, _)) = last.as_mut() {

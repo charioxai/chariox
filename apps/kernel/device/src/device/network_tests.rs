@@ -31,7 +31,9 @@ const DISCONNECTED: u32 = 30;
 // NMDeviceStateReason.
 const NO_SECRETS: u32 = 7;
 const SUPPLICANT_DISCONNECT: u32 = 8;
+#[cfg(test)]
 const DHCP_FAILED: u32 = 17;
+#[cfg(test)]
 const SSID_NOT_FOUND: u32 = 53;
 
 fn path(value: &str) -> OwnedObjectPath {
@@ -57,12 +59,17 @@ fn ap_path(index: usize) -> OwnedObjectPath {
 enum Joins {
     Work,
     /// The network refuses the password and NetworkManager asks the phone shell for another.
+    #[cfg(test)]
     AskForAnotherPassword,
     /// The network refuses the password and NetworkManager finds nobody to ask.
+    #[cfg(test)]
     FindNobodyToAsk,
     /// Trailing teardown signals from a previous attempt arrive before this attempt enters CONFIG.
+    #[cfg(test)]
     TrailingFailureThenWork,
+    #[cfg(test)]
     Fail(u32),
+    #[cfg(test)]
     NeverEnd,
 }
 
@@ -71,20 +78,25 @@ impl Joins {
     fn steps(self) -> Vec<(u32, u32)> {
         match self {
             Self::Work => vec![(CONFIG, 0), (ACTIVATED, 0)],
+            #[cfg(test)]
             Self::AskForAnotherPassword => vec![(CONFIG, 0), (NEED_AUTH, SUPPLICANT_DISCONNECT)],
+            #[cfg(test)]
             Self::FindNobodyToAsk => vec![
                 (CONFIG, 0),
                 (NEED_AUTH, 0),
                 (FAILED, NO_SECRETS),
                 (DISCONNECTED, 0),
             ],
+            #[cfg(test)]
             Self::TrailingFailureThenWork => vec![
                 (FAILED, NO_SECRETS),
                 (DISCONNECTED, 0),
                 (CONFIG, 0),
                 (ACTIVATED, 0),
             ],
+            #[cfg(test)]
             Self::Fail(reason) => vec![(CONFIG, 0), (FAILED, reason), (DISCONNECTED, 0)],
+            #[cfg(test)]
             Self::NeverEnd => vec![(CONFIG, 0)],
         }
     }
@@ -93,12 +105,14 @@ impl Joins {
 #[derive(Clone, Copy, PartialEq)]
 enum Deny {
     /// polkit refuses the kernel's user on NetworkManager itself.
+    #[cfg(test)]
     Manager,
     /// polkit refuses the kernel's user on the saved connections.
     Settings,
     /// The bus policy refuses the kernel's user.
     Bus,
     /// NetworkManager refuses for a reason of its own.
+    #[cfg(test)]
     Internal,
 }
 
@@ -218,9 +232,11 @@ struct Manager {
 impl Manager {
     fn refuse_when_denied(&self) -> Result<(), NmError> {
         match self.world.get().deny {
+            #[cfg(test)]
             Some(Deny::Manager) => Err(NmError::PermissionDenied(
                 "Not authorized to control networking.".into(),
             )),
+            #[cfg(test)]
             Some(Deny::Internal) => Err(NmError::Failed(
                 "supplicant interface wlan0 in state 7".into(),
             )),
@@ -728,6 +744,7 @@ impl Phone {
             .iter()
             .any(|(settings, _, _)| text(settings, "802-11-wireless-security", "psk") == value)
     }
+    #[cfg(test)]
     async fn wifi(&self, command: WifiCommand) -> Result<WifiState, DaemonError> {
         match self.services.handle(DeviceCommand::Wifi(command)).await? {
             DeviceResult::Wifi { wifi } => Ok(wifi),
@@ -735,6 +752,7 @@ impl Phone {
         }
     }
 
+    #[cfg(test)]
     async fn join(&self, ssid: &str, password: Option<&str>) -> Result<WifiState, DaemonError> {
         let command = DeviceCommand::Wifi(WifiCommand::Connect {
             ssid: ssid.into(),
@@ -759,6 +777,7 @@ impl Phone {
     }
 }
 
+#[cfg(test)]
 fn network(
     ssid: &str,
     strength: u8,
@@ -775,6 +794,7 @@ fn network(
     }
 }
 
+#[cfg(test)]
 fn code(error: DaemonError) -> (String, String) {
     match error {
         DaemonError::MachineRequest { code, message } => (code, message),
@@ -1605,6 +1625,7 @@ fn parse_kernel_self_disconnect_recognizes_corrupt_beacon_and_mode_change() {
     );
 }
 
+#[cfg(test)]
 async fn timed_bus(phone: &Phone) -> zbus::Connection {
     zbus::connection::Builder::address(phone._bus.address.as_str())
         .unwrap()

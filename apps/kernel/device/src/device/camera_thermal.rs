@@ -77,7 +77,7 @@ impl CameraThermalGuard {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn with_config(
         thermal_root: PathBuf,
         downshift_sustain: Duration,

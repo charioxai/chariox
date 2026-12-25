@@ -162,7 +162,7 @@ export function vocabularyFindings(path, text) {
   return patternFindings(path, text, [
     ...VOCABULARY_PATTERNS,
     ...(path.startsWith(NEUTRAL_DEPLOY_ROOT) ? NEUTRAL_DEPLOY_PATTERNS : []),
-    ...(path.startsWith('apps/kernel/src/managed_bootstrap/') || path.startsWith('apps/kernel/base/src/managed_bootstrap/') ? [ENROLLMENT_AUTHORITY_POLICY] : []),
+    ...(path.startsWith('apps/kernel/base/src/managed_bootstrap/') ? [ENROLLMENT_AUTHORITY_POLICY] : []),
   ])
 }
 
@@ -172,7 +172,7 @@ export const isCheckedPath = (path, allowedFiles = new Set()) => isProductPath(p
 
 const KERNEL_CRATE_SRC = /^apps\/kernel\/(?:[^/]+\/)?src\//
 const PATH_SCAN_ROOTS = [
-  'apps/kernel/src/', 'apps/kernel/base/src/', 'apps/kernel/device/src/', 'apps/cli/src/', 'apps/cli/scripts/', 'packages/kernel-client/src/', 'apps/relay/src/',
+  'apps/cli/src/', 'apps/cli/scripts/', 'packages/kernel-client/src/', 'apps/relay/src/',
   'apps/server/', 'apps/setup/', 'deploy/', 'docker/', 'packages/aegs-sdk/src/', 'scripts/',
 ]
 const PATH_SCAN_EXTENSION = /\.(?:rs|tsx?|mjs|cjs|js|sh)$|(?:^|\/)Dockerfile[^/]*$/
@@ -205,8 +205,8 @@ export function enumVariants(text, name) {
 
 const CLOUD_SHAPED_REQUEST = /Cloud|Managed|Disposable|Reimage|AutoStop|Rent|Billing|Hosted|Price|Image/
 const REQUEST_ENUMS = [
-  [['apps/kernel/base/src/local/api/types/request.rs', 'apps/kernel/src/local/api/types/request.rs'], 'LocalDaemonRequest'],
-  [['apps/kernel/base/src/local/api/types/control_plane.rs', 'apps/kernel/src/local/api/types/control_plane.rs'], 'ControlPlaneRequest'],
+  [['apps/kernel/base/src/local/api/types/request.rs'], 'LocalDaemonRequest'],
+  [['apps/kernel/base/src/local/api/types/control_plane.rs'], 'ControlPlaneRequest'],
 ]
 const CLIENT_BUILDER_FILE = /^packages\/kernel-client\/src\/ipc-(?:managed|disposable|cloud)-[^/]*\.ts$/
 const REQUEST_REASON = /^(?:generic seam: |Cloud-only, deleted by ).{8,}/

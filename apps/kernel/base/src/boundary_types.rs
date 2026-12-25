@@ -541,12 +541,12 @@ impl AgentRunFence {
 
     /// Runs `call` (the submission) with the run's gate held: the run cannot end between the
     /// final check and the submission.
-    pub fn commit<T>(&self, call: impl FnOnce() -> T) -> Result<T, ()> {
+    pub fn commit<T>(&self, call: impl FnOnce() -> T) -> Option<T> {
         let _gate = self.gate.lock().unwrap_or_else(|e| e.into_inner());
         if self.cancelled() {
-            return Err(());
+            return None;
         }
-        Ok(call())
+        Some(call())
     }
 }
 

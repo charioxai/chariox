@@ -33,6 +33,12 @@ pub struct AppEventPass {
     dispatch: Option<String>,
     finished: bool,
 }
+impl Default for AppEventPump {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AppEventPump {
     pub fn new() -> Self {
         Self(

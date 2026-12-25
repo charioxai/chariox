@@ -832,7 +832,7 @@ async fn direct_settled_cancel_dispatches_queued_successor_once() {
     let queued_successor_prompt_id = successor_prompt.id().to_string();
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
-    let relay_state = Arc::clone(&runtime.owned.relay_state());
+    let relay_state = Arc::clone(runtime.owned.relay_state());
     let (outgoing_tx, mut peer_requests, _event_rx) =
         crate::transport::relay_client::RelayOutgoingSender::channel(8);
     let outgoing_liveness_tx = outgoing_tx.clone();
@@ -1362,7 +1362,7 @@ async fn dispatching_cancellation_ends_at_home_and_stops_the_exact_receipts_run_
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
 
-    let relay_state = Arc::clone(&runtime.owned.relay_state());
+    let relay_state = Arc::clone(runtime.owned.relay_state());
     let (outgoing_tx, mut peer_requests, _event_rx) =
         crate::transport::relay_client::RelayOutgoingSender::channel(8);
     {

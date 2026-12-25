@@ -1390,6 +1390,66 @@ pub fn is_metaagent_direct_runtime_tool_allowed(tool_name: &str, slice_available
         && crate::transport::runtime_tools::canonical_slice_tool_name(tool_name).is_some())
 }
 
+impl KernelRuntimeState {
+    /// A completion check judges the turn; it runs no tool and no room command, whatever its
+    /// family (one gate for tool calls and both room-command paths).
+    pub fn refuse_during_completion_check(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Result<(), DaemonError> {
+        let session = self.owned.session_store.get_session(session_id)?;
+        if self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .is_some_and(|p| p.prompt_origin() == crate::session::PromptOrigin::CompletionCheck)
+        {
+            return Err(crate::durable_state::agent_lifecycle::error(
+                "completion_check cannot run tools",
+            ));
+        }
+        if self
+            .owned
+            .durable_state_store
+            .agent_tasks(Some(session_id), Some(agent_id))?
+            .iter()
+            .any(|t| {
+                t.state == crate::durable_state::agent_lifecycle::ExecutionState::Working
+                    && crate::durable_state::agent_lifecycle::goals::is_check(t, &t.prompt_id)
+            })
+        {
+            return Err(crate::durable_state::agent_lifecycle::error(
+                "completion_check is assessment only; tools cannot run work or mint authority",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Makes a completion check the agent's active turn (the agent must have no turn running).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn start_completion_check_for_test(&self, session_id: &str, agent_id: &str) {
+        let session = self.owned.session_store.get_session(session_id).unwrap();
+        let prompt = crate::session::PromptQueueItem::new(
+            "completion-check-1",
+            "test-client",
+            agent_id,
+            "check",
+            crate::session::PromptStatus::Running,
+        )
+        .with_prompt_origin(crate::session::PromptOrigin::CompletionCheck);
+        self.owned
+            .prompt_state_owner
+            .submit_prepared_prompt(&session, prompt, false)
+            .unwrap();
+        assert!(self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)
+            .is_some_and(|p| p.prompt_origin() == crate::session::PromptOrigin::CompletionCheck));
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     #[test]
@@ -1502,65 +1562,5 @@ pub mod tests {
         assert!(error.to_string().contains("refusing local slice fallback"));
         assert!(super::ensure_leased_room_browser_context(false, true).is_ok());
         assert!(super::ensure_leased_room_browser_context(true, false).is_ok());
-    }
-}
-
-impl KernelRuntimeState {
-    /// A completion check judges the turn; it runs no tool and no room command, whatever its
-    /// family (one gate for tool calls and both room-command paths).
-    pub fn refuse_during_completion_check(
-        &self,
-        session_id: &str,
-        agent_id: &str,
-    ) -> Result<(), DaemonError> {
-        let session = self.owned.session_store.get_session(session_id)?;
-        if self
-            .owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, agent_id)
-            .is_some_and(|p| p.prompt_origin() == crate::session::PromptOrigin::CompletionCheck)
-        {
-            return Err(crate::durable_state::agent_lifecycle::error(
-                "completion_check cannot run tools",
-            ));
-        }
-        if self
-            .owned
-            .durable_state_store
-            .agent_tasks(Some(session_id), Some(agent_id))?
-            .iter()
-            .any(|t| {
-                t.state == crate::durable_state::agent_lifecycle::ExecutionState::Working
-                    && crate::durable_state::agent_lifecycle::goals::is_check(t, &t.prompt_id)
-            })
-        {
-            return Err(crate::durable_state::agent_lifecycle::error(
-                "completion_check is assessment only; tools cannot run work or mint authority",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Makes a completion check the agent's active turn (the agent must have no turn running).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn start_completion_check_for_test(&self, session_id: &str, agent_id: &str) {
-        let session = self.owned.session_store.get_session(session_id).unwrap();
-        let prompt = crate::session::PromptQueueItem::new(
-            "completion-check-1",
-            "test-client",
-            agent_id,
-            "check",
-            crate::session::PromptStatus::Running,
-        )
-        .with_prompt_origin(crate::session::PromptOrigin::CompletionCheck);
-        self.owned
-            .prompt_state_owner
-            .submit_prepared_prompt(&session, prompt, false)
-            .unwrap();
-        assert!(self
-            .owned
-            .prompt_state_owner
-            .active_prompt_for_agent(&session, agent_id)
-            .is_some_and(|p| p.prompt_origin() == crate::session::PromptOrigin::CompletionCheck));
     }
 }

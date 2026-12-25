@@ -6,6 +6,12 @@ pub struct TestClaudeExecutable {
     previous: Option<OsString>,
 }
 
+impl Default for TestClaudeExecutable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TestClaudeExecutable {
     pub fn new() -> Self {
         assert!(super::environment_test_isolated());

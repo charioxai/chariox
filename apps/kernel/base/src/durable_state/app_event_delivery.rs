@@ -25,9 +25,9 @@ pub enum AppEventDeliveryError {
     #[error(transparent)]
     Outbox(#[from] OutboxError),
     #[error(transparent)]
-    Workflow(#[from] DaemonError),
+    Workflow(#[from] Box<DaemonError>),
     #[error(transparent)]
-    Target(#[from] super::app_automations::AppAutomationError),
+    Target(#[from] Box<super::app_automations::AppAutomationError>),
     #[error("app_event_automation_changed")]
     AutomationChanged,
     #[error("app_event_queue_conflict")]
@@ -38,6 +38,16 @@ pub enum AppEventDeliveryError {
     /// must succeed before this kernel can continue the affected transition.
     #[error("app_event_queue_commit_unknown")]
     CommitUnknown,
+}
+impl From<DaemonError> for AppEventDeliveryError {
+    fn from(error: DaemonError) -> Self {
+        Self::Workflow(Box::new(error))
+    }
+}
+impl From<super::app_automations::AppAutomationError> for AppEventDeliveryError {
+    fn from(error: super::app_automations::AppAutomationError) -> Self {
+        Self::Target(Box::new(error))
+    }
 }
 impl From<rusqlite::Error> for AppEventDeliveryError {
     fn from(error: rusqlite::Error) -> Self {

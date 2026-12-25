@@ -149,18 +149,18 @@ fn state_test_app_bootstrap(
         Arc::clone(dictation),
         Arc::clone(voice_replies),
     );
+    type CallAgentFlags = Arc<dyn Fn(&str, &str) -> (bool, bool) + Send + Sync>;
     let calls_for_flags = Arc::clone(&device_bundle.calls);
-    let call_agent_flags: Arc<dyn Fn(&str, &str) -> (bool, bool) + Send + Sync> =
-        Arc::new(move |session_id, agent_id| {
-            (
-                calls_for_flags
-                    .active_agent_call_of(session_id, agent_id)
-                    .is_some(),
-                calls_for_flags
-                    .agent_call_of(session_id, agent_id)
-                    .is_some(),
-            )
-        });
+    let call_agent_flags: CallAgentFlags = Arc::new(move |session_id, agent_id| {
+        (
+            calls_for_flags
+                .active_agent_call_of(session_id, agent_id)
+                .is_some(),
+            calls_for_flags
+                .agent_call_of(session_id, agent_id)
+                .is_some(),
+        )
+    });
     let kernel_browser_host = {
         let host = runtime::kernel_browser_host::KernelBrowserHost::for_database(
             config.private_runtime_state_root(),

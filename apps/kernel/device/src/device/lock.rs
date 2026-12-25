@@ -1588,7 +1588,7 @@ pub mod linux {
         }
     }
 
-    pub async fn watch_shell_lock(
+    pub(crate) async fn watch_shell_lock(
         environment: &DeviceEnvironment,
         buses: &crate::device::BusPool,
         controller: &LockController,

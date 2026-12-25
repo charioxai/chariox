@@ -169,6 +169,11 @@ impl PendingInboxSettlements {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn is_empty(&self) -> bool {
+        !self.has_pending()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn take_injected_settlement_failure(&self) -> bool {
         loop {
             let current = self.fail_next_settlements.load(Ordering::Acquire);

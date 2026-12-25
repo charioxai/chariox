@@ -497,24 +497,28 @@ test('server entry points and helpers cannot add an unlisted admission path', ()
 })
 
 test('enrollment authority policy cannot return to the kernel bootstrap implementation', () => {
-  for (const dir of ['apps/kernel/base/src/managed_bootstrap/state.rs', 'apps/kernel/src/managed_bootstrap/state.rs']) {
-    for (const field of ['provider_rebuild_action_id', 'expected_data_volume_serial', 'expected_data_volume_size_gb', 'freshness_evidence']) {
-      const findings = vocabularyFindings(dir, `pub ${field}: String,`)
-      assert.ok(findings.some(row => row.kind === 'enrollment authority policy'), `${field} escaped ${dir}`)
-    }
-    assert.deepEqual(vocabularyFindings(dir, 'pub confirmation_evidence: Option<serde_json::Value>,'), [])
+  const dir = 'apps/kernel/base/src/managed_bootstrap/state.rs'
+  for (const field of ['provider_rebuild_action_id', 'expected_data_volume_serial', 'expected_data_volume_size_gb', 'freshness_evidence']) {
+    const findings = vocabularyFindings(dir, `pub ${field}: String,`)
+    assert.ok(findings.some(row => row.kind === 'enrollment authority policy'), `${field} escaped ${dir}`)
   }
+  assert.deepEqual(vocabularyFindings(dir, 'pub confirmation_evidence: Option<serde_json::Value>,'), [])
 })
 
-test('an unlisted control-plane path in apps/kernel/base/src is caught', () => {
-  const repo = baselineRepo({}, [])
-  try {
-    repo.git('update-ref', 'refs/remotes/origin/main', repo.base)
-    repo.write('apps/kernel/base/src/runtime/cloud_api_client/new_endpoint.rs', 'const URL: &str = "/v1/rentals/secret-endpoint";\n')
-    repo.git('add', '-A')
-    repo.git('commit', '-q', '-m', 'plant lower-half control-plane path')
-    const red = repo.guard({})
-    assert.equal(red.status, 1, red.stdout + red.stderr)
-    assert.match(red.stderr, /apps\/kernel\/base\/src\/runtime\/cloud_api_client\/new_endpoint\.rs:1: unlisted control-plane path: \/v1\/rentals\/secret-endpoint/)
-  } finally { repo.done() }
+test('an unlisted control-plane path in apps/kernel/base/src or apps/kernel/state/src is caught', () => {
+  for (const planted of [
+    'apps/kernel/base/src/runtime/cloud_api_client/new_endpoint.rs',
+    'apps/kernel/state/src/runtime/state/new_endpoint.rs',
+  ]) {
+    const repo = baselineRepo({}, [])
+    try {
+      repo.git('update-ref', 'refs/remotes/origin/main', repo.base)
+      repo.write(planted, 'const URL: &str = "/v1/rentals/secret-endpoint";\n')
+      repo.git('add', '-A')
+      repo.git('commit', '-q', '-m', 'plant split-crate control-plane path')
+      const red = repo.guard({})
+      assert.equal(red.status, 1, red.stdout + red.stderr)
+      assert.ok(red.stderr.includes(`${planted}:1: unlisted control-plane path: /v1/rentals/secret-endpoint`), red.stderr)
+    } finally { repo.done() }
+  }
 })

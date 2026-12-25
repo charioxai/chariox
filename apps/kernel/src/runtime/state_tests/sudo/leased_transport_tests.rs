@@ -77,7 +77,7 @@ async fn check_connected_fence(wrong_peer: bool) {
             },
         )
         .unwrap();
-    let relay_state = Arc::clone(&f.state.owned.relay_state());
+    let relay_state = Arc::clone(f.state.owned.relay_state());
     let (sender, mut requests, _events) =
         crate::transport::relay_client::RelayOutgoingSender::channel(4);
     {

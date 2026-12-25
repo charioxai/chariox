@@ -70,7 +70,7 @@ test("rejects stale remote kernel component binaries with the newer input", () =
       kernelNewerPath: "apps/kernel/base/src/app.rs",
       relayNewerPath: "apps/relay/src/server.rs",
     }),
-    /kernel binary is older than apps\/kernel\/src\/app\.rs; relay binary is older than apps\/relay\/src\/server\.rs/,
+    /kernel binary is older than apps\/kernel\/base\/src\/app\.rs; relay binary is older than apps\/relay\/src\/server\.rs/,
   )
 })
 

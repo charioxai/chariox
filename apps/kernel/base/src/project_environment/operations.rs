@@ -16,6 +16,12 @@ const DIRECTORY: &str = "project-environment-operations";
 #[derive(Clone)]
 pub struct OperationChanges(Arc<tokio::sync::watch::Sender<u64>>);
 
+impl Default for OperationChanges {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl OperationChanges {
     pub fn new() -> Self {
         Self(Arc::new(tokio::sync::watch::channel(0).0))

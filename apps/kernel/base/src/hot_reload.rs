@@ -1645,6 +1645,13 @@ static STOP_INSTEAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 pub struct PreparedForTests;
 
 #[cfg(any(test, feature = "test-support"))]
+impl Default for PreparedForTests {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
 impl PreparedForTests {
     pub fn new() -> Self {
         *lock(&PREPARED) = Some(Prepared {
@@ -2258,6 +2265,13 @@ pub fn start_held_with(start: impl Fn(Vec<HeldForReload>) + Send + Sync + 'stati
 /// A planned reload holding admission closed, until dropped.
 #[cfg(any(test, feature = "test-support"))]
 pub struct ReloadAdmissionClosedForTests(());
+
+#[cfg(any(test, feature = "test-support"))]
+impl Default for ReloadAdmissionClosedForTests {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[cfg(any(test, feature = "test-support"))]
 impl ReloadAdmissionClosedForTests {

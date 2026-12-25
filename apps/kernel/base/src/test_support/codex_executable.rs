@@ -11,6 +11,12 @@ pub struct TestCodexExecutable {
     previous: Option<OsString>,
 }
 
+impl Default for TestCodexExecutable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl TestCodexExecutable {
     pub fn new() -> Self {
         assert!(super::environment_test_isolated());

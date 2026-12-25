@@ -3,8 +3,8 @@ import { HASH_PINS_PATH, hashPinsProblem } from '../lib/protocol-hash-pins.mjs'
 
 // Protocol changes: a protocol bump re-pins the snapshot hashes in the protocol tests, with one command.
 // State, not diff: the pins file names the protocol pair the hashes were last rewritten for, and it has to be the pair in the code.
-const LOCAL = { files: ['apps/kernel/base/src/local/api/types.rs', 'apps/kernel/src/local/api/types.rs'], constant: 'LOCAL_DAEMON_PROTOCOL_VERSION' }
-const RELAY_PEER = { files: ['apps/kernel/base/src/transport/relay_peer.rs', 'apps/kernel/src/transport/relay_peer.rs'], constant: 'RELAY_PEER_PROTOCOL_VERSION' }
+const LOCAL = { files: ['apps/kernel/base/src/local/api/types.rs'], constant: 'LOCAL_DAEMON_PROTOCOL_VERSION' }
+const RELAY_PEER = { files: ['apps/kernel/base/src/transport/relay_peer.rs'], constant: 'RELAY_PEER_PROTOCOL_VERSION' }
 
 function readConstant(ctx, { files, constant }) {
   for (const file of files) {

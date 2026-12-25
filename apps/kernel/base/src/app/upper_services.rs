@@ -64,6 +64,10 @@ impl AppControlPort for NoopAppControlPort {
     }
 }
 
+pub type CallAgentFlagsFn = Arc<dyn Fn(&str, &str) -> (bool, bool) + Send + Sync>;
+pub type RestoreWorkflowPublicationTunnelsFn =
+    Box<dyn FnOnce(&SessionService, u64) -> Result<usize, DaemonError> + Send>;
+
 pub struct UpperAppBundle {
     pub relay_peer_port: Arc<dyn RelayPeerPort>,
     pub relay_peer_client_port: Arc<dyn RelayPeerClientPort>,
@@ -71,11 +75,10 @@ pub struct UpperAppBundle {
     pub kernel_browser_host: Arc<dyn Any + Send + Sync>,
     pub pending_agent_context_handoffs: Arc<dyn Any + Send + Sync>,
     pub calls_service: Arc<dyn Any + Send + Sync>,
-    pub call_agent_flags: Arc<dyn Fn(&str, &str) -> (bool, bool) + Send + Sync>,
+    pub call_agent_flags: CallAgentFlagsFn,
     pub device_services: Arc<dyn Any + Send + Sync>,
     pub voice_service: Arc<dyn Any + Send + Sync>,
-    pub restore_workflow_publication_tunnels:
-        Box<dyn FnOnce(&SessionService, u64) -> Result<usize, DaemonError> + Send>,
+    pub restore_workflow_publication_tunnels: RestoreWorkflowPublicationTunnelsFn,
 }
 
 #[cfg(any(test, feature = "test-support"))]

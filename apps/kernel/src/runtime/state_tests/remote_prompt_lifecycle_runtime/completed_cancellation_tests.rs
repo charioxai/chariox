@@ -91,7 +91,7 @@ async fn completed_remote_cancellation_recovers_after_active_run_was_cleared() {
     let app = Arc::new(Mutex::new(app));
     let runtime = owned_runtime_state(&app).await;
 
-    let relay_state = Arc::clone(&runtime.owned.relay_state());
+    let relay_state = Arc::clone(runtime.owned.relay_state());
     let (outgoing_tx, mut peer_requests, _event_rx) =
         crate::transport::relay_client::RelayOutgoingSender::channel(8);
     {

@@ -213,7 +213,7 @@ pub struct DaemonApp {
     // MP-08 / MP-10 / MP-11: one authority across independently built runtime actors.
     kernel_browser_host_slot: Arc<dyn std::any::Any + Send + Sync>,
     calls_slot: Arc<dyn std::any::Any + Send + Sync>,
-    pub call_agent_flags: Arc<dyn Fn(&str, &str) -> (bool, bool) + Send + Sync>,
+    pub call_agent_flags: crate::app::upper_services::CallAgentFlagsFn,
     pub dictation: Arc<crate::dictation::DictationService>,
     device_slot: Arc<dyn std::any::Any + Send + Sync>,
     voice_slot: Arc<dyn std::any::Any + Send + Sync>,

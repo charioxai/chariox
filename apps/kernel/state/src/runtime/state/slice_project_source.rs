@@ -71,7 +71,9 @@ impl KernelRuntimeState {
             .map(|(repository, path)| {
                 let root = std::fs::canonicalize(path)
                     .map_err(|_| environment_failure("source repository unavailable"))?;
-                if root != PathBuf::from(path) || !root.starts_with(&publication.destination_root) {
+                if root.as_path() != std::path::Path::new(path)
+                    || !root.starts_with(&publication.destination_root)
+                {
                     return Err(environment_failure(
                         "source repository escaped the owned publication",
                     ));

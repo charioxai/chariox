@@ -1,6 +1,11 @@
 use super::*;
 
 pub struct TempDir(PathBuf);
+impl Default for TempDir {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl TempDir {
     pub fn new() -> Self {
         let path = std::env::temp_dir().join(format!(

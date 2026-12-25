@@ -283,7 +283,7 @@ impl AppWorkerPublisher {
             }
         }
     }
-    pub fn require_quiescent_handoff_for_recovery(
+    pub(crate) fn require_quiescent_handoff_for_recovery(
         &self,
         owner: &str,
         installation: &str,
@@ -298,7 +298,7 @@ impl AppWorkerPublisher {
             .is_request_quiescent(owner, installation, request_id, expected_generation)
             .map_err(|_| ())
     }
-    pub fn is_direct_update_blocked_for_recovery(
+    pub(crate) fn is_direct_update_blocked_for_recovery(
         &self,
         owner: &str,
         installation: &str,

@@ -96,6 +96,12 @@ pub struct AgentWakeMonitor {
     pub drivers: super::wake_driver::WakeDrivers,
 }
 
+impl Default for AgentWakeMonitor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl AgentWakeMonitor {
     #[cfg(any(test, feature = "test-support"))]
     pub fn deadman_status_for_test(&self) -> (bool, bool) {

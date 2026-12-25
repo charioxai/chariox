@@ -131,12 +131,9 @@ impl ProviderOutputDeadlineStore {
             .lock()
             .expect("provider output deadline store poisoned");
         let mut due = BTreeSet::new();
-        loop {
-            let Some(Reverse((due_at_ms, generation, provider_run_id))) =
-                state.deadlines.peek().cloned()
-            else {
-                break;
-            };
+        while let Some(Reverse((due_at_ms, generation, provider_run_id))) =
+            state.deadlines.peek().cloned()
+        {
             if due_at_ms > now_ms {
                 break;
             }
