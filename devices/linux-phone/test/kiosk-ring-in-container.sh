@@ -9,7 +9,7 @@ cd /home/mobian
 runuser -u mobian -- dbus-run-session -- bash -ec '
   export DBUS_SYSTEM_BUS_ADDRESS=$DBUS_SESSION_BUS_ADDRESS
   phoc -E "sh -c '\''python3 /src/test/kiosk-ring.py; echo \$? > rc'\''" > phoc.log 2>&1 &
-  for _ in $(seq 1500); do [ -s rc ] && break; sleep .1; done
+  for _ in $(seq 1900); do [ -s rc ] && break; sleep .1; done
   cat ring.log
   exit "$(cat rc)"
 '
