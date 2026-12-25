@@ -29,6 +29,8 @@ LOCK_COVER_MIN_LOCK_AGE_SECS = 3.5
 LOCK_COVER_WAKE_PAINT_SECS = 1.0
 # Row 1617: how long the glass may stay black for a page that has not drawn the lock or call screen yet.
 NEUTRAL_AFTER_SECS = 1.0
+# A page started 10 s before the lock needed 5.2 s to draw its lock screen on the phone.
+DARK_WITHOUT_LOCK_SCREEN_SECS = 8.0
 # From the page's word that a frame is out until the compositor has it on the glass.
 GLASS_SETTLE_SECS = 0.05
 LOCK_POWER_WAKE_COOLDOWN_SECS = 0.25
@@ -498,6 +500,8 @@ class ScreenController:
         self.cover_neutral = False
         self._uncovered_for_call = False
         self._pending_power_off = False
+        # Until when this lock may keep the display on for the page's lock screen.
+        self._dark_by = None
         self._lock_pending = False
         self._locked_at = None
         self._lock_paint_confirmed = False
@@ -544,8 +548,10 @@ class ScreenController:
         self._arm_idle(now)
 
     def _release_when_drawn(self, now):
-        """The page has drawn what belongs on the glass."""
+        """The page has drawn what belongs on the glass. It is read again with every window event: that postpones nothing."""
         remaining = max(GLASS_SETTLE_SECS, self._absorb_until - now)
+        if self._cover_release_deadline is not None and self._cover_release_deadline <= now + remaining:
+            return
         self._cover_release_deadline = now + remaining
         self._schedule_cover_release(remaining)
 
@@ -570,6 +576,20 @@ class ScreenController:
     def _cancel_release(self):
         self._cover_release_deadline = None
         self._cancel_cover_release()
+
+    def _power_off_behind_cover(self, now):
+        """The display goes off once the lock screen is on the glass under the cover: in the dark a page cannot draw it, and
+        the unlocked screen would be the first picture at the next wake."""
+        if self.page_reports and self._waits_for_page():
+            if self._dark_by is None:
+                self._dark_by = now + DARK_WITHOUT_LOCK_SCREEN_SECS
+            if now < self._dark_by:
+                self._cover_release_deadline = self._dark_by
+                self._schedule_cover_release(self._dark_by - now)
+                return "wait_for_lock_screen"
+        self._cancel_release()
+        self._complete_power_off(now)
+        return "display_off"
 
     def _complete_power_off(self, now):
         self._pending_power_off = False
@@ -605,10 +625,10 @@ class ScreenController:
             self._pending_power_off = True
             self._show_cover()
             return
-        if self.cover_visible and self.cover_committed:
-            self._complete_power_off(now)
-            return
         self._pending_power_off = True
+        if self.cover_visible and self.cover_committed:
+            self._power_off_behind_cover(now)
+            return
         if not self.cover_visible:
             self.cover_visible = True
             self.cover_committed = False
@@ -619,8 +639,7 @@ class ScreenController:
             return None
         self.cover_committed = True
         if self._pending_power_off and self.screen_off:
-            self._complete_power_off(now)
-            return "display_off"
+            return self._power_off_behind_cover(now)
         return "committed"
 
     def _wake(self, now, *, absorb_touch):
@@ -664,15 +683,20 @@ class ScreenController:
         self._schedule_cover_release(max(0.0, release_at - now))
 
     def on_cover_release_timeout(self, now):
-        if self.screen_off or not self.cover_visible or self._cover_release_deadline is None:
+        if not self.cover_visible or self._cover_release_deadline is None:
             return None
         if now + 1e-6 < self._cover_release_deadline:
             return None
         self._cover_release_deadline = None
+        if self.screen_off:
+            if not self._pending_power_off:
+                return None
+            self._complete_power_off(now)
+            return "display_off"
         if self.locked and self.page_reports:
             if self.page_lock:
                 self._lock_paint_confirmed = True
-            elif not (self.page_call or self.ring_drawn):
+            if self._waits_for_page():
                 self._go_neutral(now)
                 return "neutral"
             self._uncovered_for_call = not self._lock_paint_confirmed
@@ -712,7 +736,7 @@ class ScreenController:
         if self.page_lock and not self._page_lock_is_old:
             self._lock_paint_confirmed = True
         if self.screen_off:
-            return None
+            return self._power_off_behind_cover(now) if self._pending_power_off and self.cover_committed else None
         if not self.cover_visible:
             if self._uncovered_for_call and self.page_reports and self._waits_for_page():
                 # The call screen went before the lock screen was drawn: the unlocked screen would show.
@@ -805,6 +829,7 @@ class ScreenController:
         elif not self.locked and prev_locked:
             self._end_talk()
             self._lock_pending = False
+            self._dark_by = None
             self._locked_at = None
             self._lock_paint_confirmed = False
             self._blanked_by_lock_at = None
@@ -850,6 +875,7 @@ class ScreenController:
                 return "blank"
             if self.pin_configured and not self.locked:
                 self._lock_pending = True
+                self._dark_by = None
                 self._locked_at = now
                 self._lock_paint_confirmed = False
             self._request_blank(now)
@@ -1158,7 +1184,9 @@ class ScreenGuard:
         for edge in (Layer.Edge.TOP, Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT):
             Layer.set_anchor(window, edge, True)
         css = Gtk.CssProvider()
-        css.load_from_data(b"window { background: #000000; }")
+        # Black on the glass, but not opaque by its own word: under a layer that calls itself opaque phoc lets no maximized
+        # window draw, and the page could never draw the lock or call screen that this cover waits for.
+        css.load_from_data(b"window { background: rgba(0, 0, 0, 0.999); }")
         window.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
         cursor = Gdk.Cursor.new_for_display(window.get_display(), Gdk.CursorType.BLANK_CURSOR)
         window.connect("realize", lambda widget: widget.get_window().set_cursor(cursor))
