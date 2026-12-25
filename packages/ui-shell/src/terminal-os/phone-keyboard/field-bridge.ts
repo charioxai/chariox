@@ -84,6 +84,26 @@ export function shouldDisableSmartText(field: EditableField): boolean {
   return false
 }
 
+const DICTATABLE_INPUT_TYPES = new Set(["", "text", "search", "url"])
+
+/** What the phone keyboard's dictation key slot offers for a Chariox field: "@" on non-dictatable, password, email, numeric, or key fields, "dictate" elsewhere. */
+export function dictationKeyForField(field: EditableField): "dictate" | "at" {
+  const orig = (field.getAttribute(ORIG_INPUTMODE_ATTR) ?? field.getAttribute("inputmode") ?? "").toLowerCase()
+  if (orig === "email" || orig === "numeric" || orig === "decimal" || orig === "tel") return "at"
+  if (field.hasAttribute("data-secret-key-input") || field.hasAttribute("data-voice-key") || field.hasAttribute("data-dictation-key")) {
+    return "at"
+  }
+  if (field.hasAttribute("data-dictation-own") && !field.closest(".prompt-bar, [data-messages-compose], .messages-composer, .mail-compose")) {
+    return "at"
+  }
+  if (field.disabled || field.readOnly) return "at"
+  if (field.tagName.toLowerCase() === "input") {
+    const type = ((field as HTMLInputElement).getAttribute("type") ?? (field as HTMLInputElement).type ?? "text").toLowerCase()
+    if (!DICTATABLE_INPUT_TYPES.has(type)) return "at"
+  }
+  return "dictate"
+}
+
 /** Label for the Enter/action key derived from the focused field's actual Enter behavior. */
 export function enterLabelForField(field: EditableField): string {
   const hint = (field.getAttribute("enterkeyhint") ?? "").toLowerCase()

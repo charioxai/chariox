@@ -109,7 +109,7 @@ SPDX-FileCopyrightText = "2003 Bitstream, Inc."
 SPDX-License-Identifier = "Bitstream-Vera"
 
 [[annotations]]
-path = ["packages/ui-shell/src/assets/fonts/instrument-sans-*.woff2", "packages/ui-shell/src/assets/fonts/OFL-InstrumentSans.txt"]
+path = ["packages/ui-shell/src/assets/fonts/instrument-sans-*.woff2", "packages/ui-shell/src/assets/fonts/OFL-InstrumentSans.txt", "devices/linux-phone/bundle/lockdown/fonts/*"]
 precedence = "closest"
 SPDX-FileCopyrightText = "2022 The Instrument Sans Project Authors"
 SPDX-License-Identifier = "OFL-1.1"

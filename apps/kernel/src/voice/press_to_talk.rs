@@ -320,6 +320,9 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     let mut words = String::new();
     let mut decode: Option<Early<String>> = None;
     let slow = transcriber.decodes_slowly();
+    // When a PIN and voice check are active and speech may leave the phone, finish the on-phone
+    // voice check before sending any audio to a remote speech service.
+    let check_voice_first = owner.is_some() && transcriber.leaves_phone();
     // The words that stay, and where the sound begins that they do not stand for. `keep`: those being worked out stay
     // too, and the next piece begins there.
     let (mut kept, mut piece, mut keep) = (String::new(), 0, None);
@@ -457,13 +460,18 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         }
         let paused = pause && voiced_until > decoded && (!slow || silence >= BREATH);
         let in_between = !slow && heard.len() - decoded >= SECOND_OF_SOUND;
-        if decode.is_none() && transcriber.early_decode() && (paused || in_between) {
+        if !check_voice_first
+            && decode.is_none()
+            && transcriber.early_decode()
+            && (paused || in_between)
+        {
             decoded = heard.len();
             decode = Some(decode_words(
                 &transcriber,
                 piece_of(&heard, piece, heard.len(), &cuts),
             ));
-        } else if slow
+        } else if !check_voice_first
+            && slow
             && transcriber.early_decode()
             && decode.is_none()
             && silence == 0
@@ -562,7 +570,25 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         // Nothing was compared yet, or it failed while the person spoke.
         compare_voice(owner, &heard[..whose]).result().await
     };
-    let ((words, words_ready), voice) = tokio::join!(understand, recognise);
+    let ((words, words_ready), voice) = if check_voice_first {
+        let (voice, known_at) = match recognise.await {
+            Ok(voice) => voice,
+            Err(error) => {
+                tracing::warn!(%error, "could not verify voice on the locked phone");
+                return talk(Failed, "");
+            }
+        };
+        if voice != VoiceMatch::Fits {
+            measured(
+                None,
+                known_at.map(|at| at.saturating_duration_since(voiced_at)),
+            );
+            return talk(AnotherVoice, "");
+        }
+        (understand.await, Ok((voice, known_at)))
+    } else {
+        tokio::join!(understand, recognise)
+    };
     let (words, (voice, known_at)) = match (words, voice) {
         (Ok(words), Ok(voice)) => (words, voice),
         (Err(error), _) | (_, Err(error)) => {

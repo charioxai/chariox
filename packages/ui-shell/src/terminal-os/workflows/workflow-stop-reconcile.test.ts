@@ -200,3 +200,135 @@ test("a page reopened with a remembered Stopped copy shows the run that was resu
     assert.equal(resolveActiveWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? [])?.status, "Running")
   } finally { await session.close() }
 })
+
+test("row 2335: recoverable lock/unlock keeps workflow attachment and avoids redundant attaches and workflow lists", async () => {
+  const listeners = new Set<(event: Record<string, unknown>) => void>()
+  const counts: Record<string, number> = {}
+  let revision = "rev-1"
+  let roomPhase: "loading" | "ready" | "offline" = "ready"
+  const roomSubs = new Set<() => void>()
+  const bump = (kind: string) => { counts[kind] = (counts[kind] ?? 0) + 1 }
+  const stateReply = () => ({
+    SessionState: {
+      session: { id: "room-1", agents: [] },
+      room_workflows: { revision, workflows: [{ workflow_id: "wf-1", runs: [] }] },
+    },
+  })
+  const link = {
+    kernelId: "kernel-1",
+    status: () => ({ state: "ready" }),
+    onStatus: () => () => {},
+    onEvent: (handler: (event: Record<string, unknown>) => void) => { listeners.add(handler); return () => { listeners.delete(handler) } },
+    watchSession: async () => {},
+    unwatchSession: async () => {},
+    close: async () => {},
+    send: async (request: Record<string, unknown>) => {
+      const kind = Object.keys(request)[0]!
+      bump(kind)
+      if (kind === "AttachToSession") return { SessionAttached: { attachment: { id: `att-wf-${counts.AttachToSession}`, session_id: "room-1" } } }
+      if (kind === "DetachFromSession") return {}
+      if (kind === "GetSessionState") return stateReply()
+      if (kind === "ListWorkflows") return { WorkflowsListed: { workflows: [{ id: "wf-1", alias: "demo", nodes: [], edges: [], endpoints: [] }] } }
+      if (kind === "ListWorkflowRuns") return { WorkflowRunsListed: { workflow_runs: [] } }
+      return {}
+    },
+  } as unknown as KernelLink
+  const room = {
+    state: {
+      get: () => ({ phase: roomPhase }) as never,
+      subscribe: (fn: () => void) => { roomSubs.add(fn); return () => { roomSubs.delete(fn) } },
+    },
+    sessionState: async () => stateReply(),
+  }
+  const session = startWorkflowSession(link, "room-1", room)
+  try {
+    await settled(() => session.state.get().phase === "ready")
+    const before = { ...counts }
+
+    // Lock: recoverable transport_closed must NOT send RPCs while locked.
+    roomPhase = "offline"
+    for (const sub of roomSubs) sub()
+    for (const listener of [...listeners]) listener({ event: "transport_closed", session_id: "room-1", recoverable: true })
+    await new Promise(resolve => setTimeout(resolve, 25))
+    assert.deepEqual(counts, before, "locking must send zero workflow RPCs")
+
+    // Unlock: transport_resumed + transport_reconnect_completed + room ready must keep attachment and skip unchanged lists.
+    for (const listener of [...listeners]) {
+      listener({ event: "transport_resumed", session_id: "room-1", resumed_from_event_id: 3, source: "client_reconnect" })
+      listener({ event: "transport_reconnect_completed", session_id: "room-1" })
+    }
+    roomPhase = "ready"
+    for (const sub of roomSubs) sub()
+    await new Promise(resolve => setTimeout(resolve, 35))
+    assert.equal(counts.AttachToSession ?? 0, before.AttachToSession ?? 0, "recoverable unlock keeps existing workflow attachment")
+    assert.equal(counts.DetachFromSession ?? 0, 0, "recoverable unlock does not detach workflow attachment")
+    assert.equal(counts.ListWorkflows ?? 0, before.ListWorkflows ?? 0, "unchanged revision does not re-list workflows")
+    assert.equal(counts.ListWorkflowRuns ?? 0, before.ListWorkflowRuns ?? 0, "unchanged runs do not re-list workflow runs")
+
+    // Counter-check: if a workflow changed while locked, unlock picks up the new revision.
+    revision = "rev-2"
+    for (const listener of [...listeners]) listener({ event: "transport_resumed", session_id: "room-1", resumed_from_event_id: 4, source: "client_reconnect" })
+    await settled(() => (counts.ListWorkflows ?? 0) === (before.ListWorkflows ?? 0) + 1)
+    assert.equal(counts.ListWorkflows, (before.ListWorkflows ?? 0) + 1, "changed workflow revision refreshes ListWorkflows")
+
+    // Counter-check: an unrecoverable transport_closed renews the attachment.
+    for (const listener of [...listeners]) listener({ event: "transport_closed", session_id: "room-1", recoverable: false })
+    await settled(() => (counts.AttachToSession ?? 0) === (before.AttachToSession ?? 0) + 1)
+    assert.equal(counts.AttachToSession, (before.AttachToSession ?? 0) + 1, "unrecoverable close creates a fresh workflow attachment")
+  } finally { await session.close() }
+})
+
+test("row 2335: workflow-session hydrates ListWorkflowRuns when a new active run appears or on replay_gap and cursorless resume", async () => {
+  const listeners = new Set<(event: Record<string, unknown>) => void>()
+  let listRunsCalls = 0
+  let activeRuns: Array<{ run_id: string; status: string }> = []
+  let runHistory: RuntimeWorkflowRunSummary[] = []
+  const link = {
+    kernelId: "kernel-1",
+    status: () => ({ state: "ready" }),
+    onStatus: () => () => {},
+    onEvent: (handler: (event: Record<string, unknown>) => void) => { listeners.add(handler); return () => { listeners.delete(handler) } },
+    watchSession: async () => {},
+    unwatchSession: async () => {},
+    close: async () => {},
+    send: async (request: Record<string, unknown>) => {
+      if ("AttachToSession" in request) return { SessionAttached: { attachment: { id: "att-wf", session_id: "room-1" } } }
+      if ("GetSessionState" in request) {
+        return {
+          SessionState: {
+            session: { id: "room-1", agents: [] },
+            room_workflows: { revision: "rev-1", workflows: [{ workflow_id: "wf-1", runs: activeRuns }] },
+          },
+        }
+      }
+      if ("ListWorkflows" in request) return { WorkflowsListed: { workflows: [{ id: "wf-1", alias: "demo", nodes: [], edges: [], endpoints: [] }] } }
+      if ("ListWorkflowRuns" in request) {
+        listRunsCalls += 1
+        return { WorkflowRunsListed: { workflow_runs: runHistory } }
+      }
+      return {}
+    },
+  } as unknown as KernelLink
+  const session = startWorkflowSession(link, "room-1")
+  try {
+    await settled(() => session.state.get().phase === "ready")
+    const afterBoot = listRunsCalls
+
+    // 1. A new active run starts while locked (absent from currentRuns): cursor-resumed unlock must hydrate ListWorkflowRuns.
+    activeRuns = [{ run_id: "run-new", status: "Running" }]
+    runHistory = [makeRun("run-new", "Running")]
+    for (const listener of [...listeners]) listener({ event: "transport_resumed", session_id: "room-1", resumed_from_event_id: 5, source: "client_reconnect" })
+    await settled(() => listRunsCalls === afterBoot + 1)
+    assert.equal(listRunsCalls, afterBoot + 1, "new active run missing from currentRuns must trigger ListWorkflowRuns")
+
+    // 2. replay_gap forces run-history hydration even when activeRuns is unchanged.
+    for (const listener of [...listeners]) listener({ event: "replay_gap", session_id: "room-1" })
+    await settled(() => listRunsCalls === afterBoot + 2)
+    assert.equal(listRunsCalls, afterBoot + 2, "replay_gap must hydrate ListWorkflowRuns")
+
+    // 3. Cursorless transport_resumed (resumed_from_event_id: null) also forces run-history hydration.
+    for (const listener of [...listeners]) listener({ event: "transport_resumed", session_id: "room-1", resumed_from_event_id: null })
+    await settled(() => listRunsCalls === afterBoot + 3)
+    assert.equal(listRunsCalls, afterBoot + 3, "cursorless transport_resumed must hydrate ListWorkflowRuns")
+  } finally { await session.close() }
+})

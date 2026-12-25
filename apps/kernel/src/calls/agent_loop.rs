@@ -21,10 +21,10 @@ use crate::dictation::streaming::{
     VAD_FRAME_BYTES,
 };
 use crate::dictation::{
-    normalize_speech_pcm, parakeet_call_languages, prepare_local_samples, spoken_text,
-    DictationService,
+    normalize_speech_pcm, parakeet_call_languages, spoken_text, DictationService,
 };
 use crate::error::DaemonError;
+use crate::local::DictationProvider;
 use crate::voice::catalog::VoiceSpec;
 use crate::voice::engine::TtsEngine;
 use crate::voice::spoken::{prepare_spoken_text, DEFAULT_MAX_SPOKEN_CHARS};
@@ -55,6 +55,11 @@ pub trait CallTranscriber: Send + Sync {
         false
     }
 
+    /// True when speech may leave the phone for a remote speech service.
+    fn leaves_phone(&self) -> bool {
+        false
+    }
+
     fn transcribe_16khz_pcm<'a>(&'a self, pcm_16khz_s16le: &'a [u8]) -> CallFuture<'a, String>;
 }
 
@@ -63,6 +68,8 @@ pub struct LocalCallTranscriber {
     // The per-call runtime ends at hangup. The shared model's idle timer must outlive it.
     kernel: tokio::runtime::Handle,
     service: Arc<DictationService>,
+    owner: String,
+    provider: DictationProvider,
     languages: RecognitionLanguages,
 }
 
@@ -77,8 +84,11 @@ impl LocalCallTranscriber {
         } else {
             service.recognition_languages(owner)
         };
+        let provider = service.resolve_caller_provider(owner);
         Self {
             kernel: tokio::runtime::Handle::current(),
+            owner: owner.to_owned(),
+            provider,
             languages,
             service,
         }
@@ -98,11 +108,15 @@ impl CallTranscriber for LocalCallTranscriber {
     }
 
     fn early_decode(&self) -> bool {
-        self.service.uses_parakeet()
+        !self.leaves_phone() && self.service.uses_parakeet()
     }
 
     fn decodes_slowly(&self) -> bool {
         crate::phone_cores::SpeechCores::default().are_few()
+    }
+
+    fn leaves_phone(&self) -> bool {
+        self.provider != DictationProvider::Local
     }
 
     fn transcribe_16khz_pcm<'a>(&'a self, pcm: &'a [u8]) -> CallFuture<'a, String> {
@@ -110,10 +124,15 @@ impl CallTranscriber for LocalCallTranscriber {
             if pcm.len() < 2 {
                 return Ok(String::new());
             }
-            let speech = prepare_local_samples(pcm, !self.service.uses_parakeet());
             let heard = self
                 .service
-                .recognize_caller(&self.kernel, speech, self.languages.clone())
+                .recognize_caller_pcm(
+                    &self.kernel,
+                    &self.owner,
+                    self.provider,
+                    pcm,
+                    self.languages.clone(),
+                )
                 .await?;
             Ok(heard.text)
         })

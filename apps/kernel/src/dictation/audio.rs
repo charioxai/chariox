@@ -260,14 +260,27 @@ impl AudioUploads {
     }
 }
 
-/// Target RMS level for utterance-level AGC before local recognition (-17.5 dBFS), capped so
-/// quiet mic speech becomes clear without clipping loud speech or amplifying silence.
-const SPEECH_AGC_MIN_RMS: f32 = 0.001_259; // -58 dBFS
-const SPEECH_AGC_TARGET_RMS: f32 = 0.133_352; // -17.5 dBFS
-const SPEECH_AGC_MAX_GAIN: f32 = 7.943_282; // +18 dB
-const SPEECH_AGC_SOFT_KNEE: f32 = 0.707_946; // -3 dBFS
-const SPEECH_AGC_PEAK_CEILING: f32 = 0.891_251; // -1 dBFS
-const SPEECH_AGC_FRAME_SAMPLES: usize = crate::local::DICTATION_SAMPLE_RATE_HZ as usize / 50; // 20 ms
+/// Single-stage peak-safe linear gain for speech PCM before recognition: raises quiet speech
+/// linearly by one fixed factor per utterance up to peak `-3.0 dBFS` (capped at `+12.0 dB`) with
+/// zero soft-clipping, and leaves already-loud or silent/DC buffers untouched.
+pub(super) const SPEECH_GAIN_MIN_RMS: f64 = 0.001_259; // -58.0 dBFS
+pub(super) const SPEECH_GAIN_TARGET_RMS: f64 = 0.133_352; // -17.5 dBFS (already-loud guard)
+pub(super) const SPEECH_GAIN_TARGET_PEAK: f64 = 0.707_946; // -3.0 dBFS (no clipping)
+pub(super) const SPEECH_GAIN_MAX: f64 = 3.981_072; // +12.0 dB max fixed gain
+
+/// Computes one fixed linear gain factor for an utterance from its DC-removed AC RMS and peak
+/// (both normalized to `1.0` full scale). Returns `None` when no boost should be applied.
+pub(super) fn linear_speech_gain(ac_rms: f64, peak: f64) -> Option<f64> {
+    if ac_rms <= SPEECH_GAIN_MIN_RMS
+        || peak <= SPEECH_GAIN_MIN_RMS
+        || ac_rms >= SPEECH_GAIN_TARGET_RMS
+        || peak >= SPEECH_GAIN_TARGET_PEAK
+    {
+        return None;
+    }
+    let gain = (SPEECH_GAIN_TARGET_PEAK / peak).clamp(1.0, SPEECH_GAIN_MAX);
+    (gain > 1.01).then_some(gain)
+}
 
 /// Leading/trailing silence padding (250 ms at 16 kHz) added before Whisper inference so
 /// tightly-cropped utterances keep clean acoustic boundaries.
@@ -450,79 +463,32 @@ pub(crate) fn pcm16_to_f32(pcm: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-fn soft_limit_f32(sample: f32) -> f32 {
-    let mag = sample.abs();
-    if mag <= SPEECH_AGC_SOFT_KNEE {
-        return sample;
-    }
-    let headroom = SPEECH_AGC_PEAK_CEILING - SPEECH_AGC_SOFT_KNEE;
-    let excess = (mag - SPEECH_AGC_SOFT_KNEE) / headroom;
-    sample.signum() * (SPEECH_AGC_SOFT_KNEE + headroom * excess.tanh())
-}
-
-/// Applies DC-removed, soft-limited active-speech AGC to lift quiet speech toward `-17.5 dBFS` RMS
-/// before local recognition without letting brief tap clicks collapse gain. Returns applied gain
-/// in dB (`0.0` when unchanged).
+/// Applies DC-removed, strictly linear peak-limited gain per utterance (up to peak `-3.0 dBFS`,
+/// capped at `+12.0 dB`, zero soft-clipping) before local recognition. Returns applied gain in dB
+/// (`0.0` when unchanged).
 pub(crate) fn normalize_speech_pcm(samples: &mut [f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
     }
     let count = samples.len() as f64;
-    let mean = (samples.iter().map(|&s| f64::from(s)).sum::<f64>() / count) as f32;
+    let mean = samples.iter().map(|&s| f64::from(s)).sum::<f64>() / count;
     let mut ac_sum_sq = 0.0_f64;
+    let mut peak = 0.0_f64;
     for &sample in samples.iter() {
-        let diff = f64::from(sample - mean);
+        let diff = f64::from(sample) - mean;
         ac_sum_sq += diff * diff;
+        peak = peak.max(diff.abs());
     }
-    let ac_rms = (ac_sum_sq / count).sqrt() as f32;
-    if ac_rms <= SPEECH_AGC_MIN_RMS {
+    let ac_rms = (ac_sum_sq / count).sqrt();
+    let Some(gain) = linear_speech_gain(ac_rms, peak) else {
         return 0.0;
-    }
-    let mut active_frame_rms: Vec<f32> = Vec::new();
-    for frame in samples.chunks(SPEECH_AGC_FRAME_SAMPLES) {
-        if frame.is_empty() {
-            continue;
-        }
-        let sq: f64 = frame
-            .iter()
-            .map(|&s| {
-                let d = f64::from(s - mean);
-                d * d
-            })
-            .sum();
-        let rms = (sq / frame.len() as f64).sqrt() as f32;
-        if rms >= SPEECH_AGC_MIN_RMS {
-            active_frame_rms.push(rms);
-        }
-    }
-    let speech_rms = if !active_frame_rms.is_empty() {
-        active_frame_rms.sort_by(f32::total_cmp);
-        let trim_top = if active_frame_rms.len() >= 5 {
-            (active_frame_rms.len() / 10).clamp(1, active_frame_rms.len() / 5)
-        } else {
-            0
-        };
-        let kept = &active_frame_rms[..active_frame_rms.len() - trim_top];
-        (kept
-            .iter()
-            .map(|&r| f64::from(r) * f64::from(r))
-            .sum::<f64>()
-            / kept.len() as f64)
-            .sqrt() as f32
-    } else {
-        ac_rms
     };
-    if speech_rms <= SPEECH_AGC_MIN_RMS || speech_rms >= SPEECH_AGC_TARGET_RMS {
-        return 0.0;
-    }
-    let gain = (SPEECH_AGC_TARGET_RMS / speech_rms).clamp(1.0, SPEECH_AGC_MAX_GAIN);
-    if gain <= 1.01 {
-        return 0.0;
-    }
+    let mean_f32 = mean as f32;
+    let gain_f32 = gain as f32;
     for sample in samples.iter_mut() {
-        *sample = soft_limit_f32((*sample - mean) * gain).clamp(-1.0, 1.0);
+        *sample = ((*sample - mean_f32) * gain_f32).clamp(-1.0, 1.0);
     }
-    20.0 * gain.log10()
+    (20.0 * gain.log10()) as f32
 }
 
 /// Converts 16 kHz mono s16le PCM to float, applies peak-safe AGC, and optionally pads

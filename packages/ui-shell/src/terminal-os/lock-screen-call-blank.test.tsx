@@ -7,6 +7,8 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { createDataStore, type KernelEntry, type KernelRequest } from "@chariox/terminal-domain"
 import { DataProvider } from "./data/data-context.js"
+import { fakeElementTiming } from "./fake-element-timing.js"
+import { glassMarks, reportGlassIn } from "./glass-mark.js"
 import DeviceLockScreen from "./lock-screen.js"
 import { FakeKernel, id, mount } from "./shell-test-support.js"
 
@@ -133,4 +135,39 @@ test("row 1554: DeviceLockScreen clears blanking immediately when callActive tur
   assert.equal(container.getAttribute("data-lock-blanked"), null, "fresh idle window after call ends")
   await settle(80)
   assert.equal(container.getAttribute("data-lock-blanked"), "true", "idle blanking resumes after call ends")
+})
+
+test("row 2382: the page says that its lock screen is lit only while the browser shows more than black", async t => {
+  document.title = "Chariox"
+  const container = document.createElement("div")
+  container.className = "terminal-os"
+  document.body.appendChild(container)
+  const root = createRoot(container)
+  const { paint } = fakeElementTiming(t, window)
+  const stop = reportGlassIn(document)
+  t.after(async () => { await act(async () => root.unmount()); container.remove(); stop() })
+  const nav = {
+    requestKernel: async () => ({ Device: { result: lockedStatus } }),
+    watchKernelResource: () => () => {},
+    watchKernelFeed: () => () => {},
+  } as never
+  const store = createDataStore(nav)
+  const show = (callActive: boolean) => act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <DeviceLockScreen navigator={nav} kernelId={id("phone-1")} machineName="Personal phone" initialState={lockedStatus.lock} idleBlankMs={40} callActive={callActive} />
+      </DataProvider>,
+    )
+  })
+  const says = () => [document.title.includes(glassMarks.lock), document.title.includes(glassMarks.lit)]
+
+  await show(false)
+  paint()
+  assert.deepEqual(says(), [true, true])
+  await settle(80)
+  assert.deepEqual(says(), [true, false], "black, and nothing of the unlocked screen is left")
+  await show(true)
+  assert.deepEqual(says(), [true, false], "the browser has not shown it yet")
+  paint()
+  assert.deepEqual(says(), [true, true])
 })

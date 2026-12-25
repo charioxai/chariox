@@ -24,6 +24,7 @@ import { useAgentsSearch } from "../data/use-agents-search.js"
 import { AgentDot } from "../agent-pane.js"
 import { MachineReach } from "../kernel-status.js"
 import { DataTable, sortRows, type DataTableColumn, type SortState } from "../data-table.js"
+import { useOutsidePressDismiss } from "../dismiss-gesture.js"
 import { Icon } from "../icon.js"
 import { hasProviderIcon, ProviderIcon } from "../provider-icon.js"
 import { ActionControl } from "../action-control.js"
@@ -206,19 +207,23 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
   // An agent that leaves the list (deleted, or its Room archived) takes its menu with it.
   useEffect(() => { if (rowMenu && !visibleAgents.rows.some(row => personAgentKey(row) === personAgentKey(rowMenu.row))) setRowMenu(null) }, [rowMenu, visibleAgents.rows])
   // Outside click and Esc: a pinned expanded panel goes back to compact (the slot closes an unpinned one). A menu or the search field takes Esc first.
+  useOutsidePressDismiss(
+    () => panel.current?.ownerDocument,
+    pinned && width === "expanded",
+    target => Boolean(
+      panel.current?.contains(target)
+      || startButton()?.contains(target)
+      || target?.closest?.(".provider-menu, .app-popup-layer, .session-flyout-panel, [data-dock], .toast, .undo-toast, .ds-toast, .ds-toast-region"),
+    ),
+    () => place.setWidth("compact"),
+  )
   useEffect(() => {
     if (!pinned || width !== "expanded") return
     const doc = panel.current!.ownerDocument
-    const away = () => place.setWidth("compact")
-    const key = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented && !menu && !rowMenu && !roomMenu) { event.preventDefault(); away() } }
-    const outside = (event: PointerEvent) => {
-      const target = event.target as Element
-      if (panel.current?.contains(target) || startButton()?.contains(target) || target.closest?.(".provider-menu, .app-popup-layer, .session-flyout-panel, [data-dock], .toast, .undo-toast, .ds-toast, .ds-toast-region")) return
-      away()
-    }
-    doc.addEventListener("keydown", key); doc.addEventListener("pointerdown", outside, { passive: true })
-    return () => { doc.removeEventListener("keydown", key); doc.removeEventListener("pointerdown", outside) }
-  }, [menu, rowMenu, roomMenu, place, startButton, width, pinned])
+    const key = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented && !menu && !rowMenu && !roomMenu) { event.preventDefault(); place.setWidth("compact") } }
+    doc.addEventListener("keydown", key)
+    return () => { doc.removeEventListener("keydown", key) }
+  }, [menu, rowMenu, roomMenu, place, width, pinned])
   useEffect(() => {
     if (takeFocus) panel.current?.querySelector<HTMLInputElement>(".agents-search input")?.focus({ preventScroll: true })
     // The selected agent is in view when the panel opens; skip DOM query/reflow when nothing is selected,
@@ -508,15 +513,7 @@ function FilterPopover({ anchor, values, group, open, onRow, close }: {
 }) {
   const panel = useRef<HTMLDivElement>(null)
   // A click in one of its lists (they sit beside it, outside its box) leaves the popover open.
-  const lastDown = useRef<Element | null>(null)
-  useEffect(() => {
-    const doc = anchor.ownerDocument
-    const down = (event: PointerEvent) => { lastDown.current = event.target as Element }
-    const key = () => { lastDown.current = null }
-    doc.addEventListener("pointerdown", down, { capture: true, passive: true }); doc.addEventListener("keydown", key, true)
-    return () => { doc.removeEventListener("pointerdown", down, true); doc.removeEventListener("keydown", key, true) }
-  }, [anchor])
-  useChoiceMenu(anchor, panel, () => { if (!lastDown.current?.closest?.(".agents-filter-menu")) close() }, values)
+  useChoiceMenu(anchor, panel, close, values, "auto", true, false, null, ".agents-filter-menu")
   const host = anchor.closest<HTMLElement>(".shell") ?? anchor.ownerDocument.body
   const row = (kind: "machine" | "project" | "room" | "group", label: string, value: string) => {
     const props = { type: "button" as const, role: "menuitem" as const, className: `agent-option-row agents-filter-row${open === kind ? " open" : ""}`, "data-filter-row": kind, "aria-haspopup": "menu" as const, "aria-expanded": open === kind, "aria-label": `${label}: ${value}`, onClick: onRow(kind) }

@@ -125,24 +125,6 @@ fn row_1409_a_load_that_waits_for_its_turn_does_not_begin_once_the_phone_is_used
     assert!(engine.is_loaded());
 }
 
-/// The packed model with these files in it.
-fn packed(dir: &Path, names: &[&str]) -> PathBuf {
-    let archive = dir.join("model.part");
-    let pack = "import io,sys,tarfile
-with tarfile.open(sys.argv[1], 'w:bz2') as bundle:
-    for name in sys.argv[2:]:
-        file = tarfile.TarInfo('model/' + name); file.size = 3
-        bundle.addfile(file, io.BytesIO(b'new'))";
-    let made = Command::new("/usr/bin/python3")
-        .args(["-I", "-c", pack])
-        .arg(&archive)
-        .args(names)
-        .status()
-        .unwrap();
-    assert!(made.success());
-    archive
-}
-
 fn names_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .unwrap()
@@ -154,6 +136,8 @@ fn names_in(dir: &Path) -> Vec<String> {
 
 #[test]
 fn row_1974_an_interrupted_unpacking_leaves_nothing_behind() {
+    use super::super::catalog::ModelSpec;
+
     const FILES: [&str; 4] = [
         "decoder.int8.onnx",
         "encoder.int8.onnx",
@@ -167,39 +151,70 @@ fn row_1974_an_interrupted_unpacking_leaves_nothing_behind() {
         std::fs::create_dir_all(folder).unwrap();
         std::fs::write(folder.join("encoder.int8.onnx"), "half").unwrap();
     };
-    let unpack = |archive: &Path| {
-        let mut unpack = command("install");
-        unpack.arg(archive).arg(&model).output().unwrap().status
+    let make_parts = |names: &[&str], body: &[u8]| -> Vec<(ModelSpec, PathBuf)> {
+        names
+            .iter()
+            .map(|name| {
+                let spec = ModelSpec {
+                    id: (*name).into(),
+                    file_name: (*name).into(),
+                    url: String::new(),
+                    sha256: String::new(),
+                    size_bytes: body.len() as u64,
+                };
+                let partial = spec.partial_path(dir);
+                std::fs::write(&partial, body).unwrap();
+                (spec, partial)
+            })
+            .collect()
     };
+
+    // An incomplete install leaves the existing model untouched and removes staging.
     interrupted(&new);
-    // An archive that is not complete takes nothing away and leaves nothing.
     interrupted(&model);
-    assert!(!unpack(&packed(dir, &FILES[..3])).success());
-    assert_eq!(names_in(dir), ["model.part", ID]);
+    let mut bad = make_parts(&FILES[..3], b"new");
+    bad[0].0.size_bytes = 99;
+    let bad_refs: Vec<_> = bad.iter().map(|(s, p)| (s, p.clone())).collect();
+    assert!(install_files(&bad_refs, &model).is_err());
+    assert!(!new.exists());
     assert_eq!(names_in(&model), FILES[1..2]);
+
+    // A complete four-file install atomically replaces the model with no leftovers.
     interrupted(&new);
-    assert!(unpack(&packed(dir, &FILES)).success());
-    assert_eq!(names_in(dir), ["model.part", ID]);
+    let good = make_parts(&FILES, b"new");
+    let good_refs: Vec<_> = good.iter().map(|(s, p)| (s, p.clone())).collect();
+    install_files(&good_refs, &model).unwrap();
+    assert_eq!(names_in(dir), [ID]);
     assert_eq!(names_in(&model), FILES);
     assert_eq!(std::fs::read(model.join(FILES[1])).unwrap(), b"new");
-    // Nobody tries again: it goes when the machine starts. What was fetched stays.
+
+    // Nobody tries again: interrupted staging dirs go on startup while .part files stay.
+    std::fs::write(dir.join("encoder.int8.onnx.part"), b"partial").unwrap();
     interrupted(&new);
     interrupted(&dir.join(LIBRARY_NEW));
     clear_interrupted(dir);
-    assert_eq!(names_in(dir), ["model.part", ID]);
+    assert_eq!(names_in(dir), ["encoder.int8.onnx.part", ID]);
 }
 
 #[test]
 fn row_1974_an_unpacking_ends_with_the_kernel_that_started_it() {
     let dir = TestTempDir::new("unpacking");
-    let archive = dir.path().join("model.part");
-    // Nobody ever writes into it, so the unpacking waits.
-    let made = Command::new("/usr/bin/mkfifo").arg(&archive).status();
+    let wheel = dir.path().join("wheel.part");
+    // Nobody ever writes into it, so the library installer waits after creating `new`.
+    let made = Command::new("/usr/bin/mkfifo").arg(&wheel).status();
     assert!(made.unwrap().success());
-    let (new, model) = (dir.path().join(format!("{ID}.new")), dir.path().join(ID));
+    let new = dir.path().join(LIBRARY_NEW);
     let mut unpacking = std::thread::spawn(move || {
-        let unpacking = command("install").arg(archive).arg(model).spawn().unwrap();
+        let mut unpacking = command("library").arg(&new).arg(wheel).spawn().unwrap();
+        let waited = Instant::now();
         while !new.is_dir() {
+            if let Some(status) = unpacking.try_wait().unwrap() {
+                panic!("library helper exited before creating staging dir: {status}");
+            }
+            assert!(
+                waited.elapsed() < Duration::from_secs(5),
+                "library helper did not create staging dir"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
         unpacking

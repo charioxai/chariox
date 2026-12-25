@@ -9,7 +9,13 @@ use std::path::{Path, PathBuf};
 /// The file as text. Bytes of a name that are no text read as U+FFFD; the fields the system
 /// writes are plain ASCII and stay as they are.
 pub(crate) fn text(path: impl AsRef<Path>) -> io::Result<String> {
-    std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+    use std::io::Read as _;
+    // /proc files report st_size = 0, so std::fs::read starts at 32 bytes and
+    // issues 4-5 tiny reads per file. Pre-size once to cover typical stat lines.
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::with_capacity(512);
+    file.read_to_end(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// A path as the system wrote it, byte for byte.

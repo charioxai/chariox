@@ -35,6 +35,23 @@ test('MD-DISPLAY unchanged JPEG serial still rechecks fine PNG detail at deadlin
  }finally{await r.close()}
 });
 
+test('row 2285: a picture that stays the same is checked less and less often; other pixels, a new picture, an input or another page start again',async()=>{
+ let now=0,value=1,reads=0,page={...binding,source:{}};
+ const r=new NativeRefiner(async()=>{reads++;return{data_base64:String(value)}},{quietMs:0,now:()=>now,pixels:{run:async(_op,{data})=>({width:1,height:1,pixels:Buffer.from(data)}),close:async()=>{}}});
+ const rest=async ms=>{const from=reads;for(const end=now+ms;now<end;now+=50){r.request(page,0,()=>true);await r.active;}return reads-from;};
+ try{
+  assert((await rest(8000))<=7,'eight seconds of a paused film: not 32 screenshots');
+  assert((await rest(60000))<=16,'later: one every four seconds');
+  value=2;let waited=0;while(r.latest?.pixels.pixels.toString()!=='2'&&waited<6000){await rest(50);waited+=50;}
+  assert(waited<=4050,`fine detail the lossy source hides still arrives (${waited} ms)`);
+  assert((await rest(1000))>=2,'and is followed closely again');
+  for(const [what,change] of [['a new picture',{serial:2}],['an input',{epoch:2}],['another source',{source:{}}],['another page',{document:'e'}]]){
+   await rest(20000);page={...page,...change};assert.equal(await rest(50),1,`${what} is checked at once`);
+   assert((await rest(600))>=2,`${what} is followed closely`);
+  }
+ }finally{await r.close()}
+});
+
 test('MD-DISPLAY cached repair RGB avoids tile re-encoding but never skips deadline capture',async()=>{
  let now=200,reads=0,preparations=0,value=1;
  const r=new NativeRefiner(async()=>{reads++;return{data_base64:'png'}},{quietMs:80,now:()=>now,prepareTiles:true,pixels:{

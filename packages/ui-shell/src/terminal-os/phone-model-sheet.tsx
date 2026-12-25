@@ -36,12 +36,15 @@ import {
   type ProviderModelChoice,
 } from "@chariox/terminal-domain"
 import { accessModeIcon, hasNamedProvider, type AgentSettings } from "./agent-settings.js"
+import { useBackdropDismiss } from "./dismiss-gesture.js"
 import { ensureHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Icon } from "./icon.js"
 import { LiveKernelStatus, useKernelRoster } from "./kernel-status.js"
 import { pickNewRoomOption } from "./new-room-selection.js"
 import { leaveMoving } from "./phone-leave.js"
+import { usePhoneOverlay } from "./phone-overlay.js"
 import { createSheetDrag } from "./phone-sheet-drag.js"
+import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { ProviderIcon } from "./provider-icon.js"
 import { reportUiError } from "./ui-error.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
@@ -450,6 +453,8 @@ const SheetBody = memo(function SheetBody({
   }
 
   const target = host ?? (typeof document !== "undefined" ? document.body : null)
+  usePhoneOverlay(() => target, Boolean(target), onClose)
+  usePhoneScreenBack(activeSetting ? () => setSubKey(null) : onClose)
   useFastTouchTap(sheetRef, Boolean(target), ".phone-model-sheet-row, .phone-model-sheet-close", ".phone-model-sheet-body")
   useLayoutEffect(() => {
     ensureHeadStyle(target?.ownerDocument, "phone-model-sheet", phoneModelSheetStyles)
@@ -545,6 +550,8 @@ const SheetBody = memo(function SheetBody({
     }
   }, [target])
 
+  const backdropDismiss = useBackdropDismiss(onClose)
+
   if (!target) return null
 
   return createPortal(
@@ -552,7 +559,7 @@ const SheetBody = memo(function SheetBody({
       ref={scrimRef}
       className="phone-model-sheet-scrim"
       data-phone-model-sheet-scrim
-      onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}
+      {...backdropDismiss}
     >
         <div ref={backdropRef} className="phone-model-sheet-backdrop" aria-hidden="true" />
         <div
@@ -727,6 +734,12 @@ const RoomSheet = memo(function RoomSheet(props: Extract<PhoneModelSheetProps, {
     () => launchOf(navigator.launch.get(), agent.kernelId),
   )
   const config = settings.config
+  useEffect(() => {
+    const scope = config && (hasNamedProvider(config.provider) || config.workerKernelId)
+      ? { provider: hasNamedProvider(config.provider) ? config.provider : "", account: config.accountProfile, ...(config.workerKernelId ? { workerKernelId: config.workerKernelId } : {}) }
+      : undefined
+    navigator.warmLaunch?.(agent.kernelId, scope, undefined, { refresh: true })
+  }, [navigator, agent.kernelId, config?.provider, config?.accountProfile, config?.workerKernelId])
   if (!config) return null
   const executesOn = config.workerKernelId ?? null
   const executionRoute = route ?? (executesOn ? { target: kernels.byId[executesOn]?.name ?? executesOn, target_kernel_id: executesOn, via: kernelName, via_kernel_id: agent.kernelId } : undefined)
@@ -892,6 +905,11 @@ const NewRoomSheet = memo(function NewRoomSheet(props: Extract<PhoneModelSheetPr
   const form = useMemo(() => resolveNewRoom({ kernelId: (kernel ?? "") as KernelId, kernelName: present?.name ?? "", launch, alias: "", picks: selection.picks, now: Date.now() }), [kernel, present?.name, present?.machineName, launch, selection.picks, providerRegistry])
   const provider = form.rows.find(row => row.key === "provider")?.value ?? ""
   const account = form.rows.find(row => row.key === "account")?.value ?? ""
+  useEffect(() => {
+    if (!kernel) return
+    const scope = provider && account && selection.picks.account ? { provider, account } : undefined
+    navigator.warmLaunch?.(kernel, scope, undefined, { refresh: true })
+  }, [navigator, kernel, provider, account, selection.picks.account])
   const modelRow = form.rows.find(row => row.key === "model")!
   const variantRow = form.rows.find(row => row.key === "variant")!
   const modeRow = form.rows.find(row => row.key === "mode")!

@@ -4,7 +4,8 @@ import "./test-dom.js"
 import { captureUiErrors } from "./test-ui-errors.js"
 import assert from "node:assert/strict"
 import test from "node:test"
-import { act } from "react"
+import { act, createElement, useState } from "react"
+import { createRoot } from "react-dom/client"
 import type { DictationRecorder } from "@chariox/terminal-domain"
 import { mount } from "./shell-test-support.js"
 
@@ -127,3 +128,154 @@ for (const compact of [false, true]) {
     assert.ok(shell.doc.querySelector("[data-action='prompt-plus']"), "plus button returns after cancel")
   })
 }
+
+test("row 2440: dictation waveform isolates its own layer without per-bar transitions and updates DOM without re-rendering PromptBar", async t => {
+  const { dictationWaveformStyles } = await import("./dictation-waveform.js")
+  assert.match(dictationWaveformStyles, /\.dictation-waveform\s*\{[^}]*contain:\s*layout style paint/, "waveform container isolates layout/style/paint")
+  assert.doesNotMatch(dictationWaveformStyles, /\.dictation-waveform-bar\s*\{[^}]*will-change:\s*transform/, "individual waveform bars must not create 36 separate GPU layers")
+  assert.doesNotMatch(dictationWaveformStyles, /\.dictation-waveform-bar\s*\{[^}]*transition:/, "waveform bars must not run continuous CSS transform/background transitions")
+
+  let emitLevel: ((level: number) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin(_onPcm, onLevel) {
+      emitLevel = onLevel ?? null
+      return { stop: async () => speech, abort() {} }
+    },
+    async beginLive(_onPcm, onLevel) {
+      emitLevel = onLevel ?? null
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.ok(emitLevel, "dictation started with live level callback")
+
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const waveform = shell.doc.querySelector<HTMLElement>("[data-dictation-waveform='listening']")!
+  let nonWaveformMutations = 0
+  const MutationObserverCtor = shell.doc.defaultView!.MutationObserver
+  const observer = new MutationObserverCtor((records: MutationRecord[]) => {
+    for (const record of records) {
+      const target = record.target as HTMLElement
+      if (!target.closest?.(".dictation-waveform")) nonWaveformMutations += 1
+    }
+  })
+  observer.observe(bar, { subtree: true, attributes: true, childList: true })
+  t.after(() => observer.disconnect())
+
+  const sendLevel = emitLevel as unknown as (level: number) => void
+  // Silent ticks must leave the flat waveform untouched.
+  for (let i = 0; i < 5; i += 1) sendLevel(0)
+  assert.equal(waveform.dataset.dictationSilent, "true")
+
+  // First audible tick updates immediately; rapid burst within the 100 ms frame window coalesces.
+  sendLevel(0.75)
+  assert.equal(waveform.dataset.dictationSilent, "false")
+  const bars = waveform.querySelectorAll<HTMLElement>(".dictation-waveform-bar")
+  assert.equal(bars[bars.length - 1]!.dataset.active, "true")
+  const firstTransform = bars[bars.length - 1]!.style.transform
+  sendLevel(0.25)
+  assert.equal(bars[bars.length - 1]!.style.transform, firstTransform, "burst inside frame interval is coalesced")
+  await new Promise(resolve => setTimeout(resolve, 120))
+  assert.notEqual(bars[bars.length - 1]!.style.transform, firstTransform, "coalesced level paints once frame interval elapses")
+  assert.equal(nonWaveformMutations, 0, "live level ticks must not mutate PromptBar DOM outside .dictation-waveform")
+})
+
+test("row 2440: waveform bars flatten immediately on transcribing and after parent re-renders while a silent tick is throttled", async t => {
+  let emitLevel: ((level: number) => void) | null = null
+  let releaseStop: (() => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin(_onPcm, onLevel) {
+      emitLevel = onLevel ?? null
+      return {
+        stop: () => new Promise<Uint8Array>(resolve => { releaseStop = () => resolve(speech) }),
+        abort() {},
+      }
+    },
+    async beginLive(_onPcm, onLevel) {
+      emitLevel = onLevel ?? null
+      return {
+        stop: () => new Promise<void>(resolve => { releaseStop = () => resolve() }),
+        abort() {},
+      }
+    },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.ok(emitLevel, "dictation started with live level callback")
+  const sendLevel = emitLevel as unknown as (level: number) => void
+
+  const waveform = shell.doc.querySelector<HTMLElement>("[data-dictation-waveform='listening']")!
+  const bars = () => Array.from(waveform.querySelectorAll<HTMLElement>(".dictation-waveform-bar"))
+
+  // Case 1: direct parent re-render (e.g. partialText update) during "listening" while a silent
+  // tick is queued in the 100 ms throttle window must not freeze active bars or drop the pending paint.
+  const { DictationWaveform } = await import("./dictation-waveform.js")
+  const listeners = new Set<(next: readonly number[]) => void>()
+  let snapshot: readonly number[] = Array.from({ length: 8 }, () => 0)
+  const feed = {
+    snapshot: () => snapshot,
+    subscribe: (listener: (next: readonly number[]) => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+  const publish = (next: readonly number[]) => {
+    snapshot = next
+    for (const listener of listeners) listener(next)
+  }
+  let triggerParentRender!: (label: string) => void
+  const Host = () => {
+    const [partial, setPartial] = useState("")
+    triggerParentRender = setPartial
+    return createElement(
+      "div",
+      { "data-partial": partial },
+      createElement(DictationWaveform, { phase: "listening", levels: snapshot, levelFeed: feed }),
+    )
+  }
+  const hostEl = shell.doc.createElement("div")
+  shell.doc.body.appendChild(hostEl)
+  const root = createRoot(hostEl)
+  t.after(async () => { await act(async () => { root.unmount() }); hostEl.remove() })
+  await act(async () => { root.render(createElement(Host)) })
+  const directWaveform = hostEl.querySelector<HTMLElement>("[data-dictation-waveform='listening']")!
+  const directBars = () => Array.from(directWaveform.querySelectorAll<HTMLElement>(".dictation-waveform-bar"))
+  publish([0, 0, 0, 0, 0, 0, 0, 0.85])
+  assert.equal(directBars()[7]!.dataset.active, "true")
+  publish([0, 0, 0, 0, 0, 0, 0, 0])
+  await act(async () => { triggerParentRender("hello") })
+  await new Promise(resolve => setTimeout(resolve, 130))
+  assert.equal(directWaveform.dataset.dictationSilent, "true", "throttled silent update must paint after parent re-render")
+  for (const bar of directBars()) {
+    assert.equal(bar.dataset.active, "false", "no bar may stay frozen active after parent re-render + throttled silence")
+    assert.equal(bar.style.transform, "scaleY(0.1)", "every bar must flatten to scaleY(0.1) after throttled silence")
+  }
+
+  // Case 2: real PromptBar loud level followed immediately (< 100 ms) by Stop -> "transcribing" must flatten every bar at once.
+  sendLevel(0.85)
+  assert.equal(bars()[bars().length - 1]!.dataset.active, "true")
+  await shell.click(mic)
+  const transcribingWaveform = shell.doc.querySelector<HTMLElement>("[data-dictation-waveform='transcribing']")
+  assert.ok(transcribingWaveform, "stopping dictation enters transcribing phase")
+  assert.equal(transcribingWaveform.dataset.dictationSilent, "true", "transcribing waveform is silent")
+  for (const bar of Array.from(transcribingWaveform.querySelectorAll<HTMLElement>(".dictation-waveform-bar"))) {
+    assert.equal(bar.dataset.active, "false", "transcribing bar must not stay frozen data-active='true'")
+    assert.equal(bar.style.transform, "scaleY(0.1)", "transcribing bar must flatten to scaleY(0.1)")
+  }
+
+  if (releaseStop) {
+    await act(async () => {
+      releaseStop!()
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
+  }
+})

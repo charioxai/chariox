@@ -9,6 +9,7 @@ import { roomListResource, type KernelId, type Navigator } from "@chariox/termin
 
 import { useAppDevMode, type RemoteDevPackPayload } from "../data/use-app-dev-mode.js"
 import { useOptionalResource } from "../data/use-resource.js"
+import { useOutsidePressDismiss } from "../dismiss-gesture.js"
 import { Icon } from "../icon.js"
 
 const formatJson = (value: unknown) => {
@@ -168,6 +169,12 @@ export const AppDevModePanel = memo(function AppDevModePanel({
   }, [state.pendingOperation, dev.pushRemoteBundle.busy, dev.installationsReady, state.enabled, watching, state.mode])
 
   // UI Rule 2: headerless panel; Esc and clicking outside close it.
+  useOutsidePressDismiss(
+    () => panelRef.current?.ownerDocument,
+    true,
+    target => Boolean(panelRef.current?.contains(target) || target?.closest?.("[data-action='toggle-app-dev-mode']")),
+    onClose,
+  )
   useEffect(() => {
     const doc = panelRef.current?.ownerDocument
     if (!doc) return
@@ -177,18 +184,9 @@ export const AppDevModePanel = memo(function AppDevModePanel({
         onClose()
       }
     }
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node | null
-      if (!target || !panelRef.current) return
-      if (panelRef.current.contains(target)) return
-      if (target instanceof doc.defaultView!.Element && target.closest("[data-action='toggle-app-dev-mode']")) return
-      onClose()
-    }
     doc.addEventListener("keydown", onKeyDown)
-    doc.addEventListener("pointerdown", onPointerDown, { passive: true })
     return () => {
       doc.removeEventListener("keydown", onKeyDown)
-      doc.removeEventListener("pointerdown", onPointerDown)
     }
   }, [onClose])
 

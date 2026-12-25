@@ -14,6 +14,7 @@ const UNRUN_LINES_SETTLE: Duration = Duration::from_millis(400);
 
 pub(super) struct Pumped {
     pub output_changed: bool,
+    pub output_closed: bool,
     pub fired: Fired,
 }
 
@@ -24,10 +25,13 @@ impl Terminal {
     pub(super) fn pump_output(&mut self, pty: &mut PtyManager, now: Instant) -> Pumped {
         let mut pumped = Pumped {
             output_changed: false,
+            output_closed: false,
             fired: Fired::new(),
         };
         if let Some(run_id) = self.run_id.clone() {
-            pumped.output_changed = self.drain(pty, &run_id, now, &mut pumped.fired).0;
+            let (changed, closed) = self.drain(pty, &run_id, now, &mut pumped.fired);
+            pumped.output_changed = changed;
+            pumped.output_closed = closed;
         }
         pumped
     }
@@ -35,6 +39,7 @@ impl Terminal {
     pub(super) fn pump(&mut self, pty: &mut PtyManager, now: Instant) -> Pumped {
         let mut pumped = Pumped {
             output_changed: false,
+            output_closed: false,
             fired: Fired::new(),
         };
         let Some(run_id) = self.run_id.clone() else {
@@ -42,6 +47,7 @@ impl Terminal {
         };
         let (produced, output_closed) = self.drain(pty, &run_id, now, &mut pumped.fired);
         pumped.output_changed |= produced;
+        pumped.output_closed = output_closed;
         if let Ok(PtyProcessState::Exited { exit_code, signal }) = pty.poll_process_state(&run_id) {
             // A job still in the session can hold the PTY open: the output
             // closes only once the sweep has ended it.

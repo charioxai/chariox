@@ -458,8 +458,9 @@ impl DaemonApp {
         provider_account_profiles
             .migrate_effective_defaults(crate::session::DEFAULT_LOCAL_USER_ID, &provider_home)?;
 
-        let dictation = crate::dictation::DictationService::new(
+        let dictation = crate::dictation::DictationService::new_with_vault(
             config.private_runtime_state_root().join("dictation"),
+            config.user_config.credential_vault.clone(),
         );
         let mut app = Self {
             agents: AgentServiceStore::new(

@@ -7,7 +7,7 @@ import { OpenArea } from "../design-system/OpenArea.js"
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
 import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type PointerEvent, type TouchEvent } from "react"
-import { useOnGlass } from "./glass-mark.js"
+import { OnGlass } from "./glass-mark.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import {
   IconBell,
@@ -45,6 +45,14 @@ import { PinKeypad, pinPadStyles } from "./pin-keypad.js"
 import { lockScreenStyles } from "./lock-screen-styles.js"
 import { formatRecentTimestamp } from "./recent-timestamp.js"
 import { outOfReach } from "./out-of-reach.js"
+import {
+  isPhoneSwipeTelemetryEnabled,
+  notePhoneLockWake,
+  PHONE_SWIPE_NO_END_MS,
+  reportPhoneSwipe,
+  type PhoneBlankSource,
+  type PhoneSwipeOutcome,
+} from "./phone-swipe-telemetry.js"
 
 warmHeadStyle("lock-screen", lockScreenStyles)
 warmHeadStyle("pin-keypad", pinPadStyles)
@@ -248,10 +256,7 @@ const talkNeedsUnlock = (state: LockTalk["state"]) =>
   state === "no_speech_model" || state === "no_agent" || state === "turned_off" || state === "voice_not_recorded" || state === "waits_for_unlock"
 
 /** Tells the phone, once this is on the glass, that the screen says what it does: it stays lit meanwhile. */
-function ListensMark() {
-  useOnGlass("listens")
-  return null
-}
+const ListensMark = () => <OnGlass surface="listens" />
 
 const talkBars = 36
 const restingLevels: readonly number[] = Array.from({ length: talkBars }, () => 0)
@@ -334,7 +339,6 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 }) {
   useHeadStyle("lock-screen", lockScreenStyles)
   useHeadStyle("pin-keypad", pinPadStyles)
-  useOnGlass("lock")
   const lock = useDeviceLock(navigator, kernelId, false)
   const state = lock.state ?? initialState
   const [stage, setStage] = useState<LockStage>("cover")
@@ -359,8 +363,19 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 
   const dialogRef = useRef<HTMLDivElement>(null)
   const submittingRef = useRef(false)
-  const swipeStartYRef = useRef<number | null>(null)
+  const swipeStartRef = useRef<{ readonly x: number; readonly y: number; readonly touchId?: number } | null>(null)
+  const multiTouchActiveRef = useRef(false)
   const wokeOnPointerRef = useRef(false)
+  const wokeBlankSourceRef = useRef<PhoneBlankSource | undefined>(undefined)
+  const telemetrySwipeRef = useRef<{
+    readonly touchId: number | null
+    readonly startX: number
+    readonly startY: number
+    readonly startMs: number
+    readonly skipReason: PhoneSwipeOutcome | null
+    readonly blankSource?: PhoneBlankSource
+    noEndTimer: number | null
+  } | null>(null)
   const prevKernelBlankedRef = useRef(state.screen_blanked)
   const focusDialog = () => { dialogRef.current?.focus({ preventScroll: true }) }
 
@@ -375,7 +390,83 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 
   const emergencyActive = Boolean(emergency.activeCall)
   const holdingScreen = emergencyActive || callActive
-  const blanked = !holdingScreen && (idleBlanked || (state.screen_blanked && !localWokeKernelBlank))
+  const blankSource: PhoneBlankSource | undefined = holdingScreen
+    ? undefined
+    : idleBlanked
+      ? "idle"
+      : state.screen_blanked && !localWokeKernelBlank
+        ? "kernel"
+        : undefined
+  const blanked = blankSource !== undefined
+
+  useEffect(() => {
+    if (!blanked) notePhoneLockWake()
+  }, [blanked])
+
+  const swipeNow = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now())
+
+  const clearTelemetrySwipe = () => {
+    const pending = telemetrySwipeRef.current
+    telemetrySwipeRef.current = null
+    if (pending?.noEndTimer !== null && pending?.noEndTimer !== undefined) {
+      window.clearTimeout(pending.noEndTimer)
+    }
+    return pending
+  }
+
+  useEffect(() => () => { clearTelemetrySwipe() }, [])
+
+  const beginTelemetrySwipe = (
+    x: number,
+    y: number,
+    touchId: number | null,
+    skipReason: PhoneSwipeOutcome | null,
+    skipBlankSource?: PhoneBlankSource,
+  ) => {
+    if (!isPhoneSwipeTelemetryEnabled()) return
+    const prev = clearTelemetrySwipe()
+    if (prev) {
+      reportPhoneSwipe({
+        surface: "lock",
+        outcome: "no_end",
+        upwardPx: 0,
+        sidewaysPx: 0,
+        durationMs: swipeNow() - prev.startMs,
+        blankSource: prev.blankSource,
+      })
+    }
+    const startMs = swipeNow()
+    const entry: {
+      readonly touchId: number | null
+      readonly startX: number
+      readonly startY: number
+      readonly startMs: number
+      readonly skipReason: PhoneSwipeOutcome | null
+      readonly blankSource?: PhoneBlankSource
+      noEndTimer: number | null
+    } = {
+      touchId,
+      startX: x,
+      startY: y,
+      startMs,
+      skipReason,
+      ...(skipBlankSource ? { blankSource: skipBlankSource } : {}),
+      noEndTimer: null,
+    }
+    entry.noEndTimer = window.setTimeout(() => {
+      if (telemetrySwipeRef.current !== entry) return
+      telemetrySwipeRef.current = null
+      reportPhoneSwipe({
+        surface: "lock",
+        outcome: "no_end",
+        upwardPx: 0,
+        sidewaysPx: 0,
+        durationMs: swipeNow() - entry.startMs,
+        blankSource: entry.blankSource,
+      })
+    }, PHONE_SWIPE_NO_END_MS)
+    telemetrySwipeRef.current = entry
+  }
 
   // Wake and keep the lock screen's idle timer clear while a call renders over the lock screen (Row 1554).
   useEffect(() => {
@@ -537,13 +628,24 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
     : MIN_PIN_LEN
   const isFourDigit = targetPinLength === MIN_PIN_LEN
 
-  const unlockWithoutPin = async (opts?: { readonly talk?: boolean; readonly target?: LockScreenNotificationTarget | null }) => {
-    if (submittingRef.current || lock.busy || shellOnlyLock) return
+  const unlockWithoutPin = async (opts?: {
+    readonly talk?: boolean
+    readonly target?: LockScreenNotificationTarget | null
+    readonly swipe?: { readonly upwardPx: number; readonly sidewaysPx: number; readonly durationMs: number }
+  }) => {
+    if (submittingRef.current || lock.busy || shellOnlyLock) {
+      if (opts?.swipe) {
+        const outcome: PhoneSwipeOutcome = submittingRef.current ? "submitting" : lock.busy ? "busy" : "shell_only_lock"
+        reportPhoneSwipe({ surface: "lock", outcome, ...opts.swipe })
+      }
+      return
+    }
     submittingRef.current = true
     setError(null)
     try {
       const result = await lock.unlock("")
       if (result.ok) {
+        if (opts?.swipe) reportPhoneSwipe({ surface: "lock", outcome: "unlocked", ...opts.swipe })
         const startTalk = opts?.talk ?? false
         const target = opts?.target ?? null
         setTalkMode(false)
@@ -554,6 +656,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
         onUnlocked?.({ startTalk, ...(target ? { target } : {}) })
         return
       }
+      if (opts?.swipe) reportPhoneSwipe({ surface: "lock", outcome: "refused", ...opts.swipe })
       setError(result.refusal?.message ?? "Could not unlock. Try again.")
       focusDialog()
     } finally {
@@ -561,12 +664,21 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
     }
   }
 
-  const openPinStage = (opts?: { readonly talk?: boolean; readonly initialDigit?: string; readonly target?: LockScreenNotificationTarget | null }) => {
-    if (shellOnlyLock) return
+  const openPinStage = (opts?: {
+    readonly talk?: boolean
+    readonly initialDigit?: string
+    readonly target?: LockScreenNotificationTarget | null
+    readonly swipe?: { readonly upwardPx: number; readonly sidewaysPx: number; readonly durationMs: number }
+  }) => {
+    if (shellOnlyLock) {
+      if (opts?.swipe) reportPhoneSwipe({ surface: "lock", outcome: "shell_only_lock", ...opts.swipe })
+      return
+    }
     if (!pinConfigured) {
       void unlockWithoutPin(opts)
       return
     }
+    if (opts?.swipe) reportPhoneSwipe({ surface: "lock", outcome: "pin_stage_opened", ...opts.swipe })
     setError(null)
     if (opts?.talk !== undefined) setTalkMode(opts.talk)
     if (opts?.target !== undefined) setPendingTarget(opts.target)
@@ -678,7 +790,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   }
 
   const wakeFromBlank = () => {
-    swipeStartYRef.current = null
+    swipeStartRef.current = null
     setIdleBlanked(false)
     if (state.screen_blanked) setLocalWokeKernelBlank(true)
     setPin("")
@@ -711,18 +823,20 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   const onPointerDownCapture = (event: PointerEvent<HTMLDivElement>) => {
     if (blanked) {
       wokeOnPointerRef.current = true
+      wokeBlankSourceRef.current = blankSource
       event.preventDefault()
       event.stopPropagation()
       wakeFromBlank()
       return
     }
     wokeOnPointerRef.current = false
+    wokeBlankSourceRef.current = undefined
     noteActivity()
   }
 
   const onPointerUpCapture = (event: PointerEvent<HTMLDivElement>) => {
     if (!wokeOnPointerRef.current) return
-    swipeStartYRef.current = null
+    swipeStartRef.current = null
     event.stopPropagation()
   }
 
@@ -740,30 +854,151 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
     }
   }
 
-  const onCoverPointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if (blanked || stage !== "cover" || shellOnlyLock) return
-    swipeStartYRef.current = event.clientY
+  const lockSwipeBlock = (): { readonly outcome: PhoneSwipeOutcome; readonly blankSource?: PhoneBlankSource } | null => {
+    if (blanked || wokeOnPointerRef.current) {
+      const source = blankSource ?? wokeBlankSourceRef.current
+      return source ? { outcome: "woke", blankSource: source } : { outcome: "woke" }
+    }
+    if (stage !== "cover") return { outcome: "not_cover" }
+    if (shellOnlyLock) return { outcome: "shell_only_lock" }
+    if (holdingScreen) return { outcome: "holding_screen" }
+    return null
   }
 
-  const onCoverPointerUp = (event: PointerEvent<HTMLDivElement>) => {
-    if (blanked || stage !== "cover" || shellOnlyLock) return
-    endSwipe(event.clientY)
+  const startSwipe = (x: number, y: number, target: EventTarget | null, touchId?: number) => {
+    const blocked = lockSwipeBlock()
+    if (blocked) {
+      swipeStartRef.current = null
+      beginTelemetrySwipe(x, y, touchId ?? null, blocked.outcome, blocked.blankSource)
+      return
+    }
+    const list = target && "closest" in target ? (target as Element).closest<HTMLElement>("[data-lock-notifications]") : null
+    if (list && list.scrollHeight - list.clientHeight - list.scrollTop > 1) {
+      swipeStartRef.current = null
+      beginTelemetrySwipe(x, y, touchId ?? null, "list_scroll")
+      return
+    }
+    swipeStartRef.current = touchId === undefined ? { x, y } : { x, y, touchId }
+    beginTelemetrySwipe(x, y, touchId ?? null, null)
   }
 
-  const endSwipe = (endY: number) => {
-    const startY = swipeStartYRef.current
-    swipeStartYRef.current = null
-    if (startY !== null && startY - endY >= SWIPE_UP_THRESHOLD_PX) {
-      openPinStage()
+  const endSwipe = (endX: number, endY: number) => {
+    const start = swipeStartRef.current
+    swipeStartRef.current = null
+    const pending = clearTelemetrySwipe()
+    const durationMs = pending ? swipeNow() - pending.startMs : 0
+    if (pending?.skipReason) {
+      reportPhoneSwipe({
+        surface: "lock",
+        outcome: pending.skipReason,
+        upwardPx: pending.startY - endY,
+        sidewaysPx: Math.abs(endX - pending.startX),
+        durationMs,
+        blankSource: pending.blankSource,
+      })
+      return
+    }
+    if (!start) {
+      reportPhoneSwipe({
+        surface: "lock",
+        outcome: "no_start",
+        upwardPx: pending ? pending.startY - endY : 0,
+        sidewaysPx: pending ? Math.abs(endX - pending.startX) : 0,
+        durationMs,
+      })
+      return
+    }
+    const upward = start.y - endY
+    const sideways = Math.abs(endX - start.x)
+    const blocked = lockSwipeBlock()
+    if (blocked) {
+      const outcome: PhoneSwipeOutcome = blocked.outcome === "woke" ? "blanked_at_end" : blocked.outcome
+      reportPhoneSwipe({
+        surface: "lock",
+        outcome,
+        upwardPx: upward,
+        sidewaysPx: sideways,
+        durationMs,
+        blankSource: blocked.blankSource,
+      })
+      return
+    }
+    if (upward >= SWIPE_UP_THRESHOLD_PX && upward > sideways) {
+      openPinStage({ swipe: { upwardPx: upward, sidewaysPx: sideways, durationMs } })
+      return
+    }
+    const outcome: PhoneSwipeOutcome = sideways >= SWIPE_UP_THRESHOLD_PX && sideways >= upward
+      ? "sideways"
+      : upward >= SWIPE_UP_THRESHOLD_PX
+        ? "sideways"
+        : "short"
+    reportPhoneSwipe({ surface: "lock", outcome, upwardPx: upward, sidewaysPx: sideways, durationMs })
+  }
+
+  // One touch listener for the whole lock screen: browser pan-x on the cover or pan-y on the notifications list can
+  // cancel pointer events mid-swipe, while touchstart/touchend still arrive. Non-touch pointers (mouse/pen) share
+  // the same start/end rules.
+  const onCoverTouchStart = (event: TouchEvent<HTMLDivElement>) => {
+    if (event.touches.length !== 1) {
+      multiTouchActiveRef.current = true
+      swipeStartRef.current = null
+      const prev = clearTelemetrySwipe()
+      reportPhoneSwipe({
+        surface: "lock",
+        outcome: "multi_touch",
+        upwardPx: 0,
+        sidewaysPx: 0,
+        durationMs: prev ? swipeNow() - prev.startMs : 0,
+      })
+      return
+    }
+    multiTouchActiveRef.current = false
+    const touch = event.touches[0]!
+    startSwipe(touch.clientX, touch.clientY, event.target, touch.identifier)
+  }
+
+  const onCoverTouchEnd = (event: TouchEvent<HTMLDivElement>) => {
+    const start = swipeStartRef.current
+    const trackedTouchId = start?.touchId ?? telemetrySwipeRef.current?.touchId ?? null
+    if (trackedTouchId === null) {
+      if (multiTouchActiveRef.current) {
+        if (event.touches.length === 0) multiTouchActiveRef.current = false
+        return
+      }
+      if (isPhoneSwipeTelemetryEnabled() && event.changedTouches.length > 0) {
+        reportPhoneSwipe({ surface: "lock", outcome: "no_start", upwardPx: 0, sidewaysPx: 0, durationMs: 0 })
+      }
+      return
+    }
+    const touch = Array.from(event.changedTouches).find(item => item.identifier === trackedTouchId)
+    if (!touch) return
+    endSwipe(touch.clientX, touch.clientY)
+  }
+
+  const onCoverTouchCancel = (event: TouchEvent<HTMLDivElement>) => {
+    if (event.touches.length === 0) multiTouchActiveRef.current = false
+    swipeStartRef.current = null
+    const pending = clearTelemetrySwipe()
+    if (pending) {
+      reportPhoneSwipe({
+        surface: "lock",
+        outcome: "cancelled",
+        upwardPx: 0,
+        sidewaysPx: 0,
+        durationMs: swipeNow() - pending.startMs,
+        blankSource: pending.blankSource,
+      })
     }
   }
 
-  // The browser takes an upward pan on the list as scrolling and cancels its pointer, even when the list is too short to
-  // scroll; its touch events still arrive. A list with more cards below scrolls instead of unlocking.
-  const onListTouchStart = (event: TouchEvent<HTMLDivElement>) => {
-    const list = event.currentTarget
-    const moreBelow = list.scrollHeight - list.clientHeight - list.scrollTop > 1
-    swipeStartYRef.current = event.touches.length === 1 && !moreBelow ? event.touches[0]!.clientY : null
+  const onCoverPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "touch") return
+    startSwipe(event.clientX, event.clientY, event.target)
+  }
+
+  const onCoverPointerUp = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "touch") return
+    endSwipe(event.clientX, event.clientY)
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -921,7 +1156,12 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       onClickCapture={onClickCapture}
       onPointerDown={onCoverPointerDown}
       onPointerUp={onCoverPointerUp}
+      onTouchStart={onCoverTouchStart}
+      onTouchEnd={onCoverTouchEnd}
+      onTouchCancel={onCoverTouchCancel}
     >
+      <OnGlass surface="lock" />
+      {blanked ? null : <OnGlass surface="lit" />}
       {talk?.state === "listening" && !blanked && (stage !== "cover" || shellOnlyLock) ? (
         <div className="device-lock-talk-strip" role="status" data-lock-talk-strip>
           <ListensMark />
@@ -957,10 +1197,6 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
               className="device-lock-notifications"
               data-lock-notifications
               aria-label="Notifications"
-              onPointerDown={event => { event.stopPropagation() }}
-              onPointerUp={event => { event.stopPropagation() }}
-              onTouchStart={onListTouchStart}
-              onTouchEnd={event => { endSwipe(event.changedTouches[0]!.clientY) }}
             >
               {canExpandStack && !notificationsExpanded ? (
                 <div

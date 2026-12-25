@@ -28,7 +28,7 @@ test('MP-11 a parked Tab display whose binding retired ends the pump',async()=>{
  );
 });
 // What the real host keeps about its Tabs, who watches them and which agent works in them.
-const watchedTabs=()=>({tabs:new Map([['t',{tab_id:'t',target_id:'target'}]]),tabUnwatchedAt:new Map(),agentActivity:new Map(),agentBusy:new Map(),backgroundHolds:new Map(),cardAnchors:new Map(),mirror:{streams:new Map()},audio:{size:0,hasTab:()=>false},backgroundIdleMs:60_000});
+const watchedTabs=()=>({tabs:new Map([['t',{tab_id:'t',target_id:'target'}]]),tabUnwatchedAt:new Map(),agentActivity:new Map(),agentBusy:new Map(),backgroundHolds:new Map(),cardAnchors:new Map(),pausedMedia:new Map(),mirror:{streams:new Map()},audio:{size:0,hasTab:()=>false},backgroundIdleMs:60_000});
 test('MP-08/MP-11 only the observing viewer parks its own Tab display',async()=>{
  const {KernelBrowserHost}=await import('./kernel-browser-host.mjs');const {DisplaySessions}=await import('./kernel-display-resumption.mjs');
  const previous=process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;process.env.CHARIOX_KERNEL_BROWSER_DISPLAY='1';

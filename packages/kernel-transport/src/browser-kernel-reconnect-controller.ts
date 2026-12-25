@@ -63,6 +63,8 @@ export class BrowserKernelReconnectController {
   private quickDrops = 0
   // Row 1617: the kernel ended a subscription and that counted as a quick drop; a resume refused by the device lock takes it back.
   private quickDropMayBeLock = false
+  // True while recovery is waiting for the device screen to unlock rather than recovering a dropped socket or restarted kernel.
+  private deviceLockedPause = false
   private refusals = 0
   private retryNotBeforeMs = 0
   private kernelReloadUntilMs: number | null = null
@@ -111,6 +113,7 @@ export class BrowserKernelReconnectController {
       return
     }
     this.noteLinkEnded(options.subscriptionEnded === true)
+    if (options.subscriptionEnded !== true) this.deviceLockedPause = false
     this.resumeGeneration += 1
     this.recoveryGeneration = this.resumeGeneration
     this.carrierSwitchGeneration = options.carrierSwitch === true ? this.resumeGeneration : null
@@ -141,6 +144,58 @@ export class BrowserKernelReconnectController {
     if (options.schedule !== false) {
       this.schedule()
     }
+  }
+
+  /**
+   * The kernel ended one subscription while its lane socket stayed open (for example, private subscriptions
+   * stopped when the device screen locks while `kernel_resources` stays live on the same lane). Clear only
+   * that subscription's binding so live siblings remain untouched and resume only unbound subscriptions.
+   */
+  handleSubscriptionEnded(input: {
+    readonly lane: KernelSocketLane
+    readonly subscription: KernelSubscriptionState
+    readonly message: string
+    readonly recoverable: boolean
+    readonly diagnostic: SocketCloseDiagnostic
+  }): void {
+    if (!this.isCurrentSubscription(input.subscription)) {
+      return
+    }
+    this.noteLinkEnded(true)
+    this.resumeGeneration += 1
+    this.recoveryGeneration = this.resumeGeneration
+    this.carrierSwitchGeneration = null
+    this.resumePromise = null
+    this.dependencies.subscriptionDirectory.clearRelayBinding(input.subscription)
+    if (!this.dependencies.hasEventHandlers()) {
+      return
+    }
+    this.dependencies.emitKernelEvent({
+      event: "transport_closed",
+      session_id: input.subscription.sessionId,
+      message: input.message,
+      lane: input.lane,
+      recoverable: input.recoverable,
+      pendingRequestCount: 0,
+      closeCode: input.diagnostic.code,
+      closeReason: input.diagnostic.reason,
+      wasClean: input.diagnostic.wasClean,
+      readyState: input.diagnostic.readyState,
+    }, subscriptionEventContext(input.subscription))
+    this.schedule()
+  }
+
+  /** Records that the device screen is locked so resumed non-session subscriptions carry `source: "device_unlocked"`. */
+  noteDeviceLocked(): void {
+    this.deviceLockedPause = true
+  }
+
+  /** Wakes any lock-paused subscriptions on unlock, or clears the lock flag if none are waiting to resume. */
+  noteDeviceUnlocked(): void {
+    if (this.reconnectTimer === null && this.recoverableSubscriptions().length === 0) {
+      this.deviceLockedPause = false
+    }
+    this.linkRestored()
   }
 
   schedule(delayMs = this.reconnectDelayMs, maxDelayMs = reconnectMaxDelayMs, holdOffMs = this.holdOffMs()): void {
@@ -235,6 +290,7 @@ export class BrowserKernelReconnectController {
     }
     const recoveringClosedEventSocket = this.recoveryGeneration === generation
     const carrierSwitch = recoveringClosedEventSocket && this.carrierSwitchGeneration === generation
+    const deviceLockedRecovery = this.deviceLockedPause
     const attempt = this.nextReconnectAttempt++
     const resumedSubscriptions: KernelSubscriptionState[] = []
     const completedReconnectSubscriptions = new Set<string>()
@@ -321,6 +377,7 @@ export class BrowserKernelReconnectController {
                 event: "transport_resumed",
                 session_id: subscription.sessionId,
                 resumed_from_event_id: null,
+                ...(deviceLockedRecovery ? { source: "device_unlocked" as const } : {}),
               }, subscriptionEventContext(subscription))
             } else if (recoveringClosedEventSocket) {
               // A subscribe acknowledgement proves that this browser has a new
@@ -329,6 +386,7 @@ export class BrowserKernelReconnectController {
               // request. Complete this subscription's local reconnect boundary
               // before awaiting any other subscription, so a later cursorless
               // kernel resume cannot be mistaken for this completed rebind.
+              subscription.expectedKernelResumeFromEventId = resumeFromEventId
               this.dependencies.emitKernelEvent({
                 event: "transport_resumed",
                 session_id: subscription.sessionId,
@@ -409,7 +467,10 @@ export class BrowserKernelReconnectController {
         subscriptionCount: subscriptions.length,
         message,
       })
-      if (deviceLocked) this.forgiveLockedDrop()
+      if (deviceLocked) {
+        this.deviceLockedPause = true
+        this.forgiveLockedDrop()
+      }
       else this.noteRefusal(message)
       this.schedule(undefined, deviceLocked ? deviceLockedReconnectMaxDelayMs : this.awayReconnectMaxDelayMs(message))
     }
@@ -484,6 +545,7 @@ export class BrowserKernelReconnectController {
     this.retryNotBeforeMs = 0
     this.resumedAtMs = this.nowMs()
     this.quickDropMayBeLock = false
+    this.deviceLockedPause = false
   }
 
   private noteLinkEnded(subscriptionEnded: boolean): void {

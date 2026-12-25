@@ -10,7 +10,9 @@ import { agentsPanelOf, type AgentsPanelPreferences, type AgentsPanelWidth } fro
 import { ActionControl } from "./action-control.js"
 import type { PhoneStartState } from "./agents-panel/phone-start-state.js"
 import type { PersonLayout } from "./person-layout.js"
+import { useBackdropDismiss, useOutsidePressDismiss } from "./dismiss-gesture.js"
 import { leaveMoving } from "./phone-leave.js"
+import { usePhoneOverlay } from "./phone-overlay.js"
 import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
 
@@ -79,8 +81,10 @@ export const AgentsPanelSlot = memo(function AgentsPanelSlot({ panel, start, com
   readonly start: () => HTMLElement | null
   readonly children: (controls: AgentsPanelControls) => ReactNode
 }) {
+  const hostRef = useRef<HTMLDivElement>(null)
   const slot = useRef<HTMLElement>(null), shade = useRef<HTMLDivElement>(null)
   const { open, controls } = panel
+  usePhoneOverlay(() => hostRef.current, Boolean(compact && open), controls.close)
   const leave = useRef<() => void>(undefined)
   useLayoutEffect(() => {
     const element = slot.current, behind = shade.current, host = element?.parentElement
@@ -93,28 +97,33 @@ export const AgentsPanelSlot = memo(function AgentsPanelSlot({ panel, start, com
     }
   }, [open, compact])
   useFastTouchTap(slot, Boolean(compact && open), "[data-start-back], .agents-row, .room-agent-menu-trigger, .agents-section-toggle, .agents-new-room", ".agents-list")
+  const backdropDismiss = useBackdropDismiss(() => { controls.close(); start()?.focus() }, { enabled: Boolean(compact && open) })
+  useOutsidePressDismiss(
+    () => slot.current?.ownerDocument ?? hostRef.current?.ownerDocument,
+    Boolean(open && !controls.pinned),
+    target => Boolean(
+      slot.current?.contains(target)
+      || start()?.contains(target)
+      || target?.closest?.("[role='menu'], .provider-menu, .app-popup-layer, .phone-agents-backdrop"),
+    ),
+    controls.close,
+  )
   useEffect(() => {
     const element = slot.current, doc = element?.ownerDocument
     if (!open || controls.pinned || !element || !doc) return
-    const outside = (event: PointerEvent) => {
-      const target = event.target as Element | null
-      // A menu or popup the panel opened lives in the shell's portal layer, outside the panel.
-      if (element.contains(target) || start()?.contains(target) || target?.closest?.("[role='menu'], .provider-menu, .app-popup-layer")) return
-      controls.close()
-    }
     const escape = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented) {
       event.preventDefault()
       if (element.contains(doc.activeElement)) start()?.focus({ preventScroll: true })
       controls.close()
     } }
-    doc.addEventListener("pointerdown", outside, { capture: true, passive: true }); doc.addEventListener("keydown", escape)
-    return () => { doc.removeEventListener("pointerdown", outside, true); doc.removeEventListener("keydown", escape) }
+    doc.addEventListener("keydown", escape)
+    return () => { doc.removeEventListener("keydown", escape) }
   }, [open, controls, start])
   return (
-    <div className="agents-panel-host" style={{ display: "contents" }}>
+    <div ref={hostRef} className="agents-panel-host" style={{ display: "contents" }}>
       {open ? (
         <>
-          {compact ? <div ref={shade} className="phone-agents-backdrop" aria-hidden="true" onClick={() => { controls.close(); start()?.focus() }} /> : null}
+          {compact ? <div ref={shade} className="phone-agents-backdrop" aria-hidden="true" {...backdropDismiss} /> : null}
           <aside ref={slot} className={`agents-panel${controls.pinned ? " pinned" : ""}`} role={controls.phone ? "dialog" : undefined} aria-modal={controls.phone ? true : undefined} aria-label="Agents" data-agents-panel data-phone-start-panel={controls.phone ? true : undefined} data-width={controls.width} data-pinned={controls.pinned}>
             {compact ? <ActionControl action="panel.open"><PhoneAgentsBack onBack={controls.close} leave={leave} /></ActionControl> : null}
             {children(controls)}

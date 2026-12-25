@@ -422,6 +422,26 @@ test('R1a/R1b: a headless browser grants a region lease as a crop of the Tab\'s 
  for(const stream of [...f.host.displays.values()])await stream.close();
 });
 
+// Row 1524: the phone's kernel is built without `native-display`: its browser has a display, but nothing reads its windows. Its page
+// video was refused five times as a lost window (native_window_inventory_retired) and stayed a still a second.
+test('row 1524: a browser with a display and no window reader grants page video from the Tab\'s screencast',async()=>{
+ const f=fixture();let resolved=0;
+ f.host.nativeWindowInventoryAvailable=()=>false;
+ f.host.chromeWindows={current:()=>null,resolveForTarget:async()=>{resolved++;throw Error('MP-11: native window inventory lease');}};
+ f.host.screencastFor=async tab=>({tab});
+ class Screencast {constructor(options){this.region={css_width:options.rect.width/options.scale,css_height:options.rect.height/options.scale};}async start(){return this;}async close(){} valid(){return true;}}
+ const result=await subscribeRegion(f.host,f.command,'terminal:a',undefined,{Capture:f.Capture,Screencast});
+ assert.equal(result.source_kind,'region');assert.equal(result.css_width,100);assert.equal(result.css_height,50);
+ const stream=[...f.host.displays.values()][0];
+ assert.equal(stream.regionScreencast,true);assert(stream.regionSource instanceof Screencast);assert.equal(resolved,0,'no window is asked for');
+ await stream.close();
+ // Chrome's own UI is not in a page's screencast: it is refused as before, never served from it.
+ const g=fixture('browser_chrome');g.host.nativeWindowInventoryAvailable=()=>false;g.host.chromeWindows.current=()=>null;
+ await assert.rejects(subscribeRegion(g.host,g.command,'terminal:a',undefined,{Capture:g.Capture,Screencast}),{race:'region_retired'});
+ // With a window reader the display itself is still read.
+ const h=fixture();h.host.nativeWindowInventoryAvailable=()=>true;await subscribeRegion(h.host,h.command,'terminal:a',undefined,{Capture:h.Capture,Screencast});
+ const native=[...h.host.displays.values()][0];assert(native.regionSource instanceof h.Capture);await native.close();
+});
 // R1: a region's view of the shared screencast: frames at the crop's size with the crop for the encoder; a fenced or closed shared
 // source fences the region; closing the region only releases the shared source.
 test('R1: a screencast region crops the shared frames and follows the shared fences',async()=>{

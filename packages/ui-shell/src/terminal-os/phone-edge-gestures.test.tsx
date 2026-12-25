@@ -867,3 +867,186 @@ test("row 2249: Rooms overview shows the home bar above the sheet and closes on 
   assert.equal(Boolean(doc.querySelector('.service-window-overview [aria-label="Rooms"]')), false, "home swipe closes Rooms overview without pressing Back")
   assert.equal(host.dataset.phoneOverlay, undefined, "overlay marker clears after home swipe")
 })
+
+test("row 2387: memo PhoneStatusBar started locked still runs edge swipes and latest onDesk after unlock", async t => {
+  const { createRoot } = await import("react-dom/client")
+  const { DataProvider } = await import("./data/data-context.js")
+  const { default: PhoneStatusBar } = await import("./phone-status-bar.js")
+  const prevAct = (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+  const dialogProto = window.HTMLDialogElement?.prototype as (HTMLDialogElement & { showModal?: () => void; close?: () => void }) | undefined
+  const prevShowModal = dialogProto?.showModal
+  const prevClose = dialogProto?.close
+  if (dialogProto && !dialogProto.showModal) {
+    dialogProto.showModal = function showModal() { this.setAttribute("open", "") }
+    dialogProto.close = function close() { this.removeAttribute("open") }
+  }
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  host.dataset.phoneWindow = "true"
+  host.innerHTML = `<div class="shell" data-phone-window="true"><main class="desktop" data-desk-active="true"><div class="desktop-home" inert></div><div class="window-layer"><section class="window-frame" data-window-id="w-locked"></section></div></main><aside class="dock"></aside><div class="prompt-bar"></div></div>`
+  document.body.appendChild(host)
+  const mountNode = document.createElement("div")
+  host.prepend(mountNode)
+  const root = createRoot(mountNode)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    host.remove()
+    if (dialogProto) {
+      if (prevShowModal) dialogProto.showModal = prevShowModal
+      else delete (dialogProto as Partial<HTMLDialogElement>).showModal
+      if (prevClose) dialogProto.close = prevClose
+      else delete (dialogProto as Partial<HTMLDialogElement>).close
+    }
+    ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = prevAct
+  })
+
+  const none = { state: "missing" as const }
+  const holders: readonly never[] = []
+  const store = { view: () => none, holders: () => holders, subscribe: () => () => {}, put: () => {} } as unknown as Parameters<typeof DataProvider>[0]["store"]
+  const navigator = {
+    kernels: { subscribe: () => () => {}, get: () => ({ byId: {} }) },
+    watchKernelResource: () => () => {},
+    requestKernel: async () => ({ Device: { result: { op: "areas", areas: [] } } }),
+  } as unknown as Parameters<typeof PhoneStatusBar>[0]["navigator"]
+  const kernelId = id("k1")
+
+  let firstDeskCalls = 0
+  let secondDeskCalls = 0
+  const firstDesk = () => { firstDeskCalls += 1 }
+  const secondDesk = () => { secondDeskCalls += 1 }
+
+  const renderBar = (locked: boolean, onDesk: () => void) => (
+    <DataProvider store={store}>
+      <PhoneStatusBar
+        navigator={navigator}
+        kernel={kernelId}
+        height={32}
+        locked={locked}
+        onDesk={onDesk}
+        onSettings={() => {}}
+        cards={[]}
+        openApp={() => {}}
+      />
+    </DataProvider>
+  )
+
+  // First render with locked=true (page started while the phone is locked).
+  await act(async () => { root.render(renderBar(true, firstDesk)) })
+  // Unlock and update onDesk (as happens when the page unlocks or re-renders).
+  await act(async () => { root.render(renderBar(false, secondDesk)) })
+
+  const edge = host.querySelector<HTMLElement>(".phone-home-edge")!
+  const bar = host.querySelector<HTMLElement>(".phone-status-bar")!
+  assert.ok(edge && bar, "PhoneStatusBar mounted edge and status bar")
+  edge.getBoundingClientRect = () => ({ top: 896, bottom: 912, left: 0, right: 432, width: 432, height: 16, x: 0, y: 896, toJSON() {} })
+
+  await act(async () => { swipe(edge, 908, 720) })
+  assert.equal(firstDeskCalls, 0, "stale first onDesk must not be called")
+  assert.equal(secondDeskCalls, 1, "bottom home swipe after unlock must call latest onDesk")
+
+  await act(async () => { swipe(bar, 10, 112) })
+  assert.ok(host.querySelector("dialog[aria-label='Quick settings']"), "top pull-down after unlock must open Quick settings")
+})
+
+test("row 2405: App-opened Overlay and standalone PhoneSheet mark data-phone-overlay and close in one home swipe", async t => {
+  const { Overlay } = await import("./overlay.js")
+  const { PhoneSheet } = await import("./phone-sheet.js")
+  const { createRoot } = await import("react-dom/client")
+  const { doc, openRoom, kernel } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await openRoom()
+  const host = doc.querySelector<HTMLElement>(".terminal-os")!
+  const shell = doc.querySelector<HTMLElement>(".shell")!
+  const edge = doc.querySelector<HTMLElement>(".phone-home-edge")!
+  edge.getBoundingClientRect = () => ({ top: 896, bottom: 912, left: 0, right: 432, width: 432, height: 16, x: 0, y: 896, toJSON() {} })
+
+  // Mount an App-owned Overlay (like Browser tabs) and a standalone PhoneSheet menu inside the shell.
+  const portalContainer = doc.createElement("div")
+  shell.appendChild(portalContainer)
+  const root = createRoot(portalContainer)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    portalContainer.remove()
+  })
+
+  let overlayOpen = true
+  let menuOpen = true
+  const renderSheets = () => (
+    <>
+      {overlayOpen ? (
+        <Overlay label="App sheet" className="app-test-sheet" onClose={() => { overlayOpen = false }}>
+          <div>Sheet body</div>
+        </Overlay>
+      ) : null}
+      {menuOpen ? (
+        <div className="provider-menu" role="menu" aria-label="App menu">
+          <PhoneSheet back={() => { menuOpen = false }} />
+          <button type="button" role="menuitem">Action</button>
+        </div>
+      ) : null}
+    </>
+  )
+
+  await act(async () => root.render(renderSheets()))
+  assert.equal(host.dataset.phoneOverlay, "true", "App-opened Overlay/PhoneSheet sets data-phone-overlay")
+  assert.equal(shell.dataset.phoneWindow, "true", "window is open underneath")
+
+  // Home swipe dismisses both App-opened sheets and returns to Desk in one swipe.
+  await act(async () => { swipe(edge, 908, 720) })
+  assert.equal(overlayOpen, false, "home swipe closes App-opened Overlay")
+  assert.equal(menuOpen, false, "home swipe closes standalone PhoneSheet menu")
+  await act(async () => root.render(renderSheets()))
+  assert.equal(host.dataset.phoneOverlay, undefined, "data-phone-overlay clears once sheets unmount")
+  assert.equal(shell.dataset.phoneWindow, undefined, "home swipe returned to Desk")
+})
+
+test("row 2405: compact non-PhoneSheet useChoiceMenu dropdown (BrowserAudioPill / PhoneBar) marks data-phone-overlay and closes on home swipe", async t => {
+  const { useRef } = await import("react")
+  const { createRoot } = await import("react-dom/client")
+  const { useChoiceMenu } = await import("./use-choice-menu.js")
+  const { doc, openRoom, kernel } = await mount(t, kiosk)
+  await act(async () => kernel.setStatus({ state: "ready", protocol: 1047 }))
+  await openRoom()
+  const host = doc.querySelector<HTMLElement>(".terminal-os")!
+  const shell = doc.querySelector<HTMLElement>(".shell")!
+  const edge = doc.querySelector<HTMLElement>(".phone-home-edge")!
+  edge.getBoundingClientRect = () => ({ top: 896, bottom: 912, left: 0, right: 432, width: 432, height: 16, x: 0, y: 896, toJSON() {} })
+
+  const container = doc.createElement("div")
+  shell.appendChild(container)
+  const root = createRoot(container)
+  t.after(async () => {
+    await act(async () => root.unmount())
+    container.remove()
+  })
+
+  let open = true
+  function Dropdown({ shown }: { shown: boolean }) {
+    const anchor = useRef<HTMLButtonElement>(null)
+    const menu = useRef<HTMLDivElement>(null)
+    useChoiceMenu(shown ? anchor.current : null, menu, () => { open = false })
+    return (
+      <>
+        <button ref={anchor} type="button">Audio</button>
+        {shown ? (
+          <div ref={menu} className="provider-menu browser-audio-menu" role="menu" aria-label="Playing browser audio">
+            <button type="button" role="menuitem">Mute</button>
+          </div>
+        ) : null}
+      </>
+    )
+  }
+
+  // First render mounts anchor; second render opens menu with anchor.current populated.
+  await act(async () => root.render(<Dropdown shown={false} />))
+  await act(async () => root.render(<Dropdown shown={true} />))
+  assert.equal(host.dataset.phoneOverlay, "true", "compact non-PhoneSheet choice menu sets data-phone-overlay")
+  assert.equal(shell.dataset.phoneWindow, "true", "window is open underneath")
+
+  await act(async () => { swipe(edge, 908, 720) })
+  assert.equal(open, false, "home swipe closes non-PhoneSheet choice menu")
+  await act(async () => root.render(<Dropdown shown={false} />))
+  assert.equal(host.dataset.phoneOverlay, undefined, "data-phone-overlay clears once dropdown unmounts")
+  assert.equal(shell.dataset.phoneWindow, undefined, "home swipe returned to Desk")
+})

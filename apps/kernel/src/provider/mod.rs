@@ -107,9 +107,9 @@ pub(crate) use account_credential::{
     verify_account_login, ClaudeSetupTokenExpiryStatus, CLAUDE_OAUTH_TOKEN_ENV,
 };
 pub(crate) use antigravity::{
-    antigravity_acp_login_args, antigravity_acp_profile_env, antigravity_provider_catalog_cached,
-    antigravity_provider_env_remove, ANTIGRAVITY_APP_DATA_DIR_NAME, ANTIGRAVITY_GEMINI_DIR_ENV,
-    ANTIGRAVITY_USAGE_MANAGEMENT_URL,
+    antigravity_acp_login_args, antigravity_acp_profile_env,
+    antigravity_provider_catalog_cached_with_max_age, antigravity_provider_env_remove,
+    ANTIGRAVITY_APP_DATA_DIR_NAME, ANTIGRAVITY_GEMINI_DIR_ENV, ANTIGRAVITY_USAGE_MANAGEMENT_URL,
 };
 pub use antigravity::{
     antigravity_auth_status, antigravity_provider_catalog, invalidate_antigravity_account_catalog,
@@ -127,7 +127,9 @@ pub(crate) use claude::{
     claude_native_permission_interaction_id, is_claude_native_permission,
     CLAUDE_PANE_STATUS_FILE_ENV, CLAUDE_TERMINAL_MODEL_FILE_ENV, CLAUDE_TERMINAL_MODE_FILE_ENV,
 };
-pub(crate) use claude::{claude_provider_catalog_cached, invalidate_claude_account_catalog};
+pub(crate) use claude::{
+    claude_provider_catalog_cached_with_max_age, invalidate_claude_account_catalog,
+};
 pub(crate) use claude::{
     prepare_claude_launch_state, trusted_workspace_notice, CLAUDE_START_BUDGET,
 };
@@ -232,13 +234,17 @@ pub(crate) use opencode::{
     add_opencode_key, apply_opencode_discovery_environment, ensure_opencode_account_endpoint,
     get_cached_opencode_skills, hand_over_opencode_sign_ins, hold_opencode_settings_folders,
     installed_opencode_version, invalidate_opencode_account_endpoint,
-    isolate_opencode_discovery_configuration, load_or_fetch_opencode_catalog,
+    isolate_opencode_discovery_configuration, load_or_fetch_opencode_catalog_with_max_age,
     opencode_cache_profile_generation, opencode_install_pending, opencode_install_running,
     opencode_names_no_sign_in, opencode_sign_in_ids, opencode_sign_ins, opencode_sign_ins_of_home,
     opencode_tools_name_their_missing_package, refresh_opencode_sign_ins,
     refresh_used_opencode_sign_ins, shutdown_opencode_account_endpoints,
     store_cached_opencode_skills, CachedOpenCodeSkills, OpenCodeDiscoveryConfigDirectory,
     OpenCodeSignInIds, SettingsFolderNotes, OPENCODE_SIGN_INS_FILE,
+};
+#[cfg(test)]
+pub(crate) use opencode::{
+    age_opencode_catalog_cache_for_test, expire_opencode_catalog_cache_for_test,
 };
 pub use opencode::{
     opencode_catalog_endpoint, plan_opencode_launch, resolve_opencode_executable,

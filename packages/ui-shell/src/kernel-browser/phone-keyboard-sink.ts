@@ -5,6 +5,8 @@
 // lazy-loaded in-app phone keyboard without pulling keyboard code into desktop or
 // initial bundles.
 
+export type BrowserDictationKey = "dictate" | "at"
+
 export interface BrowserKeyboardContext {
   readonly value: string
   readonly caret: number
@@ -13,6 +15,8 @@ export interface BrowserKeyboardContext {
   readonly mode: "alpha" | "numeric"
   readonly enterLabel: string
   readonly autocapitalizeOff: boolean
+  /** What the phone keyboard's dictation key slot offers for this browser field. Defaults to "dictate". */
+  readonly dictationKey?: BrowserDictationKey
 }
 
 export interface BrowserKeyboardTarget {
@@ -22,13 +26,22 @@ export interface BrowserKeyboardTarget {
   /** Present only when the browser surface knows the real field type (Mirror2 DOM). Never exposed for password/email/url. */
   readonly readContext?: () => BrowserKeyboardContext | null
   readonly isConnected?: () => boolean
+  /** True while this exact browser target still holds focus (prevents dictated words landing in a different field). */
+  readonly isFocused?: () => boolean
+  /** Fallback dictation key mode when readContext is unavailable (e.g. Terminal uses "at", Browser canvas uses "dictate"). */
+  readonly dictationKey?: BrowserDictationKey
   readonly dismiss?: () => void
 }
+
+export type PhoneFieldDictationRequest =
+  | { readonly kind: "field"; readonly field: HTMLInputElement | HTMLTextAreaElement }
+  | { readonly kind: "browser"; readonly target: BrowserKeyboardTarget }
 
 type ActiveListener = (active: boolean) => void
 type FocusListener = (target: BrowserKeyboardTarget | null) => void
 type TapListener = (target: BrowserKeyboardTarget | null) => void
 type HardwareKeyListener = (key: string) => void
+type DictationRequestListener = (request: PhoneFieldDictationRequest) => boolean | void
 
 const registeredTargets = new WeakMap<HTMLElement, BrowserKeyboardTarget>()
 const activeListeners = new Set<ActiveListener>()
@@ -36,6 +49,7 @@ const visibleListeners = new Set<ActiveListener>()
 const focusListeners = new Set<FocusListener>()
 const tapListeners = new Set<TapListener>()
 const hardwareKeyListeners = new Set<HardwareKeyListener>()
+const dictationRequestListeners = new Set<DictationRequestListener>()
 
 let phoneKeyboardActive = false
 let phoneKeyboardVisible = false
@@ -135,5 +149,22 @@ export function subscribeBrowserHardwareKey(listener: HardwareKeyListener): () =
   hardwareKeyListeners.add(listener)
   return () => {
     hardwareKeyListeners.delete(listener)
+  }
+}
+
+/** Requests shared phone field dictation for the currently focused Chariox or Browser field. Returns true only when a listener accepted the request. */
+export function requestPhoneFieldDictation(request: PhoneFieldDictationRequest): boolean {
+  if (dictationRequestListeners.size === 0) return false
+  let accepted = false
+  for (const listener of [...dictationRequestListeners]) {
+    if (listener(request) === true) accepted = true
+  }
+  return accepted
+}
+
+export function subscribePhoneFieldDictation(listener: DictationRequestListener): () => void {
+  dictationRequestListeners.add(listener)
+  return () => {
+    dictationRequestListeners.delete(listener)
   }
 }
