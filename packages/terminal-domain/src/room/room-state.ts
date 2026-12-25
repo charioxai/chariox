@@ -481,9 +481,6 @@ function queuedJobWait(state: Record<string, unknown>): string {
 const gigabytes = (bytes: unknown): string => `${Math.max(1, Math.round((Number(bytes) || 0) / 2 ** 30))} GB`
 const ordinal = (n: number): string => `${n}${n % 100 >= 11 && n % 100 <= 13 ? "th" : ({ 1: "st", 2: "nd", 3: "rd" } as Record<number, string>)[n % 10] ?? "th"}`
 
-/** The kernel's deadline for a wait with none (9999-12-31): an open-ended wait. */
-const OPEN_ENDED_MS = Date.UTC(9999, 0, 1)
-
 function agentBanners(session: Record<string, unknown>, agent: Record<string, unknown>, activity: Record<string, unknown> | null, prompt: Record<string, unknown> | null, heldFor: string): RoomBanner[] {
   const banners: RoomBanner[] = []
   const add = (id: unknown, label: string, content: unknown) => { if (text(content)) banners.push({ id: String(id), label, text: text(content) }) }
@@ -546,14 +543,8 @@ function agentBanners(session: Record<string, unknown>, agent: Record<string, un
       }
     }
   }
-  // A wake the agent armed (a timer, a watched process or terminal) shows while it is armed, a timer with its time left.
-  // A wake its waiting task already shows is that row; there is no client request to cancel a wake, so the row has no delete.
-  const waiting = new Set(tasks.filter(task => task.state === "waiting").map(task => text(task.work_id)))
-  for (const wake of records(session.agent_wakes).filter(wake => wake.agent_id === agent.id && wake.kind !== "timer" && ["scheduled", "starting", "running"].includes(text(wake.state)) && !waiting.has(text(wake.work_id)))) {
-    const due = typeof wake.next_due_ms === "number" && wake.next_due_ms < OPEN_ENDED_MS ? { nextRunAtMs: wake.next_due_ms } : {}
-    const label = wake.kind !== "timer" ? "Waiting" : typeof wake.interval_ms === "number" ? "/wait-every" : "/wait-in"
-    banners.push({ id: `wake:${text(wake.id)}`, label, text: text(wake.label) || text(wake.summary), ...due })
-  }
+  // Row 1256: every armed wait/wake (including detached process/terminal/timer wakes) is projected by the kernel into
+  // liveness.waiting_events and shown once in PinnedWaitRow inside the transcript, never duplicated as a RoomWork stripe.
   const placement = record(agent.remote_execution)
   if (placement && placement.kind !== "local") add("placement", "Execution", text(placement.status) || text(placement.kind))
   return banners
