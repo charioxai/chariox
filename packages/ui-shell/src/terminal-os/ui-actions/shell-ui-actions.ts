@@ -827,7 +827,8 @@ export function runShellUiAction(context: ShellUiContext, action: string, input:
     case "shell.fullscreen": {
       const wanted = typeof input.fullscreen === "boolean" ? input.fullscreen : !context.fullscreen.active
       if (context.fullscreen.active === wanted) return { fullscreen: wanted }
-      // The browser enters full screen only during the person's own click or key, which a call from an agent never is.
+      // Desktop hosts (__charioxDesktopFullscreen) and managed kiosks (AutomaticFullscreenAllowedForUrls) enter
+      // full screen directly; an unmanaged web browser may still require the person's own click.
       return context.fullscreen.change(wanted).then(() => ({ fullscreen: wanted }), () => fail("fullscreen_refused", wanted
         ? "The browser enters full screen only on the person's own click; ask them to press the full-screen button in the bar"
         : "The browser did not leave full screen; the person can press Esc"))
