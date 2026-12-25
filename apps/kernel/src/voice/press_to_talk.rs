@@ -25,6 +25,10 @@ use crate::runtime::bounded_process::AsyncChildOwner as _;
 pub(crate) const NOBODY_SPEAKS: Duration = Duration::from_secs(6);
 /// The longest recording, also in a loud place where the end of the sentence cannot be heard.
 pub(crate) const LONGEST: Duration = Duration::from_secs(30);
+/// If no sound piece arrives within this time, the microphone is tried once more automatically.
+pub(crate) const FIRST_PIECE_WAIT: Duration = Duration::from_secs(1);
+/// If a live microphone stops delivering pieces for this long, what was heard so far is kept.
+pub(crate) const PIECE_STALL_WAIT: Duration = Duration::from_secs(1);
 const SECOND_OF_SOUND: usize = 16_000 * 2;
 /// Sound before the detector's onset that still belongs to the sentence.
 const PRE_ROLL: usize = SECOND_OF_SOUND * 2 / 5;
@@ -301,6 +305,11 @@ impl Levels {
     }
 }
 
+enum ListenAttempt {
+    Done(LockTalk),
+    RetryNoAudio,
+}
+
 /// Follows one sentence from the microphone and shows it as it is understood. Returns what stays on the screen.
 pub(crate) async fn listen<S: AsyncRead + Unpin>(
     recorder: S,
@@ -308,6 +317,55 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     owner: Option<Arc<dyn CallerVoiceCheck>>,
     show: impl Fn(LockTalk),
 ) -> LockTalk {
+    match listen_once(recorder, transcriber, owner, &show, false).await {
+        ListenAttempt::Done(result) => result,
+        ListenAttempt::RetryNoAudio => talk(LockTalkState::NoMicrophone, ""),
+    }
+}
+
+/// Follows one sentence from the microphone, retrying once automatically if no sound piece arrives within
+/// [`FIRST_PIECE_WAIT`] or the recorder ends immediately without delivering audio.
+pub(crate) async fn listen_with_retry<S, F>(
+    mut open: F,
+    transcriber: Arc<dyn CallTranscriber>,
+    owner: Option<Arc<dyn CallerVoiceCheck>>,
+    show: impl Fn(LockTalk),
+) -> LockTalk
+where
+    S: AsyncRead + Unpin,
+    F: FnMut() -> std::io::Result<S>,
+{
+    for attempt in 0..2 {
+        let retry = attempt == 0;
+        let Ok(recorder) = open() else {
+            if retry {
+                continue;
+            }
+            return talk(LockTalkState::NoMicrophone, "");
+        };
+        match listen_once(
+            recorder,
+            Arc::clone(&transcriber),
+            owner.clone(),
+            &show,
+            retry,
+        )
+        .await
+        {
+            ListenAttempt::Done(result) => return result,
+            ListenAttempt::RetryNoAudio => continue,
+        }
+    }
+    talk(LockTalkState::NoMicrophone, "")
+}
+
+async fn listen_once<S: AsyncRead + Unpin>(
+    recorder: S,
+    transcriber: Arc<dyn CallTranscriber>,
+    owner: Option<Arc<dyn CallerVoiceCheck>>,
+    show: &impl Fn(LockTalk),
+    retry_on_no_audio: bool,
+) -> ListenAttempt {
     use LockTalkState::*;
     let started = Instant::now();
     let mut recorder = Some(recorder);
@@ -315,6 +373,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     let mut heard: Vec<u8> = Vec::new();
     let mut chunk = [0u8; VAD_FRAME_BYTES];
     let (mut voiced_until, mut decoded, mut microphone_works) = (0, 0, false);
+    let (mut got_piece, mut last_piece_at, mut stream_lost) = (false, started, false);
     // How much of the sound the words stand for; a failed try leaves the earlier words.
     let mut understood = 0;
     let mut words = String::new();
@@ -350,13 +409,18 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
             ..talk(Listening, words)
         });
     };
-    listening("", &levels);
     let spoke = loop {
         let Some(microphone) = recorder.as_mut() else {
             break true;
         };
         let speaking = detector.is_speaking();
         let limit = if speaking { LONGEST } else { NOBODY_SPEAKS };
+        let piece_deadline = if got_piece {
+            last_piece_at + PIECE_STALL_WAIT
+        } else {
+            started + FIRST_PIECE_WAIT
+        };
+        let deadline = (started + limit).min(piece_deadline);
         let read = tokio::select! {
             read = microphone.read(&mut chunk) => read.unwrap_or(0),
             result = async { decode.as_mut().expect("checked below").result().await }, if decode.is_some() => {
@@ -385,16 +449,25 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
                 keep = None;
                 continue;
             }
-            () = tokio::time::sleep_until(started + limit) => break speaking,
+            () = tokio::time::sleep_until(deadline) => {
+                if piece_deadline <= started + limit {
+                    stream_lost = true;
+                }
+                break speaking;
+            }
         };
         if read == 0 {
+            stream_lost = true;
             break speaking;
         }
+        let first_piece = !got_piece;
+        got_piece = true;
+        last_piece_at = Instant::now();
         let sound = &chunk[..read];
         microphone_works |= sound.iter().any(|byte| *byte != 0);
         first_sound.get_or_insert_with(|| started.elapsed());
         heard.extend_from_slice(sound);
-        if levels.feed(sound) {
+        if levels.feed(sound) || first_piece {
             listening(&words, &levels);
         }
         for event in detector.feed_pcm_events(sound) {
@@ -501,15 +574,18 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         );
     };
     if !spoke {
+        if !got_piece && retry_on_no_audio {
+            return ListenAttempt::RetryNoAudio;
+        }
         measured(None, None);
-        return talk(
-            if microphone_works {
+        return ListenAttempt::Done(talk(
+            if got_piece && !stream_lost && microphone_works {
                 NothingHeard
             } else {
                 NoMicrophone
             },
             "",
-        );
+        ));
     }
     show(talk(Understanding, &words));
     let understand = async {
@@ -575,7 +651,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
             Ok(voice) => voice,
             Err(error) => {
                 tracing::warn!(%error, "could not verify voice on the locked phone");
-                return talk(Failed, "");
+                return ListenAttempt::Done(talk(Failed, ""));
             }
         };
         if voice != VoiceMatch::Fits {
@@ -583,7 +659,7 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
                 None,
                 known_at.map(|at| at.saturating_duration_since(voiced_at)),
             );
-            return talk(AnotherVoice, "");
+            return ListenAttempt::Done(talk(AnotherVoice, ""));
         }
         (understand.await, Ok((voice, known_at)))
     } else {
@@ -594,20 +670,20 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
         (Err(error), _) | (_, Err(error)) => {
             // The failure only: never the words.
             tracing::warn!(%error, "could not understand what was said to the locked phone");
-            return talk(Failed, "");
+            return ListenAttempt::Done(talk(Failed, ""));
         }
     };
     measured(
         Some(words_ready),
         known_at.map(|at| at.saturating_duration_since(voiced_at)),
     );
-    if words.is_empty() {
+    ListenAttempt::Done(if words.is_empty() {
         talk(NothingHeard, "")
     } else if voice != VoiceMatch::Fits {
         talk(AnotherVoice, "")
     } else {
         talk(Heard, &words)
-    }
+    })
 }
 
 #[cfg(test)]
