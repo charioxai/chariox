@@ -4145,3 +4145,379 @@ async fn row806_user_input_cancels_in_flight_burst_gather_sleep() {
         "user input must cancel in-flight gather sleep and flush echo promptly (cancel={cancel_ms:.2}ms, echo={echo_ms:.2}ms)"
     );
 }
+
+#[cfg(target_os = "linux")]
+fn proc_self_syscr() -> u64 {
+    let io = std::fs::read_to_string("/proc/self/io").expect("read /proc/self/io");
+    io.lines()
+        .find_map(|line| line.strip_prefix("syscr:"))
+        .expect("syscr line in /proc/self/io")
+        .trim()
+        .parse()
+        .expect("parse syscr")
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2374_idle_terminal_does_not_poll_proc_and_keeps_fast_echo() {
+    use base64::Engine as _;
+    let root = TempDir::new();
+    let service = service(root.path());
+    service.use_shell_for_test("/bin/bash");
+    let terminal = open(&service, root.path());
+    let id = terminal.terminal_id;
+    service.wait_for_settled_shell_for_test(&id).await;
+    // Allow initial scrollback save (PERSIST_INTERVAL = 1s) and process_resources'
+    // initial 2s (8 x 250ms) monitor cadence + 1s sampler pause to settle.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+
+    let owner = service.terminal_for_test(&id);
+    let ticks_before = owner.pump_ticks_for_test();
+    let before = proc_self_syscr();
+    let t0 = Instant::now();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let elapsed = t0.elapsed().as_secs_f64();
+    let after = proc_self_syscr();
+    let ticks_delta = owner.pump_ticks_for_test() - ticks_before;
+    let idle_reads_per_sec = (after.saturating_sub(before)) as f64 / elapsed;
+    assert_eq!(
+        ticks_delta, 0,
+        "an idle Terminal pump task must not wake while nothing happens (woke {ticks_delta} times in {elapsed:.2}s)"
+    );
+    assert!(
+        idle_reads_per_sec < 200.0,
+        "an idle Terminal must not poll /proc or wake repeatedly (measured {idle_reads_per_sec:.1} reads/s over {elapsed:.2}s)"
+    );
+
+    // Interactive echo must still wake immediately from deep idle.
+    let snap = service.snapshot("room-1", &id).unwrap();
+    let mut offset = snap.output_offset;
+    let t_key = Instant::now();
+    service
+        .input("room-1", &id, &TerminalActor::User, b"echo ROW2374_ECHO\n")
+        .await
+        .expect("input accepted");
+    let mut collected = String::new();
+    let mut first_echo_ms = None;
+    while !collected.contains("ROW2374_ECHO") && t_key.elapsed() < Duration::from_secs(3) {
+        let out = service
+            .read_output("room-1", &id, offset, Duration::from_secs(2))
+            .await
+            .expect("echo read");
+        offset = out.next_offset;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(out.data_base64)
+            .unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        if first_echo_ms.is_none() && !text.is_empty() {
+            first_echo_ms = Some(t_key.elapsed().as_secs_f64() * 1000.0);
+        }
+        collected.push_str(&text);
+    }
+    assert!(
+        collected.contains("ROW2374_ECHO"),
+        "expected echoed command output, got {collected:?}"
+    );
+    let echo_ms = first_echo_ms.expect("received echoed bytes");
+    assert!(
+        echo_ms < 80.0,
+        "keystroke echo from idle must stay prompt (first_echo={echo_ms:.2}ms)"
+    );
+
+    // Running output must still stream completely.
+    service
+        .input("room-1", &id, &TerminalActor::User, b"seq 1 15\n")
+        .await
+        .expect("seq input accepted");
+    let mut seq_out = String::new();
+    let seq_start = Instant::now();
+    while !seq_out.contains("\n15") && seq_start.elapsed() < Duration::from_secs(3) {
+        let out = service
+            .read_output("room-1", &id, offset, Duration::from_secs(2))
+            .await
+            .expect("seq read");
+        offset = out.next_offset;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(out.data_base64)
+            .unwrap();
+        seq_out.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    assert!(
+        seq_out.contains("15"),
+        "expected seq output, got {seq_out:?}"
+    );
+
+    // Return to idle after command completes and verify pump ticks stop and reads/s stays low.
+    service.wait_for_settled_shell_for_test(&id).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let ticks_before2 = owner.pump_ticks_for_test();
+    let before2 = proc_self_syscr();
+    let t1 = Instant::now();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let after2 = proc_self_syscr();
+    let ticks_delta2 = owner.pump_ticks_for_test() - ticks_before2;
+    let post_cmd_reads = (after2.saturating_sub(before2)) as f64 / t1.elapsed().as_secs_f64();
+    assert_eq!(
+        ticks_delta2, 0,
+        "terminal pump task must sleep indefinitely again after running output (woke {ticks_delta2} times)"
+    );
+    assert!(
+        post_cmd_reads < 200.0,
+        "terminal must return to zero-poll idle after running output (measured {post_cmd_reads:.1} reads/s)"
+    );
+
+    // Closing the terminal leaves no polling behind.
+    service.close("room-1", &id, &TerminalActor::User).unwrap();
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let before3 = proc_self_syscr();
+    let t2 = Instant::now();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after3 = proc_self_syscr();
+    let closed_reads = (after3.saturating_sub(before3)) as f64 / t2.elapsed().as_secs_f64();
+    assert!(
+        closed_reads < 200.0,
+        "closed terminal must not poll (measured {closed_reads:.1} reads/s)"
+    );
+}
+
+#[cfg(all(unix, target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2374_handover_release_and_restart_recovery_do_not_poll() {
+    use base64::Engine as _;
+    let root = TempDir::new();
+    let first = service(root.path());
+    first.use_shell_for_test("/bin/bash");
+    let terminal = open(&first, root.path());
+    let id = terminal.terminal_id;
+    first.wait_for_settled_shell_for_test(&id).await;
+
+    // Hold for hot-reload handover, then release (aborted swap): must resume
+    // cleanly, accept input, and return to zero-poll idle.
+    let handovers = first.hand_over().expect("hand over running terminal");
+    assert_eq!(handovers.len(), 1);
+    drop(handovers);
+    first.release_handover();
+    let mut cursor = first.snapshot("room-1", &id).unwrap().output_offset;
+    first
+        .input("room-1", &id, &TerminalActor::User, b"echo AFTER_RELEASE\n")
+        .await
+        .expect("input after handover release");
+    let mut text = String::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !text.contains("AFTER_RELEASE") && Instant::now() < deadline {
+        let out = first
+            .read_output("room-1", &id, cursor, Duration::from_secs(2))
+            .await
+            .expect("read after release");
+        cursor = out.next_offset;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(out.data_base64)
+            .unwrap();
+        text.push_str(&String::from_utf8_lossy(&bytes));
+    }
+    assert!(
+        text.contains("AFTER_RELEASE"),
+        "released handover terminal must respond, got {text:?}"
+    );
+    first.wait_for_settled_shell_for_test(&id).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    let owner1 = first.terminal_for_test(&id);
+    let ticks_before = owner1.pump_ticks_for_test();
+    let before = proc_self_syscr();
+    let t0 = Instant::now();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let after = proc_self_syscr();
+    let ticks_delta = owner1.pump_ticks_for_test() - ticks_before;
+    let release_reads = (after.saturating_sub(before)) as f64 / t0.elapsed().as_secs_f64();
+    assert_eq!(
+        ticks_delta, 0,
+        "released terminal pump task must sleep indefinitely when idle (woke {ticks_delta} times)"
+    );
+    assert!(
+        release_reads < 200.0,
+        "released terminal must settle to idle without polling (measured {release_reads:.1} reads/s)"
+    );
+
+    // Kernel restart: shut down first service, restore second from disk (which
+    // keeps the ended record), and open a fresh Terminal after restart.
+    first.shutdown();
+    drop(first);
+    let second = service(root.path());
+    second.use_shell_for_test("/bin/bash");
+    let after_restart = open(&second, root.path());
+    let id2 = after_restart.terminal_id;
+    second.wait_for_settled_shell_for_test(&id2).await;
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+
+    let owner2 = second.terminal_for_test(&id2);
+    let ticks_before2 = owner2.pump_ticks_for_test();
+    let before2 = proc_self_syscr();
+    let t1 = Instant::now();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after2 = proc_self_syscr();
+    let ticks_delta2 = owner2.pump_ticks_for_test() - ticks_before2;
+    let restart_reads = (after2.saturating_sub(before2)) as f64 / t1.elapsed().as_secs_f64();
+    assert_eq!(
+        ticks_delta2, 0,
+        "terminal after restart must sleep indefinitely when idle (woke {ticks_delta2} times)"
+    );
+    assert!(
+        restart_reads < 200.0,
+        "terminal after restart must settle to idle without polling (measured {restart_reads:.1} reads/s)"
+    );
+    second.close("room-1", &id2, &TerminalActor::User).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2374_pty_eof_before_exit_still_reaps_child_without_hanging() {
+    let root = TempDir::new();
+    let service = service(root.path());
+    // Close stdio descriptors (triggering PTY EOF) 200ms before the process
+    // actually exits, so output_closed arrives before poll_process_state sees Exited.
+    let terminal = service
+        .open(OpenRoomTerminal {
+            stdin: None,
+            project_environment: Default::default(),
+            scope: TerminalScope::room("room-1"),
+            working_directory: root.path().into(),
+            cols: 80,
+            rows: 24,
+            title: None,
+            opened_by: TerminalActor::User,
+            command: Some(vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "exec 0>&- 1>&- 2>&-; sleep 0.25; exit 0".into(),
+            ]),
+        })
+        .expect("open eof-before-exit terminal");
+    let id = terminal.terminal_id;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let snap = service.snapshot("room-1", &id).unwrap();
+        if matches!(
+            snap.terminal.status,
+            RoomTerminalStatus::Ended {
+                outcome: RoomTerminalOutcome::ProgramExited {
+                    exit_code: Some(0),
+                    ..
+                },
+                ..
+            }
+        ) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "terminal stayed running after PTY EOF preceded process exit: {:?}",
+            snap.terminal.status
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    service.close("room-1", &id, &TerminalActor::User).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2374_managed_idle_transition_is_reported_after_external_has_running_work_probe() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let root = TempDir::new();
+    let store = crate::durable_state::DurableKernelStateStore::open(
+        root.path().join("managed-activity.sqlite"),
+    )
+    .unwrap();
+    let gate = crate::runtime::state::ManagedKernelQuiescenceGate::restore(
+        store,
+        "row-2374-kernel".into(),
+        Arc::new(std::sync::Mutex::new(())),
+    )
+    .unwrap();
+    let transitions = Arc::new(AtomicUsize::new(0));
+    let transitions_cb = Arc::clone(&transitions);
+    let callback: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        transitions_cb.fetch_add(1, Ordering::AcqRel);
+    });
+
+    let service = service(root.path());
+    service.use_shell_for_test("/bin/bash");
+    service.link_managed_kernel(gate, Arc::downgrade(&callback));
+
+    let terminal = open(&service, root.path());
+    let id = terminal.terminal_id;
+    // Wait until the shell has reached its prompt, then simulate an external
+    // managed-kernel probe clearing BUSY_BIT via has_running_work() while
+    // ManagedWork still believes work is active.
+    let owner = service.terminal_for_test(&id);
+    service.wait_for_settled_shell_for_test(&id).await;
+
+    // Mark busy and record working=true in ManagedWork (holding the owner lock
+    // during report_work() models a live busy terminal whose lock is contended),
+    // then clear BUSY_BIT externally via owner.has_running_work() without calling report_work().
+    owner.mark_busy();
+    {
+        let _held = owner.lock();
+        service.report_work();
+    }
+    let before = transitions.load(Ordering::Acquire);
+    assert!(!owner.has_running_work());
+    // The next pump_terminal tick must still deliver the idle transition to ManagedWork.
+    service.pump_once();
+    assert!(
+        transitions.load(Ordering::Acquire) > before,
+        "pump_terminal must report idle transition even when BUSY_BIT was cleared externally by has_running_work()"
+    );
+    service.close("room-1", &id, &TerminalActor::User).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2374_overdue_persist_during_pending_save_does_not_spin_at_1ms() {
+    let root = TempDir::new();
+    let service = service(root.path());
+    service.use_shell_for_test("/bin/bash");
+    let terminal = open(&service, root.path());
+    let id = terminal.terminal_id;
+    service.wait_for_settled_shell_for_test(&id).await;
+
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let _pause = service.pause_writer_for_test(entered_tx, release_rx);
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let owner = service.terminal_for_test(&id);
+    // Simulate an in-flight pending_save plus new output whose unsaved_since is
+    // already past PERSIST_INTERVAL (2s old).
+    let overdue = Instant::now() - Duration::from_secs(2);
+    {
+        let mut state = owner.lock();
+        state.terminal.unsaved_since = Some(overdue);
+    }
+    let wait1 = service
+        .pump_terminal(&owner, true)
+        .expect("terminal still running");
+    let sleep1 = wait1
+        .sleep_for_test()
+        .expect("pending save schedules retry");
+    assert!(
+        sleep1 >= Duration::from_millis(50),
+        "pending_save must not spin tighter than PUMP_INTERVAL (got {sleep1:?})"
+    );
+    // New output arrives while pending_save is still blocked, making unsaved_since overdue again.
+    {
+        let mut state = owner.lock();
+        assert!(state.terminal.pending_save.is_some());
+        state.terminal.unsaved_since = Some(overdue);
+    }
+    let wait2 = service
+        .pump_terminal(&owner, true)
+        .expect("terminal still running");
+    let sleep2 = wait2
+        .sleep_for_test()
+        .expect("pending save with overdue unsaved_since schedules retry");
+    assert!(
+        sleep2 >= Duration::from_millis(50),
+        "overdue unsaved_since while pending_save is in flight must not spin at 1ms (got {sleep2:?})"
+    );
+
+    release_tx.send(()).unwrap();
+    service.close("room-1", &id, &TerminalActor::User).unwrap();
+}
