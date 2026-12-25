@@ -139,13 +139,15 @@ test('Row 2271: playback DOM ticks do not dirty fonts or run textCodePoints, whi
         { op: 'size', id: 'n5', size: [432, 243] },
         { op: 'children', id: 'n6', children: ['n7'], nodes: [{ id: 'n7', kind: 'text', text: '1:05' }] },
         { op: 'children', id: 'n6', children: [], nodes: [] },
+        { op: 'form', id: 'n11', form: { value: '42' } },
+        { op: 'form', id: 'n12', form: { checked: true } },
       ],
     });
     stream.fontsCheckedAt = 0;
     assert.equal(await mirror.refreshFonts(stream, world), false);
-    assert.equal(codePointReads, 1, 'non-glyph playback ops must not run textCodePoints()');
+    assert.equal(codePointReads, 1, 'non-glyph playback ops (including ASCII/boolean form ops) must not run textCodePoints()');
 
-    // Non-ASCII text, class/style-var/element/css changes still trigger textCodePoints() and re-subset when needed.
+    // Non-ASCII text, non-ASCII form value, class/style-var/element/css changes still trigger textCodePoints() and re-subset when needed.
     shown = 'Hello world Привет';
     mirror.register(stream, { ops: [{ op: 'text', id: 'n4', text: 'Привет' }] });
     stream.fontsCheckedAt = 0;
@@ -154,6 +156,7 @@ test('Row 2271: playback DOM ticks do not dirty fonts or run textCodePoints, whi
     entry.sent = true;
 
     for (const op of [
+      { op: 'form', id: 'n11', form: { value: 'Ωμέγα' } },
       { op: 'attr', id: 'n2', name: 'class', value: 'icon-play' },
       { op: 'attr', id: 'n2', name: 'style', value: '--glyph: "\\e901"' },
       { op: 'children', id: 'n6', children: ['n8'], nodes: [{ id: 'n8', kind: 'element', tag: 'span', attrs: { class: 'ico' } }] },

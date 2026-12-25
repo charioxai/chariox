@@ -8494,4 +8494,104 @@ test('Row 2271: Mirror2.build keeps tilesPending false for progress-bar ticks wh
   };
   await mirror.build(stream, { subscription_id: 's-build', generation: 1, after_sequence: 3, wait_ms: 0 }, 'viewer', undefined, Date.now() + 1000);
   assert.equal(opaqueCalls, 2, 'styling op with hidden opaque node (opaque_count > known) must run opaqueBoxes()');
+
+  // 4. Hidden/0x0 opaque tiles revealed by size, state, css, adopted, width/height attrs, or external sheets must also wake opaqueBoxes().
+  for (const [label, deltaPatch] of [
+    ['size', { ops: [{ op: 'size', id: 'n20', size: [320, 180] }] }],
+    ['state', { ops: [{ op: 'state', id: 'n20', state: { modal: true } }] }],
+    ['css', { ops: [{ op: 'css', id: 'n21', css: '#c{display:block}' }] }],
+    ['adopted', { ops: [{ op: 'adopted', id: 'n1', sheets: ['#c{display:block}'] }] }],
+    ['attr width', { ops: [{ op: 'attr', id: 'n20', name: 'width', value: '320' }] }],
+    ['attr height', { ops: [{ op: 'attr', id: 'n20', name: 'height', value: '180' }] }],
+    ['sheets', { ops: [], sheets: [{ id: 'n21', url: 'https://example.test/reveal.css' }] }],
+  ]) {
+    const before = opaqueCalls;
+    stream.tilesAt = Date.now() - 2000;
+    stream.tilesPending = false;
+    nextDelta = {
+      ops: [], changed: [], resources: [], sheets: [], snapshot_complete: true, font_failures: [], scroll: [0, 0],
+      focused: null, focus_visible: false, selection: null, fragment: null, opaque: true, opaque_count: 2, media_playing: true, pressed: 0, loaded: 0,
+      ...deltaPatch,
+    };
+    await mirror.build(stream, { subscription_id: 's-build', generation: 1, after_sequence: stream.issued, wait_ms: 0 }, 'viewer', undefined, Date.now() + 1000);
+    assert.equal(opaqueCalls, before + 1, `${label} delta with hidden opaque node (opaque_count > known) must wake opaqueBoxes()`);
+  }
+});
+
+test('Row 2271 review P1: MirrorFrames.drain strips opaque_count from real observer drain output without re-mounting child frames', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const { MirrorFrames } = await import('./kernel-browser-mirror2-frames.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  class FakeDOMMatrixReadOnly { constructor() { this.is2D = true; this.a = 1; this.b = 0; this.c = 0; this.d = 1; } }
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', position: 'static', overflowX: 'visible', overflowY: 'visible',
+    transform: 'none', perspective: 'none', filter: 'none', backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none',
+    contain: 'none', willChange: 'auto', contentVisibility: 'visible', mixBlendMode: 'normal', fontFamily: 'sans-serif',
+    paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
+    borderLeftWidth: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px',
+  };
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'child-frame',
+    baseURI: 'https://child.example/', location: { href: 'https://child.example/', hash: '' },
+    styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    activeElement: null, addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+    visibilityState: 'visible', fullscreenElement: null,
+  };
+  const allNodes = [];
+  const makeNode = (tag, parent) => {
+    const node = {
+      nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      attributes: [], childNodes: [], children: [], validity: { customError: false }, validationMessage: '',
+      parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null,
+      ownerDocument: doc, isConnected: true, assignedSlot: null, shadowRoot: null,
+      scrollLeft: 0, scrollTop: 0, scrollWidth: 300, scrollHeight: 150, clientLeft: 0, clientTop: 0, clientWidth: 300, clientHeight: 150,
+      offsetWidth: 300, offsetHeight: 150, getAttribute: () => null, hasAttribute: () => false, getRootNode: () => doc,
+      getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, width: 300, height: 150, right: 300, bottom: 150 }),
+      matches: () => false, querySelectorAll: () => [], _style: { ...defaultStyle },
+    };
+    if (parent) { parent.childNodes.push(node); parent.children.push(node); }
+    allNodes.push(node);
+    return node;
+  };
+  const html = makeNode('html', null);
+  const body = makeNode('body', html);
+  makeNode('video', body);
+  doc.documentElement = html; doc.body = body; doc.childNodes = [html]; html.parentNode = doc;
+  doc.getElementsByTagName = () => allNodes;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    DOMMatrixReadOnly: FakeDOMMatrixReadOnly, AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    ShadowRoot: function ShadowRoot() {}, devicePixelRatio: 1, innerWidth: 300, innerHeight: 150, scrollX: 0, scrollY: 0,
+    getComputedStyle: (el) => el._style ?? defaultStyle,
+    addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout, performance: { now: () => 0 },
+  };
+  win.window = win; win.top = win; win.parent = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), { ...win, globalThis: win, window: win, document: doc });
+  const obs = win.__charioxMirror2.get('s-child');
+  try {
+    obs.snapshot();
+    const realDelta = JSON.parse(JSON.stringify(obs.drain()));
+    assert.equal(realDelta.opaque_count, 1, 'real observer drain() includes opaque_count');
+
+    let forgot = 0;
+    const childWorld = { ref: 'c', frame: { id: 'F2' } };
+    const entry = { slot: 1, owner: 'n4', child: childWorld, loaderId: 'L2', hostSlot: 0, depth: 1, documentId: 'n1000001', scroll: '[0,0]', fragment: null, opaqueCount: 0, pendingSheets: [] };
+    const stream = { frames: new Map([['n4', entry]]), frameSlots: new Map([[1, entry]]), frameSlot: 1 };
+    const frames = new MirrorFrames({ evaluate: async () => ({ ...realDelta }), markClosedHosts: async () => false });
+    frames.loaderId = async () => 'L2';
+    const origForget = frames.forget.bind(frames);
+    frames.forget = (...args) => { forgot++; return origForget(...args); };
+
+    const out = await frames.drain(stream, { id: 'p1' }, { tab_id: 't' });
+    assert.equal(forgot, 0, 'MirrorFrames.drain must not fail rebaseDelta or forget/remount child frame on opaque_count');
+    assert.equal(stream.frames.get('n4'), entry, 'child frame entry stays mounted with intact slot');
+    assert.equal(out.opaqueGrew, true, 'child frame opaque_count growth (0 -> 1) is surfaced for tile discovery');
+    assert.equal(entry.opaqueCount, 1);
+  } finally {
+    obs.dispose();
+  }
 });

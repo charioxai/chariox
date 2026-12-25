@@ -54,7 +54,8 @@ export function opsMayNeedFontGlyphs(ops) {
       continue;
     }
     if (op.op === 'form') {
-      if (op.value === undefined || needsFontGlyphs(op.value)) return true;
+      if (!op.form || typeof op.form !== 'object') return true;
+      if (Object.hasOwn(op.form, 'value') && needsFontGlyphs(op.form.value)) return true;
       continue;
     }
     if (op.op === 'attr') {
@@ -1298,7 +1299,7 @@ export class Mirror2 {
       }
       const children = await this.frames.drain(stream, maskPolicy(stream, policy), tab, holdBulk);
       const childOps = children.ops.filter(op => !(op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)));
-      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed] });
+      return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed], ...(children.opaqueGrew ? { childOpaqueGrew: true } : {}) });
     };
     let resources = [], prunedOnly = false;
     if (staleBudgetFallback) {
@@ -1484,8 +1485,8 @@ export class Mirror2 {
         const addedTile = source?.ops?.some(op => op.op === 'children' && op.nodes?.some(record => record?.kind === 'tile' || record?.foreign));
         const knownMainTiles = stream.tileKeys ? stream.tileKeys.split(',').filter(id => id && !slotOf(id)).length : 0;
         const countGrew = opaqueCount !== null && opaqueCount > (stream.opaqueCount ?? 0);
-        const childStyling = stream.frames.size > 0 && source?.ops?.some(op => slotOf(op.id) > 0 && this.hasStylingDomOps([op]));
-        if (addedTile || countGrew || childStyling || (opaqueCount !== null && opaqueCount > knownMainTiles && this.hasStylingDomOps(source?.ops))) {
+        const childReveal = source?.childOpaqueGrew === true || (stream.frames.size > 0 && ((source?.childSheets?.length ?? 0) > 0 || source?.ops?.some(op => slotOf(op.id) > 0 && this.hasTileRevealDelta([op]))));
+        if (addedTile || countGrew || childReveal || (opaqueCount !== null && opaqueCount > knownMainTiles && this.hasTileRevealDelta(source?.ops, source?.sheets))) {
           stream.tilesPending = true;
         }
       }
@@ -1746,6 +1747,16 @@ export class Mirror2 {
       || op.name.startsWith('data-') || op.name.startsWith('aria-')
     )));
   }
+  // DOM/CSS/state/size mutations that can reveal an already-connected hidden or 0x0 opaque tile.
+  hasTileRevealDelta(ops = [], sheets = []) {
+    if (Array.isArray(sheets) && sheets.length > 0) return true;
+    if (!Array.isArray(ops) || !ops.length) return false;
+    return ops.some(op =>
+      op.op === 'size' || op.op === 'state' || op.op === 'css' || op.op === 'adopted'
+      || (op.op === 'attr' && (op.name === 'width' || op.name === 'height'))
+      || this.hasStylingDomOps([op])
+    );
+  }
   sheetWireCost(text, seen) {
     if (typeof text !== 'string') return 0;
     if (!seen || text.length < 2048) return text.length;
@@ -1812,7 +1823,7 @@ export class Mirror2 {
   // Short burst hold so user click/key echoes never queue behind background continuation or image backfill.
   inputBurst(stream) { return Date.now() - (stream.inputAt ?? 0) < 250; }
   refinePending(stream) { for (const entry of stream.resources.values()) if (entry.previewed && !entry.sent) return true; return false; }
-  merge(a, b) { return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])] }; }
+  merge(a, b) { return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])], ...(a.childOpaqueGrew || b.childOpaqueGrew ? { childOpaqueGrew: true } : {}) }; }
   // Unattached foreign frames are opaque regions (masked captures only).
   opaque(records, ids) {
     for (const record of records) if (record.foreign) { delete record.foreign; if (ids.includes(record.id)) { record.kind = 'tile'; record.reason = 'cross_origin_frame'; } }
