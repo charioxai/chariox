@@ -113,8 +113,8 @@ const isPendingSpawn = (id: string) => id.startsWith("pending-spawn:")
 // The Terminal is a Room view only, so it has no program of its own.
 // A Room's own views; Extensions and Slices are views of the Room (their machine-wide lists live in Settings).
 const catalogLabels: Readonly<Record<(typeof roomCatalogViews)[number], ViewLabel>> = {
-  browser: { label: "Browser", icon: "browser" }, terminal: { label: "Terminal", icon: "code" }, files: { label: "Files", icon: "folder" }, vault: { label: "Vault", icon: "vault" },
-  history: { label: "History", icon: "history" }, extensions: { label: "Extensions", icon: "extensions" }, notifications: { label: "Notification center", icon: "bell" }, slices: { label: "Slices", icon: "slices" },
+  browser: { label: "Browser", icon: "browser" }, terminal: { label: "Terminal", icon: "code" }, files: { label: "Files", icon: "folder" },
+  history: { label: "History", icon: "history" }, extensions: { label: "Extensions", icon: "extensions" }, slices: { label: "Slices", icon: "slices" },
 }
 
 /** The views the kernel leaves to the Room's owner. */
