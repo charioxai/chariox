@@ -160,6 +160,7 @@ import { useTurnOnBatterySaving } from "./data/use-turn-on-battery-saving.js"
 import { PersonNoticesContext, usePersonNotices } from "./data/person-notices.js"
 import { ScreenBlankedContext, ScreenLockedContext } from "./screen-lock-context.js"
 import { setPageScreenBlanked } from "./page-screen-blank.js"
+import { answeringKernelIds, loadingRoomListKernels } from "./data/kernel-outline.js"
 import { kernelPinsRooms } from "./data/room-pins.js"
 import { awaitsWorkflowRoom, openWorkflowWindow, placeNewWorkflow, selectedWorkflowRoom } from "./workflows/workflow-window-state.js"
 import { newWorkflow, workflowRoomReady, type WorkflowRoom } from "./workflows/new-workflow.js"
@@ -446,7 +447,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const localRestarted = localSessionRestarted(kernelChoicesOutline)
   useEffect(() => () => passkeys.close(), [passkeys])
   // An App install waits for its owner on the kernel it was started on, wherever that owner looks: every machine that answers is followed, not only those with an open Room.
-  const answering = kernelChoicesOutline.filter(kernel => kernel.connectivity.state === "connected").map(kernel => kernel.id).join("\n")
+  const answering = answeringKernelIds(kernelChoicesOutline)
   useEffect(() => {
     const stops = answering.split("\n").filter(Boolean).map(id => passkeys.retain(id as KernelId))
     return () => { for (const stop of stops) stop() }
@@ -611,7 +612,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   })
   const firstScreen = useRef(false)
   const noKernels = directoryState === "ready" && kernelChoicesOutline.length === 0
-  const listing = useMemo(() => ({ directory: directoryState === "loading", kernels: new Set(kernelChoicesOutline.filter(kernel => kernel.roomList.state === "loading" && (kernel.connectivity.state === "unknown" || kernel.connectivity.state === "connecting" || kernel.connectivity.state === "connected")).map(kernel => kernel.id)) }), [directoryState, kernelChoicesOutline])
+  const listing = useMemo(() => ({ directory: directoryState === "loading", kernels: loadingRoomListKernels(kernelChoicesOutline) }), [directoryState, kernelChoicesOutline])
   const hasEnrollment = Boolean(machineEnrollment) || hasContributedEnrollment(extensions)
   useEffect(() => {
     if (!hasEnrollment || !noKernels || session.status !== "ready" || firstScreen.current) return
