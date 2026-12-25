@@ -84,6 +84,16 @@ export function shouldDisableSmartText(field: EditableField): boolean {
   return false
 }
 
+/** What the phone keyboard's dictation key slot offers for a Chariox field: "@" on password/secret/email fields, "dictate" elsewhere. */
+export function dictationKeyForField(field: EditableField): "dictate" | "at" {
+  const orig = (field.getAttribute(ORIG_INPUTMODE_ATTR) ?? field.getAttribute("inputmode") ?? "").toLowerCase()
+  const type = field.tagName.toLowerCase() === "input" ? (field as HTMLInputElement).type.toLowerCase() : ""
+  if (type === "password" || type === "email" || orig === "email" || field.hasAttribute("data-secret-key-input")) {
+    return "at"
+  }
+  return "dictate"
+}
+
 /** Label for the Enter/action key derived from the focused field's actual Enter behavior. */
 export function enterLabelForField(field: EditableField): string {
   const hint = (field.getAttribute("enterkeyhint") ?? "").toLowerCase()
