@@ -1647,3 +1647,75 @@ fn delivered_pdf_attachment_history_keeps_its_size() {
         "history should not retain the PDF body"
     );
 }
+
+#[test]
+fn append_prompt_settlement_for_workflow_follow_up_also_settles_source_prompt() {
+    let dir = crate::test_support::TestTempDir::new("workflow-follow-up-settlement");
+    let store = OperationalHistoryStore::open(dir.join("history.db")).expect("history should open");
+    let follow_up_id = format!(
+        "{}prompt-42",
+        crate::session::WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX
+    );
+
+    let write = store
+        .append_prompt_settlement(
+            false,
+            "session-1",
+            "agent-1",
+            &follow_up_id,
+            Some("run-1"),
+            12_345,
+            "completed",
+            None,
+        )
+        .expect("follow-up settlement should append");
+    assert_eq!(write, super::PromptSettlementWrite::Written);
+
+    let follow_up = store
+        .prompt_ending("session-1", "agent-1", &follow_up_id)
+        .expect("follow-up ending should load")
+        .expect("follow-up prompt must be settled");
+    let source = store
+        .prompt_ending("session-1", "agent-1", "prompt-42")
+        .expect("source ending should load")
+        .expect("source workflow prompt must also be settled");
+    assert_eq!(follow_up.ended_at_ms, 12_345);
+    assert_eq!(source.ended_at_ms, 12_345);
+    assert_eq!(source.status, follow_up.status);
+    assert_eq!(source.outcome, follow_up.outcome);
+    let source_event = store
+        .load_prompt_settlement_event("session-1", "agent-1", "prompt-42")
+        .expect("source settlement event should load")
+        .expect("source settlement event must exist");
+    let follow_up_event = store
+        .load_prompt_settlement_event("session-1", "agent-1", &follow_up_id)
+        .expect("follow-up settlement event should load")
+        .expect("follow-up settlement event must exist");
+    assert!(
+        source_event.sequence < follow_up_event.sequence,
+        "follow-up settlement must keep the higher sequence ({} < {})",
+        source_event.sequence,
+        follow_up_event.sequence
+    );
+
+    // Bare prefix with no source prompt id must not synthesize an empty prompt id settlement.
+    store
+        .append_prompt_settlement(
+            false,
+            "session-1",
+            "agent-1",
+            crate::session::WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX,
+            Some("run-1"),
+            12_346,
+            "completed",
+            None,
+        )
+        .expect("bare prefix settlement should append");
+    assert!(
+        store
+            .load_prompt_settlement_event("session-1", "agent-1", "")
+            .expect("empty prompt settlement query should succeed")
+            .is_none(),
+        "empty source prompt id must not be recorded"
+    );
+}
