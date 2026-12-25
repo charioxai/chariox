@@ -10,7 +10,7 @@ import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { setupFixture } from "./fixture.mjs"
 import { installLocal } from "./installer.mjs"
-import { availablePort, stopOwned } from "./machine/process-fixture.mjs"
+import { availablePortPair, stopOwned } from "./machine/process-fixture.mjs"
 const { WebSocketServer, WebSocket } = createRequire(new URL("../../packages/kernel-client/package.json", import.meta.url))("ws")
 const kernel = process.env.CHARIOX_BYOM_DRILL_KERNEL
 if (!kernel?.startsWith("/")) throw new Error("MP-07/MP-08/MP-11: choose exact built CHARIOX_BYOM_DRILL_KERNEL")
@@ -87,7 +87,7 @@ test("MP-07/MP-08/MP-11 real self-setup device approval, stdin ticket, idempoten
   await new Promise(r => release.listen(0, "127.0.0.1", r))
   const home = join(dir, "home"); await mkdir(home)
   const staging = join(home, ".chariox/dev/md-staging"); await mkdir(staging, { recursive: true }); await writeFile(join(staging, "sentinel"), "keep")
-  const port = await availablePort(), port2 = await availablePort()
+  const port = await availablePortPair(), port2 = await availablePortPair(new Set([port, port + 1]))
   const probe = async (id, selectedPort, expected) => {
     const authPath = join(home, `.chariox/dev/machines/${id}/state/kernel-local-auth/${selectedPort}.token`)
     let auth

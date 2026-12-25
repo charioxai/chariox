@@ -11,6 +11,7 @@ import { join } from "node:path"
 import test from "node:test"
 import { setupFixture } from "../fixture.mjs"
 import { requireUnlocked, takeLock } from "./lock.mjs"
+import { availablePortPair } from "./process-fixture.mjs"
 
 const linux = { skip: process.platform !== "linux" && "reads /proc" }
 async function folder(t) {
@@ -132,8 +133,7 @@ esac
   const server = createServer((req, res) => res.end(files.get([...files.keys()].find(end => req.url.endsWith(end)))))
   await new Promise(done => server.listen(0, "127.0.0.1", done)); t.after(() => server.close())
   // Not Setup's own port: Chariox may be installed on the computer that runs this test. Setup needs the next one too.
-  const listens = (port, server = createServer()) => new Promise(done => server.once("error", () => done()).listen(port, "127.0.0.1", () => { const { port: got } = server.address(); server.close(() => done(got)) }))
-  let port; while (!port) { const one = await listens(0); if (one && await listens(one + 1)) port = one }
+  const port = await availablePortPair()
   for (const signal of ["SIGINT", "SIGHUP", "SIGTERM"]) {
     const home = join(dir, signal); await mkdir(home)
     const options = { home, port, platform: f.platform, version: f.version, publicKeyHex: f.publicKeyHex, releaseBase: `http://127.0.0.1:${server.address().port}`, apiUrl: "http://127.0.0.1:1" }
