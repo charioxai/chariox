@@ -2,6 +2,42 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The browser's live audio for calls and voice conversations: microphone capture with echo cancellation, noise
 // suppression and gain control, and gap-free playback of PCM frames with a small jitter lead.
+import { FullDuplexEchoCanceller, type FullDuplexAecStats } from "./full-duplex-aec.js"
+
+export interface LiveVoicePageTelemetry extends FullDuplexAecStats {
+  stopPlaybackCount: number
+  updatedAtMs: number
+}
+
+function liveVoiceTelemetryHost(): { __charioxLiveVoiceStats?: LiveVoicePageTelemetry } {
+  return globalThis as unknown as { __charioxLiveVoiceStats?: LiveVoicePageTelemetry }
+}
+
+export function publishLiveVoiceAecStats(stats: FullDuplexAecStats, resetStopCount = false): void {
+  const host = liveVoiceTelemetryHost()
+  const prevStops = resetStopCount ? 0 : (host.__charioxLiveVoiceStats?.stopPlaybackCount ?? 0)
+  host.__charioxLiveVoiceStats = {
+    ...stats,
+    stopPlaybackCount: prevStops,
+    updatedAtMs: Date.now(),
+  }
+}
+
+export function recordLiveVoiceStopPlayback(): void {
+  const host = liveVoiceTelemetryHost()
+  const prev = host.__charioxLiveVoiceStats
+  host.__charioxLiveVoiceStats = {
+    preAecRmsDb: prev?.preAecRmsDb ?? -120,
+    postAecRmsDb: prev?.postAecRmsDb ?? -120,
+    maxPostAecDbDuringFarSpeech: prev?.maxPostAecDbDuringFarSpeech ?? -120,
+    erleDb: prev?.erleDb ?? 0,
+    farActive: prev?.farActive ?? false,
+    uplinkBlocks: prev?.uplinkBlocks ?? 0,
+    stopPlaybackCount: (prev?.stopPlaybackCount ?? 0) + 1,
+    updatedAtMs: Date.now(),
+  }
+}
+
 /** Injectable browser audio adapter so Node unit tests exercise the exact framing and teardown lifecycle. */
 export interface LiveAudioDriver {
   startDownlink(sampleRateHz: number): {
@@ -15,6 +51,7 @@ const JITTER_LEAD_SECS = 0.04
 const MAX_PLAYOUT_DRIFT_SECS = 0.25
 
 export function createBrowserLiveAudioDriver(): LiveAudioDriver {
+  const aec = new FullDuplexEchoCanceller()
   return {
     startDownlink(defaultSampleRateHz) {
       const AudioCtx = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
@@ -23,6 +60,22 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
         return { playFrame() {}, stop() {} }
       }
       const ctx = new AudioCtx({ sampleRate: defaultSampleRateHz })
+      const bus = ctx.createGain()
+      bus.gain.value = 1
+      let tap: ScriptProcessorNode | null = null
+      if (typeof ctx.createScriptProcessor === "function") {
+        tap = ctx.createScriptProcessor(512, 1, 1)
+        tap.onaudioprocess = event => {
+          const input = event.inputBuffer.getChannelData(0)
+          const output = event.outputBuffer.getChannelData(0)
+          output.set(input)
+          aec.feedDownlink(input, ctx.sampleRate)
+        }
+        bus.connect(tap)
+        tap.connect(ctx.destination)
+      } else {
+        bus.connect(ctx.destination)
+      }
       let nextStart = 0
       let closed = false
       return {
@@ -33,7 +86,7 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
           buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0)
           const source = ctx.createBufferSource()
           source.buffer = buffer
-          source.connect(ctx.destination)
+          source.connect(bus)
           const now = ctx.currentTime
           if (nextStart < now || nextStart - now > MAX_PLAYOUT_DRIFT_SECS) {
             nextStart = now + JITTER_LEAD_SECS
@@ -44,6 +97,12 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
         stop() {
           if (closed) return
           closed = true
+          aec.clearDownlink()
+          if (tap) {
+            tap.onaudioprocess = null
+            try { tap.disconnect() } catch { /* already disconnected */ }
+          }
+          try { bus.disconnect() } catch { /* already disconnected */ }
           void ctx.close().catch(() => {})
         },
       }
@@ -72,6 +131,8 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
       let processor: ScriptProcessorNode | null = null
       let silentGain: GainNode | null = null
       try {
+        aec.reset()
+        publishLiveVoiceAecStats(aec.stats(), true)
         ctx = new AudioCtx()
         if (ctx.state === "suspended") await ctx.resume().catch(() => {})
         source = ctx.createMediaStreamSource(stream)
@@ -86,7 +147,10 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
         activeProcessor.onaudioprocess = event => {
           if (stopped) return
           const input = event.inputBuffer.getChannelData(0)
-          if (input.length > 0) onChunk(input.slice(), activeCtx.sampleRate)
+          if (input.length === 0) return
+          const cleaned = aec.processUplink(input, activeCtx.sampleRate)
+          publishLiveVoiceAecStats(aec.stats())
+          if (cleaned.length > 0) onChunk(cleaned, activeCtx.sampleRate)
         }
         activeSource.connect(activeProcessor)
         activeProcessor.connect(activeGain)
