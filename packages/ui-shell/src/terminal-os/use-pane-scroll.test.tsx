@@ -372,3 +372,110 @@ test("Row 1647: a running turn that already fills the pane opens at its end whil
   })
   assert.equal(ctrl.scrollTop, atEnd(), "the pane must stay at the end when the prompt is drawn")
 })
+
+test("Row 2476: usePaneScroll binary-searches turns in remember(), coalesces touchmove/scroll bursts, and flushes trailing state", async t => {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  const frames = installFrameStub(t)
+
+  const TURN_COUNT = 40
+  const TURN_HEIGHT = 250
+  const VIEW_HEIGHT = 600
+  let scrollTop = TURN_COUNT * TURN_HEIGHT - VIEW_HEIGHT
+  let turnRectReads = 0
+  let paneCompleteEvents = 0
+  let paneEl: HTMLDivElement | null = null
+  let latestAway = false
+  let latestAwayStart = false
+
+  function MultiTurnHarness({ revision }: { readonly revision: string }) {
+    const area = useRef<HTMLDivElement | null>(null)
+    const follow = usePaneScroll(area, revision, `t-${TURN_COUNT - 1}`, false, revision, false)
+    latestAway = follow.away
+    latestAwayStart = follow.awayStart
+    return (
+      <div
+        ref={node => {
+          area.current = node
+          if (node && node !== paneEl) {
+            paneEl = node
+            Object.defineProperty(node, "clientWidth", { configurable: true, get: () => 390 })
+            Object.defineProperty(node, "clientHeight", { configurable: true, get: () => VIEW_HEIGHT })
+            Object.defineProperty(node, "scrollHeight", { configurable: true, get: () => TURN_COUNT * TURN_HEIGHT })
+            Object.defineProperty(node, "scrollTop", {
+              configurable: true,
+              get: () => scrollTop,
+              set: (v: number) => { scrollTop = Math.max(0, Math.min(TURN_COUNT * TURN_HEIGHT - VIEW_HEIGHT, Number(v) || 0)) },
+            })
+            node.getBoundingClientRect = () => box(0, 390, VIEW_HEIGHT)
+            node.addEventListener("pane-complete", () => { paneCompleteEvents += 1 })
+          }
+        }}
+        className="agent-terminal ap"
+        {...follow.events}
+      >
+        {Array.from({ length: TURN_COUNT }, (_, idx) => (
+          <article
+            key={idx}
+            className="ap-turn"
+            data-turn-id={`t-${idx}`}
+            ref={el => {
+              if (!el) return
+              el.getBoundingClientRect = () => {
+                turnRectReads += 1
+                return box(idx * TURN_HEIGHT - scrollTop, 390, TURN_HEIGHT)
+              }
+            }}
+          >
+            <div
+              className="pane-transcript-prompt"
+              data-turn-prompt=""
+              ref={el => {
+                if (!el) return
+                el.getBoundingClientRect = () => box(idx * TURN_HEIGHT + 10 - scrollTop, 390, 40)
+              }}
+            >
+              Prompt {idx}
+            </div>
+          </article>
+        ))}
+      </div>
+    )
+  }
+
+  await act(async () => {
+    root.render(<MultiTurnHarness revision="r40" />)
+    frames.flush()
+  })
+  const pane = container.querySelector<HTMLDivElement>(".agent-terminal")!
+  assert.ok(pane)
+
+  // Rapid burst of 15 touchmove + scroll events scrolling up near turn 35:
+  // must binary-search turns (O(log N) rect reads, not 15 * 40 = 600), and coalesce pane-complete dispatches.
+  const ViewEvent = pane.ownerDocument.defaultView!.Event
+  turnRectReads = 0
+  paneCompleteEvents = 0
+  await act(async () => {
+    for (let i = 1; i <= 15; i++) {
+      scrollTop = TURN_COUNT * TURN_HEIGHT - VIEW_HEIGHT - i * 40
+      pane.dispatchEvent(new ViewEvent("touchmove", { bubbles: true }))
+      pane.dispatchEvent(new ViewEvent("scroll"))
+    }
+  })
+  assert.equal(paneCompleteEvents, 1, "rapid touchmove burst dispatches pane-complete once, not per pixel")
+  assert.ok(turnRectReads <= 20, `binary search + coalescing should read <=20 turn rects, got ${turnRectReads}`)
+  assert.equal(latestAway, true, "leaving the end marks pane away immediately")
+  assert.equal(latestAwayStart, true, "first prompt above viewport marks awayStart")
+
+  // Trailing timer flushes awayStart=false even if scrollend never fires after scrolling near top.
+  await act(async () => {
+    scrollTop = 5
+    pane.dispatchEvent(new ViewEvent("scroll"))
+  })
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 110))
+  })
+  assert.equal(latestAwayStart, false, "trailing flush updates awayStart once first prompt is visible")
+})
