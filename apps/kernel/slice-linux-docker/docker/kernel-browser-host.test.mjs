@@ -8497,3 +8497,145 @@ test("Row 2285 v6: stale this.frozen from another tab never blocks freezing the 
   assert.equal(activeAfter, activeBefore, "late close/suspend/unsubscribe must not thaw an already-frozen tab");
   assert.equal(host.frozenTargets.has(secondTarget), true);
 }, { shownIdleMs: 30, unwatchedMediaPauseMs: 15, backgroundFreezeMs: 30 }));
+
+test("Row 2285 v6 review P2-2: display_suspend preserves compositor and region screencast sources so display_resume succeeds within 5 s grace", () => using(async ({ host }) => {
+  const prevDisplay = process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+  process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = "1";
+  try {
+    const opened = await host.request({ op: "open", url: "https://resume.example/" });
+    const tabId = opened.tab_id;
+    const sub = await host.request({ op: "display_subscribe", tab_id: tabId, generation: opened.generation, codecs: ["png"], bitrate: 2_000_000, device_scale_factor: 1, observed_by: "viewer-1" });
+    host.displays.get(sub.subscription_id).document_id = opened.tabs[0].document_id;
+    let compositorClosed = 0;
+    let regionClosed = 0;
+    const compSource = { close: async () => { compositorClosed++; } };
+    const regionSource = { closed: false, valid: () => !regionSource.closed, close: async () => { regionSource.closed = true; regionClosed++; } };
+    host.compositors.set(tabId, { document: opened.tabs[0].document_id, policy: host.protection, ready: Promise.resolve(), source: compSource });
+    host.regionScreencasts = new Map([[tabId, { source: regionSource }]]);
+
+    await host.request({ op: "display_suspend", subscription_id: sub.subscription_id, generation: opened.generation, observed_by: "viewer-1" });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    assert.equal(compositorClosed, 0, "display_suspend must not close compositor during resume grace");
+    assert.equal(regionClosed, 0, "display_suspend must not close region screencast during resume grace");
+
+    const resumed = await host.request({ op: "display_resume", subscription_id: sub.subscription_id, generation: opened.generation, observed_by: "viewer-1" });
+    assert.equal(resumed.generation, opened.generation, "display_resume returns current generation");
+    assert.equal(Boolean(host.displays.get(sub.subscription_id)?.suspended), false, "display_resume clears suspended within 5 s grace");
+    assert.equal(host.compositors.get(tabId)?.source, compSource, "compositor source identity preserved across suspend/resume");
+  } finally {
+    if (prevDisplay === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+    else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = prevDisplay;
+  }
+}));
+
+test("Row 2285 v6 review P2-3: close, navigate, mute, and explicit reload do not trigger resumeDeferred on a crashed background tab", () => using(async ({ host, connection }) => {
+  const front = await host.request({ op: "open", url: "https://front.example/" });
+  const bgClose = await host.request({ op: "open", url: "https://bg-close.example/" });
+  const bgNav = await host.request({ op: "open", url: "https://bg-nav.example/" });
+  const bgMute = await host.request({ op: "open", url: "https://bg-mute.example/" });
+  const bgReload = await host.request({ op: "open", url: "https://bg-reload.example/" });
+  host.activeTarget = host.tabs.get(front.tab_id).target_id;
+  host.tabGroups = { setMuted: async () => true, active: async () => host.activeTarget, personSelection: async () => {} };
+
+  const { BrowserRendererRecovery } = await import("./browser-renderer-recovery.mjs");
+  const deferredReloads = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sid) => {
+    if (method === "Page.reload") { deferredReloads.push(sid); return {}; }
+    return origSend(method, params, sid);
+  };
+  const targets = [bgClose, bgNav, bgMute, bgReload].map(t => host.tabs.get(t.tab_id));
+  const fakeBrowser = {
+    connection,
+    memory: { requireHeadroom: async () => {} },
+    targetsBySession: new Map(targets.map(t => [`session-${t.target_id}`, t.target_id])),
+    sessionsByTarget: new Map(targets.map(t => [t.target_id, `session-${t.target_id}`])),
+    documentIdsByTarget: new Map(targets.map(t => [t.target_id, t.document_id])),
+    pageFramesByTarget: new Map(),
+    focusWorldsByTarget: new Map(),
+    snapshotStateByTarget: new Map(),
+  };
+  host.browser.rendererRecovery = new BrowserRendererRecovery(fakeBrowser, {
+    shouldAutoReload: tid => host.shouldAutoReloadCrashedTarget(tid),
+  });
+  try {
+    for (const t of targets) {
+      host.browser.rendererRecovery.observe({ method: "Inspector.targetCrashed", sessionId: `session-${t.target_id}` });
+      assert.equal(host.browser.rendererRecovery.crashed.get(t.target_id)?.deferred, true);
+    }
+
+    await host.request({ op: "mute", tab_id: bgMute.tab_id, generation: host.generation, muted: true });
+    await host.request({ op: "navigate", tab_id: bgNav.tab_id, generation: host.generation, url: "https://new-dest.example/" });
+    await host.request({ op: "input", tab_id: bgReload.tab_id, generation: host.generation, document_id: host.tabs.get(bgReload.tab_id).document_id, input: { kind: "key", key: "F5" } }).catch(() => {});
+    await host.request({ op: "close", tab_id: bgClose.tab_id, generation: host.generation });
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    assert.deepEqual(deferredReloads, [], "mute, navigate, explicit reload, and close must not trigger deferred Page.reload");
+    assert.equal(host.browser.rendererRecovery.crashed.get(host.tabs.get(bgMute.tab_id).target_id)?.deferred, true, "mute keeps background crash deferred");
+  } finally {
+    host.browser.rendererRecovery.close();
+  }
+}));
+
+test("Row 2285 v6 review P2-4: sibling OOPIF rejection does not clear confirmed or audible background audio protection", () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://music-web-audio.example/" });
+  const tabId = opened.tab_id;
+  const targetId = host.tabs.get(tabId).target_id;
+  const tab = host.tabs.get(tabId);
+  tab.audible = true;
+  host.activeTarget = targetId;
+
+  const detachedChild = "oopif-ad-detached-1";
+  host.browser.frameSessions = { sessionsForTarget: tid => (tid === targetId ? [detachedChild] : []) };
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sid) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      if (sid === detachedChild) throw new Error("Target closed");
+      // Top frame pauses a muted ad <video> while Web Audio plays (tab.audible=true, audioPlaying=0, pausedAudible=0).
+      return { result: { type: "object", value: { paused: 1, pausedAudible: 0, audioPlaying: 0, liveStreamPlaying: 0 } } };
+    }
+    return origSend(method, params, sid);
+  };
+
+  host.tabUnwatchedAt.set(tabId, Date.now() - 10_000);
+  await host.pauseUnwatchedMedia();
+  assert.equal(host.audioPlayingTargets.has(targetId), true, "audible Web Audio tab stays protected when sibling OOPIF rejects");
+  assert.equal(host.frozenTargets.has(targetId), false, "audible Web Audio tab must not freeze on sibling OOPIF error");
+
+  // Even if all sessions later time out transiently, already-confirmed audio stays protected while audible.
+  connection.send = async (method, params = {}, sid) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      throw Object.assign(new Error("CDP timed out: Runtime.evaluate"), { code: "browser_cdp_timeout" });
+    }
+    return origSend(method, params, sid);
+  };
+  await host.pauseUnwatchedMedia();
+  assert.equal(host.audioPlayingTargets.has(targetId), true, "already-confirmed audible tab stays protected across transient timeout");
+  assert.equal(host.frozenTargets.has(targetId), false);
+}, { shownIdleMs: 30, unwatchedMediaPauseMs: 15, backgroundFreezeMs: 30 }));
+
+test("Row 2285 v6 review P2-5: freezeIdleShown checks pauseMedia before freezing an active tab whose tabUnwatchedAt was unset", () => using(async ({ host, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://meet-muted-video.example/" });
+  const tabId = opened.tab_id;
+  const targetId = host.tabs.get(tabId).target_id;
+  const tab = host.tabs.get(tabId);
+  tab.audible = false; // muted / video-only live MediaStream call
+  host.activeTarget = targetId;
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sid) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      return { result: { type: "object", value: { paused: 0, pausedAudible: 0, audioPlaying: 0, liveStreamPlaying: 1 } } };
+    }
+    return origSend(method, params, sid);
+  };
+
+  // Protection ended (e.g. DisplayStream expired or audio reaped) without stamping tabUnwatchedAt, while usedAt is old.
+  host.tabUnwatchedAt.delete(tabId);
+  host.mediaCheckedTargets.delete(targetId);
+  host.usedAt = Date.now() - 10_000;
+  await host.freezeIdleShown();
+
+  assert.equal(host.audioPlayingTargets.has(targetId), true, "active live MediaStream call is detected before freeze");
+  assert.equal(host.frozenTargets.has(targetId), false, "active muted/video-only live call must not freeze");
+}, { shownIdleMs: 30, unwatchedMediaPauseMs: 15, backgroundFreezeMs: 30 }));
