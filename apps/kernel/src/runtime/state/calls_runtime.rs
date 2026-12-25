@@ -5,7 +5,9 @@
 //! is stored in the call history and moves the `calls` kernel resource.
 use super::person_contacts::BookMissing;
 use super::*;
-use crate::calls::kiosk_screen::{self, KioskCall, KioskPress, KioskWord};
+use crate::calls::kiosk_screen::{self, KioskWord};
+#[cfg(unix)]
+use crate::calls::kiosk_screen::{KioskCall, KioskPress};
 use crate::calls::watcher::{follow_modem_manager, installed, ModemSignal};
 use crate::calls::{AgentBinding, PlaceOutcome};
 use crate::local::{
@@ -1999,21 +2001,28 @@ impl KernelRuntimeState {
             }
         };
         let changes = self.owned.calls.changes();
-        let mut told = Vec::new();
+        // None until the display program knows: it may remember calls of the kernel that ran before this one.
+        let mut told = None;
+        let mut hang_ups = tokio::task::JoinSet::new();
         loop {
             let seen = changes.sequence();
             let calls = self.calls_for_display_program();
-            if calls != told {
+            if told.as_ref() != Some(&calls) {
                 kiosk_screen::tell(&KioskWord::Calls(calls.clone()));
-                told = calls;
+                told = Some(calls);
             }
             let press = tokio::select! {
                 _ = changes.wait_for_change_after(seen) => continue,
+                // Its button waits for this word, also when the call could not be ended.
+                Some(_) = hang_ups.join_next() => {
+                    told = None;
+                    continue;
+                }
                 press = presses.next() => press,
             };
             let refused = match press {
                 Ok(KioskPress::Started) => {
-                    told = Vec::new();
+                    told = None;
                     continue;
                 }
                 Ok(KioskPress::Answer(call_id)) => self.choose_on_ringing_card(&call_id, "answer"),
@@ -2022,7 +2031,7 @@ impl KernelRuntimeState {
                 }
                 Ok(KioskPress::HangUp(call_id)) => {
                     let state = self.clone();
-                    tokio::spawn(async move { state.hang_up_on_display_program(&call_id).await });
+                    hang_ups.spawn(async move { state.hang_up_on_display_program(&call_id).await });
                     continue;
                 }
                 Err(error) => Err(error.to_string()),
@@ -2035,10 +2044,16 @@ impl KernelRuntimeState {
                 );
             }
             // Its buttons wait for this word, also when somebody else was quicker.
-            told = Vec::new();
+            told = None;
         }
     }
 
+    #[cfg(not(unix))]
+    pub(crate) async fn follow_display_program(&self) {
+        std::future::pending().await
+    }
+
+    #[cfg(unix)]
     fn calls_for_display_program(&self) -> Vec<KioskCall> {
         let calls = &self.owned.calls;
         let shown = |call: CallSnapshot| {
