@@ -337,7 +337,7 @@ export class KernelBrowserHost {
         const projectId = this.webBotAuthProjects.get(tab_id) ?? deferred?.projectId;
         const restoreUrl = quarantinedUrl ?? deferred?.url ?? deferredBg?.url ?? url;
         const safeUrl = redactObservation(restoreUrl, this.protection.values) === restoreUrl ? restorationUrl(restoreUrl) : "about:blank";
-        const rawTitle = deferredBg?.title ?? title;
+        const rawTitle = (typeof title === "string" && title && title !== "about:blank" && title !== restoreUrl) ? title : (deferredBg?.title ?? title);
         const safeTitle = typeof rawTitle === "string" && rawTitle && rawTitle !== "about:blank" && redactObservation(rawTitle, this.protection.values) === rawTitle
           ? rawTitle.slice(0, 256)
           : null;
@@ -1172,7 +1172,7 @@ export class KernelBrowserHost {
       if (!deferred) {
         const current = Array.isArray(history?.entries) && Number.isInteger(history.currentIndex)
           ? history.entries[history.currentIndex] : null;
-        if (typeof current?.url === "string" && current.url) tab.url = current.url;
+        if (typeof current?.url === "string" && current.url && (current.url !== "about:blank" || !tab.url || tab.url === "about:blank")) tab.url = current.url;
       }
       this.tabHistory.observe(tab.tab_id, history, { deferred });
     }));
@@ -1433,8 +1433,15 @@ export class KernelBrowserHost {
       const deferredBg = this.deferredRestoreTabs.get(id);
       const merged = { ...tab, tab_id: old?.tab_id ?? null, muted: Boolean(old?.muted), audible: Boolean(old?.audible) };
       if (deferredBg) {
-        if (tab.url && tab.url !== "about:blank") this.deferredRestoreTabs.delete(id);
-        else { merged.url = deferredBg.url; merged.title = deferredBg.title || deferredBg.url; }
+        const hasRealTitle = typeof tab.title === "string" && tab.title.length > 0 && tab.title !== "about:blank" && tab.title !== tab.url;
+        const committed = Boolean(tab.url && tab.url !== "about:blank" && (!deferredBg.blankDocId || (tab.document_id && tab.document_id !== deferredBg.blankDocId)));
+        if (committed) {
+          this.deferredRestoreTabs.delete(id);
+          if (!hasRealTitle && deferredBg.title) merged.title = deferredBg.title;
+        } else {
+          merged.url = deferredBg.url;
+          merged.title = deferredBg.title || deferredBg.url;
+        }
       }
       this.tabs.set(id, merged);
     }
@@ -1814,6 +1821,7 @@ export class KernelBrowserHost {
         }
       }
       this.tabHistory.noteTabCreated(tabId, deferred.url);
+      deferred.blankDocId ??= tab.document_id ?? this.browser.documentIdsByTarget?.get(tab.target_id) ?? null;
       let committed = false;
       if (waitForCommit && typeof this.browser.navigate === "function") {
         const initialDoc = tab.document_id ?? this.browser.documentIdsByTarget?.get(tab.target_id) ?? "";

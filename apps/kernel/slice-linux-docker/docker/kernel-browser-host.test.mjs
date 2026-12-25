@@ -7530,12 +7530,24 @@ test("lazy-restore review fixes: background display_subscribe stays deferred, di
   await host.resumeDeferredRestore(tAbort);
   assert.equal(pages.get(slowTarget).url, "about:blank", "page has not committed yet");
   await host.reconcile();
-  const disk = JSON.parse(await readFile(path.join(host.root, "tabs.json"), "utf8"));
-  const savedSlow = disk.tabs.find(t => t.tab_id === tAbort);
+  let disk = JSON.parse(await readFile(path.join(host.root, "tabs.json"), "utf8"));
+  let savedSlow = disk.tabs.find(t => t.tab_id === tAbort);
   assert.equal(savedSlow?.url, "https://bgabort.example/page", "tabs.json keeps saved URL while slow navigation has not committed");
   assert.equal(savedSlow?.title, "BgAbort", "tabs.json keeps saved title while slow navigation has not committed");
-  // Once Chrome commits the real URL, reconcile clears the deferred entry.
+  // Even when Chrome reports pending URL with empty title before document commit AND stop() reads Page.getNavigationHistory=about:blank:
+  const slowBlankDoc = pages.get(slowTarget).document_id;
   pages.get(slowTarget).url = "https://bgabort.example/page";
+  pages.get(slowTarget).title = "";
   await host.reconcile();
-  assert.equal(host.deferredRestoreTabs.has(tAbort), false, "deferred entry clears once Chrome commits non-about:blank URL");
+  await host.snapshotTabHistories();
+  await host.save();
+  disk = JSON.parse(await readFile(path.join(host.root, "tabs.json"), "utf8"));
+  savedSlow = disk.tabs.find(t => t.tab_id === tAbort);
+  assert.equal(savedSlow?.url, "https://bgabort.example/page", "tabs.json keeps saved URL when stop runs mid-load with pending target URL");
+  assert.equal(savedSlow?.title, "BgAbort", "tabs.json keeps saved title when stop runs mid-load with pending target URL and empty title");
+  // Once Chrome commits a new document_id, reconcile clears the deferred entry.
+  pages.get(slowTarget).document_id = `${slowBlankDoc}-committed`;
+  pages.get(slowTarget).title = "BgAbort Loaded";
+  await host.reconcile();
+  assert.equal(host.deferredRestoreTabs.has(tAbort), false, "deferred entry clears once Chrome commits a new document");
 }));
