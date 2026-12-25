@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The browser's live audio for calls and voice conversations: microphone capture with echo cancellation, noise
 // suppression and gain control, and gap-free playback of PCM frames with a small jitter lead.
+import { dictationMessage, DictationRecorderError } from "@chariox/terminal-domain"
 import { openRealMicrophoneStream } from "@chariox/ui-web-platform/browser-microphone"
 /** Injectable browser audio adapter so Node unit tests exercise the exact framing and teardown lifecycle. */
 export interface LiveAudioDriver {
@@ -54,12 +55,21 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
       if (!mediaDevices?.getUserMedia) {
         throw new Error("This browser does not expose a microphone.")
       }
-      const stream = await openRealMicrophoneStream({
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-        channelCount: 1,
-      })
+      let stream: MediaStream
+      try {
+        stream = await openRealMicrophoneStream({
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          channelCount: 1,
+        })
+      } catch (error) {
+        if (error instanceof DictationRecorderError) {
+          const notice = error.failure === "aborted" || error.failure === "modelNeeded" ? "stopped" : error.failure
+          throw new Error(dictationMessage(notice))
+        }
+        throw error
+      }
       const AudioCtx = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
         ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
       if (!AudioCtx) {

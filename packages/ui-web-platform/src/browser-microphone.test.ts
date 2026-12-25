@@ -146,3 +146,36 @@ test("row 2441: first-time permission grant re-enumerates and switches away from
   assert.equal(stream, second.stream)
   assert.deepEqual(requested, [null, { exact: "real-hw-1" }])
 })
+
+test("row 2441: needsPermission pauses startTimeoutMs even when permissions.query throws TypeError (Firefox)", async () => {
+  let granted = false
+  const promptEvents: boolean[] = []
+  const first = fakeStream({ deviceId: "default", label: "Default" })
+  const second = fakeStream({ deviceId: "real-ff-1", label: "Built-in Mic" })
+
+  const stream = await openRealMicrophoneStream(
+    { channelCount: 1, echoCancellation: true },
+    {
+      startTimeoutMs: 40,
+      permissionsQuery: async () => { throw new TypeError("microphone is not a supported permission name") },
+      enumerateDevices: async () => granted
+        ? [
+            { kind: "audioinput", deviceId: "default", groupId: "g-ff", label: "Default - Built-in Mic" },
+            { kind: "audioinput", deviceId: "real-ff-1", groupId: "g-ff", label: "Built-in Mic" },
+          ]
+        : [{ kind: "audioinput", deviceId: "", label: "" }],
+      getUserMedia: async () => {
+        if (!granted) {
+          await new Promise(resolve => setTimeout(resolve, 90))
+          granted = true
+          return first.stream
+        }
+        return second.stream
+      },
+    },
+    { onPermissionPrompt: waiting => promptEvents.push(waiting) },
+  )
+
+  assert.deepEqual(promptEvents, [true, false], "needsPermission notifies permission prompt even when permissions.query throws")
+  assert.equal(stream, second.stream)
+})

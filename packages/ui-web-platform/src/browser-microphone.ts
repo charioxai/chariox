@@ -124,8 +124,9 @@ async function requestStreamWithGuard(
   constraints: MediaStreamConstraints,
   env: RealMicrophoneEnvironment,
   events?: RealMicrophoneEvents,
+  expectPrompt = false,
 ): Promise<MediaStream> {
-  const prompting = await isMicrophonePermissionPrompt(env.permissionsQuery)
+  const prompting = expectPrompt || await isMicrophonePermissionPrompt(env.permissionsQuery)
   if (prompting) {
     // Never time out while the browser's own microphone permission prompt is open (row 2441).
     events?.onPermissionPrompt?.(true)
@@ -214,9 +215,9 @@ export async function openRealMicrophoneStream(
     ? audioConstraints.deviceId
     : undefined
 
-  const openDirect = async (constraints: MediaTrackConstraints): Promise<MediaStream> => {
+  const openDirect = async (constraints: MediaTrackConstraints, expectPrompt = false): Promise<MediaStream> => {
     try {
-      const stream = await requestStreamWithGuard(env.getUserMedia!, { audio: constraints }, env, events)
+      const stream = await requestStreamWithGuard(env.getUserMedia!, { audio: constraints }, env, events, expectPrompt)
       return rejectIfFakeTrack(stream)
     } catch (error) {
       if (error instanceof DictationRecorderError) throw error
@@ -269,8 +270,8 @@ export async function openRealMicrophoneStream(
     }
   }
 
-  // Permission not yet granted: ask once, then re-enumerate to ensure we hold a concrete real mic.
-  const initial = await openDirect(audioConstraints)
+  // Permission not yet granted: ask once (without timing out the browser's permission prompt even when permissions.query is unavailable), then re-enumerate to ensure we hold a concrete real mic.
+  const initial = await openDirect(audioConstraints, true)
   let postDevices: readonly RealMicrophoneDevice[]
   try {
     postDevices = await env.enumerateDevices()
