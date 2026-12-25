@@ -42,7 +42,7 @@ export const SCHEMA = 'chariox.release-bundle.v1';
 const MACOS_RECEIPT_SCHEMA = 'chariox.macos-release-signing.v1';
 // Release kernels look for this beside their bin/ (apps/kernel/base/src/slice/local_docker.rs).
 export const SLICE_CONTEXT = 'share/chariox/slice-build-context';
-// Signed built-in v2 Apps (e.g. com.chariox.mail) scanned by apps/kernel/src/runtime/builtin_apps.rs.
+// Signed built-in v2 Apps (e.g. com.chariox.mail) scanned by apps/kernel/state/src/runtime/builtin_apps.rs.
 export const BUILTIN_APPS = 'share/chariox/apps';
 export const SLICE_PROVISIONER = 'apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh';
 // Preserve the complete browser-import helper tree shipped by earlier releases.

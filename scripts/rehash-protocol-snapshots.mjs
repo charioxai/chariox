@@ -34,7 +34,7 @@ export function mismatches(output) {
   })
 }
 
-// The test filter of a module path for a kernel source file: apps/kernel/(base/)src/a/b.rs -> a::b, a/mod.rs -> a.
+// The test filter of a module path for a kernel source file: apps/kernel/(base/|state/)src/a/b.rs -> a::b, a/mod.rs -> a.
 export function modulePath(file) {
   // Rust registers this sibling file under relay_peer's explicit module alias.
   // Verify the declaration so collection and failure ownership cannot silently
@@ -48,7 +48,7 @@ export function modulePath(file) {
     if (matches.length !== 1) throw new Error(`cannot verify the Rust module declaration for ${file}`)
     return 'transport::relay_peer::snapshot_wire'
   }
-  const parts = file.replace(/^apps\/kernel\/(?:base\/)?src\//, '').replace(/\.rs$/, '').split('/')
+  const parts = file.replace(/^apps\/kernel\/(?:(?:base|state)\/)?src\//, '').replace(/\.rs$/, '').split('/')
   if (parts.at(-1) === 'mod') parts.pop()
   return parts.join('::')
 }
@@ -168,7 +168,7 @@ export function fileTestFilters(file, source) {
 // Every kernel module that pins a SHA-256 literal: whatever the bump changes, one of these tests pins it. A name filter would miss
 // a hash test called xroom_02_owner_lists_pending_cards_with_their_choices.
 export function hashModules() {
-  const found = spawnSync('git', ['grep', '-lE', '"[0-9a-f]{64}"', '--', 'apps/kernel/src/*.rs', 'apps/kernel/base/src/*.rs'], { cwd: root, encoding: 'utf8' })
+  const found = spawnSync('git', ['grep', '-lE', '"[0-9a-f]{64}"', '--', 'apps/kernel/src/*.rs', 'apps/kernel/base/src/*.rs', 'apps/kernel/state/src/*.rs'], { cwd: root, encoding: 'utf8' })
   if (found.error) throw found.error
   if (found.status !== 0) throw new Error(`cannot identify pinned modules: ${found.stderr || 'no tracked hash expectations found'}`)
   const filters = new Set()
@@ -180,9 +180,11 @@ export function hashModules() {
 }
 
 function runTests(modules) {
-  const packages = existsSync(`${root}apps/kernel/base/Cargo.toml`)
-    ? ['-p', 'chariox-kernel-base', '-p', 'chariox-kernel']
-    : ['-p', 'chariox-kernel']
+  const packages = [
+    ...(existsSync(`${root}apps/kernel/base/Cargo.toml`) ? ['-p', 'chariox-kernel-base'] : []),
+    ...(existsSync(`${root}apps/kernel/state/Cargo.toml`) ? ['-p', 'chariox-kernel-state'] : []),
+    '-p', 'chariox-kernel',
+  ]
   const result = spawnSync('cargo', ['test', '-q', ...packages, '--lib', '--', ...modules], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'pipe'] })
   if (result.error) throw result.error
   if (result.status !== 0) {

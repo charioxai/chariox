@@ -7,7 +7,7 @@ import { projectTerminalHistoryEntry } from "./history-output-records.js"
 import { terminalOutputEntryShouldRenderInTurn } from "./terminal-output-render-policy.js"
 
 test("the kernel's note about a long first OpenCode start is drawn in the agent's pane", () => {
-  const source = readFileSync(new URL("../../../../apps/kernel/src/runtime/state/runtime_notice_owned_state.rs", import.meta.url), "utf8")
+  const source = readFileSync(new URL("../../../../apps/kernel/state/src/runtime/state/runtime_notice_owned_state.rs", import.meta.url), "utf8")
   const text = source.match(/"(OpenCode is being prepared: [^"]+)"/)?.[1]
   assert.ok(text, "the kernel's sentence is read here")
   const shown = projectTerminalHistoryEntry({ entry_index: 1, entry: { kind: "notice", session_id: "r", provider_run_id: "run", agent_id: "a", text } }, { fallbackAgentId: "a", mergeScope: "turn" })

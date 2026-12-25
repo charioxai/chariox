@@ -79,7 +79,7 @@ test('an old approval cannot be rewritten to authorize a changed class', () => {
 test('direct card constructors and the native classifier also require registration', () => {
   for (const [file, code] of [
     ['apps/kernel/src/runtime/new_card.rs', 'fn raise() { InteractionSurface::Card("fixture_unregistered"); }'],
-    ['apps/kernel/src/runtime/state/runtime_interaction_owned_state/card_registry.rs', 'fn native() { Self::named("fixture_unregistered"); }'],
+    ['apps/kernel/state/src/runtime/state/runtime_interaction_owned_state/card_registry.rs', 'fn native() { Self::named("fixture_unregistered"); }'],
   ]) {
     const ctx = fixture([])
     ctx.files.push(file)

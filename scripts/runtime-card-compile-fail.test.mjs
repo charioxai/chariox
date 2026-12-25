@@ -9,7 +9,7 @@ import test from 'node:test'
 test('code outside the registry cannot construct a live Room card', () => {
   const work = mkdtempSync(join(tmpdir(), 'runtime-card-'))
   try {
-    const production = fileURLToPath(new URL('../apps/kernel/src/runtime/state/runtime_interaction_owned_state/card_registry/live_room_interaction.rs', import.meta.url))
+    const production = fileURLToPath(new URL('../apps/kernel/state/src/runtime/state/runtime_interaction_owned_state/card_registry/live_room_interaction.rs', import.meta.url))
     const input = join(work, 'probe.rs')
     const compile = (entry) => {
       writeFileSync(input, `

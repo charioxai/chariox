@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { blockingViolations } from './lint-kernel-blocking.mjs'
+import { blockingViolations, loopFunctions, missingConfiguredPaths } from './lint-kernel-blocking.mjs'
+import { registryLockCalls, retryDefined } from './lib/kernel-registry-lock-calls.mjs'
 import { lockAcrossAwait } from './lib/kernel-lock-across-await.mjs'
 import { loopWaits } from './lib/kernel-loop-waits.mjs'
 import { productionSource } from './lib/rust-production-source.mjs'
@@ -30,10 +31,29 @@ test('receipt modules do not exempt new child waits or process output', () => {
   assert.equal(blockingViolations('fn stop() { child.wait(); command.output(); }', 'apps/kernel/base/src/room_terminal/store.rs').length, 2)
 })
 
+function configuredTableStubs() {
+  const stubs = {}
+  for (const [file, fns] of Object.entries(loopFunctions)) {
+    stubs[file] = fns.map(name => `async fn ${name}() {}`).join('\n') + '\n'
+  }
+  stubs[retryDefined] = 'fn retry_process_retirement() { with_app_side_effect_blocking(move || {}); }\n'
+  for (const entry of registryLockCalls) {
+    const via = [entry.via].flat()[0]
+    const call = via.endsWith('(') ? `${via})` : via
+    stubs[entry.defined] = `${stubs[entry.defined] ?? ''}fn ${entry.call}() { ${call}; }\n`
+  }
+  return stubs
+}
+
 test('the gate runs without ripgrep on PATH and still flags a planted violation', () => {
   const script = fileURLToPath(new URL('./lint-kernel-blocking.mjs', import.meta.url))
   const root = mkdtempSync(join(tmpdir(), 'blocking-lint-'))
   try {
+    const stubs = configuredTableStubs()
+    for (const [file, source] of Object.entries(stubs)) {
+      mkdirSync(join(root, file, '..'), { recursive: true })
+      writeFileSync(join(root, file), source)
+    }
     mkdirSync(join(root, 'apps/kernel/base/src/provider'), { recursive: true })
     mkdirSync(join(root, 'apps/kernel/src/runtime'), { recursive: true })
     writeFileSync(join(root, 'apps/kernel/base/src/provider/clean.rs'), 'fn run() {}\n')
@@ -41,7 +61,7 @@ test('the gate runs without ripgrep on PATH and still flags a planted violation'
     const run = () => spawnSync(process.execPath, [script], { cwd: root, encoding: 'utf8', env: { PATH: join(root, 'no-binaries') } })
     const clean = run()
     assert.ok(clean.status === 0, `clean tree: ${clean.stderr}`)
-    assert.match(clean.stdout, /2 files checked, 0 violations/)
+    assert.match(clean.stdout, new RegExp(`${Object.keys(stubs).length + 2} files checked, 0 violations`))
     writeFileSync(join(root, 'apps/kernel/base/src/provider/planted.rs'), 'fn stop() { child.wait(); }\n')
     writeFileSync(join(root, 'apps/kernel/src/runtime/planted_upper.rs'), 'fn stop() { command.output(); }\n')
     const planted = run()
@@ -77,7 +97,7 @@ test('a reviewed guard site is admitted only with its path, name and initializer
   assert.equal(lockRule(source, [{ ...site, path: 'apps/kernel/src/other.rs' }]).length, 1)
 })
 
-const schedulerPath = 'apps/kernel/src/runtime/state/agent_wake_scheduler.rs'
+const schedulerPath = 'apps/kernel/state/src/runtime/state/agent_wake_scheduler.rs'
 const loopRule = (source, allowed = []) => loopWaits(productionSource(source, schedulerPath), schedulerPath, ['run_agent_wake_scheduler'], allowed)
 // The shape of agent_wake_scheduler.rs before the sweep moved to its own task: cleanup awaited inline in the loop.
 const unboundedSweep = 'async fn run_agent_wake_scheduler(&self) { loop { self.end_orphaned_sub_agents().await; tokio::time::sleep(TICK).await; } }'
@@ -126,14 +146,15 @@ test('only the attempt closure given to retry_process_retirement runs on a block
 })
 
 // End to end: the gate as `pnpm lint` runs it, on a throwaway tree that carries its own copy of the scripts.
-function fixtureRoot(sources, allowed) {
+function fixtureRoot(sources, allowed, { includeTableStubs = true } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'registry-lint-'))
   const scripts = fileURLToPath(new URL('.', import.meta.url))
   mkdirSync(join(root, 'scripts'), { recursive: true })
   for (const entry of readdirSync(scripts)) if (/^kernel-.*\.json$|^lint-kernel-blocking\.mjs$/.test(entry)) cpSync(join(scripts, entry), join(root, 'scripts', entry))
   cpSync(join(scripts, 'lib'), join(root, 'scripts/lib'), { recursive: true })
   if (allowed) writeFileSync(join(root, 'scripts/kernel-registry-lock-calls.json'), JSON.stringify(allowed))
-  for (const [file, source] of Object.entries(sources)) {
+  const files = includeTableStubs ? { ...configuredTableStubs(), ...sources } : sources
+  for (const [file, source] of Object.entries(files)) {
     mkdirSync(join(root, file, '..'), { recursive: true })
     writeFileSync(join(root, file), source)
   }
@@ -241,4 +262,24 @@ test('a swept entry point that was renamed or no longer takes the lock fails the
     const intact = blockingViolations(`pub(crate) fn ${call}(&self) { ${via}; }`, defined)
     assert.deepEqual(intact.filter(v => v.rule.includes(`\`${call}\``)), [], `${call} intact`)
   }
+})
+test('a loop or registry-lock file that moved or vanished fails the gate instead of silently disabling the rule', () => {
+  const stubs = configuredTableStubs()
+  const missingLoop = Object.fromEntries(Object.entries(stubs).filter(([file]) => file !== schedulerPath))
+  const missingRetry = Object.fromEntries(Object.entries(stubs).filter(([file]) => file !== retryDefined))
+  const loopRoot = fixtureRoot(missingLoop, null, { includeTableStubs: false })
+  const retryRoot = fixtureRoot(missingRetry, null, { includeTableStubs: false })
+  try {
+    const loopRun = runGate(loopRoot)
+    assert.equal(loopRun.status, 1, 'a missing loop file must fail closed')
+    assert.match(loopRun.stderr, /agent_wake_scheduler\.rs:1: loop file named in lint-kernel-blocking\.mjs no longer exists/)
+    const retryRun = runGate(retryRoot)
+    assert.equal(retryRun.status, 1, 'a missing retryDefined file must fail closed')
+    assert.match(retryRun.stderr, /local_prompt_dispatch_runtime\.rs:1: registry lock definition file named in lib\/kernel-registry-lock-calls\.mjs no longer exists/)
+  } finally {
+    rmSync(loopRoot, { recursive: true, force: true })
+    rmSync(retryRoot, { recursive: true, force: true })
+  }
+  assert.equal(missingConfiguredPaths(Object.keys(stubs)).length, 0)
+  assert.equal(blockingViolations('fn retry_process_retirement() { inline(); }', retryDefined).length, 1)
 })

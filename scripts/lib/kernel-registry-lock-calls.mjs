@@ -61,7 +61,8 @@ const spansOf = (code, pattern) => [...code.matchAll(pattern)]
 // so does the body of the attempt closure given to `retry_process_retirement` (each attempt runs through
 // `with_app_side_effect_blocking`; checked below), but not the setup an argument block runs before returning it.
 // The innermost span wins.
-const retryDefined = 'apps/kernel/src/runtime/state/local_prompt_dispatch_runtime.rs'
+export const retryDefined = 'apps/kernel/state/src/runtime/state/local_prompt_dispatch_runtime.rs'
+export const registryLockTablePaths = [...new Set([retryDefined, ...registryLockCalls.map(row => row.defined)])]
 function runtimeSpans(code) {
   const runtime = [
     ...spansOf(code, /\basync\s+fn\s+\w+\b[^{;]*\{/g),

@@ -42,7 +42,8 @@ test('the pinned literal is replaced once, and only when it is one literal', () 
 test('a source file becomes the module path the test filter needs', () => {
   assert.equal(modulePath('apps/kernel/src/runtime/router/tests/m23_metaagent_runtime_tools/cross_room_cards.rs'), 'runtime::router::tests::m23_metaagent_runtime_tools::cross_room_cards')
   assert.equal(modulePath('apps/kernel/src/local/api/tests.rs'), 'local::api::tests')
-  assert.equal(modulePath('apps/kernel/src/runtime/state/mod.rs'), 'runtime::state')
+  assert.equal(modulePath('apps/kernel/state/src/runtime/state/mod.rs'), 'runtime::state')
+  assert.equal(modulePath('apps/kernel/state/src/runtime/state/example.rs'), 'runtime::state::example')
 })
 
 test('the modules to run include the hash tests no name filter would find', () => {

@@ -7,8 +7,8 @@ import { projectTerminalHistoryEntry } from "./history-output-records.js"
 import { terminalOutputEntryShouldRenderInTurn } from "./terminal-output-render-policy.js"
 
 // The kernel keeps every sentence about an unconfirmed message in this one file.
-const source = readFileSync(new URL("../../../../apps/kernel/src/runtime/state/steer_delivery_notes.rs", import.meta.url), "utf8")
-const sentences = [...source.matchAll(/^pub\(super\) const \w+: &str =\s*"([^"]+)";/gm)].map(match => match[1]!)
+const source = readFileSync(new URL("../../../../apps/kernel/state/src/runtime/state/steer_delivery_notes.rs", import.meta.url), "utf8")
+const sentences = [...source.matchAll(/^pub(?:\(super\))? const \w+: &str =\s*"([^"]+)";/gm)].map(match => match[1]!)
 
 const project = (text: string, entryIndex: number) =>
   projectTerminalHistoryEntry({ entry_index: entryIndex, entry: { kind: "notice", session_id: "r", provider_run_id: "run", agent_id: "a", text } }, { fallbackAgentId: "a", mergeScope: "turn" })
