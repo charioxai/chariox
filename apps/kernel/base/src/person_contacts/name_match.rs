@@ -624,13 +624,23 @@ pub fn extract_spelled_query(query: &str) -> Option<SpelledQuery> {
         }
     };
 
+    struct SpelledSpan {
+        start: usize,
+        end: usize,
+        letters: Vec<char>,
+        letters_uu: Vec<char>,
+        letters_no_filler: Vec<char>,
+        unfinished: bool,
+    }
+
     // Find all maximal spelled spans `[start..end)` and keep the best (longest / latest) valid one.
-    let mut best_span: Option<(usize, usize, Vec<char>, Vec<char>, bool, bool, usize)> = None;
+    let mut best_span: Option<SpelledSpan> = None;
     let mut start = 0;
     while start < raw_tokens.len() {
         let mut i = start;
         let mut letters: Vec<char> = Vec::new();
         let mut letters_uu: Vec<char> = Vec::new();
+        let mut letters_no_filler: Vec<char> = Vec::new();
         let mut strong_tokens: usize = 0; // single-letter tokens, multipliers, phonetic phrases, or all-caps chunks
         let mut token_steps: usize = 0;
         let mut has_explicit_marker = false;
@@ -647,20 +657,13 @@ pub fn extract_spelled_query(query: &str) -> Option<SpelledQuery> {
                 }
                 break;
             }
-            // Handle "a double <L>" where dictation inserts filler "a" before "double".
-            if f == "a"
-                && i + 2 < raw_tokens.len()
-                && matches!(folded_tokens[i + 1].as_str(), "double" | "doble")
-            {
-                i += 1;
-                continue;
-            }
             // Handle "double u" / "double you": `'w'` in primary, plus `'u','u'` in `letters_uu` when literal `"u"`.
             if matches!(f, "double" | "doble")
                 && i + 1 < raw_tokens.len()
                 && matches!(folded_tokens[i + 1].as_str(), "u" | "you")
             {
                 letters.push('w');
+                letters_no_filler.push('w');
                 if folded_tokens[i + 1] == "u" {
                     letters_uu.push('u');
                     letters_uu.push('u');
@@ -682,6 +685,7 @@ pub fn extract_spelled_query(query: &str) -> Option<SpelledQuery> {
                     for _ in 0..count {
                         letters.push(ch);
                         letters_uu.push(ch);
+                        letters_no_filler.push(ch);
                     }
                     strong_tokens += 1;
                     token_steps += 1;
@@ -694,10 +698,12 @@ pub fn extract_spelled_query(query: &str) -> Option<SpelledQuery> {
                         for _ in 0..count {
                             letters.push(first);
                             letters_uu.push(first);
+                            letters_no_filler.push(first);
                         }
                         for ch in chars {
                             letters.push(ch);
                             letters_uu.push(ch);
+                            letters_no_filler.push(ch);
                         }
                         strong_tokens += 1;
                         token_steps += 1;
@@ -717,6 +723,7 @@ pub fn extract_spelled_query(query: &str) -> Option<SpelledQuery> {
                 {
                     letters.push(ch);
                     letters_uu.push(ch);
+                    letters_no_filler.push(ch);
                     strong_tokens += 1;
                     token_steps += 1;
                     has_explicit_marker = true;
@@ -729,6 +736,7 @@ pub fn extract_spelled_query(query: &str) -> Option<SpelledQuery> {
                 {
                     letters.push(ch);
                     letters_uu.push(ch);
+                    letters_no_filler.push(ch);
                     strong_tokens += 1;
                     token_steps += 1;
                     has_explicit_marker = true;
@@ -750,6 +758,14 @@ pub fn extract_spelled_query(query: &str) -> Option<SpelledQuery> {
                 }
                 letters.push(ch);
                 letters_uu.push(ch);
+                // Keep literal `A` in `primary` (so "A double N A" -> "anna"); only drop lowercase
+                // dictation filler "a" before "double"/"doble" inside the alternate reading.
+                let is_filler_a = raw_tokens[i] == "a"
+                    && i + 2 < raw_tokens.len()
+                    && matches!(folded_tokens[i + 1].as_str(), "double" | "doble");
+                if !is_filler_a {
+                    letters_no_filler.push(ch);
+                }
                 strong_tokens += 1;
                 token_steps += 1;
                 if raw_tokens[i].chars().all(|c| c.is_uppercase()) {
@@ -762,6 +778,7 @@ pub fn extract_spelled_query(query: &str) -> Option<SpelledQuery> {
             if !letters.is_empty() && is_all_caps_short(i) {
                 letters.extend(folded_tokens[i].chars());
                 letters_uu.extend(folded_tokens[i].chars());
+                letters_no_filler.extend(folded_tokens[i].chars());
                 strong_tokens += 1;
                 token_steps += 1;
                 has_explicit_marker = true;
@@ -778,6 +795,7 @@ pub fn extract_spelled_query(query: &str) -> Option<SpelledQuery> {
                 if unambiguous || !letters.is_empty() || next_is_spelled {
                     letters.push(ch);
                     letters_uu.push(ch);
+                    letters_no_filler.push(ch);
                     if unambiguous {
                         strong_tokens += 1;
                         has_explicit_marker = true;
@@ -797,18 +815,17 @@ pub fn extract_spelled_query(query: &str) -> Option<SpelledQuery> {
         if valid {
             let take = match &best_span {
                 None => true,
-                Some((_, _, prev_letters, _, _, _, _)) => letters.len() >= prev_letters.len(),
+                Some(prev) => letters.len() >= prev.letters.len(),
             };
             if take {
-                best_span = Some((
+                best_span = Some(SpelledSpan {
                     start,
-                    i,
+                    end: i,
                     letters,
                     letters_uu,
+                    letters_no_filler,
                     unfinished,
-                    has_explicit_marker,
-                    strong_tokens,
-                ));
+                });
             }
             start = i;
         } else {
@@ -816,15 +833,27 @@ pub fn extract_spelled_query(query: &str) -> Option<SpelledQuery> {
         }
     }
 
-    let (span_start, span_end, letters, letters_uu, unfinished, _, _) = best_span?;
+    let SpelledSpan {
+        start: span_start,
+        end: span_end,
+        letters,
+        letters_uu,
+        letters_no_filler,
+        unfinished,
+    } = best_span?;
     let primary: String = letters.iter().collect();
     let double_u_str: String = letters_uu.iter().collect();
     let double_u_exact = (double_u_str != primary).then_some(double_u_str);
 
-    // Alternate reading when dictation heard "double" as "w" inside a spelled row (e.g. `R W I W K A`).
+    // Alternate readings: `double u -> uu`, lowercase filler `"a"` dropped before `"double"`,
+    // and `"double"` misheard as `"w"` inside a spelled row (e.g. `R W I W K A`).
     let mut alternates = Vec::new();
     if let Some(ref uu) = double_u_exact {
         alternates.push(uu.clone());
+    }
+    let no_filler: String = letters_no_filler.iter().collect();
+    if no_filler != primary && no_filler.len() >= 3 && !alternates.contains(&no_filler) {
+        alternates.push(no_filler);
     }
     if letters.contains(&'w') {
         let mut alt = String::with_capacity(letters.len() + 2);

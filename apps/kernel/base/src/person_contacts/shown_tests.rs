@@ -364,3 +364,117 @@ fn row_2463_spelled_rows_beat_misheard_prefix_and_stay_safe_in_200_contacts() {
         "Jakey with both Jaakko and Jyrki saved must return both to ask, got {jakey_hits:?}"
     );
 }
+
+#[test]
+fn review_4325_spelled_a_before_double_initials_and_email_word_boundaries() {
+    use crate::local::ContactEmail;
+    let with_email = |id: &str, name: &str, email: &str| {
+        let details = Details {
+            name: name.into(),
+            items: vec![Item::Email(ContactEmail {
+                address: email.into(),
+                label: None,
+            })],
+            ..Details::default()
+        };
+        let stamp = Stamp {
+            ms: 1,
+            n: 0,
+            r: "0".repeat(16),
+        };
+        ContactRecord::new(id.into(), &details, &stamp)
+    };
+
+    // P2 #3: literal `A` before "double"/"doble" stays in primary (Anna, Hannah, Matti, Kalle, Ann).
+    let spelled_contacts = ShownContacts::new(
+        &[
+            contact("1", "Anna Lind", "+358401001001"),
+            contact("2", "Hannah Berg", "+358401001002"),
+            contact("3", "Matti Virtanen", "+358401001003"),
+            contact("4", "Kalle Niemi", "+358401001004"),
+            contact("5", "Ann Smith", "+358401001005"),
+            contact("6", "Mikka Laukkanen", "+358401001006"),
+        ],
+        1,
+    );
+    assert_eq!(
+        names(&spelled_contacts.matching("A double N A")),
+        ["Anna Lind"]
+    );
+    assert_eq!(
+        names(&spelled_contacts.matching("H A double N A H")),
+        ["Hannah Berg"]
+    );
+    assert_eq!(
+        names(&spelled_contacts.matching("M A double T I")),
+        ["Matti Virtanen"]
+    );
+    assert_eq!(
+        names(&spelled_contacts.matching("K A double L E")),
+        ["Kalle Niemi"]
+    );
+    assert_eq!(
+        names(&spelled_contacts.matching("A double N")),
+        ["Ann Smith"]
+    );
+    // Lowercase filler "a" before "double" still resolves via alternate reading.
+    assert_eq!(
+        names(&spelled_contacts.matching("M I a double K A")),
+        ["Mikka Laukkanen"]
+    );
+
+    // P2 #4: contacts with 3+ initials or initial + short ALL-CAPS match exact first, never hijacked.
+    let initial_contacts = ShownContacts::new(
+        &[
+            with_email("1", "A. B. C. Plumbing", "a.b.c@foo.com"),
+            contact("2", "J. R. R. Tolkien", "+358401001012"),
+            contact("3", "J. WU", "+358401001013"),
+            contact("4", "Abe Carter", "+358401001014"),
+        ],
+        1,
+    );
+    assert_eq!(
+        names(&initial_contacts.matching("A. B. C. Plumbing")),
+        ["A. B. C. Plumbing"]
+    );
+    assert_eq!(
+        names(&initial_contacts.matching("a.b.c@foo.com")),
+        ["A. B. C. Plumbing"]
+    );
+    assert_eq!(
+        names(&initial_contacts.matching("J. R. R. Tolkien")),
+        ["J. R. R. Tolkien"]
+    );
+    assert_eq!(names(&initial_contacts.matching("J. WU")), ["J. WU"]);
+
+    // P2 #5: email substrings do not hijack whole_exact or violate Ann != Hannah.
+    let email_contacts = ShownContacts::new(
+        &[
+            with_email("1", "Mikaela Ortiz", "mikaela@example.com"),
+            contact("2", "Mikka Laukkanen", "+358401001022"),
+            with_email("3", "Stephan Weber", "stephan@example.com"),
+            with_email("4", "Hannah Berg", "hannah@example.com"),
+        ],
+        1,
+    );
+    let mika_hits = names(&email_contacts.matching("Mika"));
+    assert_eq!(
+        mika_hits.first().map(String::as_str),
+        Some("Mikka Laukkanen"),
+        "email substring on Mikaela must not suppress phonetic hit Mikka: {mika_hits:?}"
+    );
+    assert!(mika_hits.iter().any(|n| n == "Mikaela Ortiz"));
+
+    let han_hits = names(&email_contacts.matching("Han"));
+    assert!(
+        han_hits.iter().any(|n| n == "Hannah Berg")
+            && !han_hits.iter().any(|n| n == "Stephan Weber"),
+        "Han must find Hannah Berg and not be hijacked by stephan@example.com: {han_hits:?}"
+    );
+
+    let ann_hits = names(&email_contacts.matching("Ann"));
+    assert!(
+        !ann_hits.iter().any(|n| n == "Hannah Berg"),
+        "Ann must never reach Hannah Berg even via hannah@example.com: {ann_hits:?}"
+    );
+}
