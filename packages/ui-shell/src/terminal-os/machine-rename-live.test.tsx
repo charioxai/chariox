@@ -461,6 +461,7 @@ test("row 2346: four same-named machines keep their short endings across machine
 test("row 2346: narrow machine names keep bracketed short endings intact and truncate only the base name", async () => {
   const { splitMachineName, MachineName } = await import("./machine-name.js")
   const { terminalOsStyles } = await import("./styles.js")
+  const { notificationCenterStyles } = await import("./notification-center/notification-center-styles.js")
   const { renderToStaticMarkup } = await import("react-dom/server")
 
   assert.deepEqual(splitMachineName("box-node-7e623f612ab14d3c (53AB)"), {
@@ -490,9 +491,12 @@ test("row 2346: narrow machine names keep bracketed short endings intact and tru
   assert.match(plainHtml, />build-box</)
 
   // CSS rules ensure only the base shrinks with ellipsis while the bracketed suffix never shrinks or clips,
-  // and narrow Settings > Machines rows wrap actions instead of crushing the name beside Restart / Unlink.
+  // narrow Settings > Machines rows wrap actions instead of crushing the name beside Restart / Unlink,
+  // and phone notification card origins stay confined to the left of the timestamp metadata.
   assert.match(terminalOsStyles, /\.machine-name-split\s*\{[^}]*display:\s*inline-flex/)
   assert.match(terminalOsStyles, /\.machine-name-base\s*\{[^}]*text-overflow:\s*ellipsis/)
   assert.match(terminalOsStyles, /\.machine-name-suffix\s*\{[^}]*flex:\s*0 0 auto/)
   assert.match(terminalOsStyles, /\[data-settings-kernel\]\.settings-kernel-management-row:not\(\.settings-app-row\)\s*\{[^}]*flex-wrap:\s*wrap/)
+  assert.match(notificationCenterStyles, /\.center-card-kind\s*\{[^}]*flex:\s*1 1 0/)
+  assert.match(notificationCenterStyles, /\.center-card \.center-origin\s*\{[^}]*display:\s*block;[^}]*min-width:\s*0;[^}]*max-width:\s*100%/)
 })
