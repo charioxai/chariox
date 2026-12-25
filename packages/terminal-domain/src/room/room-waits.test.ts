@@ -29,17 +29,19 @@ test("a scheduled prompt keeps its next run without an automatic agent-pane row"
   assert.deepEqual(rows, [], "Owner247894: schedule updates produce no automatic row")
 })
 
-// b05 A5 wake-timer-reply: the kernel's agent_wakes were never read, so an armed wake had no row and no time left.
-test("timer schedule updates are silent; the existing process-wait status remains", () => {
+// Row 1256: every armed wait/wake is projected by the kernel into liveness.waiting_events and shown once in
+// PinnedWaitRow inside the transcript; agentBanners must never emit a duplicate Waiting stripe for detached wakes.
+test("row 1256: detached wakes appear in waitEvents once, never as a duplicate Waiting banner", () => {
   const due = Date.UTC(2026, 10, 5, 15, 4)
   const wake = (id: string, task: string, extra: Record<string, unknown>) => ({ id, work_id: task, agent_id: "a", kind: "timer", label: "reply WOKE-UP", state: "scheduled", next_due_ms: due, interval_ms: null, ...extra })
-  const rows = readRoomSnapshot({ SessionState: {
+  const agent = readRoomSnapshot({ SessionState: {
     session: { id: "room", agents: [{ id: "a" }], agent_work: [{ work_id: "waiting", agent_id: "a", state: "waiting", reason: "Waiting for the timer", wait: { deadline_ms: due } }],
-      agent_wakes: [wake("w1", "t1", {}), wake("w2", "t2", { interval_ms: 60_000, label: "check the build" }), wake("w3", "t3", { kind: "process", label: "pnpm build", next_due_ms: null }), wake("w4", "waiting", {}), wake("w5", "t5", { state: "fired" }), wake("w6", "t6", { agent_id: "other" })] },
-    agent_activity: {},
-  } }, "room").agents[0]!.banners
-  assert.deepEqual(rows.map(row => [row.id, row.label, row.text, row.nextRunAtMs]), [
-    ["wake:w3", "Waiting", "pnpm build", undefined],
+      agent_wakes: [wake("w1", "t1", {}), wake("w2", "t2", { interval_ms: 60_000, label: "check the build" }), wake("w3", "t3", { kind: "process", state: "running", label: "pnpm build", next_due_ms: null }), wake("w4", "waiting", {}), wake("w5", "t5", { state: "fired" }), wake("w6", "t6", { agent_id: "other" })] },
+    agent_activity: { a: { liveness: { waiting_events: [{ id: "w3", kind: "background_command", label: "command pnpm build", since_ms: 1000, work_id: "t3", wait_started_at_ms: 1000, cancel_wake_id: "w3" }] } } },
+  } }, "room").agents[0]!
+  assert.deepEqual(agent.banners, [], "detached process wakes must not duplicate Waiting as a RoomWork stripe")
+  assert.deepEqual(agent.waitEvents?.map(event => [event.id, event.label, event.cancelWakeId]), [
+    ["w3", "command pnpm build", "w3"],
   ])
 })
 
