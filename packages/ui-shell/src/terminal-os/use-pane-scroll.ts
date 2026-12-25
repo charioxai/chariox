@@ -48,7 +48,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
   const mounted = useRef(false)
   const intent = useRef(-Infinity)
   const scrollingUntil = useRef(-Infinity)
-  const anchor = useRef<{ element: HTMLElement; top: number } | null>(null)
+  const anchor = useRef<{ element: HTMLElement; top: number; scrollTop: number; measuredScrollTop: number } | null>(null)
   const anchorUntil = useRef(-Infinity)
   const lastRememberAt = useRef(-Infinity)
   const lastScrollPublishAt = useRef(-Infinity)
@@ -77,10 +77,11 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     const pane = area.current
     if (!pane || pane.ownerDocument.hidden || pane.closest("[hidden]")) return
     lastRememberAt.current = now
+    const scrollTop = pane.scrollTop
     const top = pane.getBoundingClientRect().top
     // A turn wholly above the pane holds no anchor, and reading a box inside a turn the browser skips (content-visibility) would lay it out.
     const turns = pane.getElementsByClassName("ap-turn")
-    let found: { readonly element: HTMLElement; readonly top: number } | null = null
+    let found: { readonly element: HTMLElement; readonly top: number; readonly scrollTop: number; readonly measuredScrollTop: number } | null = null
     if (turns.length > 0) {
       let low = 0
       let high = turns.length - 1
@@ -102,7 +103,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
           const item = items[j]!
           const rect = item.getBoundingClientRect()
           if (rect.bottom > top + 32 && rect.top >= top) {
-            found = { element: item, top: rect.top }
+            found = { element: item, top: rect.top, scrollTop, measuredScrollTop: scrollTop }
             break
           }
         }
@@ -115,7 +116,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
         if (item.closest(".ap-turn")) continue
         const rect = item.getBoundingClientRect()
         if (rect.bottom > top + 32 && rect.top >= top) {
-          found = { element: item, top: rect.top }
+          found = { element: item, top: rect.top, scrollTop, measuredScrollTop: scrollTop }
           break
         }
       }
@@ -296,6 +297,12 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     } : null
     // A streamed reply mutates the pane many times a frame; its layout is read and the scroll kept once per frame, before paint.
     const mutation = new view.MutationObserver(records => {
+      for (const record of records) {
+        if (record.type === "childList" && (record.addedNodes.length > 0 || record.removedNodes.length > 0)) {
+          firstPromptRef.current = null
+          break
+        }
+      }
       if (!observer) { schedule(); return }
       let needsFallback = false
       for (const record of records) {
@@ -395,7 +402,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     anchorUntil.current = -Infinity
     scrollingUntil.current = -Infinity
     sentPrompt.current = null
-    remember(force)
+    if (force || !anchor.current) remember(force)
   }
   currentTouchMove.current = () => person(false)
   // A gesture upward leaves the end on purpose, even one too small to leave the end gap: the reply then grows below the reader.
@@ -428,7 +435,8 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
     person()
     resumeAtEnd.current = false
     state.current = paneScrollUpdate(state.current, { kind: "scroll", user: true, atEnd: false })
-    anchor.current = { element: row, top: row.getBoundingClientRect().top }
+    const scrollTop = area.current?.scrollTop ?? 0
+    anchor.current = { element: row, top: row.getBoundingClientRect().top, scrollTop, measuredScrollTop: scrollTop }
     anchorUntil.current = Infinity
     publish()
   }
@@ -524,9 +532,21 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
         const prevFollowing = state.current.following
         state.current = paneScrollUpdate(state.current, { kind: "scroll", user, atEnd })
         if (user && !atEnd) resumeAtEnd.current = false
-        if (!state.current.following) remember(false)
-        // Coalesce steady mid-scroll publish() calls (which read bounding rects and check React state) while flushing immediately on boundary/state transitions, scrollend, or a trailing 80 ms timer.
         const atBoundary = scrollTop <= 0 || atEnd || state.current.following !== prevFollowing || wasAtEnd.current !== atEnd
+        if (!state.current.following) {
+          const currentAnchor = anchor.current
+          const driftedFar = !currentAnchor || Math.abs(scrollTop - currentAnchor.measuredScrollTop) > Math.max(120, pane.clientHeight * 0.5)
+          if (atBoundary || driftedFar || now - lastRememberAt.current >= 80) {
+            remember(true)
+          } else if (now >= anchorUntil.current || !currentAnchor.element.isConnected) {
+            // Keep anchor.top exact in O(1) for the scroll delta while throttled so mid-scroll resize() never snaps scrollTop back.
+            const delta = scrollTop - currentAnchor.scrollTop
+            if (delta !== 0) {
+              anchor.current = { ...currentAnchor, top: currentAnchor.top - delta, scrollTop }
+            }
+          }
+        }
+        // Coalesce steady mid-scroll publish() calls (which read bounding rects and check React state) while flushing immediately on boundary/state transitions, scrollend, or a trailing 80 ms timer.
         const elapsed = now - lastScrollPublishAt.current
         if (atBoundary || elapsed >= 80) {
           if (scrollFlushTimer.current !== null) { clearTimeout(scrollFlushTimer.current); scrollFlushTimer.current = null }
@@ -536,7 +556,7 @@ export function usePaneScroll(area: RefObject<HTMLElement | null>, revision: str
           scrollFlushTimer.current = setTimeout(() => {
             scrollFlushTimer.current = null
             lastScrollPublishAt.current = Date.now()
-            if (!state.current.following) remember()
+            if (!state.current.following) remember(true)
             publish()
           }, 80 - elapsed)
         }
