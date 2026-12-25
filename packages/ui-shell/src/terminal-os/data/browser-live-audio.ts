@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The browser's live audio for calls and voice conversations: microphone capture using the browser's own echo
 // cancellation and noise suppression with automatic gain control off (so loud echo is not pumped above speech),
-// and gap-free playback of PCM frames directly to the hardware audio context with a small jitter lead.
+// a single speech-gated uplink leveler (lifts quiet speech toward -26 dBFS without lifting silence or downlink echo),
+// and gap-free playback of PCM frames directly to a persistent hardware audio context with a small jitter lead.
+import { UplinkVoiceLeveler } from "./uplink-voice-leveler.js"
 
 export interface LiveVoicePageTelemetry {
   preAecRmsDb: number
@@ -23,14 +25,15 @@ function rmsDb(samples: Float32Array): number {
   return rms > 1e-6 ? Math.round(200 * Math.log10(rms)) / 10 : -120
 }
 
-function publishLiveVoiceTelemetry(samples: Float32Array, reset = false): void {
+function publishLiveVoiceTelemetry(rawSamples: Float32Array, outSamples: Float32Array = rawSamples, reset = false): void {
   const host = liveVoiceTelemetryHost()
   const prev = host.__charioxLiveVoiceStats
-  const db = samples.length > 0 ? rmsDb(samples) : -120
+  const preDb = rawSamples.length > 0 ? rmsDb(rawSamples) : -120
+  const postDb = outSamples.length > 0 ? rmsDb(outSamples) : -120
   host.__charioxLiveVoiceStats = {
-    preAecRmsDb: db,
-    postAecRmsDb: db,
-    uplinkBlocks: reset ? 0 : (prev?.uplinkBlocks ?? 0) + (samples.length > 0 ? 1 : 0),
+    preAecRmsDb: preDb,
+    postAecRmsDb: postDb,
+    uplinkBlocks: reset ? 0 : (prev?.uplinkBlocks ?? 0) + (rawSamples.length > 0 ? 1 : 0),
     stopPlaybackCount: reset ? 0 : (prev?.stopPlaybackCount ?? 0),
     updatedAtMs: Date.now(),
   }
@@ -52,6 +55,8 @@ export function recordLiveVoiceStopPlayback(): void {
 export interface LiveAudioDriver {
   startDownlink(sampleRateHz: number): {
     playFrame(samples: Float32Array, sampleRateHz: number): void
+    /** Clears queued playback immediately without closing the hardware AudioContext so AEC stays delay-locked. */
+    flush?(): void
     stop(): void
   }
   startUplink(onChunk: (samples: Float32Array, sampleRateHz: number) => void): Promise<{ stop(): void }>
@@ -59,6 +64,10 @@ export interface LiveAudioDriver {
 
 const JITTER_LEAD_SECS = 0.04
 const MAX_PLAYOUT_DRIFT_SECS = 0.25
+/** Far-end frame RMS above this threshold marks downlink playback active so uplink never boosts remaining echo. */
+const DOWNLINK_ACTIVE_RMS_DB = -48
+/** Covers hardware output buffer + room reverberation tail after audible downlink playback ends. */
+const DOWNLINK_ECHO_TAIL_MS = 300
 const UPLINK_WORKLET_NAME = "chariox-live-capture"
 const UPLINK_WORKLET_SOURCE = `
 class CharioxLiveCapture extends AudioWorkletProcessor {
@@ -89,21 +98,43 @@ registerProcessor("${UPLINK_WORKLET_NAME}", CharioxLiveCapture)
 `
 
 export function createBrowserLiveAudioDriver(): LiveAudioDriver {
+  let downlinkActiveUntilMs = 0
+  const markDownlinkActive = (durationMs: number) => {
+    const until = Date.now() + Math.max(0, Math.ceil(durationMs)) + DOWNLINK_ECHO_TAIL_MS
+    if (until > downlinkActiveUntilMs) downlinkActiveUntilMs = until
+  }
+  const trimDownlinkTail = () => {
+    const cap = Date.now() + DOWNLINK_ECHO_TAIL_MS
+    if (downlinkActiveUntilMs > cap) downlinkActiveUntilMs = cap
+  }
+
   return {
     startDownlink(_defaultSampleRateHz) {
       const AudioCtx = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
         ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
       if (!AudioCtx) {
-        return { playFrame() {}, stop() {} }
+        return { playFrame() {}, flush() {}, stop() {} }
       }
       // Run downlink on the hardware AudioContext directly (no ScriptProcessorNode tap) so the browser's
       // native echo canceller sees a low-jitter playback reference at the hardware clock.
       const ctx = new AudioCtx()
-      const bus = ctx.createGain()
+      let bus = ctx.createGain()
       bus.gain.value = 1
       bus.connect(ctx.destination)
+      const activeSources = new Set<AudioBufferSourceNode>()
       let nextStart = 0
       let closed = false
+
+      const clearScheduledSources = () => {
+        try { bus.gain.value = 0 } catch { /* ignore */ }
+        for (const src of activeSources) {
+          try { src.stop() } catch { /* already ended */ }
+          try { src.disconnect() } catch { /* already disconnected */ }
+        }
+        activeSources.clear()
+        try { bus.disconnect() } catch { /* already disconnected */ }
+      }
+
       return {
         playFrame(samples, sampleRateHz) {
           if (closed || samples.length === 0) return
@@ -113,17 +144,32 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
           const source = ctx.createBufferSource()
           source.buffer = buffer
           source.connect(bus)
+          activeSources.add(source)
+          source.onended = () => { activeSources.delete(source) }
           const now = ctx.currentTime
           if (nextStart < now || nextStart - now > MAX_PLAYOUT_DRIFT_SECS) {
             nextStart = now + JITTER_LEAD_SECS
           }
           source.start(nextStart)
           nextStart += buffer.duration
+          if (rmsDb(samples) > DOWNLINK_ACTIVE_RMS_DB) {
+            markDownlinkActive((nextStart - now) * 1000)
+          }
+        },
+        flush() {
+          if (closed) return
+          clearScheduledSources()
+          bus = ctx.createGain()
+          bus.gain.value = 1
+          bus.connect(ctx.destination)
+          nextStart = 0
+          trimDownlinkTail()
         },
         stop() {
           if (closed) return
           closed = true
-          try { bus.disconnect() } catch { /* already disconnected */ }
+          clearScheduledSources()
+          trimDownlinkTail()
           void ctx.close().catch(() => {})
         },
       }
@@ -153,20 +199,23 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
       let processor: ScriptProcessorNode | null = null
       let silentGain: GainNode | null = null
       try {
-        publishLiveVoiceTelemetry(new Float32Array(0), true)
+        publishLiveVoiceTelemetry(new Float32Array(0), new Float32Array(0), true)
         ctx = new AudioCtx()
         if (ctx.state === "suspended") await ctx.resume().catch(() => {})
         source = ctx.createMediaStreamSource(stream)
         silentGain = ctx.createGain()
         silentGain.gain.value = 0
+        const leveler = new UplinkVoiceLeveler()
         let stopped = false
         const activeCtx = ctx
         const activeSource = source
         const activeGain = silentGain
         const emitChunk = (input: Float32Array) => {
           if (stopped || input.length === 0) return
-          publishLiveVoiceTelemetry(input)
-          onChunk(input, activeCtx.sampleRate)
+          const downlinkActive = Date.now() < downlinkActiveUntilMs
+          const leveled = leveler.process(input, activeCtx.sampleRate, downlinkActive)
+          publishLiveVoiceTelemetry(input, leveled)
+          onChunk(leveled, activeCtx.sampleRate)
         }
 
         // Prefer audio-thread AudioWorklet capture to eliminate main-thread ScriptProcessorNode jitter;

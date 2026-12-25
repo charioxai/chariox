@@ -201,10 +201,15 @@ export function useVoiceConversation(
             try { playback().playFrame(pcm16LeBase64ToFloat32(event.pcm_base64), event.sample_rate_hz) } catch { /* one malformed frame is skipped */ }
             return
           case "stop_playback":
-            // The person talked over the voice, or turned the speaker off: drop what is still queued.
+            // The person talked over the voice, or turned the speaker off: flush queued audio while keeping the
+            // downlink AudioContext alive when supported so the browser's echo canceller never loses delay lock.
             recordLiveVoiceStopPlayback()
-            session.downlink?.stop()
-            session.downlink = null
+            if (session.downlink?.flush) {
+              session.downlink.flush()
+            } else {
+              session.downlink?.stop()
+              session.downlink = null
+            }
             return
           case "ended":
             teardown(session, event.reason)
@@ -254,6 +259,7 @@ export function useVoiceConversation(
         return
       }
       session.stopUplink = () => uplink.stop()
+      if (session.speaker && !session.downlink) playback()
     } catch (error) {
       if (session.closed || screenLockedRef.current) return
       update(current => ({ ...current, micError: error instanceof Error ? error.message : "Allow microphone access to talk on this device." }))
