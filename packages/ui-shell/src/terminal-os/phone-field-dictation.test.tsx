@@ -625,6 +625,7 @@ test("Row 2430 review (B): live partials stop on focus loss and restore pre-dict
     },
   }
   const fakeLink = {
+    status: () => ({ state: "ready" as const }),
     async send(req: { Dictation?: { command?: { op?: string } } }) {
       const op = req?.Dictation?.command?.op
       if (op === "append_audio") return { Dictation: { result: { event: "audio_appended" } } }
