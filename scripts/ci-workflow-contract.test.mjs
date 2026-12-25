@@ -212,12 +212,23 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
   )
 
   const kernelJob = yamlJobBlock(ciYml, "rust-kernel")
-  const targets = [...kernelJob.matchAll(/^\s+target:\s*([a-z0-9_-]+)\s*$/gm)].map(m => m[1])
-  assert.equal(
-    new Set(targets).size,
-    targets.length,
-    `rust-kernel matrix must not duplicate targets: ${targets.join(", ")}`,
-  )
+  const matrixMatch = kernelJob.match(/\n\s+include:\n([\s\S]*?)(?:\n {4}steps:|$)/)
+  assert.ok(matrixMatch, "rust-kernel must declare strategy.matrix.include")
+  const entryBlocks = matrixMatch[1].split(/\n(?=\s+-\s+)/).filter(block => /^\s*(?:-\s+)?target:/m.test(block))
+  const byTarget = new Map()
+  for (const block of entryBlocks) {
+    const target = block.match(/^\s*(?:-\s+)?target:\s*([a-z0-9_-]+)\s*$/m)?.[1]
+    const shardRaw = block.match(/^\s*(?:-\s+)?shard:\s*(\d+)\s*$/m)?.[1]
+    const shardsRaw = block.match(/^\s*(?:-\s+)?shards:\s*(\d+)\s*$/m)?.[1]
+    assert.ok(target, `rust-kernel matrix entry missing target: ${block}`)
+    assert.ok(shardRaw !== undefined && shardsRaw !== undefined, `rust-kernel matrix entry for "${target}" must declare explicit shard and shards`)
+    const shard = Number(shardRaw)
+    const shards = Number(shardsRaw)
+    assert.ok(shards >= 1 && shard >= 0 && shard < shards, `invalid shard ${shard}/${shards} for "${target}"`)
+    if (!byTarget.has(target)) byTarget.set(target, [])
+    byTarget.get(target).push({ shard, shards })
+  }
+  const targets = [...byTarget.keys()]
   const expectedTargets = ["state", ...groups.map(group => `group-${group.slice("test-group-".length)}`)]
   for (const target of expectedTargets) {
     assert.ok(
@@ -230,15 +241,47 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
     [...expectedTargets].sort(),
     `rust-kernel matrix targets must match state + all test-group-* features exactly`,
   )
+  for (const [target, entries] of byTarget.entries()) {
+    const total = entries[0].shards
+    assert.ok(
+      entries.every(e => e.shards === total),
+      `rust-kernel target "${target}" has inconsistent shards values`,
+    )
+    const shardNums = entries.map(e => e.shard)
+    assert.equal(
+      new Set(shardNums).size,
+      shardNums.length,
+      `rust-kernel target "${target}" must not duplicate shards: ${shardNums.join(", ")}`,
+    )
+    assert.deepEqual(
+      [...shardNums].sort((a, b) => a - b),
+      Array.from({ length: total }, (_, i) => i),
+      `rust-kernel target "${target}" must cover every shard 0..${total - 1} exactly once`,
+    )
+  }
+  assert.ok(
+    byTarget.get("group-runtime")[0].shards >= 3,
+    "group-runtime must run in at least 3 parallel shards so each part stays under 60 min on an 8-core boat",
+  )
   assert.match(
     kernelJob,
-    /scripts\/ci\/run-rust-tests\.py kernel[\s\S]*--target "\$TEST_TARGET"/,
-    "rust-kernel must pass --target \"$TEST_TARGET\" to run-rust-tests.py kernel",
+    /scripts\/ci\/run-rust-tests\.py kernel[\s\S]*--target "\$TEST_TARGET" --shard "\$TEST_SHARD" --shards "\$TEST_SHARDS"/,
+    "rust-kernel must pass --target \"$TEST_TARGET\" --shard \"$TEST_SHARD\" --shards \"$TEST_SHARDS\" to run-rust-tests.py kernel",
   )
   assert.match(
     kernelJob,
     /^\s*TEST_TARGET:\s*\$\{\{\s*matrix\.target\s*\}\}\s*$/m,
     "rust-kernel must wire TEST_TARGET from matrix.target",
+  )
+  assert.match(
+    kernelJob,
+    /^\s*TEST_SHARD:\s*\$\{\{\s*matrix\.shard\s*\}\}\s*$/m,
+    "rust-kernel must wire TEST_SHARD from matrix.shard",
+  )
+  assert.match(
+    kernelJob,
+    /^\s*TEST_SHARDS:\s*\$\{\{\s*matrix\.shards\s*\}\}\s*$/m,
+    "rust-kernel must wire TEST_SHARDS from matrix.shards",
   )
 
   const newestNodeStart = kernelJob.indexOf("      - name: Test the workflow compiler with the newest Node.js release\n")
@@ -348,27 +391,54 @@ test("Cut 2 CI contract fails when any test group or kernel crate is forgotten o
   const cases = [
     [
       "missing group-state in ci.yml",
-      { ...base, ciYml: workflow.replace(/\n\s+- label:[^\n]*\n\s+target: group-state\n/, "\n") },
+      { ...base, ciYml: workflow.replace(/\n\s+- label:[^\n]*\n\s+target: group-state\n\s+shard: 0\n\s+shards: 1\n/, "\n") },
     ],
     [
-      "missing group-runtime in ci.yml",
-      { ...base, ciYml: workflow.replace(/\n\s+- label:[^\n]*\n\s+target: group-runtime\n/, "\n") },
+      "missing one group-runtime shard (2/3) in ci.yml",
+      { ...base, ciYml: workflow.replace(/\n\s+- label: kernel library \(runtime group 2\/3\)\n\s+target: group-runtime\n\s+shard: 1\n\s+shards: 3\n/, "\n") },
+    ],
+    [
+      "duplicate group-runtime shard (0/3) in ci.yml",
+      {
+        ...base,
+        ciYml: workflow.replace(
+          "          - label: kernel library (runtime group 2/3)\n            target: group-runtime\n            shard: 1\n            shards: 3\n",
+          "          - label: kernel library (runtime group 2/3)\n            target: group-runtime\n            shard: 0\n            shards: 3\n",
+        ),
+      },
+    ],
+    [
+      "inconsistent shards count on group-runtime in ci.yml",
+      {
+        ...base,
+        ciYml: workflow.replace(
+          "          - label: kernel library (runtime group 3/3)\n            target: group-runtime\n            shard: 2\n            shards: 3\n",
+          "          - label: kernel library (runtime group 3/3)\n            target: group-runtime\n            shard: 2\n            shards: 4\n",
+        ),
+      },
+    ],
+    [
+      "hardcoded --shard 0 --shards 1 in rust-kernel step",
+      {
+        ...base,
+        ciYml: workflow.replace('--shard "$TEST_SHARD" --shards "$TEST_SHARDS"', "--shard 0 --shards 1"),
+      },
     ],
     [
       "missing group-surface in ci.yml",
-      { ...base, ciYml: workflow.replace(/\n\s+- label:[^\n]*\n\s+target: group-surface\n/, "\n") },
+      { ...base, ciYml: workflow.replace(/\n\s+- label:[^\n]*\n\s+target: group-surface\n\s+shard: 0\n\s+shards: 1\n/, "\n") },
     ],
     [
       "missing state crate target in ci.yml",
-      { ...base, ciYml: workflow.replace(/\n\s+- label:[^\n]*\n\s+target: state\n/, "\n") },
+      { ...base, ciYml: workflow.replace(/\n\s+- label:[^\n]*\n\s+target: state\n\s+shard: 0\n\s+shards: 1\n/, "\n") },
     ],
     [
       "duplicate target in ci.yml",
       {
         ...base,
         ciYml: workflow.replace(
-          "            target: group-surface\n",
-          "            target: group-surface\n          - label: dup\n            target: group-surface\n",
+          "            target: group-surface\n            shard: 0\n            shards: 1\n",
+          "            target: group-surface\n            shard: 0\n            shards: 1\n          - label: dup\n            target: group-surface\n            shard: 0\n            shards: 1\n",
         ),
       },
     ],

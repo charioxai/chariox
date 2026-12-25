@@ -310,13 +310,55 @@ export default {
       const kernelJobIdx = ciText.indexOf('  rust-kernel:\n')
       const kernelJobEnd = kernelJobIdx >= 0 ? ciText.indexOf('\n  rust:\n', kernelJobIdx) : -1
       const kernelJob = kernelJobIdx >= 0 ? ciText.slice(kernelJobIdx, kernelJobEnd >= 0 ? kernelJobEnd : undefined) : ''
-      const ciTargets = [...kernelJob.matchAll(/^\s+target:\s*([a-z0-9_-]+)\s*$/gm)].map(m => m[1])
-      const seenTargets = new Set()
-      for (const target of ciTargets) {
-        if (seenTargets.has(target)) {
-          findings.push({ file: CI_WORKFLOW, line: 1, what: `duplicate rust-kernel matrix target "${target}"` })
+      const matrixMatch = kernelJob.match(/\n\s+include:\n([\s\S]*?)(?:\n {4}steps:|\n {2}[a-z]|$)/)
+      const matrixBlock = matrixMatch ? matrixMatch[1] : kernelJob
+      const entryBlocks = matrixBlock.split(/\n(?=\s+-\s+)/).filter(block => /^\s*(?:-\s+)?target:/m.test(block))
+      const entriesByTarget = new Map()
+      for (const block of entryBlocks) {
+        const target = block.match(/^\s*(?:-\s+)?target:\s*([a-z0-9_-]+)\s*$/m)?.[1]
+        if (!target) continue
+        const shardRaw = block.match(/^\s*(?:-\s+)?shard:\s*(\S+)\s*$/m)?.[1]
+        const shardsRaw = block.match(/^\s*(?:-\s+)?shards:\s*(\S+)\s*$/m)?.[1]
+        if (shardRaw === undefined || shardsRaw === undefined) {
+          findings.push({ file: CI_WORKFLOW, line: 1, what: `rust-kernel matrix entry for target "${target}" must declare explicit shard and shards` })
+          if (!entriesByTarget.has(target)) entriesByTarget.set(target, [])
+          continue
         }
-        seenTargets.add(target)
+        if (!/^\d+$/.test(shardRaw) || !/^\d+$/.test(shardsRaw)) {
+          findings.push({ file: CI_WORKFLOW, line: 1, what: `invalid shard/shards (${shardRaw}/${shardsRaw}) for rust-kernel target "${target}"` })
+          if (!entriesByTarget.has(target)) entriesByTarget.set(target, [])
+          continue
+        }
+        const shard = Number(shardRaw)
+        const shards = Number(shardsRaw)
+        if (!entriesByTarget.has(target)) entriesByTarget.set(target, [])
+        entriesByTarget.get(target).push({ shard, shards })
+      }
+      const seenTargets = new Set(entriesByTarget.keys())
+      for (const [target, entries] of entriesByTarget.entries()) {
+        if (entries.length === 0) continue
+        const expectedShards = entries[0].shards
+        if (!Number.isInteger(expectedShards) || expectedShards < 1) {
+          findings.push({ file: CI_WORKFLOW, line: 1, what: `invalid shards count ${expectedShards} for rust-kernel target "${target}"` })
+          continue
+        }
+        const seenShards = new Set()
+        for (const entry of entries) {
+          if (entry.shards !== expectedShards) {
+            findings.push({ file: CI_WORKFLOW, line: 1, what: `inconsistent shards (${entry.shards} vs ${expectedShards}) for rust-kernel target "${target}"` })
+          }
+          if (!Number.isInteger(entry.shard) || entry.shard < 0 || entry.shard >= expectedShards) {
+            findings.push({ file: CI_WORKFLOW, line: 1, what: `out-of-range shard ${entry.shard}/${expectedShards} for rust-kernel target "${target}"` })
+          } else if (seenShards.has(entry.shard)) {
+            findings.push({ file: CI_WORKFLOW, line: 1, what: `duplicate rust-kernel matrix shard ${entry.shard}/${expectedShards} for target "${target}"` })
+          }
+          seenShards.add(entry.shard)
+        }
+        for (let s = 0; s < expectedShards; s += 1) {
+          if (!seenShards.has(s)) {
+            findings.push({ file: CI_WORKFLOW, line: 1, what: `rust-kernel matrix is missing shard ${s}/${expectedShards} for target "${target}"` })
+          }
+        }
       }
       for (const group of declaredGroups) {
         const target = `group-${group.slice('test-group-'.length)}`
