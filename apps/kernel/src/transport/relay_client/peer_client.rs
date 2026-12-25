@@ -3,8 +3,6 @@
 //! Outbound relay peer requests and pending response correlation.
 
 use chariox_relay::protocol::canonical_peer_daemon_id;
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
@@ -20,6 +18,7 @@ static TEMPORARY_PEER_REQUEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// attempts before it can return the real provider run id, and home must not
 /// invent a placeholder run id. Keep this timeout above that provider-start
 /// envelope so remote prompt dispatch reports the authoritative worker result.
+#[cfg(all(test, feature = "test-group-state"))]
 pub use chariox_kernel_base::boundary_constants::LEASED_PROMPT_SUBMIT_RESPONSE_TIMEOUT;
 
 use super::peer_trace::RelayPeerRequestTrace;
@@ -218,6 +217,7 @@ pub async fn send_peer_request_to_known_kernel_via_relay(
 /// The other kernel answered, but in a form this one cannot read: another release's wire.
 /// Asking again gets the same answer. Both operations name the decode of an authenticated
 /// peer payload; a relay frame that cannot be read names no peer and stays a link error.
+#[cfg(all(test, feature = "test-group-surface"))]
 pub(crate) use chariox_kernel_base::boundary_helpers::peer_reply_unreadable;
 
 pub(crate) fn relay_peer_response_timed_out(response_timeout: Option<Duration>) -> DaemonError {
@@ -694,6 +694,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
     .with_authority(authority))
 }
 
+#[cfg(all(test, feature = "test-group-surface"))]
 pub async fn send_peer_request_via_connected_relay(
     config: &crate::config::DaemonConfig,
     state: &Arc<RwLock<RelayClientState>>,
@@ -710,6 +711,7 @@ pub async fn send_peer_request_via_connected_relay(
     .await
 }
 
+#[cfg(all(test, feature = "test-group-surface"))]
 pub async fn send_peer_request_via_connected_relay_with_timeout(
     config: &crate::config::DaemonConfig,
     state: &Arc<RwLock<RelayClientState>>,
@@ -909,7 +911,7 @@ pub(crate) async fn send_peer_request_via_connected_relay_authorized(
     .await
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-group-surface"))]
 pub async fn send_peer_request_via_relay(
     app: &Arc<Mutex<DaemonApp>>,
     state: &Arc<RwLock<RelayClientState>>,
@@ -972,6 +974,7 @@ pub(crate) async fn send_peer_request_via_temporary_connection_authorized(
 
 /// A human interaction without a deadline waits until its home card settles.
 /// Connection establishment is capped by the configured transport timeout.
+#[cfg(all(test, feature = "test-group-surface"))]
 pub(crate) async fn send_peer_request_via_temporary_connection_with_optional_timeout(
     config: &crate::config::DaemonConfig,
     target: ClientTarget,

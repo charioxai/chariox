@@ -8,24 +8,24 @@ use tokio::time::timeout;
 
 use crate::config::CloudKernelRemoval;
 use crate::error::DaemonError;
+#[cfg(test)]
+use crate::local::IssueCloudRelayClientTokenRequest;
 use crate::local::{
-    CloudRelayProfile, CloudRelayRuntimeToken, ConnectCloudRelayRequest,
-    IssueCloudRelayClientTokenRequest, KernelClientConnection, LocalDaemonResponse,
-    ResolveKernelClientConnectionRequest,
+    ConnectCloudRelayRequest, LocalDaemonResponse, ResolveKernelClientConnectionRequest,
 };
 use crate::runtime::cloud_api_client::{
-    cloud_profile_from_persisted, issue_cloud_runtime_token, issue_cloud_terminal_client_token,
-    CloudRuntimeTokenRequestOptions, CloudTerminalClientOptions,
+    cloud_profile_from_persisted, issue_cloud_runtime_token, CloudRuntimeTokenRequestOptions,
 };
 use crate::runtime::cloud_machine_rebind::rebind_machine_if_moved;
+#[cfg(test)]
+use crate::runtime::cloud_relay_control::CLOUD_RELAY_CLIENT_TOKEN_TTL_MS;
 use crate::runtime::cloud_relay_control::{
     cloud_kernel_removal_error, cloud_relay_profile_has_runtime_credentials,
-    cloud_relay_runtime_token_is_fresh, cloud_runtime_token_subject, relay_token_payload,
-    CLOUD_RELAY_CLIENT_TOKEN_TTL_MS,
+    cloud_relay_runtime_token_is_fresh, cloud_runtime_token_subject,
 };
 use crate::runtime::cloud_relay_profile_store::{
-    clear_cloud_profile_if_stale, migrate_legacy_kernel_profile, persist_cloud_profile,
-    record_cloud_kernel_removal, required_cloud_relay_profile,
+    clear_cloud_profile_if_stale, migrate_legacy_kernel_profile, record_cloud_kernel_removal,
+    required_cloud_relay_profile,
 };
 use crate::runtime::projection::{
     DaemonConfigProjectionStore, ProviderCatalogProjectionStore,
@@ -39,8 +39,7 @@ const KERNEL_CONNECTION_INVENTORY_REFRESH_TIMEOUT: Duration = Duration::from_sec
 
 pub(crate) use super::cloud_relay_client_tokens::{
     execute_issue_cloud_relay_client_token_request, issued_route, kernel_client_connection,
-    relay_kernel_target_alias, require_cloud_relay_token_key_binding, WEB_OLDER_NEXT_STEP,
-    WEB_OLDER_REASON,
+    require_cloud_relay_token_key_binding, WEB_OLDER_NEXT_STEP, WEB_OLDER_REASON,
 };
 
 fn apply_issued_route(

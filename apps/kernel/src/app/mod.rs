@@ -32,7 +32,6 @@ pub mod kernel_agent {
     pub mod prompt_commands {
         pub use chariox_kernel_base::app::kernel_agent::prompt_commands::*;
         pub mod queue {
-            pub use chariox_kernel_base::app::kernel_agent::prompt_commands::queue::*;
             #[cfg(feature = "test-group-surface")]
             mod quiescence_tests;
         }

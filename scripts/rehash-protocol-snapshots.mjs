@@ -307,6 +307,7 @@ function dataflowExpectation(file, source, code, owner, at) {
     const url = new URL(path, new URL(file, repositoryRoot))
     const inKernelSrc = url.href.startsWith(new URL('apps/kernel/src/', repositoryRoot).href)
       || url.href.startsWith(new URL('apps/kernel/base/src/', repositoryRoot).href)
+      || url.href.startsWith(new URL('apps/kernel/state/src/', repositoryRoot).href)
     if (!inKernelSrc || !url.pathname.endsWith('.rs')) return false
     let included
     try { included = rustCode(readFileSync(url, 'utf8')) } catch { return false }
@@ -437,7 +438,7 @@ function main() {
     }
     const edits = new Map(), expected = new Set()
     for (const { file, line, left, right, test: reportedTest } of found) {
-      if (!/^apps\/kernel\/(?:base\/)?src\/.*\.rs$/.test(file) || file.split('/').includes('..')) {
+      if (!/^apps\/kernel\/(?:(?:base|state)\/)?src\/.*\.rs$/.test(file) || file.split('/').includes('..')) {
         console.error(`protocol:rehash: ${file}:${line}: not a tracked kernel protocol expectation`); process.exit(1)
       }
       const text = edits.get(file) ?? readFileSync(`${root}${file}`, 'utf8')

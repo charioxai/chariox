@@ -31,9 +31,8 @@ mod catalog_stream;
 #[cfg(test)]
 mod catalog_stream_tests;
 pub(crate) use crate::runtime::state::mcp_handover as handover;
-#[cfg(unix)]
-pub use handover::write_adopted_tool_call_response;
-pub use handover::{current_mcp_call, ConnectionFdGuard, McpCallContext, McpConnectionHandover};
+#[cfg(test)]
+pub use handover::{ConnectionFdGuard, McpCallContext, McpConnectionHandover};
 mod lean_tools;
 
 pub use lean_tools::LeanLoads;
@@ -43,6 +42,7 @@ pub(crate) use crate::runtime::state::mcp_tool_content as tool_content;
 pub use terminal_pane::test_pause as terminal_pane_test_pause;
 mod tool_loading;
 
+#[cfg(all(test, feature = "test-group-surface"))]
 pub fn catalog_changed() {
     catalog::changed();
 }

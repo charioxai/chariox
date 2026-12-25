@@ -1,13 +1,10 @@
 //! Upper-crate service wiring for `DaemonApp`: implements `AppControlPort`, registers the
 //! startup factory invoked by `DaemonApp::bootstrap`, and provides typed accessors on `DaemonApp`.
 
-use std::any::Any;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use tokio::sync::RwLock;
 
-use crate::agent::AgentInstance;
 use crate::app::DaemonApp;
 use crate::config::DaemonConfig;
 use crate::durable_state::DurableKernelStateStore;

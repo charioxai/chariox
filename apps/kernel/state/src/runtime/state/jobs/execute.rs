@@ -331,7 +331,7 @@ impl KernelRuntimeState {
                     Ok(output) => break (output, None),
                     Err(error) if record.remote.awaits_command() && !*cancelled.borrow() => {
                         tracing::warn!(%error, job_id = %record.job_id, "job output log cannot be opened; retrying");
-                        tokio::time::sleep(LOCAL_STORAGE_RETRY).await;
+                        tokio::time::sleep(local_storage_retry()).await;
                     }
                     Err(error) => {
                         if record.remote.awaits_command() {
@@ -940,7 +940,7 @@ impl KernelRuntimeState {
                 Err(error) if *cancelled.borrow() => return Err(error),
                 Err(error) => {
                     tracing::warn!(%error, job_id = %record.job_id, "job record not saved; retrying");
-                    tokio::time::sleep(LOCAL_STORAGE_RETRY).await;
+                    tokio::time::sleep(local_storage_retry()).await;
                 }
             }
         }
@@ -964,7 +964,7 @@ impl KernelRuntimeState {
                 Ok(grant) => break grant,
                 Err(error)
                     if *cancelled.borrow()
-                        || since.elapsed() >= WORKER_PATIENCE
+                        || since.elapsed() >= worker_patience()
                         || is_machine_removed_error(&error) =>
                 {
                     return Err(error)
@@ -1158,7 +1158,7 @@ impl KernelRuntimeState {
                         return Err(error);
                     }
                     let since = disconnected.get_or_insert_with(tokio::time::Instant::now);
-                    if since.elapsed() >= WORKER_PATIENCE {
+                    if since.elapsed() >= worker_patience() {
                         return Err(error);
                     }
                     if let Some(removed) = self
@@ -1182,7 +1182,7 @@ impl KernelRuntimeState {
         record: &Record,
         last_check: &mut Option<tokio::time::Instant>,
     ) -> Option<DaemonError> {
-        if last_check.is_some_and(|checked| checked.elapsed() < WORKER_REMOVAL_CHECK_INTERVAL) {
+        if last_check.is_some_and(|checked| checked.elapsed() < worker_removal_check_interval()) {
             return None;
         }
         *last_check = Some(tokio::time::Instant::now());
@@ -1228,7 +1228,7 @@ impl KernelRuntimeState {
         }
         let going = async {
             loop {
-                tokio::time::sleep(WORKER_REMOVAL_CHECK_INTERVAL).await;
+                tokio::time::sleep(worker_removal_check_interval()).await;
                 if let Some(release) = self.held_job_release(record).await {
                     return release;
                 }
@@ -1280,13 +1280,31 @@ enum RemoteCommandEnd {
 }
 
 /// How often a held job tries its local storage again after a write failed.
-const LOCAL_STORAGE_RETRY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 2000 });
+fn local_storage_retry() -> Duration {
+    Duration::from_millis(if chariox_kernel_base::is_test_harness() {
+        100
+    } else {
+        2000
+    })
+}
 
 /// How long a worker may stay out of reach, while its command runs, before it is stopped and reaped.
-const WORKER_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 600 });
+fn worker_patience() -> Duration {
+    Duration::from_secs(if chariox_kernel_base::is_test_harness() {
+        3
+    } else {
+        600
+    })
+}
 
 /// How often a reconnecting job asks the machine service whether its worker was deleted.
-const WORKER_REMOVAL_CHECK_INTERVAL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+fn worker_removal_check_interval() -> Duration {
+    Duration::from_secs(if chariox_kernel_base::is_test_harness() {
+        1
+    } else {
+        5
+    })
+}
 
 pub const NAMED_COMMAND_MAY_RUN: &str = "The command may still run on the other machine. Reconnect to it and stop the command from its Room.\n";
 

@@ -1,23 +1,18 @@
 //! The CLI inside a provider process speaks for that provider's agent; the CLI
 //! inside a job speaks for whoever placed the job, in the job's own Room.
 use base64::Engine as _;
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use hmac::Mac;
 
 use crate::local::{KernelConnectionClass, LocalDaemonRequest};
-use crate::provider::{ProviderRunState, RuntimeProviderRun};
+use crate::provider::RuntimeProviderRun;
 use crate::room_exec::LaunchIntent;
 use crate::runtime::command::{KernelCaller, KernelCallerKind, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
 use crate::transport::kernel_protocol::{KernelOutgoingFrame, KernelTransportError};
 
 const PREFIX: &str = "chx_act_";
-const LABEL: &[u8] = b"chariox-agent-cli-v1\0";
 
-pub(crate) use crate::runtime::state::job_kernel_access::{
-    job_authenticator, token_for_job, JOB_PREFIX,
-};
-pub(crate) use chariox_kernel_base::boundary_helpers::agent_cli_token_for_run as token_for_run;
+pub(crate) use crate::runtime::state::job_kernel_access::{job_authenticator, JOB_PREFIX};
 
 /// Who an admitted credential speaks for.
 #[derive(Clone)]

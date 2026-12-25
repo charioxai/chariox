@@ -8,17 +8,21 @@ use sha2::Digest;
 /// The owner answers within the code's own lifetime; the card never outlives it.
 pub const MAX_WAIT: Duration = Duration::from_secs(600);
 /// How long one tool call waits for the owner before saying the card is still open.
-pub const ANSWER_WINDOW: Duration = if cfg!(test) {
-    Duration::from_secs(2)
-} else {
-    Duration::from_secs(60)
-};
+pub fn answer_window() -> Duration {
+    if chariox_kernel_base::is_test_harness() {
+        Duration::from_secs(2)
+    } else {
+        Duration::from_secs(60)
+    }
+}
 pub const RETRY_AFTER_MS: u64 = 5_000;
-pub const POLL_EVERY: Duration = if cfg!(test) {
-    Duration::from_millis(100)
-} else {
-    Duration::from_secs(2)
-};
+pub fn poll_every() -> Duration {
+    if chariox_kernel_base::is_test_harness() {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_secs(2)
+    }
+}
 
 pub const ENROLL_TOOL: &str = "chariox.kernels.enroll";
 
@@ -317,7 +321,7 @@ impl KernelRuntimeState {
             }
             // The call never holds longer than a provider's tool timeout: past the window it says
             // the owner has not answered yet, and asking again with the same code reads the answer.
-            if started.elapsed() >= ANSWER_WINDOW {
+            if started.elapsed() >= answer_window() {
                 return Ok(crate::transport::runtime_tools::RuntimeToolResult {
                     ok: true,
                     payload: serde_json::json!({
@@ -327,7 +331,7 @@ impl KernelRuntimeState {
                     }),
                 });
             }
-            tokio::time::sleep(POLL_EVERY).await;
+            tokio::time::sleep(poll_every()).await;
         }
     }
 

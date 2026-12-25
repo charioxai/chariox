@@ -23,7 +23,6 @@ use std::sync::Arc;
 
 pub mod app;
 pub mod cloud_machine;
-#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 pub mod device;
 pub mod kernel_presence;
 pub mod listing;

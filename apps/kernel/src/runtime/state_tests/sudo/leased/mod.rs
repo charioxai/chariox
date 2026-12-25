@@ -4,7 +4,6 @@ pub(crate) use super::*;
 pub(crate) use crate::transport::relay_peer::{
     LeasedSudoGrant, RelayPeerRequest, RelayPeerResponse,
 };
-pub use chariox_kernel_state::runtime::state::sudo::leased::*;
 #[cfg(feature = "test-group-state")]
 #[cfg(test)]
 #[path = "../leased_transport_tests.rs"]

@@ -1,7 +1,6 @@
 //! Row 741: a turn that ends while a planned reload holds admission closed must not cancel the
 //! prompt queued behind it. It waits for the next kernel, or for this one when the reload opens
 //! admission again.
-use crate::app::DaemonAppUpperExt as _;
 use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 use std::sync::Arc;
 use tokio::sync::Mutex;

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chariox_event_protocol::{
@@ -160,21 +160,6 @@ impl DeliveryAcceptanceQueue {
             .reserve()
             .await
             .map_err(|_| "event delivery worker stopped".to_string())
-    }
-}
-
-pub(crate) fn event_delivery_status(
-    runtime_state: &KernelRuntimeState,
-    config: &crate::config::DaemonConfig,
-) -> crate::local::EventDeliveryStatus {
-    let health = event_delivery_health_snapshot();
-    crate::local::EventDeliveryStatus {
-        configured: config.event_delivery_url.is_some(),
-        connected: health.connected,
-        aeds_url: config.event_delivery_url.clone(),
-        last_connected_at_ms: health.last_connected_at_ms,
-        last_error: health.last_error,
-        active_route_count: runtime_state.active_app_route_count(),
     }
 }
 

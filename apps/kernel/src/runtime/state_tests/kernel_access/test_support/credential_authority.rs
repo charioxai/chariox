@@ -2,17 +2,6 @@ use super::*;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-fn publish_result(
-    root: &std::path::Path,
-    name: &str,
-    bytes: impl AsRef<[u8]>,
-) -> std::io::Result<()> {
-    // Polling readers use the final pathname as the completion signal.
-    let pending = root.join(format!(".{name}.pending"));
-    std::fs::write(&pending, bytes)?;
-    std::fs::rename(pending, root.join(name))
-}
-
 #[tokio::test]
 async fn kernel_access_refuses_raw_registry_credentials_and_provider_imports() {
     let worktree = crate::test_support::TestWorktree::new("access-mcp-secret-read");

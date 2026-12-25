@@ -10,7 +10,9 @@ use crate::durable_state::agent_lifecycle::AgentWake;
 pub const KIND: &str = "owner_wait";
 /// The one window a tool call waits for the owner, the same as enrollment's: past it the call
 /// returns and the answer arrives as an event.
-pub const IN_CALL: Duration = super::kernel_enrollment::ANSWER_WINDOW;
+pub fn in_call() -> Duration {
+    super::kernel_enrollment::answer_window()
+}
 /// The error code a tool turns into its `waiting_for_owner` result.
 pub const WAITING_FOR_OWNER: &str = "waiting_for_owner";
 

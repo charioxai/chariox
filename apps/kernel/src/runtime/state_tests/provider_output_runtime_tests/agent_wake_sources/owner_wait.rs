@@ -114,7 +114,7 @@ async fn waiting(f: &Fixture) -> String {
     let started = tokio::time::Instant::now();
     let result = ask(f, "agent-tool").await;
     assert!(
-        started.elapsed() <= super::super::super::owner_wait::IN_CALL + Duration::from_secs(1),
+        started.elapsed() <= super::super::super::owner_wait::in_call() + Duration::from_secs(1),
         "the tool call returns inside the provider's cut"
     );
     assert_eq!(code(result), "waiting_for_owner");

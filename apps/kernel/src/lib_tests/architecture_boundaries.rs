@@ -8,10 +8,10 @@ fn transport_output_pump_is_ready_run_driven() {
     )
     .expect("transport runtime source should be readable");
     let pump = source
-        .split("pub(crate) async fn pump_transport_runtime")
+        .split("pub async fn pump_transport_runtime")
         .nth(1)
         .and_then(|tail| {
-            tail.split("pub(crate) async fn record_terminal_attachment_heartbeat")
+            tail.split("pub async fn record_terminal_attachment_heartbeat")
                 .next()
         })
         .expect("transport output pump should remain discoverable");
@@ -266,11 +266,23 @@ fn collect_rust_files(path: &Path, files: &mut Vec<PathBuf>) {
 }
 
 fn strip_cfg_test_items(source: &str) -> String {
+    const TEST_CFGS: &[&str] = &[
+        "#[cfg(test)]",
+        "#[cfg(any(test, feature = \"test-support\"))]",
+    ];
     let mut stripped = String::with_capacity(source.len());
     let mut cursor = 0;
-    while let Some(attribute_offset) = source[cursor..].find("#[cfg(test)]") {
+    while let Some((attribute_offset, marker_len)) = TEST_CFGS
+        .iter()
+        .filter_map(|marker| {
+            source[cursor..]
+                .find(marker)
+                .map(|offset| (offset, marker.len()))
+        })
+        .min_by_key(|(offset, _)| *offset)
+    {
         let attribute_start = cursor + attribute_offset;
-        let after_attribute = attribute_start + "#[cfg(test)]".len();
+        let after_attribute = attribute_start + marker_len;
         let item_start = skip_attributes_and_whitespace(source, after_attribute);
         let Some(item_end) = cfg_item_end(source, item_start) else {
             break;

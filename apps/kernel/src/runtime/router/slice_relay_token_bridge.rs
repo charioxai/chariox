@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 
 use super::CommandRouter;
+#[cfg(test)]
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
 use crate::runtime::cloud_api_client::{

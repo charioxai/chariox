@@ -1306,6 +1306,4 @@ impl CommandRouter {
     }
 }
 
-pub(crate) use crate::runtime::state::call_texts::{
-    redact_call_result_for_lock, redact_call_words, redact_call_words_for_receipt, scrub_snapshot,
-};
+pub(crate) use crate::runtime::state::call_texts::redact_call_result_for_lock;

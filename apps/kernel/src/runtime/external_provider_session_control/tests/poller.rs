@@ -39,10 +39,10 @@ fn external_provider_discovery_poller_is_not_demand_gated() {
     )
     .expect("source should be readable");
     let start = source
-        .find("pub(crate) async fn run_external_provider_session_discovery_poller")
+        .find("pub async fn run_external_provider_session_discovery_poller")
         .expect("discovery poller should exist");
     let end = source[start..]
-        .find("#[derive(Debug, Clone)]\nstruct AttachedExternalObserverTarget")
+        .find("#[derive(Debug, Clone)]\npub struct AttachedExternalObserverTarget")
         .map(|offset| start + offset)
         .expect("poller block should end before observer target");
     let poller_source = &source[start..end];
@@ -963,10 +963,10 @@ fn attached_history_refresh_parks_2s_interval_when_no_responsive_targets_exist()
     )
     .expect("external_provider_session_control.rs should be readable");
     let start = source
-        .find("pub(crate) async fn run_external_provider_session_discovery_poller")
+        .find("pub async fn run_external_provider_session_discovery_poller")
         .expect("discovery poller should exist");
     let end = source[start..]
-        .find("#[derive(Debug, Clone)]\nstruct AttachedExternalObserverTarget")
+        .find("#[derive(Debug, Clone)]\npub struct AttachedExternalObserverTarget")
         .map(|offset| start + offset)
         .expect("poller block should end before observer target");
     let poller_source = &source[start..end];

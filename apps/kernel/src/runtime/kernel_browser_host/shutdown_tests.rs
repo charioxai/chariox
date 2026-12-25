@@ -305,7 +305,6 @@ async fn row1392_runtime_shutdown_cleanup_completes_when_browser_host_is_wedged(
     let script = dir.path().join("controller.sh");
     std::fs::write(&script, WEDGED_INFLIGHT_CONTROLLER).unwrap();
 
-    use crate::app::DaemonAppUpperExt as _;
     let app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
     let browser_host = app.kernel_browser_host();
     let router = crate::runtime::router::CommandRouter::with_interactive_capacity(

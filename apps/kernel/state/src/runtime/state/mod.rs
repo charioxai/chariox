@@ -1045,14 +1045,17 @@ pub mod call_voice_notice;
 pub mod calls_runtime;
 pub mod declined_workspace_trust_runtime;
 // Device events come only from the Linux device services.
-#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+#[cfg(any(
+    all(target_os = "linux", not(chariox_device_unsupported)),
+    test,
+    feature = "test-support"
+))]
 pub mod device_events;
 pub mod device_runtime;
 pub mod dictation_runtime;
 pub mod kernel_computer_runtime;
 pub mod leased_computer_runtime;
 pub mod notes_runtime;
-#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 pub mod press_to_talk;
 pub mod provider_turn_adoption;
 pub mod skills_catalog_runtime;

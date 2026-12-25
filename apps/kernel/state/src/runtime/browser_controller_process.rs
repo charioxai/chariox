@@ -412,7 +412,7 @@ impl BrowserControllerProcessStdioBackend {
         {
             // Production uses this exact kernel ELF. Test harnesses provide the
             // separately built production ELF because libtest owns their entry.
-            let executable = if cfg!(test) {
+            let executable = if chariox_kernel_base::is_test_harness() {
                 std::env::var_os("CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER").map(PathBuf::from)
             } else {
                 std::env::current_exe().ok()

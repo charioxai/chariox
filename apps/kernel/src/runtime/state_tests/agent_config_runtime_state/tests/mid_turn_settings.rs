@@ -2,7 +2,6 @@
 //! step and the same turn goes on in a new one.
 
 use super::automatic_substitutes::{failing_task_turn_on, failing_turn_on, FailingTurn};
-use crate::app::DaemonAppUpperExt as _;
 use crate::provider::ProviderRunState;
 use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 

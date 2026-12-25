@@ -370,7 +370,7 @@ impl KernelRuntimeState {
             lifetime: Duration::from_secs(ACQUISITION_DECISION_SECONDS),
             // A job's own acquisition is no provider tool call: it waits for the whole card.
             in_call: matches!(request, ControlPlaneRequest::Acquire { .. })
-                .then_some(super::owner_wait::IN_CALL),
+                .then(super::owner_wait::in_call),
         };
         let waited = self
             .wait_for_owner(wait, receiver, {
@@ -1423,7 +1423,7 @@ impl KernelRuntimeState {
                     if release_started(&answer) {
                         break;
                     }
-                    tokio::time::sleep(RELEASE_POLL_INTERVAL).await;
+                    tokio::time::sleep(release_poll_interval()).await;
                     answer = plane(
                         ControlPlaneRequest::Get {
                             allocation_ref: allocation_ref.clone(),
@@ -1461,11 +1461,13 @@ impl KernelRuntimeState {
 /// How long a release is followed for the service to start deleting: a fraction of the local
 /// request's own limit, so the caller always gets this answer rather than a timeout.
 pub const RELEASE_POLLS: u32 = 8;
-pub const RELEASE_POLL_INTERVAL: Duration = if cfg!(test) {
-    Duration::from_millis(10)
-} else {
-    Duration::from_secs(1)
-};
+pub fn release_poll_interval() -> Duration {
+    if chariox_kernel_base::is_test_harness() {
+        Duration::from_millis(10)
+    } else {
+        Duration::from_secs(1)
+    }
+}
 
 /// The service has taken the release: the machine is deleting or already gone.
 pub fn release_started(answer: &crate::local::ControlPlaneResponse) -> bool {

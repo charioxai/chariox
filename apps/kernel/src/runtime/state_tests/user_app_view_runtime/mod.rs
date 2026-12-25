@@ -9,7 +9,6 @@ pub(crate) use crate::{
     local::*,
     runtime::{app_views::AppViewBinding, command::KernelCommand},
 };
-pub use chariox_kernel_state::runtime::state::user_app_view_runtime::*;
 #[allow(unused_imports)]
 pub(crate) use tokio::time::Instant;
 #[cfg(feature = "test-group-state")]

@@ -15,9 +15,9 @@ use crate::runtime::router::CommandRouter;
 #[cfg(test)]
 use crate::transport::relay_peer::RelayPeerRequest;
 
-use chariox_relay::protocol::{
-    RelayDisplayTunnelRegistration, RelayDisplayTunnelStreamChunk, RelayEnvelope, RelayError,
-};
+#[cfg(test)]
+use chariox_relay::protocol::RelayDisplayTunnelRegistration;
+use chariox_relay::protocol::{RelayDisplayTunnelStreamChunk, RelayEnvelope, RelayError};
 
 use super::peer_client::RelayPeerResponseEnvelope;
 use super::request_errors::relay_error;

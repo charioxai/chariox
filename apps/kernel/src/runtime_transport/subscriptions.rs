@@ -14,9 +14,8 @@ use crate::local::{RelayStatus, RemoteMachineInventory};
 use crate::runtime::event_log::{LoggedEvent, ReplayGap, ReplayOutcome};
 use crate::runtime::projection::SessionSnapshotProjection;
 use crate::runtime::router::CommandRouter;
-use crate::terminal::{
-    AssistantMessageCompletionRecord, RuntimeNoticeRecord, TerminalOutputRecord,
-};
+#[cfg(test)]
+use crate::terminal::TerminalOutputRecord;
 use crate::transport::kernel_protocol::{
     event_is_relevant_to_attachment, event_session_id, event_stream_id_for_event,
     kernel_event_trace_payload, subscription_event_stream_id, KernelEvent, KernelOutgoingFrame,

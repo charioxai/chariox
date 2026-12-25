@@ -621,7 +621,7 @@ async fn empty_slice_development_has_a_broker_safe_workspace_and_preserves_edits
     let mut broker = crate::process_spawn::command("node")
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../slice-linux-docker/managed-docker-broker.mjs"
+            "/slice-linux-docker/managed-docker-broker.mjs"
         ))
         .arg("--validate-request")
         .env("CHARIOX_SLICE_DOCKER_SHARE_ROOT", &share)

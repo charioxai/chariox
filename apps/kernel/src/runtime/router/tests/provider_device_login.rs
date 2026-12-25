@@ -20,10 +20,12 @@ async fn signed_in_codex_device_login_waits_for_matching_completion() {
     let approval = root.path().join("approve");
     let launches = root.path().join("launches");
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let endpoint_script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/test_support/codex_account_endpoint.py");
     std::fs::write(&executable, format!(
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; exit; fi\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = --listen ]; then shift; export CTXFIX_ACCOUNT_LISTEN=\"$1\"; break; fi; shift; done\nexport CTXFIX_ACCOUNT_LOG={}\nexport CTXFIX_ACCOUNT_LOGIN_COMPLETE={}\nexec {} --exact local::provider_requests::catalog::codex_refresh_tests::account_endpoint_child --ignored --nocapture\n",
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; exit; fi\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = --listen ]; then shift; export CTXFIX_ACCOUNT_LISTEN=\"$1\"; break; fi; shift; done\nexport CTXFIX_ACCOUNT_LOG={}\nexport CTXFIX_ACCOUNT_LOGIN_COMPLETE={}\nexec python3 {}\n",
         quote(launches.to_str().unwrap()), quote(approval.to_str().unwrap()),
-        quote(std::env::current_exe().unwrap().to_str().unwrap())
+        quote(endpoint_script.to_str().unwrap())
     )).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::env::set_var("CHARIOX_CODEX_BIN", executable);

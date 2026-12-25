@@ -168,6 +168,7 @@ fn changes() -> &'static broadcast::Sender<()> {
     chariox_kernel_base::boundary_stores::mcp_catalog_changes()
 }
 
+#[cfg(all(test, feature = "test-group-surface"))]
 pub fn changed() {
     let _ = changes().send(());
 }

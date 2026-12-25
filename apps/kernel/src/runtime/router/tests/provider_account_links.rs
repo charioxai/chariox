@@ -15,10 +15,12 @@ impl Drop for Helpers {
 fn install_codex_fixture(root: &Path) {
     let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
     let executable = root.join("codex");
+    let endpoint_script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/test_support/codex_account_endpoint.py");
     std::fs::write(&executable, format!(
-        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; exit; fi\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = --listen ]; then shift; export CTXFIX_ACCOUNT_LISTEN=\"$1\"; break; fi; shift; done\nexport CTXFIX_ACCOUNT_LOG={}\nexec {} --exact local::provider_requests::catalog::codex_refresh_tests::account_endpoint_child --ignored --nocapture\n",
+        "#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; exit; fi\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = --listen ]; then shift; export CTXFIX_ACCOUNT_LISTEN=\"$1\"; break; fi; shift; done\nexport CTXFIX_ACCOUNT_LOG={}\nexec python3 {}\n",
         quote(root.join("launches").to_str().unwrap()),
-        quote(std::env::current_exe().unwrap().to_str().unwrap())
+        quote(endpoint_script.to_str().unwrap())
     )).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::env::set_var("CHARIOX_CODEX_BIN", executable);

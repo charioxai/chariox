@@ -14,6 +14,7 @@ pub mod account_profile {
     }
 }
 pub use chariox_kernel_base::agent;
+#[cfg(test)]
 pub(crate) use chariox_kernel_base::agent_file_copy;
 pub use chariox_kernel_base::agent_move;
 pub(crate) use chariox_kernel_base::agent_release_notes;
@@ -22,7 +23,6 @@ pub mod app;
 pub(crate) use chariox_kernel_base::appearance;
 pub use chariox_kernel_base::artifacts;
 pub use chariox_kernel_base::attachment;
-pub(crate) use chariox_kernel_base::blocking_io;
 #[cfg(not(test))]
 pub use chariox_kernel_device::calls;
 #[cfg(test)]
@@ -74,6 +74,7 @@ pub mod dictation {
         mod tests;
     }
 }
+#[cfg(test)]
 pub(crate) use chariox_kernel_base::durable_prompt_state;
 pub(crate) use chariox_kernel_base::durable_snapshot;
 pub mod durable_state;
@@ -83,14 +84,15 @@ pub use chariox_kernel_base::error;
 pub(crate) use chariox_kernel_base::event_connection;
 pub use chariox_kernel_base::execution_lease;
 pub use chariox_kernel_base::extension;
-pub(crate) use chariox_kernel_base::folder_sync;
 pub(crate) use chariox_kernel_base::git_observer;
+#[cfg(test)]
 pub(crate) use chariox_kernel_base::git_worktree_placement;
 pub use chariox_kernel_base::history;
 pub use chariox_kernel_base::history_archive;
 #[cfg(unix)]
 pub use chariox_kernel_base::hot_reload;
 pub use chariox_kernel_base::io;
+#[cfg(test)]
 pub(crate) use chariox_kernel_base::jobs;
 pub use chariox_kernel_base::kernel_pid_file;
 pub(crate) use chariox_kernel_base::lease_worker_enrollment;
@@ -110,6 +112,7 @@ pub use chariox_kernel_base::person_doc;
 pub(crate) use chariox_kernel_base::private_directory;
 pub(crate) use chariox_kernel_base::process_spawn;
 pub use chariox_kernel_base::project_environment;
+#[cfg(test)]
 pub(crate) use chariox_kernel_base::prompt_assembly;
 pub use chariox_kernel_base::prompt_notes;
 pub use chariox_kernel_base::prompt_transcript;
@@ -152,6 +155,7 @@ pub mod provider {
 }
 pub use chariox_kernel_base::provider_account_copy;
 pub(crate) use chariox_kernel_base::provider_discovery;
+#[cfg(test)]
 pub(crate) use chariox_kernel_base::provider_output_policy;
 pub(crate) use chariox_kernel_base::provider_updates;
 pub use chariox_kernel_base::provider_vault_login;
@@ -192,19 +196,16 @@ pub use chariox_kernel_base::slice;
 pub use chariox_kernel_base::slice_provider_auth;
 #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
 pub(crate) use chariox_kernel_base::speech_rest;
+#[cfg(test)]
 pub(crate) use chariox_kernel_base::substitute_admission;
 pub use chariox_kernel_base::terminal;
 pub mod transport;
 pub use chariox_kernel_base::usage_accounting;
 pub use chariox_kernel_base::vault_entry_copy;
 pub use chariox_kernel_base::voice_capabilities;
-pub(crate) use chariox_kernel_base::watcher;
 pub use chariox_kernel_base::web_bot_auth;
 pub use chariox_kernel_base::workflow_code;
-pub(crate) use chariox_kernel_base::workflow_node_instructions;
-pub(crate) use chariox_kernel_base::workflow_publication_apps;
-pub(crate) use chariox_kernel_base::workflow_publication_requirements;
-pub(crate) use chariox_kernel_base::workspace_live_sync_ignore;
+#[cfg(test)]
 pub(crate) use chariox_kernel_base::workspace_live_sync_journal;
 pub use chariox_kernel_device::voice;
 
@@ -228,7 +229,9 @@ pub fn init_runtime_process_identity() {
     runtime::kernel_process_identity::warm_executable_sha256_async();
 }
 
-pub(crate) use chariox_kernel_base::{boundary_constants, boundary_helpers, boundary_stores};
+#[cfg(test)]
+pub(crate) use chariox_kernel_base::boundary_constants;
+pub(crate) use chariox_kernel_base::{boundary_helpers, boundary_stores};
 #[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod lib_tests;

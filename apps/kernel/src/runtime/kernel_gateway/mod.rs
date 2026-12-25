@@ -9,8 +9,6 @@ pub(crate) use crate::runtime::projection::{
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(crate) use crate::runtime::state::KernelRuntimeState;
-#[cfg(not(test))]
-pub use chariox_kernel_state::runtime::kernel_gateway::events;
 pub use chariox_kernel_state::runtime::kernel_gateway::*;
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -65,8 +63,6 @@ pub mod events {
     #[cfg(test)]
     pub(crate) mod tests;
 }
-#[cfg(not(test))]
-pub use chariox_kernel_state::runtime::kernel_gateway::inventory;
 #[cfg(test)]
 pub mod inventory {
     #[allow(unused_imports)]

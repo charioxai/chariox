@@ -1,6 +1,5 @@
 use super::*;
 use crate::local::{DictationContext, DictationProvider, DictationRequest, LocalDaemonRequest};
-use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 
 // MP-08 / MP-09 / MP-10 / MP-11: the enrolled owner dictates into its room made before
 // enrollment under `local`; anyone else still cannot open a Vault prompt there.

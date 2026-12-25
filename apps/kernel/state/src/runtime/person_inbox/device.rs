@@ -4,11 +4,19 @@
 //! ends. Their words are the registered copy of the notice card, as for the machine events of
 //! the connected service.
 use super::*;
-#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+#[cfg(any(
+    all(target_os = "linux", not(chariox_device_unsupported)),
+    test,
+    feature = "test-support"
+))]
 use crate::device::BatteryQuestion;
 use crate::device::DeviceCondition;
 use crate::durable_state::DEVICE_NOTICE_PREFIX;
-#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+#[cfg(any(
+    all(target_os = "linux", not(chariox_device_unsupported)),
+    test,
+    feature = "test-support"
+))]
 use crate::local::PersonInboxNoticeAction;
 
 /// The name a condition's card and its registered wording go by.
@@ -17,7 +25,11 @@ fn key(condition: DeviceCondition) -> &'static str {
 }
 
 /// The question whether to turn battery saving on.
-#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+#[cfg(any(
+    all(target_os = "linux", not(chariox_device_unsupported)),
+    test,
+    feature = "test-support"
+))]
 const BATTERY_QUESTION: &str = "battery_saving_question";
 
 /// One card per condition: a restart finds the card it raised before.

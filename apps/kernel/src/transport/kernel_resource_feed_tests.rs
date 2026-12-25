@@ -1,6 +1,7 @@
-use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;

@@ -3,9 +3,8 @@
 use std::{ffi::OsString, os::unix::fs::PermissionsExt};
 
 /// The fake official app-server this executable runs: it answers `/readyz` at once and accepts
-/// `initialize`, `thread/start` and `turn/start` without a model.
-const APP_SERVER: &str =
-    "local::api::tests::provider_prompt_runtime::unknown_codex_account::first_prompt_codex_app_server";
+/// `initialize`, `thread/start` and `turn/start` without a model across every split test group.
+const APP_SERVER_SCRIPT: &str = include_str!("codex_app_server.py");
 
 pub struct TestCodexExecutable {
     _root: super::TestWorktree,
@@ -19,14 +18,16 @@ impl TestCodexExecutable {
         let quote = |path: &std::path::Path| {
             format!("'{}'", path.display().to_string().replace('\'', "'\\''"))
         };
+        let server_script = root.path().join("codex-app-server.py");
+        std::fs::write(&server_script, APP_SERVER_SCRIPT).unwrap();
         let executable = root.path().join("codex");
         std::fs::write(
             &executable,
             format!(
-                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; exit; fi\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = --listen ]; then shift; export UIQA_CODEX_LISTEN=\"$1\"; break; fi; shift; done\nexport UIQA_CODEX_CHECKS={}\nexport UIQA_CODEX_LAUNCHES={}\nexec {} --exact {APP_SERVER} --ignored --nocapture\n",
+                "#!/bin/sh\nif [ \"$1\" = --version ]; then echo fixture; exit; fi\nwhile [ \"$#\" -gt 0 ]; do if [ \"$1\" = --listen ]; then shift; export UIQA_CODEX_LISTEN=\"$1\"; break; fi; shift; done\nexport UIQA_CODEX_CHECKS={}\nexport UIQA_CODEX_LAUNCHES={}\nexec python3 {}\n",
                 quote(&root.path().join("checks")),
                 quote(&root.path().join("launches")),
-                quote(&std::env::current_exe().unwrap()),
+                quote(&server_script),
             ),
         )
         .unwrap();

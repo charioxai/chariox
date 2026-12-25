@@ -1,9 +1,9 @@
 //! Re-export of `chariox_kernel_base::transport::browser_input_order`; unit tests stay here so
 //! test paths remain unchanged.
-#[cfg(test)]
-use chariox_kernel_base::transport::browser_input_order::LIMIT;
+#[cfg(all(test, feature = "test-group-surface"))]
+use chariox_kernel_base::transport::browser_input_order::{release_input_turn, LIMIT};
 pub(crate) use chariox_kernel_base::transport::browser_input_order::{
-    release_input_turn, send_now_key, serve_holding, BrowserInputOrder,
+    send_now_key, serve_holding, BrowserInputOrder,
 };
 
 #[cfg(feature = "test-group-surface")]

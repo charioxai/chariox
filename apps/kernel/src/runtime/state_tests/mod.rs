@@ -97,7 +97,6 @@ impl KernelRuntimeOwnedStateUpperTestExt for KernelRuntimeOwnedState {
 pub mod active_prompt_steering {
     #[allow(unused_imports)]
     pub(crate) use super::*;
-    pub use chariox_kernel_state::runtime::state::active_prompt_steering::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     pub(crate) mod tests;
@@ -123,7 +122,6 @@ pub mod agent_leased_process_home {
     pub(crate) use crate::transport::relay_peer::{
         LeasedWatchedProcessAction as Action, RelayPeerRequest, RelayPeerResponse,
     };
-    pub use chariox_kernel_state::runtime::state::agent_leased_process_home::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     #[path = "route_tests.rs"]
@@ -132,7 +130,6 @@ pub mod agent_leased_process_home {
 pub mod agent_lifecycle_owned_state {
     #[allow(unused_imports)]
     pub(crate) use super::*;
-    pub use chariox_kernel_state::runtime::state::agent_lifecycle_owned_state::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     pub(crate) mod tests;
@@ -321,7 +318,6 @@ pub mod app_set_runtime {
     };
     #[allow(unused_imports)]
     pub(crate) use crate::runtime::command::KernelCommand;
-    pub use chariox_kernel_state::runtime::state::app_set_runtime::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     pub(crate) mod tests;
@@ -371,7 +367,6 @@ pub mod browser_import_consent {
     };
     #[allow(unused_imports)]
     pub(crate) use crate::session::{EnvironmentLifecycle, DEFAULT_LOCAL_USER_ID};
-    pub use chariox_kernel_state::runtime::state::browser_import_consent::*;
     #[allow(unused_imports)]
     pub(crate) use sha2::{Digest, Sha256};
     #[allow(unused_imports)]
@@ -397,7 +392,6 @@ pub mod browser_region_card {
 pub mod capability_grant_runtime {
     #[allow(unused_imports)]
     pub(crate) use super::*;
-    pub use chariox_kernel_state::runtime::state::capability_grant_runtime::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     pub(crate) mod tests;
@@ -408,7 +402,6 @@ pub mod dictation_runtime {
     pub(crate) use super::*;
     #[allow(unused_imports)]
     pub(crate) use crate::local::{DictationCommand, DictationResult};
-    pub use chariox_kernel_state::runtime::state::dictation_runtime::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     pub(crate) mod tests;
@@ -449,7 +442,6 @@ pub mod file_watch_runtime {
     pub(crate) use crate::machine_files::FileWatch;
     #[allow(unused_imports)]
     pub(crate) use crate::transport::relay_peer::{RelayPeerRequest, RelayPeerResponse};
-    pub use chariox_kernel_state::runtime::state::file_watch_runtime::*;
     #[allow(unused_imports)]
     pub(crate) use tokio::sync::watch;
     #[allow(unused_imports)]
@@ -630,7 +622,6 @@ pub mod kernel_enrollment {
     pub(crate) use crate::session::{
         RuntimeInteraction, RuntimeInteractionChoice, RuntimeInteractionChoiceStyle,
     };
-    pub use chariox_kernel_state::runtime::state::kernel_enrollment::*;
     #[allow(unused_imports)]
     pub(crate) use sha2::Digest;
     #[cfg(feature = "test-group-state")]
@@ -650,7 +641,6 @@ pub mod kernel_presence_notifications {
     pub(crate) mod tests;
 }
 pub mod lifecycle_sweep_flight {
-    pub use chariox_kernel_state::runtime::state::lifecycle_sweep_flight::*;
     #[allow(unused_imports)]
     pub(crate) use std::sync::{Arc, Mutex};
     #[cfg(feature = "test-group-state")]
@@ -734,7 +724,6 @@ pub mod managed_activity_runtime_state {
 pub mod managed_file_activity {
     #[allow(unused_imports)]
     pub(crate) use super::*;
-    pub use chariox_kernel_state::runtime::state::managed_file_activity::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     pub(crate) mod tests;
@@ -751,7 +740,6 @@ pub mod notes_runtime {
     pub(crate) use crate::runtime::kernel_browser_host::KernelBrowserAdmission;
     #[allow(unused_imports)]
     pub(crate) use crate::runtime::notes::observation::BrowserNoteObservation;
-    pub use chariox_kernel_state::runtime::state::notes_runtime::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     pub(crate) mod owner_alias_tests;
@@ -809,7 +797,6 @@ pub mod owner_handoff_runtime {
     pub use chariox_kernel_state::runtime::state::owner_handoff_runtime::contract;
     #[allow(unused_imports)]
     pub use chariox_kernel_state::runtime::state::owner_handoff_runtime::lifecycle;
-    pub use chariox_kernel_state::runtime::state::owner_handoff_runtime::*;
     #[allow(unused_imports)]
     pub(crate) use contract::*;
     #[allow(unused_imports)]
@@ -888,7 +875,6 @@ pub mod public_history {
     pub(crate) use crate::session::SessionStatus;
     #[allow(unused_imports)]
     pub(crate) use crate::transport::runtime_tools::{HistorySearchArgs, RuntimeToolResult};
-    pub use chariox_kernel_state::runtime::state::public_history::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     pub(crate) mod admission_tests;
@@ -914,7 +900,6 @@ pub mod relay_peer_runtime_state {
         RemoteGitTurnContext, RemoteMcpAvailability, RemoteMcpCheckContext,
         RemoteSkillMaterialization, RemoteSkillSyncContext, RequiredRemoteMcp,
     };
-    pub use chariox_kernel_state::runtime::state::relay_peer_runtime_state::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     #[path = "stopping_worker_tests.rs"]
@@ -929,7 +914,6 @@ pub mod remote_prompt_dispatch_runtime {
     pub(crate) use super::remote_prompt_claim_runtime::RemotePromptAgentClaim;
     #[allow(unused_imports)]
     pub(crate) use super::*;
-    pub use chariox_kernel_state::runtime::state::remote_prompt_dispatch_runtime::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     #[path = "tests.rs"]
@@ -1012,7 +996,6 @@ pub mod room_browser_health {
     };
     #[allow(unused_imports)]
     pub(crate) use crate::transport::room_browser_controller::RoomBrowserControllerResult as Response;
-    pub use chariox_kernel_state::runtime::state::room_browser_health::*;
     #[allow(unused_imports)]
     pub(crate) use std::{
         collections::{BTreeMap, BTreeSet},
@@ -1067,7 +1050,6 @@ pub mod runtime_interaction_owned_state {
     pub use chariox_kernel_state::runtime::state::runtime_interaction_owned_state::registration;
     pub use chariox_kernel_state::runtime::state::runtime_interaction_owned_state::*;
     pub mod user_domain {
-        pub use chariox_kernel_state::runtime::state::runtime_interaction_owned_state::user_domain::*;
         #[allow(unused_imports)]
         pub(crate) use super::*;
         #[allow(unused_imports)]
@@ -1111,7 +1093,6 @@ pub mod skills_catalog_runtime {
     #[allow(unused_imports)]
     #[cfg(test)]
     pub(crate) use chariox_kernel_base::boundary_types::capabilities_for_readiness;
-    pub use chariox_kernel_state::runtime::state::skills_catalog_runtime::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     pub(crate) mod owner_gate_tests;
@@ -1136,7 +1117,6 @@ pub mod slice_project_source {
     };
     #[allow(unused_imports)]
     pub(crate) use crate::project_environment::environment_error as environment_failure;
-    pub use chariox_kernel_state::runtime::state::slice_project_source::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     pub(crate) mod tests;
@@ -1195,11 +1175,9 @@ pub mod sudo {
     pub use chariox_kernel_state::runtime::state::sudo::scope;
     #[allow(unused_imports)]
     pub use chariox_kernel_state::runtime::state::sudo::window;
-    pub use chariox_kernel_state::runtime::state::sudo::*;
     pub mod approval_attachments {
         #[allow(unused_imports)]
         pub(crate) use crate::session::PromptAttachment;
-        pub use chariox_kernel_state::runtime::state::sudo::approval_attachments::*;
         #[cfg(feature = "test-group-state")]
         #[cfg(test)]
         pub(crate) mod tests;
@@ -1450,7 +1428,6 @@ pub mod tool_dispatch {
         pub use chariox_kernel_state::runtime::state::tool_dispatch::app::dev_push;
         #[allow(unused_imports)]
         pub use chariox_kernel_state::runtime::state::tool_dispatch::app::invocation;
-        pub use chariox_kernel_state::runtime::state::tool_dispatch::app::*;
         #[allow(unused_imports)]
         pub(crate) use std::collections::BTreeSet;
         pub mod view_agent {
@@ -1540,14 +1517,12 @@ pub mod tool_dispatch {
         pub use chariox_kernel_state::runtime::state::tool_dispatch::meta::trace;
         #[allow(unused_imports)]
         pub use chariox_kernel_state::runtime::state::tool_dispatch::meta::workflow_code;
-        pub use chariox_kernel_state::runtime::state::tool_dispatch::meta::*;
         pub mod session_tools;
     }
     pub mod worker_home_relay_client;
     pub mod workflow_forwarding {
         #[allow(unused_imports)]
         pub(crate) use super::*;
-        pub use chariox_kernel_state::runtime::state::tool_dispatch::workflow_forwarding::*;
         #[cfg(feature = "test-group-state")]
         #[cfg(test)]
         pub(crate) mod tests;
@@ -1575,7 +1550,6 @@ pub mod user_domain_access_runtime {
     pub(crate) use super::kernel_browser_runtime::host_error;
     #[allow(unused_imports)]
     pub(crate) use super::*;
-    pub use chariox_kernel_state::runtime::state::user_domain_access_runtime::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     pub(crate) mod tests;
@@ -1596,7 +1570,6 @@ pub mod vault_entry_copy {
         failure, VaultEntryCopyBinding, VaultEntryCopyReceipt, VaultEntryCopySecret,
         VAULT_ENTRY_COPY_CAPABILITY,
     };
-    pub use chariox_kernel_state::runtime::state::vault_entry_copy::*;
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     pub(crate) mod tests;
