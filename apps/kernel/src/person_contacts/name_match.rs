@@ -907,12 +907,34 @@ pub(crate) fn spelled_prefix_stem(query: &SpelledQuery) -> Option<String> {
     (chars.len() >= 3).then(|| chars.into_iter().collect())
 }
 
-/// Whether any word in `person`'s primary name or aliases begins with `prefix`.
+/// Single folded words and consecutive multi-word concatenations (`"veikko"`, `"halonen"`,
+/// `"veikkohalonen"`) paired with the word count covered by each span.
+fn phrase_spelled_candidates(phrase: &str) -> Vec<(String, usize)> {
+    let words = folded_words(phrase);
+    let mut out = Vec::with_capacity(words.len() * 2);
+    for w in &words {
+        out.push((w.clone(), 1));
+    }
+    for start in 0..words.len() {
+        let mut joined = words[start].clone();
+        for (offset, next) in words[start + 1..].iter().enumerate() {
+            joined.push_str(next);
+            out.push((joined.clone(), offset + 2));
+        }
+    }
+    out
+}
+
+/// Whether any word or consecutive multi-word span in `person`'s primary name or aliases begins with `prefix`.
 pub(crate) fn person_word_starts_with(person: &Person, prefix: &str) -> bool {
     if prefix.is_empty() {
         return false;
     }
-    let starts = |phrase: &str| folded_words(phrase).iter().any(|w| w.starts_with(prefix));
+    let starts = |phrase: &str| {
+        phrase_spelled_candidates(phrase)
+            .iter()
+            .any(|(cand, _)| cand.starts_with(prefix))
+    };
     if starts(&person.details.name) {
         return true;
     }
@@ -922,7 +944,7 @@ pub(crate) fn person_word_starts_with(person: &Person, prefix: &str) -> bool {
     })
 }
 
-/// Scores a spelled letter sequence against a single candidate contact word.
+/// Scores a spelled letter sequence against a single candidate contact word or joined multi-word name.
 /// Returns `Some(0)` on exact accent-folded spelling, `Some(1)` on identical sound key,
 /// or `Some(2..)` on bounded spoken-letter confusion distance (`M/N`, `I/E/Y`, `K/J/A`, etc.).
 pub(crate) fn spelled_word_score(spelled: &str, candidate_folded: &str) -> Option<u8> {
@@ -955,10 +977,15 @@ pub(crate) fn spelled_word_score(spelled: &str, candidate_folded: &str) -> Optio
     }
 }
 
-/// Exact accent-folded whole-word match of a spelled query against a person's name or aliases.
+/// Exact accent-folded match of a spelled query against a single word or consecutive multi-word span
+/// (e.g. `"V-E-I-K-K-O H-A-L-O-N-E-N"` -> `"veikkohalonen"`) in a person's name or aliases.
 pub(crate) fn person_spelled_exact(person: &Person, query: &SpelledQuery) -> bool {
     let matches_word = |spelled: &str| {
-        let matches_phrase = |phrase: &str| folded_words(phrase).iter().any(|w| w == spelled);
+        let matches_phrase = |phrase: &str| {
+            phrase_spelled_candidates(phrase)
+                .iter()
+                .any(|(cand, _)| cand == spelled)
+        };
         if matches_phrase(&person.details.name) {
             return true;
         }
@@ -974,15 +1001,18 @@ pub(crate) fn person_spelled_exact(person: &Person, query: &SpelledQuery) -> boo
 pub(crate) fn person_spelled_near(person: &Person, query: &SpelledQuery) -> Option<NearMatch> {
     let mut best: Option<NearMatch> = None;
     let mut consider = |phrase: &str, source_rank: u8| {
-        let cand_words = folded_words(phrase);
-        let extra = cand_words.len().saturating_sub(1).min(usize::from(u8::MAX)) as u8;
+        let total_words = folded_words(phrase).len();
+        let candidates = phrase_spelled_candidates(phrase);
         for (alt_idx, spelled) in std::iter::once(&query.primary)
             .chain(query.alternates.iter())
             .enumerate()
         {
             let alt_penalty: u16 = if alt_idx == 0 { 0 } else { 1 };
-            for cw in &cand_words {
-                if let Some(word_score) = spelled_word_score(spelled, cw) {
+            for (cand, span_len) in &candidates {
+                if let Some(word_score) = spelled_word_score(spelled, cand) {
+                    let extra = total_words
+                        .saturating_sub(*span_len)
+                        .min(usize::from(u8::MAX)) as u8;
                     let m = NearMatch {
                         score: u16::from(word_score).saturating_add(alt_penalty),
                         source_rank,

@@ -2621,8 +2621,10 @@ fn agent_messages_send_resolves_spoken_and_spelled_contact_names_directly() {
         "+12025550611"
     );
 
-    // Spelled Finnish invented name resolves and sends directly.
-    let res = rig.text("V-E-I-K-K-O").expect("spelled contact name sends");
+    // Spelled Finnish invented full name (first + last spelled together) resolves and sends directly.
+    let res = rig
+        .text("V-E-I-K-K-O H-A-L-O-N-E-N")
+        .expect("spelled full contact name sends");
     assert_eq!(res["kind"], "sent");
     assert_eq!(
         rig.backend.sent_messages().last().unwrap().1,

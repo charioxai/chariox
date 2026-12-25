@@ -1422,4 +1422,56 @@ mod tests {
             "phonetic near contact with unmatched last digits must never suggest another number"
         );
     }
+
+    #[test]
+    fn row_2483_spelled_first_and_last_name_calls_the_unique_contact() {
+        let mobile = ContactPhoneLabel::Mobile;
+        let contacts = ShownContacts::of_test_contacts(vec![
+            contact(
+                "1",
+                "Veikko Halonen",
+                &[("+358401234567", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "2",
+                "Veikko Korhonen",
+                &[("+358401234568", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "3",
+                "Riikka Salo",
+                &[("+358401234569", mobile)],
+                None,
+                false,
+                false,
+            ),
+        ]);
+        assert_eq!(
+            numbers_called(&contacts, "V-E-I-K-K-O H-A-L-O-N-E-N")
+                .iter()
+                .map(NamedNumber::exact_name)
+                .collect::<Vec<_>>(),
+            ["Veikko Halonen"]
+        );
+        assert_eq!(
+            numbers_called(&contacts, "V E I K K O H A L O N E N")
+                .iter()
+                .map(NamedNumber::exact_name)
+                .collect::<Vec<_>>(),
+            ["Veikko Halonen"]
+        );
+        assert_eq!(
+            near_numbers_called(&contacts, "V-E-I-K-O H-A-L-O-N-E-N")
+                .iter()
+                .map(NamedNumber::exact_name)
+                .collect::<Vec<_>>(),
+            ["Veikko Halonen"]
+        );
+    }
 }

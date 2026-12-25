@@ -500,3 +500,32 @@ fn review_4325_spelled_a_before_double_initials_and_email_word_boundaries() {
         "single-letter prefix j must not drop Julia when J. R. R. Tolkien exists: {j_hits:?}"
     );
 }
+
+#[test]
+fn row_2483_spelled_first_and_last_name_matches_unique_contact_in_shared_lookup() {
+    let contacts = ShownContacts::new(
+        &[
+            contact("1", "Veikko Halonen", "+358401234567"),
+            contact("2", "Veikko Korhonen", "+358401234568"),
+            contact("3", "Riikka Salo", "+358401234569"),
+        ],
+        1,
+    );
+    assert_eq!(
+        names(&contacts.matching("V-E-I-K-K-O H-A-L-O-N-E-N")),
+        ["Veikko Halonen"]
+    );
+    assert_eq!(
+        names(&contacts.matching("V E I K K O H A L O N E N")),
+        ["Veikko Halonen"]
+    );
+    assert_eq!(
+        names(&contacts.matching("R-I-I-K-K-A S-A-L-O")),
+        ["Riikka Salo"]
+    );
+    // One-letter slip in a full spelled name still surfaces the right contact as near match.
+    assert_eq!(
+        names(&contacts.matching("V-E-I-K-O H-A-L-O-N-E-N")),
+        ["Veikko Halonen"]
+    );
+}
