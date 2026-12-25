@@ -3,6 +3,7 @@
 """Unit tests for kiosk_screen.py (Rows 1385 & 1387): power key, lock/blank, wake-on-touch, idle auto-off, Wayland output power."""
 import contextlib
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -1286,23 +1287,67 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_call_ringing(False, 10.0)
         self.assertEqual((shown[-1], events()), (False, ["show_cover"]), "the open screen of before the lock never shows")
 
-    def test_row_2389_a_phone_unlocked_or_woken_while_it_rings_gets_the_picture_too(self):
-        for what in ("unlocked", "woken"):
-            with self.subTest(what):
-                ctrl, _events, _scheduled, _releases = self._make_controller()
-                ctrl.on_page_shows((False, False), 0.0)
-                if what == "unlocked":
-                    ctrl.set_initial_lock(True, True, 0.0)
-                else:
-                    ctrl.on_power_key(1, 1.0)
-                    ctrl.on_power_key(0, 1.1)
+    def test_row_2389_a_phone_woken_while_it_rings_gets_the_picture_too(self):
+        ctrl, _events, _scheduled, _releases = self._make_controller()
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_power_key(1, 1.0)
+        ctrl.on_power_key(0, 1.1)
+        ctrl.on_call_waits(True, 6.0)
+        ctrl.on_call_ringing(True, 6.0)
+        self.assertFalse(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_cover_release_timeout(7.0), "neutral")
+
+    def test_row_2389_a_phone_unlocked_in_the_pages_second_gives_it_a_new_one(self):
+        ctrl, events, _scheduled, _releases = self._awake_on_drawn_lock_screen()
+        ctrl.on_call_waits(True, 6.0)
+        ctrl.on_call_ringing(True, 6.0)
+        ctrl.on_lock_changed(False, True, 6.5)
+        self.assertEqual(events, [])
+        self.assertIsNone(ctrl.on_cover_release_timeout(7.0))
+        self.assertEqual(ctrl.on_cover_release_timeout(7.5), "neutral")
+
+    def test_row_2389_a_phone_unlocked_under_the_own_picture_keeps_it(self):
+        for answered in (False, True):
+            with self.subTest(answered=answered):
+                ctrl, events, _scheduled, _releases = self._awake_on_drawn_lock_screen()
                 ctrl.on_call_waits(True, 6.0)
                 ctrl.on_call_ringing(True, 6.0)
-                if what == "unlocked":
-                    ctrl.on_cover_release_timeout(7.0)
-                    ctrl.on_lock_changed(False, True, 8.0)
-                self.assertFalse(ctrl.cover_visible)
-                self.assertEqual(ctrl.on_cover_release_timeout(9.0), "neutral")
+                ctrl.on_cover_release_timeout(7.0)
+                if answered:
+                    ctrl.on_call_state(False, True, 8.0)
+                ctrl.on_lock_changed(False, True, 9.0)
+                self.assertTrue(ctrl.cover_neutral)
+                self.assertNotIn("hide_cover", events)
+                ctrl.on_call_state(False, False, 12.0)
+                self.assertEqual(events[-1], "hide_cover")
+
+    def test_row_2389_the_own_picture_is_back_after_the_display_was_off_during_its_call(self):
+        def power(ctrl, now):
+            ctrl.on_power_key(1, now)
+            ctrl.on_power_key(0, now + 0.1)
+
+        def touch(ctrl, now):
+            ctrl.on_touch(True, now)
+            ctrl.on_touch(False, now + 0.1)
+
+        for pin, the_key_locks, answered, wake in itertools.product((False, True), (False, True), (False, True), (power, touch)):
+            with self.subTest(pin=pin, the_key_locks=the_key_locks, answered=answered, wake=wake.__name__):
+                ctrl, events, shown = self._a_waiting_call_on_an_open_phone()
+                ctrl.on_lock_changed(False, pin, 6.1)
+                ctrl.on_cover_release_timeout(7.1)
+                if answered:
+                    ctrl.on_call_waits(False, 8.0)
+                    ctrl.on_call_state(False, True, 8.0)
+                power(ctrl, 9.0)
+                if the_key_locks:
+                    ctrl.on_lock_changed(True, pin, 9.2)
+                ctrl.on_cover_release_timeout(9.2 + ks.DARK_WITHOUT_LOCK_SCREEN_SECS)
+                self.assertTrue(ctrl.display_off)
+                del shown[:]
+                wake(ctrl, 20.0)
+                ctrl.on_cover_release_timeout(25.0)
+                self.assertEqual((shown, ctrl.cover_neutral), ([not answered], True))
+                self.assertNotIn("hide_cover", events(), "the page that hangs never shows in between")
 
     def test_row_2382_the_lit_mark_is_read_from_the_page_title(self):
         watcher = ks.ToplevelWatcher()

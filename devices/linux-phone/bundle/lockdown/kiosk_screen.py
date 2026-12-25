@@ -632,13 +632,18 @@ class ScreenController:
 
     def _uncover(self, now):
         """Nothing of the unlocked screen is left on the glass. A lock screen that is still black gets as long to light up
-        as a covered page gets to answer; then the clock covers it."""
+        as a covered page gets to answer; then the clock covers it. A call that runs on the own picture stays there on an
+        open phone: the page under it has not drawn it, and nobody could end it."""
+        if not self.locked and self.in_call and self._neutral_call_after is not None and not self._call_drawn:
+            self._cover_with_own_picture(now)
+            return "neutral"
         self._hide_cover_now()
         self._arm_idle(now)
         if self.locked and self.page_reports and not self.page_lit:
             self._cover_release_deadline = now + NEUTRAL_AFTER_SECS
             self._schedule_cover_release(NEUTRAL_AFTER_SECS)
         self._expect_call_screen(now)
+        return "hide_cover"
 
     def _expect_call_screen(self, now):
         """A call rings on a lit page, locked or not: the page gets as long to draw it as under a cover, whatever ran before."""
@@ -654,12 +659,16 @@ class ScreenController:
             return None
         if not (self.ringing_in and self.call_waits) and (self.page_lit or not self.locked):
             return None
-        self.cover_visible = True
-        self.cover_committed = False
-        self._cover_held = True
-        self._show_cover()
-        self._go_neutral(now)
+        self._cover_with_own_picture(now)
         return "neutral"
+
+    def _cover_with_own_picture(self, now):
+        self._cover_held = True
+        if not self.cover_visible:
+            self.cover_visible = True
+            self.cover_committed = False
+            self._show_cover()
+        self._go_neutral(now)
 
     def _hide_cover_now(self):
         self._cancel_release()
@@ -768,8 +777,7 @@ class ScreenController:
         elif self.locked:
             self._lock_paint_confirmed = True
         self._lock_pending = False
-        self._uncover(now)
-        return "hide_cover"
+        return self._uncover(now)
 
     def on_lock_screen_painted(self, now):
         if not (self.locked or self._lock_pending):
@@ -780,8 +788,7 @@ class ScreenController:
             return "confirmed"
         remaining = max(0.0, self._absorb_until - now)
         if remaining <= 1e-6:
-            self._uncover(now)
-            return "hide_cover"
+            return self._uncover(now)
         self._cover_release_deadline = now + remaining
         self._schedule_cover_release(remaining)
         return "reschedule_absorb"
@@ -915,7 +922,7 @@ class ScreenController:
             self._cancel_release()
             if self.screen_off:
                 self._wake(now, absorb_touch=False)
-            elif self.cover_visible:
+            else:
                 self._uncover(now)
         elif not self.pin_configured:
             self._lock_pending = False
@@ -1064,8 +1071,7 @@ class ScreenController:
         if self.cover_neutral:
             if not self.locked or (self.page_reports and not self._waits_for_page()):
                 # The lit lock screen or the open phone lies under the call: no clock of our own in between.
-                self._uncover(now)
-                return "hide_cover"
+                return self._uncover(now)
             self._show_neutral(False)
         if self.cover_visible and not self.screen_off and self.page_reports and not self._waits_for_page():
             self._release_when_drawn(now)
