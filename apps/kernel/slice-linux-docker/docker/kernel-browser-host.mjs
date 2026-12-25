@@ -1491,7 +1491,7 @@ export class KernelBrowserHost {
     // A Tab that opened in the resized window is laid out at the window's size, not the canonical one.
     // A Tab left at an older size by a resize that failed part-way is laid out again too.
     if (this.windowLayout) for (const tab of [...this.tabs.values()]) {
-      if (this.deferredRestoreTabs.has(tab.tab_id)) continue;
+      if (this.isDeferredUnloaded(tab.tab_id)) continue;
       const l = this.layouts.get(tab.tab_id);
       if (l?.subscriptionId !== 'resize' || l.width !== this.windowLayout.width || l.height !== this.windowLayout.height) await this.setLayout(tab, 'resize', this.windowLayout);
     }
@@ -1535,7 +1535,7 @@ export class KernelBrowserHost {
       this.holdWatchedBackground(previous);
     }
     const activeId = [...this.tabs.values()].find(tab => tab.target_id === this.activeTarget)?.tab_id ?? null;
-    if (activeId && this.deferredRestoreTabs.has(activeId) && !this.restoring) {
+    if (activeId && this.isDeferredUnloaded(activeId) && !this.restoring) {
       void this.resumeDeferredRestore(activeId).catch(() => {});
     }
     this.header.update([...this.tabs.values()], activeId, this.browser, this.tabGroups);
@@ -1757,18 +1757,54 @@ export class KernelBrowserHost {
     tab.url = deferred.url;
     this.stateSignal.notify();
   }
+  isDeferredUnloaded(tabId) {
+    const entry = this.deferredRestoreTabs?.get(tabId);
+    return Boolean(entry && !entry.navigated);
+  }
   async resumeDeferredRestore(tabId, { waitForCommit = false, signal } = {}) {
     if (!this.deferredRestoreTabs?.size && !this.resumingRestoreTabs?.size) return false;
     const pending = this.resumingRestoreTabs?.get(tabId);
-    if (pending) return pending;
+    if (pending) {
+      const done = await pending;
+      if (waitForCommit && done) {
+        const live = this.tabs.get(tabId);
+        if (live && this.browser) {
+          const frame = this.browser.pageFramesByTarget?.get(live.target_id);
+          const beforeDoc = this.browser.documentIdsByTarget?.get(live.target_id) ?? live.document_id;
+          if ((!frame?.frame?.url || frame.frame.url === "about:blank") && beforeDoc && typeof this.browser.whenDocumentMoves === "function") {
+            const watch = this.browser.whenDocumentMoves(live.target_id, beforeDoc);
+            try { await withinMs(watch.promise, 5_000); } finally { watch.cancel(); }
+          }
+          const liveDoc = this.browser.documentIdsByTarget?.get(live.target_id);
+          if (typeof liveDoc === "string" && liveDoc) live.document_id = liveDoc;
+        }
+      }
+      return done;
+    }
     const deferred = this.deferredRestoreTabs?.get(tabId);
-    if (!deferred) return false;
+    if (!deferred || deferred.navigated) {
+      if (deferred?.navigated && waitForCommit) {
+        const live = this.tabs.get(tabId);
+        if (live && this.browser) {
+          const frame = this.browser.pageFramesByTarget?.get(live.target_id);
+          const beforeDoc = this.browser.documentIdsByTarget?.get(live.target_id) ?? live.document_id;
+          if ((!frame?.frame?.url || frame.frame.url === "about:blank") && beforeDoc && typeof this.browser.whenDocumentMoves === "function") {
+            const watch = this.browser.whenDocumentMoves(live.target_id, beforeDoc);
+            try { await withinMs(watch.promise, 5_000); } finally { watch.cancel(); }
+          }
+          const liveDoc = this.browser.documentIdsByTarget?.get(live.target_id);
+          if (typeof liveDoc === "string" && liveDoc) live.document_id = liveDoc;
+        }
+      }
+      return false;
+    }
     const run = (async () => {
       const tab = this.tabs.get(tabId);
       if (!tab || !this.browser) {
         this.deferredRestoreTabs.delete(tabId);
         return false;
       }
+      await this.wakeTarget(tab.target_id);
       const connection = await this.browser.ensureConnection();
       const sessionId = await this.browser.ensureTargetSession(connection, tab.target_id);
       if (this.windowLayout) {
@@ -1778,22 +1814,29 @@ export class KernelBrowserHost {
         }
       }
       this.tabHistory.noteTabCreated(tabId, deferred.url);
-      this.deferredRestoreTabs.delete(tabId);
-      tab.url = deferred.url;
-      if (waitForCommit && typeof this.browser.navigate === "function" && tab.document_id) {
-        const navigated = await this.browser.navigate({ target_id: tab.target_id, document_id: tab.document_id, url: deferred.url, anyDocument: true }, { signal })
+      let committed = false;
+      if (waitForCommit && typeof this.browser.navigate === "function") {
+        const initialDoc = tab.document_id ?? this.browser.documentIdsByTarget?.get(tab.target_id) ?? "";
+        const navigated = await this.browser.navigate({ target_id: tab.target_id, document_id: initialDoc, url: deferred.url, anyDocument: true }, { signal })
           .catch(error => { if (navigationStillLoading(error)) return { still_loading: true }; throw error; });
+        committed = navigated?.still_loading !== true;
         const committedDoc = (typeof navigated?.document_id === "string" && navigated.document_id)
           ? navigated.document_id
           : this.browser.documentIdsByTarget?.get(tab.target_id);
-        if (typeof committedDoc === "string" && committedDoc) tab.document_id = committedDoc;
+        const live = this.tabs.get(tabId) ?? tab;
+        if (typeof committedDoc === "string" && committedDoc) live.document_id = committedDoc;
       } else {
-        const sent = await sendNavigation(connection, deferred.url, sessionId);
-        const committedDoc = (typeof sent?.loaderId === "string" && sent.loaderId)
-          ? sent.loaderId
-          : this.browser.documentIdsByTarget?.get(tab.target_id);
-        if (typeof committedDoc === "string" && committedDoc) tab.document_id = committedDoc;
+        await sendNavigation(connection, deferred.url, sessionId);
+        const committedDoc = this.browser.documentIdsByTarget?.get(tab.target_id);
+        const live = this.tabs.get(tabId) ?? tab;
+        if (typeof committedDoc === "string" && committedDoc) live.document_id = committedDoc;
       }
+      // Keep the saved URL/title in deferredRestoreTabs until Chrome commits a non-about:blank URL so a slow load or
+      // crash mid-load can never overwrite tabs.json with about:blank; reconcile() deletes the entry once committed.
+      if (committed) this.deferredRestoreTabs.delete(tabId);
+      else deferred.navigated = true;
+      const live = this.tabs.get(tabId) ?? tab;
+      live.url = deferred.url;
       this.stateSignal.notify();
       return true;
     })().finally(() => { this.resumingRestoreTabs?.delete(tabId); });
@@ -2445,7 +2488,7 @@ export class KernelBrowserHost {
         if (subTab && this.isForegroundTarget(subTab)) {
           await this.wakeTarget(subTab.target_id);
           await this.resumeDeferredRestore(stream.tab_id);
-        } else if (subTab && !this.deferredRestoreTabs?.has(stream.tab_id)) {
+        } else if (subTab && !this.isDeferredUnloaded(stream.tab_id)) {
           await this.wakeTarget(subTab.target_id);
         }
         return this.displaySessions.resume(command.subscription_id,scope,command.generation,binding);
@@ -2478,7 +2521,7 @@ export class KernelBrowserHost {
         if (subTab && this.isForegroundTarget(subTab)) {
           await this.wakeTarget(subTab.target_id);
           await this.resumeDeferredRestore(stream.tab_id);
-        } else if (subTab && !this.deferredRestoreTabs?.has(stream.tab_id)) {
+        } else if (subTab && !this.isDeferredUnloaded(stream.tab_id)) {
           await this.wakeTarget(subTab.target_id);
         }
       }
@@ -2501,7 +2544,7 @@ export class KernelBrowserHost {
       if (subTab && this.isForegroundTarget(subTab)) {
         await this.wakeTarget(subTab.target_id);
         await this.resumeDeferredRestore(command.tab_id);
-      } else if (subTab && !this.deferredRestoreTabs?.has(command.tab_id)) {
+      } else if (subTab && !this.isDeferredUnloaded(command.tab_id)) {
         await this.wakeTarget(subTab.target_id);
       }
     }
@@ -2535,7 +2578,7 @@ export class KernelBrowserHost {
         if (subTab && this.isForegroundTarget(subTab)) {
           await this.wakeTarget(subTab.target_id);
           resumed = await this.resumeDeferredRestore(command.tab_id);
-        } else if (subTab && !this.deferredRestoreTabs?.has(command.tab_id)) {
+        } else if (subTab && !this.isDeferredUnloaded(command.tab_id)) {
           await this.wakeTarget(subTab.target_id);
         }
       }
@@ -2609,10 +2652,14 @@ export class KernelBrowserHost {
       // Show tab, native mute, and audio subscribe need only the owned Tab under its generation, never a read of every page's renderer.
       : ['show_tab', 'mute', 'audio_subscribe'].includes(command.op) ? this.ownedTab(command) : await this.target(command);
     assertNotCancelled(signal);
-    await this.wakeTarget(tab.target_id);
-    if (this.deferredRestoreTabs?.has(tab.tab_id) && !['close', 'mute', 'resize', 'navigate', 'show_tab'].includes(command.op)) {
+    const skipBgDisplayWake = command.op === 'display_subscribe' && !this.isForegroundTarget(tab) && (this.isDeferredUnloaded(tab.tab_id) || this.resumingRestoreTabs?.has(tab.tab_id));
+    if (!skipBgDisplayWake) await this.wakeTarget(tab.target_id);
+    if ((this.isDeferredUnloaded(tab.tab_id) || this.resumingRestoreTabs?.has(tab.tab_id)) && !['close', 'mute', 'resize', 'navigate', 'show_tab', 'display_subscribe'].includes(command.op)) {
       const waitForCommit = ['snapshot', 'screenshot', 'note_selection', 'pointer_cursor', 'save'].includes(command.op);
       await this.resumeDeferredRestore(tab.tab_id, { waitForCommit, signal });
+      tab = this.tabs.get(tab.tab_id) ?? tab;
+      const liveDoc = this.browser.documentIdsByTarget?.get(tab.target_id);
+      if (typeof liveDoc === "string" && liveDoc && tab.document_id !== liveDoc) tab.document_id = liveDoc;
     }
     if (agentRequest && ["input", "navigate"].includes(command.op) && extensionManagementUrl(tab.url)) throw new Error(EXTENSIONS_REFUSED);
     // An agent's Tab runs at full speed behind the shown one; the person's own input to it goes first.
