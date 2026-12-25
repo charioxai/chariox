@@ -20,6 +20,8 @@ export const workflowStyles = `
 .terminal-os .workflow-inspector-head button:hover { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .workflow-inspector-body { min-height: 0; padding: calc(var(--density-gap) * 1.5); overflow: auto; }
 .terminal-os .workflow-inspector.workflow-settings-inspector { width: min(var(--workflow-settings-width), 45%); min-width: 0; container: workflow-settings / inline-size; }
+.terminal-os .shell > .link-developer-tool { position: fixed; z-index: calc(var(--z-toast) + var(--z-modal)); top: var(--system-row-h); right: 0; bottom: 0; width: min(var(--workflow-settings-width), 100vw); }
+@media (max-width: 700px) { .terminal-os .shell > .link-developer-tool { inset: calc(var(--system-row-h) + env(safe-area-inset-top)) 0 0; z-index: calc(var(--z-toast) * 3 + var(--z-sidebar)); width: auto; border-left: 0; } }
 .terminal-os .workflow-inspector-head button .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
 .terminal-os .workflow-settings-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--density-gap); margin: var(--density-gap) 0 var(--density-pad-block); }
 .terminal-os .workflow-settings-stats > div { display: flex; align-items: center; gap: var(--density-pad-block); }

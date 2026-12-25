@@ -118,7 +118,8 @@ import { reportGlassIn } from "./glass-mark.js"
 import { keepLinksInKiosk, useKioskPhone, kioskWindow, openKioskLink } from "./kiosk-links.js"
 import type { ShellNotice, ShellNoticeSource } from "./shell-notice.js"
 import { reportUiError } from "./ui-error.js"
-import type { LinkCarriers } from "./link-developer-tool.js"
+import { isLinkDeveloperToolKey, type LinkCarriers } from "./link-developer-tool.js"
+import { LinkDeveloperTool } from "./link-developer-panel.js"
 import { LinkCarriersContext } from "./link-carriers-context.js"
 import { useWindowClose } from "./use-window-close.js"
 import { ProviderUsage } from "./provider-usage.js"
@@ -922,6 +923,17 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const enforcedLock = useEnforcedDeviceLock(navigator, kernelChoicesOutline)
   useDeviceAutoLock(navigator, kernelChoicesOutline, kiosk !== null)
   const screenLocked = Boolean(enforcedLock && !popouts.child)
+  const [linkTool, setLinkTool] = useState(false)
+  useEffect(() => {
+    if (!linkCarriers || screenLocked) { setLinkTool(false); return }
+    const doc = host.ownerDocument
+    const toggle = (event: KeyboardEvent) => {
+      if (!isLinkDeveloperToolKey(event)) return
+      event.preventDefault(); event.stopPropagation(); setLinkTool(open => !open)
+    }
+    doc.addEventListener("keydown", toggle, true)
+    return () => doc.removeEventListener("keydown", toggle, true)
+  }, [linkCarriers, screenLocked, host])
   const screenBlanked = useEnforcedScreenBlanked(kernelChoicesOutline) && !popouts.child
   useEffect(() => {
     setPageScreenBlanked(screenBlanked)
@@ -1499,6 +1511,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       {inviteUnavailable && <InviteOverlay label="Invite" className="app-popup work-editor-popup" layer="app-popup-layer" onClose={dismissInvite}><PlaceholderView icon="link" title="Invite links are unavailable" line="This build does not accept invite links." /></InviteOverlay>}
       {windowClose.confirmation}
       {uiSurface}
+      {linkTool && linkCarriers && !screenLocked ? <LinkDeveloperTool carriers={linkCarriers} kernelName={id => navigator.kernels.get().byId[id as KernelId]?.name ?? id} onClose={() => setLinkTool(false)} /> : null}
       <AgentPresenceLayer presence={uiPresence} />
       <ShellPasskeyPopup machineName={machineNameOf} />
       {!screenLocked ? incomingCallSurface : null}
