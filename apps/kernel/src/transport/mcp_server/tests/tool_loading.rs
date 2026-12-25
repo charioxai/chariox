@@ -2529,6 +2529,54 @@ mod row2468_immediate_app_tools {
         .await;
         let req_payload = parse_tool_result(&req_raw)["result"]["structuredContent"].clone();
         assert_eq!(req_payload["effective"], "now");
+        let tool_names: Vec<&str> = req_payload["tools"]
+            .as_array()
+            .expect("newly granted App tools must be returned")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        let echo_tool = tool_names
+            .iter()
+            .copied()
+            .find(|name| name.starts_with("app_echo_"))
+            .unwrap_or_else(|| panic!("must surface app_echo tool before revoke: {tool_names:?}"))
+            .to_owned();
+        assert!(
+            tool_names.contains(&"chariox.app_view_catalog"),
+            "must surface app_view_catalog before revoke: {tool_names:?}"
+        );
+
+        // Before revoke, both the App's own tool and app_view_catalog are reachable via tools.find.
+        let found_before = call_text(
+            &router,
+            token,
+            "chariox.tools.find",
+            serde_json::json!({"names": [&echo_tool]}),
+        )
+        .await;
+        let loaded_before: Vec<&str> = parse_tool_result(&found_before)["result"]
+            ["structuredContent"]["loaded"]
+            .as_array()
+            .expect("loaded before revoke")
+            .iter()
+            .filter_map(|item| item["name"].as_str())
+            .collect();
+        assert!(
+            loaded_before.contains(&echo_tool.as_str()),
+            "echo tool must be discoverable before revoke: {loaded_before:?}"
+        );
+        let view_before = call_text(
+            &router,
+            token,
+            "chariox.tools.find",
+            serde_json::json!({"call": {"name": "chariox.app_view_catalog", "arguments": {}}}),
+        )
+        .await;
+        assert_ne!(
+            parse_tool_result(&view_before)["result"]["isError"],
+            true,
+            "app_view_catalog must succeed before revoke: {view_before}"
+        );
 
         // Revoking the App must immediately remove both its own tool and app_view access.
         router
@@ -2548,7 +2596,7 @@ mod row2468_immediate_app_tools {
             "chariox.tools.find",
             serde_json::json!({
                 "call": {
-                    "name": "echo",
+                    "name": echo_tool,
                     "arguments": {"text": "blocked"}
                 }
             }),
@@ -2558,6 +2606,24 @@ mod row2468_immediate_app_tools {
         assert!(
             msg.get("error").is_some(),
             "revoked App tool must be rejected by tools.find immediately: {msg}"
+        );
+
+        let view_after_revoke = call_text(
+            &router,
+            token,
+            "chariox.tools.find",
+            serde_json::json!({
+                "call": {
+                    "name": "chariox.app_view_catalog",
+                    "arguments": {}
+                }
+            }),
+        )
+        .await;
+        let view_msg = parse_tool_result(&view_after_revoke);
+        assert!(
+            view_msg.get("error").is_some(),
+            "revoked app_view_catalog must be rejected by tools.find immediately: {view_msg}"
         );
     }
 }
