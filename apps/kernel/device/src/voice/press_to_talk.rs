@@ -440,7 +440,9 @@ pub(crate) fn looks_like_spelling(words: &str) -> bool {
             || is_homophone_spoken_letter(last);
     }
     if is_uppercase_letter_pair(last)
-        && prev.is_some_and(|p| is_single_letter(p) || is_hyphenated_letters(p))
+        && prev.is_some_and(|p| {
+            (is_single_letter(p) && !is_ambiguous_prose_letter(p)) || is_hyphenated_letters(p)
+        })
     {
         return true;
     }
