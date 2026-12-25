@@ -899,8 +899,12 @@ pub async fn run_live_voice(
                     }
                 }
                 ResumePrompt::InterruptedReply => {
-                    "Your previous reply was interrupted mid-sentence by a brief connection drop. \
-                     Briefly finish your answer naturally without repeating your opening greeting."
+                    if spoke {
+                        "Your previous reply was interrupted mid-sentence by a brief connection drop. \
+                         Briefly finish your answer naturally without repeating your opening greeting."
+                    } else {
+                        "Say your opening line now."
+                    }
                 }
             };
             let resume_answer = DuplexGuidance::new(prompt_text).with_speak_now(true);
@@ -1494,6 +1498,20 @@ pub async fn run_live_voice(
                 };
                 response_active = false;
                 caller_turn_open = false;
+                reply_released_at = None;
+                speech_stopped_at = None;
+                if early_frames.voiced {
+                    if let Some(wait) = answer_wait.as_mut() {
+                        let since = match *wait {
+                            OutgoingAnswerWait::Waiting { since }
+                            | OutgoingAnswerWait::CalleeSpeaking { since, .. } => since,
+                        };
+                        *wait = OutgoingAnswerWait::CalleeSpeaking {
+                            since,
+                            last_voiced: Instant::now(),
+                        };
+                    }
+                }
                 if outbound.is_empty() {
                     reply = ReplyProgress::default();
                     reply_playing = false;
