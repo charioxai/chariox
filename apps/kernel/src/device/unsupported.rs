@@ -365,7 +365,7 @@ impl DeviceServices {
 mod event_kinds;
 pub(crate) use event_kinds::DeviceCondition;
 #[cfg(test)]
-pub(crate) use event_kinds::{BatteryQuestion, DeviceEvent, DeviceSignal};
+pub(crate) use event_kinds::{BatteryQuestion, DeviceEvent, DeviceSignal, RecoveredCallLoss};
 
 #[cfg(test)]
 impl DeviceServices {

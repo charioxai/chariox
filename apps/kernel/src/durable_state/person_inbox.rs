@@ -1025,6 +1025,20 @@ impl DurableKernelStateStore {
         text_lock::open_notices(&self.text_lock, &sealed, &mut notices);
         Ok(notices)
     }
+
+    /// Whether a notice with `card_id` has ever been recorded in the durable event log,
+    /// independent of Inbox retention, pruning, or dismissal.
+    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
+    pub(crate) fn person_notice_ever_recorded(&self, card_id: &str) -> Result<bool, DaemonError> {
+        let connection = self.lock_connection("person_inbox.notice_ever_recorded")?;
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM durable_state_events WHERE kind = ?1 AND subject_id = ?2)",
+                params![NOTICE, card_id],
+                |row| row.get(0),
+            )
+            .map_err(|error| error_for(error.to_string()))
+    }
 }
 
 fn read_notices(

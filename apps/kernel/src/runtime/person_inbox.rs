@@ -24,6 +24,8 @@ use std::sync::Arc;
 pub(crate) mod app;
 pub(crate) mod cloud_machine;
 mod device;
+#[cfg(test)]
+pub(crate) use device::format_recovered_calls_sentence;
 pub(crate) mod kernel_presence;
 pub(crate) mod listing;
 pub(crate) mod phone;

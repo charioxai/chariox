@@ -3,7 +3,7 @@
 //! Whether incoming calls still reach this phone, as its device pack says. A pack that repairs lost
 //! calls writes the outcome to the file its manifest names (`telephony.health_file`). The kernel only
 //! reads it: once at the start and whenever the file is replaced.
-use super::{log_warn, DeviceCondition, DeviceServices, DeviceSignal};
+use super::{log_warn, DeviceCondition, DeviceServices, DeviceSignal, RecoveredCallLoss};
 use notify::{EventKind, RecursiveMode, Watcher as _};
 use serde::Deserialize;
 use std::io::Read as _;
@@ -11,18 +11,37 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 use tokio::sync::mpsc;
 
-const HEALTH_VERSION: u32 = 1;
+const HEALTH_VERSION: u32 = 2;
 const HEALTH_MAX_BYTES: u64 = 4 * 1024;
+
+#[derive(Deserialize)]
+struct RawRecoveredNotice {
+    id: String,
+    count: u32,
+    from_at: u64,
+    until_at: u64,
+    repaired_at: u64,
+}
 
 #[derive(Deserialize)]
 struct Health {
     version: u32,
+    state: String,
     /// The pack gave up: the person has to act.
     notify: bool,
+    /// Wall-clock timestamps of lost calls recorded by the pack (strictly required).
+    lost_times: Vec<u64>,
+    /// Present once a lost-call repair has completed; key is strictly required (null or object).
+    recovered_notice: serde_json::Value,
+}
+
+struct HealthSnapshot {
+    failed: bool,
+    recovered: Option<RecoveredCallLoss>,
 }
 
 /// What the file says, if it is there and says something this kernel understands.
-fn read(file: &Path) -> Result<Option<bool>, String> {
+fn read(file: &Path) -> Result<Option<HealthSnapshot>, String> {
     // Neither a link to another file nor a pipe that would block is followed.
     let opened = std::fs::OpenOptions::new()
         .read(true)
@@ -48,7 +67,39 @@ fn read(file: &Path) -> Result<Option<bool>, String> {
     if health.version != HEALTH_VERSION {
         return Err(format!("version {} is not known", health.version));
     }
-    Ok(Some(health.notify))
+    if !matches!(
+        health.state.as_str(),
+        "ok" | "suspect" | "recovering" | "failed"
+    ) {
+        return Err(format!("state {:?} is not known", health.state));
+    }
+    if health.state == "suspect" && health.lost_times.is_empty() {
+        return Err("suspect state requires non-empty lost_times".into());
+    }
+    let recovered = match health.recovered_notice {
+        serde_json::Value::Null => None,
+        value => {
+            let notice: RawRecoveredNotice =
+                serde_json::from_value(value).map_err(|error| error.to_string())?;
+            if notice.id.trim().is_empty()
+                || notice.count == 0
+                || notice.from_at > notice.until_at
+                || notice.repaired_at < notice.until_at
+            {
+                return Err("recovered_notice is invalid".into());
+            }
+            Some(RecoveredCallLoss {
+                id: notice.id,
+                count: notice.count,
+                from_at: notice.from_at,
+                until_at: notice.until_at,
+            })
+        }
+    };
+    Ok(Some(HealthSnapshot {
+        failed: health.notify,
+        recovered,
+    }))
 }
 
 /// Tells `changed` when `file` or a folder on the way to it changes. A folder that does not exist
@@ -93,7 +144,8 @@ impl DeviceServices {
             return;
         };
         let (changed, mut changes) = mpsc::channel(1);
-        let mut said = None;
+        let mut said_failed = None;
+        let mut said_recovered_id: Option<String> = None;
         let mut refused = None;
         loop {
             // Followed anew after every change, since the folder may be another one now, and before
@@ -108,8 +160,8 @@ impl DeviceServices {
                     return;
                 }
             };
-            let (holds, error) = match read(&file) {
-                Ok(holds) => (holds, None),
+            let (snapshot, error) = match read(&file) {
+                Ok(snapshot) => (snapshot, None),
                 Err(error) => (None, Some(error)),
             };
             if let Some(error) = error.as_ref().filter(|_| error != refused) {
@@ -119,12 +171,29 @@ impl DeviceServices {
                 );
             }
             refused = error;
-            if let Some(holds) = holds.filter(|holds| said != Some(*holds)) {
-                said = Some(holds);
-                let condition = DeviceCondition::IncomingCallsFailed;
-                let signal = DeviceSignal::Condition { condition, holds };
-                if signals.send(signal).await.is_err() {
-                    return;
+            if let Some(snapshot) = snapshot {
+                if said_failed != Some(snapshot.failed) {
+                    said_failed = Some(snapshot.failed);
+                    let condition = DeviceCondition::IncomingCallsFailed;
+                    let signal = DeviceSignal::Condition {
+                        condition,
+                        holds: snapshot.failed,
+                    };
+                    if signals.send(signal).await.is_err() {
+                        return;
+                    }
+                }
+                if let Some(recovered) = snapshot.recovered {
+                    if said_recovered_id.as_deref() != Some(recovered.id.as_str()) {
+                        said_recovered_id = Some(recovered.id.clone());
+                        if signals
+                            .send(DeviceSignal::IncomingCallsRecovered(recovered))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                 }
             }
             changes.recv().await;

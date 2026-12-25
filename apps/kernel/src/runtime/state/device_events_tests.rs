@@ -318,6 +318,95 @@ async fn a_failed_call_recovery_is_one_inbox_notice_and_a_recovery_is_none() {
 }
 
 #[tokio::test]
+async fn recovered_lost_calls_post_one_plain_notification_once_and_format_wording() {
+    use crate::device::RecoveredCallLoss;
+    use crate::runtime::person_inbox::format_recovered_calls_sentence;
+
+    assert_eq!(
+        format_recovered_calls_sentence(1, "02:17", "02:17").as_deref(),
+        Some("A call at 02:17 did not come through. It works again.")
+    );
+    assert_eq!(
+        format_recovered_calls_sentence(2, "02:17", "02:21").as_deref(),
+        Some("Calls between 02:17 and 02:21 did not come through. It works again.")
+    );
+    assert_eq!(
+        format_recovered_calls_sentence(2, "02:17", "02:17").as_deref(),
+        Some("Calls at 02:17 did not come through. It works again.")
+    );
+
+    let rig = rig().await;
+    let recovered = RecoveredCallLoss {
+        id: "boot-a:1798165310:2".into(),
+        count: 2,
+        from_at: 1_798_165_055,
+        until_at: 1_798_165_290,
+    };
+    rig.runtime
+        .take_device_signal(DeviceSignal::IncomingCallsRecovered(recovered.clone()))
+        .unwrap();
+    // Same id reported again (e.g. after kernel restart): never duplicates.
+    rig.runtime
+        .take_device_signal(DeviceSignal::IncomingCallsRecovered(recovered.clone()))
+        .unwrap();
+
+    assert_eq!(rig.device_notices(), vec![]);
+    let notices = rig.notices("device-recovered:");
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].origin, PersonInboxNoticeOrigin::Kernel);
+    assert_eq!(notices[0].priority, PersonInboxPriority::Normal);
+    assert_eq!(notices[0].body, None);
+    assert!(notices[0].title.starts_with("Calls between "));
+    assert!(notices[0]
+        .title
+        .ends_with(" did not come through. It works again."));
+    assert!(!notices[0].title.contains("restart"));
+
+    // Once seen and aged past Inbox retention (pruned from person_inbox_notices), re-reading the
+    // same id after a kernel restart must never resurrect the notice.
+    let owner = rig
+        .runtime
+        .provider_account_authority_owner_user_id(&rig.runtime.kernel_owner_user_id());
+    let store = rig.runtime.durable_state_store();
+    let stored = store
+        .person_inbox_state(&owner, notices[0].created_at_ms)
+        .unwrap()
+        .notices
+        .into_iter()
+        .find(|card| card.is_device())
+        .expect("recovered call loss notice is stored");
+    assert_eq!(stored.card_id, "device-recovered:calls:boot-a:1798165310:2");
+    let seen_at = notices[0].created_at_ms + 1;
+    store
+        .set_person_inbox_card_state(
+            &owner,
+            vec![stored.card_id.clone()],
+            crate::local::InboxCardChange::Seen {},
+            seen_at,
+        )
+        .unwrap();
+    let after_retention = seen_at + crate::durable_state::RETENTION_MS + 1;
+    // Trigger prune via a state change after retention expires so the row is deleted from the table.
+    store
+        .set_person_inbox_card_state(
+            &owner,
+            vec![stored.card_id.clone()],
+            crate::local::InboxCardChange::Read { read: true },
+            after_retention,
+        )
+        .unwrap();
+    assert!(store
+        .person_inbox_all_notices(&owner, after_retention)
+        .unwrap()
+        .iter()
+        .all(|card| card.card_id != stored.card_id));
+    rig.runtime
+        .take_device_signal(DeviceSignal::IncomingCallsRecovered(recovered))
+        .unwrap();
+    assert_eq!(rig.notices("device-recovered:"), vec![]);
+}
+
+#[tokio::test]
 async fn a_locked_sim_survives_inbox_retention_and_pruning_until_unlock() {
     let rig = rig().await;
     let locked = |holds| {
