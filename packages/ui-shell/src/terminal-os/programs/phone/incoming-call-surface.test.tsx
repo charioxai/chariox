@@ -1911,7 +1911,7 @@ test("Row 1248: IncomingCallSurface guidance dictation matches c#1664 r4 (no pho
   let finalText = "ask about Thursday at four"
   let recorderFail: "denied" | null = null
   const recorder = {
-    async begin(onPcm?: (pcm: Uint8Array) => void, onLevel?: (level: number) => void) {
+    async begin(onPcm?: (pcm: Uint8Array) => void, onLevel?: (level: number) => void, events?: { onAudioPiece?: () => void }) {
       if (recorderFail) {
         const { DictationRecorderError } = await import("@chariox/terminal-domain")
         throw new DictationRecorderError(recorderFail)
@@ -1919,12 +1919,13 @@ test("Row 1248: IncomingCallSurface guidance dictation matches c#1664 r4 (no pho
       listening = true
       onPcmCb = onPcm ?? null
       onLevelCb = onLevel ?? null
+      events?.onAudioPiece?.()
       return {
         async stop() { listening = false; onPcmCb = null; onLevelCb = null; return new Uint8Array(16_000 * 2).fill(5) },
         abort() { listening = false; onPcmCb = null; onLevelCb = null },
       }
     },
-    async beginLive(onPcm: (pcm: Uint8Array) => void, onLevel?: (level: number) => void) {
+    async beginLive(onPcm: (pcm: Uint8Array) => void, onLevel?: (level: number) => void, events?: { onAudioPiece?: () => void }) {
       if (recorderFail) {
         const { DictationRecorderError } = await import("@chariox/terminal-domain")
         throw new DictationRecorderError(recorderFail)
@@ -1932,6 +1933,7 @@ test("Row 1248: IncomingCallSurface guidance dictation matches c#1664 r4 (no pho
       listening = true
       onPcmCb = onPcm
       onLevelCb = onLevel ?? null
+      events?.onAudioPiece?.()
       return {
         async stop() { listening = false; onPcmCb = null; onLevelCb = null },
         abort() { listening = false; onPcmCb = null; onLevelCb = null },

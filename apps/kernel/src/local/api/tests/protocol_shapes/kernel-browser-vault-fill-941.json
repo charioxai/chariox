@@ -1,5 +1,5 @@
 {
-  "local_protocol": 1100,
+  "local_protocol": 1101,
   "peer_protocol": 481,
   "request": {
     "KernelBrowser": {

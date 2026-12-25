@@ -516,3 +516,66 @@ test("row 1397: transient partial failure does not auto-storm a catch-up partial
   assert.equal(partialCalls, 1, "failed partial must not immediately re-fire a catch-up partial")
   assert.equal(await session.finish(), "final ok")
 })
+
+test("row 2441: abort discards uploaded audio immediately (ten X-cancels in a row plus a good recording never hit dictation_busy)", async () => {
+  const held = new Set<string>()
+  const discarded: string[] = []
+  const send = async (request: unknown) => {
+    const cmd = (request as { Dictation: { command: { op: string; upload_id: string } } }).Dictation.command
+    if (cmd.op === "append_audio") {
+      if (!held.has(cmd.upload_id) && held.size >= 4) {
+        throw Object.assign(new Error("Too many recordings are in progress. Try again in a moment. (code=dictation_busy)"), { code: "dictation_busy" })
+      }
+      held.add(cmd.upload_id)
+      return { Dictation: { result: { event: "audio_accepted", upload_id: cmd.upload_id, received_bytes: 3200 } } }
+    }
+    if (cmd.op === "discard_audio") {
+      held.delete(cmd.upload_id)
+      discarded.push(cmd.upload_id)
+      return { Dictation: { result: { event: "audio_discarded", upload_id: cmd.upload_id } } }
+    }
+    if (cmd.op === "transcribe") {
+      held.delete(cmd.upload_id)
+      return { Dictation: { result: { event: "transcript", text: "Eleventh recording succeeded" } } }
+    }
+    return { Dictation: { result: { event: "partial_transcript", text: "" } } }
+  }
+
+  // Ten cancelled recordings in a row must each send discard_audio and free their slot at once.
+  for (let i = 0; i < 10; i += 1) {
+    const session = createStreamingDictationSession(send, { enablePartials: false })
+    await session.pushPcm(new Uint8Array(3200).fill(1))
+    session.abort()
+    await new Promise(resolve => setTimeout(resolve, 5))
+  }
+  assert.equal(discarded.length, 10, "each cancelled upload must send discard_audio")
+  assert.equal(held.size, 0, "no upload slot may remain held after X-cancel")
+
+  // Eleventh (good) recording succeeds cleanly.
+  const good = createStreamingDictationSession(send, { enablePartials: false })
+  await good.pushPcm(new Uint8Array(16_000).fill(2))
+  assert.equal(await good.finish(), "Eleventh recording succeeded")
+  assert.equal(held.size, 0)
+})
+
+test("row 2441: abort while first append_audio is still in flight still sends discard_audio after it settles", async () => {
+  let releaseAppend!: () => void
+  const ops: string[] = []
+  const session = createStreamingDictationSession(async request => {
+    const cmd = (request as { Dictation: { command: { op: string } } }).Dictation.command
+    ops.push(cmd.op)
+    if (cmd.op === "append_audio") {
+      await new Promise<void>(resolve => { releaseAppend = resolve })
+      return { Dictation: { result: { event: "audio_accepted" } } }
+    }
+    return { Dictation: { result: { event: "audio_discarded" } } }
+  }, { enablePartials: false })
+
+  const pushing = session.pushPcm(new Uint8Array(3200).fill(1))
+  await new Promise(resolve => setTimeout(resolve, 5))
+  session.abort()
+  releaseAppend()
+  await pushing
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.deepEqual(ops, ["append_audio", "discard_audio"])
+})
