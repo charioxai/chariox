@@ -302,7 +302,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   }), [announcement])
   const { entries: cards, loadedKernels: inboxLoadedKernels, served: servedInboxes } = usePersonInboxWithLoaded(navigator, outline)
   const activeAgentCalls = useActiveAgentCalls(navigator, kernelChoicesOutline, cards, announce)
-  useAppSound(navigator, kernelChoicesOutline.filter(kernel => kernel.availability.listed && kernel.id !== local).map(kernel => kernel.id).join("\n"))
+  const hasAppSound = useAppSound(navigator, kernelChoicesOutline.filter(kernel => kernel.availability.listed && kernel.id !== local).map(kernel => kernel.id).join("\n"))
   const inboxCardState = useInboxCardState(navigator, announce)
   const [incomingCallErrors, setIncomingCallErrors] = useState<ReadonlyMap<string, string>>(() => new Map())
   const clearIncomingCallError = useCallback((key: string) => {
@@ -959,7 +959,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       || startingCalls.entries.length > 0
       || lockEmergencyCall.placing
       || lockEmergencyCall.callId !== null,
-    hasAudibleBrowser: audibleTabs.length > 0,
+    hasAudibleBrowser: audibleTabs.length > 0 || hasAppSound,
     hasActiveAgentUi: uiPresence.get().using.length > 0,
     hasOverlay: overlay !== null || uninstallTarget !== null || windowClose.confirmation !== null || inviteUnavailable,
   }

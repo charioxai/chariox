@@ -105,7 +105,7 @@ export function classifyReloadSafety(
     return "blocked"
   }
   if (doc.querySelector(
-    '[data-prompt-bar][data-dictating="true"], [data-voice-conversation-pill], [data-prompt-attachments] [data-attachment-tile], [aria-modal="true"], [role="dialog"]',
+    '[data-prompt-bar][data-dictating="true"], [data-speaking="true"], [data-voice-conversation-pill], [data-prompt-attachments] [data-attachment-tile], [aria-modal="true"], [role="dialog"]',
   )) {
     return "blocked"
   }
@@ -206,10 +206,13 @@ export function createPageUpdateWatcher(options: PageUpdateWatcherOptions): Page
 
   let pendingBuild: string | null = null
   let lastActivityAt = now()
+  let lastSafety: ReloadSafety = "safe"
   let isComposing = false
   let reloading = false
   let checking = false
+  let reachabilityBlocked = false
   let disposed = false
+  let postCommitQueued = false
   let stopTimer: (() => void) | null = null
   let stopActivityListeners: (() => void) | null = null
 
@@ -225,16 +228,31 @@ export function createPageUpdateWatcher(options: PageUpdateWatcherOptions): Page
 
   const schedule = () => {
     clearTimer()
-    if (disposed || reloading || !pendingBuild) return
+    if (disposed || reloading || reachabilityBlocked || !pendingBuild) return
     if (readAttemptedBuild(view) === pendingBuild) return
     const safety = classifyReloadSafety(document, getBusy(), isComposing)
+    const wasBlocked = lastSafety === "blocked"
+    lastSafety = safety
     const requiredMs = requiredDelayFor(safety)
     if (requiredMs === null) return
+    if (wasBlocked) {
+      // Give a full settle window after an active call, audio stream, dictation, or modal clears.
+      lastActivityAt = Math.max(lastActivityAt, now())
+    }
     const remainingMs = Math.max(0, requiredMs - (now() - lastActivityAt))
     stopTimer = setTimer(() => {
       stopTimer = null
       void attemptReload()
     }, remainingMs)
+  }
+
+  const schedulePostCommit = () => {
+    if (disposed || postCommitQueued || !pendingBuild) return
+    postCommitQueued = true
+    queueMicrotask(() => {
+      postCommitQueued = false
+      schedule()
+    })
   }
 
   const attemptReload = async () => {
@@ -251,11 +269,11 @@ export function createPageUpdateWatcher(options: PageUpdateWatcherOptions): Page
     let rescheduleAfter = false
     try {
       const response = await fetchDocument(view.location.pathname)
-      if (!response.ok) return
+      if (!response.ok) { reachabilityBlocked = true; return }
       const html = await response.text()
       const liveBuild = extractWebBuildFromHtml(html)
-      if (!liveBuild || liveBuild === currentBuild) return
-      if (liveBuild && liveBuild !== targetBuild) pendingBuild = liveBuild
+      if (!liveBuild || liveBuild === currentBuild) { reachabilityBlocked = true; return }
+      if (liveBuild !== targetBuild) pendingBuild = liveBuild
       const finalTarget = pendingBuild ?? targetBuild
       if (readAttemptedBuild(view) === finalTarget) return
       if (disposed) return
@@ -281,7 +299,8 @@ export function createPageUpdateWatcher(options: PageUpdateWatcherOptions): Page
       if (disposed) return
       reload()
     } catch {
-      // Server temporarily unreachable; stay on this page and retry on next signal.
+      // Server temporarily unreachable; stay on this page and retry only on explicit network/build signals.
+      reachabilityBlocked = true
     } finally {
       reloading = false
       if (rescheduleAfter && !disposed && pendingBuild && readAttemptedBuild(view) !== pendingBuild) {
@@ -293,28 +312,43 @@ export function createPageUpdateWatcher(options: PageUpdateWatcherOptions): Page
   const noteActivity = () => {
     lastActivityAt = now()
     schedule()
+    schedulePostCommit()
   }
 
   const attachActivityListeners = () => {
     if (stopActivityListeners) return
-    const onCompositionStart = () => { isComposing = true; clearTimer() }
+    const onCompositionStart = () => { isComposing = true; lastSafety = "blocked"; clearTimer() }
     const onCompositionEnd = () => { isComposing = false; noteActivity() }
-    const onStateEvent = () => { schedule() }
+    const onStateEvent = () => { schedule(); schedulePostCommit() }
+    const onReconnectEvent = () => { reachabilityBlocked = false; schedule() }
     const activityEvents = ["keydown", "pointerdown", "input", "change", "wheel", "touchstart"] as const
-    const docStateEvents = ["focusin", "focusout", "visibilitychange", "pause", "ended"] as const
+    const docStateEvents = ["click", "focusin", "focusout", "visibilitychange", "pause", "ended"] as const
     for (const type of activityEvents) document.addEventListener(type, noteActivity, { capture: true, passive: true })
     for (const type of docStateEvents) document.addEventListener(type, onStateEvent, { capture: true, passive: true })
     document.addEventListener("compositionstart", onCompositionStart, true)
     document.addEventListener("compositionend", onCompositionEnd, true)
-    view.addEventListener("online", onStateEvent)
-    view.addEventListener("focus", onStateEvent)
+    view.addEventListener("online", onReconnectEvent)
+    view.addEventListener("focus", onReconnectEvent)
+    const ObserverCtor = (view as unknown as { readonly MutationObserver?: typeof MutationObserver }).MutationObserver ?? globalThis.MutationObserver
+    let observer: MutationObserver | null = null
+    const root = document.documentElement ?? document.body
+    if (typeof ObserverCtor === "function" && root) {
+      observer = new ObserverCtor(() => { schedulePostCommit() })
+      observer.observe(root, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["data-dictating", "data-speaking", "data-draft-revision", "aria-modal", "role", "hidden", "aria-hidden"],
+      })
+    }
     stopActivityListeners = () => {
+      observer?.disconnect()
       for (const type of activityEvents) document.removeEventListener(type, noteActivity, true)
       for (const type of docStateEvents) document.removeEventListener(type, onStateEvent, true)
       document.removeEventListener("compositionstart", onCompositionStart, true)
       document.removeEventListener("compositionend", onCompositionEnd, true)
-      view.removeEventListener("online", onStateEvent)
-      view.removeEventListener("focus", onStateEvent)
+      view.removeEventListener("online", onReconnectEvent)
+      view.removeEventListener("focus", onReconnectEvent)
     }
   }
 
@@ -325,6 +359,7 @@ export function createPageUpdateWatcher(options: PageUpdateWatcherOptions): Page
     const hadPending = pendingBuild !== null
     const changed = pendingBuild !== normalized
     pendingBuild = normalized
+    reachabilityBlocked = false
     if (!hadPending) {
       // Activity listeners start now, so measure quiet/idle time from this announcement forward.
       lastActivityAt = now()
