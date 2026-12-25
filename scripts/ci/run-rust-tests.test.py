@@ -512,6 +512,58 @@ class KernelLibShardRunnerTests(unittest.TestCase):
         self.assertFalse(ok_extra)
         self.assertEqual(rep_extra["extra"], 1)
 
+    def test_parse_artifact_test_executables_deduplicates_and_maps_packages(self):
+        packages = {
+            "chariox-kernel": {
+                "name": "chariox-kernel",
+                "manifest_path": "/repo/apps/kernel/Cargo.toml",
+                "targets": [{"name": "hot_reload", "kind": ["test"], "test": True}],
+            },
+            "chariox-app-runtime": {
+                "name": "chariox-app-runtime",
+                "manifest_path": "/repo/packages/app-runtime/Cargo.toml",
+                "targets": [{"name": "worker_sdk_fixture", "kind": ["test"], "test": True}],
+            },
+        }
+        cargo_json = "\n".join([
+            json.dumps({
+                "reason": "compiler-artifact",
+                "manifest_path": "/repo/apps/kernel/Cargo.toml",
+                "target": {"name": "chariox-kernel", "kind": ["bin"]},
+                "profile": {"test": False},
+                "executable": "/bin/prod-kernel",
+            }),
+            json.dumps({
+                "reason": "compiler-artifact",
+                "manifest_path": "/repo/apps/kernel/Cargo.toml",
+                "target": {"name": "hot_reload", "kind": ["test"]},
+                "profile": {"test": True},
+                "executable": "/bin/hot-reload-test",
+            }),
+            json.dumps({
+                "reason": "compiler-artifact",
+                "manifest_path": "/repo/apps/kernel/Cargo.toml",
+                "target": {"name": "hot_reload", "kind": ["test"]},
+                "profile": {"test": True},
+                "executable": "/bin/hot-reload-test",
+            }),
+            json.dumps({
+                "reason": "compiler-artifact",
+                "manifest_path": "/repo/packages/app-runtime/Cargo.toml",
+                "target": {"name": "worker_sdk_fixture", "kind": ["test"]},
+                "profile": {"test": True},
+                "executable": "/bin/wsf-test",
+            }),
+        ])
+        found = MODULE.parse_artifact_test_executables(cargo_json, packages=packages)
+        self.assertEqual(
+            [(e["package"], e["target"], e["kind"], str(e["executable"])) for e in found],
+            [
+                ("chariox-kernel", "hot_reload", "test", "/bin/hot-reload-test"),
+                ("chariox-app-runtime", "worker_sdk_fixture", "test", "/bin/wsf-test"),
+            ],
+        )
+
     def test_workspace_targets_sharded_isolates_teardown_runs_all_parts_and_catches_missing_test(self):
         metadata = json.dumps({
             "packages": [
@@ -521,6 +573,7 @@ class KernelLibShardRunnerTests(unittest.TestCase):
                     "targets": [
                         {"name": "chariox_kernel", "kind": ["lib"], "test": True},
                         {"name": "integration", "kind": ["test"], "test": True},
+                        {"name": "hot_reload", "kind": ["test"], "test": True},
                     ],
                 },
                 {
@@ -534,21 +587,40 @@ class KernelLibShardRunnerTests(unittest.TestCase):
                     "targets": [{"name": "chariox_kernel_base", "kind": ["lib"], "test": True}],
                 },
                 {
+                    "name": "chariox-kernel-device",
+                    "manifest_path": "/repo/apps/kernel/device/Cargo.toml",
+                    "targets": [{"name": "chariox_kernel_device", "kind": ["lib"], "test": True}],
+                },
+                {
                     "name": "chariox-app-runtime",
                     "manifest_path": "/repo/packages/app-runtime/Cargo.toml",
                     "targets": [
                         {"name": "chariox_app_runtime", "kind": ["lib"], "test": True},
-                        {"name": "harnesses", "kind": ["test"], "test": True},
+                        {"name": "worker_sdk_fixture", "kind": ["test"], "test": True},
                     ],
                 },
             ]
         })
         base_tests = [f"base::t_{i:02d}" for i in range(8)]
+        device_tests = [f"dev::d_{i:02d}" for i in range(6)]
+        hot_reload_tests = [f"hr::h_{i:02d}" for i in range(5)]
+        integ_tests = ["integ::one", "integ::two"]
         ar_tests = [MODULE.ISOLATED_APP_RUNTIME_TEST, "ar::other_a", "ar::other_b"]
+        wsf_tests = ["wsf::handshake", "wsf::first_install"]
+        all_listings = {
+            "/bin/base-test": base_tests,
+            "/bin/device-test": device_tests,
+            "/bin/hot-reload-test": hot_reload_tests,
+            "/bin/integ-test": integ_tests,
+            "/bin/ar-test": ar_tests,
+            "/bin/wsf-test": wsf_tests,
+            "/bin/empty-test": [],
+        }
 
-        def artifact_line(name, kind, is_test, exe):
+        def artifact_line(name, kind, is_test, exe, manifest_path):
             return json.dumps({
                 "reason": "compiler-artifact",
+                "manifest_path": manifest_path,
                 "target": {"name": name, "kind": [kind]},
                 "profile": {"test": is_test},
                 "executable": exe,
@@ -562,22 +634,38 @@ class KernelLibShardRunnerTests(unittest.TestCase):
                 if cmd[:2] == ["cargo", "metadata"]:
                     return metadata
                 if "chariox-app-node-worker" in cmd:
-                    return artifact_line("chariox-app-node-worker", "bin", False, "/bin/worker")
+                    return artifact_line("chariox-app-node-worker", "bin", False, "/bin/worker", "/repo/packages/app-node-worker/Cargo.toml")
                 if "chariox-kernel-base" in cmd:
-                    return artifact_line("chariox_kernel_base", "lib", True, "/bin/base-test")
+                    return artifact_line("chariox_kernel_base", "lib", True, "/bin/base-test", "/repo/apps/kernel/base/Cargo.toml")
                 if "chariox-app-runtime" in cmd:
                     self.assertIn("--features", cmd)
                     self.assertIn("test-fixtures", cmd)
-                    return artifact_line("chariox_app_runtime", "lib", True, "/bin/ar-test")
-                if cmd == ["/bin/base-test", "--list"]:
-                    return "\n".join(f"{n}: test" for n in base_tests) + "\n"
-                if cmd == ["/bin/ar-test", "--list"]:
-                    return "\n".join(f"{n}: test" for n in ar_tests) + "\n"
+                    return (
+                        artifact_line("chariox_app_runtime", "lib", True, "/bin/ar-test", "/repo/packages/app-runtime/Cargo.toml")
+                        + artifact_line("worker_sdk_fixture", "test", True, "/bin/wsf-test", "/repo/packages/app-runtime/Cargo.toml")
+                    )
+                if len(cmd) == 2 and cmd[1] == "--list" and cmd[0] in all_listings:
+                    return "\n".join(f"{n}: test" for n in all_listings[cmd[0]]) + ("\n" if all_listings[cmd[0]] else "0 tests, 0 benchmarks\n")
                 raise AssertionError(f"Unexpected check_output: {cmd}")
+
+            def fake_run(cmd, stdout=None, text=True, env=None):
+                if "--workspace" in cmd:
+                    out = (
+                        artifact_line("chariox_kernel_device", "lib", True, "/bin/device-test", "/repo/apps/kernel/device/Cargo.toml")
+                        + artifact_line("empty_bin", "bin", True, "/bin/empty-test", "/repo/apps/kernel/device/Cargo.toml")
+                    )
+                    return mock.Mock(returncode=0, stdout=out)
+                if "-p" in cmd and "chariox-kernel" in cmd:
+                    out = (
+                        artifact_line("integration", "test", True, "/bin/integ-test", "/repo/apps/kernel/Cargo.toml")
+                        + artifact_line("hot_reload", "test", True, "/bin/hot-reload-test", "/repo/apps/kernel/Cargo.toml")
+                    )
+                    return mock.Mock(returncode=0, stdout=out)
+                return mock.Mock(returncode=0, stdout="")
 
             def fake_watchdog(cmd, seconds, cwd=None, env=None, stream=None):
                 seen_envs.append((cmd[0], env["TMPDIR"], env["HOME"], env["RUST_TEST_THREADS"]))
-                if cmd[0] in ("/bin/base-test", "/bin/ar-test"):
+                if cmd[0] in all_listings:
                     batch = cmd[cmd.index("--exact") + 1:]
                     events.append((cmd[0], list(batch)))
                     emitted = [n for n in batch if n != drop_test]
@@ -604,40 +692,54 @@ class KernelLibShardRunnerTests(unittest.TestCase):
             ws_cmd = ["cargo", "test", "--workspace", "--exclude", "chariox-kernel", "--exclude", "chariox-kernel-state", "--locked", "--no-fail-fast"]
             with (
                 mock.patch.object(MODULE.subprocess, "check_output", side_effect=fake_check_output),
-                mock.patch.object(MODULE.subprocess, "run", return_value=mock.Mock(returncode=0)),
+                mock.patch.object(MODULE.subprocess, "run", side_effect=fake_run),
                 mock.patch.object(MODULE, "with_watchdog", side_effect=fake_watchdog),
             ):
                 rc = MODULE.workspace_targets(ws_cmd, 600, base_shards=4, batch_size=2, max_workers=4)
             return rc, events, seen_envs
 
-        # 1) All green: isolated teardown runs FIRST and ALONE, every base & app-runtime test runs once with short paths.
+        # 1) All green: isolated teardown runs FIRST and ALONE, every binary runs once by name with short paths.
         rc_ok, events_ok, envs_ok = run_case()
         self.assertEqual(rc_ok, 0)
         self.assertEqual(events_ok[0], ("/bin/ar-test", [MODULE.ISOLATED_APP_RUNTIME_TEST]))
-        base_ran = [name for kind, batch in events_ok if kind == "/bin/base-test" for name in batch]
-        self.assertEqual(sorted(base_ran), base_tests)
-        ar_ran = [name for kind, batch in events_ok if kind == "/bin/ar-test" for name in batch]
-        self.assertEqual(sorted(ar_ran), sorted(ar_tests))
+        for exe, expected in (
+            ("/bin/base-test", base_tests),
+            ("/bin/device-test", device_tests),
+            ("/bin/hot-reload-test", hot_reload_tests),
+            ("/bin/integ-test", integ_tests),
+            ("/bin/ar-test", ar_tests),
+            ("/bin/wsf-test", wsf_tests),
+        ):
+            ran = [name for kind, batch in events_ok if kind == exe for name in batch]
+            self.assertEqual(sorted(ran), sorted(expected), f"mismatch for {exe}")
+        # device & hot_reload should be sharded into 4 parts each.
+        self.assertEqual(sum(1 for kind, _ in events_ok if kind == "/bin/device-test"), 4)
+        self.assertEqual(sum(1 for kind, _ in events_ok if kind == "/bin/hot-reload-test"), 4)
         for _, tmpdir, home, threads in envs_ok:
             self.assertLessEqual(len(tmpdir), MODULE.SHORT_DIR_MAX_LEN)
             self.assertLessEqual(len(home), MODULE.SHORT_DIR_MAX_LEN)
             self.assertEqual(threads, "1")
+        # Only --doc commands should invoke cargo in Phase 2.
         ws_cmds = [batch for kind, batch in events_ok if kind == "cmd"]
-        self.assertTrue(any("--exclude" in c and "chariox-kernel-base" in c and "chariox-app-runtime" in c for c in ws_cmds))
-        ar_non_lib_cmds = [c for c in ws_cmds if "chariox-app-runtime" in c and "--test" in c and "harnesses" in c]
-        self.assertEqual(len(ar_non_lib_cmds), 1)
-        self.assertIn("--features", ar_non_lib_cmds[0])
-        self.assertIn("test-fixtures", ar_non_lib_cmds[0])
+        self.assertTrue(ws_cmds)
+        for c in ws_cmds:
+            self.assertIn("--doc", c)
 
-        # 2) Red in one shard: job is red, but ALL shards still run.
+        # 2) Red in one shard: job is red, but ALL shards and binaries still run.
         rc_fail, events_fail, _ = run_case(fail_test="base::t_03")
         self.assertEqual(rc_fail, 101)
         base_ran_fail = [name for kind, batch in events_fail if kind == "/bin/base-test" for name in batch]
         self.assertEqual(sorted(base_ran_fail), base_tests)
+        wsf_ran_fail = [name for kind, batch in events_fail if kind == "/bin/wsf-test" for name in batch]
+        self.assertEqual(sorted(wsf_ran_fail), sorted(wsf_tests))
 
-        # 3) Planted missing test (even with subprocess status=0): by-name guard turns RED.
-        rc_drop, _, _ = run_case(drop_test="base::t_05")
-        self.assertEqual(rc_drop, 1)
+        # 3) Planted missing test in lib binary turns RED even with subprocess status=0.
+        rc_drop_base, _, _ = run_case(drop_test="base::t_05")
+        self.assertEqual(rc_drop_base, 1)
+
+        # 4) Planted missing test in non-lib integration binary ALSO turns RED even with subprocess status=0.
+        rc_drop_wsf, _, _ = run_case(drop_test="wsf::handshake")
+        self.assertEqual(rc_drop_wsf, 1)
 
 
 if __name__ == "__main__":
