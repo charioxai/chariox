@@ -33,7 +33,7 @@ KERNEL = ["cargo", "test", "--locked", "-p", "chariox-kernel"]
 KERNEL_BASE = ["cargo", "test", "--locked", "-p", "chariox-kernel-base"]
 KERNEL_DEVICE = ["cargo", "test", "--locked", "-p", "chariox-kernel-device"]
 KERNEL_STATE = ["cargo", "test", "--locked", "-p", "chariox-kernel-state"]
-APP_RUNTIME = ["cargo", "test", "--locked", "-p", "chariox-app-runtime"]
+APP_RUNTIME = ["cargo", "test", "--locked", "-p", "chariox-app-runtime", "--features", "test-fixtures"]
 ISOLATED_APP_RUNTIME_PACKAGE = "chariox-app-runtime"
 ISOLATED_APP_RUNTIME_TEST = (
     "harnesses::teardown_failure_tests::"
@@ -322,12 +322,16 @@ def parse_libtest_batch_output(text):
     if final_res is None:
         return [], None
     scan_end = final_res_idx
-    for idx in range(final_res_idx - 1, -1, -1):
-        if lines[idx] == "failures:":
-            scan_end = idx
-            break
-        if LIBTEST_TEXT_LINE.match(lines[idx]) or LIBTEST_OUTCOME.match(lines[idx]):
-            break
+    if final_res[2] > 0:
+        # On a failing batch, libtest emits a first `failures:` header before captured
+        # stdout (`---- <test> stdout ----`) and a second before the failing test list.
+        # Stop at the first `failures:` section so captured stdout is never parsed as tests.
+        for idx in range(final_res_idx):
+            if lines[idx] == "failures:":
+                next_nonempty = next((lines[j] for j in range(idx + 1, final_res_idx) if lines[j].strip()), "")
+                if next_nonempty.startswith("---- ") or next_nonempty.startswith("    "):
+                    scan_end = idx
+                    break
     executed = []
     pending = None
     for line in lines[:scan_end]:

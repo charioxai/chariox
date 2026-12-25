@@ -451,6 +451,27 @@ class KernelLibShardRunnerTests(unittest.TestCase):
             ],
         )
 
+        # On a failing batch, lines matching `test ...` inside captured failure stdout must be ignored.
+        failing_output = "\n".join([
+            "running 2 tests",
+            "test a::ok_case ... ok",
+            "test b::fail_case ... FAILED",
+            "",
+            "failures:",
+            "",
+            "---- b::fail_case stdout ----",
+            "test fake::from_captured_stdout ... ok",
+            "panicked at assertion failed",
+            "",
+            "failures:",
+            "    b::fail_case",
+            "",
+            "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s",
+        ])
+        fail_parsed, fail_summary = MODULE.parse_libtest_batch_output(failing_output)
+        self.assertEqual(fail_summary, ("FAILED", 1, 1, 0))
+        self.assertEqual(fail_parsed, [("a::ok_case", "ok"), ("b::fail_case", "FAILED")])
+
     def test_verify_executed_tests_by_name_passes_exact_and_fails_on_planted_faults(self):
         listed = ["a::one", "b::two", "c::three", "d::four"]
         good_records = [
@@ -545,6 +566,8 @@ class KernelLibShardRunnerTests(unittest.TestCase):
                 if "chariox-kernel-base" in cmd:
                     return artifact_line("chariox_kernel_base", "lib", True, "/bin/base-test")
                 if "chariox-app-runtime" in cmd:
+                    self.assertIn("--features", cmd)
+                    self.assertIn("test-fixtures", cmd)
                     return artifact_line("chariox_app_runtime", "lib", True, "/bin/ar-test")
                 if cmd == ["/bin/base-test", "--list"]:
                     return "\n".join(f"{n}: test" for n in base_tests) + "\n"
@@ -601,7 +624,10 @@ class KernelLibShardRunnerTests(unittest.TestCase):
             self.assertEqual(threads, "1")
         ws_cmds = [batch for kind, batch in events_ok if kind == "cmd"]
         self.assertTrue(any("--exclude" in c and "chariox-kernel-base" in c and "chariox-app-runtime" in c for c in ws_cmds))
-        self.assertTrue(any("chariox-app-runtime" in c and "--test" in c and "harnesses" in c for c in ws_cmds))
+        ar_non_lib_cmds = [c for c in ws_cmds if "chariox-app-runtime" in c and "--test" in c and "harnesses" in c]
+        self.assertEqual(len(ar_non_lib_cmds), 1)
+        self.assertIn("--features", ar_non_lib_cmds[0])
+        self.assertIn("test-fixtures", ar_non_lib_cmds[0])
 
         # 2) Red in one shard: job is red, but ALL shards still run.
         rc_fail, events_fail, _ = run_case(fail_test="base::t_03")
