@@ -16,7 +16,6 @@ packages/ui-shell/src/terminal-os/room-contents-flyout.tsx .connectivity 1
 packages/ui-shell/src/terminal-os/room-window.tsx kernelConnectivity 3
 packages/ui-shell/src/terminal-os/settings-accounts.tsx .connectivity 7
 packages/ui-shell/src/terminal-os/sub-agent-feed.ts link.status() 4
-packages/ui-shell/src/terminal-os/system-bar.tsx kernelConnectivity 1
 packages/ui-shell/src/terminal-os/use-environment-models.ts link.status() 1
 packages/ui-shell/src/terminal-os/use-room-collaborators.ts link.status() 1
 packages/ui-shell/src/terminal-os/use-startup-target.ts .connectivity 1
