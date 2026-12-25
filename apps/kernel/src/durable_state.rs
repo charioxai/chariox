@@ -78,15 +78,12 @@ pub(crate) mod remote_prompt_settlements;
 mod usage_alerts;
 pub(crate) use decision_holders::StoredDecisionHolder;
 pub(crate) use messages::StoredSmsRecord;
-// Only the Linux device services raise device notices.
-#[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
-pub(crate) use person_inbox::DEVICE_NOTICE_PREFIX;
 pub(crate) use person_inbox::{
     sms_card_id, PersonInboxState, StoredNotice, APP_NOTICE_PREFIX, APP_NOTIFY_NOTICE_PREFIX,
-    CALL_SUMMARY_NOTICE_PREFIX, CLOUD_MACHINE_NOTICE_PREFIX, KERNEL_PRESENCE_NOTICE_PREFIX,
-    PHONE_NOTICE_PREFIX, PHONE_SIGN_IN_NOTICE_PREFIX, RETENTION_MS, SLICE_UPDATED_NOTICE_PREFIX,
-    SMS_NOTICE_TEXT_ID, USAGE_ALERT_ACCOUNT_PREFIX, WORKFLOW_RELINK_ORIGIN,
-    WORKFLOW_START_NOTICE_PREFIX,
+    CALL_SUMMARY_NOTICE_PREFIX, CLOUD_MACHINE_NOTICE_PREFIX, DEVICE_NOTICE_PREFIX,
+    KERNEL_PRESENCE_NOTICE_PREFIX, PHONE_NOTICE_PREFIX, PHONE_SIGN_IN_NOTICE_PREFIX, RETENTION_MS,
+    SLICE_UPDATED_NOTICE_PREFIX, SMS_NOTICE_TEXT_ID, USAGE_ALERT_ACCOUNT_PREFIX,
+    WORKFLOW_RELINK_ORIGIN, WORKFLOW_START_NOTICE_PREFIX,
 };
 pub(crate) use usage_alerts::StoredUsageAlertRule;
 mod event_connection_imports;

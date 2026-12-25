@@ -188,8 +188,6 @@ impl CallService {
     }
 
     /// Whether a call rings or is on. A modem that went away has none: its calls are ended only when it is back.
-    /// Only the device-event task asks, which runs off Linux only in tests.
-    #[cfg(any(all(target_os = "linux", not(chariox_device_unsupported)), test))]
     pub(crate) fn call_open(&self) -> bool {
         let state = self.lock();
         state.modem.is_some()

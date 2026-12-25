@@ -134,14 +134,14 @@ impl KernelRuntimeState {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn set_test_contacts(&self, contacts: ShownContacts) {
         self.hold_test_contacts()
             .send_replace(Some(Arc::new(contacts)));
     }
 
     /// The contacts answer once the returned sender gives them.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn hold_test_contacts(
         &self,
     ) -> tokio::sync::watch::Sender<Option<Arc<ShownContacts>>> {

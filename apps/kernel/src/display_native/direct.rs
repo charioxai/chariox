@@ -173,7 +173,7 @@ impl Direct {
         let state = self.with_film(|film| {
             film.receive()?;
             let showing = film.allowed(now)?;
-            let followed = film.follow()?;
+            let followed = showing && film.follow()?;
             let state = FilmState {
                 showing,
                 ready: showing && film.ready(),
