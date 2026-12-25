@@ -1014,8 +1014,9 @@ fn a_known_heavy_command_reached_by_same_binary_exec_is_still_held() {
     let pid = b.pid("job") as u32;
 
     let seen_deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let seen_before = loop {
-        if let Some(seen) = b
+    let mut last_seen = None;
+    loop {
+        if let Some(line) = b
             .domain
             .state
             .lock()
@@ -1023,19 +1024,23 @@ fn a_known_heavy_command_reached_by_same_binary_exec_is_still_held() {
             .admission
             .get(&pid)
             .and_then(|e| e.seen.as_ref())
+            .map(|seen| seen.line.clone())
         {
-            break seen.line.clone();
+            assert!(
+                !line.contains("heavy"),
+                "unexpected heavy line before exec release: {line:?}"
+            );
+            if line.starts_with("python3") {
+                break;
+            }
+            last_seen = Some(line);
         }
         assert!(
             std::time::Instant::now() < seen_deadline,
-            "admission never sampled wrapper pid {pid} before exec"
+            "admission never sampled python3 wrapper pid {pid} before exec (last_seen={last_seen:?})"
         );
         std::thread::sleep(Duration::from_millis(25));
-    };
-    assert!(
-        seen_before.starts_with("python3") && !seen_before.contains("heavy"),
-        "expected pre-exec python3 wrapper line, got {seen_before:?}"
-    );
+    }
 
     std::fs::write(&fifo, b"go\n").unwrap();
 
