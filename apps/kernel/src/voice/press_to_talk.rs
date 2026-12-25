@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -608,6 +609,114 @@ pub(crate) async fn listen<S: AsyncRead + Unpin>(
     } else {
         talk(Heard, &words)
     }
+}
+
+/// How long the locked phone waits for the agent's first spoken sentence before announcing that
+/// there is no connection when speech recognition already confirmed the phone is offline.
+#[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
+pub(crate) const OFFLINE_FIRST_SENTENCE_WAIT: Duration = Duration::from_secs(4);
+
+/// Short offline reply spoken on the locked phone when the agent cannot be reached.
+#[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
+pub(crate) fn offline_spoken_reply(language: &str) -> &'static str {
+    match language
+        .split(['-', '_'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "es" => "Ahora mismo no hay conexión.",
+        "fr" => "Pas de connexion pour le moment.",
+        "de" => "Gerade keine Verbindung.",
+        "it" => "Nessuna connessione al momento.",
+        "pt" => "Sem conexão no momento.",
+        _ => "No connection right now.",
+    }
+}
+
+/// What to speak aloud when `ask_spoken` fails locally before a turn starts: only announce no
+/// connection when speech recognition already confirmed the phone is offline; otherwise keep the
+/// failure accurate and never falsely claim no connection.
+#[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
+pub(crate) fn ask_error_spoken_line(stt_offline: bool, language: &str) -> Option<&'static str> {
+    stt_offline.then(|| offline_spoken_reply(language))
+}
+
+/// Stream of agent reply sentences consumed by the locked-phone speaker.
+#[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
+pub(crate) trait SpokenSentenceFeed {
+    fn next_sentence(&mut self) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>>;
+}
+
+/// Forwards prepared sentences to `on_sentence`.
+///
+/// - When `offline_fallback` is `Some((first_wait, phrase))` (the turn is known to be offline),
+///   waits at most `first_wait` for the first non-empty sentence and emits `phrase` once if none
+///   arrives or the feed ends empty, so the person hears a short spoken result instead of silence.
+/// - When `offline_fallback` is `None` (online turn), waits for the turn to answer or settle as
+///   before without imposing a 30 s cutoff or falsely announcing no connection.
+#[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
+pub(crate) async fn collect_spoken_answer<F: SpokenSentenceFeed>(
+    feed: &mut F,
+    offline_fallback: Option<(Duration, &str)>,
+    max_chars: usize,
+    mut on_sentence: impl FnMut(String, &str),
+) -> (String, bool) {
+    let first = match offline_fallback {
+        Some((first_sentence_wait, _)) => {
+            let deadline = Instant::now() + first_sentence_wait;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break None;
+                }
+                match tokio::time::timeout(remaining, feed.next_sentence()).await {
+                    Ok(Some(sentence)) => {
+                        let spoken =
+                            crate::voice::spoken::prepare_spoken_text(&sentence, max_chars).text;
+                        if !spoken.is_empty() {
+                            break Some(spoken);
+                        }
+                    }
+                    Ok(None) | Err(_) => break None,
+                }
+            }
+        }
+        None => loop {
+            match feed.next_sentence().await {
+                Some(sentence) => {
+                    let spoken =
+                        crate::voice::spoken::prepare_spoken_text(&sentence, max_chars).text;
+                    if !spoken.is_empty() {
+                        break Some(spoken);
+                    }
+                }
+                None => break None,
+            }
+        },
+    };
+    let Some(first) = first else {
+        if let Some((_, phrase)) = offline_fallback {
+            let spoken = phrase.to_owned();
+            on_sentence(spoken.clone(), &spoken);
+            return (spoken, true);
+        }
+        return (String::new(), false);
+    };
+    let mut answer = first.clone();
+    on_sentence(first, &answer);
+    while let Some(sentence) = feed.next_sentence().await {
+        let spoken = crate::voice::spoken::prepare_spoken_text(&sentence, max_chars).text;
+        if spoken.is_empty() {
+            continue;
+        }
+        if answer.chars().count() < max_chars {
+            answer = format!("{answer} {spoken}").trim_start().to_owned();
+        }
+        on_sentence(spoken, &answer);
+    }
+    (answer, false)
 }
 
 #[cfg(test)]

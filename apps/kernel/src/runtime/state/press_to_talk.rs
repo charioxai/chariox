@@ -57,6 +57,7 @@ struct Reply {
     began: bool,
     ended: bool,
     ready: std::collections::VecDeque<String>,
+    offline_fallback: Option<&'static str>,
 }
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -109,7 +110,11 @@ impl Reply {
             Ok(PromptAnswer::Pending) => return,
             Ok(PromptAnswer::Answered(text)) => text,
             Ok(PromptAnswer::EndedWithoutAnswer { last_words }) => {
-                last_words.unwrap_or_else(|| "The agent stopped without an answer.".to_owned())
+                last_words.unwrap_or_else(|| {
+                    self.offline_fallback
+                        .unwrap_or("The agent stopped without an answer.")
+                        .to_owned()
+                })
             }
             Err(_) => "The answer could not be read.".to_owned(),
         };
@@ -280,13 +285,25 @@ impl KernelRuntimeState {
         // ordinary agent's starts with the question.
         self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
         let mut unlocked = std::pin::pin!(unlocked);
-        let heard = tokio::select! {
+        let (heard, stt_offline) = tokio::select! {
             () = &mut unlocked => return,
             heard = self.listen_on_lock_screen(&agent.name, voice) => heard,
         };
         let answer = async {
             if heard.state == LockTalkState::Heard {
-                self.answer_aloud(&owner, &agent, heard.words.clone()).await;
+                self.answer_aloud(&owner, &agent, heard.words.clone(), stt_offline)
+                    .await;
+            } else if heard.state == LockTalkState::Failed && stt_offline {
+                let lang = self.owned.voice.local_voice_language(&owner);
+                let fallback = crate::voice::press_to_talk::offline_spoken_reply(&lang);
+                self.speak_locked_line(
+                    &owner,
+                    &agent,
+                    &heard.words,
+                    LockTalkState::Failed,
+                    fallback,
+                )
+                .await;
             } else {
                 device.show_talk(Some(heard));
             }
@@ -327,7 +344,7 @@ impl KernelRuntimeState {
         &self,
         agent: &str,
         voice: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
-    ) -> LockTalk {
+    ) -> (LockTalk, bool) {
         use crate::voice::press_to_talk::{listen, record};
         let device = self.device_services();
         let named = |talk| LockTalk {
@@ -336,13 +353,13 @@ impl KernelRuntimeState {
         };
         let dictation = self.dictation_service();
         if !dictation.model_ready() {
-            return named(LockTalk::new(LockTalkState::NoSpeechModel));
+            return (named(LockTalk::new(LockTalkState::NoSpeechModel)), false);
         }
         let Some(Ok(recorder)) = device
             .sound_tool("pw-record")
             .map(|(recorder, runtime_dir)| record(&recorder, &runtime_dir))
         else {
-            return named(LockTalk::new(LockTalkState::NoMicrophone));
+            return (named(LockTalk::new(LockTalkState::NoMicrophone)), false);
         };
         let transcriber: Arc<dyn crate::calls::CallTranscriber> =
             Arc::new(crate::calls::LocalCallTranscriber::for_phone_call(
@@ -353,7 +370,8 @@ impl KernelRuntimeState {
         let locked = self.device_services_arc();
         self.load_speech(voice.clone(), move || locked.is_locked());
         let show = |talk| device.show_talk(Some(named(talk)));
-        named(listen(recorder, transcriber, voice, show).await)
+        let heard = named(listen(recorder, Arc::clone(&transcriber), voice, show).await);
+        (heard, transcriber.remote_network_failed())
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -383,9 +401,26 @@ impl KernelRuntimeState {
     }
 
     /// Gives the words to the agent as the person's own turn, shows the answer on the lock screen and says it, both
-    /// sentence by sentence while the agent writes.
+    /// sentence by sentence while the agent writes. When offline or the agent cannot answer in time, speaks a short
+    /// localized notice aloud via the phone's own voice so the person never gets silence.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn answer_aloud(&self, owner: &str, agent: &TalkAgent, words: String) {
+    async fn answer_aloud(&self, owner: &str, agent: &TalkAgent, words: String, stt_offline: bool) {
+        use crate::voice::press_to_talk::{
+            ask_error_spoken_line, collect_spoken_answer, offline_spoken_reply, SpokenSentenceFeed,
+            OFFLINE_FIRST_SENTENCE_WAIT,
+        };
+        struct ReplyFeed<'a> {
+            reply: &'a mut Reply,
+            state: &'a KernelRuntimeState,
+        }
+        impl SpokenSentenceFeed for ReplyFeed<'_> {
+            fn next_sentence(
+                &mut self,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>>
+            {
+                Box::pin(self.reply.next_sentence(self.state))
+            }
+        }
         let device = self.device_services();
         let show = |state, answer: &str| {
             // After the unlock the agent's own window shows it.
@@ -398,10 +433,12 @@ impl KernelRuntimeState {
                 }));
             }
         };
+        let lang = self.owned.voice.local_voice_language(owner);
+        let fallback = offline_spoken_reply(&lang);
         show(LockTalkState::Thinking, "");
         let asked = std::time::Instant::now();
         // Followed from before the prompt, so that nothing of a quick answer is missed.
-        let mut reply = self.follow_reply(agent);
+        let mut reply = self.follow_reply(agent, stt_offline.then_some(fallback));
         reply.prompt_id = match self.ask_spoken(owner, agent, &words).await {
             Ok(prompt_id) => prompt_id,
             Err(error) => {
@@ -410,30 +447,82 @@ impl KernelRuntimeState {
                     "the agent did not take what was said to the locked phone",
                     serde_json::json!({ "error": error.to_string() }),
                 );
-                return show(LockTalkState::Failed, "");
+                if let Some(spoken) = ask_error_spoken_line(stt_offline, &lang) {
+                    self.speak_locked_line(owner, agent, &words, LockTalkState::Failed, spoken)
+                        .await;
+                } else {
+                    show(LockTalkState::Failed, "");
+                }
+                return;
             }
+        };
+        let offline_fallback = stt_offline.then_some((OFFLINE_FIRST_SENTENCE_WAIT, fallback));
+        let initial_voice = if stt_offline {
+            AnswerVoice::local_only()
+        } else {
+            AnswerVoice::default()
         };
         let (sentences, to_say) = tokio::sync::mpsc::unbounded_channel();
         let write = async {
-            let mut answer = String::new();
-            while let Some(sentence) = reply.next_sentence(self).await {
-                let spoken = crate::voice::spoken::prepare_spoken_text(&sentence, SHOWN_CHARS).text;
-                if spoken.is_empty() {
-                    continue;
-                }
-                if answer.chars().count() < SHOWN_CHARS {
-                    answer = format!("{answer} {spoken}").trim_start().to_owned();
-                    show(LockTalkState::Answering, &answer);
-                }
-                // Nobody says it when there is no voice; it is on the screen all the same.
-                let _ = sentences.send(spoken);
-            }
+            let mut feed = ReplyFeed {
+                reply: &mut reply,
+                state: self,
+            };
+            let (answer, _) = collect_spoken_answer(
+                &mut feed,
+                offline_fallback,
+                SHOWN_CHARS,
+                |spoken, so_far| {
+                    show(LockTalkState::Answering, so_far);
+                    // Nobody says it when there is no voice; it is on the screen all the same.
+                    let _ = sentences.send(spoken);
+                },
+            )
+            .await;
             drop(sentences);
             answer
         };
-        let (answer, voice) = tokio::join!(write, self.say_sentences(owner, to_say, asked));
+        let (answer, voice) = tokio::join!(
+            write,
+            self.say_sentences(owner, to_say, asked, initial_voice)
+        );
         show(LockTalkState::Answered, &answer);
         self.tell_own_voice(owner, agent, &voice);
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn speak_locked_line(
+        &self,
+        owner: &str,
+        agent: &TalkAgent,
+        words: &str,
+        final_state: LockTalkState,
+        line: &str,
+    ) {
+        let device = self.device_services();
+        let show = |state| {
+            if device.is_locked() {
+                device.show_talk(Some(LockTalk {
+                    words: words.to_owned(),
+                    agent: agent.name.clone(),
+                    answer: line.to_owned(),
+                    ..LockTalk::new(state)
+                }));
+            }
+        };
+        show(LockTalkState::Answering);
+        let (sentences, to_say) = tokio::sync::mpsc::unbounded_channel();
+        let _ = sentences.send(line.to_owned());
+        drop(sentences);
+        let _ = self
+            .say_sentences(
+                owner,
+                to_say,
+                std::time::Instant::now(),
+                AnswerVoice::local_only(),
+            )
+            .await;
+        show(final_state);
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -505,9 +594,9 @@ impl KernelRuntimeState {
         owner: &str,
         mut sentences: tokio::sync::mpsc::UnboundedReceiver<String>,
         asked: std::time::Instant,
+        mut voice: AnswerVoice,
     ) -> AnswerVoice {
         let mut speaker = None;
-        let mut voice = AnswerVoice::default();
         while let Some(sentence) = sentences.recv().await {
             let text_ready = asked.elapsed();
             if let Err(error) = self
@@ -599,7 +688,7 @@ impl KernelRuntimeState {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    fn follow_reply(&self, agent: &TalkAgent) -> Reply {
+    fn follow_reply(&self, agent: &TalkAgent, offline_fallback: Option<&'static str>) -> Reply {
         Reply {
             session_id: agent.session_id.clone(),
             agent_id: agent.agent_id.clone(),
@@ -614,6 +703,7 @@ impl KernelRuntimeState {
             began: false,
             ended: false,
             ready: Default::default(),
+            offline_fallback,
         }
     }
 

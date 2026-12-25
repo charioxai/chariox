@@ -425,6 +425,17 @@ impl VoiceService {
         status
     }
 
+    /// Language code of the owner's active local speech voice (for example `"en"`, `"es"`).
+    #[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
+    pub(crate) fn local_voice_language(&self, owner: &str) -> String {
+        let inner = self.lock();
+        let local_voice_override = inner.settings.voice_for(owner, VoiceProvider::Local);
+        let language = inner.settings.languages.get(owner).cloned();
+        self.catalog
+            .resolve_voice(local_voice_override.as_deref(), language.as_deref())
+            .language
+    }
+
     fn status_without_vault(&self, owner: &str) -> VoiceStatus {
         let inner = self.lock();
         let service = inner.settings.service;

@@ -479,10 +479,12 @@ async fn row2432_implicit_openai_snapshots_provider_and_stays_consistent_with_vo
 
 #[tokio::test]
 async fn row2432_100_audio_frames_perform_zero_vault_reads() {
-    let (url, hits, server) =
-        spawn_http_stt(200, r#"{"text":"Zero vault reads."}"#, Duration::ZERO);
-    let (_temp, service, _local, vault) =
-        make_service("zero-vault-frames", url, Duration::from_secs(3), "local");
+    let (_temp, service, _local, vault) = make_service(
+        "zero-vault-frames",
+        "http://127.0.0.1:9".to_owned(),
+        Duration::from_secs(3),
+        "local",
+    );
     // Implicit config (service == Local, service_explicit == false): previously every
     // early_decode() / leaves_phone() call re-read and decrypted the Vault.
     let transcriber: Arc<dyn CallTranscriber> = Arc::new(LocalCallTranscriber::for_phone_call(
@@ -495,7 +497,7 @@ async fn row2432_100_audio_frames_perform_zero_vault_reads() {
         "expected exactly 1 Vault lookup at construction"
     );
 
-    // 1. Direct per-frame calls on the 20 ms audio loop perform 0 Vault reads.
+    // Direct per-frame calls on the 20 ms audio loop perform 0 Vault reads.
     for _ in 0..100 {
         let _ = transcriber.early_decode();
         let _ = transcriber.leaves_phone();
@@ -505,8 +507,31 @@ async fn row2432_100_audio_frames_perform_zero_vault_reads() {
         0,
         "100 audio frames must perform 0 Vault reads"
     );
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+}
 
-    // 2. Feeding 100 real voiced 20 ms PCM frames (2 s) through press_to_talk::listen reaches
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row2432_100_voiced_pcm_frames_through_press_to_talk_perform_zero_vault_reads() {
+    let (url, hits, server) =
+        spawn_http_stt(200, r#"{"text":"Zero vault reads."}"#, Duration::ZERO);
+    let (_temp, service, _local, vault) = make_service(
+        "zero-vault-frames-ptt",
+        url,
+        Duration::from_secs(3),
+        "local",
+    );
+    let transcriber: Arc<dyn CallTranscriber> = Arc::new(LocalCallTranscriber::for_phone_call(
+        service.clone(),
+        TEST_OWNER,
+    ));
+    let after_init = service.vault_lookup_count();
+    assert_eq!(
+        after_init, 1,
+        "expected exactly 1 Vault lookup at construction"
+    );
+
+    // Feeding 100 real voiced 20 ms PCM frames (2 s) through press_to_talk::listen reaches
     // the per-frame early_decode() check on every voiced frame with 0 Vault lookups.
     let mut pcm = voiced_pcm_16khz();
     pcm.extend_from_slice(&voiced_pcm_16khz());
@@ -698,4 +723,147 @@ async fn row2432_caller_multi_chunk_utterance_falls_back_after_total_budget() {
     );
     server.join().unwrap();
     crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+}
+
+#[test]
+fn row2432_phone_whisper_uses_single_pass_for_multilang_and_multi_span() {
+    // Construct a 7.8 s voiced clip with two clear 300 ms silence pauses (3 speech spans),
+    // matching the dp-en-readonly.wav shape that previously triggered 3 LID passes + 1 full decode
+    // (~53 s) on phone small cores.
+    let mut samples = Vec::new();
+    let voiced_chunk = |len_samples: usize| -> Vec<f32> {
+        (0..len_samples)
+            .map(|i| if (i / 16) % 2 == 0 { 0.25 } else { -0.25 })
+            .collect()
+    };
+    samples.extend(voiced_chunk(16_000 * 2 + 4_000)); // 2.25 s
+    samples.resize(samples.len() + 16_000 * 3 / 10, 0.0); // 300 ms pause
+    samples.extend(voiced_chunk(16_000 * 2 + 4_000)); // 2.25 s
+    samples.resize(samples.len() + 16_000 * 3 / 10, 0.0); // 300 ms pause
+    samples.extend(voiced_chunk(16_000 * 2 + 4_000)); // 2.25 s
+
+    let spans = audio::split_pause_segments(&samples);
+    assert!(
+        spans.len() >= 3,
+        "test fixture must split into >=3 pause-separated spans, got {}",
+        spans.len()
+    );
+
+    let bilingual = RecognitionLanguages::Only(vec!["en".into(), "es".into()]);
+    // Desktop (few_cores = false) keeps per-span multilang detection untouched.
+    assert!(matches!(
+        engine::whisper_pass_strategy(&samples, &bilingual, false),
+        engine::WhisperPassStrategy::MultilangSpans(ref s) if s.len() >= 3
+    ));
+    // Phone small cores (few_cores = true) MUST run one single Whisper pass (not 4 passes = 53 s).
+    assert_eq!(
+        engine::whisper_pass_strategy(&samples, &bilingual, true),
+        engine::WhisperPassStrategy::SinglePass(None)
+    );
+    assert_eq!(
+        engine::whisper_pass_strategy(&samples, &RecognitionLanguages::Auto, true),
+        engine::WhisperPassStrategy::SinglePass(None)
+    );
+    assert_eq!(
+        engine::whisper_pass_strategy(
+            &samples,
+            &RecognitionLanguages::Only(vec!["es".into()]),
+            true
+        ),
+        engine::WhisperPassStrategy::SinglePass(Some("es".into()))
+    );
+
+    // Even on a single continuous span with 2+ languages, phone avoids the extra most_likely pass.
+    let single_span = voiced_chunk(16_000 * 2);
+    assert_eq!(
+        engine::whisper_pass_strategy(&single_span, &bilingual, false),
+        engine::WhisperPassStrategy::DetectAmongCandidates
+    );
+    assert_eq!(
+        engine::whisper_pass_strategy(&single_span, &bilingual, true),
+        engine::WhisperPassStrategy::SinglePass(None)
+    );
+}
+
+#[tokio::test]
+async fn row2432_caller_records_remote_network_failure_only_on_network_fallback() {
+    let pcm = voiced_pcm_16khz();
+
+    // 1. Remote 200 OK -> remote_network_failed == false
+    let (url, hits, server) = spawn_http_stt(200, r#"{"text":"Online ok."}"#, Duration::ZERO);
+    let (_t1, s1, _l1, v1) = make_service("netflag-ok", url, Duration::from_secs(3), "local");
+    s1.handle_with_vault(
+        TEST_OWNER,
+        DictationCommand::SetService {
+            service: DictationProvider::Openai,
+        },
+        Some(v1.clone()),
+    )
+    .await
+    .unwrap();
+    let tr1 = LocalCallTranscriber::for_phone_call(s1, TEST_OWNER);
+    assert_eq!(tr1.transcribe_16khz_pcm(&pcm).await.unwrap(), "Online ok.");
+    assert!(!tr1.remote_network_failed());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    server.join().unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&v1.path).unwrap();
+
+    // 2. HTTP 429 quota -> falls back to local, but internet IS reachable so remote_network_failed == false
+    let (url, hits, server) = spawn_http_stt(
+        429,
+        r#"{"error":{"code":"insufficient_quota"}}"#,
+        Duration::ZERO,
+    );
+    let (_t2, s2, _l2, v2) =
+        make_service("netflag-quota", url, Duration::from_secs(3), "local quota");
+    s2.handle_with_vault(
+        TEST_OWNER,
+        DictationCommand::SetService {
+            service: DictationProvider::Openai,
+        },
+        Some(v2.clone()),
+    )
+    .await
+    .unwrap();
+    let tr2 = LocalCallTranscriber::for_phone_call(s2, TEST_OWNER);
+    assert_eq!(tr2.transcribe_16khz_pcm(&pcm).await.unwrap(), "local quota");
+    assert!(
+        !tr2.remote_network_failed(),
+        "HTTP 429 quota error must not mark the phone offline"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    server.join().unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&v2.path).unwrap();
+
+    // 3. Unreachable port (no net) -> falls back to local AND sets remote_network_failed == true
+    let closed_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (_t3, s3, _l3, v3) = make_service(
+        "netflag-offline",
+        format!("http://127.0.0.1:{closed_port}/transcribe"),
+        Duration::from_secs(3),
+        "local offline",
+    );
+    s3.handle_with_vault(
+        TEST_OWNER,
+        DictationCommand::SetService {
+            service: DictationProvider::Openai,
+        },
+        Some(v3.clone()),
+    )
+    .await
+    .unwrap();
+    let tr3 = LocalCallTranscriber::for_phone_call(s3, TEST_OWNER);
+    assert_eq!(
+        tr3.transcribe_16khz_pcm(&pcm).await.unwrap(),
+        "local offline"
+    );
+    assert!(
+        tr3.remote_network_failed(),
+        "network fallback must record remote_network_failed so locked press-to-talk speaks offline notice"
+    );
+    crate::secret::lock_chariox_encrypted_vault(&v3.path).unwrap();
 }

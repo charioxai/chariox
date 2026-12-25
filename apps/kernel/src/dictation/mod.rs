@@ -562,7 +562,11 @@ impl DictationService {
         provider: DictationProvider,
         pcm: &[u8],
         local_languages: languages::RecognitionLanguages,
+        network_fallback: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Transcription, DaemonError> {
+        if let Some(flag) = network_fallback {
+            flag.store(false, Ordering::SeqCst);
+        }
         if provider != DictationProvider::Local {
             let remote_languages = self.recognition_languages(owner);
             let pcm_owned = pcm.to_vec();
@@ -616,6 +620,11 @@ impl DictationService {
                     );
                 }
                 Ok(Err((false, error))) => {
+                    if let Some(flag) = network_fallback {
+                        if error_code_of(&error) == Some("dictation_network") {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                    }
                     crate::logging::warn_with_fields(
                         "dictation.caller",
                         "remote caller speech failed; falling back to local model",

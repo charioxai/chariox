@@ -13,6 +13,9 @@ const TOO_SLOW: &str = "voice_too_slow";
 #[derive(Default)]
 pub(crate) struct AnswerVoice {
     began: bool,
+    /// When true, skip cloud TTS immediately (the phone is already known to be offline) without
+    /// posting a cloud-voice failure notice to the Room.
+    local_only: bool,
     /// Why the chosen service does not speak.
     failed: Option<String>,
     /// Why the phone's own voice does not speak either.
@@ -20,6 +23,14 @@ pub(crate) struct AnswerVoice {
 }
 
 impl AnswerVoice {
+    #[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
+    pub(crate) fn local_only() -> Self {
+        Self {
+            local_only: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) async fn say(
         &mut self,
         service: &Arc<VoiceService>,
@@ -28,7 +39,7 @@ impl AnswerVoice {
         vault: UserCredentialVaultConfig,
     ) -> Result<UtteranceReady, DaemonError> {
         let chosen = service.selected_service();
-        if chosen != VoiceProvider::Local && self.failed.is_none() {
+        if !self.local_only && chosen != VoiceProvider::Local && self.failed.is_none() {
             let wait = if self.began { LATER_SOUND } else { FIRST_SOUND };
             let said = chosen_voice(service, owner, sentence, vault, chosen, wait).await;
             match said {

@@ -60,6 +60,12 @@ pub trait CallTranscriber: Send + Sync {
         false
     }
 
+    /// True when the last remote speech attempt failed due to network reachability/timeout
+    /// (`dictation_network`) and fell back to the on-device model.
+    fn remote_network_failed(&self) -> bool {
+        false
+    }
+
     fn transcribe_16khz_pcm<'a>(&'a self, pcm_16khz_s16le: &'a [u8]) -> CallFuture<'a, String>;
 }
 
@@ -71,6 +77,7 @@ pub struct LocalCallTranscriber {
     owner: String,
     provider: DictationProvider,
     languages: RecognitionLanguages,
+    remote_network_failed: AtomicBool,
 }
 
 impl LocalCallTranscriber {
@@ -91,6 +98,7 @@ impl LocalCallTranscriber {
             provider,
             languages,
             service,
+            remote_network_failed: AtomicBool::new(false),
         }
     }
 
@@ -119,6 +127,10 @@ impl CallTranscriber for LocalCallTranscriber {
         self.provider != DictationProvider::Local
     }
 
+    fn remote_network_failed(&self) -> bool {
+        self.remote_network_failed.load(Ordering::SeqCst)
+    }
+
     fn transcribe_16khz_pcm<'a>(&'a self, pcm: &'a [u8]) -> CallFuture<'a, String> {
         Box::pin(async move {
             if pcm.len() < 2 {
@@ -132,6 +144,7 @@ impl CallTranscriber for LocalCallTranscriber {
                     self.provider,
                     pcm,
                     self.languages.clone(),
+                    Some(&self.remote_network_failed),
                 )
                 .await?;
             Ok(heard.text)
