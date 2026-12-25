@@ -1802,7 +1802,7 @@ export class KernelBrowserHost {
       if (this.displays.get(stream.subscription_id) !== stream) return;
       // A renewed lease moves `expires` without a credit that would arm this timer again.
       if (stream.expires > Date.now()) return this.armDisplayExpiry(stream);
-      void this.removeDisplay(stream).catch(()=>{});
+      void this.removeDisplay(stream).then(() => { this.releaseViewerBackgroundHold(stream.tab_id); this.noteTabUnwatched(stream.tab_id); }, () => {});
     }, Math.max(1, stream.expires - Date.now()));
     stream.timer.unref?.();
   }
@@ -1972,7 +1972,7 @@ export class KernelBrowserHost {
     for (const stream of this.mirror.streams.values()) if (this.isMirrorStreamWatching(stream, tabId)) return true;
     if (this.audio.hasTab(tabId)) return true;
     const now = Date.now();
-    for (const stream of this.displays.values()) if (stream.tab_id === tabId && !stream.parked && stream.expires > now) return true;
+    for (const stream of this.displays.values()) if (stream.tab_id === tabId && !stream.parked && !stream.suspended && stream.expires > now) return true;
     return false;
   }
   releaseViewerBackgroundHold(tabId, now = Date.now()) {
@@ -2046,12 +2046,12 @@ export class KernelBrowserHost {
   // A viewer stream that is not parked watches the owned window. The recording of an App's sound is no viewer.
   watched() {
     for (const stream of this.mirror.streams.values()) if (this.isMirrorStreamWatching(stream)) return true;
-    return this.audio.size > (this.soundListener.on ? 1 : 0) || [...this.displays.values()].some(stream => !stream.parked);
+    return this.audio.size > (this.soundListener.on ? 1 : 0) || [...this.displays.values()].some(stream => !stream.parked && !stream.suspended);
   }
   isTabActiveOrProtected(tab, now = Date.now()) {
     if (!tab) return true;
     if (this.isTabWatched(tab.tab_id)) return true;
-    if ([...this.displays.values()].some(stream => !stream.parked && stream.source_kind === 'desktop')) return true;
+    if ([...this.displays.values()].some(stream => !stream.parked && !stream.suspended && stream.source_kind === 'desktop')) return true;
     if (this.agentBusy.has(tab.tab_id)) return true;
     if (this.backgroundHolds.has(tab.target_id)) return true;
     if ([...this.cardAnchors.values()].some(anchor => anchor.tab_id === tab.tab_id)) return true;
