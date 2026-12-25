@@ -458,6 +458,13 @@ impl CommandRouter {
         self.runtime_state.runtime_catalog_listing(auth_token)
     }
 
+    pub(crate) fn runtime_catalog_signature(
+        &self,
+        auth_token: &str,
+    ) -> Vec<(String, String, serde_json::Value)> {
+        self.runtime_state.runtime_catalog_signature(auth_token)
+    }
+
     pub(crate) fn runtime_catalog_listing_with_granted(
         &self,
         auth_token: &str,

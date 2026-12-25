@@ -308,7 +308,7 @@ impl KernelRuntimeState {
             })
     }
 
-    fn runtime_tool_catalog_without_apps_for_auth_token(
+    pub(super) fn runtime_tool_catalog_without_apps_for_auth_token(
         &self,
         auth_token: &str,
     ) -> (

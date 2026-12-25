@@ -505,6 +505,21 @@ pub(crate) fn provider_runtime_catalog_requires_reload(provider: &str) -> bool {
     provider != "dev-stub"
 }
 
+/// Whether this provider run exposes `chariox.tools.find` so newly granted App
+/// tools can be loaded and called immediately in the same turn without an idle
+/// provider reload. Matches `LeanListing::for_run`.
+pub(crate) fn provider_run_supports_on_demand_tool_find(
+    run: &RuntimeProviderRun,
+    agents: &crate::config::UserAgentsConfig,
+) -> bool {
+    if provider_descriptor(run.adapter_key()).is_none() {
+        return false;
+    }
+    !(!run.is_assistant()
+        && !run.is_sub_agent()
+        && agents.room_agent_tool_loading_mode() == crate::config::ToolLoadingMode::Upfront)
+}
+
 pub(crate) fn provider_run_reuses_run_for_mcp_continuation_reload(
     run: &RuntimeProviderRun,
 ) -> bool {

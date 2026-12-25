@@ -2140,3 +2140,481 @@ async fn row_1584_granted_extension_tools_appear_in_lean_listing_without_growing
         "unrelated built-in on-demand tools must remain hidden: {after_names:?}"
     );
 }
+
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+mod row2468_immediate_app_tools {
+    use super::*;
+
+    fn parse_tool_result(raw: &str) -> Value {
+        let json_line = raw
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .last()
+            .unwrap_or(raw);
+        serde_json::from_str(json_line)
+            .unwrap_or_else(|err| panic!("invalid MCP response ({err}): {raw}"))
+    }
+
+    fn app_router_in_turn(
+        provider: &str,
+        model: &str,
+        token: &str,
+        assistant: bool,
+        permission: crate::provider::AgentPermissionLevel,
+    ) -> (
+        crate::test_support::TestTempDir,
+        Arc<CommandRouter>,
+        String,
+        String,
+    ) {
+        let dir = crate::test_support::TestTempDir::new("row2468-app-tools");
+        let mut config = DaemonConfig::for_tests();
+        config.user_config_path = dir.path().join("config.toml");
+        config.room_agent_tools = true;
+        let mut app = DaemonApp::bootstrap(config).expect("daemon should boot");
+        let store = app.durable_state_store();
+        crate::durable_state::app_state::fixture_tool_catalog(&store);
+        crate::durable_state::app_state::fixture_stage_tool_release(&store);
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(
+                CreateSessionRequest::new(
+                    dir.path().to_string_lossy(),
+                    dir.path().to_string_lossy(),
+                )
+                .with_owner_user_id("alice")
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    provider: provider.to_owned(),
+                    execution_mode: Some(crate::provider::AgentExecutionMode::Build),
+                    permission_level: Some(permission),
+                    ..Default::default()
+                }),
+            )
+            .expect("session should be created");
+        let mut request = crate::provider::LaunchProviderRequest::new(
+            session.id(),
+            provider,
+            provider,
+            "default",
+            model,
+        )
+        .with_agent_id(agent.id())
+        .with_owner_user_id("alice")
+        .with_client_interface(crate::provider::ProviderClientInterface::Chariox)
+        .with_execution_mode(crate::provider::AgentExecutionMode::Build)
+        .with_permission_level(permission)
+        .with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+            "http://127.0.0.1:1/mcp",
+            token,
+        ));
+        if assistant {
+            request = request.with_assistant();
+        }
+        insert_run_for_request(&mut app, &format!("run-{token}"), &request);
+        let source = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "row2468-owner",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .expect("attach should succeed");
+        app.prompt_owner_submit_prepared_prompt(
+            session.id(),
+            crate::session::PromptQueueItem::new(
+                format!("prompt-{token}"),
+                source.id(),
+                agent.id(),
+                "use the installed app",
+                crate::session::PromptStatus::Queued,
+            ),
+            false,
+        )
+        .expect("prompt should queue");
+        let session_id = session.id().to_owned();
+        let agent_id = agent.id().to_owned();
+        let router = Arc::new(CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(app)),
+            8,
+        ));
+        (dir, router, session_id, agent_id)
+    }
+
+    #[tokio::test]
+    async fn row2468_assistant_first_app_bind_is_immediate_without_reload_in_upfront_and_on_demand()
+    {
+        for (provider, model, wire_underscores) in [
+            ("claude", "sonnet", false),
+            ("codex", "gpt-5.4", false),
+            ("opencode", OPENCODE, false),
+            ("antigravity", ANTIGRAVITY, true),
+        ] {
+            for mode in ["upfront", "on_demand"] {
+                let token = format!("row2468-{provider}-{mode}");
+                let (_dir, router, _session_id, agent_id) = app_router_in_turn(
+                    provider,
+                    model,
+                    &token,
+                    true,
+                    crate::provider::AgentPermissionLevel::Required,
+                );
+                set_user_config(&router, "agents.assistant_tool_loading", mode)
+                    .await
+                    .expect("assistant_tool_loading should update");
+
+                let encode = |name: &str| {
+                    if wire_underscores {
+                        name.replace('.', "_")
+                    } else {
+                        name.to_owned()
+                    }
+                };
+                let find_name = encode("chariox.tools.find");
+                let monitor = super::super::super::catalog::CatalogMonitor::new();
+                assert_eq!(monitor.refresh(&router), 0, "baseline refresh");
+
+                // 1. list_extensions reports effective_when_requested = "now".
+                let list_raw = if mode == "on_demand" {
+                    call_text(
+                        &router,
+                        &token,
+                        &find_name,
+                        serde_json::json!({
+                            "call": {
+                                "name": encode("chariox.list_extensions"),
+                                "arguments": {"kind": "app"}
+                            }
+                        }),
+                    )
+                    .await
+                } else {
+                    call_text(
+                        &router,
+                        &token,
+                        &encode("chariox.list_extensions"),
+                        serde_json::json!({"kind": "app"}),
+                    )
+                    .await
+                };
+                let list_payload =
+                    parse_tool_result(&list_raw)["result"]["structuredContent"].clone();
+                let app_entry = list_payload["extensions"]["apps"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{provider}/{mode} missing apps array in {list_raw}"))
+                    .iter()
+                    .find(|item| item["name"] == "installed")
+                    .expect("installed app should be listed");
+                assert_eq!(
+                    app_entry["effective_when_requested"], "now",
+                    "{provider}/{mode} list_extensions must advertise immediate App availability: {app_entry}"
+                );
+
+                // 2. First-time request_extension(kind: "app") binds with NO reload/restart.
+                let req_raw = if mode == "on_demand" {
+                    call_text(
+                        &router,
+                        &token,
+                        &find_name,
+                        serde_json::json!({
+                            "call": {
+                                "name": encode("chariox.request_extension"),
+                                "arguments": {"kind": "app", "name": "installed"}
+                            }
+                        }),
+                    )
+                    .await
+                } else {
+                    call_text(
+                        &router,
+                        &token,
+                        &encode("chariox.request_extension"),
+                        serde_json::json!({"kind": "app", "name": "installed"}),
+                    )
+                    .await
+                };
+                let req_payload =
+                    parse_tool_result(&req_raw)["result"]["structuredContent"].clone();
+                assert_eq!(
+                    req_payload["granted"], true,
+                    "{provider}/{mode}: {req_payload}"
+                );
+                assert_eq!(
+                    req_payload["effective"], "now",
+                    "{provider}/{mode} must take effect immediately without reload: {req_payload}"
+                );
+                assert_eq!(
+                    req_payload["requires_provider_restart"], false,
+                    "{provider}/{mode} must not request a provider restart: {req_payload}"
+                );
+                assert_eq!(
+                    req_payload["tools_available"], true,
+                    "{provider}/{mode} must report tools_available=true: {req_payload}"
+                );
+                let tool_names: Vec<&str> = req_payload["tools"]
+                    .as_array()
+                    .expect("newly granted App tools must be returned")
+                    .iter()
+                    .filter_map(|tool| tool["name"].as_str())
+                    .collect();
+                let echo_tool = tool_names
+                    .iter()
+                    .copied()
+                    .find(|name| name.starts_with("app_echo_"))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{provider}/{mode} must surface the App's own tool immediately: {tool_names:?}"
+                        )
+                    })
+                    .to_owned();
+                assert!(
+                    tool_names.contains(&"chariox.app_view_catalog"),
+                    "{provider}/{mode} must surface app_view tools immediately: {tool_names:?}"
+                );
+                let call_hint = req_payload["call_in_this_turn"]
+                    .as_str()
+                    .expect("call_in_this_turn guidance");
+                assert!(
+                    call_hint.contains(&find_name),
+                    "{provider}/{mode} call_in_this_turn must name {find_name}: {call_hint}"
+                );
+                assert!(
+                    !router
+                        .runtime_state()
+                        .has_pending_mcp_continuation_for_test(&agent_id),
+                    "{provider}/{mode} must NOT arm a second-turn reload continuation"
+                );
+
+                // 3. Same-turn execution of newly unlocked view tool via chariox.tools.find(call).
+                let view_raw = call_text(
+                    &router,
+                    &token,
+                    &find_name,
+                    serde_json::json!({
+                        "call": {
+                            "name": encode("chariox.app_view_catalog"),
+                            "arguments": {}
+                        }
+                    }),
+                )
+                .await;
+                let view_msg = parse_tool_result(&view_raw);
+                assert_ne!(
+                    view_msg["result"]["isError"], true,
+                    "{provider}/{mode} same-turn app_view_catalog via tools.find must succeed: {view_msg}"
+                );
+                assert!(
+                    view_msg["result"]["structuredContent"]["views"].is_array(),
+                    "{provider}/{mode} app_view_catalog must return views array: {view_msg}"
+                );
+
+                // 4. Same-turn discovery of the App's own tool and direct listing in tools/list.
+                let encoded_echo = encode(&echo_tool);
+                let found_raw = call_text(
+                    &router,
+                    &token,
+                    &find_name,
+                    serde_json::json!({"names": [&encoded_echo]}),
+                )
+                .await;
+                let found_payload =
+                    parse_tool_result(&found_raw)["result"]["structuredContent"].clone();
+                let loaded_names: Vec<&str> = found_payload["loaded"]
+                    .as_array()
+                    .expect("loaded array")
+                    .iter()
+                    .filter_map(|item| item["name"].as_str())
+                    .collect();
+                assert!(
+                    loaded_names.contains(&encoded_echo.as_str()),
+                    "{provider}/{mode} tools.find must discover newly granted App tool: {loaded_names:?}"
+                );
+                let (_, listed_after) = listing(&router, &token).await;
+                assert!(
+                    listed_names(&listed_after).contains(&encoded_echo),
+                    "{provider}/{mode} tools/list must include newly granted App tool"
+                );
+
+                // 5. Runs with chariox.tools.find must not arm an unnecessary idle reload for App tools.
+                let armed = monitor.refresh(&router);
+                assert_eq!(
+                    armed, 0,
+                    "{provider}/{mode} must not arm an idle reload for newly bound App tools"
+                );
+                assert!(
+                    !router
+                        .runtime_state()
+                        .has_pending_provider_reload_for_test(&agent_id),
+                    "{provider}/{mode} pending_provider_reloads must stay empty"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn row2468_upfront_room_agent_without_tools_find_keeps_app_reload_fallback() {
+        let token = "row2468-upfront-room-agent";
+        let (_dir, router, _session_id, agent_id) = app_router_in_turn(
+            "claude",
+            "sonnet",
+            token,
+            false,
+            crate::provider::AgentPermissionLevel::Yolo,
+        );
+        set_user_config(&router, "agents.room_agent_tool_loading", "upfront")
+            .await
+            .expect("room_agent_tool_loading=upfront should succeed");
+
+        let list_raw = call_text(
+            &router,
+            token,
+            "chariox.list_extensions",
+            serde_json::json!({"kind": "app"}),
+        )
+        .await;
+        let list_payload = parse_tool_result(&list_raw)["result"]["structuredContent"].clone();
+        let app_entry = list_payload["extensions"]["apps"]
+            .as_array()
+            .unwrap_or_else(|| panic!("upfront room agent missing apps array in {list_raw}"))
+            .iter()
+            .find(|item| item["name"] == "installed")
+            .expect("installed app");
+        assert_eq!(
+            app_entry["effective_when_requested"],
+            "after_provider_reload"
+        );
+
+        let req_raw = call_text(
+            &router,
+            token,
+            "chariox.request_extension",
+            serde_json::json!({"kind": "app", "name": "installed"}),
+        )
+        .await;
+        let req_payload = parse_tool_result(&req_raw)["result"]["structuredContent"].clone();
+        assert_eq!(req_payload["granted"], true);
+        assert_eq!(req_payload["effective"], "after_provider_reload");
+        assert_eq!(req_payload["requires_provider_restart"], true);
+        assert_eq!(req_payload["tools_available"], false);
+        assert!(
+            router
+                .runtime_state()
+                .has_pending_mcp_continuation_for_test(&agent_id),
+            "upfront Room agent without chariox.tools.find must keep the reload fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn row2468_app_rights_unchanged_revoke_immediately_blocks_same_turn_tools() {
+        let token = "row2468-rights-check";
+        let (_dir, router, _session_id, agent_id) = app_router_in_turn(
+            "claude",
+            "sonnet",
+            token,
+            true,
+            crate::provider::AgentPermissionLevel::Required,
+        );
+        let req_raw = call_text(
+            &router,
+            token,
+            "chariox.request_extension",
+            serde_json::json!({"kind": "app", "name": "installed"}),
+        )
+        .await;
+        let req_payload = parse_tool_result(&req_raw)["result"]["structuredContent"].clone();
+        assert_eq!(req_payload["effective"], "now");
+        let tool_names: Vec<&str> = req_payload["tools"]
+            .as_array()
+            .expect("newly granted App tools must be returned")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        let echo_tool = tool_names
+            .iter()
+            .copied()
+            .find(|name| name.starts_with("app_echo_"))
+            .unwrap_or_else(|| panic!("must surface app_echo tool before revoke: {tool_names:?}"))
+            .to_owned();
+        assert!(
+            tool_names.contains(&"chariox.app_view_catalog"),
+            "must surface app_view_catalog before revoke: {tool_names:?}"
+        );
+
+        // Before revoke, both the App's own tool and app_view_catalog are reachable via tools.find.
+        let found_before = call_text(
+            &router,
+            token,
+            "chariox.tools.find",
+            serde_json::json!({"names": [&echo_tool]}),
+        )
+        .await;
+        let found_before_msg = parse_tool_result(&found_before);
+        let loaded_before: Vec<&str> = found_before_msg["result"]["structuredContent"]["loaded"]
+            .as_array()
+            .expect("loaded before revoke")
+            .iter()
+            .filter_map(|item| item["name"].as_str())
+            .collect();
+        assert!(
+            loaded_before.contains(&echo_tool.as_str()),
+            "echo tool must be discoverable before revoke: {loaded_before:?}"
+        );
+        let view_before = call_text(
+            &router,
+            token,
+            "chariox.tools.find",
+            serde_json::json!({"call": {"name": "chariox.app_view_catalog", "arguments": {}}}),
+        )
+        .await;
+        let view_before_msg = parse_tool_result(&view_before);
+        assert!(
+            view_before_msg["result"]["structuredContent"]["views"].is_array(),
+            "app_view_catalog must succeed before revoke: {view_before_msg}"
+        );
+
+        // Revoking the App must immediately remove both its own tool and app_view access.
+        router
+            .runtime_state()
+            .revoke_agent_extension(
+                &agent_id,
+                crate::extension::ExtensionKind::App,
+                "installed",
+                "alice",
+            )
+            .await
+            .expect("revoke should succeed");
+
+        let call_after_revoke = call_text(
+            &router,
+            token,
+            "chariox.tools.find",
+            serde_json::json!({
+                "call": {
+                    "name": echo_tool,
+                    "arguments": {"text": "blocked"}
+                }
+            }),
+        )
+        .await;
+        let msg = parse_tool_result(&call_after_revoke);
+        assert!(
+            msg.get("error").is_some(),
+            "revoked App tool must be rejected by tools.find immediately: {msg}"
+        );
+
+        let view_after_revoke = call_text(
+            &router,
+            token,
+            "chariox.tools.find",
+            serde_json::json!({
+                "call": {
+                    "name": "chariox.app_view_catalog",
+                    "arguments": {}
+                }
+            }),
+        )
+        .await;
+        let view_msg = parse_tool_result(&view_after_revoke);
+        assert!(
+            view_msg.get("error").is_some(),
+            "revoked app_view_catalog must be rejected by tools.find immediately: {view_msg}"
+        );
+    }
+}
