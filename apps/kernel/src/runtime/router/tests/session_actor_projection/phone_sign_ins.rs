@@ -2,10 +2,12 @@
 //! in the Inbox. Against a stand-in Cloud that keeps what this machine asks it.
 use super::*;
 use crate::local::{
-    DeviceCommand, DevicePin, DeviceRequest, DeviceResult, GetPersonInboxRequest,
-    InboxCardActionRun, InboxCardChange, ListInboxCardsRequest, LockCommand, PersonInboxCardBody,
-    SetInboxCardStateRequest, SignInsCommand, SignInsPermission, SignInsResult,
+    DeviceCommand, DeviceRequest, DeviceResult, GetPersonInboxRequest, InboxCardActionRun,
+    InboxCardChange, ListInboxCardsRequest, PersonInboxCardBody, SetInboxCardStateRequest,
+    SignInsCommand, SignInsResult,
 };
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+use crate::local::{DevicePin, LockCommand, SignInsPermission};
 use std::io::{Read, Write};
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
@@ -643,10 +645,12 @@ async fn a_card_dismissed_here_leaves_the_other_machines_and_does_not_come_back(
     assert!(machine.cards().await.is_empty());
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 const PIN: &str = "2580";
 
 impl Machine {
     /// This machine is a phone with a PIN; the Cloud has been asked nothing yet.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     async fn phone(open: &[(&'static str, &'static str)]) -> Self {
         let phone = Self::linked(open);
         phone.has_a_screen();
@@ -659,6 +663,7 @@ impl Machine {
         phone
     }
 
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn has_a_screen(&self) {
         let state = &self.router.runtime_state;
         state.device_services().set_own_screen_for_test();
@@ -699,6 +704,7 @@ fn refusal_code<T: std::fmt::Debug>(answer: Result<T, DaemonError>) -> String {
     }
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 fn approve(pin: &str) -> SignInsCommand {
     SignInsCommand::Approve {
         code: "KTRW-4H7M".into(),
@@ -706,6 +712,7 @@ fn approve(pin: &str) -> SignInsCommand {
     }
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_person_at_the_phone_signs_a_device_in_with_the_pin() {
     let phone = Machine::phone(&[]).await;
@@ -764,6 +771,7 @@ async fn the_person_at_the_phone_signs_a_device_in_with_the_pin() {
     assert!(devices.is_empty());
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_but_the_person_at_the_unlocked_phone_may_ask() {
     let phone = Machine::phone(&[("signed_in", "s1")]).await;
@@ -809,6 +817,7 @@ async fn a_machine_without_a_screen_is_no_phone_even_at_its_own_terminal() {
     assert_eq!(server.asked(""), 0, "our Cloud was asked nothing");
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_permission_needs_the_pin_on_the_phone() {
     let without_pin = Machine::linked(&[]);
@@ -842,6 +851,7 @@ async fn the_permission_needs_the_pin_on_the_phone() {
     assert!(!phone.cloud.lock().unwrap().allowed);
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn the_phone_says_what_happened_when_it_did_not_work() {
     let phone = Machine::phone(&[]).await;
@@ -885,6 +895,7 @@ async fn the_phone_says_what_happened_when_it_did_not_work() {
     assert_eq!(refusal_code(answer), "sign_ins_offline");
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test(flavor = "multi_thread")]
 async fn only_a_machine_with_its_own_screen_says_that_it_signs_in_devices() {
     let machine = Machine::linked(&[]);
