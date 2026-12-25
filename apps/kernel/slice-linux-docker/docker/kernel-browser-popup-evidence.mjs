@@ -76,6 +76,8 @@ export class BrowserPopupEvidence {
   }
   async capture(browser, tab, actionId, operation) {
     if(typeof actionId!=='string'||!actionId)return operation(()=>{});
+    const sessionId=browser.sessionsByTarget?.get?.(tab.target_id);
+    if(sessionId&&browser.leavingPage?.(tab.target_id,browser.connection,sessionId)&&!this.sources.get(tab.target_id)?.sessions?.has(sessionId))return operation(()=>{});
     const source=await this.source(browser,tab);
     let active=0;
     try{return await operation(()=>{

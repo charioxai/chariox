@@ -93,13 +93,14 @@ export function scheduleHostRequest(request, browser, viewport = hostViewport(),
     ? {kind:'bridge'} : {kind:'barrier'};
 }
 const TAB_LIMIT = 128;
-// Row 1768: how long one question to a page may stay open before the page counts as being left.
+// Rows 1667 & 1768: how long a human address-bar navigation waits on Page.navigate before answering still_loading
+// so clicks and typing on the current page (or other tabs) are never blocked behind a slow server.
+const HUMAN_NAVIGATE_TIMEOUT_MS = 250;
+// Row 1835: how long one question to a leaving page may stay open before non-Input.* actions (scroll_to, set, selection) park.
 const LEAVING_PROBE_MS = 250;
-const HELD_KINDS = new Set(['text', 'key', 'selection', 'click', 'focus', 'blur']); // what MirrorTypingHold keeps and repeats
-const heldByViewer = command => command.input?.kind === 'mirror' && HELD_KINDS.has(command.input.action?.kind);
-const passingBy = command => command.input?.kind === 'mirror' && ['move', 'leave'].includes(command.input.action?.kind);
-// The one refusal every viewer reads as "not carried out, bring it again": the copy it was aimed at is about to be replaced.
-const leavingRefusal = () => new Error('MP-11: stale mirror protection policy or subscription');
+// Rows 1667 & 1768: Chrome still executes Input.* live on the shown document while a slow next page waits for headers.
+const LIVE_LEAVING_KINDS = new Set(['click', 'focus', 'blur', 'key', 'text', 'scroll', 'move', 'leave']);
+const liveWhileLeaving = command => command.input?.kind === 'mirror' && LIVE_LEAVING_KINDS.has(command.input.action?.kind);
 // A Tab the person types or clicks in is theirs until they have been idle this long (an agent's input to it waits).
 export const PERSON_IDLE_MS = 2000;
 // B3: a viewer's hover move or leave (no button) is the person's pointer, not the person acting in the Tab.
@@ -195,7 +196,7 @@ export class KernelBrowserHost {
     this.visitedLinks = new VisitedLinks();
     this.stalls = stallWatch(this.timing);
     this.leavingProbes = new WeakMap();
-    this.busyInputs = new BusyInputQueue(this.requestNow.bind(this), command => this.parkedState(command.observed_by ?? "adapter"), { lane: command => this.inputLane(command), away: command => Boolean(this.leavingFrame(command)), refusal: command => this.leavingFrame(command) && heldByViewer(command) ? leavingRefusal() : null, sameDocument: command => command.generation === this.generation && typeof command.document_id === 'string' && this.tabs.get(command.tab_id)?.document_id === command.document_id, event: (name, cause) => this.timing(cause ? hostErrorLabel(cause).replace('host_error', `busy_${name} by`) : `busy_${name}`, timestamp()) });
+    this.busyInputs = new BusyInputQueue(this.requestNow.bind(this), command => this.parkedState(command.observed_by ?? "adapter"), { lane: command => this.inputLane(command), away: command => Boolean(this.leavingFrame(command)), sameDocument: command => command.generation === this.generation && typeof command.document_id === 'string' && this.tabs.get(command.tab_id)?.document_id === command.document_id, event: (name, cause) => this.timing(cause ? hostErrorLabel(cause).replace('host_error', `busy_${name} by`) : `busy_${name}`, timestamp()) });
     this.retiredEpochs = new Map();
     this.chromium = chromium;
     // MP-08/MP-10/MP-11 (§2b): the native Chrome window binding and its input arbiter.
@@ -490,6 +491,7 @@ export class KernelBrowserHost {
     this.browser.pageTiming = this.timing;
     this.browser.onPermissionChanged = () => this.stateSignal.notify();
     this.browser.onPasswordSaveChanged = () => this.stateSignal.notify();
+    this.browser.onFrameStoppedLoading = () => this.busyInputs.wake();
     this.browser.visitedLinks = this.visitedLinks;
     connection.presentationFence?.bindOwner?.(this.browser, this.timing);
     this.browser.protectedValues = new Set(this.protection.values);
@@ -1910,12 +1912,10 @@ export class KernelBrowserHost {
     const acting = !person && typeof command.tab_id === 'string' && ['input', 'navigate', 'snapshot', 'screenshot', 'save', 'wait', 'resize'].includes(command.op) ? command.tab_id : null;
     if (acting) this.noteAgentBusy(acting, 1);
     try {
-      // Refused at once, so nothing else waits behind it: its viewer keeps it in order and repeats it, to the next page or to this one.
-      if (command.op === 'input' && person && await this.leaving(command)) {
+      // Rows 1667 & 1768: clicks, keys, typing, focus and wheel go live to the still-shown document via Input.*.
+      // Row 1835: scroll_to, set and selection need Runtime.evaluate, so they wait in busyInputs until the page answers or moves.
+      if (command.op === 'input' && person && !liveWhileLeaving(command) && await this.leaving(command)) {
         this.timing('busy_input_page_leaving', timestamp());
-        if (heldByViewer(command)) throw leavingRefusal();
-        if (passingBy(command)) return this.parkedState(command.observed_by ?? "adapter"); // a pointer passing over a page that goes away moves nothing
-        // Row 1835: a scroll or a form choice waits here from the start, not after a fence of 5 s: carried out if this page stays.
         return this.busyInputs.hold(command.observed_by ?? "adapter", command, options);
       }
       return await (command.op === "input" && person
@@ -2675,7 +2675,7 @@ export class KernelBrowserHost {
       const requestedUrl = navigationUrl(command.url);
       // Reloading a held-back tab from the client toolbar sends navigate(about:blank); resume its saved URL instead.
       const targetUrl = requestedUrl === "about:blank" ? (this.quarantinedRestoreUrls.get(tab.tab_id) ?? requestedUrl) : requestedUrl;
-      const navigated = await this.browser.navigate({ ...binding, url: targetUrl, anyDocument, reportLoadError: Boolean(agentRequest) }, { signal })
+      const navigated = await this.browser.navigate({ ...binding, url: targetUrl, anyDocument, reportLoadError: Boolean(agentRequest), ...(!agentRequest ? { timeout_ms: HUMAN_NAVIGATE_TIMEOUT_MS } : {}) }, { signal })
         .catch(error => { if (!navigationStillLoading(error)) throw error; return { still_loading: true }; });
       const loadError = agentRequest ? (navigated?.load_error ?? null) : null;
       const withLoadError = (observed) => (loadError ? { ...observed, load_failed: true, navigation_error: loadError } : observed);
