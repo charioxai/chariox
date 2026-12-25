@@ -37,6 +37,8 @@ function isCompactPhoneViewport(): boolean {
 const minimumStreamingPcmBytes = 16_000 * 2 * 0.3
 /** If status() has been stalled this long when the person taps Stop, tell them the machine could not be reached instead of silently vanishing (row 1430). */
 const stalledStatusStopMs = 1_000
+/** Remembers whether a kernel uses local vs remote speech so desktop taps can pick batch/live immediately without waiting on status() (row 2449). */
+const knownServiceByKernel = new Map<NonNullable<StreamingDictationOptions["kernelId"]>, "local" | "remote">()
 
 function failureFrom(error: unknown): DictationFailure {
   if (deviceLockRefusal(error).code === "device_locked") return "aborted"
@@ -78,6 +80,7 @@ export function createDictationCapture(params: {
   readonly options: StreamingDictationOptions
   readonly port?: DictationPort | undefined
   readonly handoff?: BargeInHandoff
+  readonly onListening?: () => void
   readonly onPartial: (text: string) => void
   readonly onLevel?: (level: number) => void
   readonly onWords: (words: string) => void
@@ -105,13 +108,22 @@ export function createDictationCapture(params: {
     ...(params.onStopping ? { onStopping: params.onStopping } : {}),
     ...(params.onNotice ? { onNotice: params.onNotice } : {}),
   })
-  return prepared.kind === "ready" ? prepared.capture : null
+  if (prepared.kind !== "ready") return null
+  return {
+    start() {
+      prepared.capture.start()
+      params.onListening?.()
+    },
+    stop() { prepared.capture.stop() },
+    abort() { prepared.capture.abort() },
+  }
 }
 
 export function createStreamingDictationCapture(params: {
   readonly options: StreamingDictationOptions
   readonly port: DictationPort | undefined
   readonly handoff?: BargeInHandoff
+  readonly onListening?: () => void
   readonly onPartial: (text: string) => void
   readonly onLevel?: (level: number) => void
   readonly onWords: (words: string) => void
@@ -130,6 +142,8 @@ export function createStreamingDictationCapture(params: {
 
   let live = true
   let stopRequested = false
+  let stopRequestedAt: number | null = null
+  let listeningReported = false
   let reachedLimit = false
   let limitTimer: ReturnType<typeof setTimeout> | null = null
   let sawDirectLevel = false
@@ -143,11 +157,28 @@ export function createStreamingDictationCapture(params: {
     pendingPcm.push(handoff.initialPcm)
   }
 
+  const clearPending = () => {
+    pendingPcm.length = 0
+    totalPcmBytes = 0
+  }
+
+  const markListening = () => {
+    if (!live || stopRequested || listeningReported) return
+    listeningReported = true
+    params.onListening?.()
+  }
+
   const clearLimitTimer = () => {
     if (limitTimer !== null) {
       clearTimeout(limitTimer)
       limitTimer = null
     }
+  }
+
+  const abortBatchRecording = () => {
+    const current = batchRecording
+    batchRecording = null
+    current?.abort()
   }
 
   const abortLiveRecording = () => {
@@ -173,8 +204,9 @@ export function createStreamingDictationCapture(params: {
     if (!live) return
     live = false
     clearLimitTimer()
+    clearPending()
     streamSession?.abort()
-    batchRecording?.abort()
+    abortBatchRecording()
     abortLiveRecording()
     params.onError(failureFrom(error))
   }
@@ -216,17 +248,51 @@ export function createStreamingDictationCapture(params: {
       ready = (async () => {
         if (!kernelId) throw new DictationRecorderError("noKernel")
         if (!recorder?.beginLive) throw new DictationRecorderError("stopped")
+        const startedAt = Date.now()
         const micMutedCheck = captureKernelId && options.navigator.requestKernel
           ? readDefaultInputMuted((id, req) => options.navigator.requestKernel!(id, req), captureKernelId)
           : Promise.resolve(false)
-        const startedAt = Date.now()
-        const status = await options.navigator.dictation.status(kernelId)
-        if (!live) return
-        if (stopRequested) {
-          if (Date.now() - startedAt >= stalledStatusStopMs) {
-            throw new DictationServiceError("kernelUnreachable", "Dictation could not reach your machine.")
-          }
-          live = false; liveRecording?.abort(); params.onEnd(); return
+        const statusPromise = options.navigator.dictation.status(kernelId)
+        // Row 2449: start microphone capture immediately on tap in parallel with kernel status and
+        // mute checks so a slow kernel line never drops opening words, while showing "listening"
+        // only once capture is really keeping sound.
+        let captureError: unknown = null
+        let capturePromise: Promise<void>
+        if (liveRecording) {
+          markListening()
+          capturePromise = Promise.resolve()
+        } else {
+          const startBatch = (isCompactPhoneViewport() || knownServiceByKernel.get(kernelId) === "remote") && !handoff
+          capturePromise = (startBatch
+            ? recorder.begin(pushChunk, handleLevel).then(begun => {
+                if (!live || (stopRequested && !listeningReported)) {
+                  begun.abort()
+                  return
+                }
+                batchRecording = begun
+                markListening()
+              })
+            : recorder.beginLive(pushChunk, handleLevel).then(begun => {
+                if (!live || (stopRequested && !listeningReported)) {
+                  begun.abort()
+                  return
+                }
+                liveRecording = begun
+                markListening()
+              })
+          ).catch(error => {
+            captureError = error
+            fail(error)
+          })
+        }
+        const status = await statusPromise
+        if (!live) {
+          await capturePromise
+          return
+        }
+        knownServiceByKernel.set(kernelId, status.service === "local" ? "local" : "remote")
+        if (stopRequested && stopRequestedAt !== null && stopRequestedAt - startedAt >= stalledStatusStopMs) {
+          throw new DictationServiceError("kernelUnreachable", "Dictation could not reach your machine.")
         }
         if (!status.configured || (status.service === "local" && status.model.state !== "ready")) {
           throw new DictationServiceError("modelNeeded", "Set up dictation in Settings.")
@@ -234,17 +300,24 @@ export function createStreamingDictationCapture(params: {
         if (status.keyState === "locked" && !options.context) throw new DictationRecorderError("roomNeeded")
         if (status.keyState === "missing") throw new DictationServiceError("noKey", "Add the API key in Settings → Dictation.")
         if (await micMutedCheck) throw new DictationRecorderError("micMuted")
-        if (!live) return
-        if (stopRequested) {
-          if (Date.now() - startedAt >= stalledStatusStopMs) {
-            throw new DictationServiceError("kernelUnreachable", "Dictation could not reach your machine.")
-          }
-          live = false; liveRecording?.abort(); params.onEnd(); return
+        if (!live) {
+          await capturePromise
+          return
         }
-        // Cloud providers and compact phone viewports without a barge-in handoff use batch recorder capture
-        // with progressive pre-upload so audio streams to the kernel while speaking (zero duplicate status RPC).
-        const useBatch = (status.service !== "local" || isCompactPhoneViewport()) && !handoff
-        const bridgeRef = !useBatch ? options.speakerBridgeRef : undefined
+        if (stopRequested && stopRequestedAt !== null && stopRequestedAt - startedAt >= stalledStatusStopMs) {
+          throw new DictationServiceError("kernelUnreachable", "Dictation could not reach your machine.")
+        }
+        await capturePromise
+        if (captureError !== null || !live) return
+        if (stopRequested && !listeningReported) {
+          live = false
+          clearPending()
+          abortBatchRecording()
+          abortLiveRecording()
+          params.onEnd()
+          return
+        }
+        const bridgeRef = !batchRecording ? options.speakerBridgeRef : undefined
         if (bridgeRef) {
           bargeInController = createConversationBargeInController({
             isSpeaking: () => {
@@ -255,9 +328,9 @@ export function createStreamingDictationCapture(params: {
           })
         }
         const kernelStreaming = kernelStreamingDictationFor(options.navigator)
-        streamSession = kernelStreaming.openSession(kernelId, {
+        const session = kernelStreaming.openSession(kernelId, {
           ...(options.context ? { context: options.context } : {}),
-          enablePartials: true,
+          enablePartials: !stopRequested,
           minPartialDeltaBytes: status.service === "local" ? 16_000 : 32_000,
           maxAudioBytes,
           onLimitReached: triggerLimitStop,
@@ -267,42 +340,27 @@ export function createStreamingDictationCapture(params: {
             if (text) params.onPartial(text)
           },
         })
-        if (useBatch) {
-          liveRecording?.abort()
-          liveRecording = null
-          const begun = await recorder.begin(pushChunk, handleLevel)
-          if (!live || stopRequested) {
-            begun.abort()
-            streamSession?.abort()
-            if (stopRequested && live) { live = false; params.onEnd() }
-            return
+        // Drain every chunk kept since the tap in order, once, before exposing streamSession to new chunks.
+        while (pendingPcm.length > 0 && live) {
+          const queued = pendingPcm.shift()!
+          if (queued.byteLength > 0) {
+            bargeInController?.feedPcm(queued)
+            void session.pushPcm(queued).catch(fail)
           }
-          batchRecording = begun
-        } else if (!liveRecording) {
-          const begun = await recorder.beginLive(pushChunk, handleLevel)
-          if (!live || stopRequested) {
-            begun.abort()
-            streamSession?.abort()
-            if (stopRequested && live) { live = false; params.onEnd() }
-            return
-          }
-          liveRecording = begun
         }
+        streamSession = session
         if (live && !stopRequested) {
           limitTimer = setTimeout(() => {
             limitTimer = null
             triggerLimitStop()
           }, maxDurationMs)
         }
-        while (pendingPcm.length > 0 && live) {
-          const queued = pendingPcm.shift()!
-          if (queued.byteLength > 0) void streamSession.pushPcm(queued).catch(fail)
-        }
       })().catch(fail)
     },
     stop() {
       if (!live || stopRequested) return
       stopRequested = true
+      stopRequestedAt = Date.now()
       clearLimitTimer()
       streamSession?.stopPartials()
       void (async () => {
@@ -368,8 +426,9 @@ export function createStreamingDictationCapture(params: {
     abort() {
       live = false
       clearLimitTimer()
+      clearPending()
       streamSession?.abort()
-      batchRecording?.abort()
+      abortBatchRecording()
       abortLiveRecording()
     },
   }
