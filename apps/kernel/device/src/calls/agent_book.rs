@@ -42,6 +42,8 @@ pub struct AgentBinding {
 pub struct AgentCall {
     pub conversation: Arc<AgentConversation>,
     voice: Option<std::thread::JoinHandle<()>>,
+    /// Early live-voice connection opened while an outgoing call rings at the other end.
+    preconnect: Option<OutgoingPreconnect>,
     /// An outgoing call's voice starts when the other side answers.
     greeting: String,
     /// The voice the call was planned with, until it starts.
@@ -166,6 +168,55 @@ pub fn hand_over_limit() -> std::time::Duration {
         return std::time::Duration::from_secs(2);
     }
     std::time::Duration::from_secs(5)
+}
+
+/// How long an outgoing call's early live-voice connection may stay open while ringing before closing.
+pub(super) const OUTGOING_PRECONNECT_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+/// An outgoing agent call's early live-voice connection opened while ringing at the other end.
+struct OutgoingPreconnect {
+    cancel: tokio::sync::watch::Sender<bool>,
+    claim: Option<tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<Option<LiveCall>>>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl OutgoingPreconnect {
+    async fn close(mut self) {
+        let _ = self.cancel.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+
+    async fn claim(mut self) -> Option<LiveCall> {
+        let Some(claim_tx) = self.claim.take() else {
+            self.close().await;
+            return None;
+        };
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if claim_tx.send(reply_tx).is_err() {
+            if let Some(task) = self.task.take() {
+                let _ = task.await;
+            }
+            return None;
+        }
+        let claimed = reply_rx.await.ok().flatten();
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+        claimed
+    }
+}
+
+impl Drop for OutgoingPreconnect {
+    fn drop(&mut self) {
+        let _ = self.cancel.send(true);
+    }
+}
+
+async fn wait_cancelled(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = cancel_rx.wait_for(|cancelled| *cancelled).await;
 }
 
 /// One hand-over of a call at a time, from the press until the agent has the call or could not start.
@@ -566,6 +617,14 @@ impl CallService {
                 }
             })
         };
+        let on_disclosure_played = {
+            let (me, call_id) = (me.clone(), call_id.clone());
+            Box::new(move || {
+                if let Some(service) = me.upgrade() {
+                    service.mark_disclosure_played(&call_id);
+                }
+            })
+        };
         let on_exit = Box::new(move || {
             runtime.spawn(async move {
                 if let Some(service) = me.upgrade() {
@@ -584,6 +643,7 @@ impl CallService {
             greeting,
             engine,
             on_fallback,
+            on_disclosure_played,
             on_exit,
         )
     }
@@ -625,6 +685,20 @@ impl CallService {
         config.max_call_duration_secs = self.policy().max_call_duration_secs;
         config.audio_debug = CallAudioDebugConfig::from_env_for_call(&tracked.snapshot.call_id);
         Ok((parts, config))
+    }
+
+    /// Records that the agent's voice actually began speaking on the line.
+    fn mark_disclosure_played(&self, call_id: &str) {
+        let mut changed = false;
+        if let Some(open) = self.lock().calls.get_mut(call_id) {
+            if !open.snapshot.audit.disclosure_played {
+                open.snapshot.audit.disclosure_played = true;
+                changed = true;
+            }
+        }
+        if changed {
+            self.changes.record_change();
+        }
     }
 
     /// The live voice failed during the call and the cascade took over: the record says so, with the reason.
@@ -785,6 +859,7 @@ impl CallService {
                 AgentCall {
                     conversation: conversation.clone(),
                     voice: Some(voice),
+                    preconnect: None,
                     greeting,
                     voice_plan: plan,
                     owner_id: binding.owner_id.clone(),
@@ -876,6 +951,7 @@ impl CallService {
                 AgentCall {
                     conversation,
                     voice: None,
+                    preconnect: None,
                     greeting: greeting(
                         CallDirection::Outgoing,
                         binding.opening.as_deref(),
@@ -890,6 +966,9 @@ impl CallService {
                     person_muted: false,
                 },
             );
+        if snapshot.state == CallState::RingingOut {
+            self.pre_connect_outgoing_agent_voice(&snapshot.call_id);
+        }
         self.finish_outgoing_tracked(&snapshot.call_id);
         if snapshot.state == CallState::Active {
             self.start_answered_agent_voice(&snapshot.call_id).await;
@@ -900,12 +979,177 @@ impl CallService {
         Ok(PlaceOutcome::Placed(Box::new(snapshot)))
     }
 
+    /// Connects an outgoing agent call's live voice while the other end rings, without sending any
+    /// line audio or starting a greeting. Unanswered endings or [`OUTGOING_PRECONNECT_LIMIT`] close
+    /// the session immediately so nothing stays open while ringing.
+    pub(super) fn pre_connect_outgoing_agent_voice(&self, call_id: &str) {
+        let Some(service) = self.me.upgrade() else {
+            return;
+        };
+        if self.open_call(call_id).map(|call| call.state) != Some(CallState::RingingOut) {
+            return;
+        }
+        let mut calls = self
+            .agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(call) = calls.get_mut(call_id) else {
+            return;
+        };
+        if call.voice.is_some() || call.preconnect.is_some() || call.conversation.ended().is_some()
+        {
+            return;
+        }
+        let LiveVoicePick::Live { provider_id, voice } = call.voice_plan.clone() else {
+            return;
+        };
+        let instructions = live_voice_instructions(&LiveVoiceBrief {
+            greeting: &call.greeting,
+            greeting_said: false,
+            incoming: false,
+            instruction: &call.conversation.instruction,
+            context: &call.context,
+            system_prompt_additions: call.system_prompt_additions.as_deref(),
+        });
+        let conversation = Arc::clone(&call.conversation);
+        let owner_id = call.owner_id.clone();
+        let call_id = call_id.to_owned();
+        let limit = self.outgoing_preconnect_limit();
+        let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+        let (claim_tx, mut claim_rx) =
+            tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<Option<LiveCall>>>();
+        let task = tokio::spawn(async move {
+            let deadline = tokio::time::sleep(limit);
+            tokio::pin!(deadline);
+            let mut connect = std::pin::pin!(service.connect_live_voice(
+                &call_id,
+                &conversation,
+                &owner_id,
+                &provider_id,
+                voice,
+                &instructions,
+                false,
+            ));
+            let mut pending_claim: Option<tokio::sync::oneshot::Sender<Option<LiveCall>>> = None;
+            let live = loop {
+                tokio::select! {
+                    biased;
+                    () = wait_cancelled(&mut cancel_rx) => {
+                        if let Some(reply) = pending_claim.take() {
+                            let _ = reply.send(None);
+                        }
+                        return;
+                    }
+                    reply = &mut claim_rx, if pending_claim.is_none() => match reply {
+                        Ok(reply) => pending_claim = Some(reply),
+                        Err(_) => return,
+                    },
+                    () = &mut deadline, if pending_claim.is_none() => {
+                        crate::logging::info_with_fields(
+                            "calls.voice",
+                            "outgoing live voice pre-connect timed out while ringing; closing",
+                            serde_json::json!({ "call_id": call_id }),
+                        );
+                        return;
+                    }
+                    result = &mut connect => match result {
+                        Ok(live) => break live,
+                        Err(reason) => {
+                            crate::logging::info_with_fields(
+                                "calls.voice",
+                                "outgoing live voice pre-connect failed while ringing; will retry on answer",
+                                serde_json::json!({ "call_id": call_id, "reason": reason }),
+                            );
+                            if let Some(reply) = pending_claim.take() {
+                                let _ = reply.send(None);
+                            }
+                            return;
+                        }
+                    }
+                }
+            };
+            if *cancel_rx.borrow() {
+                live.close().await;
+                if let Some(reply) = pending_claim.take() {
+                    let _ = reply.send(None);
+                }
+                return;
+            }
+            if let Some(reply) = pending_claim.take() {
+                if let Err(Some(live)) = reply.send(Some(live)) {
+                    live.close().await;
+                }
+                return;
+            }
+            let mut live = live;
+            tokio::select! {
+                biased;
+                () = wait_cancelled(&mut cancel_rx) => {
+                    live.close().await;
+                }
+                reply = &mut claim_rx => match reply {
+                    Ok(reply) => {
+                        if let Err(Some(live)) = reply.send(Some(live)) {
+                            live.close().await;
+                        }
+                    }
+                    Err(_) => live.close().await,
+                },
+                () = &mut deadline => {
+                    crate::logging::info_with_fields(
+                        "calls.voice",
+                        "outgoing live voice pre-connect reached ringing limit; closing",
+                        serde_json::json!({ "call_id": call_id }),
+                    );
+                    live.close().await;
+                }
+                reason = live.wait_closed() => {
+                    crate::logging::info_with_fields(
+                        "calls.voice",
+                        "outgoing live voice pre-connect closed while ringing; will retry on answer",
+                        serde_json::json!({ "call_id": call_id, "reason": reason }),
+                    );
+                    live.close().await;
+                }
+            }
+        });
+        call.preconnect = Some(OutgoingPreconnect {
+            cancel: cancel_tx,
+            claim: Some(claim_tx),
+            task: Some(task),
+        });
+    }
+
+    async fn claim_preconnect(&self, call_id: &str) -> Option<LiveCall> {
+        let preconnect = self
+            .agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(call_id)
+            .and_then(|call| call.preconnect.take())?;
+        preconnect.claim().await
+    }
+
+    pub(super) async fn close_preconnect(&self, call_id: &str) {
+        let preconnect = self
+            .agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get_mut(call_id)
+            .and_then(|call| call.preconnect.take());
+        if let Some(preconnect) = preconnect {
+            preconnect.close().await;
+        }
+    }
+
     /// Starts the voice of an agent's outgoing call once the other side answered.
     pub async fn start_answered_agent_voice(&self, call_id: &str) {
         let Some(tracked) = self.lock().calls.get(call_id).cloned() else {
+            self.close_preconnect(call_id).await;
             return;
         };
         if !matches!(tracked.snapshot.handler, CallHandler::Agent { .. }) {
+            self.close_preconnect(call_id).await;
             return;
         }
         let pending = {
@@ -930,25 +1174,64 @@ impl CallService {
         let Some((conversation, greeting, plan, owner_id, context, system_prompt_additions)) =
             pending
         else {
+            self.close_preconnect(call_id).await;
             return;
         };
-        let (engine, voice_audit) = self
-            .start_engine(
-                call_id,
-                &conversation,
-                plan,
-                None,
-                LiveVoiceBrief {
-                    greeting: &greeting,
-                    greeting_said: false,
-                    incoming: false,
-                    instruction: &conversation.instruction,
-                    context: &context,
-                    system_prompt_additions: system_prompt_additions.as_deref(),
-                },
-                &owner_id,
-            )
-            .await;
+        let (engine, voice_audit) = match plan {
+            LiveVoicePick::StepByStep { reason } => (
+                CallVoiceEngine::Cascade,
+                VoiceAudit::cascade(self.local_voice_services(), reason),
+            ),
+            LiveVoicePick::Live { provider_id, voice } => {
+                let started = match self.claim_preconnect(call_id).await {
+                    Some(live) => Ok(live),
+                    None => {
+                        let instructions = live_voice_instructions(&LiveVoiceBrief {
+                            greeting: &greeting,
+                            greeting_said: false,
+                            incoming: false,
+                            instruction: &conversation.instruction,
+                            context: &context,
+                            system_prompt_additions: system_prompt_additions.as_deref(),
+                        });
+                        self.connect_live_voice(
+                            call_id,
+                            &conversation,
+                            &owner_id,
+                            &provider_id,
+                            voice,
+                            &instructions,
+                            false,
+                        )
+                        .await
+                    }
+                };
+                match started {
+                    Ok(live) => {
+                        let audit = VoiceAudit {
+                            mode: CallVoiceMode::Duplex,
+                            services: vec![live_service_name(&provider_id, live.stand_in)],
+                            fallback: None,
+                        };
+                        (CallVoiceEngine::Live(LiveStart::Listening(live)), audit)
+                    }
+                    Err(reason) => {
+                        crate::logging::warn_with_fields(
+                            "calls.voice",
+                            "the live voice could not start; the call uses this phone's voice",
+                            serde_json::json!({ "call_id": call_id, "reason": reason }),
+                        );
+                        let note = super::live_voice::fallback_on_start_note(&reason);
+                        conversation.live_voice_failed(&note, true);
+                        (
+                            CallVoiceEngine::Cascade,
+                            VoiceAudit::cascade(self.local_voice_services(), Some(note)),
+                        )
+                    }
+                }
+            }
+        };
+        let defer_disclosure = matches!(engine, CallVoiceEngine::Live(LiveStart::Listening(_)));
         let still_agent_owned = || {
             conversation.ended().is_none()
                 && matches!(
@@ -985,7 +1268,9 @@ impl CallService {
                     call.voice = Some(voice);
                 }
                 if let Some(open) = self.lock().calls.get_mut(call_id) {
-                    open.snapshot.audit.disclosure_played = true;
+                    if !defer_disclosure {
+                        open.snapshot.audit.disclosure_played = true;
+                    }
                     voice_audit.apply(&mut open.snapshot);
                 }
             }
@@ -1121,9 +1406,19 @@ impl CallService {
         if let Some(conversation) = self.conversation(call_id) {
             conversation.end(ConversationEnd::CallEnded);
         }
+        let cancel = self
+            .agent_calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(call_id)
+            .and_then(|call| call.preconnect.as_ref().map(|pre| pre.cancel.clone()));
+        if let Some(cancel) = cancel {
+            let _ = cancel.send(true);
+        }
     }
 
     pub async fn join_voice(&self, call_id: &str) {
+        self.close_preconnect(call_id).await;
         let voice = self
             .agent_calls
             .lock()
@@ -1339,6 +1634,7 @@ impl CallService {
                 AgentCall {
                     conversation: conversation.clone(),
                     voice: Some(voice),
+                    preconnect: None,
                     greeting,
                     voice_plan: plan,
                     owner_id: binding.owner_id.clone(),
