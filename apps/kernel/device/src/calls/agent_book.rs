@@ -767,8 +767,9 @@ impl CallService {
             .answer_ringing(call_id, &mut tracked, CallAudioUse::KernelVoice)
             .await
         {
-            engine.close().await;
+            // Release acting and wake any waiting Decline/Take over before tearing down the engine.
             self.finish_action(call_id, None);
+            engine.close().await;
             return Err(error);
         }
         let mut active_snapshot = tracked.snapshot.clone();
@@ -840,19 +841,20 @@ impl CallService {
         };
 
         // Reconcile skipped this call while `tracked.acting` was set: confirm the far side did not
-        // hang up during voice setup before publishing Active and starting an agent turn.
-        let remote_ended = match self
-            .backend
-            .get_call_detail_with_timeout(
+        // hang up during voice setup before publishing Active and starting an agent turn. Never
+        // delay a person's Decline or Take over behind the ModemManager D-Bus check.
+        let remote_ended = tokio::select! {
+            biased;
+            _interrupt = self.wait_for_answer_interrupt(call_id) => false,
+            detail = self.backend.get_call_detail_with_timeout(
                 &tracked.modem_id,
                 &tracked.modem_call_id,
                 std::time::Duration::from_millis(350),
-            )
-            .await
-        {
-            Ok(None) => true,
-            Ok(Some(call)) => call.state == ModemCallState::Terminated,
-            Err(error) => super::is_call_already_gone_error(&error),
+            ) => match detail {
+                Ok(None) => true,
+                Ok(Some(call)) => call.state == ModemCallState::Terminated,
+                Err(error) => super::is_call_already_gone_error(&error),
+            },
         };
         if remote_ended {
             conversation.end(ConversationEnd::CallEnded);
@@ -931,17 +933,20 @@ impl CallService {
         error: DaemonError,
     ) -> Result<(CallSnapshot, Arc<AgentConversation>), DaemonError> {
         let interrupt = self.claim_failed_answer_hangup(call_id, active_snapshot.clone());
-        if let Some(engine) = engine {
-            engine.close().await;
-        }
         if interrupt != AnswerInterrupt::None {
+            if let Some(engine) = engine {
+                engine.close().await;
+            }
             return Err(interrupt_error(interrupt));
         }
         // Answered with no voice to talk with and no person decline/take-over waiting: hang up once
-        // so the caller never hears silence, and release the call audio bridge.
+        // BEFORE tearing down the engine so the caller never hears silence, then release the bridge.
         let _ = self
             .hangup_call(&tracked.modem_id, &tracked.modem_call_id)
             .await;
+        if let Some(engine) = engine {
+            engine.close().await;
+        }
         self.release_bridge(tracked.modem_id.clone(), tracked.modem_call_id.clone())
             .await;
         let mut ended = active_snapshot;
