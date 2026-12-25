@@ -13,10 +13,6 @@ use crate::runtime::bounded_process::{BoundedChildExt as _, BoundedCommandExt as
 pub(super) const ID: &str = "parakeet-tdt-0.6b-v3-int8";
 const LIBRARY_NEW: &str = "speech-library.new";
 
-pub(super) fn ready(model: &Path) -> bool {
-    ready_for(model, &super::catalog::ModelSpec::parakeet_files())
-}
-
 pub(super) fn ready_for(model: &Path, files: &[super::catalog::ModelSpec]) -> bool {
     !files.is_empty()
         && files.iter().all(|spec| {

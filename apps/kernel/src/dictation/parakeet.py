@@ -21,6 +21,7 @@ def library(directory, *wheels):
     end_with_caller()
     # Left by an installation that was interrupted.
     shutil.rmtree(directory, ignore_errors=True)
+    directory.mkdir(parents=True, exist_ok=True)
     for wheel in wheels:
         with zipfile.ZipFile(wheel) as package:
             package.extractall(directory)

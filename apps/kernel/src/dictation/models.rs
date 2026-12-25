@@ -26,10 +26,37 @@ const STAYS_FREE: u64 = 1_000_000_000;
 
 pub(super) struct Model {
     pub(super) spec: ModelSpec,
+    /// The pinned files that make up the model; for Parakeet, its four files fetched directly.
+    pub(super) files: Vec<ModelSpec>,
     pub(super) engine: Arc<dyn SpeechEngine>,
 }
 
 impl Model {
+    pub(super) fn new(spec: ModelSpec, engine: Arc<dyn SpeechEngine>) -> Self {
+        let files = if spec.id == parakeet::ID {
+            ModelSpec::parakeet_files()
+        } else {
+            vec![spec.clone()]
+        };
+        Self {
+            spec,
+            files,
+            engine,
+        }
+    }
+
+    pub(super) fn with_files(
+        spec: ModelSpec,
+        files: Vec<ModelSpec>,
+        engine: Arc<dyn SpeechEngine>,
+    ) -> Self {
+        Self {
+            spec,
+            files,
+            engine,
+        }
+    }
+
     pub(super) fn path(&self, dir: &Path) -> PathBuf {
         self.spec.path(dir)
     }
@@ -40,7 +67,7 @@ impl Model {
 
     pub(super) fn ready(&self, dir: &Path) -> bool {
         if self.is_parakeet() {
-            return parakeet::ready(&self.path(dir));
+            return parakeet::ready_for(&self.path(dir), &self.files);
         }
         std::fs::metadata(self.path(dir)).is_ok_and(|meta| meta.len() == self.spec.size_bytes)
     }
@@ -48,8 +75,6 @@ impl Model {
 
 pub(super) struct Better {
     pub(super) model: Model,
-    /// The pinned files that make up the model; for Parakeet, its four files fetched directly.
-    files: Vec<ModelSpec>,
     /// Where the library is, or will be.
     library: PathBuf,
     /// What the library is made of; nothing where the phone came with it.
@@ -102,8 +127,7 @@ impl Better {
         wheels: Vec<ModelSpec>,
     ) -> Self {
         Self {
-            model: Model { spec, engine },
-            files,
+            model: Model::with_files(spec, files, engine),
             library,
             wheels,
             download: Mutex::new(Download::Idle),
@@ -117,15 +141,8 @@ impl Better {
         self.wheels.is_empty() || self.library.is_dir()
     }
 
-    fn model_ready(&self, dir: &Path) -> bool {
-        if self.model.is_parakeet() {
-            return parakeet::ready_for(&self.model.path(dir), &self.files);
-        }
-        self.model.ready(dir)
-    }
-
     pub(super) fn ready(&self, dir: &Path) -> bool {
-        self.library_ready() && self.model_ready(dir)
+        self.library_ready() && self.model.ready(dir)
     }
 
     fn download(&self) -> MutexGuard<'_, Download> {
@@ -150,7 +167,7 @@ impl Better {
     /// The parts that are still missing.
     fn missing(&self, dir: &Path) -> Vec<&ModelSpec> {
         let library = (!self.library_ready()).then_some(&self.wheels);
-        let model = (!self.model_ready(dir)).then_some(&self.files);
+        let model = (!self.model.ready(dir)).then_some(&self.model.files);
         library
             .into_iter()
             .flatten()
@@ -165,7 +182,7 @@ impl Better {
         } else {
             LIBRARY_ROOM
         };
-        let model = if self.model_ready(dir) { 0 } else { MODEL_ROOM };
+        let model = if self.model.ready(dir) { 0 } else { MODEL_ROOM };
         let there: u64 = self
             .missing(dir)
             .iter()
@@ -258,10 +275,10 @@ impl Better {
                     .map_err(|error| format!("cannot remove a fetched file: {error}"))?;
             }
         }
-        if !self.model_ready(dir) {
+        if !self.model.ready(dir) {
             if self.model.is_parakeet() {
-                let mut fetched = Vec::with_capacity(self.files.len());
-                for part in &self.files {
+                let mut fetched = Vec::with_capacity(self.model.files.len());
+                for part in &self.model.files {
                     let partial = download::fetch(part, dir, received, before, &go_on)?;
                     fetched.push((part, partial));
                     before += part.size_bytes;
