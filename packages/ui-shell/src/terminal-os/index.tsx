@@ -1303,6 +1303,15 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const onDockOpenSettings = useCallback(() => dockHandlersRef.current.openSettings(), [])
   const onDockToggleAgentsPanel = useCallback(() => dockHandlersRef.current.toggleAgentsPanel(), [])
   const phoneCalendar = useMemo(() => machineApps.find(app => app.kernelId === phoneKernel && app.appId === "com.chariox.calendar" && app.channel === "release"), [machineApps, phoneKernel])
+  const onAssistantPromptSubmitted = floating
+    ? (row: PersonAssistantRow) => {
+        if (!phoneAssistant?.focused && navTab && featureId(navTab) === "assistants") {
+          change?.(current => openProgram(current, { programId: "assistants", kernelId: null, assistantKey: assistantKey(row) }))
+          return
+        }
+        setPhoneAssistant(current => ({ key: assistantKey(row), sequence: current?.sequence ?? 1, parkSequence: current?.parkSequence ?? 0, focused: true }))
+      }
+    : openAssistant
   const shellChromeHandlersRef = useRef({
     onDesk: returnToDesk,
     onSettingsSection: openSettingsSection,
@@ -1310,9 +1319,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     openDictationSettings,
     openVaultById,
     openRoom,
-    onAssistantPromptSubmitted: floating
-      ? (row: PersonAssistantRow) => setPhoneAssistant(current => ({ key: assistantKey(row), sequence: current?.sequence ?? 1, parkSequence: current?.parkSequence ?? 0, focused: true }))
-      : openAssistant,
+    onAssistantPromptSubmitted,
   })
   shellChromeHandlersRef.current = {
     onDesk: returnToDesk,
@@ -1321,9 +1328,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     openDictationSettings,
     openVaultById,
     openRoom,
-    onAssistantPromptSubmitted: floating
-      ? row => setPhoneAssistant(current => ({ key: assistantKey(row), sequence: current?.sequence ?? 1, parkSequence: current?.parkSequence ?? 0, focused: true }))
-      : openAssistant,
+    onAssistantPromptSubmitted,
   }
   const onPanelChoiceApplied = useCallback((applied: PanelChoice) => {
     setPanelChoice(current => current === applied ? null : current)
