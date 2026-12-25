@@ -94,7 +94,7 @@ RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 REMOTE_DIR="/tmp/chariox-setup-lifecycle-$RUN_ID"
 UNIT="chariox-setup-lifecycle-$RUN_ID"
 
-"$SSH_HELPER" "mkdir -p '$REMOTE_DIR'"
+"$SSH_HELPER" "mkdir -p '$REMOTE_DIR/evidence'"
 "$SSH_HELPER" "cat > '$REMOTE_DIR/setup-lifecycle' && chmod +x '$REMOTE_DIR/setup-lifecycle'" < "$BIN"
 "$SSH_HELPER" "systemd-run --user --unit='$UNIT' --property=StandardOutput=file:'$REMOTE_DIR/run.stdout' --property=StandardError=file:'$REMOTE_DIR/run.stderr' '$REMOTE_DIR/setup-lifecycle' --setup '$SETUP_URL' --evidence '$REMOTE_DIR/evidence' --run-seconds '$RUN_SECONDS'"
 

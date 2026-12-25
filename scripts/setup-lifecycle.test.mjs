@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { dirname, join } from "node:path"
 import test from "node:test"
 import { fileURLToPath } from "node:url"
 import {
@@ -13,7 +13,9 @@ import {
   findUninstallLeftovers,
   findUserDataLoss,
   parseArgs,
+  pathEntryExists,
   pathsForHost,
+  runLifecycle,
   snapshotPreExisting,
 } from "./drills/setup-lifecycle.mjs"
 
@@ -91,7 +93,7 @@ test("findUninstallLeftovers catches every Chariox artifact, drop-in, Node.js, h
     preExisting,
     loadState: "loaded",
     dropInPaths: paths.ownDropIn,
-    runningProcesses: [`4321 ${paths.root}/current/bin/chariox-kernel`],
+    runningProcesses: [`4321 ${paths.root}/current/bin/chariox-kernel`, "ps lookup failed: EACCES"],
     exists: p => present.has(p),
     listDir: () => [".setup-stale"],
   })
@@ -104,6 +106,7 @@ test("findUninstallLeftovers catches every Chariox artifact, drop-in, Node.js, h
   assert.ok(leftovers.some(line => line.includes("DropInPaths")))
   assert.ok(leftovers.some(line => line.includes(".setup-stale")))
   assert.ok(leftovers.some(line => line.includes("lingering Chariox process")))
+  assert.ok(leftovers.some(line => line.includes("ps lookup failed: EACCES")))
 
   // Pre-existing system artifacts are not blamed on Chariox uninstall.
   const preWithBwrap = snapshotPreExisting(paths, p => p === "/etc/apparmor.d/chariox-bwrap")
@@ -141,7 +144,68 @@ test("findUserDataLoss requires user state directory and project directory to su
   assert.equal(lost.length, 2)
 })
 
-test("run-setup-lifecycle.sh returns 0 on GREEN and 1 on RED with stubbed SSH helper", async t => {
+test("findUninstallLeftovers catches real dangling symlinks via default lstatSync check", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-r2302-dangling-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const paths = { ...pathsForHost(dir, 999999), dropIns: join(dir, "dropins") }
+  const preExisting = snapshotPreExisting(paths)
+
+  for (const linkPath of [paths.cliLink, paths.setupLink, paths.wantsLink]) {
+    await mkdir(dirname(linkPath), { recursive: true })
+    await symlink(join(dir, "deleted-target"), linkPath)
+    assert.equal(pathEntryExists(linkPath), true)
+  }
+
+  const leftovers = findUninstallLeftovers({
+    paths,
+    preExisting,
+    loadState: "not-found",
+    dropInPaths: "",
+    runningProcesses: [],
+  })
+  assert.ok(leftovers.some(line => line.includes(paths.cliLink)), `missing cliLink in ${leftovers}`)
+  assert.ok(leftovers.some(line => line.includes(paths.setupLink)), `missing setupLink in ${leftovers}`)
+  assert.ok(leftovers.some(line => line.includes(paths.wantsLink)), `missing wantsLink in ${leftovers}`)
+})
+
+test("runLifecycle writes RED summary.json and returns exitCode 1 when 1-install fails", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-r2302-install-fail-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const home = join(dir, "home")
+  const evidence = join(dir, "evidence")
+  await mkdir(home, { recursive: true })
+
+  let stopped = false
+  const result = await runLifecycle({
+    setupUrl: "http://127.0.0.1:1/install.sh",
+    evidence,
+    runSeconds: 0,
+    home,
+    uid: 1000,
+    createControlPlane: () => ({
+      apiUrl: "http://127.0.0.1:1",
+      approvals: [],
+      stop() {
+        stopped = true
+      },
+    }),
+  })
+
+  assert.equal(stopped, true)
+  assert.equal(result.verdict, "RED")
+  assert.equal(result.bad, 1)
+  assert.equal(result.exitCode, 1)
+  const summary = JSON.parse(await readFile(join(evidence, "summary.json"), "utf8"))
+  assert.equal(summary.verdict, "RED")
+  assert.equal(summary.bad, 1)
+  assert.equal(summary.good, 0)
+  const cells = JSON.parse(await readFile(join(evidence, "cells.json"), "utf8"))
+  assert.equal(cells.length, 1)
+  assert.equal(cells[0].name, "Chariox installs")
+  assert.equal(cells[0].status, "bad")
+})
+
+test("run-setup-lifecycle.sh returns 0 on GREEN, 1 on RED, and surfaces run.stderr on early failure", async t => {
   const dir = await mkdtemp(join(tmpdir(), "chariox-r2302-runner-"))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const fakeBin = join(dir, "fake-setup-lifecycle")
@@ -156,7 +220,11 @@ test("run-setup-lifecycle.sh returns 0 on GREEN and 1 on RED with stubbed SSH he
 set -euo pipefail
 cmd="$*"
 if [[ "$cmd" == mkdir* ]]; then
-  mkdir -p "${remoteRoot}/evidence"
+  if [[ "$cmd" == *"/evidence"* ]]; then
+    mkdir -p "${remoteRoot}/evidence"
+  else
+    mkdir -p "${remoteRoot}"
+  fi
 elif [[ "$cmd" == cat* ]]; then
   cat > "${remoteRoot}/setup-lifecycle"
 elif [[ "$cmd" == systemd-run* ]]; then
@@ -186,6 +254,46 @@ fi
     const summary = JSON.parse(await readFile(join(outDir, "evidence/summary.json"), "utf8"))
     assert.equal(summary.verdict, verdict)
   }
+
+  // Early failure before setup-lifecycle creates evidence/ (e.g. non-bare host refusal):
+  // runner must still fetch run.stderr cleanly and report summary.json missing.
+  const earlyOut = join(dir, "out-early")
+  const earlyRemote = join(dir, "remote-early")
+  const earlySsh = join(dir, "ssh-early.sh")
+  await writeFile(earlySsh, `#!/usr/bin/env bash
+set -euo pipefail
+cmd="$*"
+if [[ "$cmd" == mkdir* ]]; then
+  if [[ "$cmd" == *"/evidence"* ]]; then
+    mkdir -p "${earlyRemote}/evidence"
+  else
+    mkdir -p "${earlyRemote}"
+  fi
+elif [[ "$cmd" == cat* ]]; then
+  cat > "${earlyRemote}/setup-lifecycle"
+elif [[ "$cmd" == systemd-run* ]]; then
+  : > "${earlyRemote}/run.stdout"
+  printf 'error: This host already has Chariox; row 2302 requires a bare host.\\n' > "${earlyRemote}/run.stderr"
+elif [[ "$cmd" == systemctl* ]]; then
+  exit 1
+elif [[ "$cmd" == cd*tar* ]]; then
+  tar -czf - -C "${earlyRemote}" evidence run.stdout run.stderr
+fi
+`)
+  await chmod(earlySsh, 0o755)
+  const earlyRun = spawnSync("bash", [
+    RUNNER,
+    "--ssh", earlySsh,
+    "--setup", "https://example.test/install.sh",
+    "--evidence", earlyOut,
+    "--run-seconds", "1",
+  ], {
+    encoding: "utf8",
+    env: { ...process.env, CHARIOX_SETUP_LIFECYCLE_BIN: fakeBin, CHARIOX_SETUP_LIFECYCLE_POLL_SECONDS: "0" },
+  })
+  assert.equal(earlyRun.status, 1)
+  assert.match(earlyRun.stderr, /summary\.json missing/)
+  assert.match(earlyRun.stderr, /This host already has Chariox/)
 
   for (const badSsh of [join(dir, "missing-ssh.sh"), dir]) {
     const badArg = spawnSync("bash", [RUNNER, "--ssh", badSsh, "--setup", "https://example.test/install.sh", "--evidence", join(dir, "bad")], {

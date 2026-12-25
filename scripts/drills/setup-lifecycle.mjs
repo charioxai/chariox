@@ -89,7 +89,19 @@ export function pathsForHost(home, uid, service = DEFAULT_SERVICE) {
   }
 }
 
-export function assertBareHost({ uid, home, exists = existsSync }) {
+export function pathEntryExists(path) {
+  try {
+    lstatSync(path)
+    return true
+  } catch (error) {
+    if (error && (error.code === "ENOENT" || error.code === "ENOTDIR")) {
+      return false
+    }
+    throw error
+  }
+}
+
+export function assertBareHost({ uid, home, exists = pathEntryExists }) {
   if (uid === 0) {
     throw new Error("Run setup-lifecycle as an ordinary non-root user with systemd --user, like a customer.")
   }
@@ -100,7 +112,7 @@ export function assertBareHost({ uid, home, exists = existsSync }) {
   return paths
 }
 
-export function snapshotPreExisting(paths, exists = existsSync) {
+export function snapshotPreExisting(paths, exists = pathEntryExists) {
   return {
     nodeDir: exists(paths.nodeDir),
     providersDir: exists(paths.providersDir),
@@ -114,8 +126,8 @@ export function findUninstallLeftovers({
   loadState,
   dropInPaths,
   runningProcesses = [],
-  exists = existsSync,
-  listDir = dir => (exists(dir) ? readdirSync(dir) : []),
+  exists = pathEntryExists,
+  listDir = dir => (existsSync(dir) && lstatSync(dir).isDirectory() ? readdirSync(dir) : []),
 }) {
   const leftovers = []
   const mustBeGone = [
@@ -148,7 +160,9 @@ export function findUninstallLeftovers({
     leftovers.push(`unexpected entry in ${paths.machinesDir}: ${entry}`)
   }
   for (const proc of runningProcesses) {
-    if (proc.includes(paths.root)) {
+    if (proc.startsWith("ps lookup failed:")) {
+      leftovers.push(proc)
+    } else if (proc.includes(paths.root)) {
       leftovers.push(`lingering Chariox process: ${proc}`)
     }
   }
@@ -184,9 +198,14 @@ function listOwnCharioxProcesses(installRoot) {
     .filter(line => line.includes(installRoot))
 }
 
-async function runLifecycle({ setupUrl, evidence, runSeconds }) {
-  const home = homedir()
-  const uid = userInfo().uid
+export async function runLifecycle({
+  setupUrl,
+  evidence,
+  runSeconds,
+  home = homedir(),
+  uid = userInfo().uid,
+  createControlPlane = createLoopbackControlPlane,
+}) {
   const paths = assertBareHost({ uid, home })
   const preExisting = snapshotPreExisting(paths)
   mkdirSync(evidence, { recursive: true })
@@ -223,7 +242,7 @@ async function runLifecycle({ setupUrl, evidence, runSeconds }) {
     throw new Error(`${what}: not within ${seconds} s${last ? ` (${last.message})` : ""}`)
   }
 
-  const controlPlane = createLoopbackControlPlane()
+  const controlPlane = createControlPlane()
 
   async function setup(label, ...args) {
     const line = `curl -fsSL '${setupUrl}' | sh -s -- ${[...args, "--api-url", controlPlane.apiUrl].join(" ")}`
@@ -308,19 +327,20 @@ async function runLifecycle({ setupUrl, evidence, runSeconds }) {
     })
   }
 
+  const maxPromptCount = Math.max(200, Math.ceil(runSeconds / 5) + 40)
   const turns = async () => (
     (await rpc({
       GetSessionHistoryOutline: {
         session_id: room,
         agent_ids: [agent],
-        latest_prompt_count: 40,
+        latest_prompt_count: maxPromptCount,
         include_prefetched_content: true,
       },
     })).SessionHistoryOutline.agents[0]?.turns ?? []
   )
 
   async function talk(text) {
-    const before = (await turns()).length
+    const beforeIds = new Set((await turns()).map(turn => turn.prompt_id))
     const attachment = (await rpc({
       AttachToSession: { session_id: room, client_id: "trial-person", capability_level: "FullTerminal" },
     })).SessionAttached.attachment.id
@@ -330,7 +350,9 @@ async function runLifecycle({ setupUrl, evidence, runSeconds }) {
     const asked = Date.now()
     const all = await until(async () => {
       const now = await turns()
-      return now.length > before && now.every(turn => ["completed", "failed", "cancelled"].includes(turn.lifecycle)) && now
+      return now.some(turn => !beforeIds.has(turn.prompt_id))
+        && now.every(turn => ["completed", "failed", "cancelled"].includes(turn.lifecycle))
+        && now
     }, "the agent's answer", 240)
     if (all.at(-1).lifecycle !== "completed") {
       throw new Error(`the agent's turn ended ${all.at(-1).lifecycle}: ${JSON.stringify(all.at(-1)).slice(-600)}`)
@@ -369,69 +391,70 @@ async function runLifecycle({ setupUrl, evidence, runSeconds }) {
   let installedKernelHash = null
   try {
     const installed = await setup("1-install")
-    if (!cell("Chariox installs", installed.good, installed.detail)) return
-    const first = await running()
-    const since = Date.now()
-    installedVersion = version()
-    installedKernelHash = kernelHash()
-    say(`runs: version ${installedVersion}, kernel ${installedKernelHash}`)
+    if (cell("Chariox installs", installed.good, installed.detail)) {
+      const first = await running()
+      const since = Date.now()
+      installedVersion = version()
+      installedKernelHash = kernelHash()
+      say(`runs: version ${installedVersion}, kernel ${installedKernelHash}`)
 
-    await openRoom()
-    await talk(`Remember this word: ${word}. Answer with OK only.`)
-    await setsItsMemory("after the install")
-    while (Date.now() - since < runSeconds * 1000) {
-      await delay(20_000)
-      await talk("Answer with OK only.")
-    }
-    timings.activeRunSeconds = Math.round((Date.now() - since) / 1000)
-    say(`has run ${timings.activeRunSeconds} s with a Room in use, ${(await turns()).length} turns`)
+      await openRoom()
+      await talk(`Remember this word: ${word}. Answer with OK only.`)
+      await setsItsMemory("after the install")
+      while (Date.now() - since < runSeconds * 1000) {
+        await delay(20_000)
+        await talk("Answer with OK only.")
+      }
+      timings.activeRunSeconds = Math.round((Date.now() - since) / 1000)
+      say(`has run ${timings.activeRunSeconds} s with a Room in use, ${(await turns()).length} turns`)
 
-    const repaired = await setup("2-repair", "--repair")
-    cell("--repair works while Chariox runs", repaired.good, repaired.detail)
-    const fixed = await running()
-    cell("after the repair: the same machine and kernel", fixed.kernel === first.kernel && fixed.machine === first.machine)
-    await roomIsThere("after the repair")
-    cell("the person signed in only once", controlPlane.approvals.length === 1, `${controlPlane.approvals.length}`)
+      const repaired = await setup("2-repair", "--repair")
+      cell("--repair works while Chariox runs", repaired.good, repaired.detail)
+      const fixed = await running()
+      cell("after the repair: the same machine and kernel", fixed.kernel === first.kernel && fixed.machine === first.machine)
+      await roomIsThere("after the repair")
+      cell("the person signed in only once", controlPlane.approvals.length === 1, `${controlPlane.approvals.length}`)
 
-    const foreignFile = join(paths.foreignDropInDir, "override.conf")
-    mkdirSync(paths.foreignDropInDir, { recursive: true })
-    writeFileSync(foreignFile, "[Service]\nEnvironment=SOMEBODY=else\n")
-    systemctl("daemon-reload")
-    const refused = await setup("3-foreign-setting", "--uninstall")
-    cell(
-      "another setting is refused by name",
-      !refused.good && refused.text.includes(foreignFile) && property("ActiveState") === "active",
-      refused.detail,
-    )
-    rmSync(paths.foreignDropInDir, { recursive: true })
-    systemctl("daemon-reload")
+      const foreignFile = join(paths.foreignDropInDir, "override.conf")
+      mkdirSync(paths.foreignDropInDir, { recursive: true })
+      writeFileSync(foreignFile, "[Service]\nEnvironment=SOMEBODY=else\n")
+      systemctl("daemon-reload")
+      const refused = await setup("3-foreign-setting", "--uninstall")
+      cell(
+        "another setting is refused by name",
+        !refused.good && refused.text.includes(foreignFile) && property("ActiveState") === "active",
+        refused.detail,
+      )
+      rmSync(paths.foreignDropInDir, { recursive: true })
+      systemctl("daemon-reload")
 
-    const removed = await setup("4-uninstall", "--uninstall")
-    cell("--uninstall works while Chariox runs", removed.good, removed.detail)
+      const removed = await setup("4-uninstall", "--uninstall")
+      cell("--uninstall works while Chariox runs", removed.good, removed.detail)
 
-    const leftovers = findUninstallLeftovers({
-      paths,
-      preExisting,
-      loadState: property("LoadState"),
-      dropInPaths: property("DropInPaths"),
-      runningProcesses: listOwnCharioxProcesses(paths.root),
-    })
-    cell("after the uninstall: no Chariox program, service, setting or process remains", leftovers.length === 0, leftovers.join("; "))
-    const shareRemaining = existsSync(paths.shareRoot) ? readdirSync(paths.shareRoot) : []
-    say(`remaining under ${paths.shareRoot}: ${shareRemaining.join(", ") || "(none)"}`)
+      const leftovers = findUninstallLeftovers({
+        paths,
+        preExisting,
+        loadState: property("LoadState"),
+        dropInPaths: property("DropInPaths"),
+        runningProcesses: listOwnCharioxProcesses(paths.root),
+      })
+      cell("after the uninstall: no Chariox program, service, setting or process remains", leftovers.length === 0, leftovers.join("; "))
+      const shareRemaining = existsSync(paths.shareRoot) ? readdirSync(paths.shareRoot) : []
+      say(`remaining under ${paths.shareRoot}: ${shareRemaining.join(", ") || "(none)"}`)
 
-    const userLoss = findUserDataLoss({ paths })
-    const userNoteOk = existsSync(join(paths.workDir, "user-note.txt"))
-      && readFileSync(join(paths.workDir, "user-note.txt"), "utf8") === "kept by person\n"
-    if (!userNoteOk) userLoss.push("user-note.txt in trial-project changed or missing")
-    cell("after the uninstall: the person's data and project files are intact", userLoss.length === 0, userLoss.join("; "))
+      const userLoss = findUserDataLoss({ paths })
+      const userNoteOk = existsSync(join(paths.workDir, "user-note.txt"))
+        && readFileSync(join(paths.workDir, "user-note.txt"), "utf8") === "kept by person\n"
+      if (!userNoteOk) userLoss.push("user-note.txt in trial-project changed or missing")
+      cell("after the uninstall: the person's data and project files are intact", userLoss.length === 0, userLoss.join("; "))
 
-    const again = await setup("5-install-again")
-    if (cell("a new install works afterwards", again.good, again.detail)) {
-      const back = await running()
-      cell("after the new install: the same machine and kernel", back.kernel === first.kernel && back.machine === first.machine)
-      await roomIsThere("after the new install")
-      await setsItsMemory("after the new install")
+      const again = await setup("5-install-again")
+      if (cell("a new install works afterwards", again.good, again.detail)) {
+        const back = await running()
+        cell("after the new install: the same machine and kernel", back.kernel === first.kernel && back.machine === first.machine)
+        await roomIsThere("after the new install")
+        await setsItsMemory("after the new install")
+      }
     }
   } catch (error) {
     cell("the trial runs to its end", false, error.stack?.split("\n").slice(0, 2).join(" ") ?? String(error))
@@ -453,7 +476,7 @@ async function runLifecycle({ setupUrl, evidence, runSeconds }) {
     timings,
   }, null, 2)}\n`)
   say(`${verdict}: ${cells.length - bad.length} good, ${bad.length} bad in ${timings.totalSeconds} s${bad.length ? ` (${bad.map(entry => entry.name).join("; ")})` : ""}`)
-  process.exit(bad.length ? 1 : 0)
+  return { verdict, good: cells.length - bad.length, bad: bad.length, exitCode: bad.length ? 1 : 0 }
 }
 
 const isEntrypoint = Boolean(import.meta.main)
@@ -465,5 +488,6 @@ if (isEntrypoint) {
     console.log("Usage: setup-lifecycle --setup URL --evidence DIR [--run-seconds 180]")
     process.exit(0)
   }
-  await runLifecycle(parsed)
+  const result = await runLifecycle(parsed)
+  process.exit(result.exitCode)
 }
