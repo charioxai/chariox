@@ -759,6 +759,15 @@ impl VoiceOwner {
         profile: std::path::PathBuf,
         replies: Vec<Option<&'static [u8]>>,
     ) -> std::thread::JoinHandle<Vec<String>> {
+        Self::serve_notifying(listener, profile, replies, None)
+    }
+
+    fn serve_notifying(
+        listener: std::os::unix::net::UnixListener,
+        profile: std::path::PathBuf,
+        replies: Vec<Option<&'static [u8]>>,
+        mut first_seen: Option<tokio::sync::oneshot::Sender<()>>,
+    ) -> std::thread::JoinHandle<Vec<String>> {
         use std::io::{BufRead, Write};
         std::thread::spawn(move || {
             let mut seen = Vec::new();
@@ -782,6 +791,9 @@ impl VoiceOwner {
                     .unwrap();
                 assert!(request.starts_with("reopen "), "request: {request:?}");
                 seen.push(std::fs::read_to_string(&profile).unwrap().trim().to_owned());
+                if let Some(signal) = first_seen.take() {
+                    let _ = signal.send(());
+                }
                 match reply {
                     Some(reply) => (&client).write_all(reply).unwrap(),
                     None => held.push(client),
@@ -910,13 +922,16 @@ async fn hangup_goes_through_while_a_route_change_waits_on_the_voice_stream() {
     let id = answer_person(&service, &backend).await;
     let profile = phone.dir.path().join("card.profile");
     let replies: Vec<Option<&[u8]>> = vec![None, None];
-    let served = VoiceOwner::serve(listener, profile, replies);
+    let (first_reopen_tx, first_reopen_rx) = tokio::sync::oneshot::channel();
+    let served = VoiceOwner::serve_notifying(listener, profile, replies, Some(first_reopen_tx));
     let routing = {
         let service = Arc::clone(&service);
         let id = id.clone();
         tokio::spawn(async move { service.set_audio_route(&id, false, true).await })
     };
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    first_reopen_rx
+        .await
+        .expect("route change reached the voice owner");
     let ended = service.hangup(&id, person()).await.unwrap();
     assert!(matches!(ended.state, crate::local::CallState::Ended { .. }));
     assert!(routing.await.unwrap().is_err());
