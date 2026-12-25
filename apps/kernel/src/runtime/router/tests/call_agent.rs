@@ -794,6 +794,7 @@ fn row_1904_the_card_of_a_call_the_kernel_ended_closes_without_a_signal() {
     publishing.abort();
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 const CANNOT_ANSWER: &str =
     "Your agent can’t answer: this call cuts the phone’s internet. On Wi-Fi it can.";
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]

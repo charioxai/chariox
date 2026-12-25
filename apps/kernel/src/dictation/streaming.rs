@@ -805,12 +805,14 @@ impl BargeInDetector {
     }
 
     /// Ends an utterance only after this many silent 20 ms frames.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn ending_after(mut self, frames: usize) -> Self {
         self.hangover_frames = frames;
         self
     }
 
     /// How many 20 ms frames the pause within the current utterance has lasted.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn pause_frames(&self) -> usize {
         self.silence_streak
     }

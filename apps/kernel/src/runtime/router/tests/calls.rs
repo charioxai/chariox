@@ -1,5 +1,6 @@
 //! Row 1029 cells 1, 16 and 18 through the kernel's entry points: the watcher's reconcile after a ModemManager
 //! signal, the ringing card on the Inbox every client of the owner reads, `Call` requests and the call history.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
