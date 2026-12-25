@@ -2,14 +2,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's agent settings and their choosers, shared by the pane and Prompt bar; their menu rows load with the menus (agent-setting-rows.tsx).
 import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react"
-import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, AgentLeftRoom, createWorktreeValue, formatBackendProviderLabel, formatServiceTierLabel, isKernelAwayMessage, kernelEntrySupportsServiceTier, launchCatalogScopeKey, launchOf, modelDisplayName, modelIdForBackend, normalizeBackendProviderId, profileChoices, providerAccountOptionLabel, providerAccountProfilesForProvider, recognizedBackendProviderId, selectConfiguredModel, serviceTierChoices, type AccessMode, type AgentRef, type BackendProviderId, type KernelLaunch, type Navigator, type ProfileField, type PromptAgentConfiguration, type PendingSettingField } from "@chariox/terminal-domain"
+import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, createWorktreeValue, formatBackendProviderLabel, formatServiceTierLabel, launchCatalogScopeKey, modelDisplayName, modelIdForBackend, normalizeBackendProviderId, profileChoices, providerAccountOptionLabel, providerAccountProfilesForProvider, recognizedBackendProviderId, selectConfiguredModel, serviceTierChoices, type AccessMode, type AgentRef, type BackendProviderId, type KernelLaunch, type Navigator, type ProfileField, type PromptAgentConfiguration, type PendingSettingField } from "@chariox/terminal-domain"
 import { ModelChooser, OptionChooser, SettingRefusalNotice, VariantChooser } from "./lazy-surfaces.js"
 import type { SettingRefusalEntry } from "./setting-refusal.js"
 import { pointerAim } from "./submenu-aim.js"
 import { submenuParents } from "./use-choice-menu.js"
 import { Icon } from "./icon.js"
-import { reportBackgroundReadError, reportUiError } from "./ui-error.js"
-import { pollDone, pollWhileVisible } from "./visible-poll.js"
+import { reportUiError } from "./ui-error.js"
+import { useAgentConfiguration } from "./data/use-agent-configuration.js"
 import { useProviderRegistry } from "./use-provider-registry.js"
 
 export const promptProfileFields = ["model", "account", "effort", "access"] as const
@@ -62,33 +62,8 @@ const pendingField = (field: Exclude<ProfileField, "worktree">): PendingSettingF
 /** `given` is a configuration the caller already holds (a sub-agent's, from the kernel's tree): it is shown as it is and nothing is read. */
 export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled = true, given?: PromptAgentConfiguration) {
   useProviderRegistry()
-  const [readFailed, setReadFailed] = useState(false)
-  const [resolved, setResolved] = useState<{ readonly key: string; readonly config: PromptAgentConfiguration } | null>(null)
-  const key = JSON.stringify([agent.kernelId, agent.sessionId, agent.agentId])
-  const launch = useSyncExternalStore(
-    navigator.launch.subscribe,
-    () => launchOf(navigator.launch.get(), agent.kernelId),
-  )
-  const supportsServiceTier = useSyncExternalStore(
-    navigator.kernels.subscribe,
-    () => kernelEntrySupportsServiceTier(navigator.kernels.get().byId[agent.kernelId]),
-  )
-  const agentKey = JSON.stringify([agent.sessionId, agent.agentId])
-  const reported = given ?? (enabled ? navigator.prompts.configurationSnapshot(agent) ?? launch.agentConfigurations?.[agentKey] ?? (resolved?.key === key ? resolved.config : null) : null)
-  // A setting the person chose shows at once, here and in every other view of this agent, until the kernel's answer settles it (UI-OPTIMISTIC-01).
-  useSyncExternalStore(navigator.prompts.pendingSettings.subscribe, () => navigator.prompts.pendingSettings.get().get?.(key))
-  useSyncExternalStore(navigator.prompts.afterTurn.subscribe, () => navigator.prompts.afterTurn.get().get?.(key))
-  const config = reported && !given ? navigator.prompts.withPendingSettings(agent, reported) : reported
-  const revision = useSyncExternalStore(
-    navigator.prompts.configurationChanges.subscribe,
-    () => {
-      const current = navigator.prompts.configurationChanges.get()
-      return current?.kernelId === agent.kernelId && current.sessionId === agent.sessionId && (!current.agentId || current.agentId === agent.agentId) ? current : null
-    },
-  )
-  useEffect(() => { if (enabled) navigator.warmLaunch(agent.kernelId) }, [navigator, agent.kernelId, enabled])
+  const { config, launch, supportsServiceTier, readFailed } = useAgentConfiguration(navigator, agent, enabled, given)
   const [open, setOpen] = useState<{ readonly field: AgentMenuField; readonly anchor: HTMLElement; readonly focus: boolean; readonly unifiedModel?: boolean } | null>(null)
-  const reads = useRef(0)
   const leaving = useRef<ReturnType<typeof setTimeout> | null>(null)
   const cancelClose = () => { if (leaving.current !== null) { clearTimeout(leaving.current); leaving.current = null } }
   // While choices are open, a pointer on its way into them may cross other rows: what those rows would do waits until it stops aiming.
@@ -99,35 +74,9 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
     leaving.current = setTimeout(() => { leaving.current = null; afterAim(anchor, work) }, 100)
   }
   useEffect(() => {
-    setOpen(null); setReadFailed(false)
+    setOpen(null)
     return () => { cancelClose() }
   }, [navigator, agent.kernelId, agent.sessionId, agent.agentId])
-  useEffect(() => {
-    if (!enabled) return
-    const request = ++reads.current
-    let attempts = 0
-    // A failed background read leaves the last known configuration visible and is read again with growing pauses, only while the tab is shown.
-    const stop = pollWhileVisible(async () => {
-      const force = revision !== null || attempts++ > 0
-      try {
-        const value = await navigator.prompts.configuration(agent, force)
-        if (request === reads.current) { setResolved({ key, config: value }); setReadFailed(false) }
-        return pollDone
-      } catch (error) {
-        if (request !== reads.current || error instanceof AgentLeftRoom) return pollDone
-        setReadFailed(true)
-        if (!isKernelAwayMessage(error instanceof Error ? error.message : String(error))) reportBackgroundReadError("agent-settings.read", error)
-        throw error
-      }
-    }, { intervalMs: 5000 })
-    return () => { reads.current++; stop() }
-  }, [navigator, agent.kernelId, agent.sessionId, agent.agentId, revision, enabled])
-  useEffect(() => {
-    if (!enabled || !config) return
-    if (config.workerKernelId) navigator.warmLaunch(agent.kernelId, { provider: "", account: "", workerKernelId: config.workerKernelId })
-    navigator.warmLaunch(agent.kernelId, { provider: hasNamedProvider(config.provider) ? config.provider : "", account: config.accountProfile, ...(config.workerKernelId ? { workerKernelId: config.workerKernelId } : {}) }, config.workspaceId)
-    navigator.rememberAgentConfiguration(agent, config)
-  }, [navigator, agent.kernelId, agentKey, config, enabled])
   const aimDocument = open?.anchor.ownerDocument ?? null
   useEffect(() => {
     if (!aimDocument) return
