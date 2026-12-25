@@ -193,14 +193,17 @@ class KioskScreenTests(unittest.TestCase):
         self.assertFalse(ctrl.display_off)
         self.assertFalse(ctrl.cover_visible)
 
-        # Hardware power-key press while unlocked also commits cover BEFORE display_off.
+        # Hardware power-key press while unlocked defers blanking by TALK_SECOND_PRESS_SECS (0.35 s)
+        # so a double press can talk without locking or flashing black; then commits cover BEFORE display_off.
         events.clear()
         self.assertIsNone(ctrl.on_power_key(1, 10.0))
-        self.assertEqual(ctrl.on_power_key(0, 10.1), "blank")
+        self.assertEqual(ctrl.on_power_key(0, 10.1), "pending_blank")
+        self.assertEqual(events, [])
+        self.assertEqual(ctrl.on_unlocked_blank_timeout(10.1 + ks.TALK_SECOND_PRESS_SECS), "blank")
         self.assertTrue(ctrl.cover_visible)
         self.assertFalse(ctrl.display_off)
         self.assertEqual(events, ["show_cover"])
-        ctrl.on_cover_committed(10.12)
+        ctrl.on_cover_committed(10.1 + ks.TALK_SECOND_PRESS_SECS + 0.02)
         self.assertTrue(ctrl.display_off)
         self.assertEqual(events, ["show_cover", "display_off"])
 
@@ -212,15 +215,17 @@ class KioskScreenTests(unittest.TestCase):
                 ctrl, events, scheduled, releases = self._make_controller(auto_commit=True)
                 ctrl.set_initial_lock(False, True, 0.0)
 
-                # Press hardware power key at t=10.0 -> locks + commits cover -> DPMS off.
+                # Press hardware power key at t=10.0 -> locks + commits cover after 0.35 s -> DPMS off.
                 self.assertIsNone(ctrl.on_power_key(1, 10.0))
-                self.assertEqual(ctrl.on_power_key(0, 10.1), "blank")
-                ctrl.on_lock_changed(True, True, 10.15)
+                self.assertEqual(ctrl.on_power_key(0, 10.1), "pending_blank")
+                t_blank = 10.1 + ks.TALK_SECOND_PRESS_SECS
+                self.assertEqual(ctrl.on_unlocked_blank_timeout(t_blank), "blank")
+                ctrl.on_lock_changed(True, True, t_blank + 0.05)
                 self.assertTrue(ctrl.cover_visible)
                 self.assertTrue(ctrl.display_off)
 
                 # Wake rapidly at +0.5 s / +1.0 s / +2.0 s after lock.
-                t_wake = 10.1 + wake_offset
+                t_wake = t_blank + wake_offset
                 self.assertIsNone(ctrl.on_power_key(1, t_wake - 0.05))
                 self.assertEqual(ctrl.on_power_key(0, t_wake), "wake")
                 self.assertFalse(ctrl.display_off)
@@ -237,7 +242,7 @@ class KioskScreenTests(unittest.TestCase):
                 # Cover release timer must extend at least to LOCK_COVER_MIN_LOCK_AGE_SECS after lock.
                 scheduled_wait = releases[-1][1]
                 release_at = t_wake + scheduled_wait
-                self.assertGreaterEqual(release_at, 10.1 + ks.LOCK_COVER_MIN_LOCK_AGE_SECS - 1e-6)
+                self.assertGreaterEqual(release_at, t_blank + ks.LOCK_COVER_MIN_LOCK_AGE_SECS - 1e-6)
                 self.assertGreaterEqual(scheduled_wait, ks.LOCK_COVER_WAKE_PAINT_SECS - 1e-6)
 
                 # Once the lock-paint settle deadline arrives, cover lifts and 7 s idle timer arms.
@@ -273,36 +278,38 @@ class KioskScreenTests(unittest.TestCase):
         self.assertFalse(ctrl.cover_visible)
 
     def test_delayed_lock_file_after_rapid_power_wake_does_not_reblank_screen(self):
-        # User presses KEY_POWER (pin configured), wakes at +0.2 s before device-lock.json arrives.
+        # User presses KEY_POWER (pin configured), single-press blank fires, wakes rapidly before device-lock.json arrives.
         ctrl, events, _scheduled, _releases = self._make_controller(auto_commit=True)
         ctrl.set_initial_lock(False, True, 0.0)
 
         self.assertIsNone(ctrl.on_power_key(1, 10.0))
-        self.assertEqual(ctrl.on_power_key(0, 10.05), "blank")
-        self.assertEqual(ctrl.on_power_key(1, 10.20), "talk")
-        self.assertIsNone(ctrl.on_power_key(0, 10.25))
+        self.assertEqual(ctrl.on_power_key(0, 10.05), "pending_blank")
+        self.assertEqual(ctrl.on_unlocked_blank_timeout(10.05 + ks.TALK_SECOND_PRESS_SECS), "blank")
+        self.assertIsNone(ctrl.on_power_key(1, 10.50))
+        self.assertEqual(ctrl.on_power_key(0, 10.55), "wake")
         self.assertFalse(ctrl.screen_off)
         self.assertFalse(ctrl.display_off)
         self.assertTrue(ctrl.cover_visible)
 
-        # Kernel writes device-lock.json at t=10.30: must NOT re-blank the freshly woken display,
+        # Kernel writes device-lock.json at t=10.60: must NOT re-blank the freshly woken display,
         # and must keep cover up until lock-paint settle completes.
-        ctrl.on_lock_changed(True, True, 10.30)
+        ctrl.on_lock_changed(True, True, 10.60)
         self.assertFalse(ctrl.screen_off)
         self.assertFalse(ctrl.display_off)
         self.assertTrue(ctrl.cover_visible)
-        self.assertIsNone(ctrl.on_cover_release_timeout(10.50))
+        self.assertIsNone(ctrl.on_cover_release_timeout(10.80))
         self.assertTrue(ctrl.cover_visible)
 
     def test_power_key_lock_race_all_delivery_orders_stay_blanked(self):
-        # Order 1: KEY_POWER down -> KEY_POWER up -> device-lock.json locked=True.
+        # Order 1: KEY_POWER down -> KEY_POWER up -> blank timer -> device-lock.json locked=True.
         ctrl, events, _scheduled, _releases = self._make_controller(auto_commit=False)
         ctrl.set_initial_lock(False, True, 0.0)
         self.assertIsNone(ctrl.on_power_key(1, 10.0))
-        self.assertEqual(ctrl.on_power_key(0, 10.08), "blank")
-        ctrl.on_lock_changed(True, True, 10.10)
+        self.assertEqual(ctrl.on_power_key(0, 10.08), "pending_blank")
+        self.assertEqual(ctrl.on_unlocked_blank_timeout(10.08 + ks.TALK_SECOND_PRESS_SECS), "blank")
+        ctrl.on_lock_changed(True, True, 10.45)
         self.assertTrue(ctrl.screen_off)
-        ctrl.on_cover_committed(10.12)
+        ctrl.on_cover_committed(10.47)
         self.assertTrue(ctrl.display_off)
         self.assertEqual(events, ["show_cover", "display_off"])
 
@@ -352,9 +359,9 @@ class KioskScreenTests(unittest.TestCase):
 
     def test_double_power_press_before_cover_commit_cancels_pending_power_off(self):
         ctrl, events, _scheduled, _releases = self._make_controller(auto_commit=False)
-        ctrl.set_initial_lock(False, True, 0.0)
+        ctrl.set_initial_lock(True, True, 0.0)
 
-        # Power press 1 starts blanking (cover shown, awaiting Wayland commit).
+        # Locked & lit: Power press 1 starts blanking (cover shown, awaiting Wayland commit).
         ctrl.on_power_key(1, 10.0)
         self.assertEqual(ctrl.on_power_key(0, 10.05), "blank")
         self.assertEqual(events, ["show_cover"])
@@ -402,47 +409,43 @@ class KioskScreenTests(unittest.TestCase):
             self.assertIn("display_on", events)
 
         with self.subTest("unlocked and lit"):
-            ctrl, _events, _scheduled, _releases, talks = self._talking_controller(False)
-            self.assertEqual(self._press_twice(ctrl, 10.0), ("blank", "talk"))
+            # Row 2429: double press while unlocked talks without locking, blanking, or showing a cover.
+            ctrl, events, _scheduled, _releases, talks = self._talking_controller(False)
+            self.assertEqual(self._press_twice(ctrl, 10.0), ("pending_blank", "talk"))
             self.assertIsNone(ctrl.on_power_key(0, 10.35))
-            ctrl.on_lock_changed(True, True, 10.4)
             self.assertEqual(len(talks), 1)
-            self.assertEqual((ctrl.screen_off, ctrl.display_off), (False, False))
-            self.assertTrue(ctrl.cover_visible, "the unlocked screen must not show")
-            self.assertEqual(ctrl.on_page_shows((True, False), 10.6), "drawn")
-            self.assertEqual(ctrl.on_cover_release_timeout(10.7), "hide_cover")
+            self.assertEqual((ctrl.screen_off, ctrl.display_off, ctrl.cover_visible), (False, False, False))
+            self.assertEqual(events, [], "zero black flash or cover on unlocked double press")
+            self.assertIsNone(ctrl.on_unlocked_blank_timeout(11.0), "pending blank was cancelled by press 2")
+            # A single power press ends unlocked talk without locking or blanking.
+            self.assertIsNone(ctrl.on_power_key(1, 12.0))
+            self.assertEqual(ctrl.on_power_key(0, 12.08), "stop_talk")
+            self.assertEqual(talks[1:], [None])
+            self.assertEqual((ctrl.screen_off, ctrl.display_off, ctrl.cover_visible), (False, False, False))
 
         with self.subTest("unlocked and dark"):
             ctrl, events, _scheduled, _releases, talks = self._talking_controller(False)
             ctrl._request_blank(5.0)
             self.assertEqual(self._press_twice(ctrl, 10.0, gap=0.3), ("wake", "talk"))
-            self.assertTrue(ctrl.cover_visible, "the unlocked screen must not show")
             self.assertIsNone(ctrl.on_power_key(0, 10.45))
-            del events[:]
-            ctrl.on_lock_changed(True, True, 10.5)
-            self.assertNotIn("display_off", events)
+            self.assertEqual(len(talks), 1)
             self.assertFalse(ctrl.screen_off)
-            self.assertTrue(ctrl.cover_visible)
-            self.assertEqual(ctrl.on_page_shows((True, False), 10.7), "drawn")
+            self.assertFalse(ctrl.display_off)
 
-        # The machine locks a phone without a PIN too, and its word can come after the second press.
+        # Without a PIN, an unlocked double press also talks without locking.
         for dark in (False, True):
             with self.subTest("without a PIN", dark=dark):
                 ctrl, events, _scheduled, _releases, talks = self._talking_controller(False, pin=False)
                 if dark:
                     ctrl._request_blank(5.0)
-                self.assertEqual(self._press_twice(ctrl, 10.0), ("wake" if dark else "blank", "talk"))
+                self.assertEqual(self._press_twice(ctrl, 10.0), ("wake" if dark else "pending_blank", "talk"))
                 self.assertIsNone(ctrl.on_power_key(0, 10.35))
-                del events[:]
-                ctrl.on_lock_changed(True, False, 10.4)
-                self.assertNotIn("display_off", events)
+                self.assertEqual(len(talks), 1)
                 self.assertFalse(ctrl.screen_off)
-                self.assertEqual(ctrl.on_page_shows((True, False), 10.6), "drawn")
-                self.assertEqual(ctrl.on_cover_release_timeout(10.7), "hide_cover")
 
     def test_one_press_stays_one_press(self):
-        # A single press darkens the screen on its release, with no wait for a second one.
-        ctrl, events, _scheduled, _releases, talks = self._talking_controller(False)
+        # Locked single press darkens the screen immediately on its release, with no wait.
+        ctrl, events, _scheduled, _releases, talks = self._talking_controller(True)
         ctrl.on_power_key(1, 10.0)
         self.assertEqual(ctrl.on_power_key(0, 10.05), "blank")
         self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
@@ -450,6 +453,16 @@ class KioskScreenTests(unittest.TestCase):
         self.assertIsNone(ctrl.on_power_key(1, 10.05 + ks.TALK_SECOND_PRESS_SECS + 0.01))
         self.assertEqual(ctrl.on_power_key(0, 10.5), "wake")
         self.assertEqual(talks, [])
+
+        # Unlocked single press darkens the screen after TALK_SECOND_PRESS_SECS (0.35 s) when no second press arrives.
+        ctrl_u, events_u, _sched_u, _rel_u, talks_u = self._talking_controller(False)
+        ctrl_u.on_power_key(1, 10.0)
+        self.assertEqual(ctrl_u.on_power_key(0, 10.05), "pending_blank")
+        self.assertEqual(events_u, [])
+        self.assertIsNone(ctrl_u.on_unlocked_blank_timeout(10.30))
+        self.assertEqual(ctrl_u.on_unlocked_blank_timeout(10.05 + ks.TALK_SECOND_PRESS_SECS), "blank")
+        self.assertEqual(events_u, ["show_cover", "cover_committed", "display_off"])
+        self.assertEqual(talks_u, [])
 
         # The third quick press is a first one again; a long press is no first press.
         ctrl, _events, _scheduled, _releases, talks = self._talking_controller(True)
@@ -680,7 +693,8 @@ class KioskScreenTests(unittest.TestCase):
         ctrl, events, _scheduled, releases = self._make_controller(auto_commit=True)
         ctrl.set_initial_lock(False, False, 0.0)
         ctrl.on_power_key(1, 5.0)
-        self.assertEqual(ctrl.on_power_key(0, 5.1), "blank")
+        self.assertEqual(ctrl.on_power_key(0, 5.1), "pending_blank")
+        self.assertEqual(ctrl.on_unlocked_blank_timeout(5.1 + ks.TALK_SECOND_PRESS_SECS), "blank")
         self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
         ctrl.on_power_key(1, 5.5)
         self.assertEqual(ctrl.on_power_key(0, 5.6), "wake")
@@ -691,14 +705,15 @@ class KioskScreenTests(unittest.TestCase):
     def test_short_power_press_blanks_and_wakes_while_long_press_ignored(self):
         ctrl, events, scheduled, releases = self._make_controller()
         ctrl.set_initial_lock(False, True, 0.0)
-        # Unlocked screen ON -> short power press commits cover then blanks screen.
+        # Unlocked screen ON -> short power press commits cover then blanks screen after 0.35 s window.
         self.assertIsNone(ctrl.on_power_key(1, 10.0))
-        self.assertEqual(ctrl.on_power_key(0, 10.15), "blank")
+        self.assertEqual(ctrl.on_power_key(0, 10.15), "pending_blank")
+        self.assertEqual(ctrl.on_unlocked_blank_timeout(10.15 + ks.TALK_SECOND_PRESS_SECS), "blank")
         self.assertTrue(ctrl.screen_off)
         self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
 
         # Kernel writes device-lock.json (locked=True) right after power press: stays off.
-        ctrl.on_lock_changed(True, True, 10.2)
+        ctrl.on_lock_changed(True, True, 10.55)
         self.assertTrue(ctrl.screen_off)
         self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
 
@@ -1004,8 +1019,9 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_page_shows((False, False), 0.0)
         ctrl.pin_configured = True
         ctrl.on_power_key(1, 1.0)
-        self.assertEqual(ctrl.on_power_key(0, 1.1), "blank")
-        ctrl.on_call_state(True, False, 1.2)
+        self.assertEqual(ctrl.on_power_key(0, 1.1), "pending_blank")
+        self.assertEqual(ctrl.on_unlocked_blank_timeout(1.1 + ks.TALK_SECOND_PRESS_SECS), "blank")
+        ctrl.on_call_state(True, False, 1.5)
         ctrl.on_cover_release_timeout(3.0)
         ctrl.on_call_state(False, False, 4.0)
         self.assertFalse(ctrl.cover_visible)
@@ -1335,16 +1351,17 @@ class KioskScreenTests(unittest.TestCase):
         )
         ctrl.set_initial_lock(False, True, 0.0)
         ctrl.on_power_key(1, 1.0)
-        self.assertEqual(ctrl.on_power_key(0, 1.1), "blank")
-        ctrl.on_cover_committed(1.15)
+        self.assertEqual(ctrl.on_power_key(0, 1.1), "pending_blank")
+        self.assertEqual(ctrl.on_unlocked_blank_timeout(1.1 + ks.TALK_SECOND_PRESS_SECS), "blank")
+        ctrl.on_cover_committed(1.1 + ks.TALK_SECOND_PRESS_SECS + 0.05)
         self.assertFalse(ctrl.display_off)
         self.assertFalse(ctrl.screen_off)
         self.assertTrue(ctrl.cover_visible)
         # Cover release timer must be scheduled so the user is never stranded on a black cover.
         self.assertTrue(any(ev.startswith("release:") for ev in events))
         # Once lock-paint settle completes, cover hides, idle timer arms, and touch works again.
-        ctrl.on_lock_changed(True, True, 1.2)
-        t_release = 1.1 + ks.LOCK_COVER_MIN_LOCK_AGE_SECS + 0.05
+        ctrl.on_lock_changed(True, True, 1.55)
+        t_release = 1.1 + ks.TALK_SECOND_PRESS_SECS + ks.LOCK_COVER_MIN_LOCK_AGE_SECS + 0.05
         self.assertEqual(
             ctrl.on_cover_release_timeout(t_release),
             "hide_cover",
@@ -1657,6 +1674,69 @@ class KioskScreenTests(unittest.TestCase):
                 self.assertTrue(ctrl2.screen_off, "non-monotonic event timestamp must fall back to time.monotonic()")
             finally:
                 ks.time.monotonic = orig_monotonic
+
+    def test_row_2429_unlocked_talk_stop_touch_dismiss_and_mid_talk_lock(self):
+        # 1. Unlocked double press starts talk with zero cover/blank; single Power stops talk without locking;
+        #    a following single Power press locks and blanks at +0.35 s.
+        blank_timers = []
+        talks = []
+        ctrl, events, _sched, _rel = self._make_controller(
+            talk=talks.append,
+            schedule_unlocked_blank=lambda secs: blank_timers.append(("schedule", secs)),
+            cancel_unlocked_blank=lambda: blank_timers.append(("cancel", None)),
+        )
+        ctrl.set_initial_lock(False, True, 0.0)
+        ctrl.on_page_shows((False, False), 0.0)
+        self.assertIsNone(ctrl.on_power_key(1, 10.0))
+        self.assertEqual(ctrl.on_power_key(0, 10.08), "pending_blank")
+        self.assertEqual(blank_timers[-1], ("schedule", ks.TALK_SECOND_PRESS_SECS))
+        self.assertEqual(ctrl.on_power_key(1, 10.22), "talk")
+        self.assertEqual(blank_timers[-1], ("cancel", None))
+        self.assertIsNone(ctrl.on_power_key(0, 10.30))
+        self.assertEqual((talks, events, ctrl.cover_visible, ctrl.screen_off), ([True], [], False, False))
+
+        # Single Power press while unlocked talk is active only stops talk (no blank, no cover, no double-press arm).
+        self.assertIsNone(ctrl.on_power_key(1, 12.0))
+        self.assertEqual(ctrl.on_power_key(0, 12.08), "stop_talk")
+        self.assertEqual((talks, events, ctrl.talking, ctrl.screen_off), ([True, False], [], False, False))
+
+        # Immediate next single Power press (even 0.15 s later) starts a normal lock/blank after 0.35 s, NOT talk.
+        self.assertIsNone(ctrl.on_power_key(1, 12.23))
+        self.assertEqual(ctrl.on_power_key(0, 12.31), "pending_blank")
+        self.assertEqual(ctrl.on_unlocked_blank_timeout(12.31 + ks.TALK_SECOND_PRESS_SECS), "blank")
+        self.assertTrue(ctrl.screen_off)
+        self.assertEqual(talks, [True, False])
+
+        # 2. Touch dismiss on the unlocked panel clears page_listens -> ends talk so next Power press locks cleanly.
+        talks2 = []
+        ctrl2, events2, _sched2, _rel2 = self._make_controller(talk=talks2.append)
+        ctrl2.set_initial_lock(False, True, 0.0)
+        ctrl2.on_power_key(1, 20.0)
+        ctrl2.on_power_key(0, 20.08)
+        self.assertEqual(ctrl2.on_power_key(1, 20.22), "talk")
+        ctrl2.on_power_key(0, 20.30)
+        ctrl2.on_page_listens(True, 20.40)
+        self.assertTrue(ctrl2.talking)
+        ctrl2.on_page_listens(False, 22.0)
+        self.assertFalse(ctrl2.talking)
+        self.assertEqual(talks2, [True, False])
+        ctrl2.on_power_key(1, 25.0)
+        self.assertEqual(ctrl2.on_power_key(0, 25.08), "pending_blank")
+        self.assertEqual(ctrl2.on_unlocked_blank_timeout(25.08 + ks.TALK_SECOND_PRESS_SECS), "blank")
+        self.assertTrue(ctrl2.screen_off)
+
+        # 3. If the phone locks in between while unlocked talk is running, unlocked talk ends and screen blanks.
+        talks3 = []
+        ctrl3, _events3, _sched3, _rel3 = self._make_controller(talk=talks3.append)
+        ctrl3.set_initial_lock(False, True, 0.0)
+        ctrl3.on_power_key(1, 30.0)
+        ctrl3.on_power_key(0, 30.08)
+        self.assertEqual(ctrl3.on_power_key(1, 30.22), "talk")
+        ctrl3.on_power_key(0, 30.30)
+        ctrl3.on_lock_changed(True, True, 31.0)
+        self.assertFalse(ctrl3.talking)
+        self.assertTrue(ctrl3.screen_off)
+        self.assertEqual(talks3, [True, False])
 
 
 if __name__ == "__main__":

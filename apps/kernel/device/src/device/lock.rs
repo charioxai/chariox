@@ -117,6 +117,8 @@ struct LockInner {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     talk: Mutex<Option<crate::local::LockTalk>>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    last_talk_ended_at: Mutex<Option<std::time::Instant>>,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     talk_to: Mutex<Option<crate::local::LockTalkAgent>>,
 }
 
@@ -158,6 +160,8 @@ impl LockController {
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk: Mutex::new(None),
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            last_talk_ended_at: Mutex::new(None),
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk_to: Mutex::new(None),
         }))
     }
@@ -174,11 +178,34 @@ impl LockController {
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn set_talk_press(&self, pressed_ms: Option<u64>) {
+        let mut ended = false;
         self.0.talk_press.send_if_modified(|known| {
             let changed = *known != pressed_ms;
+            if known.is_some() && pressed_ms.is_none() {
+                ended = true;
+            }
             *known = pressed_ms;
             changed
         });
+        if ended {
+            *self
+                .0
+                .last_talk_ended_at
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(std::time::Instant::now());
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn talk_active_or_just_ended(&self, grace: std::time::Duration) -> bool {
+        if self.talk().is_some() || self.0.talk_press.borrow().is_some() {
+            return true;
+        }
+        self.0
+            .last_talk_ended_at
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some_and(|ended_at| ended_at.elapsed() < grace)
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -213,8 +240,17 @@ impl LockController {
             .talk
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let ended = known.is_some() && talk.is_none();
         let changed = *known != talk;
         *known = talk;
+        drop(known);
+        if ended {
+            *self
+                .0
+                .last_talk_ended_at
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(std::time::Instant::now());
+        }
         changed
     }
 
@@ -1195,7 +1231,13 @@ pub mod linux {
 
     const EV_KEY: u16 = 1;
     const KEY_POWER: u16 = 116;
+    /// `<linux/input.h>`: `_IOW('E', 0xa0, int)` — stamp evdev events on `CLOCK_MONOTONIC`.
+    const EVIOCSCLOCKID: libc::Ioctl = 0x4004_45a0 as libc::Ioctl;
     pub const POWER_SHORT_PRESS_MAX: std::time::Duration = std::time::Duration::from_millis(1500);
+    /// Matches `TALK_SECOND_PRESS_SECS = 0.35` in `kiosk_screen.py` (row 2429).
+    pub const POWER_DOUBLE_PRESS_WINDOW: std::time::Duration =
+        std::time::Duration::from_millis(350);
+    const TALK_END_LOCK_GRACE: std::time::Duration = std::time::Duration::from_millis(150);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum PowerKeyEvent {
@@ -1203,9 +1245,22 @@ pub mod linux {
         Release,
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PowerKeyOutcome {
+        None,
+        /// A short single press completed on an awake, non-talking screen; lock after
+        /// `POWER_DOUBLE_PRESS_WINDOW` unless a second press cancels it.
+        PendingLock,
+        /// A second press arrived within `POWER_DOUBLE_PRESS_WINDOW`, cancelling any pending lock.
+        DoublePress,
+    }
+
     #[derive(Debug, Default)]
     pub struct PowerKeyTracker {
-        pressed_at: Option<(std::time::Instant, bool)>,
+        pressed_at: Option<(std::time::Duration, bool, bool)>,
+        pending_release_at: Option<std::time::Duration>,
+        suppress_release: bool,
+        origin: Option<std::time::Instant>,
     }
 
     impl PowerKeyTracker {
@@ -1218,16 +1273,56 @@ pub mod linux {
             at: std::time::Instant,
             screen_blanked: bool,
         ) -> bool {
+            let origin = *self.origin.get_or_insert(at);
+            let elapsed = at.saturating_duration_since(origin);
+            matches!(
+                self.on_power_event(event, elapsed, screen_blanked, false),
+                PowerKeyOutcome::PendingLock
+            )
+        }
+
+        /// Monotonic-timestamp power-key tracker used by `watch_power_key_device` (row 2429):
+        /// distinguishes single-press lock, double-press talk (cancels pending lock), and
+        /// single-press stop-talk (never locks).
+        pub fn on_power_event(
+            &mut self,
+            event: PowerKeyEvent,
+            at: std::time::Duration,
+            screen_blanked: bool,
+            talking: bool,
+        ) -> PowerKeyOutcome {
             match event {
                 PowerKeyEvent::Press => {
-                    self.pressed_at = Some((at, screen_blanked));
-                    false
+                    if let Some(release_at) = self.pending_release_at.take() {
+                        if at >= release_at
+                            && at.saturating_sub(release_at) <= POWER_DOUBLE_PRESS_WINDOW
+                        {
+                            self.pressed_at = None;
+                            self.suppress_release = true;
+                            return PowerKeyOutcome::DoublePress;
+                        }
+                    }
+                    self.suppress_release = false;
+                    self.pressed_at = Some((at, screen_blanked, talking));
+                    PowerKeyOutcome::None
                 }
                 PowerKeyEvent::Release => {
-                    let Some((down_at, was_blanked)) = self.pressed_at.take() else {
-                        return false;
+                    if self.suppress_release {
+                        self.suppress_release = false;
+                        self.pressed_at = None;
+                        return PowerKeyOutcome::None;
+                    }
+                    let Some((down_at, was_blanked, was_talking)) = self.pressed_at.take() else {
+                        return PowerKeyOutcome::None;
                     };
-                    !was_blanked && at.saturating_duration_since(down_at) < POWER_SHORT_PRESS_MAX
+                    if at.saturating_sub(down_at) >= POWER_SHORT_PRESS_MAX {
+                        return PowerKeyOutcome::None;
+                    }
+                    if was_blanked || was_talking || talking {
+                        return PowerKeyOutcome::None;
+                    }
+                    self.pending_release_at = Some(at);
+                    PowerKeyOutcome::PendingLock
                 }
             }
         }
@@ -1254,6 +1349,13 @@ pub mod linux {
 
     /// Parses one raw Linux `struct input_event` buffer and returns a `KEY_POWER` press or release.
     pub fn parse_input_event_power_key(bytes: &[u8]) -> Option<PowerKeyEvent> {
+        parse_input_event_power_key_with_time(bytes).map(|(ev, _)| ev)
+    }
+
+    /// Parses one raw Linux `struct input_event` buffer into `(event, timestamp)`.
+    pub fn parse_input_event_power_key_with_time(
+        bytes: &[u8],
+    ) -> Option<(PowerKeyEvent, Option<std::time::Duration>)> {
         let timeval_len = std::mem::size_of::<libc::timeval>();
         let event_len = std::mem::size_of::<libc::input_event>();
         if bytes.len() < event_len || timeval_len + 8 > bytes.len() {
@@ -1270,11 +1372,26 @@ pub mod linux {
         if ev_type != EV_KEY || code != KEY_POWER {
             return None;
         }
-        match value {
-            1 => Some(PowerKeyEvent::Press),
-            0 => Some(PowerKeyEvent::Release),
-            _ => None,
+        let event = match value {
+            1 => PowerKeyEvent::Press,
+            0 => PowerKeyEvent::Release,
+            _ => return None,
+        };
+        let mut tv = std::mem::MaybeUninit::<libc::timeval>::uninit();
+        // SAFETY: `bytes.len() >= timeval_len` was checked above and `timeval` is POD.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                tv.as_mut_ptr().cast::<u8>(),
+                timeval_len,
+            );
         }
+        // SAFETY: all bytes of `tv` were just initialized.
+        let tv = unsafe { tv.assume_init() };
+        let timestamp = (tv.tv_sec >= 0 && tv.tv_usec >= 0).then(|| {
+            std::time::Duration::new(tv.tv_sec as u64, (tv.tv_usec as u32).saturating_mul(1000))
+        });
+        Some((event, timestamp))
     }
 
     pub fn discover_power_key_devices_in(
@@ -1358,6 +1475,11 @@ pub mod linux {
                 }
                 Err(_) => return,
             };
+            use std::os::fd::AsRawFd as _;
+            let clock_id: libc::c_int = libc::CLOCK_MONOTONIC;
+            // SAFETY: EVIOCSCLOCKID reads a single `int` clock id and mutates only kernel fd state.
+            let monotonic_clock =
+                unsafe { libc::ioctl(file.as_raw_fd(), EVIOCSCLOCKID, &clock_id) } == 0;
             let Ok(async_fd) = AsyncFd::new(file) else {
                 return;
             };
@@ -1365,35 +1487,87 @@ pub mod linux {
             let mut buf = vec![0u8; event_len];
             let mut filled = 0usize;
             let mut tracker = PowerKeyTracker::default();
+            let fallback_origin = std::time::Instant::now();
+            let mut pending_lock_deadline: Option<tokio::time::Instant> = None;
+            let mut talk_press_rx = controller.subscribe_talk_press();
             loop {
-                let Ok(mut guard) = async_fd.readable().await else {
-                    break;
-                };
-                match guard.try_io(|inner| inner.get_ref().read(&mut buf[filled..])) {
-                    Ok(Ok(0)) => break,
-                    Ok(Ok(n)) => {
-                        filled += n;
-                        if filled == event_len {
-                            filled = 0;
-                            if let Some(ev) = parse_input_event_power_key(&buf) {
-                                let should_lock = tracker.on_event(
-                                    ev,
-                                    std::time::Instant::now(),
-                                    controller.is_screen_blanked(),
-                                );
-                                if should_lock && controller.lock_from_power_or_sleep().await {
-                                    log_info(
-                                        "device locked by power button",
-                                        serde_json::json!({ "device": path.display().to_string() }),
-                                    );
-                                    tell.changed();
-                                }
-                            }
+                tokio::select! {
+                    biased;
+                    changed = talk_press_rx.changed(), if pending_lock_deadline.is_some() => {
+                        if changed.is_ok() && talk_press_rx.borrow_and_update().is_some() {
+                            pending_lock_deadline = None;
                         }
                     }
-                    Ok(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Ok(Err(_)) => break,
-                    Err(_would_block) => continue,
+                    readable = async_fd.readable() => {
+                        let Ok(mut guard) = readable else {
+                            break;
+                        };
+                        match guard.try_io(|inner| inner.get_ref().read(&mut buf[filled..])) {
+                            Ok(Ok(0)) => break,
+                            Ok(Ok(n)) => {
+                                filled += n;
+                                if filled == event_len {
+                                    filled = 0;
+                                    if let Some((ev, ev_time)) = parse_input_event_power_key_with_time(&buf) {
+                                        let at = if monotonic_clock {
+                                            ev_time.unwrap_or_else(|| fallback_origin.elapsed())
+                                        } else {
+                                            fallback_origin.elapsed()
+                                        };
+                                        let outcome = tracker.on_power_event(
+                                            ev,
+                                            at,
+                                            controller.is_screen_blanked(),
+                                            controller.talk_active_or_just_ended(TALK_END_LOCK_GRACE),
+                                        );
+                                        match outcome {
+                                            PowerKeyOutcome::PendingLock if !controller.is_locked() => {
+                                                if controller.has_own_screen() {
+                                                    pending_lock_deadline = Some(
+                                                        tokio::time::Instant::now()
+                                                            + POWER_DOUBLE_PRESS_WINDOW,
+                                                    );
+                                                } else if controller
+                                                    .lock_from_power_or_sleep()
+                                                    .await
+                                                {
+                                                    log_info(
+                                                        "device locked by power button",
+                                                        serde_json::json!({ "device": path.display().to_string() }),
+                                                    );
+                                                    tell.changed();
+                                                }
+                                            }
+                                            PowerKeyOutcome::DoublePress => {
+                                                pending_lock_deadline = None;
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Ok(Err(_)) => break,
+                            Err(_would_block) => continue,
+                        }
+                    }
+                    _ = async {
+                        match pending_lock_deadline {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        pending_lock_deadline = None;
+                        if !controller.talk_active_or_just_ended(TALK_END_LOCK_GRACE)
+                            && controller.lock_from_power_or_sleep().await
+                        {
+                            log_info(
+                                "device locked by power button",
+                                serde_json::json!({ "device": path.display().to_string() }),
+                            );
+                            tell.changed();
+                        }
+                    }
                 }
             }
             tokio::time::sleep(INITIAL_RETRY).await;
