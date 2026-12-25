@@ -914,6 +914,234 @@ test('a first-paint sheet asks for its keys and its used selectors in one gap of
  assert.equal((await run(new Set(['a sheet of another site']))).gaps,1);
 });
 
+test('row 2285: crossOriginSheet caches sanitized drafts and parsed rules across calls and prunes without re-parsing', async () => {
+  const sheet = `.in{background:url(a.png)}\n.out{color:red}\n`.repeat(2000);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { async read() { return Buffer.from(sheet); } } } } });
+  const seen = [];
+  mirror.evaluate = pageSheets(seen, undefined, undefined, selector => selector === '.in');
+  const world = { connection: { async send() { throw Error('unexpected'); } }, sessionId: 'S', frame: { id: 'F', url: 'https://site.example/' }, ref: 'observer' };
+  const [full1, used1] = await mirror.crossOriginSheet(world, 'https://cdn.example/a.css', 'n1');
+  assert.equal(mirror.sanitizedSheets.size, 1, 'sanitized draft is cached after first call');
+  const cachedEntry = [...mirror.sanitizedSheets.values()][0];
+  assert.ok(Array.isArray(cachedEntry.rules) && cachedEntry.rules.length > 0, 'parsed rules are cached on the sanitized entry');
+  assert.deepEqual(cachedEntry.selectors, ['.in', '.out']);
+  assert.match(used1, /\.in\{background: ?url\("mr:r1"\)/);
+  assert.doesNotMatch(used1, /\.out/);
+  // Second call reuses the exact cached entry and produces byte-identical output.
+  const [full2, used2] = await mirror.crossOriginSheet(world, 'https://cdn.example/a.css', 'n1');
+  assert.equal(full2, full1);
+  assert.equal(used2, used1);
+  assert.equal([...mirror.sanitizedSheets.values()][0], cachedEntry, 'second call reuses cached sanitized entry');
+});
+
+test('row 2285: sheetOps skips duplicate external sheet delivery when raw bytes are unchanged, and re-delivers when bytes change', async () => {
+  let body = `.in{background:url(a.png)}\n.out{color:red}\n`.repeat(2000);
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { async read() { return Buffer.from(body); } } } } });
+  const seen = [];
+  mirror.evaluate = pageSheets(seen, undefined, undefined, selector => selector === '.in');
+  const world = { connection: { async send() { throw Error('unexpected'); } }, sessionId: 'S', frame: { id: 'F', url: 'https://site.example/' }, ref: 'observer' };
+  const delivered = new Map();
+  const sheet = [{ id: 'n1', url: 'https://cdn.example/a.css', top: true }];
+
+  const first = await mirror.sheetOps(world, sheet, true, false, delivered);
+  assert.equal(first.length, 1, 'first delivery emits css op');
+  const evalsAfterFirst = seen.length;
+
+  // Repeat load event for the exact same sheet id and unchanged bytes: no CDP sheetKeys/usedSelectors, no op.
+  const second = await mirror.sheetOps(world, sheet, true, false, delivered);
+  assert.equal(second.length, 0, 'duplicate load with identical bytes emits no redundant css op');
+  assert.equal(seen.length, evalsAfterFirst, 'duplicate load makes zero renderer evaluate calls');
+
+  // Reload with changed response bytes: re-processes and emits updated op.
+  body = `.in{background:url(b.png)}\n.out{color:blue}\n`.repeat(2000);
+  const third = await mirror.sheetOps(world, sheet, true, false, delivered);
+  assert.equal(third.length, 1, 'changed response bytes still deliver updated css op');
+  assert.ok(seen.length > evalsAfterFirst);
+});
+
+test('row 2285: build() preserves snapshot deliveredSheets across reset so the first unchanged delta load is skipped', async () => {
+  let body = '.a { color: red; }';
+  const connection = { isOpen: () => true, send: async () => ({}) };
+  const tab = { tab_id: 'tab-1', target_id: 'tgt-1', document_id: 'doc-1', url: 'https://site.example/' };
+  const world = { connection, sessionId: 's1', ref: 'm', frame: { id: 'f1', loaderId: 'doc-1', url: 'https://site.example/' } };
+  const stream = {
+    id: 'sub-1', wire: 2, tab_id: 'tab-1', document_id: 'doc-1', policy: 'none',
+    issued: 0, resetAt: 1, acked: 0, bulkSeq: 0, fallback: null, world, layoutKey: '1280x800@1',
+    header: { snapshot_complete: 'false', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false', font_failures: '[]' },
+    sentScroll: [0, 0], attrSequence: new Map(), identity: new Map(), introduced: new Map(),
+    ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), resources: new Map(),
+    deferredSheets: [], deferredAt: 0, fullPending: 0,
+    tileKeys: '', tilesAt: 0, inputAt: 0, wheelAt: Date.now(),
+  };
+  const service = { require: () => stream, streams: new Map([['sub-1', stream]]) };
+  const host = {
+    generation: 1, protection: 'none',
+    tabs: new Map([['tab-1', tab]]),
+    scales: new Map([['tab-1', 1]]),
+    pageSize: () => ({ width: 1280, height: 800 }),
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['tgt-1', 'doc-1']]),
+      sessionsByTarget: new Map([['tgt-1', 's1']]),
+      responseBodies: { stylesheets: () => [], async read() { return Buffer.from(body); } },
+    },
+  };
+  const mirror = new Mirror2({ ...service, host });
+  stream.layoutKey = mirror.layoutKey('tab-1');
+  mirror.syncScriptFonts = async () => {};
+  mirror.protectTargets = async () => {};
+  mirror.askWheelBackground = () => {};
+  mirror.markClosedHosts = async () => false;
+  mirror.regions = { record() {}, endDirectLeases() {} };
+  mirror.frames = {
+    attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }),
+    drain: async () => ({ ops: [], sheetOps: [], resources: [], changed: [] }),
+    project: (_s, d) => d,
+    hasPendingSheets: () => false,
+  };
+  mirror.tiles = async () => [];
+  mirror.viewerOps = (_s, ops) => ops;
+  const sheetRef = { id: 's1', url: 'https://cdn.example/base.css', top: true };
+  mirror.snapshotOnce = async () => ({
+    copy: 1, snapshot_complete: true, title: 'T', scroll: [0, 0], focused: null, focus_visible: false,
+    selection: null, fragment: null, font_failures: [], loaded: 0,
+    nodes: [], ops: [], sheets: [sheetRef], resources: [],
+  });
+  const evals = [];
+  const baseEval = pageSheets(evals);
+  mirror.evaluate = async (w, expr) => {
+    if (expr.includes('.drain(') || expr.includes('.waitDrain(')) {
+      return {
+        snapshot_complete: true, scroll: [0, 0], focused: null, focus_visible: false,
+        selection: null, fragment: null, font_failures: [], loaded: 0,
+        ops: [{ op: 'attr', id: 'n1', name: 'data-tick', value: '1' }],
+        sheets: [sheetRef], resources: [], changed: [],
+      };
+    }
+    if (expr.includes('compatMode')) return false;
+    return baseEval(w, expr);
+  };
+
+  // 1. Reset packet delivers s1 and retains its delivered signature.
+  const resetPacket = await mirror.build(stream, { subscription_id: 'sub-1', generation: 1, after_sequence: 0 }, 'owner', undefined, Date.now(), 0);
+  assert.ok(resetPacket.ops.some(op => op.op === 'css' && op.id === 's1'), 'reset packet emits initial css op for s1');
+  assert.ok(stream.deliveredSheets?.has('s1'), 'reset build() keeps deliveredSheets populated after read()');
+  stream.issued = 1; stream.acked = 1;
+  const evalsAfterReset = evals.length;
+
+  // 2. First late load delta with identical bytes must NOT re-process or re-emit s1.
+  const dupDelta = await mirror.build(stream, { subscription_id: 'sub-1', generation: 1, after_sequence: 1 }, 'owner', undefined, Date.now(), 0);
+  assert.equal(dupDelta.ops.filter(op => op.op === 'css' && op.id === 's1').length, 0, 'first unchanged delta load after reset is skipped');
+  assert.equal(evals.length, evalsAfterReset, 'unchanged delta load triggers no sheetKeys/parse evaluate calls');
+  stream.issued = 2; stream.acked = 2;
+
+  // 3. Delta load with changed bytes re-delivers s1.
+  body = '.a { color: blue; }';
+  const changedDelta = await mirror.build(stream, { subscription_id: 'sub-1', generation: 1, after_sequence: 2 }, 'owner', undefined, Date.now(), 0);
+  assert.equal(changedDelta.ops.filter(op => op.op === 'css' && op.id === 's1').length, 1, 'changed delta bytes still emit updated css op');
+});
+
+test('row 2285: sheetOps tracks delivered signatures for every coalesced duplicate link ID across A -> B -> A reloads', async () => {
+  const cssA = '.theme { color: red; }';
+  const cssB = '.theme { color: blue; }';
+  let body = cssA;
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { async read() { return Buffer.from(body); } } } } });
+  const seen = [];
+  mirror.evaluate = pageSheets(seen);
+  const world = { connection: { async send() { throw Error('unexpected'); } }, sessionId: 'S', frame: { id: 'F', url: 'https://site.example/' }, ref: 'observer' };
+  const delivered = new Map();
+  const both = [
+    { id: 'n1', url: 'https://cdn.example/shared.css', top: true },
+    { id: 'n2', url: 'https://cdn.example/shared.css', top: true },
+  ];
+
+  // Initial delivery of both links to A: coalesced into one read, both IDs recorded.
+  const first = await mirror.sheetOps(world, both, true, false, delivered);
+  assert.deepEqual(first.map(op => op.id), ['n1', 'n2']);
+  assert.ok(delivered.has('n1') && delivered.has('n2'), 'both coalesced link IDs record delivered signature');
+  assert.equal(delivered.get('n1'), delivered.get('n2'));
+  const evalsAfterA = seen.length;
+
+  // Repeat load with unchanged A skips BOTH n1 and n2.
+  const dupA = await mirror.sheetOps(world, both, true, false, delivered);
+  assert.equal(dupA.length, 0, 'repeat load of unchanged A skips both n1 and n2');
+  assert.equal(seen.length, evalsAfterA);
+
+  // Both links reload together with B: both emit B and both update their signature to B.
+  body = cssB;
+  const toB = await mirror.sheetOps(world, both, true, false, delivered);
+  assert.deepEqual(toB.map(op => [op.id, op.css]), [['n1', cssB], ['n2', cssB]]);
+  assert.equal(delivered.get('n1'), delivered.get('n2'), 'both coalesced link IDs update signature to B');
+
+  // n2 reloads back to A: must emit A (must NOT stay stuck on stale B).
+  body = cssA;
+  const backToA = await mirror.sheetOps(world, [both[1]], true, false, delivered);
+  assert.deepEqual(backToA.map(op => [op.id, op.css]), [['n2', cssA]], 'n2 reloading A -> B -> A delivers A instead of sticking on stale B');
+});
+
+test('row 2285: observer skips redundant external sheet re-read on cosmetic link attr change, but re-reads on href mutation', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const observers = [];
+  const makeSheet = href => ({
+    href, disabled: false, media: { mediaText: '' },
+    get cssRules() { throw new Error('SecurityError'); },
+  });
+  const sheet1 = makeSheet('https://cdn.example/base.css');
+  const makeEl = (tag, attrs = {}) => {
+    const el = {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml', isConnected: true,
+      baseURI: 'https://site.example/', childNodes: [], parentNode: null, ownerDocument: null, shadowRoot: null,
+      rel: attrs.rel ?? '',
+      attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+      getAttribute(name) { return el.attributes.find(a => a.name === name)?.value ?? null; },
+      hasAttribute(name) { return el.attributes.some(a => a.name === name); },
+      getBoundingClientRect() { return { x: 0, y: 0, width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 }; },
+      matches() { return false; },
+    };
+    return el;
+  };
+  const html = makeEl('html'), head = makeEl('head'), body = makeEl('body');
+  const link = makeEl('link', { rel: 'stylesheet', href: 'https://cdn.example/base.css' });
+  link.sheet = sheet1;
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 't',
+    documentElement: html, head, body, childNodes: [html], activeElement: body,
+    styleSheets: [sheet1], adoptedStyleSheets: [], location: { href: 'https://site.example/', hash: '' },
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    getElementsByTagName() { return []; }, getSelection() { return null; },
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.ownerDocument = head.ownerDocument = body.ownerDocument = link.ownerDocument = doc;
+  html.parentNode = doc; html.childNodes = [head, body];
+  head.parentNode = body.parentNode = html; head.childNodes = [link]; link.parentNode = head;
+  const win = {
+    document: doc, location: doc.location, scrollX: 0, scrollY: 0, innerWidth: 432, innerHeight: 752,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', content: 'none', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal', fontStretch: '100%' }),
+    addEventListener() {}, removeEventListener() {},
+    MutationObserver: class { constructor(cb) { this.cb = cb; observers.push(this); } observe() {} disconnect() {} },
+    PerformanceObserver: class { observe() {} disconnect() {} },
+    AbortController, URL, TextEncoder, Map, Set, WeakMap, WeakSet, Promise, RegExp, Math, JSON, Object, Array, Number, String, Boolean, Error,
+    setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s1');
+  const snap = obs.snapshot([]);
+  assert.equal(snap.sheets.length, 1, 'initial snapshot queues external stylesheet once');
+
+  // Cosmetic attribute mutation (e.g. data-loaded / class) must NOT re-queue external stylesheet.
+  for (const mo of observers) mo.cb([{ type: 'attributes', target: link, attributeName: 'data-loaded' }]);
+  const afterCosmetic = obs.drain();
+  assert.equal(afterCosmetic.sheets.length, 0, 'cosmetic attribute mutation on link does not re-queue external stylesheet');
+
+  // Explicit href attribute mutation DOES re-queue external stylesheet.
+  for (const mo of observers) mo.cb([{ type: 'attributes', target: link, attributeName: 'href' }]);
+  const afterHref = obs.drain();
+  assert.equal(afterHref.sheets.length, 1, 'href attribute mutation re-queues external stylesheet');
+});
+
 test('Row 342 (b): a sheet prunes from its selector list exactly as usedCss walks its rules',()=>{
  const css=['@charset "utf-8";','@layer base, theme;','.keep { content: "a { b; } c"; }','.drop { color: red; }',
   '@media (max-width: 600px) {\n  .keep { color: blue; }\n  .drop { color: green; }\n}',

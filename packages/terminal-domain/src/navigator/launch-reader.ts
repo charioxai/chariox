@@ -6,7 +6,7 @@
 // fails is read again by the reader itself on a growing pause, for as long as the link is up, until the kernel answers.
 import { providerAccountFamily } from "../launch/account-options.js"
 import { catalogRequest, readCatalogReply, readWorktreesReply, worktreesRequest, launchCatalogScopeKey, type CatalogRevisions, type LaunchCatalogScope, type LaunchCatalog } from "../launch/launch-data.js"
-import { announcesMissedEvents, type KernelEventRecord, type KernelLink } from "../platform/kernel-link.js"
+import { announcesMissedEvents, announcesUnlock, type KernelEventRecord, type KernelLink } from "../platform/kernel-link.js"
 import { boundedSend } from "./bounded-send.js"
 import { readBackoff } from "./read-backoff.js"
 import { getUserConfigRequest, readLaunchDefaults, type KernelLaunch } from "./launch-store.js"
@@ -90,6 +90,7 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
   /** Parts a change announced while they were being read; they are read again when that read ends. */
   const again = new Set<Part>()
   let catalogRead: LaunchCatalog | null = null
+  let lastCatalogRevision: number | null = null
   const scopes = new Map<string, LaunchCatalogScope>()
   const scopeFlights = new Set<string>()
   const scopeConfirmed = new Set<string>()
@@ -330,11 +331,22 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
   }
   return {
     warm,
-    linkReturned() { forgive(); warm() },
+    linkReturned() { lastCatalogRevision = null; forgive(); warm() },
     hear(event) {
+      // Unlocking the device screen only retries reads that failed or were withheld while locked; already-confirmed catalog and defaults stay quiet.
+      if (announcesUnlock(event)) { forgive(); warm(); return }
+      if (event.event === "client_catalog_changed") {
+        const rawRevision = (event as { readonly revision?: unknown }).revision
+        const revision = typeof rawRevision === "number" ? rawRevision : null
+        if (revision !== null) {
+          if (lastCatalogRevision !== null && revision <= lastCatalogRevision) return
+          lastCatalogRevision = revision
+        }
+      }
       // Changes announced while the link was away are not replayed, so everything is confirmed again (not after a carrier switch,
       // which resumes from the cursor: row 264).
       if (event.event === "client_catalog_changed" || announcesMissedEvents(event)) {
+        if (event.event !== "client_catalog_changed") lastCatalogRevision = null
         forgive()
         unavailableScopes.clear()
         invalidateWorkspaces()

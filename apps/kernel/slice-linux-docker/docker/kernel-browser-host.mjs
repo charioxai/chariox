@@ -908,6 +908,14 @@ export class KernelBrowserHost {
   releaseLayout(tabId, subscriptionId) {
     if (this.layouts.get(tabId)?.subscriptionId !== subscriptionId) return;
     const before = this.pageSize(tabId);
+    if (this.windowLayout) {
+      const layout = { width: this.windowLayout.width, height: this.windowLayout.height };
+      this.layouts.set(tabId, { ...layout, subscriptionId: 'resize' });
+      this.noteLayout(tabId, before);
+      const tab = this.tabs.get(tabId);
+      return tab && (before.width !== layout.width || before.height !== layout.height)
+        ? this.browser.setLayout?.(tab.target_id, layout).catch(() => {}) : undefined;
+    }
     this.layouts.delete(tabId);
     this.noteLayout(tabId, before);
     const tab = this.tabs.get(tabId);
@@ -1945,13 +1953,25 @@ export class KernelBrowserHost {
   }
   // MP-08/MP-10/MP-11: background agent Tabs share the capture owner's wake-up lease.
   // An independent CDP enable is undone when a display releases its last capture.
-  async holdBackground(tab) {
-    if (!this.backgroundHolds.has(tab.target_id)) {
-      this.backgroundHolds.set(tab.target_id, { pending: null, lease: null, tabId: tab.tab_id, usedAt: 0 });
+  // Row 2285: viewer-only holds (`linger: false`) stay alive while the Tab is watched and
+  // stop their background screencast as soon as the last viewer closes or parks.
+  async holdBackground(tab, { linger = true } = {}) {
+    let hold = this.backgroundHolds.get(tab.target_id);
+    if (!hold) {
+      hold = { pending: null, lease: null, tabId: tab.tab_id, usedAt: 0 };
+      this.backgroundHolds.set(tab.target_id, hold);
       if (!this.keepTimer) { this.keepTimer = setInterval(() => void this.keepBackground(), BACKGROUND_KEEP_MS); this.keepTimer.unref?.(); }
     }
-    this.backgroundHolds.get(tab.target_id).usedAt = Date.now();
+    if (linger) hold.usedAt = Date.now();
     await this.assertBackground(tab.target_id);
+  }
+  async releaseUnwatchedBackground(tabId) {
+    if (!tabId) return;
+    const tab = this.tabs.get(tabId);
+    const hold = tab ? this.backgroundHolds.get(tab.target_id) : null;
+    if (!hold || this.agentBusy.has(tabId) || this.isTabWatched(tabId) || Date.now() - hold.usedAt <= this.backgroundIdleMs) return;
+    await this.releaseBackground(tab.target_id);
+    if (!this.backgroundHolds.size && this.keepTimer) { clearInterval(this.keepTimer); this.keepTimer = null; }
   }
   /** Row 665: whether `tab` is confirmed behind another active Tab in Chrome's window. */
   async isBackgroundTab(tab) {
@@ -1974,14 +1994,14 @@ export class KernelBrowserHost {
     if (!previousTarget || previousTarget === this.activeTarget) return;
     const previousTab = [...this.tabs.values()].find(tab => tab.target_id === previousTarget);
     if (!previousTab) return;
-    if (this.isTabWatched(previousTab.tab_id)) void this.holdBackground(previousTab).catch(() => {});
+    if (this.isTabWatched(previousTab.tab_id)) void this.holdBackground(previousTab, { linger: false }).catch(() => {});
     else this.noteTabUnwatched(previousTab.tab_id);
   }
   // Releases the holds of idle Tabs past the linger and asserts the rest; no timer runs without a hold.
   async keepBackground() {
     for (const [target, hold] of this.backgroundHolds) {
-      if (this.agentBusy.has(hold.tabId) || this.isTabWatched(hold.tabId)) hold.usedAt = Date.now();
-      else if (Date.now() - hold.usedAt > this.backgroundIdleMs) await this.releaseBackground(target);
+      if (this.agentBusy.has(hold.tabId)) hold.usedAt = Date.now();
+      else if (!this.isTabWatched(hold.tabId) && Date.now() - hold.usedAt > this.backgroundIdleMs) await this.releaseBackground(target);
     }
     if (!this.backgroundHolds.size) { clearInterval(this.keepTimer); this.keepTimer = null; }
     await this.assertBackground();
@@ -2385,7 +2405,7 @@ export class KernelBrowserHost {
       if(stream.source_kind==='desktop')await this.desktopDisplay.park(stream,command.parked);
       else stream.park(command.parked,command.watch===true);
       this.cpuGovernor?.setParked(stream.subscription_id, Boolean(stream.parked));
-      if (command.parked) this.noteTabUnwatched(stream.tab_id);
+      if (command.parked) { await this.releaseUnwatchedBackground(stream.tab_id); this.noteTabUnwatched(stream.tab_id); }
       else if (stream.tab_id) await this.wakeTarget(this.tabs.get(stream.tab_id)?.target_id);
       stream.lastCreditAt=Date.now();stream.expires=Date.now()+60_000;this.armDisplayExpiry(stream);
       return {generation:this.generation,parked:Boolean(stream.parked)};
@@ -2435,7 +2455,8 @@ export class KernelBrowserHost {
     if(command.op==='mirror_close') {
       const stream = this.mirror.require(command.subscription_id,scope,command.generation);
       const tabId = stream?.tab_id;
-      this.mirror.drop(command.subscription_id);
+      this.mirror.drop(command.subscription_id, { releaseBackground: false });
+      await this.releaseUnwatchedBackground(tabId);
       this.noteTabUnwatched(tabId);
       return {closed:true};
     }
@@ -2445,7 +2466,7 @@ export class KernelBrowserHost {
       if (stream && stream.observed_by !== scope) throw new UserDomainRefusal("not_granted");
       if (!stream || command.generation !== this.generation) throw new UserDomainRefusal(command.push ? 'stale_epoch' : 'stale_reference', 'display_retired');
       if(stream.source_kind==='desktop')return this.desktopDisplay.request(command,scope,{signal});
-      if (command.op === "unsubscribe") { const tabId = stream.tab_id; await this.removeDisplay(stream); this.noteTabUnwatched(tabId); return { generation: this.generation, unsubscribed: true }; }
+      if (command.op === "unsubscribe") { const tabId = stream.tab_id; await this.removeDisplay(stream); await this.releaseUnwatchedBackground(tabId); this.noteTabUnwatched(tabId); return { generation: this.generation, unsubscribed: true }; }
       if(stream.suspended)throw new UserDomainRefusal('stale_reference','display_suspended');
       stream.lastCreditAt=Date.now();
       stream.expires = Date.now() + 60_000;

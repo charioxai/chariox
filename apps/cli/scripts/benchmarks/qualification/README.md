@@ -25,12 +25,6 @@ review. Do not cherry-pick another lane's runner or overwrite its files implicit
   The original round-1 HAR policy stays frozen. Request/response bodies remain
   omitted; this metadata-only policy does **not** qualify full WebArena mutation
   or response-body evaluation. No Accept value is manufactured.
-- H2: `final-message.test.mjs` uses the shared helper from r2next's pinned
-  `session-history-fragments.ts` at `63ec764151c90d6e1672befd93e19143a2390ac9`.
-  G2 does not contain that helper; coordinator integration is a dependency.
-  Compile that exact file outside the checkout and supply its module path.
-  Unicode offsets count code points, while final comparison preserves UTF-8 bytes.
-  Missing identity/coverage, foreign runs and unsettled turns fail; no guessed answer.
 - H6: `webmall-freshness.py` reads existing pages before the unchanged synchronous
   evaluator's cached URL gate and latches the first done result, including zero.
   Sampling is lazy so an earlier shop tab cannot inherit another tab's done flag.
@@ -62,8 +56,7 @@ beautifulsoup4 4.14.2, requests 2.32.5, websockets 15.0.1 and pydantic 2.12.3.
 No browser download is needed; pass installed Chrome to the WebMall fixture.
 
 ```sh
-CHARIOX_FRAGMENT_HELPERS_MODULE=/absolute/fragment-build/session-history-fragments.js \
-  node --test apps/cli/scripts/benchmarks/qualification/*.test.mjs
+node --test apps/cli/scripts/benchmarks/qualification/*.test.mjs
 node apps/cli/scripts/benchmarks/qualification/har-preflight.mjs \
   /absolute/lane/test-state /absolute/evidence/new-fixture.har
 python apps/cli/scripts/benchmarks/qualification/navigation-preflight.py \

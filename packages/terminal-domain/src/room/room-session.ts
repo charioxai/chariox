@@ -284,6 +284,7 @@ export function startRoomSession(deps: {
   let generation = 0
   const queuedOlder = new Set<string>()
   let pending: Promise<void> | null = null
+  let pendingForRecovery = false
   /**
    * Output the view may lack (the Room's presentation rules, room-presentation-table.test.ts): asking for a history read, in flight, queued,
    * held for its paced follow-up, paused or kept for when the Room shows, marks its agents ("*" for every agent) with the request's
@@ -900,6 +901,7 @@ export function startRoomSession(deps: {
       } finally {
         if (current(epoch)) {
           pending = null
+          pendingForRecovery = false
           set({ refreshing: stateRead !== null })
           if (refreshAgain && queued) { const next = queued; refreshAgain = false; queued = null; followUp(next, Math.min(now() - startedAt, longestPauseMs)) }
           retryDeferredPresentations()
@@ -986,6 +988,7 @@ export function startRoomSession(deps: {
       return
     }
     if (event.event === "transport_closed" || event.event === "session_unavailable") {
+      pendingForRecovery = false
       // A carrier loss does not revoke the attachment the kernel hands over.
       // Its transport renews the subscription; only a rejection replaces it.
       const recoverable = event.event === "transport_closed" && raw.recoverable === true
@@ -1003,13 +1006,18 @@ export function startRoomSession(deps: {
       return
     }
     if (announcesMissedEvents(event)) {
+      // A session reconnect emits `transport_resumed` followed immediately by `transport_reconnect_completed` (and may fan out
+      // the shared terminal stream's resume right behind it); coalesce back-to-back recovery signals while that read is already in flight.
+      if ((event.event === "transport_reconnect_completed" || event.event === "transport_resumed") && pending !== null && pendingForRecovery) return
       cancelRetry?.(); cancelRetry = null
       // Loss already invalidated the attachment. Resume notifications refresh
       // its baseline without discarding a replacement read still in flight.
+      pendingForRecovery = true
       refreshFollowed()
       void refresh()
       return
     }
+    pendingForRecovery = false
     // New output is read as history alone; the rest may have changed the Room itself.
     if (["terminal_output", "assistant_message_completed"].includes(event.event)) {
       const ids = outputAgents(raw)

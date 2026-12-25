@@ -322,13 +322,9 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
 .terminal-os .react-flow__edge.selectable {
     cursor: var(--cursor-pointer);
   }
-.terminal-os .react-flow__edge.animated path {
+.terminal-os .react-flow__edge.animated .react-flow__edge-path {
     stroke-dasharray: 5;
     animation: dashdraw calc(var(--ms) * 500) linear infinite;
-  }
-.terminal-os .react-flow__edge.animated path.react-flow__edge-interaction {
-    stroke-dasharray: none;
-    animation: none;
   }
 .terminal-os .react-flow__edge.inactive {
     pointer-events: none;

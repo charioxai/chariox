@@ -15,6 +15,7 @@ import type { Watched } from "./watched.js"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
 import RoomBrowser from "../terminal-os/room-browser.js"
 import { ScreenBlankedContext, ScreenLockedContext } from "../terminal-os/screen-lock-context.js"
+import { browserStyles } from "../styles/screenshot.js"
 
 const wait = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))
 
@@ -32,7 +33,12 @@ function setupPhoneDom(width = 390, height = 844) {
     pretendToBeVisual: true,
     url: "https://chariox.test/",
   })
+  // The product's own rules: a tab behind the shown one is hidden by its style, and only a tab that is seen gets a stream.
+  const style = dom.window.document.createElement("style")
+  style.textContent = browserStyles
+  dom.window.document.head.appendChild(style)
   const origRect = dom.window.HTMLElement.prototype.getBoundingClientRect
+  for (const [side, size] of [["offsetWidth", width], ["offsetHeight", height]] as const) Object.defineProperty(dom.window.HTMLElement.prototype, side, { configurable: true, value: size })
   dom.window.HTMLElement.prototype.getBoundingClientRect = () => ({
     x: 0, y: 0, left: 0, top: 0, right: width, bottom: height,
     width, height,
@@ -260,7 +266,7 @@ function visibleMirrorIframe(doc: Document): HTMLIFrameElement | null {
   return null
 }
 
-test("Row 2253: phone Browser suspends stream immediately, keeps only last painted page hidden, and returns in <500ms without re-resizing", async () => {
+test("Row 2253 / 2285: phone Browser suspends its streams immediately, keeps its painted pages hidden, and returns in <500ms with one copy: the shown tab's", async () => {
   const env = setupPhoneDom(390, 844)
   const tab1: Tab = { tab_id: "t1", document_id: "doc-wiki-1", url: "https://en.wikipedia.org/wiki/OnePlus_6", title: "OnePlus 6" }
   const tab2: Tab = { tab_id: "t2", document_id: "doc-news-2", url: "https://news.example/", title: "News" }
@@ -310,16 +316,17 @@ test("Row 2253: phone Browser suspends stream immediately, keeps only last paint
       "immediate mirror_close on suspend (not after 60s)",
     )
 
-    // Only the last painted foreground page stays mounted (hidden & inert); background tab t2 is released.
+    // Every painted page stays mounted (hidden & inert) without a stream.
     const layersSuspended = env.dom.window.document.querySelectorAll<HTMLElement>(".kernel-browser-layer")
-    assert.equal(layersSuspended.length, 1, "only last open page kept mounted while suspended, not all tabs")
-    assert.equal(layersSuspended[0]!.getAttribute("data-background"), "true", "kept page is hidden while suspended")
-    assert.equal(layersSuspended[0]!.hasAttribute("inert"), true, "kept page is inert while suspended")
-    assert.equal(
-      layersSuspended[0]!.querySelector<HTMLElement>(".kernel-browser-page-surface")?.getAttribute("data-browser-tab"),
-      "t1",
-      "kept layer belongs to last foreground tab t1",
+    assert.deepEqual(
+      [...layersSuspended].map(layer => layer.querySelector<HTMLElement>(".kernel-browser-page-surface")?.getAttribute("data-browser-tab")).sort(),
+      ["t1", "t2"],
+      "the shown tab's page and the painted page behind it are kept",
     )
+    for (const layer of layersSuspended) {
+      assert.equal(layer.getAttribute("data-background"), "true", "kept page is hidden while suspended")
+      assert.equal(layer.hasAttribute("inert"), true, "kept page is inert while suspended")
+    }
 
     // At rest while suspended: zero mirror/state/resize traffic.
     const opsAtRest = kernel.ops.length
@@ -328,6 +335,7 @@ test("Row 2253: phone Browser suspends stream immediately, keeps only last paint
 
     // Hold the fresh mirror_subscribe pending to simulate a slow 6s Wikipedia copy on return.
     kernel.setHoldSubscribe(true)
+    const subscribesBefore = kernel.ops.filter(e => e.op === "mirror_subscribe").length
     const t0 = performance.now()
     await renderModal(false)
     const frameOnReturn = visibleMirrorIframe(env.dom.window.document)
@@ -357,6 +365,17 @@ test("Row 2253: phone Browser suspends stream immediately, keeps only last paint
       const frame = visibleMirrorIframe(env.dom.window.document)
       return Boolean(frame?.contentDocument?.body?.textContent?.includes("Wikipedia Article Updated"))
     }, 2000, "fresh mirror handover after return")
+
+    // Row 2285: nobody sees tab 2, so its page is not copied again; it is still there, painted, for the tab overview and a switch.
+    await act(async () => { await wait(300) })
+    assert.deepEqual(
+      kernel.ops.filter(e => e.op === "mirror_subscribe").slice(subscribesBefore).map(e => e.tab_id),
+      ["t1"],
+      "coming back copies the shown tab only",
+    )
+    kernel.setHoldSubscribe(true)
+    await act(async () => { controller.selectTab("t2") })
+    assert.match(visibleMirrorIframe(env.dom.window.document)?.contentDocument?.body?.textContent ?? "", /News Front Page/, "a kept tab shows its page at once")
   } finally {
     kernel.closeAllPending()
     await act(async () => { root.unmount() })

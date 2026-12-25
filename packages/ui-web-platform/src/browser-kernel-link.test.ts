@@ -503,3 +503,18 @@ test("closing a link synchronously from onStatus during a failed reconnect sched
   await settle(40)
   assert.equal(transport.connects, 2, "no retry fires after synchronous close inside onStatus")
 })
+
+test("row 2335: ui_surface and device_unlocked transport_resumed do not trigger protocol re-reads", async () => {
+  const transport = new FakeClient()
+  const { link } = open({ clients: [transport] })
+  let reads = 0
+  transport.readProtocol = async () => { reads++ }
+  try {
+    await link.client; await settle()
+    reads = 0
+    transport.emit({ event: "transport_resumed" }, { scope: "ui_surface" } as KernelEventContext)
+    transport.emit({ event: "transport_resumed", source: "device_unlocked" } as KernelEventRecord, { scope: "room_list" } as KernelEventContext)
+    await settle()
+    assert.equal(reads, 0, "ui_surface and device_unlocked resumes must not probe RelayStatus")
+  } finally { await link.close() }
+})

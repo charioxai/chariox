@@ -808,3 +808,18 @@ test("row 2234: a kernel replaced by one with the same protocol number while the
   assert.equal(ofKind(sent, "RegisterUiSurface").length, 3)
   hub.close()
 })
+
+test("row 2335: ui_surface transport_resumed tagged device_unlocked still re-registers an existing surface after unlock", async () => {
+  const { link, sent, push } = fakeLink()
+  const hub = createUiSurfaceHub({ openLink: () => link, identity, host: { declarations: async () => [], run: async () => null }, schedule: () => () => {} })
+  const stop = hub.retain(kernelId, 1100)
+  await settle(); await settle()
+  assert.equal(ofKind(sent, "RegisterUiSurface").length, 1)
+
+  // On unlock, ui_surface resumes with source: "device_unlocked" while surfaceId is already set and slowRetry is false.
+  push({ event: "transport_resumed", session_id: uiSurfaceSentinel, resumed_from_event_id: null, source: "device_unlocked" } as never)
+  await settle(); await settle()
+  assert.equal(ofKind(sent, "RegisterUiSurface").length, 2, "ui_surface resume with source=device_unlocked must re-register the surface")
+  stop()
+  hub.close()
+})

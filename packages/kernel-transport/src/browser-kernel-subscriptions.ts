@@ -17,6 +17,8 @@ export type KernelSubscriptionState = {
   relayKeypair: RelayKeypair | null
   relayDaemonPublicKey?: string | null
   lastReceivedEventId: number | null
+  /** Cursor already announced by the client's local `transport_resumed` so the kernel's matching wire echo does not double-refresh. */
+  expectedKernelResumeFromEventId?: number | null
 }
 
 export type StoredKernelSubscriptionState = {
