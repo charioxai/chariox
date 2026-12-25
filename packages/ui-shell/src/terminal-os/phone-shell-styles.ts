@@ -158,9 +158,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .phone-switch-desk, .terminal-os .phone-switcher-start { display: inline-flex; gap: var(--density-gap); align-items: center; min-height: var(--touch-target); border: var(--rule); border-radius: calc(22 * var(--px)); padding: 0 calc(var(--density-gap) * 2); background: var(--panel); color: var(--ink); font-weight: 500; }
   .terminal-os .phone-switcher-totals { gap: var(--density-gap); font-variant-numeric: tabular-nums; }
   .terminal-os .phone-switcher-totals .zero strong { color: var(--muted); }
-  .terminal-os .phone-switcher-totals .zero .room-card-state.working { animation: none; }
   .terminal-os .room-card-state.working, .terminal-os .agent-dot.working { animation: room-card-spin calc(var(--ms) * 960) linear infinite; will-change: transform; }
-  .terminal-os .room-agent-summary-item.zero .room-card-state.working, .terminal-os .phone-switcher-totals .zero .room-card-state.working { animation: none; will-change: auto; }
+  .terminal-os .room-agent-summary-item.zero .room-card-state.working, .terminal-os .phone-switcher-totals .zero .room-card-state.working { border-color: color-mix(in srgb, var(--muted) 48%, transparent); animation: none; will-change: auto; }
   /* Endless indicators move at the screen's own rate: transform and opacity only, so they run beside the page and never wait for it. */
   .terminal-os .freeform-blob-title[data-running="true"] { display: inline-block; }
   .terminal-os .shell .files-transfer-spinner,
@@ -274,6 +273,7 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell[data-phone-window="true"] > .desktop > .window-layer > .window-frame:not([hidden]) { animation: none; }
   .terminal-os .shell > .dock, .terminal-os .phone-card, .terminal-os .phone-cards, .terminal-os .phone-switcher-layer, .terminal-os .phone-agents-backdrop, .terminal-os .shell.variant-a .agents-panel[data-phone-start-panel] { transition: none; }
   .terminal-os .phone-card[data-origin], .terminal-os .phone-switcher-layer { animation: none; }
+  .terminal-os .room-card-state.working, .terminal-os .agent-dot.working { animation: none; will-change: auto; }
   /* Even a sub-millisecond transition paints the unpositioned menu for one frame. */
   .terminal-os :is(.phone-bar-menu, [data-phone-sheet]) { transition-property: none; }
 }

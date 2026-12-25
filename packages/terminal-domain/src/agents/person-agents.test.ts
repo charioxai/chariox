@@ -67,6 +67,95 @@ test("totals: working, waiting, blocked, done = unread; hidden agents are not co
   assert.deepEqual(personAgents({ ...world(true), inboxes }).totals, { working: 2, waiting: 2, blocked: 1, done: 1, idle: 1 })
 })
 
+test("row 2448: Assistants (hosted in hidden Rooms) count in totals identically to Room agents, skip unreachable machines, and never double-count", () => {
+  const base = world(true)
+  const assistants = {
+    [mac]: [
+      {
+        assistant_id: "asst-work",
+        name: "Assistant",
+        provider: "claude",
+        is_default: true,
+        thread: { session_id: "hidden-asst-work", agent_id: "ag-asst-work" },
+        created_at_ms: 1,
+        activity: "working" as const,
+      },
+      {
+        assistant_id: "asst-wait",
+        name: "Ops",
+        provider: "claude",
+        is_default: false,
+        thread: { session_id: "hidden-asst-wait", agent_id: "ag-asst-wait" },
+        created_at_ms: 2,
+        activity: "waiting" as const,
+      },
+      {
+        assistant_id: "asst-card",
+        name: "Asker",
+        provider: "claude",
+        is_default: false,
+        thread: { session_id: "hidden-asst-card", agent_id: "ag-asst-card" },
+        created_at_ms: 3,
+        activity: "idle" as const,
+      },
+      {
+        assistant_id: "asst-idle",
+        name: "Quiet",
+        provider: "claude",
+        is_default: false,
+        thread: { session_id: "hidden-asst-idle", agent_id: "ag-asst-idle" },
+        created_at_ms: 4,
+        activity: "idle" as const,
+      },
+    ],
+    [b3]: [
+      {
+        assistant_id: "asst-off",
+        name: "Remote",
+        provider: "claude",
+        is_default: false,
+        thread: { session_id: "hidden-asst-off", agent_id: "ag-asst-off" },
+        created_at_ms: 5,
+        activity: "working" as const,
+      },
+    ],
+  }
+  const withAssistantCard = new Map([
+    [mac, { cards: [...inboxes.get(mac)!.cards, card("hidden-asst-card", "ag-asst-card", "Approve assistant action?")], mutes: [], appRules: [] }],
+  ])
+
+  const reachable = personAgents({ ...base, inboxes: withAssistantCard, assistants })
+  // Room agents (2 working, 2 waiting, 1 blocked, 1 done, 1 idle)
+  // + mac assistants (1 working, 2 waiting [1 activity=waiting + 1 inbox card], 1 idle)
+  // + b3 assistant (1 working)
+  assert.deepEqual(reachable.totals, { working: 4, waiting: 4, blocked: 1, done: 1, idle: 2 })
+
+  // When b3 is offline, b3's working assistant is excluded just like b3's blocked Room agent.
+  const offlineB3 = personAgents({ ...world(false), inboxes: withAssistantCard, assistants })
+  assert.deepEqual(offlineB3.totals, { working: 3, waiting: 4, blocked: 0, done: 1, idle: 2 })
+
+  // If an assistant's thread agent is already visible in the Room outline, it is never double-counted.
+  const overlappingAssistants = {
+    [mac]: [
+      ...assistants[mac],
+      {
+        assistant_id: "asst-dup",
+        name: "Builder",
+        provider: "claude",
+        is_default: false,
+        thread: { session_id: "r1", agent_id: "a-work" },
+        created_at_ms: 6,
+        activity: "working" as const,
+      },
+    ],
+    [b3]: assistants[b3],
+  }
+  assert.deepEqual(
+    personAgents({ ...base, inboxes: withAssistantCard, assistants: overlappingAssistants }).totals,
+    reachable.totals,
+  )
+})
+
 test("a row carries the plan's shape: machine, project, Room, worktree, provider and last activity", () => {
   const row = personAgents({ ...world(true), inboxes }).rows.find(each => each.agent_id === "a-work")!
   assert.equal(personAgentKey(row), "mac/r1/a-work")
