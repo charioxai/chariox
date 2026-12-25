@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { createKernelClock, kernelTimeFromHealth, machineRoomResources, type KernelClock, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
-import { expectRoomTerminalResult, listRoomTerminalsRequest } from "@chariox/kernel-client/room-terminal"
-import { expectRunCommandResult, runCommandMinimumProtocolVersion, runCommandRequest } from "@chariox/kernel-client/run-command"
+import { createKernelClock, machineRoomResources, type KernelClock, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { runCommandMinimumProtocolVersion } from "@chariox/kernel-client/run-command"
 import { readProcesses, supportsHealthProcesses } from "../health/process-feed.js"
 import { readDiskUsage, type RoomDiskUsage } from "./disk-usage.js"
 import { pollWhileVisible } from "../visible-poll.js"
 import { useScreenBlanked } from "../screen-lock-context.js"
 import { execsAfter, processChanges, samplesAfter } from "../data/process-changes.js"
+import { readMachineClockTime, readRoomCommandExecs, readRoomTerminals } from "../data/process-sample-reads.js"
 import { roomKey, type RoomSamples, type RoomExecs } from "./process-tree.js"
 
 const execListMs = 5_000
@@ -56,7 +56,7 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
     const kernelIds = new Set<string>(supported.map(kernel => kernel.id))
     for (const [id, clock] of clocks.current) if (!kernelIds.has(id)) { clock.invalidate(); clocks.current.delete(id); setAnew.current.delete(id) }
     for (const kernel of supported) if (!setAnew.current.has(kernel.id)) {
-      const clock = clocks.current.get(kernel.id) ?? createKernelClock(async () => kernelTimeFromHealth(await navigator.requestKernel(kernel.id, {GetDaemonHealth: null})))
+      const clock = clocks.current.get(kernel.id) ?? createKernelClock(() => readMachineClockTime(navigator, kernel.id))
       clocks.current.set(kernel.id, clock); setAnew.current.add(kernel.id)
       void clock.synchronize().then(() => tick(before => before + 1)).catch(error => console.warn("Health clock synchronization failed", error instanceof Error ? error.name : "Error"))
     }
@@ -81,8 +81,8 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
       const updates: Record<string, RoomExecs[string]> = {}
       const reads = commandRooms.map(([kernel, room]) => {
         const key = roomKey(kernel, room)
-        return navigator.requestKernel(kernel, runCommandRequest({kind: "room_workspace", session_id: room}, {operation: "exec_list"}))
-          .then(response => { updates[key] = expectRunCommandResult(response, "exec_listed").execs })
+        return readRoomCommandExecs(navigator, kernel, room)
+          .then(list => { updates[key] = list })
           .catch(error => { console.warn("Machines command inventory will retry", error instanceof Error ? error.name : "Error"); throw error })
       })
       const outcomes = await Promise.allSettled(reads)
@@ -99,8 +99,8 @@ export function useProcessSamples(navigator: Navigator, outline: readonly Outlin
       const unnamed = (samples[roomKey(kernel, room)] ?? []).filter(row => row.owner.kind === "terminal" && !titles[roomKey(kernel, row.owner.id)]).map(row => row.owner.id)
       const ask = JSON.stringify([kernel, room, unnamed]); if (unnamed.length === 0 || asked.current.has(ask)) continue
       asked.current.add(ask)
-      void navigator.requestKernel(kernel, listRoomTerminalsRequest({sessionId: room}))
-        .then(response => { const named = Object.fromEntries(expectRoomTerminalResult(response, "listed").terminals.map(terminal => [roomKey(kernel, terminal.terminal_id), terminal.title])); setTitles(before => ({...before, ...named})) })
+      void readRoomTerminals(navigator, kernel, room)
+        .then(terminals => { const named = Object.fromEntries(terminals.map(terminal => [roomKey(kernel, terminal.terminal_id), terminal.title])); setTitles(before => ({...before, ...named})) })
         .catch(error => { asked.current.delete(ask); console.warn("Health terminal names unavailable", error instanceof Error ? error.name : "Error") })
     }
   }, [navigator, signature, samples, titles, live])
