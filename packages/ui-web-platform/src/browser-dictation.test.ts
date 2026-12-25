@@ -243,3 +243,53 @@ test("row 1397: progressive batch pre-upload emits 0.5 s (16 KB) steps every 500
   const tail = await recording.stop()
   assert.equal(preUploaded[0]!.byteLength + preUploaded[1]!.byteLength + tail.byteLength, Math.round(1.25 * 16_000) * 2)
 })
+
+test("row 2440: progressive batch pre-upload stops full-recording re-decodes after 2.5 s so long recordings do not grow O(N^2)", async () => {
+  let durationSec = 3.0
+  let decodeCalls = 0
+  class LongRecorder {
+    static last: LongRecorder | null = null
+    ondataavailable: ((event: { data: Blob }) => void) | null = null
+    onstop: (() => void) | null = null
+    onerror: (() => void) | null = null
+    state: "inactive" | "recording" | "paused" = "inactive"
+    constructor() { LongRecorder.last = this }
+    static isTypeSupported() { return true }
+    start() { this.state = "recording" }
+    emitChunk(tag: number) { this.ondataavailable?.({ data: new Blob([new Uint8Array([tag])], { type: "audio/webm;codecs=opus" }) }) }
+    stop() { this.state = "inactive"; queueMicrotask(() => this.onstop?.()) }
+  }
+  class CountingOfflineAudioContext {
+    async decodeAudioData() {
+      decodeCalls += 1
+      const sampleRate = 16_000
+      return { duration: durationSec, sampleRate, numberOfChannels: 1, getChannelData: () => new Float32Array(Math.round(sampleRate * durationSec)).fill(0.2) }
+    }
+  }
+  const env = {
+    getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] }),
+    MediaRecorder: LongRecorder as never,
+    AudioContext: class { async close() {} } as never,
+    OfflineAudioContext: CountingOfflineAudioContext as never,
+  } as unknown as Parameters<typeof browserDictationRecorder>[0]
+
+  const preUploaded: Uint8Array[] = []
+  const recording = await browserDictationRecorder(env)!.begin(chunk => preUploaded.push(new Uint8Array(chunk)))
+  // First prefix crosses 2.5 s -> decodes once and disables further full-recording re-decodes.
+  LongRecorder.last!.emitChunk(1)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(decodeCalls, 1)
+  assert.equal(preUploaded.length, 1)
+
+  // Later chunks across a long recording must NOT trigger repeated full-Blob decodes.
+  durationSec = 10.0
+  await new Promise(resolve => setTimeout(resolve, 520))
+  LongRecorder.last!.emitChunk(2)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(decodeCalls, 1, "must not keep re-decoding the entire growing recording every 500 ms")
+
+  // stop() decodes the full recording once and returns the exact remaining tail.
+  const tail = await recording.stop()
+  assert.equal(decodeCalls, 2, "stop() decodes the final recording once")
+  assert.equal(preUploaded[0]!.byteLength + tail.byteLength, Math.round(10.0 * 16_000) * 2)
+})
