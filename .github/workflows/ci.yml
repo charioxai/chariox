@@ -349,6 +349,7 @@ jobs:
           group_state_test_bin="$bins/$(read_bin group_state_test_binary)"
           group_runtime_test_bin="$bins/$(read_bin group_runtime_test_binary)"
           group_surface_test_bin="$bins/$(read_bin group_surface_test_binary)"
+          chmod +x "$base_test_bin" "$state_test_bin" "$group_state_test_bin" "$group_runtime_test_bin" "$group_surface_test_bin"
           export NODE="$(command -v node)"
           "$NODE" --version
           (cd apps/kernel/base && ../../../scripts/ci/delegated.sh env NODE="$NODE" "$base_test_bin" workflow_code)
