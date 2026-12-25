@@ -273,6 +273,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../slice-linux-docker/docker/linux-owned-desktop.mjs"),
     ),
     (
+        "linux-owned-screen.mjs",
+        include_bytes!("../../slice-linux-docker/docker/linux-owned-screen.mjs"),
+    ),
+    (
         "linux-owned-process.mjs",
         include_bytes!("../../slice-linux-docker/docker/linux-owned-process.mjs"),
     ),
