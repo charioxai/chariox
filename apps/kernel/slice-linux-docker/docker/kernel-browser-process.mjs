@@ -66,7 +66,6 @@ export const launchFlagVisibility = {
   '--blink-settings': 'pointer: fine and hover: hover media queries, as on a desktop with a mouse',
   '--disable-lcd-text': 'text anti-aliasing of the remote panel (canvas text pixels)',
   '--force-device-scale-factor': 'devicePixelRatio, the viewer\'s',
-  '--disable-renderer-backgrounding': 'none', '--disable-background-timer-throttling': 'none', '--disable-backgrounding-occluded-windows': 'none',
   '--disable-features': 'none (Chrome\'s own sign-in chip in the band; macOS app-bundle code-sign clone on launch)',
 };
 
@@ -101,8 +100,7 @@ export function launchArguments(profile, headless, display = false, scale = 1, v
     // Without a usable GPU Chromium refuses WebGL unless software GL is opted in; real GPUs still win.
     "--enable-unsafe-swiftshader", `--enable-features=${features.join(",")}`,
     `--window-size=${geometry.width},${geometry.height+(display?chromeBandHeight:0)}`, ...(headless ? ["--headless=new"] : []),
-    // Row 665: keep background tabs' timers and renderers unthrottled on both headed Linux and headless/macOS.
-    "--disable-renderer-backgrounding", "--disable-background-timer-throttling", "--disable-backgrounding-occluded-windows",
+    // Ordinary hidden tabs use Chrome's native background throttling; watched and agent-active tabs stay unthrottled per-tab via holdBackground().
     // MP-08/MP-10: remote panels have no shared physical LCD subpixel order.
     ...(display ? ["--disable-lcd-text", `--force-device-scale-factor=${scale}`] : []),
     // MP-08/MP-11 (BROWSER-UX-14): sign-in is policy-blocked; on macOS skip CodeSignCloneManager APFS bundle clones.

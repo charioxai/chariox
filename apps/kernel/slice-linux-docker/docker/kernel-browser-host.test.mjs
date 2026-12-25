@@ -8639,3 +8639,225 @@ test("Row 2285 v6 review P2-5: freezeIdleShown checks pauseMedia before freezing
   assert.equal(host.audioPlayingTargets.has(targetId), true, "active live MediaStream call is detected before freeze");
   assert.equal(host.frozenTargets.has(targetId), false, "active muted/video-only live call must not freeze");
 }, { shownIdleMs: 30, unwatchedMediaPauseMs: 15, backgroundFreezeMs: 30 }));
+
+test("v7 hidden-tabs-rest: agent wait re-acquires holdBackground on a background tab after idle release", () => using(async ({ host, sent }) => {
+  const fg = await host.request({ op: "open", url: "https://example.com/fg" });
+  const bg = await host.request({ op: "open", url: "https://example.com/bg", focused_agent: true });
+  const targetBg = host.tabs.get(bg.tab_id).target_id;
+  host.activeTarget = host.tabs.get(fg.tab_id).target_id;
+  host.browser.inputCapture = new BrowserInputCapture();
+
+  await host.releaseBackground(targetBg);
+  assert.equal(host.backgroundHolds.has(targetBg), false, "precondition: background hold expired");
+  const screencastsBefore = sent.filter(call => call.method === "Page.startScreencast").length;
+
+  const reply = await host.request({
+    op: "wait",
+    tab_id: bg.tab_id,
+    generation: host.generation,
+    url_contains: "/bg",
+    timeout_ms: 500,
+    focused_agent: true,
+  });
+  assert.equal(reply.matched, true);
+  assert.equal(host.backgroundHolds.has(targetBg), true, "agent wait acquires holdBackground for background tab");
+  assert.ok(sent.filter(call => call.method === "Page.startScreencast").length > screencastsBefore, "background wait starts renderer capture");
+}));
+
+test("v7 hidden-tabs-rest: whole-page display_subscribe and display_park unpark hold a background tab while watched", () => using(async ({ host, sent }) => {
+  const previousDisplay = process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+  process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = "1";
+  try {
+    const bg = await host.request({ op: "open", url: "https://example.com/bg" });
+    const fg = await host.request({ op: "open", url: "https://example.com/fg" });
+    const targetBg = host.tabs.get(bg.tab_id).target_id;
+    host.activeTarget = host.tabs.get(fg.tab_id).target_id;
+    host.browser.inputCapture = new BrowserInputCapture();
+
+    assert.equal(host.backgroundHolds.has(targetBg), false, "ordinary hidden person tab has no background hold");
+    const sub = await host.request({
+      op: "display_subscribe",
+      tab_id: bg.tab_id,
+      generation: host.generation,
+      codecs: ["png"],
+      bitrate: 1_000_000,
+      device_scale_factor: 1,
+    }, { observed_by: "terminal:viewer" });
+    await host.backgroundHolds.get(targetBg)?.pending;
+    assert.equal(host.backgroundHolds.has(targetBg), true, "whole-page display_subscribe holds background tab");
+
+    await host.request({ op: "display_park", subscription_id: sub.subscription_id, generation: host.generation, parked: true }, { observed_by: "terminal:viewer" });
+    assert.equal(host.backgroundHolds.has(targetBg), false, "parking display releases background hold immediately");
+
+    await host.request({ op: "display_park", subscription_id: sub.subscription_id, generation: host.generation, parked: false }, { observed_by: "terminal:viewer" });
+    await host.backgroundHolds.get(targetBg)?.pending;
+    assert.equal(host.backgroundHolds.has(targetBg), true, "unparking display re-acquires background hold");
+
+    await host.request({ op: "unsubscribe", subscription_id: sub.subscription_id, generation: host.generation }, { observed_by: "terminal:viewer" });
+    assert.equal(host.backgroundHolds.has(targetBg), false, "unsubscribe releases background hold immediately");
+  } finally {
+    if (previousDisplay === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+    else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = previousDisplay;
+  }
+}, { backgroundIdleMs: 30_000 }));
+
+test("v7 hidden-tabs-rest: keepBackground retains hold while a background tab has an active download", () => using(async ({ host }) => {
+  const fg = await host.request({ op: "open", url: "https://example.com/fg" });
+  const bg = await host.request({ op: "open", url: "https://example.com/bg", focused_agent: true });
+  const targetBg = host.tabs.get(bg.tab_id).target_id;
+  host.activeTarget = host.tabs.get(fg.tab_id).target_id;
+  host.browser.inputCapture = new BrowserInputCapture();
+
+  await host.holdBackground(host.tabs.get(bg.tab_id));
+  host.downloads.records.set("dl-1", { download_id: "dl-1", tab_id: bg.tab_id, session: "agent", state: "in_progress" });
+  await new Promise(resolve => setTimeout(resolve, 120));
+  await host.keepBackground();
+  assert.equal(host.backgroundHolds.has(targetBg), true, "in-progress download retains background hold past idle linger");
+
+  host.downloads.records.get("dl-1").state = "done";
+  await new Promise(resolve => setTimeout(resolve, 120));
+  await host.keepBackground();
+  assert.equal(host.backgroundHolds.has(targetBg), false, "completed download allows idle background hold to release");
+}, { backgroundIdleMs: 60 }));
+
+test("v7 hidden-tabs-rest review P2-2: agent wait on an arriving background tab does not stall on holdBackground and honors signal abort", () => using(async ({ host }) => {
+  const fg = await host.request({ op: "open", url: "https://example.com/fg" });
+  const bg = await host.request({ op: "open", url: "https://example.com/bg", focused_agent: true });
+  const targetBg = host.tabs.get(bg.tab_id).target_id;
+  host.activeTarget = host.tabs.get(fg.tab_id).target_id;
+
+  let releaseHold;
+  const blockedHold = new Promise(resolve => { releaseHold = resolve; });
+  let holdCalls = 0;
+  host.holdBackground = async () => { holdCalls++; await blockedHold; };
+
+  // Arriving background tab must not block op:"wait" on holdBackground.
+  host.browser.arrivingTargets = new Set([targetBg]);
+  host.browser.suspendedPageFrames = new Map();
+  host.browser.pageFramesByTarget = new Map([[targetBg, { frame: { url: "https://example.com/bg" } }]]);
+  const t0 = Date.now();
+  const arrivingReply = await host.request({
+    op: "wait",
+    tab_id: bg.tab_id,
+    generation: host.generation,
+    url_contains: "/bg",
+    timeout_ms: 80,
+    focused_agent: true,
+  });
+  assert.equal(holdCalls, 1, "arriving wait still starts holdBackground asynchronously");
+  assert.ok(Date.now() - t0 < 500, "arriving wait does not block on stalled holdBackground");
+  assert.equal(typeof arrivingReply.matched, "boolean");
+
+  // Non-arriving background tab awaiting holdBackground must abort immediately when signal cancels.
+  host.browser.arrivingTargets.delete(targetBg);
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(), 30);
+  const tAbort = Date.now();
+  await assert.rejects(
+    host.request({
+      op: "wait",
+      tab_id: bg.tab_id,
+      generation: host.generation,
+      url_contains: "/never",
+      timeout_ms: 5000,
+      focused_agent: true,
+    }, { signal: controller.signal }),
+    { code: "browser_action_cancelled" },
+  );
+  assert.ok(Date.now() - tAbort < 500, "wait cancels promptly while awaiting holdBackground");
+  releaseHold();
+}));
+
+test("v7 hidden-tabs-rest review P2-3: display_resume acquires holdBackground only after authorized unparked resume and display_park checks stream.parked", () => using(async ({ host }) => {
+  const previousDisplay = process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+  process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = "1";
+  try {
+    const bg = await host.request({ op: "open", url: "https://example.com/bg" });
+    const fg = await host.request({ op: "open", url: "https://example.com/fg" });
+    const targetBg = host.tabs.get(bg.tab_id).target_id;
+    host.activeTarget = host.tabs.get(fg.tab_id).target_id;
+    host.browser.inputCapture = new BrowserInputCapture();
+
+    const sub = await host.request({
+      op: "display_subscribe",
+      tab_id: bg.tab_id,
+      generation: host.generation,
+      codecs: ["png"],
+      bitrate: 1_000_000,
+      device_scale_factor: 1,
+      observed_by: "terminal:viewer",
+    });
+    await host.backgroundHolds.get(targetBg)?.pending;
+    const stream = host.displays.get(sub.subscription_id);
+    stream.document_id = host.tabs.get(bg.tab_id).document_id;
+
+    // Park both holders (watch + view): clearing only one keeps stream.parked === true and must NOT acquire holdBackground.
+    await host.request({ op: "display_park", subscription_id: sub.subscription_id, generation: host.generation, parked: true, watch: true, observed_by: "terminal:viewer" });
+    await host.request({ op: "display_park", subscription_id: sub.subscription_id, generation: host.generation, parked: true, watch: false, observed_by: "terminal:viewer" });
+    assert.equal(host.backgroundHolds.has(targetBg), false);
+    await host.request({ op: "display_park", subscription_id: sub.subscription_id, generation: host.generation, parked: false, watch: true, observed_by: "terminal:viewer" });
+    assert.equal(stream.parked, true, "stream stays parked while view holder remains");
+    assert.equal(host.backgroundHolds.has(targetBg), false, "partial unpark must not acquire holdBackground while stream.parked is true");
+
+    // Clear remaining park holder, then suspend and test unauthorized vs authorized display_resume.
+    await host.request({ op: "display_park", subscription_id: sub.subscription_id, generation: host.generation, parked: false, watch: false, observed_by: "terminal:viewer" });
+    await host.backgroundHolds.get(targetBg)?.pending;
+    assert.equal(host.backgroundHolds.has(targetBg), true);
+
+    await host.request({ op: "display_suspend", subscription_id: sub.subscription_id, generation: host.generation, observed_by: "terminal:viewer" });
+    assert.equal(host.backgroundHolds.has(targetBg), false);
+
+    // Unauthorized display_resume must fail without acquiring holdBackground.
+    await assert.rejects(
+      host.request({ op: "display_resume", subscription_id: sub.subscription_id, generation: host.generation, observed_by: "terminal:intruder" }),
+      { code: "user_domain_not_granted" },
+    );
+    assert.equal(host.backgroundHolds.has(targetBg), false, "rejected display_resume must not acquire holdBackground");
+
+    let subId = sub.subscription_id;
+    // Authorized resume of a suspended+parked display must NOT acquire holdBackground.
+    subId = (await host.request({ op: "display_resume", subscription_id: subId, generation: host.generation, observed_by: "terminal:viewer" })).subscription_id;
+    await host.request({ op: "display_park", subscription_id: subId, generation: host.generation, parked: true, observed_by: "terminal:viewer" });
+    await host.request({ op: "display_suspend", subscription_id: subId, generation: host.generation, observed_by: "terminal:viewer" });
+    subId = (await host.request({ op: "display_resume", subscription_id: subId, generation: host.generation, observed_by: "terminal:viewer" })).subscription_id;
+    assert.equal(host.backgroundHolds.has(targetBg), false, "resuming a parked display must not acquire holdBackground");
+
+    // Authorized resume of an unparked background display acquires holdBackground only after suspended is cleared.
+    await host.request({ op: "display_park", subscription_id: subId, generation: host.generation, parked: false, observed_by: "terminal:viewer" });
+    await host.request({ op: "display_suspend", subscription_id: subId, generation: host.generation, observed_by: "terminal:viewer" });
+    let heldWhileSuspended = null;
+    const origHold = host.holdBackground.bind(host);
+    host.holdBackground = async (tab, opts) => {
+      if (tab.target_id === targetBg) heldWhileSuspended = stream.suspended;
+      return origHold(tab, opts);
+    };
+    await host.request({ op: "display_resume", subscription_id: subId, generation: host.generation, observed_by: "terminal:viewer" });
+    await host.backgroundHolds.get(targetBg)?.pending;
+    assert.equal(heldWhileSuspended, false, "display_resume acquires holdBackground only after stream.suspended is cleared");
+    assert.equal(host.backgroundHolds.has(targetBg), true, "authorized unparked display_resume holds background tab");
+  } finally {
+    if (previousDisplay === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+    else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = previousDisplay;
+  }
+}, { backgroundIdleMs: 30_000 }));
+
+test("v7 hidden-tabs-rest review P3-4: holdWatchedBackground holds a transferring foreground tab moving to background and releases when done", () => using(async ({ host }) => {
+  const tabA = await host.request({ op: "open", url: "https://example.com/a" });
+  const tabB = await host.request({ op: "open", url: "https://example.com/b" });
+  const targetA = host.tabs.get(tabA.tab_id).target_id;
+  const targetB = host.tabs.get(tabB.tab_id).target_id;
+  host.browser.inputCapture = new BrowserInputCapture();
+
+  host.downloads.records.set("dl-fg", { download_id: "dl-fg", tab_id: tabA.tab_id, session: "browser-viewer", state: "in_progress" });
+  host.activeTarget = targetB;
+  host.holdWatchedBackground(targetA);
+  await host.backgroundHolds.get(targetA)?.pending;
+  assert.equal(host.backgroundHolds.has(targetA), true, "foreground tab with active transfer acquires background hold when moving behind");
+
+  await host.keepBackground();
+  assert.equal(host.backgroundHolds.has(targetA), true, "background hold stays alive while transfer is in progress");
+
+  host.downloads.records.get("dl-fg").state = "done";
+  await host.keepBackground();
+  assert.equal(host.backgroundHolds.has(targetA), false, "transfer-only background hold releases immediately after transfer completes");
+}, { backgroundIdleMs: 60 }));
