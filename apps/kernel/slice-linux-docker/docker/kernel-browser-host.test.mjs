@@ -8419,3 +8419,81 @@ test("Row 2285 v6: pegged 100%-CPU non-audible renderer freezes directly without
   assert.equal(host.frozenTargets.has(dlTarget), true, "tab freezes once download completes");
   assert.equal(host.frozenTargets.has(ulTarget), true, "tab freezes once upload completes");
 }, { shownIdleMs: 30, unwatchedMediaPauseMs: 15, backgroundFreezeMs: 30 }));
+
+test("Row 2285 v6: host defers reload for crashed unwatched background tab and reloads it on show_tab, while front tab reloads immediately", () => using(async ({ host, connection }) => {
+  const front = await host.request({ op: "open", url: "https://front.example/" });
+  const bg = await host.request({ op: "open", url: "https://bg.example/" });
+  const frontTarget = host.tabs.get(front.tab_id).target_id;
+  const bgTarget = host.tabs.get(bg.tab_id).target_id;
+  host.activeTarget = frontTarget;
+
+  // Verify host predicate directly.
+  assert.equal(host.shouldAutoReloadCrashedTarget(frontTarget), true, "front tab auto-reloads on crash");
+  assert.equal(host.shouldAutoReloadCrashedTarget(bgTarget), false, "unwatched background tab defers reload on crash");
+
+  // Watching background tab in a pane or running an agent on it allows auto-reload.
+  host.mirror.streams.set("pane-bg", { id: "pane-bg", tab_id: bg.tab_id, hiddenAt: undefined });
+  assert.equal(host.shouldAutoReloadCrashedTarget(bgTarget), true, "watched background tab auto-reloads on crash");
+  host.mirror.streams.delete("pane-bg");
+
+  // Wire a real BrowserRendererRecovery and prove show_tab resumes a deferred crashed background tab.
+  const { BrowserRendererRecovery } = await import("./browser-renderer-recovery.mjs");
+  const reloads = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sid) => {
+    if (method === "Page.reload") { reloads.push(sid); return {}; }
+    return origSend(method, params, sid);
+  };
+  const fakeBrowser = {
+    connection,
+    memory: { requireHeadroom: async () => {} },
+    targetsBySession: new Map([[`session-${bgTarget}`, bgTarget]]),
+    sessionsByTarget: new Map([[bgTarget, `session-${bgTarget}`]]),
+    documentIdsByTarget: new Map([[bgTarget, host.tabs.get(bg.tab_id).document_id]]),
+    pageFramesByTarget: new Map(),
+    focusWorldsByTarget: new Map(),
+    snapshotStateByTarget: new Map(),
+  };
+  host.browser.rendererRecovery = new BrowserRendererRecovery(fakeBrowser, {
+    shouldAutoReload: tid => host.shouldAutoReloadCrashedTarget(tid),
+  });
+  try {
+    host.browser.rendererRecovery.observe({ method: "Inspector.targetCrashed", sessionId: `session-${bgTarget}` });
+    assert.equal(host.browser.rendererRecovery.crashed.get(bgTarget)?.deferred, true);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.deepEqual(reloads, [], "unwatched crashed background tab does not auto-reload");
+
+    await host.request({ op: "show_tab", tab_id: bg.tab_id, generation: bg.generation });
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.deepEqual(reloads, [`session-${bgTarget}`], "show_tab reloads the deferred crashed background tab immediately");
+  } finally {
+    host.browser.rendererRecovery.close();
+  }
+}));
+
+test("Row 2285 v6: stale this.frozen from another tab never blocks freezing the active tab, and hide/close ops do not wake a frozen tab", () => using(async ({ host, sent }) => {
+  const first = await host.request({ op: "open", url: "https://one.example/" });
+  const second = await host.request({ op: "open", url: "https://two.example/" });
+  const firstTarget = host.tabs.get(first.tab_id).target_id;
+  const secondTarget = host.tabs.get(second.tab_id).target_id;
+
+  // Simulate stale this.frozen from an earlier active tab after activeTarget moved to second.
+  host.activeTarget = secondTarget;
+  host.frozen = { connection: host.browser.connection, sessionId: `session-${firstTarget}`, targetId: firstTarget };
+  host.usedAt = Date.now() - 10_000;
+  host.tabUnwatchedAt.set(second.tab_id, Date.now() - 10_000);
+  host.mediaCheckedTargets.add(secondTarget);
+  await host.freezeIdleShown();
+
+  assert.equal(host.frozenTargets.has(secondTarget), true, "active tab freezes even if this.frozen held another target");
+  assert.equal(host.frozen?.targetId, secondTarget);
+
+  // Late hide/close ops arriving after freeze must NOT wake the frozen tab.
+  const activeBefore = sent.filter(entry => entry.method === "Page.setWebLifecycleState" && entry.params?.state === "active").length;
+  await host.handle({ id: 1, method: "host.browser", params: { op: "display_suspend", subscription_id: "missing", generation: host.generation } }).catch(() => {});
+  await host.handle({ id: 2, method: "host.browser", params: { op: "mirror_close", subscription_id: "missing", generation: host.generation } }).catch(() => {});
+  await host.handle({ id: 3, method: "host.browser", params: { op: "unsubscribe", subscription_id: "missing", generation: host.generation } }).catch(() => {});
+  const activeAfter = sent.filter(entry => entry.method === "Page.setWebLifecycleState" && entry.params?.state === "active").length;
+  assert.equal(activeAfter, activeBefore, "late close/suspend/unsubscribe must not thaw an already-frozen tab");
+  assert.equal(host.frozenTargets.has(secondTarget), true);
+}, { shownIdleMs: 30, unwatchedMediaPauseMs: 15, backgroundFreezeMs: 30 }));
