@@ -35,6 +35,7 @@ mod camera_linux;
 mod camera_media;
 mod camera_mock;
 mod camera_pack;
+mod camera_settle;
 #[cfg(test)]
 mod camera_tests;
 mod camera_thermal;

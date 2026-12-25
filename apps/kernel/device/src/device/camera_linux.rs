@@ -6,11 +6,15 @@
 //! secondary, imx371 front, qcom-camss, leds_qcom_flash white:flash / yellow:flash) with its pack's values.
 use super::camera::{CameraBackend, CaptureOutput};
 use super::camera_colour::SensorColourProfile;
+use super::camera_settle::{
+    jpeg_mean_luma, PhotoExposureSettler, SettleDecision, LIBCAMERA_PHOTO_MAX_FRAMES,
+    PHOTO_MAX_SETTLE_WAIT,
+};
 use super::camera_thermal::{
     thermal_stop_error, CameraThermalGuard, ThermalAction, VIEWFINDER_THERMAL_DOWNSHIFT_FPS,
     VIEWFINDER_THERMAL_DOWNSHIFT_MAX_H, VIEWFINDER_THERMAL_DOWNSHIFT_MAX_W,
 };
-use super::camera_viewfinder::{StreamFailure, ViewfinderStream};
+use super::camera_viewfinder::{JpegFrameExtractor, StreamFailure, ViewfinderStream};
 use crate::error::DaemonError;
 use crate::local::{CameraDevice, CameraFacing, CameraFlashMode, CameraResolution};
 use serde_json::Value;
@@ -552,7 +556,17 @@ impl LinuxCameraBackend {
             node.libcamera_name.as_deref(),
             self.quirks.colour.as_ref(),
         );
-        let mut args = build_source_args(node, 4, self.libcamerasrc_installed(), &colour)?;
+        if self.libcamerasrc_installed() && node.libcamera_name.is_some() {
+            return self.run_gstreamer_libcamera_settled_photo(
+                node,
+                resolution,
+                zoom_tenths,
+                output_path,
+                timeout,
+                &colour,
+            );
+        }
+        let mut args = build_source_args(node, 4, false, &colour)?;
         args.extend(build_transform_args(
             node.device.rotation_degrees,
             resolution,
@@ -593,6 +607,152 @@ impl LinuxCameraBackend {
             .len();
         self.mark_delivered(&node.device.id);
         Ok(size_bytes)
+    }
+
+    /// Streams `libcamerasrc` still JPEGs over stdout (`fdsink fd=1`) and stops as soon as
+    /// [`PhotoExposureSettler`] sees brightness stand still (at frame 8 if already settled, or up
+    /// to `PHOTO_MAX_SETTLE_WAIT` = 2.5 s in indoor lamplight/dark rooms so auto-exposure is never
+    /// cut off mid-ramp and dark rooms never hang).
+    fn run_gstreamer_libcamera_settled_photo(
+        &self,
+        node: &LinuxCameraNode,
+        resolution: CameraResolution,
+        zoom_tenths: u16,
+        output_path: &Path,
+        timeout: Duration,
+        colour: &SensorColourProfile,
+    ) -> Result<u64, DaemonError> {
+        use std::io::Read;
+        use std::sync::mpsc;
+
+        let mut args = build_source_args(node, LIBCAMERA_PHOTO_MAX_FRAMES, true, colour)?;
+        args.extend(build_transform_args(
+            node.device.rotation_degrees,
+            resolution,
+            zoom_tenths,
+            colour,
+        ));
+        args.extend([
+            "!".into(),
+            "jpegenc".into(),
+            "quality=85".into(),
+            "!".into(),
+            "fdsink".into(),
+            "fd=1".into(),
+            "sync=false".into(),
+        ]);
+        let mut cmd = self.command("gst-launch-1.0");
+        colour.apply_to_command(&mut cmd);
+        cmd.arg("-q")
+            .arg("-e")
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().map_err(|error| {
+            self.expire_node_list();
+            capture_failure(
+                "photo",
+                node,
+                &format!("Could not start camera tool: {error}"),
+                false,
+            )
+        })?;
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let (frame_tx, frame_rx) = mpsc::sync_channel::<Vec<u8>>(4);
+        let stdout_reader = std::thread::spawn(move || {
+            let Some(ref mut pipe) = stdout_pipe else {
+                return;
+            };
+            let mut extractor = JpegFrameExtractor::new();
+            let mut chunk = [0u8; 64 * 1024];
+            let mut closed = false;
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if closed {
+                            continue;
+                        }
+                        extractor.push(&chunk[..n], |jpeg| {
+                            if !closed && frame_tx.send(jpeg).is_err() {
+                                closed = true;
+                            }
+                        });
+                        if closed {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let stderr_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let started = Instant::now();
+        let overall_deadline = started + timeout;
+        let mut first_frame_at: Option<Instant> = None;
+        let mut settler = PhotoExposureSettler::default();
+        let mut frame_index = 0u32;
+        let mut latest_jpeg: Option<Vec<u8>> = None;
+        let mut timed_out_without_frame = false;
+
+        loop {
+            let now = Instant::now();
+            let deadline = match first_frame_at {
+                Some(first) => overall_deadline.min(first + PHOTO_MAX_SETTLE_WAIT),
+                None => overall_deadline,
+            };
+            if now >= deadline {
+                if latest_jpeg.is_none() {
+                    timed_out_without_frame = true;
+                }
+                break;
+            }
+            match frame_rx.recv_timeout(deadline - now) {
+                Ok(jpeg) => {
+                    let first = *first_frame_at.get_or_insert_with(Instant::now);
+                    frame_index = frame_index.saturating_add(1);
+                    let luma = jpeg_mean_luma(&jpeg);
+                    let decision = settler.observe(frame_index, first.elapsed(), luma);
+                    latest_jpeg = Some(jpeg);
+                    if decision == SettleDecision::TakeNow {
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if latest_jpeg.is_none() {
+                        timed_out_without_frame = true;
+                    }
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(frame_rx);
+        stop_gracefully(&mut child);
+        let _ = stdout_reader.join();
+        let stderr_bytes = stderr_reader.join().unwrap_or_default();
+
+        if let Some(bytes) = latest_jpeg {
+            write_photo_atomic(output_path, &bytes)
+                .map_err(|error| capture_failure("photo", node, &error.to_string(), false))?;
+            self.mark_delivered(&node.device.id);
+            return Ok(bytes.len() as u64);
+        }
+        if timed_out_without_frame {
+            self.mark_stalled(&node.device.id);
+            self.expire_node_list();
+            return Err(capture_failure("photo", node, TIMED_OUT, true));
+        }
+        let detail = String::from_utf8_lossy(&stderr_bytes);
+        self.expire_node_list();
+        Err(capture_failure("photo", node, detail.trim(), false))
     }
 
     fn run_gstreamer_video(
