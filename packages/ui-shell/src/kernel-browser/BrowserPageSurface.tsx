@@ -85,7 +85,7 @@ export class SurfacePlayback {
 }
 
 const LOST_TYPING_NOTICE_MS=12_000
-export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,suspended=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onInputLost,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
+export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,suspended=false,behindSheet=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onInputLost,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
   /** "top": the page hangs from the Chrome band above it instead of floating centred in a taller panel. */
   view: BrowserView; anchor?: "center"|"top"
   /** The shown, interactive Tab: it takes the person's input and sizes the shared browser window; a retained Tab follows when it becomes current. */
@@ -94,6 +94,8 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   covered?: boolean
   /** Row 2253: phone off-screen/locked/blanked suspension: release streams immediately while keeping the painted frame hidden for instant return. */
   suspended?: boolean
+  /** True while a sheet lies over the whole page: nobody sees it, so its picture streams stop. */
+  behindSheet?: boolean
   /** The layout around the page settled (Chrome's band painted or gave up). Sizing waits for it, the person's input does not:
    *  keys typed on the painted page while the band is still coming must reach the page (VF-R11). */
   layoutSettled?: boolean
@@ -152,6 +154,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   const currentRef=useRef(current);currentRef.current=current
   const suspendedRef=useRef(suspended);suspendedRef.current=suspended
   const suspendedOriginRef=useRef<{readonly documentId?:string;readonly paintedDocumentId?:string;readonly url:string}|null>(null)
+  const behindSheetRef=useRef(behindSheet);behindSheetRef.current=behindSheet
   const settledRef=useRef(layoutSettled);settledRef.current=layoutSettled
   const reconcileSize=useRef<(()=>void)|null>(null),refreshWatch=useRef<(()=>void)|null>(null),syncFollowRef=useRef<(()=>void)|null>(null)
   const deactivateSize=useRef<(()=>void)|null>(null)
@@ -220,6 +223,9 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
         :{left:Math.max(0,Math.floor((b.width-layout.width*fill)/2)),top:anchorRef.current==="top"?0:Math.max(0,Math.floor((b.height-layout.height*fill)/2)),width:layout.width*fill,height:layout.height*fill}
       return g?{b,page:layout,reported:page,wanted,fill,...g}:null
     }
+    // The area the page gets, as laid out: while its window opens, the window is drawn smaller, and a page asked for that
+    // drawn size would be laid out and copied again as soon as the movement ends.
+    const area=()=>({width:root.offsetWidth,height:root.offsetHeight})
     const bounds=()=>{
       if (!active || !painted) return null
       const g=geometry(root.getBoundingClientRect())
@@ -246,7 +252,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     }
     const resize=(measured?: { readonly width: number; readonly height: number })=>{
       if(!active||suspendedRef.current)return
-      const b=measured??root.getBoundingClientRect()
+      const b=measured??area()
       requestSize(b)
       const g=geometry(b)
       if(!g){seedMirrorFrameSize(b);return}
@@ -271,7 +277,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
         thumbs.place({left:g.left,top:g.top,width:g.width,height:g.height})
       }
     }
-    reconcileSize.current=()=>{const b=root.getBoundingClientRect();if(active&&b.width>0&&b.height>0)resizer?.reconcile(browserPageWantedSize(b))}
+    reconcileSize.current=()=>{const b=area();if(active&&b.width>0&&b.height>0)resizer?.reconcile(browserPageWantedSize(b))}
     const releaseInput=bindBrowserCanvasInput(screen,value=>runtime.current?.input(value),view.client.localDaemonProtocolVersion,true)
     const releaseCanvasWheel=bindBrowserCanvasWheel(screen,value=>runtime.current?.input(value),()=>runtime.current?.viewport??null)
     const releaseGestures=bindPageGestures(screen,value=>runtime.current?.input(value),()=>runtime.current?.viewport??null,supportsBrowserChromePopups(view.client.localDaemonProtocolVersion),point=>{if(active)setContextMenu({clientX:point.clientX,clientY:point.clientY,editable:true,selectionText:"",canSelectAll:false})})
@@ -295,14 +301,14 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       }} : null
     })
     // The shown Tab keeps streaming while its mounted view is hidden (another Desk, a minimized window): coming back is instant (BUX-4).
-    const watch=watchElement(root,{retain:()=>currentRef.current,suspended:()=>suspendedRef.current});refreshWatch.current=watch.refresh
+    const watch=watchElement(root,{retain:()=>currentRef.current,suspended:()=>suspendedRef.current,covered:()=>behindSheetRef.current});refreshWatch.current=watch.refresh
     let lastPlacedMode: BrowserPaintMode | null = null, lastPlacedViewport = ""
     const viewportKey = () => { const vp = runtime.current?.viewport; return vp ? `${vp.width}x${vp.height}` : "" }
     const initialMirrorSubscription = view.initialMirrorSubscription
     if (initialMirrorSubscription !== undefined) delete view.initialMirrorSubscription
     // Seed the mirror layout size before startBrowserPage() creates the first iframe so
     // initial snapshots and hidden handover frames never lay out at the 1280x800 fallback.
-    seedMirrorFrameSize(root.getBoundingClientRect())
+    seedMirrorFrameSize(area())
     setVideoMoving(false)
     runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,shownPage:shownPageOfTab(view.tab.tab_id),displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,hideGraceMs:()=>suspendedRef.current?0:60_000,displayReady,retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onVideoMoving:moving=>{if(active)setVideoMoving(moving)},onContextMenu:request=>{if(active)setContextMenu(request)},inputAllowed:()=>(currentRef.current||!!fixedViewport),
       // Protocol 482 renderers own wheel/selection handling inside the sandbox.
@@ -354,6 +360,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   const wasInteractive=useRef(current&&!covered)
   // A selected cached page must own its keyboard before its first visible frame.
   useLayoutEffect(()=>{syncFollowRef.current?.();refreshWatch.current?.();if(suspended)runtime.current?.syncHideGrace?.();const interactive=current&&!covered&&!suspended;const activated=interactive&&!wasInteractive.current;wasInteractive.current=interactive;if(interactive)runtime.current?.restoreFocus(activated)},[current,covered,suspended,layoutSettled])
+  useLayoutEffect(()=>{refreshWatch.current?.()},[behindSheet])
   useEffect(()=>{refreshWatch.current?.();if(current&&!suspended&&layoutSettled)reconcileSize.current?.()},[current,suspended,layoutSettled])
   // BROWSER-UX-COLD-OPEN: a view that opens on a page it showed paints that page's last picture until the live page takes over.
   const picture=mode===null&&view.tab.document_id?lastBrowserPicture({tab_id:view.tab.tab_id,generation:view.generation,document_id:view.tab.document_id,url:view.tab.url}):null

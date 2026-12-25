@@ -88,6 +88,7 @@ import { openDockApp, openDockApps, type DockAppId } from "./dock-apps.js"
 import { emptyFavoriteEntries, favoriteEntries, sameFavoriteEntries, type FavoriteEntries } from "./favorite-entries.js"
 import type { ShellOpeners } from "./shell-openers.js"
 import { DockLayer } from "./dock-layer.js"
+import { notePhoneKernelConnected } from "./phone-swipe-telemetry.js"
 import { AgentsPanelHost, loadAgentsPanelChunk } from "./agents-panel/agents-panel-host.js"
 import { usePersonAgentTotals } from "./data/use-person-agents.js"
 import { useDock } from "./use-dock.js"
@@ -147,7 +148,7 @@ import { installedAppDockId, useMachineApps, type MachineAppEntry } from "./mach
 import { SelectedMachineContext, useSelectedMachine, useSelectedMachineState } from "./selected-machine.js"
 import type { UninstallAppTarget, WatchReinstall } from "./uninstall-app-confirm.js"
 import { askedOnThisDevice, isSavingStopped, useInboxCardState, usePersonInboxWithLoaded, waitingCount, type InboxEntry } from "./data/use-person-inbox.js"
-import { useNotificationBanners } from "./use-notification-banners.js"
+import { useBannerCall, useNotificationBanners } from "./use-notification-banners.js"
 import { useComponentUpdates } from "./data/use-component-updates.js"
 import { StoreAvailable, useReachableStores } from "./data/use-store-availability.js"
 import { NonSmsKernels, SmsKernels, useMessagesUnread } from "./data/use-messages-unread.js"
@@ -1028,7 +1029,9 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const navFrame = shown ? activeDesk(shown).windows.find(candidate => candidate.id === activeDesk(shown).focusedWindowId && !candidate.minimized) : null
   const navTab = navFrame ? (tabsForFrame(navFrame).find(tab => tab.id === (navFrame as { activeTabId?: string }).activeTabId) ?? tabsForFrame(navFrame)[0]) : null
   const bannerInbox = useMemo(() => bannerEntries(inbox, navTab), [inbox, navTab])
-  const banners = useNotificationBanners(bannerInbox, inboxLoadedKernels, enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null, storage, noticePrincipal)
+  const bannerCall = useBannerCall(incomingCalls.length > 0, activeAgentCalls.open)
+  const bannersHidden = Boolean(enforcedLock || popouts.child)
+  const banners = useNotificationBanners(bannerInbox, inboxLoadedKernels, enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null, { call: bannerCall, hidden: bannersHidden, lockedBy: enforcedLock?.kernel.id ?? null }, storage, noticePrincipal)
   // Row 1135: any pointer, key or input the person uses in the shell. A New assistant that answers after the person did
   // anything else (typed, reselected the same Room) is listed, not opened: it never moves the composer.
   // For the composer (`shellPerson`): outside the Prompt bar's text field, `acting` is set until the event's own updates have
@@ -1077,7 +1080,12 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const talkingTo = assistantFocus?.row?.session_id && assistantFocus.row.agent_id
     ? { kernelId: assistantFocus.row.kernel_id, sessionId: assistantFocus.row.session_id, agentId: assistantFocus.row.agent_id }
     : promptWindow?.kind === "room" && focusedAgentId ? { kernelId: promptWindow.room.kernelId, sessionId: promptWindow.room.sessionId, agentId: focusedAgentId } : null
-  const asksAboutTalk = useTalkWhileLocked(navigator, kernelChoicesOutline, kiosk ? localKernelId : null, talkingTo)
+  useTalkWhileLocked(navigator, kernelChoicesOutline, kiosk ? localKernelId : null, talkingTo)
+  const phoneTelemetryKernelId = enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null
+  const phoneTelemetryConnected = Boolean(phoneTelemetryKernelId && answering.split("\n").includes(phoneTelemetryKernelId))
+  useEffect(() => {
+    notePhoneKernelConnected(phoneTelemetryConnected)
+  }, [phoneTelemetryConnected])
   const [pendingLockCard, setPendingLockCard] = useState<{
     readonly kernelId: KernelId
     readonly cardId: string
@@ -1510,12 +1518,13 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           doNotDisturb={banners.doNotDisturb}
           quietKernels={banners.quietKernels}
           preferences={banners.preferences}
-          hidden={Boolean(enforcedLock || popouts.child)}
+          call={bannerCall}
+          unlocked={banners.unlocked}
+          hidden={bannersHidden}
           compact={compact}
           targets={bannerTargets}
         />
       ) : null}
-      {asksAboutTalk && !incomingCallSurface && localKernelId && session.status === "ready" ? <Suspense fallback={null}><LazyTalkQuestion navigator={navigator} kernelId={localKernelId} /></Suspense> : null}
       <ShellToasts
         host={host}
         navigator={navigator}
@@ -1581,7 +1590,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
 
 const PhoneStatusBar = lazy(() => withWindowDecoders(import("./phone-status-bar.js")))
 const LazyBrowserAudioPill = lazy(() => import("./browser-audio-indicator.js").then(m => ({ default: m.BrowserAudioPill })))
-const LazyTalkQuestion = lazy(() => import("./talk-question.js"))
 const LazyDeviceLockScreen = lazy(() => import("./lock-screen.js"))
 const phoneAssistantHost = deferredChunk("phone-assistant-host", () => import("./phone-assistant-host.js"))
 export const loadPhoneAssistantHost = phoneAssistantHost.load

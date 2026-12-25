@@ -75,4 +75,17 @@ if (window === window.top && matchMedia("(max-width: 700px)").matches) {
 
   for (const type of inputs) window.addEventListener(type, begin, { capture: true, passive: true })
   document.addEventListener("visibilitychange", discard)
+
+  // Typed swipe outcome hook read only when this dev script is injected.
+  globalThis.__charioxReportPhoneSwipe = swipe => {
+    fetch("/local-ui/v1/phone-timing", {
+      method: "POST",
+      mode: "same-origin",
+      keepalive: true,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(swipe),
+    }).then(response => {
+      if (!response.ok) console.warn("Phone swipe report rejected", response.status)
+    }).catch(() => console.warn("Phone swipe report unavailable"))
+  }
 }

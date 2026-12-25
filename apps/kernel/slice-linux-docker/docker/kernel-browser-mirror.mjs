@@ -31,7 +31,7 @@ export class MirrorService {
   constructor(host) {this.host=host;this.v2=new Mirror2(this);this.now=()=>performance.now();this.streams=new Map();this.expiry=setInterval(()=>this.expire(),5000);this.expiry.unref?.();}
   invalidate() {for(const stream of this.streams.values()){if(stream.wire===2){this.v2.invalidate(stream);continue;}stream.previous=null;stream.observed=null;stream.resources.clear();stream.cache.clear();stream.policy=null;stream.epochs=[];stream.refinePending=false;}}
   clear() {this.initialStyles=null;for(const id of [...this.streams.keys()])this.drop(id);}
-  drop(id) {const stream=this.streams.get(id);this.streams.delete(id);if(stream)this.host.releaseLayout?.(stream.tab_id,id);if(stream?.wire===2){stream.releaseRender?.().catch(()=>{});this.v2.dispose(stream);}else stream?.deflate?.close();}
+  drop(id,{releaseBackground=true}={}) {const stream=this.streams.get(id);this.streams.delete(id);if(stream){this.host.releaseLayout?.(stream.tab_id,id);if(releaseBackground)void this.host.releaseUnwatchedBackground?.(stream.tab_id)?.catch?.(()=>{});}if(stream?.wire===2){stream.releaseRender?.().catch(()=>{});this.v2.dispose(stream);}else stream?.deflate?.close();}
   // The kernel needs the browser to itself for a moment: every waiting credit answers now and its viewer asks again.
   endWaits() {for(const stream of this.streams.values())if(stream.wire===2)this.v2.hurry(stream);}
   // Row 1905: viewers keep more Tabs warm than there are places, so a new Tab found every place taken and stayed blank. A
@@ -126,7 +126,7 @@ export class MirrorService {
       catch(error){await releaseRender().catch(()=>{});throw error;}
       const stream=this.streams.get(subscription_id);
       // Row 665: a human viewer watching a background Tab in a second pane or card keeps its hidden renderer scheduling frames.
-      if(this.host.activeTarget&&tab.target_id!==this.host.activeTarget)void this.host.holdBackground?.(tab).catch(()=>{});
+      if(this.host.activeTarget&&tab.target_id!==this.host.activeTarget)void this.host.holdBackground?.(tab,{linger:false}).catch(()=>{});
       this.v2.begin(stream,scope,this.host.generation,{known_sheets:command.known_sheets,known_fonts:command.known_fonts,await_navigation:command._await_navigation===true});
       // After the first packet, so that it never delays the page's first picture.
       void Promise.resolve(stream.early).catch(()=>{}).then(()=>this.streams.get(subscription_id)===stream?this.host.popupEvidence?.prepare?.(this.host.browser,tab):undefined);

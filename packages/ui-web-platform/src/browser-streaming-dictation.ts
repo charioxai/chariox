@@ -22,6 +22,9 @@ const progressiveTailMarginBytes = (STREAMING_SAMPLE_RATE_HZ / 10) * 2
 /** Minimum newly decoded audio (0.5 s) per background pre-upload chunk while speaking. */
 const progressiveMinStepBytes = Math.floor(STREAMING_SAMPLE_RATE_HZ * 2 * 0.5)
 const progressiveDecodeIntervalMs = 500
+/** Cap full-prefix Opus re-decoding to the first 2.5 s so long recordings stay O(1) instead of O(N^2) (row 2440). */
+const progressiveMaxPrefixBytes = Math.floor(STREAMING_SAMPLE_RATE_HZ * 2 * 2.5)
+const progressiveMaxChunks = Math.ceil(3_000 / batchTimesliceMs)
 
 /** Downsamples mono float32 samples from `inputRate` to 16 kHz signed 16-bit LE PCM. */
 export function downsampleFloat32ToPcm16(samples: Float32Array, inputRate: number): Uint8Array {
@@ -91,7 +94,7 @@ async function waitForUnmutedCaptureStream(stream: MediaStream, graceMs = defaul
   })
 }
 
-const levelMeterIntervalMs = 60
+const levelMeterIntervalMs = 100
 const levelNoiseFloorDbfs = -48
 const levelCeilingDbfs = -10
 
@@ -392,6 +395,12 @@ export async function beginBrowserBatchDictation(
           const chunk = pcm.subarray(emittedBytes, safeEnd)
           emittedBytes = safeEnd
           onPcm(chunk)
+        }
+        // MediaRecorder writes one container header in parts[0], so decoding `new Blob(parts)` re-decodes
+        // from t=0 each time. Stop background prefix re-decoding once the recording passes 2.5 s so CPU
+        // stays constant over two-minute recordings; stop() decodes the final recording once.
+        if (pcm.byteLength >= progressiveMaxPrefixBytes || parts.length >= progressiveMaxChunks) {
+          progressiveDisabled = true
         }
       })
       .catch(() => {

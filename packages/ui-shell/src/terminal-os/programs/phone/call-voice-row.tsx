@@ -18,6 +18,9 @@ const options: readonly { readonly value: Mode; readonly label: string }[] = [
 ]
 const labelOf = (mode: Mode | undefined) => options.find(option => option.value === mode)?.label
 
+/** How the machine's note starts when a call that should have the live voice had the standard one. */
+const ofThatCall = "This call"
+
 /** Why the live voice did not talk in the last call of the agent, in the machine's words; null when it did or was not tried. */
 function useLastLiveFailure(navigator: Pick<Navigator, "requestKernel">, kernelId: KernelId, openCalls: number): string | null {
   const [failure, setFailure] = useState<string | null>(null)
@@ -28,8 +31,8 @@ function useLastLiveFailure(navigator: Pick<Navigator, "requestKernel">, kernelI
         .filter(call => call.handler.kind === "agent" && call.answered_at_ms !== undefined)
         .reduce<{ readonly started_at_ms: number; readonly voice_fallback?: string } | null>((newest, call) => newest && newest.started_at_ms >= call.started_at_ms ? newest : call, null)
       // Other words say what was missing before the call (a key, the open Vault); the row knows that for now.
-      const reason = last?.voice_fallback
-      if (current) setFailure(reason?.startsWith("Live voice ") ? reason : null)
+      const said = last?.voice_fallback
+      if (current) setFailure(said?.startsWith(ofThatCall) ? `The last call${said.slice(ofThatCall.length)}` : null)
     }).catch((error: unknown) => { if (current) reportUiError("call.history", error) })
     return () => { current = false }
   }, [navigator, kernelId, openCalls])
@@ -87,6 +90,6 @@ export const CallVoiceRow = memo(function CallVoiceRow({ navigator, kernelId, ma
       <p className="call-agent-settings-note" data-call-agent-voice-note>Standard is used until the Vault is unlocked.</p>
       {openVault ? <button type="button" className="button-secondary" data-action="unlock-call-voice-vault" onClick={openVault}>{runtimeCardCopy.vault_unlock.phone_unlock}</button> : null}
     </> : missing ? <p className="call-agent-settings-note" data-call-agent-voice-note>Standard is used until your {status.service} API key is saved.</p>
-      : lastCall ? <p className="call-agent-settings-note" data-call-agent-voice-note>Last call: {lastCall}</p> : null}
+      : lastCall ? <p className="call-agent-settings-note" data-call-agent-voice-note>{lastCall}</p> : null}
   </>
 })

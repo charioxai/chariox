@@ -9,6 +9,7 @@ import { computeKeyRects } from "./hit-resolver.js"
 import { phoneKeyboardStyles } from "./keyboard-styles.js"
 import PhoneKeyboardHost from "./keyboard-view.js"
 import { registerBrowserKeyboardTarget } from "../../kernel-browser/phone-keyboard-sink.js"
+import { notePhoneKernelConnected, resetPhoneSwipeTelemetryStateForTest, type PhoneSwipeReport } from "../phone-swipe-telemetry.js"
 
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
 
@@ -192,4 +193,160 @@ test("row 2249: swiping up from the bottom of the keyboard in Terminal goes home
   await fire(grid, "pointerup", 182, 835)
   assert.deepEqual(typed, [], "fast 30 px upward flick without pointermove cancels typing")
   assert.equal(homeEvents, 2, "short 30 px flick cancels typing without triggering home")
+})
+
+test("row 2371 / row 2249: dev phone-timing reports keyboard home swipe outcomes (including sideways starts and no_end) only when enabled", async t => {
+  const termHost = document.createElement("div")
+  termHost.innerHTML = `<div data-room-terminal-screen="term-1"><textarea></textarea></div>`
+  const host = document.createElement("div")
+  document.body.append(termHost, host)
+  const root = createRoot(host)
+  const textarea = termHost.querySelector<HTMLTextAreaElement>("textarea")!
+  const unregister = registerBrowserKeyboardTarget(textarea, {
+    element: textarea,
+    sendText: () => {},
+    sendKey: () => {},
+    isConnected: () => textarea.isConnected,
+    dismiss: () => { textarea.blur() },
+  })
+  const hookHost = globalThis as unknown as { __charioxReportPhoneSwipe?: (report: PhoneSwipeReport) => void }
+  const prevHook = hookHost.__charioxReportPhoneSwipe
+  t.after(async () => {
+    if (prevHook === undefined) delete hookHost.__charioxReportPhoneSwipe
+    else hookHost.__charioxReportPhoneSwipe = prevHook
+    resetPhoneSwipeTelemetryStateForTest()
+    unregister()
+    await act(async () => root.unmount())
+    host.remove()
+    termHost.remove()
+  })
+
+  await act(async () => root.render(<PhoneKeyboardHost enabled initialLang="en" />))
+  await act(async () => { textarea.focus() })
+
+  const kbd = host.querySelector<HTMLElement>("[data-phone-keyboard]")!
+  const grid = host.querySelector<HTMLElement>("[data-kbd-grid]")!
+  const kbdRect = new window.DOMRect(0, 600, 360, 284)
+  const gridRect = new window.DOMRect(0, 640, 360, 238)
+  kbd.getBoundingClientRect = () => kbdRect
+  grid.getBoundingClientRect = () => gridRect
+
+  const fire = async (el: HTMLElement, type: string, x: number, y: number, pointerId = 7) => {
+    await act(async () => {
+      const ev = new window.MouseEvent(type, { clientX: x, clientY: y, bubbles: true, cancelable: true })
+      Object.defineProperty(ev, "pointerId", { value: pointerId })
+      el.dispatchEvent(ev)
+    })
+  }
+
+  // 1. Switch OFF: nothing reported.
+  delete hookHost.__charioxReportPhoneSwipe
+  await fire(grid, "pointerdown", 180, 865, 1)
+  await fire(grid, "pointermove", 190, 860, 1)
+  await fire(grid, "pointermove", 190, 770, 1)
+  await fire(grid, "pointerup", 190, 770, 1)
+  assert.equal(kbd.hidden, true)
+
+  // 2. Switch ON: every home swipe outcome reported, including sideways starts and no_end.
+  const reports: PhoneSwipeReport[] = []
+  resetPhoneSwipeTelemetryStateForTest()
+  notePhoneKernelConnected(true)
+  hookHost.__charioxReportPhoneSwipe = report => { reports.push(report) }
+
+  // Straight up -> home_sent.
+  await act(async () => { textarea.focus() })
+  await fire(grid, "pointerdown", 180, 865, 2)
+  await fire(grid, "pointermove", 180, 770, 2)
+  await fire(grid, "pointerup", 180, 770, 2)
+  assert.equal(reports.at(-1)?.surface, "keyboard_home")
+  assert.equal(reports.at(-1)?.outcome, "home_sent")
+  assert.ok(reports.at(-1)!.since_connect_ms !== null)
+
+  // Starting 10 px sideways then straight up -> home_sent.
+  await act(async () => { textarea.focus() })
+  await fire(grid, "pointerdown", 180, 865, 3)
+  await fire(grid, "pointermove", 190, 860, 3)
+  await fire(grid, "pointermove", 190, 770, 3)
+  await fire(grid, "pointerup", 190, 770, 3)
+  assert.equal(reports.at(-1)?.outcome, "home_sent")
+  assert.equal(reports.at(-1)?.sideways_px, 10)
+
+  // Starting 20 px sideways on spacebar triggers space-drag -> key_gesture_taken.
+  await act(async () => { textarea.focus() })
+  await fire(grid, "pointerdown", 180, 865, 4)
+  await fire(grid, "pointermove", 200, 865, 4)
+  await fire(grid, "pointermove", 200, 770, 4)
+  await fire(grid, "pointerup", 200, 770, 4)
+  assert.equal(reports.at(-1)?.outcome, "key_gesture_taken")
+
+  // Root bottom padding starting 20 px sideways then up -> dx_exceeded.
+  await fire(kbd, "pointerdown", 180, 882, 5)
+  await fire(kbd, "pointermove", 200, 880, 5)
+  await fire(kbd, "pointerup", 200, 770, 5)
+  assert.equal(reports.at(-1)?.outcome, "dx_exceeded")
+
+  // Short 30 px upward flick -> short.
+  await fire(grid, "pointerdown", 180, 865, 6)
+  await fire(grid, "pointerup", 182, 835, 6)
+  assert.equal(reports.at(-1)?.outcome, "short")
+
+  // Steep upward swipe starting above the bottom edge -> not_at_bottom.
+  await fire(grid, "pointerdown", 180, 700, 7)
+  await fire(grid, "pointermove", 185, 620, 7)
+  await fire(grid, "pointerup", 185, 610, 7)
+  assert.equal(reports.at(-1)?.outcome, "not_at_bottom")
+
+  // Cancelled bottom swipe -> cancelled.
+  await fire(grid, "pointerdown", 180, 865, 8)
+  await fire(grid, "pointercancel", 180, 820, 8)
+  assert.equal(reports.at(-1)?.outcome, "cancelled")
+
+  // Bottom pointerdown with no pointerup/pointercancel -> no_end.
+  t.mock.timers.enable({ apis: ["setTimeout"] })
+  await fire(grid, "pointerdown", 180, 865, 9)
+  await act(async () => { t.mock.timers.tick(2_100) })
+  assert.equal(reports.at(-1)?.outcome, "no_end")
+
+  // Review P2 #1: fast bottom-padding home flick releasing over the key grid still goes home with no false no_start/no_end.
+  const beforeGridReleaseCount = reports.length
+  await fire(kbd, "pointerdown", 180, 882, 10)
+  await fire(grid, "pointerup", 184, 770, 10)
+  await act(async () => { t.mock.timers.tick(2_100) })
+  assert.equal(kbd.hidden, true, "bottom-padding flick releasing over grid closes keyboard")
+  assert.deepEqual(reports.slice(beforeGridReleaseCount).map(r => r.outcome), ["home_sent"])
+
+  // Review P2 #2: home_sent with no subsequent pointerup (hidden keyboard) must not drop the next tap reusing the same pointerId.
+  const typedLetters: string[] = []
+  const prevUnreg = registerBrowserKeyboardTarget(textarea, {
+    element: textarea,
+    sendText: text => { typedLetters.push(text) },
+    sendKey: () => {},
+    isConnected: () => textarea.isConnected,
+    dismiss: () => { textarea.blur() },
+  })
+  t.after(prevUnreg)
+  await act(async () => { textarea.focus() })
+  await fire(grid, "pointerdown", 180, 865, 1)
+  await fire(grid, "pointermove", 184, 770, 1)
+  assert.equal(kbd.hidden, true)
+  // Reopen without ever delivering pointerup for pointerId=1, then tap a letter reusing pointerId=1.
+  await act(async () => { textarea.focus() })
+  assert.equal(kbd.hidden, false)
+  const keys = computeKeyRects("alpha", "en", gridRect)
+  const keyT = keys.find(k => k.key.value === "t")!
+  await fire(grid, "pointerdown", keyT.cx, keyT.cy, 1)
+  await fire(grid, "pointerup", keyT.cx, keyT.cy, 1)
+  assert.equal(typedLetters.at(-1)?.toLowerCase(), "t", "reused pointerId after home_sent still commits tap")
+  assert.equal(grid.querySelector("[data-pressed]"), null, "pressed style cleared on reused pointerId")
+
+  // Review P2 #3: two-thumb rollover from bottom row (Space) to another key emits no false no_end / pointer_id_mismatch / no_start.
+  const beforeRollover = reports.length
+  const keyA = keys.find(k => k.key.value === "a")!
+  await fire(grid, "pointerdown", 180, 865, 20)
+  await fire(grid, "pointerdown", keyA.cx, keyA.cy, 21)
+  await fire(grid, "pointerup", 180, 865, 20)
+  await fire(grid, "pointerup", keyA.cx, keyA.cy, 21)
+  await act(async () => { t.mock.timers.tick(2_100) })
+  const rolloverOutcomes = reports.slice(beforeRollover).map(r => r.outcome)
+  assert.deepEqual(rolloverOutcomes, [], `two-thumb rollover must not emit false failure telemetry: ${rolloverOutcomes}`)
 })

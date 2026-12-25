@@ -25,11 +25,16 @@ pub(super) struct TerminalOwner {
     /// not invent work. Advancing `epoch` on every busy transition prevents a
     /// stale unlocked `session_sweep.has_jobs()` from clobbering `mark_busy()`.
     work_state: AtomicU64,
+    /// Set whenever `BUSY_BIT` changes (including outside `pump_terminal`, e.g.
+    /// via `has_running_work()`) so `pump_terminal` never skips `report_work()`.
+    report_needed: AtomicBool,
     state: Mutex<TerminalState>,
     pub pty_output_signal: PtyOutputSignal,
     pub output_changed: Notify,
     pub interactive_wake: Notify,
     pub pump_wake: Notify,
+    #[cfg(test)]
+    pump_ticks: AtomicU64,
 }
 
 pub(super) struct TerminalState {
@@ -37,7 +42,6 @@ pub(super) struct TerminalState {
     pub pty: PtyManager,
     pub waiters: BTreeMap<String, oneshot::Sender<RoomTerminalEvent>>,
     pub next_wait: u64,
-    pub active_until: Instant,
     /// Interactive typing flushes its echo without waiting for `GATHER_FRAME`.
     pub interactive_echo_until: Option<Instant>,
     pub removed: bool,
@@ -58,12 +62,12 @@ impl TerminalOwner {
             title: terminal.record.title.clone(),
             exited: AtomicBool::new(exited),
             work_state: AtomicU64::new(u64::from(!exited)),
+            report_needed: AtomicBool::new(false),
             state: Mutex::new(TerminalState {
                 terminal,
                 pty,
                 waiters: BTreeMap::new(),
                 next_wait: 0,
-                active_until: Instant::now(),
                 interactive_echo_until: None,
                 removed: false,
                 end_answered: false,
@@ -74,6 +78,8 @@ impl TerminalOwner {
             output_changed: Notify::new(),
             interactive_wake: Notify::new(),
             pump_wake: Notify::new(),
+            #[cfg(test)]
+            pump_ticks: AtomicU64::new(0),
         }
     }
 
@@ -121,7 +127,10 @@ impl TerminalOwner {
             Ordering::AcqRel,
             Ordering::Acquire,
         ) {
-            Ok(_) => false,
+            Ok(_) => {
+                self.report_needed.store(true, Ordering::Release);
+                false
+            }
             Err(actual) => (actual & BUSY_BIT) != 0,
         }
     }
@@ -136,14 +145,33 @@ impl TerminalOwner {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return,
+                Ok(_) => {
+                    if ((current & BUSY_BIT) != 0) != busy {
+                        self.report_needed.store(true, Ordering::Release);
+                    }
+                    return;
+                }
                 Err(actual) => current = actual,
             }
         }
     }
 
+    pub(super) fn take_report_needed(&self) -> bool {
+        self.report_needed.swap(false, Ordering::AcqRel)
+    }
+
     pub(super) fn is_cached_busy(&self) -> bool {
         (self.work_state.load(Ordering::Acquire) & BUSY_BIT) != 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn record_pump_tick_for_test(&self) {
+        self.pump_ticks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn pump_ticks_for_test(&self) -> u64 {
+        self.pump_ticks.load(Ordering::Relaxed)
     }
 
     /// A busy parser is conservatively work. Checking a managed stop must
@@ -167,6 +195,11 @@ impl TerminalOwner {
         if terminal.is_busy(&state.pty) || terminal.driver.has_submission() {
             self.mark_busy();
             return true;
+        }
+        // Once the terminal settled idle with no background jobs, an idle shell
+        // waiting on PTY input cannot create jobs without marking busy again.
+        if !self.is_cached_busy() {
+            return false;
         }
         let sweep = terminal.session_sweep;
         let epoch = self.work_epoch();
