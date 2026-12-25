@@ -7,7 +7,7 @@ export const DICTATION_MAX_AUDIO_BYTES = DICTATION_MAX_DURATION_SECONDS * 16_000
 export type DictationFailure =
   | "denied" | "microphoneUnavailable" | "micMuted" | "mobileData" | "noKernel" | "kernelUnreachable" | "kernelOutdated" | "modelNeeded"
   | "noKey" | "roomNeeded" | "vaultLocked" | "badKey" | "quota" | "network" | "serviceChanged"
-  | "busy" | "noSpeech" | "tooLong" | "transcriptionFailed" | "aborted" | "stopped"
+  | "busy" | "noAudio" | "noSpeech" | "tooLong" | "transcriptionFailed" | "aborted" | "stopped"
 
 export type DictationNotice =
   | Exclude<DictationFailure, "aborted" | "modelNeeded">
@@ -65,13 +65,14 @@ const messages: Record<DictationNotice, string> = {
   quota: "The speech service quota or rate limit was reached. Check your account’s limits, then try again.",
   network: "Your machine could not reach the speech service. Check its network connection and try again.",
   denied: "The microphone is blocked. Allow the microphone for this site in your browser or system settings, then try again.",
-  microphoneUnavailable: "The microphone is unavailable. Connect a microphone and check your browser or system microphone settings, then try again.",
+  microphoneUnavailable: "No microphone found. Connect one and try again.",
   micMuted: "Microphone is muted",
   mobileData: "Not on Wi-Fi",
   noKernel: "Dictation runs on your machine. Select a Room, or choose a machine in the Prompt bar, then try again.",
   kernelUnreachable: "Dictation could not reach your machine. Check that it is online and try again.",
   kernelOutdated: "This machine is too old for dictation. Update it, then try again.",
   busy: "Too many recordings are in progress. Try again in a moment.",
+  noAudio: "No audio reached the microphone. Try again.",
   noSpeech: "No speech was heard. Try the microphone again and speak clearly.",
   transcriptionFailed: "Your machine could not transcribe that recording. Try the microphone again.",
   tooLong: "That recording reached the two-minute limit. Dictate in shorter parts.",
