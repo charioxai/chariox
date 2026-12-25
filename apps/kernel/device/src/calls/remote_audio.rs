@@ -496,8 +496,16 @@ impl super::CallService {
                     && matches!(call.handler, crate::local::CallHandler::Agent { .. })
             })
         {
-            return self.take_over_for_remote(call_id, actor).await;
+            return self.take_over_active_for_remote(call_id, actor).await;
         }
+        self.answer_ringing_for_remote(call_id, actor).await
+    }
+
+    async fn answer_ringing_for_remote(
+        &self,
+        call_id: &str,
+        actor: crate::local::CallActor,
+    ) -> Result<crate::local::CallSnapshot, DaemonError> {
         let mut tracked = self.begin_answer(call_id)?;
         let (_accepted, bridge_handle) = match self
             .answer_ringing(
@@ -560,8 +568,16 @@ impl super::CallService {
                 .open_call(call_id)
                 .is_some_and(|call| call.state == crate::local::CallState::RingingIn)
         {
-            return self.answer_for_remote(call_id, actor).await;
+            return self.answer_ringing_for_remote(call_id, actor).await;
         }
+        self.take_over_active_for_remote(call_id, actor).await
+    }
+
+    async fn take_over_active_for_remote(
+        &self,
+        call_id: &str,
+        actor: crate::local::CallActor,
+    ) -> Result<crate::local::CallSnapshot, DaemonError> {
         let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
             (
                 crate::local::CallState::Active

@@ -850,8 +850,16 @@ impl CallService {
                 call.state == CallState::Active && matches!(call.handler, CallHandler::Agent { .. })
             })
         {
-            return self.take_over(call_id, actor).await;
+            return self.take_over_active(call_id, actor).await;
         }
+        self.answer_ringing_for_person(call_id, actor).await
+    }
+
+    pub(super) async fn answer_ringing_for_person(
+        &self,
+        call_id: &str,
+        actor: CallActor,
+    ) -> Result<CallSnapshot, DaemonError> {
         let mut tracked = self.begin_answer(call_id)?;
         let answered = self
             .answer_ringing(call_id, &mut tracked, CallAudioUse::Person)

@@ -1304,8 +1304,16 @@ impl CallService {
                 .open_call(call_id)
                 .is_some_and(|call| call.state == CallState::RingingIn)
         {
-            return self.answer(call_id, actor).await;
+            return self.answer_ringing_for_person(call_id, actor).await;
         }
+        self.take_over_active(call_id, actor).await
+    }
+
+    pub(super) async fn take_over_active(
+        &self,
+        call_id: &str,
+        actor: CallActor,
+    ) -> Result<CallSnapshot, DaemonError> {
         let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
             (
                 CallState::Active | CallState::Dialing | CallState::RingingOut,

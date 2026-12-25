@@ -670,7 +670,7 @@ impl KernelRuntimeState {
                 let (call, _) = self.or_read_calls_again(answered).await?;
                 if calls.open_call(&call.call_id).is_some_and(|open| {
                     open.state == CallState::Active
-                        && matches!(open.handler, CallHandler::Agent { .. })
+                        && matches!(open.handler, crate::local::CallHandler::Agent { .. })
                 }) {
                     self.submit_call_prompt(&binding, &call, None).await?;
                 }
@@ -2184,7 +2184,7 @@ impl KernelRuntimeState {
                     .open_call(&call.call_id)
                     .is_some_and(|open| {
                         open.state == CallState::Active
-                            && matches!(open.handler, CallHandler::Agent { .. })
+                            && matches!(open.handler, crate::local::CallHandler::Agent { .. })
                     })
                 {
                     return Ok(call);
