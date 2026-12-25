@@ -480,10 +480,12 @@ async fn row2432_implicit_openai_snapshots_provider_and_stays_consistent_with_vo
 
 #[tokio::test]
 async fn row2432_100_audio_frames_perform_zero_vault_reads() {
-    let (url, hits, server) =
-        spawn_http_stt(200, r#"{"text":"Zero vault reads."}"#, Duration::ZERO);
-    let (_temp, service, _local, vault) =
-        make_service("zero-vault-frames", url, Duration::from_secs(3), "local");
+    let (_temp, service, _local, vault) = make_service(
+        "zero-vault-frames",
+        "http://127.0.0.1:9".to_owned(),
+        Duration::from_secs(3),
+        "local",
+    );
     // Implicit config (service == Local, service_explicit == false): previously every
     // early_decode() / leaves_phone() call re-read and decrypted the Vault.
     let transcriber: Arc<dyn CallTranscriber> = Arc::new(LocalCallTranscriber::for_phone_call(
@@ -496,7 +498,7 @@ async fn row2432_100_audio_frames_perform_zero_vault_reads() {
         "expected exactly 1 Vault lookup at construction"
     );
 
-    // 1. Direct per-frame calls on the 20 ms audio loop perform 0 Vault reads.
+    // Direct per-frame calls on the 20 ms audio loop perform 0 Vault reads.
     for _ in 0..100 {
         let _ = transcriber.early_decode();
         let _ = transcriber.leaves_phone();
@@ -506,8 +508,31 @@ async fn row2432_100_audio_frames_perform_zero_vault_reads() {
         0,
         "100 audio frames must perform 0 Vault reads"
     );
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+}
 
-    // 2. Feeding 100 real voiced 20 ms PCM frames (2 s) through press_to_talk::listen reaches
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row2432_100_voiced_pcm_frames_through_press_to_talk_perform_zero_vault_reads() {
+    let (url, hits, server) =
+        spawn_http_stt(200, r#"{"text":"Zero vault reads."}"#, Duration::ZERO);
+    let (_temp, service, _local, vault) = make_service(
+        "zero-vault-frames-ptt",
+        url,
+        Duration::from_secs(3),
+        "local",
+    );
+    let transcriber: Arc<dyn CallTranscriber> = Arc::new(LocalCallTranscriber::for_phone_call(
+        service.clone(),
+        TEST_OWNER,
+    ));
+    let after_init = service.vault_lookup_count();
+    assert_eq!(
+        after_init, 1,
+        "expected exactly 1 Vault lookup at construction"
+    );
+
+    // Feeding 100 real voiced 20 ms PCM frames (2 s) through press_to_talk::listen reaches
     // the per-frame early_decode() check on every voiced frame with 0 Vault lookups.
     let mut pcm = voiced_pcm_16khz();
     pcm.extend_from_slice(&voiced_pcm_16khz());
