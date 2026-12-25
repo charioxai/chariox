@@ -355,7 +355,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 
   const dialogRef = useRef<HTMLDivElement>(null)
   const submittingRef = useRef(false)
-  const swipeStartYRef = useRef<number | null>(null)
+  const swipeStartRef = useRef<{ readonly x: number; readonly y: number; readonly touchId?: number } | null>(null)
   const wokeOnPointerRef = useRef(false)
   const prevKernelBlankedRef = useRef(state.screen_blanked)
   const focusDialog = () => { dialogRef.current?.focus({ preventScroll: true }) }
@@ -674,7 +674,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   }
 
   const wakeFromBlank = () => {
-    swipeStartYRef.current = null
+    swipeStartRef.current = null
     setIdleBlanked(false)
     if (state.screen_blanked) setLocalWokeKernelBlank(true)
     setPin("")
@@ -718,7 +718,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
 
   const onPointerUpCapture = (event: PointerEvent<HTMLDivElement>) => {
     if (!wokeOnPointerRef.current) return
-    swipeStartYRef.current = null
+    swipeStartRef.current = null
     event.stopPropagation()
   }
 
@@ -736,30 +736,64 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
     }
   }
 
-  const onCoverPointerDown = (event: PointerEvent<HTMLDivElement>) => {
-    if (blanked || stage !== "cover" || shellOnlyLock) return
-    swipeStartYRef.current = event.clientY
+  const canSwipeUnlock = () => !blanked && !wokeOnPointerRef.current && stage === "cover" && !shellOnlyLock && !holdingScreen
+
+  const startSwipe = (x: number, y: number, target: EventTarget | null, touchId?: number) => {
+    if (!canSwipeUnlock()) {
+      swipeStartRef.current = null
+      return
+    }
+    const list = target && "closest" in target ? (target as Element).closest<HTMLElement>("[data-lock-notifications]") : null
+    if (list && list.scrollHeight - list.clientHeight - list.scrollTop > 1) {
+      swipeStartRef.current = null
+      return
+    }
+    swipeStartRef.current = touchId === undefined ? { x, y } : { x, y, touchId }
   }
 
-  const onCoverPointerUp = (event: PointerEvent<HTMLDivElement>) => {
-    if (blanked || stage !== "cover" || shellOnlyLock) return
-    endSwipe(event.clientY)
-  }
-
-  const endSwipe = (endY: number) => {
-    const startY = swipeStartYRef.current
-    swipeStartYRef.current = null
-    if (startY !== null && startY - endY >= SWIPE_UP_THRESHOLD_PX) {
+  const endSwipe = (endX: number, endY: number) => {
+    const start = swipeStartRef.current
+    swipeStartRef.current = null
+    if (!start || !canSwipeUnlock()) return
+    const upward = start.y - endY
+    const sideways = Math.abs(endX - start.x)
+    if (upward >= SWIPE_UP_THRESHOLD_PX && upward > sideways) {
       openPinStage()
     }
   }
 
-  // The browser takes an upward pan on the list as scrolling and cancels its pointer, even when the list is too short to
-  // scroll; its touch events still arrive. A list with more cards below scrolls instead of unlocking.
-  const onListTouchStart = (event: TouchEvent<HTMLDivElement>) => {
-    const list = event.currentTarget
-    const moreBelow = list.scrollHeight - list.clientHeight - list.scrollTop > 1
-    swipeStartYRef.current = event.touches.length === 1 && !moreBelow ? event.touches[0]!.clientY : null
+  // One touch listener for the whole lock screen: browser pan-x on the cover or pan-y on the notifications list can
+  // cancel pointer events mid-swipe, while touchstart/touchend still arrive. Non-touch pointers (mouse/pen) share
+  // the same start/end rules.
+  const onCoverTouchStart = (event: TouchEvent<HTMLDivElement>) => {
+    if (event.touches.length !== 1) {
+      swipeStartRef.current = null
+      return
+    }
+    const touch = event.touches[0]!
+    startSwipe(touch.clientX, touch.clientY, event.target, touch.identifier)
+  }
+
+  const onCoverTouchEnd = (event: TouchEvent<HTMLDivElement>) => {
+    const start = swipeStartRef.current
+    if (!start || start.touchId === undefined) return
+    const touch = Array.from(event.changedTouches).find(item => item.identifier === start.touchId)
+    if (!touch) return
+    endSwipe(touch.clientX, touch.clientY)
+  }
+
+  const onCoverTouchCancel = () => {
+    swipeStartRef.current = null
+  }
+
+  const onCoverPointerDown = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "touch") return
+    startSwipe(event.clientX, event.clientY, event.target)
+  }
+
+  const onCoverPointerUp = (event: PointerEvent<HTMLDivElement>) => {
+    if (event.pointerType === "touch") return
+    endSwipe(event.clientX, event.clientY)
   }
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -917,6 +951,9 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       onClickCapture={onClickCapture}
       onPointerDown={onCoverPointerDown}
       onPointerUp={onCoverPointerUp}
+      onTouchStart={onCoverTouchStart}
+      onTouchEnd={onCoverTouchEnd}
+      onTouchCancel={onCoverTouchCancel}
     >
       <OnGlass surface="lock" />
       {talk?.state === "listening" && !blanked && (stage !== "cover" || shellOnlyLock) ? (
@@ -954,10 +991,6 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
               className="device-lock-notifications"
               data-lock-notifications
               aria-label="Notifications"
-              onPointerDown={event => { event.stopPropagation() }}
-              onPointerUp={event => { event.stopPropagation() }}
-              onTouchStart={onListTouchStart}
-              onTouchEnd={event => { endSwipe(event.changedTouches[0]!.clientY) }}
             >
               {canExpandStack && !notificationsExpanded ? (
                 <div
