@@ -445,12 +445,14 @@ class KioskScreenTests(unittest.TestCase):
     def test_one_press_stays_one_press(self):
         # A single press darkens the screen on its release, with no wait for a second one.
         ctrl, events, _scheduled, _releases, talks = self._talking_controller(False)
-        ctrl.on_power_key(1, 10.0)
-        self.assertEqual(ctrl.on_power_key(0, 10.05), "blank")
-        self.assertEqual(events, ["show_cover", "cover_committed", "display_off"])
+        ctrl.on_power_key(1, 1.0)
+        self.assertEqual(ctrl.on_power_key(0, 1.05), "blank")
+        self.assertEqual(events, ["show_cover", "cover_committed"])
+        ctrl.on_lock_changed(True, True, 1.06)
+        self.assertEqual(ctrl.on_page_shows((True, False), 1.07), "display_off")
         # Too late for a double press: it wakes, as before.
-        self.assertIsNone(ctrl.on_power_key(1, 10.05 + ks.TALK_SECOND_PRESS_SECS + 0.01))
-        self.assertEqual(ctrl.on_power_key(0, 10.5), "wake")
+        self.assertIsNone(ctrl.on_power_key(1, 1.05 + ks.TALK_SECOND_PRESS_SECS + 0.01))
+        self.assertEqual(ctrl.on_power_key(0, 1.5), "wake")
         self.assertEqual(talks, [])
 
         # The third quick press is a first one again; a long press is no first press.
