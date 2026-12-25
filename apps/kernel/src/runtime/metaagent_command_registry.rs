@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::transport::runtime_tools::{
     MetaCommandDocsArgs, MetaCommandListArgs, MetaCommandSearchArgs,
 };
@@ -7,6 +9,13 @@ mod catalog;
 mod tests;
 
 pub(crate) use catalog::AGENT_SPAWN_USAGE;
+
+#[cfg(test)]
+pub(crate) fn all_command_names() -> Vec<&'static str> {
+    catalog::commands()
+        .flat_map(|doc| std::iter::once(doc.name).chain(doc.aliases.iter().copied()))
+        .collect()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MetaCommandPolicy {

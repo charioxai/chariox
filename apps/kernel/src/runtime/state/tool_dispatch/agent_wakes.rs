@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 A03: agent timers and watched processes.
 use super::*;
 use crate::durable_state::agent_lifecycle::{self as ledger, AgentTaskExecution, AgentWake};
@@ -424,6 +426,8 @@ impl KernelRuntimeState {
                 self.authorize_current_external_command()?;
                 let (run, vault) = match &vault_spec {
                     Some(spec) => {
+                        self.hold_until_unlocked(&task.room_id, &task.agent_id)
+                            .await?;
                         let context = self.vault_agent_context_for_run(&run)?;
                         let injection = self
                             .read_vault_command_injection(&context, spec, "events_process")

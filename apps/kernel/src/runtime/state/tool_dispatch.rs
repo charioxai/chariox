@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Runtime MCP tool dispatch.
 //!
 //! Provider tool calls enter here and are routed to workspace live sync handlers or other runtime-owned
@@ -308,7 +310,7 @@ impl KernelRuntimeState {
             })
     }
 
-    fn runtime_tool_catalog_without_apps_for_auth_token(
+    pub(super) fn runtime_tool_catalog_without_apps_for_auth_token(
         &self,
         auth_token: &str,
     ) -> (

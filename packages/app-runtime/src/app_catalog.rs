@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Verified App declarations projected into the kernel's existing runtime MCP.
 //!
 //! A catalog and a schema-valid call are not an authorization grant. The kernel
@@ -216,6 +218,16 @@ impl AppCatalog {
     /// Signed declarations; invocation still requires the agent's current grant.
     pub fn ui_actions(&self) -> &[chariox_app_package::v2::UiActionDeclaration] {
         &self.ui_actions
+    }
+
+    /// The stable package id of the App (for example `com.chariox.music`).
+    pub fn app_id(&self) -> &str {
+        &self.release.app_id
+    }
+
+    /// The verified publisher id that signed this App release (for example `com.chariox`).
+    pub fn publisher_id(&self) -> &str {
+        self.binding.publisher_id()
     }
 
     /// The name a person knows the App by.

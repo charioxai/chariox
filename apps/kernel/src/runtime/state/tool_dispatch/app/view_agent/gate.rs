@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The one door an agent's call of an App's action goes through, whichever way it came: the
 //! person's switch and exceptions decide (`runtime::app_agent_decision`), and where they say
 //! Ask the person gets one card. Nothing of the App has run before the door opens.
@@ -308,8 +310,7 @@ impl KernelRuntimeState {
         name: &str,
         input: &Value,
     ) -> Result<(), ViewError> {
-        let waits =
-            crate::runtime::action_facts::waits_while_locked(&context.facts.action_facts(name));
+        let waits = context.facts.waits_while_locked(name);
         if !self.device_services().is_locked() || !(waits || self.input_names_an_agent(input)) {
             return Ok(());
         }

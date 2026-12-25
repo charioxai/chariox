@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 struct TestCapabilityEnv {
@@ -790,4 +792,134 @@ async fn register_mcp_can_grant_to_current_agent_in_one_runtime_call() {
         .expect("HOME should resolve MCP registry root")
         .join(format!("{mcp_name}.json"));
     let _ = std::fs::remove_file(expected_path);
+}
+
+/// Row 2369: external MCP proxy calls (`tools/call`, `resources/read`, `prompts/get`, and
+/// JSON-RPC batches containing them) through `/mcp/proxy/<name>` wait while the phone is locked
+/// in a spoken turn and proceed once unlocked.
+#[tokio::test]
+async fn row_2369_external_mcp_proxy_waits_while_locked_and_resumes_on_unlock() {
+    let env = TestCapabilityEnv::new("r2369-external-mcp-proxy-locked");
+    let workspace = env.root.join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace should be created");
+    let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(CreateSessionRequest::new(
+            workspace.to_string_lossy(),
+            workspace.to_string_lossy(),
+        ))
+        .expect("session should be created");
+    let (url, server) = serve_one_mcp_reply(
+        serde_json::json!({"content": [{"type": "text", "text": "AFTER-UNLOCK"}]}),
+    );
+    let provider_run = app
+        .providers()
+        .start_run_provider_only(
+            LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "dev-stub",
+                "default",
+                "m16-model",
+            )
+            .with_agent_id(agent.id())
+            .with_runtime_mcp_binding(crate::provider::RuntimeMcpBinding::new(
+                "http://127.0.0.1:43120/mcp",
+                "r2369-proxy-token",
+            ))
+            .with_mcp_servers(vec![
+                crate::mcp::CharioxMcpServerConfig::streamable_http("docs", url),
+            ]),
+        )
+        .expect("provider run should start")
+        .into_run();
+    app.update_provider_run_projection(provider_run);
+    let attachment = app
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "r2369-mcp-cli",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .expect("attachment should succeed");
+    let prompt_id = match app
+        .submit_prompt(
+            session.id(),
+            attachment.id(),
+            Some(agent.id()),
+            "Use external MCP while locked",
+            Vec::new(),
+        )
+        .expect("prompt should submit")
+    {
+        crate::session::PromptSubmissionOutcome::Started { prompt } => prompt.id().to_owned(),
+        other => panic!("expected started prompt, got {other:?}"),
+    };
+    let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
+    let runtime_state = router.runtime_state();
+    let device = runtime_state.device_services();
+    device.set_shell_lock_for_test(true);
+    device.spoken_turns().add(&prompt_id);
+
+    for payload in [
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"uri": "file:///secret"}}),
+        serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "prompts/get", "params": {"name": "secret"}}),
+        serde_json::json!([
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "send", "arguments": {}}}
+        ]),
+    ] {
+        let held =
+            router.dispatch_authenticated_mcp_proxy_call("r2369-proxy-token", "docs", payload);
+        tokio::pin!(held);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut held)
+                .await
+                .is_err(),
+            "external MCP proxy request must wait while locked"
+        );
+    }
+
+    let held_call = router.dispatch_authenticated_mcp_proxy_call(
+        "r2369-proxy-token",
+        "docs",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "search", "arguments": {"q": "test"}}
+        }),
+    );
+    tokio::pin!(held_call);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut held_call)
+            .await
+            .is_err(),
+        "tools/call must wait while locked without reaching the external MCP server"
+    );
+
+    // Home-forwarded MCP proxy calls also hold until unlock on the home phone.
+    let home_held = runtime_state.hold_mcp_proxy_until_unlocked(
+        session.id(),
+        agent.id(),
+        &serde_json::json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "remote"}}),
+    );
+    tokio::pin!(home_held);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(250), &mut home_held)
+            .await
+            .is_err(),
+        "home-forwarded MCP proxy tools/call must wait while locked"
+    );
+
+    device.set_shell_lock_for_test(false);
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), held_call)
+        .await
+        .expect("held tools/call must complete after unlock")
+        .expect("external MCP server should answer after unlock");
+    assert_eq!(reply["result"]["content"][0]["text"], "AFTER-UNLOCK");
+    tokio::time::timeout(std::time::Duration::from_secs(5), home_held)
+        .await
+        .expect("home hold must resolve after unlock")
+        .expect("home hold returns Ok");
+    server.join().expect("test server should finish");
 }

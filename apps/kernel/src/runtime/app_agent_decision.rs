@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Whether an agent's call of an App's action runs, asks the person or is off. One function for
 //! every agent and every way to call: by the function's name, through the App's window, in a
 //! batch. It reads only the signed groups and the person's rules, never the App.
@@ -11,6 +13,8 @@ use std::collections::BTreeSet;
 /// What the active release says about its actions.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct AppFacts {
+    pub(crate) publisher_id: String,
+    pub(crate) app_id: String,
     pub(crate) app_name: String,
     pub(crate) groups: Vec<AgentActionGroup>,
     pub(crate) declared: Vec<UiActionDeclaration>,
@@ -43,6 +47,8 @@ impl AppFacts {
             .tools()
             .map(|tool| (tool.local_name.as_str(), &tool.input_schema));
         Self {
+            publisher_id: catalog.publisher_id().to_owned(),
+            app_id: catalog.app_id().to_owned(),
             app_name: catalog.app_name().to_owned(),
             groups: catalog.agent_actions().to_vec(),
             declared: catalog.ui_actions().to_vec(),
@@ -73,8 +79,14 @@ impl AppFacts {
     }
 
     /// What a device needs to know about `action` (row 1409: does it wait on the locked phone).
-    pub(crate) fn action_facts(&self, action: &str) -> super::action_facts::ActionFacts {
-        super::action_facts::app_action_facts(&self.groups, self.leaves_the_machine, action)
+    pub(crate) fn waits_while_locked(&self, action: &str) -> bool {
+        super::action_facts::app_action_waits_while_locked(
+            &self.publisher_id,
+            &self.app_id,
+            &self.groups,
+            self.leaves_the_machine,
+            action,
+        )
     }
 
     pub(crate) fn decide(
@@ -200,6 +212,8 @@ mod tests {
 
     fn facts() -> AppFacts {
         AppFacts {
+            publisher_id: "com.chariox".into(),
+            app_id: "com.chariox.mail".into(),
             app_name: "Mail".into(),
             groups: serde_json::from_value(json!([
                 {"id": "read", "name": "Read mail", "does": "read", "labels": ["private"], "actions": ["search"]},

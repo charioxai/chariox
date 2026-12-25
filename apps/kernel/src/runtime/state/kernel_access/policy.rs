@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 impl KernelRuntimeState {
@@ -100,6 +102,9 @@ impl KernelRuntimeState {
             return Err(refusal.error());
         }
         if grant_id.starts_with(super::reach::REACH_PREFIX) {
+            if let Some(caller) = self.reach_for_id(grant_id) {
+                self.refuse_while_locked(&caller.agent_id)?;
+            }
             return self.authorize_reach_request(grant_id, request);
         }
         let owner = if grant_id.starts_with("sudo:") {

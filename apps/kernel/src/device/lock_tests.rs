@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Device lock tests (Row 1013): PIN hashing, rate-limit backoff, persistence across restart,
 //! logind/ScreenSaver/backlight observation, and kernel refusal of device-screen requests while locked.
 use super::lock::LockController;
@@ -2294,7 +2296,7 @@ async fn row_1409_a_double_press_reaches_the_machine_and_is_taken_back() {
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test]
-async fn row_1409_talking_while_locked_is_off_until_the_person_says_yes() {
+async fn row_1409_talking_while_locked_is_on_until_the_person_turns_it_off() {
     let temp = TestTempDir::new("device-lock-talk-setting");
     let path = temp.path().join("lock.json");
     let set = async |lock: &LockController, on: bool| {
@@ -2305,17 +2307,22 @@ async fn row_1409_talking_while_locked_is_off_until_the_person_says_yes() {
         .unwrap()
     };
     let lock = LockController::new(path.clone());
-    assert!(!lock.talks_while_locked());
-    assert_eq!(lock.snapshot().talk_while_locked, None, "not asked yet");
-    assert_eq!(set(&lock, true).await.talk_while_locked, Some(true));
+    assert!(lock.talks_while_locked(), "unset defaults to on");
+    assert_eq!(lock.snapshot().talk_while_locked, None, "unset initially");
+    assert_eq!(set(&lock, false).await.talk_while_locked, Some(false));
     let restarted = LockController::new(path.clone());
-    assert!(restarted.talks_while_locked(), "it is kept");
-    set(&restarted, false).await;
-    assert!(!restarted.talks_while_locked());
+    assert!(!restarted.talks_while_locked(), "turning it off is kept");
+    assert_eq!(
+        restarted.snapshot().talk_while_locked,
+        Some(false),
+        "persisted as off"
+    );
+    set(&restarted, true).await;
+    assert!(restarted.talks_while_locked());
     assert_eq!(
         LockController::new(path).snapshot().talk_while_locked,
-        Some(false),
-        "asked, and answered with no"
+        Some(true),
+        "persisted as on"
     );
 }
 
@@ -2327,7 +2334,14 @@ async fn row_1409_the_speech_models_stay_only_for_who_talks_to_the_locked_phone(
     let temp = TestTempDir::new("device-speech-rest");
     let device = DeviceServices::new(DeviceEnvironment::without_buses(temp.path()));
     device.note_battery_low(true);
-    assert_eq!(device.speech_rest(true), Rest::Soon, "not turned on");
+    device
+        .lock
+        .run_command(LockCommand::SetTalkWhileLocked { on: false }, None, async {
+            false
+        })
+        .await
+        .unwrap();
+    assert_eq!(device.speech_rest(true), Rest::Soon, "turned off");
     device
         .lock
         .run_command(LockCommand::SetTalkWhileLocked { on: true }, None, async {
