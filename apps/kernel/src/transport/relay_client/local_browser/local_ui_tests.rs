@@ -1338,6 +1338,8 @@ fn phone_timing_requires_opt_in_and_an_authenticated_local_session() {
         let swipe_ok = r#"{"surface":"lock","outcome":"unlocked","upward_px":240,"sideways_px":30,"duration_ms":310,"since_wake_ms":1700,"since_connect_ms":11000}"#;
         let swipe_woke = r#"{"surface":"lock","outcome":"woke","upward_px":200,"sideways_px":20,"duration_ms":290,"since_wake_ms":0,"since_connect_ms":9000,"blank_source":"idle"}"#;
         let swipe_kbd = r#"{"surface":"keyboard_home","outcome":"no_end","upward_px":0,"sideways_px":0,"duration_ms":2000,"since_wake_ms":null,"since_connect_ms":4200}"#;
+        let swipe_home_edge = r#"{"surface":"home_edge","outcome":"home_sent","upward_px":320,"sideways_px":30,"duration_ms":210,"since_wake_ms":null,"since_connect_ms":5100}"#;
+        let swipe_status_bar = r#"{"surface":"status_bar","outcome":"quick_opened","upward_px":170,"sideways_px":25,"duration_ms":190,"since_wake_ms":null,"since_connect_ms":5400}"#;
         assert!(raw_http(port, &get)
             .await
             .contains("__charioxReportPhoneSwipe"));
@@ -1345,7 +1347,13 @@ fn phone_timing_requires_opt_in_and_an_authenticated_local_session() {
             parse_http_status(&raw_http(port, &post("", swipe_ok)).await),
             403
         );
-        for valid in [swipe_ok, swipe_woke, swipe_kbd] {
+        for valid in [
+            swipe_ok,
+            swipe_woke,
+            swipe_kbd,
+            swipe_home_edge,
+            swipe_status_bar,
+        ] {
             assert_eq!(
                 parse_http_status(&raw_http(port, &post(&cookie, valid)).await),
                 200,
