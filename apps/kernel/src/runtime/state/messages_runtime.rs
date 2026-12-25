@@ -263,8 +263,14 @@ impl KernelRuntimeState {
             Ok(_) => Ok(trimmed.to_owned()),
             Err(error) => {
                 if trimmed.chars().any(char::is_alphabetic)
-                    && crate::transport::kernel_protocol::map_kernel_error(&error).code
-                        == "messages_invalid_recipient"
+                    && matches!(
+                        &error,
+                        DaemonError::RelayTransport {
+                            operation: "messages",
+                            code,
+                            ..
+                        } if code == "messages_invalid_recipient"
+                    )
                 {
                     return self.number_to_text(trimmed).await;
                 }
