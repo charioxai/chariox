@@ -57,10 +57,6 @@ const PARTIALS_PAUSE: Duration = Duration::from_secs(300);
 pub const MIN_SPEECH_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3 / 10;
 const PARTIAL_SLOW_THRESHOLD: Duration = Duration::from_millis(2500);
 const SHORT_PARTIAL_AUDIO_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 3;
-/// Maximum recording length (30 s, matching Whisper's encoder window) inspected for single-language
-/// remote LID forcing; longer multi-sentence recordings keep all configured languages so later
-/// mid-recording switches are not forced to the opening clause's language.
-const MAX_REMOTE_LID_BYTES: usize = DICTATION_SAMPLE_RATE_HZ as usize * 2 * 30;
 
 /// Filters remote-saved language choices down to Parakeet's 25 supported languages for phone calls.
 pub fn parakeet_call_languages(
@@ -362,12 +358,12 @@ impl DictationService {
             .begin(&self.dir, free)
             .map_err(|message| refuse("dictation_no_space", &message, true))?;
         if let Some(received) = begun {
-            let (service, owner) = (self.clone(), owner.to_string());
+            let service = self.clone();
             tokio::task::spawn_blocking(move || {
                 let Some(better) = &service.better else {
                     return;
                 };
-                better.fetch(&service.dir, &received, || service.let_better_work(&owner));
+                better.fetch(&service.dir, &received, || service.let_better_work());
             });
         }
         Ok(DictationResult::Status {
@@ -377,11 +373,9 @@ impl DictationService {
 
     /// Who asked for the better model wants to use it. A language it does not know may have been chosen meanwhile; then
     /// the small one goes on.
-    pub fn let_better_work(&self, owner: &str) {
+    pub fn let_better_work(&self) {
         let mut inner = self.lock();
-        let phone = languages::phone_language();
-        let knows_all = models::better_knows(&inner.settings.recognition, owner, &phone);
-        if !knows_all {
+        if !models::better_knows(&inner.settings.recognition) {
             return;
         }
         if let Err(error) = self.set_choice(&mut inner, false) {
@@ -401,10 +395,8 @@ impl DictationService {
                 false,
             )
         })?;
-        if let languages::RecognitionLanguages::Only(codes) = self.recognition_languages(owner) {
-            parakeet::validate(&codes)
-                .map_err(|message| refuse("dictation_language_invalid", &message, false))?;
-        }
+        models::better_knows_languages(&self.recognition_languages(owner))
+            .map_err(|message| refuse("dictation_language_invalid", &message, false))?;
         Ok(better)
     }
 
@@ -651,13 +643,13 @@ impl DictationService {
             }),
             languages: match inner.settings.recognition.get(owner) {
                 Some(choice) => choice.languages.clone(),
-                None => vec![languages::phone_language()],
+                None => languages::phone_language_hint().into_iter().collect(),
             },
             auto_detect: inner
                 .settings
                 .recognition
                 .get(owner)
-                .is_some_and(|choice| choice.auto_detect),
+                .is_none_or(|choice| choice.auto_detect),
             languages_chosen: inner.settings.recognition.contains_key(owner),
         }
     }
@@ -874,14 +866,10 @@ impl DictationService {
                 return Ok(heard);
             }
             let key = read_provider_key(&owner_owned, provider, vault.as_ref())?;
-            let remote_languages = service.resolve_remote_languages(&pcm, &language);
-            match service
-                .services
-                .transcribe(provider, &key, &pcm, &remote_languages)
-            {
+            match service.services.transcribe(provider, &key, &pcm, &language) {
                 Ok(text) => Ok(Transcription {
                     text,
-                    language: remote_languages.label(),
+                    language: language.label(),
                 }),
                 Err(remote_err)
                     if service.model_ready() && fallback_error_code(&remote_err).is_some() =>
@@ -1129,18 +1117,16 @@ impl DictationService {
         let model_language = language.clone();
         let attempt = tokio::task::spawn_blocking(move || {
             if let Some(key) = remote_key {
-                let remote_languages =
-                    service.resolve_remote_languages(&window_pcm, &model_language);
                 match service.services.transcribe_partial(
                     provider,
                     &key,
                     &window_pcm,
-                    &remote_languages,
+                    &model_language,
                 ) {
                     Ok(text) => {
                         return Ok(Transcription {
                             text,
-                            language: remote_languages.label(),
+                            language: model_language.label(),
                         });
                     }
                     Err(remote_err)
@@ -1231,53 +1217,6 @@ impl DictationService {
 }
 
 impl DictationService {
-    /// When the person configured 2+ specific languages and local Whisper is ready, checks whether
-    /// every pause-separated clause shares one language. Monolingual recordings force that exact
-    /// ISO code on OpenAI/ElevenLabs; mixed-language (code-switched) recordings keep all configured
-    /// languages so remote services transcribe every switch verbatim.
-    fn resolve_remote_languages(
-        &self,
-        pcm: &[u8],
-        languages: &languages::RecognitionLanguages,
-    ) -> languages::RecognitionLanguages {
-        if let languages::RecognitionLanguages::Only(candidates) = languages {
-            let model = self.model();
-            if candidates.len() >= 2
-                && pcm.len() <= MAX_REMOTE_LID_BYTES
-                && model.ready(&self.dir)
-                && !model.is_parakeet()
-            {
-                let aligned = &pcm[..pcm.len() & !1];
-                if engine::has_local_speech_pcm(aligned) {
-                    let samples = prepare_local_samples(aligned, false);
-                    let spans = audio::split_pause_segments(&samples);
-                    let model_path = model.path(&self.dir);
-                    self.model_use.fetch_add(1, Ordering::SeqCst);
-                    let detected = detect_uniform_language(&spans, |start, end| {
-                        if start == 0 && end == samples.len() {
-                            model
-                                .engine
-                                .detect_language(&model_path, &samples, candidates)
-                        } else {
-                            let padded = audio::pad_segment_silence(
-                                &samples[start..end],
-                                audio::WHISPER_PAD_SAMPLES,
-                            );
-                            model
-                                .engine
-                                .detect_language(&model_path, &padded, candidates)
-                        }
-                    });
-                    self.release_model_when_idle();
-                    if let Some(detected) = detected {
-                        return languages::RecognitionLanguages::Only(vec![detected]);
-                    }
-                }
-            }
-        }
-        languages.clone()
-    }
-
     fn prewarm_for_dictation(self: &Arc<Self>, provider: DictationProvider) {
         if provider == DictationProvider::Local {
             if !self.model_ready() {
@@ -1325,24 +1264,6 @@ impl DictationService {
             }
         });
     }
-}
-
-/// Returns `Some(lang)` only when every pause-separated span detects the same language;
-/// returns `None` as soon as two spans disagree (indicating mid-utterance code-switching).
-fn detect_uniform_language<F>(spans: &[(usize, usize)], mut detect: F) -> Option<String>
-where
-    F: FnMut(usize, usize) -> Option<String>,
-{
-    let mut uniform: Option<String> = None;
-    for &(start, end) in spans {
-        let lang = detect(start, end)?;
-        match &uniform {
-            None => uniform = Some(lang),
-            Some(first) if *first == lang => {}
-            Some(_) => return None,
-        }
-    }
-    uniform
 }
 
 /// Different authenticated users never share a speech credential, even on one kernel.
