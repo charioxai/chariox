@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The person's choice of the agent's voice on a machine, and what a live voice would find there now.
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
+import { callHistoryRequest, readPhoneHistoryResponse } from "@chariox/terminal-domain/phone"
 
 /** `auto`: a live voice when its key is saved; `off`: always step by step, with the machine's own voice. */
 export interface LiveVoiceChoice {
@@ -63,4 +64,18 @@ export async function saveLiveVoice(navigator: Asks, kernelId: KernelId, { mode,
   const kept = choiceOf((await ask(navigator, kernelId, { op: "set_live_voice", live_voice: { mode, provider, voice } }))?.status?.live_voice)
   if (!kept) throw new Error("The machine did not confirm the voice.")
   return kept
+}
+
+/** Why the live voice did not talk in the last answered agent call, in the machine's words; null when it did or was not tried. */
+export async function readLastLiveVoiceFailure(navigator: Asks, kernelId: KernelId): Promise<string | null> {
+  const response = await navigator.requestKernel(kernelId, callHistoryRequest(20))
+  const last = readPhoneHistoryResponse(response)
+    .filter(call => call.handler.kind === "agent" && call.answered_at_ms !== undefined)
+    .reduce<{ readonly started_at_ms: number; readonly voice_fallback?: string } | null>(
+      (newest, call) => (newest && newest.started_at_ms >= call.started_at_ms ? newest : call),
+      null,
+    )
+  // Other words say what was missing before the call (a key, the open Vault); the row knows that for now.
+  const reason = last?.voice_fallback
+  return reason?.startsWith("Live voice ") ? reason : null
 }
