@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   deviceLockRefusal,
+  deviceLockRequest,
   deviceLockResource,
   kernelRefusesDeviceLock,
   kernelSupportsDeviceLock,
@@ -30,6 +31,15 @@ export interface DeviceLockMutationResult {
   readonly ok: boolean
   readonly state?: DeviceLockState
   readonly refusal?: DeviceLockRefusal
+}
+
+/** Sends a lock-screen device action (`pause_sound`, `resume_sound`, `talk_to`, …) through the data layer. */
+export function sendDeviceLockAction(
+  navigator: Pick<Navigator, "requestKernel">,
+  kernelId: KernelId,
+  payload: Parameters<typeof deviceLockRequest>[0],
+) {
+  return navigator.requestKernel(kernelId, deviceLockRequest(payload) as unknown as Record<string, unknown>)
 }
 
 export interface DeviceLockController {

@@ -5,6 +5,7 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import { act } from "react"
+import { sendDeviceLockAction } from "./data/use-device-lock.js"
 import { glassMarks } from "./glass-mark.js"
 import { id, mount } from "./shell-test-support.js"
 
@@ -234,4 +235,20 @@ test("an unlocked phone asks once whether it may be talked to while locked, and 
   await says()
   assert.deepEqual(asked.at(-1), { op: "lock", action: "set_talk_while_locked", on: true })
   assert.equal(question(), null, "it is answered")
+})
+
+test("row 2046: sendDeviceLockAction in data/use-device-lock forwards lock-screen sound and talk_to actions", async () => {
+  const sent: Array<{ readonly kernelId: string; readonly request: unknown }> = []
+  const navigator = {
+    requestKernel: async (kernelId: string, request: unknown) => {
+      sent.push({ kernelId, request })
+      return {}
+    },
+  }
+  await sendDeviceLockAction(navigator as never, id("phone-1"), { action: "pause_sound" })
+  await sendDeviceLockAction(navigator as never, id("phone-1"), { action: "talk_to", agent: { session_id: "r1", agent_id: "a1" } })
+  assert.deepEqual(sent, [
+    { kernelId: "phone-1", request: { Device: { command: { op: "lock", action: "pause_sound" } } } },
+    { kernelId: "phone-1", request: { Device: { command: { op: "lock", action: "talk_to", agent: { session_id: "r1", agent_id: "a1" } } } } },
+  ])
 })
