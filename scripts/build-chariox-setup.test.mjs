@@ -52,3 +52,26 @@ test("linux-x64 Setup compiles against Bun's baseline target so non-AVX2 process
     assert.ok(args.includes(expected), `${target}: expected ${expected} in ${JSON.stringify(args)}`)
   }
 })
+
+test("row 2344: every Setup target pins its platform OpenCode 2 archive from the toolchain lockfile", async () => {
+  const { providerArtifactsForTarget } = await import("./build-chariox-setup.mjs")
+  const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..")
+  const expectedPackages = {
+    "linux-x64": "@opencode/cli-linux-x64-baseline",
+    "linux-arm64": "@opencode/cli-linux-arm64",
+    "darwin-arm64": "@opencode/cli-darwin-arm64",
+  }
+  for (const [target, pkg] of Object.entries(expectedPackages)) {
+    const artifacts = await providerArtifactsForTarget(repository, target)
+    assert.ok(artifacts.opencode, `${target}: missing pinned opencode artifact`)
+    assert.ok(Number(artifacts.opencode.version.split(".")[0]) >= 2, `${target}: expected OpenCode >= 2, got ${artifacts.opencode.version}`)
+    assert.ok(artifacts.opencode.url.includes(pkg), `${target}: expected ${pkg} in ${artifacts.opencode.url}`)
+    assert.match(artifacts.opencode.integrity, /^sha512-/)
+    if (target === "linux-x64") {
+      assert.ok(artifacts.claude && artifacts.codex, "linux-x64 retains Claude and Codex pins")
+    } else {
+      assert.equal(artifacts.claude, undefined)
+      assert.equal(artifacts.codex, undefined)
+    }
+  }
+})

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-11: generic Setup executable; build injects public release inputs only.
 import { createInterface } from "node:readline/promises"
 import { stdin, stdout } from "node:process"
@@ -5,8 +7,18 @@ import { hostname } from "node:os"
 import { completionText, installLocal, openPage, publicUrl, targetPlatform, webAppUrl } from "./installer.mjs"
 import { prepareBrowser } from "./machine/host.mjs"
 import { buildToolchainHelp, runBuildToolchain } from "./build-toolchain.mjs"
+import { ensureSupportedOpencode } from "./providers.mjs"
 
 export async function runSetup(build, argv = process.argv.slice(2)) {
+  if (argv[0] === "--prepare-opencode" && argv.length === 1) {
+    const path = await ensureSupportedOpencode({
+      home: build.home ?? process.env.HOME,
+      artifacts: build.providerArtifacts,
+      env: process.env,
+    })
+    if (path) stdout.write(`${path}\n`)
+    return
+  }
   if (argv[0] === "--browser" && argv.length === 1) {
     if (!build.browserFiles) throw new Error("this is only for Linux; on a Mac the Browser uses the installed Chrome")
     if (!await prepareBrowser({ browser: { files: build.browserFiles, platform: targetPlatform() } })) process.exitCode = 1

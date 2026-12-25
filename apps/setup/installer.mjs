@@ -8,7 +8,7 @@ import { join } from "node:path"
 import { prepareHost, withdrawHost } from "./machine/host.mjs"
 import { runMachine, command, regular, tree, validateRequest, requireUserManager } from "./machine/remote.mjs"
 import { download, publicUrl } from "./download.mjs"
-import { prepareProviders } from "./providers.mjs"
+import { prepareProviders, upgradeProviderEnvironment } from "./providers.mjs"
 import { prepareNode, removeNode, restoreNode } from "./node.mjs"
 import { launchdDefinition, launchdManager } from "./launchd.mjs"
 import { publicKeyFromHex, verifyBundle } from "../../scripts/release-bundle.mjs"
@@ -210,9 +210,20 @@ export async function installLocal(options) {
     const request = { action: action === "start" ? "repair" : action, installId, port, releaseDigest: digest }
     const adapter = bundleAdapter({ version, platform, extractorSource })
     const deps = { home, stage, releaseAdapter: adapter, ...(platform.startsWith("darwin") ? { serviceDefinition: launchdDefinition(installId), serviceManager: serviceManager ?? launchdManager(home, installId) } : serviceManager ? { serviceManager } : {}), hostPreparation, ...(kernelCommand ? { kernelCommand } : {}), ...(options.control ? { control: options.control } : {}) }
-    if (platform === "linux-x64" && options.providerArtifacts && action === "install") {
+    if (options.providerArtifacts && action === "install") {
       deps.prepareServiceEnvironment = () => prepareProviders({
         home, artifacts: options.providerArtifacts, env: options.providerEnv ?? process.env, systemBins: options.providerSystemBins, notice,
+      })
+    }
+    if (options.providerArtifacts && action === "upgrade") {
+      deps.upgradeServiceUnit = marker => upgradeProviderEnvironment({
+        home,
+        unitContent: marker.unitContent,
+        service: marker.service,
+        artifacts: options.providerArtifacts,
+        env: options.providerEnv ?? process.env,
+        systemBins: options.providerSystemBins,
+        notice,
       })
     }
     if (platform.startsWith("linux") && options.nodeArtifact && action !== "remove") {

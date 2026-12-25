@@ -47,15 +47,26 @@ export function routedSetupPlatforms(script) {
 export function routedLinuxPlatforms(script) {
   return [...script.matchAll(/^\s*Linux:[A-Za-z0-9_]+\) platform=(linux-[a-z0-9]+) ;;$/gm)].map(match => match[1])
 }
-export async function linuxProviderArtifacts(repository) {
-  const versions = Object.fromEntries((await readFile(join(repository, "deploy/runtime-release/provider-versions.env"), "utf8"))
-    .trim().split("\n").map(line => line.split("=")))
-  const { packages } = JSON.parse(await readFile(join(repository, "apps/kernel/slice-linux-docker/toolchain/package-lock.json"), "utf8"))
-  const names = {
+const TARGET_PROVIDER_PACKAGES = {
+  "linux-x64": {
     claude: "@anthropic-ai/claude-code-linux-x64",
     codex: "@openai/codex-linux-x64",
     opencode: "@opencode/cli-linux-x64-baseline",
-  }
+  },
+  "linux-arm64": {
+    opencode: "@opencode/cli-linux-arm64",
+  },
+  "darwin-arm64": {
+    opencode: "@opencode/cli-darwin-arm64",
+  },
+}
+
+export async function providerArtifactsForTarget(repository, target) {
+  const names = TARGET_PROVIDER_PACKAGES[target]
+  if (!names) return undefined
+  const versions = Object.fromEntries((await readFile(join(repository, "deploy/runtime-release/provider-versions.env"), "utf8"))
+    .trim().split("\n").map(line => line.split("=")))
+  const { packages } = JSON.parse(await readFile(join(repository, "apps/kernel/slice-linux-docker/toolchain/package-lock.json"), "utf8"))
   return Object.fromEntries(Object.entries(names).map(([cli, pkg]) => {
     const version = versions[`CHARIOX_${cli.toUpperCase()}_VERSION`]
     const artifact = packages[`node_modules/${pkg}`]
@@ -67,6 +78,10 @@ export async function linuxProviderArtifacts(repository) {
     }
     return [cli, { version, url: artifact.resolved, integrity: artifact.integrity }]
   }))
+}
+
+export async function linuxProviderArtifacts(repository) {
+  return providerArtifactsForTarget(repository, "linux-x64")
 }
 /** The official Node.js build one Linux Setup brings where the machine has none the kernel accepts (apps/setup/node.mjs). */
 export async function linuxNodeArtifact(repository, target) {
@@ -90,7 +105,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const scratch = await mkdtemp(join(tmpdir(), "chariox-setup-build-"))
   try {
     const source = await readFile(join(repository, "deploy/runtime-release/extract-release.py"), "utf8")
-    const providerArtifacts = options.target === "linux-x64" ? await linuxProviderArtifacts(repository) : undefined
+    const providerArtifacts = await providerArtifactsForTarget(repository, options.target)
     if (LINUX_SETUP_PLATFORMS[options.target]) build.nodeArtifact = await linuxNodeArtifact(repository, options.target)
     const buildToolchainLock = options.target === "linux-x64"
       ? await readFile(join(repository, "apps/setup/build-toolchain-linux-x64.lock"), "utf8")
