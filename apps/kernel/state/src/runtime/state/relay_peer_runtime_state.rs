@@ -613,11 +613,9 @@ impl KernelRuntimeState {
                     }),
             )
         };
-        let mut observer = None;
+        let observer: Option<tokio::sync::oneshot::Sender<bool>> = None;
         #[cfg(any(test, feature = "test-support"))]
-        {
-            observer = self.take_capability_push_lock_observer_for_test();
-        }
+        let observer = observer.or_else(|| self.take_capability_push_lock_observer_for_test());
         let native = if let Some(observer) = observer {
             use std::future::Future;
             let mut observer = Some(observer);

@@ -31,8 +31,6 @@ pub mod stage;
 pub mod summary;
 pub mod transcript_row;
 
-#[cfg(any(test, feature = "test-support"))]
-use driver::completion_payload;
 use projection::effective_needs;
 use record::{public_record, save_record, CancelCause, Record};
 use requests::validate;

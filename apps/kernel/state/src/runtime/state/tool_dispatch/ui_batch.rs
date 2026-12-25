@@ -95,7 +95,7 @@ fn failed(action: &str, error: &UiSurfaceError) -> Value {
 
 impl KernelRuntimeState {
     /// Runs the batch and logs one `ui_tool` line per step, or one for a batch refused as a whole.
-    pub async fn ui_batch(&self, turn: &UiTurn, arguments: Value) -> RuntimeToolResult {
+    pub(super) async fn ui_batch(&self, turn: &UiTurn, arguments: Value) -> RuntimeToolResult {
         let target = logged_target(&arguments);
         let plan = match self.batch_plan(turn, arguments) {
             Ok(plan) => plan,

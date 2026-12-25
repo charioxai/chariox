@@ -1,7 +1,7 @@
 //! Bounded round-robin admission, independent of kernel tick frequency.
 use super::*;
 
-pub fn ready(state: &mut State, now: Instant, limit: usize) -> Vec<Key> {
+pub(super) fn ready(state: &mut State, now: Instant, limit: usize) -> Vec<Key> {
     let mut eligible = state
         .entries
         .iter()

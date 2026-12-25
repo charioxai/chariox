@@ -68,7 +68,7 @@ async function fixture(context, { target = 'linux-x64', runtimeCommit = commit }
 test('a bundle whose source states no kernel protocol is refused', async (context) => {
   const { options } = await fixture(context);
   await rm(join(options.sourceRoot, 'apps/kernel/base/src/local/api/types.rs'));
-  await assert.rejects(assemble(options), /apps\/kernel\/src\/local\/api\/types\.rs/);
+  await assert.rejects(assemble(options), /apps\/kernel\/base\/src\/local\/api\/types\.rs/);
 });
 
 test('a bundle names the slice image of its release and refuses one it cannot use', async (context) => {

@@ -10,8 +10,6 @@ use crate::runtime::kernel_access::{
     DURABLE_IDENTITY_PREFIX, OWNER_SHELL_GRANT_PREFIX,
 };
 use crate::session::RuntimeInteraction;
-#[cfg(any(test, feature = "test-support"))]
-use crate::session::RuntimeInteractionChoice;
 use std::time::{Duration, Instant};
 
 pub enum AccessSubmission {

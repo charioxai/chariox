@@ -648,7 +648,7 @@ fn bound_agent_bindings(
     bindings
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn bound_agent_labels(
     sessions: &[crate::session::RuntimeSession],
     provider: &str,

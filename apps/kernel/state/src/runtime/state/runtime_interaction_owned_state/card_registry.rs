@@ -1,13 +1,10 @@
 //! Admission for owner-facing interactions. RuntimeInteraction is also wire
 //! data, so possessing a presentation does not authorize publishing it.
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::*;
-use crate::session::{
-    bounded_display_text, unix_epoch_ms, NativeInteractionOrigin, RuntimeInteraction,
-    RuntimeInteractionChoice, RuntimeInteractionCustomChoice, RuntimeInteractionKind,
-    RuntimeInteractionLevel, RuntimeSession,
-};
+#[cfg(test)]
+use crate::session::RuntimeInteractionKind;
+use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeSession};
 
 pub mod kernel_access;
 pub mod live_room_interaction;

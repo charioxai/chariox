@@ -1,7 +1,6 @@
 //! A job reaches its kernel with the same identity as whoever started it.
 use std::collections::BTreeMap;
 
-use base64::Engine as _;
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 use zeroize::Zeroizing;

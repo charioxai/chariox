@@ -24,7 +24,7 @@ fn spawn(
 }
 
 // Selection stays bounded by 32 entries and rotates after each admitted key.
-pub fn ready_keys(state: &State, capacity: usize) -> Vec<Key> {
+pub(super) fn ready_keys(state: &State, capacity: usize) -> Vec<Key> {
     let mut keys = state
         .entries
         .iter()

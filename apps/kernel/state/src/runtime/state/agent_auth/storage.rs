@@ -35,7 +35,7 @@ impl Drop for RegistrationClaim {
     }
 }
 
-pub fn handle(turn: &RegistrationActor, request_id: &str) -> String {
+pub(super) fn handle(turn: &RegistrationActor, request_id: &str) -> String {
     let digest = Sha256::digest(
         [
             turn.owner_user_id.as_str(),
@@ -48,7 +48,7 @@ pub fn handle(turn: &RegistrationActor, request_id: &str) -> String {
     format!("auth-{}", &format!("{digest:x}")[..24])
 }
 
-pub fn committed(
+pub(super) fn committed(
     existing: &UserCredentialConfig,
     authority: &Authority,
     label: &str,
@@ -83,7 +83,7 @@ pub fn committed(
 }
 
 impl KernelRuntimeState {
-    pub async fn store_agent_auth_credential(
+    pub(super) async fn store_agent_auth_credential(
         &self,
         authority: &Authority,
         registry: &crate::credential::CharioxCredentialRegistry,

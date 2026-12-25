@@ -16,9 +16,9 @@ pub mod lifecycle;
 pub mod revocation;
 pub mod snapshot;
 pub mod spelling;
-pub mod storage;
+mod storage;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use self::spelling::redact_split_values;
 use self::spelling::{secret_spellings, Redactor};
 use super::KernelRuntimeState;

@@ -26,9 +26,9 @@ impl Drop for WriteGuard {
 }
 
 pub struct StreamPort {
-    pub group: Weak<Inner>,
+    pub(super) group: Weak<Inner>,
     pub id: String,
-    pub entry: Arc<Entry>,
+    pub(super) entry: Arc<Entry>,
 }
 impl StreamPort {
     pub fn cancel(&self) {

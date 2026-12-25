@@ -501,7 +501,7 @@ impl KernelRuntimeState {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn termination_for_process_exit(
     process_exit: Option<(Option<u32>, Option<&str>)>,
     occurred_at_ms: u64,

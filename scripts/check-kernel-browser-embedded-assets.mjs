@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Verifies that apps/kernel/src/runtime/kernel_browser_assets.rs embeds every
+// Verifies that apps/kernel/state/src/runtime/kernel_browser_assets.rs embeds every
 // controller module and helper imported by kernel-browser-host.mjs, then proves
 // the materialized bundle imports cleanly in Node outside the source checkout.
 //
@@ -10,10 +10,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const ASSETS_SOURCE = "apps/kernel/src/runtime/kernel_browser_assets.rs";
+const ASSETS_SOURCE = "apps/kernel/state/src/runtime/kernel_browser_assets.rs";
 const ASSETS_DIR = path.posix.dirname(ASSETS_SOURCE);
 const ENTRYPOINT = "kernel-browser-host.mjs";
-const ASSET_ENTRY_PATTERN = /"([^"/]+)",\s*include_bytes!\("([^"]+)"\)/g;
+const ASSET_ENTRY_PATTERN = /"([^"/]+)",\s*include_bytes!\(\s*"([^"]+)"\s*\)/g;
 const GIT_ENV = {
   PATH: process.env.PATH ?? "/usr/bin:/bin",
   HOME: "/nonexistent",

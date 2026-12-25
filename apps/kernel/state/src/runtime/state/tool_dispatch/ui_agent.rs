@@ -4,7 +4,7 @@
 //! that screen, then one queue per screen. The agent's Stop withdraws a call; the person's own input never does.
 
 #[path = "ui_batch.rs"]
-pub mod batch;
+mod batch;
 
 use std::time::Duration;
 

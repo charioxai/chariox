@@ -1,6 +1,6 @@
 //! One kernel development path: build, pack, upload, then the normal installer.
 //! No watcher or runtime-state reference is retained by a build job.
-pub mod build;
+mod build;
 
 use super::{
     app_install_control::AppInstallControl,

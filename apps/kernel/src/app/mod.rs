@@ -2,12 +2,15 @@
 pub use chariox_kernel_base::app::*;
 
 pub(crate) mod daemon_lifecycle;
-pub(crate) mod kernel_session;
+#[cfg(test)]
+pub mod kernel_session;
+#[cfg(test)]
 pub(crate) mod relay_runtime;
-pub(crate) mod upper_services;
+#[path = "upper_services.rs"]
+pub(crate) mod upper_wiring;
 
 pub use daemon_lifecycle::DaemonAppLifecycleExt;
-pub(crate) use upper_services::DaemonAppUpperExt;
+pub(crate) use upper_wiring::DaemonAppUpperExt;
 
 #[cfg(feature = "test-group-surface")]
 #[cfg(test)]

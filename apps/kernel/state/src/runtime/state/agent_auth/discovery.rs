@@ -45,7 +45,7 @@ fn well_known(base: &url::Url, name: &str) -> String {
 }
 
 impl Discovery {
-    pub async fn fetch(
+    pub(super) async fn fetch(
         http: &AuthHttp,
         args: &RegisterArgs,
         flow: Flow,

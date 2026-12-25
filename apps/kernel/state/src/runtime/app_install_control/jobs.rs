@@ -134,7 +134,12 @@ async fn blocking<T: Send + 'static>(
         .map_err(|_| Error::Unknown)?
         .map_err(error)
 }
-pub async fn run(shared: Arc<Shared>, key: Key, cancelled: Arc<AtomicBool>, job: Job) -> Result {
+pub(super) async fn run(
+    shared: Arc<Shared>,
+    key: Key,
+    cancelled: Arc<AtomicBool>,
+    job: Job,
+) -> Result {
     let permit = shared
         .admission
         .clone()

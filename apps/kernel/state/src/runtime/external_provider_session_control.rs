@@ -27,8 +27,6 @@ use crate::provider::{
     ObservedExternalProviderTurnRole, ProviderResumeState, ProviderRunState, RuntimeProviderRun,
 };
 use crate::runtime::state::KernelRuntimeState;
-#[cfg(any(test, feature = "test-support"))]
-use crate::session::PromptStatus;
 use crate::session::{CreateSessionRequest, PromptQueueItem, RuntimeSession, SessionAgentDefaults};
 
 pub mod alias;

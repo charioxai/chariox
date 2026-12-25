@@ -10,7 +10,7 @@
 
 pub use chariox_kernel_base::boundary_types::{LimitGrant, RequestedRaise};
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use crate::local::LimitScope;
 
 #[cfg(test)]

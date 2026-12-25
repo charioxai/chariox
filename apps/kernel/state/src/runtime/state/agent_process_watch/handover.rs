@@ -5,7 +5,6 @@
 //! ledger, and is handed over the same way.
 use super::*;
 use crate::durable_state::agent_lifecycle::Outcome;
-use serde::{Deserialize, Serialize};
 use std::os::fd::{AsRawFd, FromRawFd as _};
 
 pub use chariox_kernel_base::boundary_types::WatchedOrigin as Origin;

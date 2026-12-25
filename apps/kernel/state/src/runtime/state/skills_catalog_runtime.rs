@@ -13,7 +13,7 @@ use base64::Engine;
 pub const ALREADY_SUPPLIED_SKILL_ERROR: &str =
     "these instructions are already loaded and were already supplied in the current context; continue using that body instead of loading a duplicate";
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use chariox_kernel_base::boundary_types::capabilities_for_readiness;
 pub use chariox_kernel_base::boundary_types::catalog_available;
 pub use chariox_kernel_base::boundary_types::control_capabilities;

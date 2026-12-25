@@ -140,7 +140,7 @@ impl ManagedActivityTransitionState {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn record_transition(
         &self,
         runtime_sequence: u64,

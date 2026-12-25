@@ -27,7 +27,7 @@ pub use peek::{execute_agent_transcript_entry_read, execute_agent_transcript_pee
 #[allow(unused_imports)]
 use crate::history::{SessionHistoryEntry, SessionHistoryEntryKind};
 use projection::MAX_OUTLINE_INLINE_CHARS;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use projection::{blob_id, MAX_OUTLINE_EVENTS_PER_BLOB};
 use projection::{
     event_is_hidden_from_outline, event_needs_outline_blob, event_projects_as_outline_entry,
@@ -248,7 +248,7 @@ fn outline_agent_ids(
     operational_history.list_session_history_agent_ids(&request.session_id)
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn load_agent_outline(
     operational_history: &OperationalHistoryStore,
     session_id: &str,
@@ -859,7 +859,7 @@ fn outline_inline_entry_groups<'a>(
         .collect()
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn outline_turn_from_events(
     prompt: &HistoryEvent,
     events: Vec<HistoryEvent>,

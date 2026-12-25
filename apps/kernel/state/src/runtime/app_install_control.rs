@@ -2,10 +2,10 @@
 //! set owns every slow operation; no task retains KernelRuntimeState/AppControl,
 //! except the one idle-worker eviction, which holds it only while it runs.
 pub mod dev_push;
-pub mod jobs;
+mod jobs;
 pub mod pump;
 pub mod requests;
-pub mod selection;
+mod selection;
 #[cfg(test)]
 mod tests;
 

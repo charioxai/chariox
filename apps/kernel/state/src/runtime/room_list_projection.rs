@@ -325,7 +325,7 @@ impl RoomListSessionSummaryProjectionStore {
         Ok(snapshot)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn snapshot_build_count(&self) -> u64 {
         self.snapshot_build_count
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -854,7 +854,7 @@ fn hash_room_list_version(
     Ok(URL_SAFE_NO_PAD.encode(Sha256::digest(payload)))
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn room_list_session_summaries(
     sessions: Vec<RuntimeSession>,
     metaagent_events: &MetaagentEventStore,

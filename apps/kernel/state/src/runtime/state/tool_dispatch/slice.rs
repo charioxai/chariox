@@ -15,7 +15,7 @@ pub mod controller_browser_projection;
 pub mod controller_browser_runtime;
 pub mod controller_computer;
 pub mod controller_computer_observation;
-pub mod slice_browser;
+mod slice_browser;
 pub use computer_secret::{capture_computer_secret_target, run_room_secret_text_input};
 use slice_browser::*;
 

@@ -35,7 +35,7 @@ pub const PROVIDER_TERMINAL_HOLD_LIMIT: Duration =
 // A Claude permission hook outwaits a held card and a forwarded interaction's timeout and
 // relay buffer, with room for event pickup and the relay connection, so the answer or deny the
 // kernel settles it with always reaches Claude.
-pub const _: () = assert!(
+const _: () = assert!(
     crate::provider::CLAUDE_NATIVE_PERMISSION_HOOK_WAIT_SECS
         >= PROVIDER_TERMINAL_HOLD_LIMIT_SECS
             + crate::provider::CLAUDE_NATIVE_PERMISSION_TIMEOUT_SECS

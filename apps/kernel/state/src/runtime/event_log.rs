@@ -27,7 +27,7 @@ const PERSISTENT_WRITE_RETRY_BASE_DELAY_MS: u64 = 25;
 const PERSISTENCE_OUTCOME_PENDING: u8 = 0;
 const PERSISTENCE_OUTCOME_SUCCEEDED: u8 = 1;
 const PERSISTENCE_OUTCOME_FAILED: u8 = 2;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 const PERSISTENT_WRITER_FLUSH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// One encoding shared by delivery and the replay log.
@@ -382,7 +382,7 @@ impl<E: Clone + Serialize + Send + 'static> EventLog<E> {
         )
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     async fn flush_persistence_for_tests(&self) -> io::Result<()> {
         match &self.persistence {
             Some(persistence) => persistence.flush_for_tests().await,
@@ -390,7 +390,7 @@ impl<E: Clone + Serialize + Send + 'static> EventLog<E> {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn pause_next_persistent_append_for_tests(&self) -> Arc<PersistentAppendTestGate> {
         let persistence = self
             .persistence
@@ -421,7 +421,7 @@ impl<E: Clone + Serialize + Send + 'static> EventLog<E> {
             .expect("persistent event writer should close its file");
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn pending_persistent_writes_for_tests(&self) -> usize {
         self.persistence
             .as_ref()
@@ -484,7 +484,7 @@ struct PersistentEventStore {
     /// Bytes of complete records in the event file; owned by the writer thread.
     file_bytes: Arc<AtomicU64>,
     compacting: Arc<AtomicBool>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     append_test_gate: Arc<StdMutex<Option<Arc<PersistentAppendTestGate>>>>,
 }
 
@@ -502,7 +502,7 @@ enum PersistentEventWrite {
         compacted_prefix_bytes: u64,
         reply_tx: std::sync::mpsc::Sender<io::Result<Option<fs::File>>>,
     },
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     Flush(oneshot::Sender<io::Result<()>>),
     #[cfg(any(test, feature = "test-support"))]
     CloseFile(oneshot::Sender<()>),
@@ -549,14 +549,14 @@ impl Drop for PendingWriteCompletion {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 #[derive(Debug)]
 struct PersistentAppendTestGate {
     entered: AtomicBool,
     released: AtomicBool,
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 impl PersistentAppendTestGate {
     fn new() -> Self {
         Self {
@@ -596,7 +596,7 @@ impl PersistentEventStore {
         };
         let file_bytes = Arc::new(AtomicU64::new(file_bytes));
         let (write_tx, write_rx) = mpsc::channel(PERSISTENT_EVENT_WRITE_QUEUE_CAPACITY);
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(test)]
         let append_test_gate = Arc::new(StdMutex::new(None));
         // Open and recover the descriptor during startup, before clients can
         // enqueue the first event. Normal appends never do cold path lookup.
@@ -612,7 +612,7 @@ impl PersistentEventStore {
         spawn_persistent_event_writer(
             writer,
             write_rx,
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             Arc::clone(&append_test_gate),
         )?;
         Ok(Self {
@@ -626,7 +626,7 @@ impl PersistentEventStore {
                 .map(|bytes| bytes.saturating_mul(PERSISTENT_COMPACTION_FILE_GROWTH_MULTIPLIER)),
             file_bytes,
             compacting: Arc::new(AtomicBool::new(false)),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             append_test_gate,
         })
     }
@@ -719,7 +719,7 @@ impl PersistentEventStore {
             .is_some()
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn pending_write_count(&self) -> usize {
         self.pending_event
             .lock()
@@ -798,7 +798,7 @@ impl PersistentEventStore {
         false
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     async fn flush_for_tests(&self) -> io::Result<()> {
         tokio::time::timeout(PERSISTENT_WRITER_FLUSH_TIMEOUT, async {
             while self.compacting.load(Ordering::Acquire) {
@@ -947,9 +947,7 @@ impl EventFileWriter {
 fn spawn_persistent_event_writer(
     writer: EventFileWriter,
     write_rx: mpsc::Receiver<PersistentEventWrite>,
-    #[cfg(any(test, feature = "test-support"))] append_test_gate: Arc<
-        StdMutex<Option<Arc<PersistentAppendTestGate>>>,
-    >,
+    #[cfg(test)] append_test_gate: Arc<StdMutex<Option<Arc<PersistentAppendTestGate>>>>,
 ) -> io::Result<()> {
     thread::Builder::new()
         .name("chariox-event-log-writer".to_string())
@@ -957,7 +955,7 @@ fn spawn_persistent_event_writer(
             run_persistent_event_writer(
                 writer,
                 write_rx,
-                #[cfg(any(test, feature = "test-support"))]
+                #[cfg(test)]
                 append_test_gate,
             )
         })
@@ -967,9 +965,7 @@ fn spawn_persistent_event_writer(
 fn run_persistent_event_writer(
     mut writer: EventFileWriter,
     mut write_rx: mpsc::Receiver<PersistentEventWrite>,
-    #[cfg(any(test, feature = "test-support"))] append_test_gate: Arc<
-        StdMutex<Option<Arc<PersistentAppendTestGate>>>,
-    >,
+    #[cfg(test)] append_test_gate: Arc<StdMutex<Option<Arc<PersistentAppendTestGate>>>>,
 ) {
     while let Some(write) = write_rx.blocking_recv() {
         match write {
@@ -979,7 +975,7 @@ fn run_persistent_event_writer(
                 append_order_guard,
                 reply_tx,
             } => {
-                #[cfg(any(test, feature = "test-support"))]
+                #[cfg(test)]
                 if let Some(gate) = append_test_gate
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1010,7 +1006,7 @@ fn run_persistent_event_writer(
                 let result = writer.swap_compacted(&side_path, compacted_prefix_bytes);
                 let _ = reply_tx.send(result);
             }
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             PersistentEventWrite::Flush(reply_tx) => {
                 let _ = reply_tx.send(Ok(()));
             }
@@ -1393,7 +1389,7 @@ fn truncate_torn_jsonl_file_tail(file: &mut fs::File) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn rewrite_logged_events<E>(path: &Path, events: &[LoggedEvent<E>]) -> io::Result<()>
 where
     E: Serialize,

@@ -1,7 +1,7 @@
 //! Per-worker stream ownership. A pending start has no socket and cannot
 //! execute until the existing writer supplies its current-catalog transaction.
 //! Public SDK decoding and connection/critical-receipt authority are separate.
-pub mod ports;
+mod ports;
 pub mod requests;
 pub use requests::HttpJob;
 

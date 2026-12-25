@@ -162,7 +162,7 @@ pub fn token_credential(
     )
 }
 
-pub async fn register(
+pub(super) async fn register(
     http: &AuthHttp,
     discovery: &Discovery,
     args: &RegisterArgs,

@@ -81,7 +81,7 @@ impl SessionActor {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 mod tests {
     use super::projection_policy::{
         projected_config_update_absence_response, projected_terminal_input_absence_response,

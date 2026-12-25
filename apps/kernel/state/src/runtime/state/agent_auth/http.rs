@@ -52,7 +52,7 @@ impl Reply {
 }
 
 impl AuthHttp {
-    pub fn new(authority: Authority) -> Self {
+    pub(super) fn new(authority: Authority) -> Self {
         Self {
             authority,
             agent: ureq::AgentBuilder::new()
@@ -61,7 +61,7 @@ impl AuthHttp {
                 .build(),
         }
     }
-    pub fn authority(&self) -> &Authority {
+    pub(super) fn authority(&self) -> &Authority {
         &self.authority
     }
     pub async fn get(&self, target: &str) -> Result<Reply, DaemonError> {

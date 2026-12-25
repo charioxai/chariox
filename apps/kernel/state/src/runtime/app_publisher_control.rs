@@ -1,7 +1,7 @@
 //! Retained human enrollment decisions. Only the kernel pump holds runtime
 //! session access; owned jobs retain stores, cancellation and bounded permits.
-pub mod jobs;
-pub mod pump;
+mod jobs;
+mod pump;
 pub mod requests;
 pub mod terminal;
 #[cfg(test)]

@@ -2,7 +2,7 @@ use crate::error::DaemonError;
 
 use super::{slice_tool_payload, SliceScreenCommandOutput};
 
-pub fn slice_browser_tool_result(
+pub(super) fn slice_browser_tool_result(
     slice_id: &str,
     agent_id: &str,
     output: SliceScreenCommandOutput,
@@ -17,7 +17,7 @@ pub fn slice_browser_tool_result(
     }
 }
 
-pub fn slice_browser_json(
+pub(super) fn slice_browser_json(
     output: &SliceScreenCommandOutput,
 ) -> Result<serde_json::Value, DaemonError> {
     serde_json::from_str::<serde_json::Value>(&output.stdout).map_err(|error| {

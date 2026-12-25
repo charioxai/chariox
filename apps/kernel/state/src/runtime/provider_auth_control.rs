@@ -383,7 +383,7 @@ async fn start_terminal_provider_auth(
     })
 }
 
-pub fn terminal_provider_auth_args(
+pub(super) fn terminal_provider_auth_args(
     provider: &str,
     operation: crate::runtime::state::ProviderAuthProcessOperation,
     method: Option<&str>,

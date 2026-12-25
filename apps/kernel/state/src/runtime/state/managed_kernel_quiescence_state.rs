@@ -1,20 +1,20 @@
 use chariox_kernel_base::boundary_stores::quiescence_error;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use chariox_kernel_base::boundary_stores::QUIESCENCE_EVENT_KIND;
 pub use chariox_kernel_base::boundary_stores::{
     ManagedKernelAdmissionGuard, ManagedKernelQuiescenceChallenge, ManagedKernelQuiescenceGate,
     ManagedKernelQuiescenceOutcome,
 };
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use std::sync::{Arc, Mutex};
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use crate::durable_state::DurableKernelStateStore;
 use crate::error::DaemonError;
 
 use super::managed_activity_persistence::ManagedActivityObservation;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 use super::managed_activity_persistence::ManagedActivityTransitionState;
 
 impl super::KernelRuntimeState {

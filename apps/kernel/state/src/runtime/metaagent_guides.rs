@@ -224,7 +224,7 @@ impl MetaagentGuideContext {
         }
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn for_test(workspace: PathBuf, user_root: PathBuf, seed_builtin_copies: bool) -> Self {
         Self {
             workspace: Some(workspace),

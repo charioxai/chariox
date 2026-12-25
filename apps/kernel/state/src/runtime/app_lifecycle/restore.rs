@@ -101,16 +101,15 @@ impl AppLifecycleService {
                 .map_err(|_| Error::StorageUnavailable)?,
                 chariox_app_package::v2::RuntimeV2::Node { .. } => {
                     let runtime = {
-                        let mut configured = None;
+                        let configured: Option<(std::path::PathBuf, std::path::PathBuf)> = None;
                         #[cfg(any(test, feature = "test-support"))]
-                        {
-                            configured = self
-                                .0
+                        let configured = configured.or_else(|| {
+                            self.0
                                 .node_runtime
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .clone();
-                        }
+                                .clone()
+                        });
                         match configured {
                             Some((worker, node)) => NodeRuntime::open(&worker, &node),
                             None => NodeRuntime::beside_kernel(),

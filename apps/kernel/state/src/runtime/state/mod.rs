@@ -6,7 +6,6 @@
 //! This root keeps the public `KernelRuntimeState` entry points, shared fields, and cross-domain
 //! plumbing that would otherwise create cycles between those modules.
 
-use self::app_state_ext::DaemonAppStateExt as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

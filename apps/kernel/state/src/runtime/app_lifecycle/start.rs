@@ -295,11 +295,9 @@ fn spawn(
             }
             chariox_app_package::v2::RuntimeV2::Node { .. } => {
                 let runtime = {
-                    let mut configured = None;
+                    let configured: Option<&(std::path::PathBuf, std::path::PathBuf)> = None;
                     #[cfg(any(test, feature = "test-support"))]
-                    {
-                        configured = context.node_runtime.as_ref();
-                    }
+                    let configured = configured.or(context.node_runtime.as_ref());
                     match configured {
                         Some((worker, node)) => {
                             chariox_app_runtime::worker_process::node::NodeRuntime::open(

@@ -24,7 +24,7 @@ pub struct DirectFrames {
     controller: AtomicU32,
     links: Mutex<HashMap<String, Arc<Link>>>,
     accept: Mutex<Option<std::thread::JoinHandle<()>>>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     listener: i32,
 }
 
@@ -92,7 +92,7 @@ impl DirectFrames {
             controller: AtomicU32::new(0),
             links: Mutex::new(HashMap::new()),
             accept: Mutex::new(None),
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(test)]
             listener: std::os::fd::AsRawFd::as_raw_fd(&listener),
         });
         let weak = Arc::downgrade(&frames);

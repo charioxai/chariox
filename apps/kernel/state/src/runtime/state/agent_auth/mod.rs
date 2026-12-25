@@ -6,11 +6,11 @@ use crate::runtime::kernel_access::error;
 use crate::transport::runtime_tools::{RuntimeToolResult, RuntimeToolSpec};
 use serde_json::json;
 
-pub mod claim;
-pub mod discovery;
-pub mod http;
-pub mod registration;
-pub mod storage;
+mod claim;
+mod discovery;
+mod http;
+mod registration;
+mod storage;
 use discovery::Discovery;
 use http::AuthHttp;
 use registration::IssuedCredential;

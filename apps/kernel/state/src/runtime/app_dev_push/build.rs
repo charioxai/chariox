@@ -20,7 +20,7 @@ pub struct Build {
     pub digest: String,
 }
 
-pub fn build(
+pub(super) fn build(
     directory: &Path,
     scratch_parent: &Path,
     stopped: &AtomicBool,

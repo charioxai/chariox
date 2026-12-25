@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Stdio};
@@ -2693,7 +2693,7 @@ impl<B: BrowserControllerProcessBackend> BrowserControllerProcessSupervisor<B> {
         self.snapshot.diagnostic_code = health.diagnostic_code;
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     fn backend(&self) -> &B {
         &self.backend
     }

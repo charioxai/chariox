@@ -5,8 +5,6 @@
 //! reading.
 use std::time::Duration;
 
-use tokio::sync::Notify;
-
 use crate::error::DaemonError;
 use crate::local::{ControlPlaneRequest, ControlPlaneResponse};
 use crate::runtime::person_inbox::cloud_machine::needs_watching;

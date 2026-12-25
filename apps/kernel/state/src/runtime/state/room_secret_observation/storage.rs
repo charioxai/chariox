@@ -38,7 +38,11 @@ impl RoomSecretObservations {
         self.marker(room).with_extension("sealed")
     }
 
-    pub fn persist_registry(&self, room: &str, protection: &Protection) -> Result<(), DaemonError> {
+    pub(super) fn persist_registry(
+        &self,
+        room: &str,
+        protection: &Protection,
+    ) -> Result<(), DaemonError> {
         let Some(key) = &self.identity else {
             return Ok(());
         };
@@ -103,7 +107,7 @@ impl RoomSecretObservations {
     // unavailable provenance; fresh provisioning clears the observation fence.
     // Replacing the damaged seal lets lifecycle operations recover without a
     // human and preserves the historical boundary across restarts.
-    pub fn retire_unreadable_registry(&self, room: &str) -> Protection {
+    pub(super) fn retire_unreadable_registry(&self, room: &str) -> Protection {
         let protection = Protection {
             unknown: true,
             provenance_known: true,
@@ -124,7 +128,7 @@ impl RoomSecretObservations {
         protection
     }
 
-    pub fn restore_registry(&self, room: &str) -> Result<Option<Protection>, DaemonError> {
+    pub(super) fn restore_registry(&self, room: &str) -> Result<Option<Protection>, DaemonError> {
         let Some(key) = &self.identity else {
             return Ok(None);
         };

@@ -2,8 +2,6 @@
 use super::agent_trigger_runtime_state::AgentTriggerFiring;
 use super::*;
 use crate::local::{AgentTriggerInvocation, LocalDaemonResponse};
-#[cfg(any(test, feature = "test-support"))]
-use crate::session::{AgentTrigger, AgentTriggerBusyPolicy, AgentTriggerOutcome};
 
 impl KernelRuntimeState {
     pub async fn create_http_agent_trigger(

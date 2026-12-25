@@ -725,7 +725,7 @@ fn sessions_without_an_arm(response: &mut LocalDaemonResponse) -> Vec<&mut Runti
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 fn redact_response_for_user(
     response: LocalDaemonResponse,
     caller_user_id: &str,

@@ -32,7 +32,12 @@ pub fn error(error: PublisherOperationError) -> Error {
         _ => Error::Stopped,
     }
 }
-pub async fn run(shared: Arc<Shared>, key: Key, cancelled: Arc<AtomicBool>, job: Job) -> Result {
+pub(super) async fn run(
+    shared: Arc<Shared>,
+    key: Key,
+    cancelled: Arc<AtomicBool>,
+    job: Job,
+) -> Result {
     let permit = shared
         .admission
         .clone()

@@ -26,7 +26,7 @@ impl Drop for ClaimCard {
     }
 }
 
-pub async fn complete(
+pub(super) async fn complete(
     http: &AuthHttp,
     discovery: &Discovery,
     args: &RegisterArgs,
