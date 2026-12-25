@@ -46,8 +46,6 @@ export class BrowserResize {
     this.refused=undefined;this.pending=size;this.schedule()
   }
   get busy():boolean{return Boolean(this.flight||this.pending||this.frame!==undefined||this.retry!==undefined)}
-  /** Clears cached applied size when the live viewport proves the kernel is at another size. */
-  invalidate(){this.last=undefined;this.done=undefined;const shared=this.sharedMatch();if(shared){shared.last=undefined;shared.done=undefined}}
   /** A surface that becomes current applies its wanted size again, also after an earlier refusal. */
   reconcile(size:Size){this.refused=undefined;this.desired=undefined;this.request(size)}
   private isCurrent(){return !this.closed&&this.current()}

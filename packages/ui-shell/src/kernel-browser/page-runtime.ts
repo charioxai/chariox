@@ -1272,8 +1272,6 @@ export function startBrowserPage(options: {
       return discarded
     },
     get isParked(): boolean { return parked || Boolean(heldMirror) },
-    /** True while video mode has no attached display yet (attaching or reconnecting after resize). */
-    get reconnecting(): boolean { return videoView && !display },
     /** The native document this view shows right now, when it shows one. */
     get documentId():string|undefined {return transition?.showing?transition.shownDocument:mirror2?.renderer.documentId||display?.documentId},
     get hasSelection():boolean|undefined {return mirrorSelection},

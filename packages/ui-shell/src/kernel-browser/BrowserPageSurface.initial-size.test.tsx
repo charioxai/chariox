@@ -10,15 +10,16 @@ import { webFeatureMinimumProtocolVersion } from "@chariox/kernel-transport/web-
 const stubPresenterUrl = `data:text/javascript,${encodeURIComponent(`
 export async function attachBrowserDisplay(_canvas, _transport, _tab, options) {
   let presented = false;
+  const dims = globalThis.__r2347OnAttach?.() ?? { css_width: 768, css_height: 842 };
   return {
-    binding: { css_width: 768, css_height: 842, device_scale_factor: 1 },
+    binding: { css_width: dims.css_width, css_height: dims.css_height, device_scale_factor: 1 },
     running: true,
     error: null,
     start() {
       if (presented) return;
       presented = true;
       queueMicrotask(() => {
-        const frame = { sequence: 1, document_id: "doc-3", css_width: 768, css_height: 842, kind: "png" };
+        const frame = { sequence: 1, document_id: "doc-3", css_width: dims.css_width, css_height: dims.css_height, kind: "png" };
         options.onAccepted?.(frame);
         options.onPresented?.(frame, { decodedAt: 0 });
       });
@@ -439,42 +440,25 @@ test("Row 2347: enlarging while displayReady is false reconciles to the enlarged
   }
 })
 
-test("Row 2347: stale resizeCache claiming 1200x900 while live video still reports 768x842 invalidates and re-sends resize(1200, 900) automatically", async () => {
-  const env = setupDom({ width: 1200, height: 900 })
-  const listeners = new Set<(event: unknown) => void>()
-  const resizes: Array<{ width: number; height: number }> = []
+test("Row 2347: becoming current when another tab already resized the shared window swaps a stale small video display without waiting", async () => {
+  const env = setupDom({ width: 768, height: 842 })
+  let attaches = 0
+  ;(globalThis as { __r2347OnAttach?: () => { css_width: number; css_height: number } }).__r2347OnAttach = () => {
+    attaches++
+    return attaches === 1 ? { css_width: 768, css_height: 842 } : { css_width: 1200, css_height: 900 }
+  }
   let modeSeen = ""
-  const resizeCache = { generation: 1, last: "1200x900", done: { key: "1200x900", width: 1200, height: 900 } }
+  const resizeCache: { generation: number; last?: string; done?: { key: string; width: number; height: number } } = {
+    generation: 1,
+    last: "768x842",
+    done: { key: "768x842", width: 768, height: 842 },
+  }
   const client = {
     localDaemonProtocolVersion: webFeatureMinimumProtocolVersion,
-    onKernelEvent: (listener: (event: unknown) => void) => {
-      listeners.add(listener)
-      return () => { listeners.delete(listener) }
-    },
+    onKernelEvent: () => () => {},
     send: async <T,>(request: { KernelBrowser?: { command?: Record<string, unknown> } }): Promise<T> => {
       const command = request.KernelBrowser?.command ?? {}
       if (command.op === "mirror_subscribe") throw Error("MD-2: mirror_unavailable")
-      if (command.op === "display_subscribe") {
-        setTimeout(() => {
-          for (const listener of listeners) {
-            listener({
-              event: "kernel_browser_frame",
-              subscription_id: "d-stale",
-              frame: {
-                subscription_id: "d-stale", tab_id: "tab-r2347-2", generation: 1, document_id: "doc-3",
-                sequence: 1, width: 768, height: 842, css_width: 768, css_height: 842,
-                device_scale_factor: 1, kind: "png", data: "AA==",
-              },
-            })
-          }
-        }, 10)
-        return { KernelBrowser: { result: { subscription_id: "d-stale", push: "running", css_width: 768, css_height: 842, device_scale_factor: 1 } } } as T
-      }
-      if (command.op === "display_ack") return { KernelBrowser: { result: { push: "running" } } } as T
-      if (command.op === "resize") {
-        resizes.push({ width: Number(command.width), height: Number(command.height) })
-        return { KernelBrowser: { result: { width: command.width, height: command.height } } } as T
-      }
       return { KernelBrowser: { result: {} } } as T
     },
   }
@@ -490,19 +474,32 @@ test("Row 2347: stale resizeCache claiming 1200x900 while live video still repor
     attachmentRevision: 1,
   } as unknown as BrowserView
   try {
+    // 1. Paint this tab in video mode at 768x842.
     await act(async () => {
-      root.render(<BrowserPageSurface view={view} resizeCache={resizeCache} onMode={m => { modeSeen = m }} onError={() => {}} />)
+      root.render(<BrowserPageSurface view={view} current={true} resizeCache={resizeCache} onMode={m => { modeSeen = m }} onError={() => {}} />)
     })
     for (let i = 0; i < 60 && modeSeen !== "video"; i++) {
       await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
     }
     assert.equal(modeSeen, "video")
-    // Wait for the bounded 500ms mismatch reconciler to invalidate stale resizeCache and re-send resize(1200, 900).
-    for (let i = 0; i < 40 && resizes.length === 0; i++) {
-      await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+    assert.equal(attaches, 1)
+    // 2. Switch to another tab; that tab enlarges the shared window to 1200x900 and updates resizeCache.
+    await act(async () => {
+      root.render(<BrowserPageSurface view={view} current={false} resizeCache={resizeCache} onMode={m => { modeSeen = m }} onError={() => {}} />)
+    })
+    env.setPanel({ width: 1200, height: 900 })
+    resizeCache.last = "1200x900"
+    resizeCache.done = { key: "1200x900", width: 1200, height: 900 }
+    // 3. Switching back to this tab reconciles immediately and replaces the stale 768x842 video display with a fresh 1200x900 subscription.
+    await act(async () => {
+      root.render(<BrowserPageSurface view={view} current={true} resizeCache={resizeCache} onMode={m => { modeSeen = m }} onError={() => {}} />)
+    })
+    for (let i = 0; i < 60 && attaches < 2; i++) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
     }
-    assert.deepEqual(resizes, [{ width: 1200, height: 900 }], "stale cache must be invalidated and resize(1200, 900) re-sent once when reported video viewport stays smaller")
+    assert.ok(attaches >= 2, "becoming current after another tab resized the shared window must swap the stale video display immediately")
   } finally {
+    delete (globalThis as { __r2347OnAttach?: unknown }).__r2347OnAttach
     await act(async () => { root.unmount() })
     env.cleanup()
   }

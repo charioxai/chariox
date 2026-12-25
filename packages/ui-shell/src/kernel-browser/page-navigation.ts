@@ -383,7 +383,7 @@ export class BrowserNavigationTransition {
       this.blankHold={timer,resolve:()=>finish(false)}
       next.then(()=>finish(true),fail)
      })
-     if(this.closed||!this.active){frame=undefined;break}
+     if(this.closed||!this.active||this.display!==currentDisplay){frame=undefined;break}
      if(waited)continue
     }else frame=undefined
     if(!this.showingHistory&&changed!==false&&this.display.documentId===this.documentId&&this.display.viewport){
