@@ -4,7 +4,7 @@
 //! startup lifting of leftover muted Browser streams after an abrupt kernel restart.
 use super::sound::Sound;
 use super::sound_quiet::run_once;
-use crate::test_support::TestTempDir;
+use crate::test_support::{TestSocketDirectory, TestTempDir};
 use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
@@ -43,9 +43,9 @@ esac
 "#;
 
 struct QuietHarness {
-    _dir: TestTempDir,
     _sock: UnixListener,
-    runtime_dir: PathBuf,
+    runtime_dir: TestSocketDirectory,
+    _dir: TestTempDir,
     bin_dir: PathBuf,
     state_dir: PathBuf,
     fifo_path: PathBuf,
@@ -54,13 +54,13 @@ struct QuietHarness {
 impl QuietHarness {
     fn new(name: &str) -> Self {
         let dir = TestTempDir::new(name);
-        let runtime_dir = dir.path().join("run");
+        let runtime_dir = TestSocketDirectory::new();
         let bin_dir = dir.path().join("bin");
         let state_dir = dir.path().join("state");
-        for d in [&runtime_dir, &bin_dir, &state_dir] {
+        for d in [&bin_dir, &state_dir] {
             std::fs::create_dir_all(d).unwrap();
         }
-        let sock = UnixListener::bind(runtime_dir.join("pipewire-0")).unwrap();
+        let sock = UnixListener::bind(runtime_dir.path().join("pipewire-0")).unwrap();
         let fifo_path = state_dir.join("frames.fifo");
         let status = std::process::Command::new("mkfifo")
             .arg(&fifo_path)
@@ -76,9 +76,9 @@ impl QuietHarness {
             std::fs::set_permissions(&path, perms).unwrap();
         }
         Self {
-            _dir: dir,
             _sock: sock,
             runtime_dir,
+            _dir: dir,
             bin_dir,
             state_dir,
             fifo_path,
@@ -87,7 +87,7 @@ impl QuietHarness {
 
     fn sound(&self) -> Sound {
         Sound::find(
-            Some(&self.runtime_dir),
+            Some(self.runtime_dir.path()),
             Some(self.bin_dir.as_os_str()),
             Duration::from_secs(3),
             None,
