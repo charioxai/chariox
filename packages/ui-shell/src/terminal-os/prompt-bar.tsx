@@ -79,7 +79,8 @@ const PhonePromptLayoutSlot = memo(function PhonePromptLayoutSlot(props: import(
 })
 import { useStopTurn } from "./use-stop-turn.js"
 import { useStopConfirmation } from "./stop-confirmation.js"
-import { REMOVED_ASSISTANT_LINE, noRecipient, recipientLabel, recipientView, stepRecipient, type RecipientFocus, type RecipientLive, type RecipientState } from "./composer-recipient.js"
+import { REMOVED_ASSISTANT_LINE, UNAVAILABLE_ASSISTANT_LINE, assistantKeyKernelId, noRecipient, pendingAssistantState, recipientLabel, recipientView, stepRecipient, type PendingAssistantState, type RecipientFocus, type RecipientLive, type RecipientState } from "./composer-recipient.js"
+import { useStillLoading } from "./loading-patience.js"
 import { useKeyPlatform } from "./key-platform.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { canStartFooterNewRoom, isFooterNewRoomWarming, listedRoomSelection, resolveFooterNewRoom } from "./new-room-selection.js"
@@ -390,8 +391,18 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   if (assistantFocus?.row) addWatchedRoom(assistantFocus.row.kernel_id, assistantFocus.row.session_id)
   const deskDefaultAssistant = recipientLive.defaultOn(deskMachine)
   if (deskDefaultAssistant) addWatchedRoom(deskDefaultAssistant.kernel_id, deskDefaultAssistant.session_id)
+  const unresolvedAssistantKey = assistantFocus && !assistantFocus.row
+    ? assistantFocus.key
+    : priorRecipient.kind === "assistant" && !assistants.some(candidate => assistantKey(candidate) === priorRecipient.key)
+      ? priorRecipient.key
+      : null
+  const unresolvedAssistantKernelId = unresolvedAssistantKey ? assistantKeyKernelId(unresolvedAssistantKey) : null
+  const unresolvedAssistantRoomsPhase = useSyncExternalStore(
+    unresolvedAssistantKernelId ? navigator.rooms.subscribe : noopSubscribe,
+    () => unresolvedAssistantKernelId ? roomsOf(navigator.rooms.get(), unresolvedAssistantKernelId).phase.state : "",
+  )
   const roomsSig = useSyncExternalStore(navigator.rooms.subscribe, () => promptRoomsSignature(navigator.rooms.get(), watchedRooms))
-  const rooms = useMemo(() => { void roomsSig; return navigator.rooms.get() }, [navigator, roomsSig])
+  const rooms = useMemo(() => { void roomsSig; void unresolvedAssistantRoomsPhase; return navigator.rooms.get() }, [navigator, roomsSig, unresolvedAssistantRoomsPhase])
   const agentsSig = useSyncExternalStore(navigator.agents.subscribe, () => promptAgentsSignature(navigator.agents.get(), watchedRooms))
   const agents = useMemo(() => { void agentsSig; return navigator.agents.get() }, [navigator, agentsSig])
   const deletesSig = useSyncExternalStore(
@@ -471,11 +482,26 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   // The New Room dialog and a Room being created show their own draft; the recipient waits behind them. Not while a removed
   // Room's draft holds: a creating Room in front then is what the removal left, and the held draft stays.
   const creating = holding.current ? null : pending
+  const pendingAssistantKey = !newRoomPanel && !creating && recipient.kind === "assistant" && !recipient.row
+    && !listedRows.current.has(recipient.key)
+    && !assistants.some(candidate => assistantKey(candidate) === recipient.key)
+    ? recipient.key
+    : null
+  const rawPendingAssistantState = pendingAssistantKey
+    ? pendingAssistantState(pendingAssistantKey, directory.state, kernels, rooms)
+    : null
+  const pendingAssistantStillLoading = useStillLoading(rawPendingAssistantState === "loading", pendingAssistantKey ?? "")
+  const assistantStatus = (key: string): PendingAssistantState => {
+    const raw = key === pendingAssistantKey && rawPendingAssistantState !== null
+      ? rawPendingAssistantState
+      : pendingAssistantState(key, directory.state, kernels, rooms)
+    return raw === "loading" && key === pendingAssistantKey && !pendingAssistantStillLoading ? "offline" : raw
+  }
   const recipientShown = newRoomPanel || creating ? null : recipientView(recipient, assistants, listedRows.current,
-    roomGone, resolvedTarget)
+    roomGone, resolvedTarget, assistantStatus)
   const activeAssistant = recipientShown?.kind === "assistant" ? recipientShown.row : null
-  // Removed, or not listed yet by its machine (pending): the recipient holds its draft, and Send waits.
-  const heldAssistant = recipientShown?.kind === "removed" || recipientShown?.kind === "pending" ? recipientShown : null
+  // Removed, unavailable, or not listed yet by its machine (pending): the recipient holds its draft, and Send waits.
+  const heldAssistant = recipientShown?.kind === "removed" || recipientShown?.kind === "pending" || recipientShown?.kind === "unavailable" ? recipientShown : null
   const removedRoom = recipientShown?.kind === "shell" && recipientShown.gone
   const firstDefaultAssistantMode = recipientShown?.kind === "initialAssistant" && onEnsureDefaultAssistant !== undefined
   const promptWindowKeyNow = () => panel === "newRoom"
@@ -508,7 +534,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     ? activeAssistant.session_id && activeAssistant.agent_id
       ? { kind: "agent", agent: { kernelId: activeAssistant.kernel_id, sessionId: activeAssistant.session_id, agentId: activeAssistant.agent_id }, source: "explicit" }
       : { kind: "none", reason: `Ask ${activeAssistant.name}…` }
-    : heldAssistant ? { kind: "none", reason: heldAssistant.kind === "removed" ? REMOVED_ASSISTANT_LINE : "Loading…" }
+    : heldAssistant ? { kind: "none", reason: heldAssistant.kind === "removed" ? REMOVED_ASSISTANT_LINE : heldAssistant.kind === "unavailable" ? UNAVAILABLE_ASSISTANT_LINE : "Loading…" }
     : recipientShown?.kind === "initialAssistant" ? { kind: "newRoom", kernelId: recipientShown.kernelId }
     : recipientShown?.kind === "shell" ? recipientShown.target : resolvedTarget
   const deskAssistantFallback = !newRoomPanel && !creating && recipient.kind === "shell" && recipient.pin === null && target.kind === "newRoom" && (supportsInitialAssistant || recipientLive.defaultOn(target.kernelId ?? selectedMachine ?? listedKernelIds(kernels)[0] ?? null) !== null)
@@ -1820,7 +1846,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   // changing its height; expanding the prompt bar for either would resize --phone-prompt-height on .shell and shift controls.
   const visiblePendingCaptures = pendingCaptures.filter(item => draftKeyNow(item.draftKey) === id)
   const hasAttachments = current.attachments.length > 0 || visiblePendingCaptures.length > 0
-  const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || hasAttachments || skills.chips.length > 0 || storageUnavailable || (panel !== null && panel !== "plus") || phoneSheetOpen || dictation.phase !== "idle")
+  const recipientRemovedNote = target.kind === "none" && (heldAssistant?.kind === "removed" || removedRoom)
+  const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || hasAttachments || skills.chips.length > 0 || storageUnavailable || recipientRemovedNote || (panel !== null && panel !== "plus") || phoneSheetOpen || dictation.phase !== "idle")
   const phoneExpanded = !compact || expanded || dictation.phase !== "idle"
   const openNewRoomSettings = useCallback(() => { setSheet(null); setActiveReturnedDraftId(null); setPanel("newRoom") }, [])
   const onNewRoomPickedRef = useRef<(kernel: KernelId, picks: NewRoomPicks, field?: "workspace" | "worktree" | "model" | "account" | "variant" | "access" | "serviceTier") => void>(() => {})
@@ -1966,9 +1993,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       {showResizeHandle ? <div role="separator" aria-orientation="horizontal" aria-label="Resize prompt input" aria-controls={composerId} aria-valuemin={1} aria-valuemax={phone.active ? PHONE_AUTO_MAX_ROWS : DESKTOP_AUTO_MAX_ROWS} aria-valuenow={1} aria-valuetext="1 line" tabIndex={0} className="prompt-resize-handle" data-prompt-resize-handle data-dragging={resizingPrompt ? "true" : undefined} onPointerDown={onResizePointerDown} onKeyDown={onResizeKeyDown} onDoubleClick={() => resetPromptHeight()} /> : null}
       {hasAttachments ? <PromptAttachmentTiles attachments={current.attachments} pendingCaptures={visiblePendingCaptures} onEdit={capture || notes ? (index, tile) => { void editAttachment(index, tile).catch(error => reportUiError("prompt-bar.edit-attachment", error)) } : undefined} onRemove={index => put(id, { ...current, attachments: current.attachments.filter((_, i) => i !== index) })} onCancelPending={pendingId => { const item = pendingCaptures.find(candidate => candidate.id === pendingId); setPendingCaptures(prev => prev.filter(candidate => candidate.id !== pendingId)); item?.abort() }} /> : null}
       <SkillChips chips={skills.chips} />
-      {target.kind === "none" && (heldAssistant?.kind === "removed" || removedRoom) ? <p className="prompt-bar-note" role="status" data-recipient-removed>{target.reason}. Choose another.</p> : null}
+      {recipientRemovedNote ? <p className="prompt-bar-note" role="status" data-recipient-removed>{target.reason}. Choose another.</p> : null}
       {storageUnavailable ? <p className="prompt-bar-note" role="status" data-prompt-unsaved-note>This browser does not allow saving, so drafts are lost if the page reloads.</p> : null}
-      <textarea id={composerId} ref={input} data-prompt-input data-composer-collapsed={compact && !phoneExpanded ? "true" : undefined} data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={dictation.phase !== "idle" ? "" : placeholder} onFocus={event => { touchRecipient(); phone.setFocused(true); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { phone.setFocused(false); setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
+      <textarea id={composerId} ref={input} data-prompt-input data-composer-collapsed={compact && !phoneExpanded ? "true" : undefined} data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={dictation.phase !== "idle" || recipientRemovedNote ? "" : placeholder} onFocus={event => { touchRecipient(); phone.setFocused(true); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { phone.setFocused(false); setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
         onPaste={event => { const files = Array.from(event.clipboardData.files); if (files.length) { event.preventDefault(); void addFiles(files) } }}
         onKeyDown={event => {
           if ((!phone.active || event.key === "Escape") && skills.key(event)) return
