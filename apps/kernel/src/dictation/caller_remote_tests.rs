@@ -408,3 +408,122 @@ async fn row2432_locked_vault_falls_back_to_local_at_once_without_network() {
         "no sound may be sent over the network when the Vault is shut"
     );
 }
+
+#[tokio::test]
+async fn row2432_implicit_openai_snapshots_provider_and_stays_consistent_with_voice_check() {
+    // 1. Default config (service == Local, service_explicit == false) with an unlocked OpenAI key
+    // auto-selects OpenAI at session construction and disables early_decode.
+    let (url, hits, server) =
+        spawn_http_stt(200, r#"{"text":"Implicit remote works."}"#, Duration::ZERO);
+    let (_t1, s1, local1, v1) = make_service(
+        "implicit-open",
+        url,
+        Duration::from_secs(3),
+        "local fallback",
+    );
+    assert_eq!(s1.vault_lookup_count(), 0);
+    let transcriber = LocalCallTranscriber::for_phone_call(s1.clone(), TEST_OWNER);
+    assert_eq!(
+        s1.vault_lookup_count(),
+        1,
+        "provider resolution must read the Vault once at session construction"
+    );
+    assert!(transcriber.leaves_phone());
+    assert!(!transcriber.early_decode());
+    let text = transcriber
+        .transcribe_16khz_pcm(&voiced_pcm_16khz())
+        .await
+        .unwrap();
+    assert_eq!(text, "Implicit remote works.");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(local1.call_count(), 0);
+    server.join().unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&v1.path).unwrap();
+
+    // 2. If the Vault was locked when for_phone_call ran (service_explicit == false), the session
+    // snapshots Local; unlocking the Vault mid-utterance must NOT switch to remote behind
+    // press_to_talk's check_voice_first snapshot.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/transcribe", listener.local_addr().unwrap());
+    let (_t2, s2, local2, v2) = make_service(
+        "implicit-locked",
+        url,
+        Duration::from_secs(3),
+        "stayed local",
+    );
+    crate::secret::lock_chariox_encrypted_vault(&v2.path).unwrap();
+
+    let transcriber = LocalCallTranscriber::for_phone_call(s2, TEST_OWNER);
+    assert!(!transcriber.leaves_phone());
+
+    // Unlock the Vault after construction (simulating another client unlocking mid-utterance).
+    crate::secret::unlock_chariox_encrypted_vault(
+        &v2.path,
+        "synthetic-passphrase",
+        crate::secret::VaultUnlockLease::KernelShutdown,
+    )
+    .unwrap();
+    let text = transcriber
+        .transcribe_16khz_pcm(&voiced_pcm_16khz())
+        .await
+        .unwrap();
+    assert_eq!(text, "stayed local");
+    assert_eq!(local2.call_count(), 1);
+    assert!(
+        listener.accept().is_err(),
+        "snapshotted Local session must not send audio remotely after mid-utterance Vault unlock"
+    );
+    crate::secret::lock_chariox_encrypted_vault(&v2.path).unwrap();
+}
+
+#[tokio::test]
+async fn row2432_100_audio_frames_perform_zero_vault_reads() {
+    let (url, hits, server) =
+        spawn_http_stt(200, r#"{"text":"Zero vault reads."}"#, Duration::ZERO);
+    let (_temp, service, _local, vault) =
+        make_service("zero-vault-frames", url, Duration::from_secs(3), "local");
+    // Implicit config (service == Local, service_explicit == false): previously every
+    // early_decode() / leaves_phone() call re-read and decrypted the Vault.
+    let transcriber = Arc::new(LocalCallTranscriber::for_phone_call(
+        service.clone(),
+        TEST_OWNER,
+    ));
+    let after_init = service.vault_lookup_count();
+    assert_eq!(
+        after_init, 1,
+        "expected exactly 1 Vault lookup at construction"
+    );
+
+    // 1. Direct per-frame calls on the 20 ms audio loop perform 0 Vault reads.
+    for _ in 0..100 {
+        let _ = transcriber.early_decode();
+        let _ = transcriber.leaves_phone();
+    }
+    assert_eq!(
+        service.vault_lookup_count() - after_init,
+        0,
+        "100 audio frames must perform 0 Vault reads"
+    );
+
+    // 2. Feeding 100 real voiced 20 ms PCM frames (2 s) through press_to_talk::listen reaches
+    // the per-frame early_decode() check on every voiced frame with 0 Vault lookups.
+    let mut pcm = voiced_pcm_16khz();
+    pcm.extend_from_slice(&voiced_pcm_16khz());
+    assert_eq!(
+        pcm.len(),
+        100 * crate::dictation::streaming::VAD_FRAME_BYTES
+    );
+    let result =
+        crate::voice::press_to_talk::listen(std::io::Cursor::new(pcm), transcriber, None, |_| {})
+            .await;
+    assert_eq!(result.words, "Zero vault reads.");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        service.vault_lookup_count() - after_init,
+        0,
+        "100 voiced PCM frames through press_to_talk::listen must perform 0 Vault lookups"
+    );
+    server.join().unwrap();
+    crate::secret::lock_chariox_encrypted_vault(&vault.path).unwrap();
+}

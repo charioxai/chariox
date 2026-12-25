@@ -295,17 +295,26 @@ impl SpeechServices {
             )?;
             return Ok(filter_unexpected_script(&text, languages));
         }
+        let deadline = Instant::now() + timeout;
         let mut parts = Vec::with_capacity(chunks.len());
         for chunk in chunks {
             let Some(trimmed_chunk) = trim_remote_pcm(chunk) else {
                 continue;
             };
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(refuse(
+                    "dictation_remote_timeout",
+                    "The speech service did not answer in time.",
+                    true,
+                ));
+            }
             let part = self.transcribe_trimmed_with_timeout(
                 provider,
                 key,
                 trimmed_chunk,
                 languages,
-                Some(timeout),
+                Some(remaining),
             )?;
             let filtered = filter_unexpected_script(&part, languages);
             if !filtered.is_empty() {

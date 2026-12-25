@@ -122,6 +122,8 @@ pub struct DictationService {
     /// Changes whenever the model is touched, so only the newest idle timer releases it.
     model_use: Arc<AtomicU64>,
     rest: Arc<crate::speech_rest::ModelRest>,
+    #[cfg(test)]
+    vault_lookups: std::sync::atomic::AtomicUsize,
 }
 
 fn refuse(code: &str, message: &str, retryable: bool) -> DaemonError {
@@ -214,6 +216,8 @@ impl DictationService {
             transcribing: Arc::new(tokio::sync::Semaphore::new(1)),
             model_use: Arc::new(AtomicU64::new(0)),
             rest: Arc::default(),
+            #[cfg(test)]
+            vault_lookups: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -542,85 +546,91 @@ impl DictationService {
         self.model().engine.stop_loading();
     }
 
-    pub(crate) fn caller_uses_remote(&self, owner: &str) -> bool {
-        self.resolved_service(owner, self.vault.as_ref()).0 != DictationProvider::Local
+    /// Snapshots the speech provider a caller or locked-phone session will use so the audio loop
+    /// never reads the Vault per frame and `check_voice_first` stays in sync with transcription.
+    pub(crate) fn resolve_caller_provider(&self, owner: &str) -> DictationProvider {
+        self.resolved_service(owner, self.vault.as_ref()).0
     }
 
-    /// Recognizes a caller or locked-phone utterance using the owner's configured speech service
-    /// within a short timeout, falling back immediately to the on-device model on a locked Vault,
-    /// missing key, network failure, refusal, quota limit, or timeout.
+    /// Recognizes a caller or locked-phone utterance using the snapshotted speech service within a
+    /// short timeout, falling back immediately to the on-device model on a locked Vault, missing
+    /// key, network failure, refusal, quota limit, or timeout.
     pub(crate) async fn recognize_caller_pcm(
         self: &Arc<Self>,
         kernel: &tokio::runtime::Handle,
         owner: &str,
+        provider: DictationProvider,
         pcm: &[u8],
         local_languages: languages::RecognitionLanguages,
     ) -> Result<Transcription, DaemonError> {
-        let (provider, _) = self.resolved_service(owner, self.vault.as_ref());
         if provider != DictationProvider::Local {
-            match read_provider_key(owner, provider, self.vault.as_ref()) {
-                Ok(key) => {
-                    let remote_languages = self.recognition_languages(owner);
-                    let pcm_owned = pcm.to_vec();
-                    let service = Arc::clone(self);
-                    let remote_result = {
-                        let permit =
-                            self.transcribing
-                                .clone()
-                                .acquire_owned()
-                                .await
-                                .map_err(|_| {
-                                    refuse(
-                                        "calls_stt_failed",
-                                        "Speech recognition is shutting down.",
-                                        true,
-                                    )
-                                })?;
-                        let languages = remote_languages.clone();
-                        kernel
-                            .spawn_blocking(move || {
-                                let _permit = permit;
-                                service
-                                    .services
-                                    .transcribe_caller(provider, &key, &pcm_owned, &languages)
-                            })
-                            .await
-                    };
-                    match remote_result {
-                        Ok(Ok(text)) => {
-                            return Ok(Transcription {
-                                text,
-                                language: remote_languages.label(),
-                            });
-                        }
-                        Ok(Err(error)) => {
-                            crate::logging::warn_with_fields(
-                                "dictation.caller",
-                                "remote caller speech failed; falling back to local model",
-                                serde_json::json!({
-                                    "provider": format!("{provider:?}").to_ascii_lowercase(),
-                                    "error_code": error_code_of(&error),
-                                }),
-                            );
-                        }
-                        Err(_) => {
-                            crate::logging::warn_with_fields(
-                                "dictation.caller",
-                                "remote caller speech task stopped; falling back to local model",
-                                serde_json::json!({
-                                    "provider": format!("{provider:?}").to_ascii_lowercase(),
-                                }),
-                            );
-                        }
-                    }
+            let remote_languages = self.recognition_languages(owner);
+            let pcm_owned = pcm.to_vec();
+            let owner_owned = owner.to_owned();
+            let service = Arc::clone(self);
+            let remote_result = {
+                let permit = self
+                    .transcribing
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| {
+                        refuse(
+                            "calls_stt_failed",
+                            "Speech recognition is shutting down.",
+                            true,
+                        )
+                    })?;
+                let languages = remote_languages.clone();
+                kernel
+                    .spawn_blocking(move || {
+                        let _permit = permit;
+                        let key =
+                            match read_provider_key(&owner_owned, provider, service.vault.as_ref())
+                            {
+                                Ok(key) => key,
+                                Err(error) => return Err((true, error)),
+                            };
+                        service
+                            .services
+                            .transcribe_caller(provider, &key, &pcm_owned, &languages)
+                            .map_err(|error| (false, error))
+                    })
+                    .await
+            };
+            match remote_result {
+                Ok(Ok(text)) => {
+                    return Ok(Transcription {
+                        text,
+                        language: remote_languages.label(),
+                    });
                 }
-                Err(error) => {
+                Ok(Err((true, error))) => {
                     crate::logging::info_with_fields(
                         "dictation.caller",
                         "remote caller speech key unavailable; falling back to local model",
                         serde_json::json!({
                             "provider": format!("{provider:?}").to_ascii_lowercase(),
                             "error_code": error_code_of(&error),
+                        }),
+                    );
+                }
+                Ok(Err((false, error))) => {
+                    crate::logging::warn_with_fields(
+                        "dictation.caller",
+                        "remote caller speech failed; falling back to local model",
+                        serde_json::json!({
+                            "provider": format!("{provider:?}").to_ascii_lowercase(),
+                            "error_code": error_code_of(&error),
+                        }),
+                    );
+                }
+                Err(_) => {
+                    crate::logging::warn_with_fields(
+                        "dictation.caller",
+                        "remote caller speech task stopped; falling back to local model",
+                        serde_json::json!({
+                            "provider": format!("{provider:?}").to_ascii_lowercase(),
                         }),
                     );
                 }
@@ -685,6 +695,11 @@ impl DictationService {
     /// Quality-first service resolution: when the owner has not explicitly pinned a service and
     /// dictation has not been cleared, an unlocked OpenAI key in Vault (dictation or shared Voice)
     /// promotes dictation to OpenAI (`gpt-transcribe`) with clean local fallback on transient failure.
+    #[cfg(test)]
+    pub(super) fn vault_lookup_count(&self) -> usize {
+        self.vault_lookups.load(Ordering::SeqCst)
+    }
+
     pub(crate) fn resolved_service(
         &self,
         owner: &str,
@@ -701,6 +716,8 @@ impl DictationService {
         if configured == Some(false) || explicit || selected != DictationProvider::Local {
             return (selected, false);
         }
+        #[cfg(test)]
+        self.vault_lookups.fetch_add(1, Ordering::SeqCst);
         if read_provider_key(owner, DictationProvider::Openai, vault).is_ok() {
             return (DictationProvider::Openai, true);
         }

@@ -24,6 +24,7 @@ use crate::dictation::{
     normalize_speech_pcm, parakeet_call_languages, spoken_text, DictationService,
 };
 use crate::error::DaemonError;
+use crate::local::DictationProvider;
 use crate::voice::catalog::VoiceSpec;
 use crate::voice::engine::TtsEngine;
 use crate::voice::spoken::{prepare_spoken_text, DEFAULT_MAX_SPOKEN_CHARS};
@@ -68,6 +69,7 @@ pub struct LocalCallTranscriber {
     kernel: tokio::runtime::Handle,
     service: Arc<DictationService>,
     owner: String,
+    provider: DictationProvider,
     languages: RecognitionLanguages,
 }
 
@@ -82,9 +84,11 @@ impl LocalCallTranscriber {
         } else {
             service.recognition_languages(owner)
         };
+        let provider = service.resolve_caller_provider(owner);
         Self {
             kernel: tokio::runtime::Handle::current(),
             owner: owner.to_owned(),
+            provider,
             languages,
             service,
         }
@@ -112,7 +116,7 @@ impl CallTranscriber for LocalCallTranscriber {
     }
 
     fn leaves_phone(&self) -> bool {
-        self.service.caller_uses_remote(&self.owner)
+        self.provider != DictationProvider::Local
     }
 
     fn transcribe_16khz_pcm<'a>(&'a self, pcm: &'a [u8]) -> CallFuture<'a, String> {
@@ -122,7 +126,13 @@ impl CallTranscriber for LocalCallTranscriber {
             }
             let heard = self
                 .service
-                .recognize_caller_pcm(&self.kernel, &self.owner, pcm, self.languages.clone())
+                .recognize_caller_pcm(
+                    &self.kernel,
+                    &self.owner,
+                    self.provider,
+                    pcm,
+                    self.languages.clone(),
+                )
                 .await?;
             Ok(heard.text)
         })
