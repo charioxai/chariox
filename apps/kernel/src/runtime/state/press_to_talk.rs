@@ -16,11 +16,21 @@ use tokio::sync::broadcast;
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 const FRESH_MS: u64 = 2_000;
 
+/// The agent is told in this turn only so spoken replies stay brief and handle ASR homophones.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+const SPOKEN_TURN: &str = "Spoken request from speech-to-text; watch for phonetic mishearings of names and languages \
+     (such as 'finish' for 'Finnish' or 'polish' for 'Polish') and keep each recipient's exact spelling from Contacts. \
+     Your answer is read aloud: reply in the language the person spoke, in one short plain sentence stating what you \
+     did, and do not read back or quote the body of an email or text you sent unless asked.";
+
 /// The agent is told in this turn only. Its steps are held by the machine; this is about the ways around them.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-const SPOKEN_WHILE_LOCKED: &str = "Spoken on the locked phone. Do not send, call, pay or delete for good through a \
-     browser, the computer, commands, connectors or scripts. Use the App or Chariox's own function; it waits for the \
-     unlock by itself. Your answer is read aloud: keep it short and plain.";
+const SPOKEN_WHILE_LOCKED: &str = "Spoken on the locked phone from speech-to-text; watch for phonetic mishearings of \
+     names and languages (such as 'finish' for 'Finnish' or 'polish' for 'Polish') and keep each recipient's exact \
+     spelling from Contacts. Do not send, call, pay or delete for good through a browser, the computer, commands, \
+     connectors or scripts. Use the App or Chariox's own function; it waits for the unlock by itself. Your answer is \
+     read aloud: reply in the language the person spoke, in one short plain sentence, and do not read back or quote a \
+     message body unless asked.";
 
 /// As much of an answer as the lock screen shows and one breath of listening takes in.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -449,7 +459,7 @@ impl KernelRuntimeState {
             words,
             crate::session::PromptStatus::Queued,
         )
-        .with_hidden_system_context(if guarded { SPOKEN_WHILE_LOCKED } else { "" });
+        .with_hidden_system_context(spoken_turn_hidden_context(guarded));
         self.submit_app_agent_prompt(session_id, prompt).await
     }
 
@@ -625,5 +635,47 @@ impl KernelRuntimeState {
     #[cfg(not(all(target_os = "linux", not(chariox_device_unsupported))))]
     pub(super) async fn run_press_to_talk(&self) {
         self.keep_speech_loaded();
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+fn spoken_turn_hidden_context(guarded: bool) -> &'static str {
+    if guarded {
+        SPOKEN_WHILE_LOCKED
+    } else {
+        SPOKEN_TURN
+    }
+}
+
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
+mod tests {
+    use super::spoken_turn_hidden_context;
+
+    #[test]
+    fn finnish_spoken_turn_hidden_context_guides_unlocked_and_locked_replies() {
+        let unlocked = spoken_turn_hidden_context(false);
+        assert!(
+            !unlocked.is_empty(),
+            "unlocked double-press turns must carry spoken-reply guidance"
+        );
+        assert!(
+            unlocked.contains("one short plain sentence"),
+            "unlocked spoken turn must ask for one short plain sentence: {unlocked}"
+        );
+        assert!(
+            unlocked.contains("do not read back") || unlocked.contains("Do not read back"),
+            "unlocked spoken turn must avoid reading back foreign message bodies unasked: {unlocked}"
+        );
+        assert!(
+            unlocked.contains("phonetic mishearings")
+                && unlocked.contains("exact spelling from Contacts"),
+            "unlocked spoken turn must guard against ASR language/name mishearings: {unlocked}"
+        );
+
+        let locked = spoken_turn_hidden_context(true);
+        assert!(locked.contains("locked phone"));
+        assert!(locked.contains("one short plain sentence"));
+        assert!(locked.contains("do not read back") || locked.contains("Do not read back"));
+        assert!(locked.contains("phonetic mishearings"));
     }
 }
