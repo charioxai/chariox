@@ -103,7 +103,7 @@ export function createReaderView({
   let lastRenderKey = '';
   const expandedMessageIds = new Set();
   const expandedRecipientIds = new Set();
-  // The links of each email frame on show, by the number its link reporter names. Nothing else is taken from a frame.
+  // The links of each email frame on show, by the number its link reporter names; frames may also report their content height.
   const MAX_READER_FRAME_HEIGHT = 500_000;
   const frameLinks = new WeakMap();
   window.addEventListener('message', ({ source, data }) => {
