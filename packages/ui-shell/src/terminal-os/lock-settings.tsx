@@ -17,9 +17,9 @@ import { useDeviceLock, useDeviceLockHost } from "./data/use-device-lock.js"
 const lockSettingsStyles = `
 .terminal-os .device-lock-settings-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-gap) 0; border-bottom: var(--rule); }
 .terminal-os .device-lock-settings-copy { display: grid; gap: calc(var(--px) * 2); min-width: 0; flex: 1; }
-.terminal-os .device-lock-settings-meta { color: var(--muted); font-size: var(--ui-text-sm, 0.88em); white-space: normal; overflow-wrap: anywhere; }
-.terminal-os .device-lock-settings-status { color: var(--ink); font-size: var(--ui-text-sm, 0.88em); white-space: normal; overflow-wrap: anywhere; }
-.terminal-os .device-lock-settings-status[data-error="true"] { color: var(--danger); }
+.terminal-os .device-lock-settings-meta { color: var(--muted); white-space: normal; overflow-wrap: anywhere; }
+.terminal-os .device-lock-settings-meta.device-lock-settings-status { color: var(--ink); }
+.terminal-os .device-lock-settings-meta.device-lock-settings-status[data-error="true"] { color: var(--danger); }
 .terminal-os .device-lock-settings-actions { display: flex; flex-wrap: wrap; gap: var(--density-gap); }
 .terminal-os .vault-unlock-form > .device-lock-sheet-notice { min-height: calc(var(--ui-text) * 3); margin: 0; color: var(--danger); }
 `
@@ -324,7 +324,7 @@ export const LockSettingsPage = memo(function LockSettingsPage({
               </span>
               {heyPhoneStatus ? (
                 <span
-                  className="device-lock-settings-status"
+                  className="device-lock-settings-meta device-lock-settings-status"
                   role="status"
                   data-lock-hey-phone-status
                   data-error={heyPhoneFailed ? "true" : undefined}
