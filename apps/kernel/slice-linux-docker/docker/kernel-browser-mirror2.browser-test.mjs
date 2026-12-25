@@ -7959,3 +7959,35 @@ test("Row 1835: after a load that comes to nothing the page that stays stands wh
   assert.ok((await to(700)).ms < 1500); assert.ok(await stands(700));
   assert.equal(host.busyInputs.parked("adapter"), 0); assert.equal((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "a" }))).outcome, "taken"); assert.equal(await evaluate("document.querySelector('#f').value"), "a");
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 3000 } }));
+
+test("initial mirror reset waits for render-blocking stylesheet before first paint instead of shipping unstyled FOUC", () => mirrored(
+  `<title>Start</title><a id="go" href="/styled">go</a>`,
+  async ({ next, evaluate }) => {
+    const startPkt = await next(0, true);
+    const navStarted = performance.now();
+    await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)");
+    let first = null;
+    while (performance.now() - navStarted < 10_000) {
+      const pkt = await next(2500);
+      if (pkt.reset && !pkt.fallback && pkt.document_id !== startPkt.document_id) {
+        first = pkt;
+        break;
+      }
+    }
+    const elapsedMs = performance.now() - navStarted;
+    assert.ok(first, "must receive non-fallback reset packet for /styled");
+    assert.ok(elapsedMs < 3000, `must not wait for non-matching print.css (took ${Math.round(elapsedMs)} ms)`);
+    assert.equal(first.snapshot_viewport_complete, true, "first packet must arrive viewport-complete after render-blocking main.css loads");
+    const serialized = JSON.stringify(first.nodes) + JSON.stringify(first.ops ?? []) + JSON.stringify(first.sheets ?? {});
+    assert.ok(/height:\s*40px/.test(serialized), "first reset packet must already include delayed render-blocking main.css rules (no unstyled FOUC)");
+  },
+  {
+    "/styled": {
+      type: "text/html",
+      body: `<!doctype html><head><title>Styled</title></head><body><h1>Title</h1><link rel="stylesheet" href="/main.css"><link rel="stylesheet" media="print" href="/print.css">${Array.from({ length: 40 }, (_, i) => `<div class="card"><h2>Card ${i}</h2><p>Item ${i}</p></div>`).join("")}</body>`,
+    },
+    "/main.css": { type: "text/css", body: "body{margin:0}.card{display:inline-block;width:100px;height:40px;overflow:hidden}", delay_ms: 900 },
+    "/print.css": { type: "text/css", body: "body{color:#000}", delay_ms: 4000 },
+  },
+  { viewport_first: true }
+));
