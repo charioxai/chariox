@@ -6031,8 +6031,8 @@ test("row 663: direct address-bar navigate on a crash-quarantined tab trims abou
   assert.equal(afterBack.tabs.find(t => t.tab_id === tabId)?.url, "https://example.test/prev", "Back after direct navigate from quarantine skips about:blank");
 }));
 
-test('V3: default SHOWN_IDLE_MS lingers for 120s before freezing an unwatched shown tab', () => {
-  assert.equal(SHOWN_IDLE_MS, 120_000);
+test('Row 2285 v6: default SHOWN_IDLE_MS freezes an unwatched shown tab after 5s instead of 120s', () => {
+  assert.equal(SHOWN_IDLE_MS, 5_000);
 });
 
 test("Row 502: mute updates tab muted state through tabGroups and refuses invalid or unavailable mute", () => using(async ({ host }) => {
@@ -6588,7 +6588,7 @@ test("row 1348: display_subscribe and ensureWatchedWindow convert transient tabG
 }));
 
 test("unwatched hidden video tab pauses its media and freezes after grace, and plays that media again for the next viewer only", t => using(async ({ host, sent, connection }) => {
-  assert.equal(UNWATCHED_MEDIA_PAUSE_MS, 5_000);
+  assert.equal(UNWATCHED_MEDIA_PAUSE_MS, 250);
   const opened = await host.request({ op: "open", url: "https://video.example/watch" });
   const tabId = opened.tab_id;
   const targetId = host.tabs.get(tabId).target_id;
@@ -6741,7 +6741,7 @@ test("Computer desktop viewer protects visible browser video and delayed autopla
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 40 }));
 
 test("Row 1484: non-active unwatched background tabs freeze after backgroundFreezeMs even without playing media or while another tab is watched, and wake cleanly on focus", () => using(async ({ host, sent, connection }) => {
-  assert.equal(BACKGROUND_FREEZE_MS, 30_000);
+  assert.equal(BACKGROUND_FREEZE_MS, 5_000);
   const bg = await host.request({ op: "open", url: "https://bg.example/feed" });
   const fg = await host.request({ op: "open", url: "https://fg.example/active" });
   const bgTarget = host.tabs.get(bg.tab_id).target_id;
@@ -7418,7 +7418,6 @@ test("Row 2372 v4: mirror_hide arriving before show_tab releases a stale viewer 
   const vid = await host.request({ op: "open", url: "https://video.example/r60" });
   const form = await host.request({ op: "open", url: "https://example.test/form" });
   const vidEntry = host.tabs.get(vid.tab_id);
-  const formEntry = host.tabs.get(form.tab_id);
 
   // Simulate earlier background prewarm of vid (puts vid in backgroundHolds with fresh usedAt),
   // followed by bringing vid to foreground (assertBackground releases lease but leaves entry in backgroundHolds).
@@ -7437,8 +7436,9 @@ test("Row 2372 v4: mirror_hide arriving before show_tab releases a stale viewer 
   const origSend = connection.send.bind(connection);
   connection.send = async (method, params = {}, sessionId, options) => {
     if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      if (sessionId !== `session-${vidEntry.target_id}`) return { result: { value: { paused: 0, pausedAudible: 0, audioPlaying: 0, liveStreamPlaying: 0 } } };
       pausedCalls += 1;
-      return { result: { value: { paused: 1, pausedAudible: 0, audioPlaying: 0 } } };
+      return { result: { value: { paused: 1, pausedAudible: 0, audioPlaying: 0, liveStreamPlaying: 0 } } };
     }
     if (method === "Page.setWebLifecycleState" && params.state === "frozen") {
       frozenSessions.push(sessionId);
@@ -8273,3 +8273,149 @@ test("lazy-restore v5: waitForCommit awaits deferred.navigated commit and pendin
   assert.ok(elapsed < 1000, `post-commit pending joiner must not stall 5 s (took ${elapsed} ms)`);
   assert.equal(joinSnapBinding?.document_id, `${joinBlankDoc}-committed`, "pending joiner observes committed document_id");
 }));
+
+test("Row 2285 v6: hiding active tab stops capture immediately, freezes non-video tab via event-driven timer, and wakes on mirror shown", () => using(async ({ host, sent, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://example.test/front" });
+  const tabId = opened.tab_id;
+  const targetId = host.tabs.get(tabId).target_id;
+  host.activeTarget = targetId;
+
+  let compositorClosed = 0;
+  let regionScreencastClosed = 0;
+  host.compositors.set(tabId, { document: opened.tabs[0].document_id, policy: host.protection, ready: Promise.resolve(), source: { close: async () => { compositorClosed++; } } });
+  host.regionScreencasts = new Map([[tabId, { source: { close: async () => { regionScreencastClosed++; } } }]]);
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      return { result: { type: "object", value: { paused: 0, pausedAudible: 0, audioPlaying: 0, liveStreamPlaying: 0 } } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // Mark stream hidden (as mirror_next flush:true does on Home/lock).
+  host.mirror.streams.set("m-front", { id: "m-front", tab_id: tabId, hiddenAt: 1 });
+  host.onMirrorStreamHidden(tabId);
+  await new Promise(resolve => setTimeout(resolve, 10));
+
+  assert.equal(compositorClosed, 1, "hiding active tab stops compositor screencast immediately");
+  assert.equal(regionScreencastClosed, 1, "hiding active tab stops region screencast immediately");
+  assert.ok(host.tabUnwatchedAt.has(tabId), "onMirrorStreamHidden stamps activeTarget as unwatched");
+
+  // Event-driven timer freezes the unwatched active tab around shownIdleMs without needing the 5s poll.
+  await new Promise(resolve => setTimeout(resolve, 140));
+  assert.ok(host.frozenTargets.has(targetId), "unwatched active tab freezes promptly via event-driven timer");
+
+  // Returning to the kept-warm mirror stream wakes the tab immediately.
+  host.mirror.streams.set("m-front", { id: "m-front", tab_id: tabId, hiddenAt: undefined });
+  host.onMirrorStreamShown(tabId);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(host.frozenTargets.has(targetId), false, "onMirrorStreamShown wakes frozen active tab");
+  const states = sent.filter(c => c.method === "Page.setWebLifecycleState").map(c => c.params.state);
+  assert.deepEqual(states, ["frozen", "active"]);
+}, { shownIdleMs: 60, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 60 }));
+
+test("Row 2285 v6: hidden video pauses in cross-origin OOPIF child sessions and is not misclassified as background audio", () => using(async ({ host, sent, connection }) => {
+  const opened = await host.request({ op: "open", url: "https://host.example/article" });
+  const tabId = opened.tab_id;
+  const targetId = host.tabs.get(tabId).target_id;
+  const tab = host.tabs.get(tabId);
+  tab.audible = true;
+  host.activeTarget = targetId;
+
+  const childSession = "oopif-youtube-session-1";
+  host.browser.frameSessions = {
+    sessionsForTarget: tid => (tid === targetId ? [childSession] : []),
+  };
+
+  let childPaused = false;
+  let childResumed = false;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      if (sessionId === childSession) {
+        childPaused = true;
+        return { result: { type: "object", objectId: "oopif-video-obj" } };
+      }
+      // Top frame sees SecurityError on cross-origin iframe -> 0 paused, 0 audio.
+      return { result: { type: "object", value: { paused: 0, pausedAudible: 0, audioPlaying: 0, liveStreamPlaying: 0 } } };
+    }
+    if (method === "Runtime.getProperties" && params.objectId === "oopif-video-obj") {
+      return {
+        result: [
+          { name: "pausedCount", value: { value: 1 } },
+          { name: "pausedAudible", value: { value: 1 } },
+          { name: "audioPlaying", value: { value: 0 } },
+          { name: "liveStreamPlaying", value: { value: 0 } },
+        ],
+      };
+    }
+    if (method === "Runtime.callFunctionOn" && params.objectId === "oopif-video-obj" && sessionId === childSession) {
+      childResumed = true;
+      return { result: { type: "undefined" } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  host.onMirrorStreamHidden(tabId);
+  await new Promise(resolve => setTimeout(resolve, 90));
+
+  assert.equal(childPaused, true, "cross-origin OOPIF <video> is paused promptly");
+  assert.equal(host.audioPlayingTargets.has(targetId), false, "audible OOPIF <video> must not be misclassified as background audio");
+  assert.equal(host.frozenTargets.has(targetId), true, "tab with paused OOPIF <video> freezes immediately");
+  assert.equal(tab.audible, false, "audible badge clears after pausing audible OOPIF <video>");
+
+  await host.wakeForViewer(targetId);
+  assert.equal(childResumed, true, "returning viewer resumes the paused OOPIF <video>");
+}, { shownIdleMs: 5_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 5_000 }));
+
+test("Row 2285 v6: pegged 100%-CPU non-audible renderer freezes directly without waiting on JS, while downloads, uploads, and live MediaStream calls stay protected", () => using(async ({ host, sent, connection }) => {
+  const peg = await host.request({ op: "open", url: "https://pegged.example/spin" });
+  const dl = await host.request({ op: "open", url: "https://files.example/dl" });
+  const ul = await host.request({ op: "open", url: "https://files.example/ul" });
+  const call = await host.request({ op: "open", url: "https://meet.example/room" });
+
+  const pegTarget = host.tabs.get(peg.tab_id).target_id;
+  const dlTarget = host.tabs.get(dl.tab_id).target_id;
+  const ulTarget = host.tabs.get(ul.tab_id).target_id;
+  const callTarget = host.tabs.get(call.tab_id).target_id;
+  host.activeTarget = pegTarget;
+
+  // Active download on dl, active browser upload on ul.
+  host.downloads.records.set("dl-1", { download_id: "dl-1", tab_id: dl.tab_id, session: "browser-viewer", state: "in_progress" });
+  host.browser.hasActiveUpload = tid => tid === ulTarget;
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      if (sessionId === `session-${pegTarget}`) {
+        throw Object.assign(new Error("CDP timed out: Runtime.evaluate"), { code: "browser_cdp_timeout" });
+      }
+      if (sessionId === `session-${callTarget}`) {
+        return { result: { type: "object", value: { paused: 0, pausedAudible: 0, audioPlaying: 0, liveStreamPlaying: 1 } } };
+      }
+      return { result: { type: "object", value: { paused: 0, pausedAudible: 0, audioPlaying: 0, liveStreamPlaying: 0 } } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  for (const id of [peg.tab_id, dl.tab_id, ul.tab_id, call.tab_id]) {
+    host.tabUnwatchedAt.set(id, Date.now() - 10_000);
+  }
+  host.usedAt = Date.now() - 10_000;
+  await host.freezeIdleShown();
+
+  assert.equal(host.frozenTargets.has(pegTarget), true, "100%-pegged non-audible renderer freezes directly without JS answer");
+  assert.equal(host.frozenTargets.has(dlTarget), false, "tab with active download must not freeze");
+  assert.equal(host.frozenTargets.has(ulTarget), false, "tab with active upload must not freeze");
+  assert.equal(host.frozenTargets.has(callTarget), false, "tab with live MediaStream call must not freeze");
+  assert.equal(host.audioPlayingTargets.has(callTarget), true, "live MediaStream call is protected as background media");
+
+  // Once download & upload finish, both tabs get a post-transfer grace and then freeze cleanly.
+  host.downloads.records.get("dl-1").state = "done";
+  host.browser.hasActiveUpload = () => false;
+  await new Promise(resolve => setTimeout(resolve, 45));
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(dlTarget), true, "tab freezes once download completes");
+  assert.equal(host.frozenTargets.has(ulTarget), true, "tab freezes once upload completes");
+}, { shownIdleMs: 30, unwatchedMediaPauseMs: 15, backgroundFreezeMs: 30 }));
