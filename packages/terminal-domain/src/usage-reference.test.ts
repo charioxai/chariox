@@ -780,3 +780,55 @@ test("row 1095: accountUsageFreshness and accountUsageReadingView compute readin
   }, { remembered: true })
   assert.equal(isAccountUsageStale(rememberedCredit ?? undefined, t0 + 1_000), true)
 })
+
+test("row 2368: usage read withheld by device_locked does not retry while locked and refreshes once on unlock", async () => {
+  const timers = manualTimers()
+  let locked = true
+  const { links, openViewLink } = linkFactory(() => {
+    if (locked) return Object.assign(new Error("This device is locked."), { code: "device_locked", kernelRefused: true })
+    return accountsReply()
+  })
+  const usage = providerUsageForNavigator(
+    { kernels: kernelsOf(readyKernel("k", "Phone")), agents: createStore<AgentsState>({}), directoryPhase, accountIdentities, openViewLink },
+    { storage: memoryStorage(), principal: "u" },
+    { retryDelaysMs: [1_000, 2_000], schedule: timers.schedule },
+  )
+  usage.start()
+  try {
+    await settle()
+    assert.equal(links.length, 1)
+    assert.equal(links[0]!.requests.length, 1)
+    assert.equal(usage.state.get().error, null, "device_locked does not surface a usage error")
+    for (let i = 0; i < 5; i++) { timers.fire(); await settle() }
+    assert.equal(links.length, 1, "openUsage does not tear down and reopen view links while locked")
+    assert.equal(links[0]!.requests.length, 1, "no GetProviderUsageSnapshot retries while locked")
+    locked = false
+    links[0]!.emit({ event: "transport_resumed", session_id: "__kernel_resources__", resumed_from_event_id: null, source: "device_unlocked" } as never)
+    await settle()
+    assert.equal(links[0]!.requests.length, 2, "device_unlocked triggers one fresh usage read")
+    assert.equal(usage.state.get().providers.length, 1)
+  } finally { usage.close() }
+})
+
+test("row 2368: unlock overtaking an in-flight device_locked usage read immediately refreshes once the refusal settles", async () => {
+  let rejectInFlight!: (error: Error) => void
+  let calls = 0
+  const link = new FakeLink(kernelId("k"))
+  link.setStatus({ state: "ready", protocol: 1041 })
+  link.answer = () => {
+    calls++
+    if (calls === 1) return new Promise((_, reject) => { rejectInFlight = reject })
+    return accountsReply()
+  }
+  const usage = providerUsageReference(link)
+  try {
+    await settle()
+    assert.equal(calls, 1)
+    link.emit({ event: "transport_resumed", session_id: "__kernel_resources__", resumed_from_event_id: null, source: "device_unlocked" } as never)
+    rejectInFlight(Object.assign(new Error("This device is locked."), { code: "device_locked", kernelRefused: true }))
+    await settle()
+    assert.equal(calls, 2, "unlock while in-flight triggers a fresh usage read after the stale refusal")
+    assert.equal(usage.state.get().snapshot?.length, 1)
+    assert.equal(usage.state.get().error, null)
+  } finally { usage.close() }
+})

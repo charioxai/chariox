@@ -521,3 +521,76 @@ test("a scope refused as provider_profile_unavailable recovers after an account 
   assert.equal(scopedRequests.length, 2, "explicit warm after reconnect retries the now-registered account")
   assert.ok(current.accountCatalogs?.[JSON.stringify(["opencode", "added-later"])], "scoped catalog loads once the account is present")
 })
+
+test("row 2368: launch reads withheld by device_locked do not schedule retries while locked and resume on unlock", async () => {
+  let locked = true
+  const sent: Record<string, unknown>[] = []
+  const link = {
+    status: () => ({ state: "ready", protocol: 1041 }),
+    send: async (request: Record<string, unknown>) => {
+      sent.push(request)
+      if (locked) throw Object.assign(new Error("This device is locked."), { code: "device_locked", kernelRefused: true })
+      if ("ListWorkspaceWorktrees" in request) return { WorkspaceWorktreesListed: { workspace_empty: false, workspace_id: "workspace", worktrees: [{ path: "/main" }] } }
+      if ("GetUserConfig" in request) return { UserConfig: { config: {} } }
+      return catalogSnapshotReply("a")
+    },
+  } as unknown as KernelLink
+  let now = 0
+  const timers: { at: number; run: () => void }[] = []
+  const schedule = (run: () => void, delayMs: number) => {
+    const timer = { at: now + delayMs, run }
+    timers.push(timer)
+    return () => { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1) }
+  }
+  let current: KernelLaunch = { target: { workspace_id: "workspace", directory: "/main" }, defaults: null, catalog: null, projects: null, worktrees: null }
+  const reader = startLaunchReader({ link, now: () => now, schedule, random: () => 0, freshMs: 30_000, current: () => current, update: patch => { current = { ...current, ...patch } }, live: () => true })
+  reader.warm({ provider: "codex", account: "work" }, "workspace")
+  await settle()
+  const initialCount = sent.length
+  assert.ok(initialCount > 0)
+  assert.equal(timers.length, 0, "device_locked must not arm backoff retry timers")
+  assert.equal(current.accountCatalogProblems, undefined, "device_locked does not record an account catalog problem")
+  assert.equal(current.workspaceWorktreeProblems, undefined, "device_locked does not record a worktree problem")
+  locked = false
+  reader.hear({ event: "transport_resumed", session_id: "__kernel_resources__", resumed_from_event_id: null, source: "device_unlocked" } as never)
+  reader.warm({ provider: "codex", account: "work" }, "workspace")
+  await settle()
+  assert.ok(sent.length > initialCount, "unlock resumes launch reads")
+  assert.ok(current.catalog !== null && current.worktrees !== null)
+})
+
+test("row 2368: unlock overtaking in-flight defaults/catalog device_locked refusals re-reads them once refusals settle", async () => {
+  let locked = true
+  const pendingRejects: Array<(error: Error) => void> = []
+  let catalogReads = 0, defaultsReads = 0
+  const link = {
+    status: () => ({ state: "ready", protocol: 1041 }),
+    send: async (request: Record<string, unknown>) => {
+      if ("GetUserConfig" in request) {
+        defaultsReads++
+        if (locked) return new Promise((_, reject) => { pendingRejects.push(reject) })
+        return { UserConfig: { config: {} } }
+      }
+      if ("GetClientCatalogSnapshot" in request) {
+        catalogReads++
+        if (locked) return new Promise((_, reject) => { pendingRejects.push(reject) })
+        return catalogSnapshotReply("u1")
+      }
+      return {}
+    },
+  } as unknown as KernelLink
+  let current: KernelLaunch = { target: null, defaults: null, catalog: null, projects: null, worktrees: null }
+  const reader = startLaunchReader({ link, now: () => 0, schedule: () => () => {}, random: () => 0, freshMs: 30_000, current: () => current, update: patch => { current = { ...current, ...patch } }, live: () => true })
+  reader.warm()
+  await settle()
+  assert.equal(defaultsReads, 1)
+  assert.equal(catalogReads, 1)
+  // Unlock arrives while both reads are still in flight.
+  locked = false
+  reader.hear({ event: "transport_resumed", session_id: "__kernel_resources__", resumed_from_event_id: null, source: "device_unlocked" } as never)
+  for (const reject of pendingRejects) reject(Object.assign(new Error("This device is locked."), { code: "device_locked", kernelRefused: true }))
+  await settle()
+  assert.equal(defaultsReads, 2, "in-flight defaults re-reads after unlock overtakes device_locked")
+  assert.equal(catalogReads, 2, "in-flight catalog re-reads after unlock overtakes device_locked")
+  assert.ok(current.catalog !== null)
+})

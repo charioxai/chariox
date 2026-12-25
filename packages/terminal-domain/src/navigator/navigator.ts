@@ -25,7 +25,7 @@ import { startRoomSession, type RoomListing, type RoomSession, type RoomViewSnap
 import type { Collaboration, KernelDirectory, PendingKernelRemoval } from "../control-plane/control-plane.js"
 import { readCompletePublicSnapshot, type InventorySessionSource, type ProjectSource, type PublicSnapshot } from "../inventory/public-snapshot.js"
 import { applyConfirmedChange, applyRowsChanged, readRowsChanged, type RowsChange } from "../inventory/rows-delta.js"
-import { announcesMissedEvents, KernelRefusal, refusedByKernel, type KernelRequest, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus, type KernelSendOptions } from "../platform/kernel-link.js"
+import { announcesMissedEvents, deviceLockedIn, KernelRefusal, refusedByKernel, withheldByDeviceLock, type KernelRequest, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus, type KernelSendOptions } from "../platform/kernel-link.js"
 import { pageVisibility, shareKernelLinks, type LinkLiveness, type LinkVisibility } from "../platform/shared-kernel-links.js"
 import { kernelLinkRetryDelaysMs, withRetryJitter } from "@chariox/kernel-transport/retry-delays"
 import { acknowledgeAgentOutputSeenRequest } from "@chariox/kernel-transport/agent-output"
@@ -213,6 +213,7 @@ interface KernelConnection {
   /** The Room-list subscription was accepted; false while it is being asked for or retried. */
   watching: boolean
   watchPending: boolean
+  watchAgain: boolean
   watchFailures: number
   /** Why Room changes are not announced; kept visible next to every snapshot until the subscription works. */
   watchProblem: string | null
@@ -782,6 +783,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   const watchRooms = (kernelId: KernelId, connection: KernelConnection) => {
     if (connection.watching || connection.watchPending) return
     connection.watchPending = true
+    connection.watchAgain = false
     const live = () => !closed && connections.get(kernelId) === connection
     connection.link.watchRoomList().then(() => {
       connection.watchPending = false
@@ -794,6 +796,12 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       if (recovered) void connection.inventory.read()
     }, error => {
       if (!live()) return
+      // The kernel withholds Room-list watching while this device's screen is locked; unlock announces missed events and resumes it.
+      if (withheldByDeviceLock(error)) {
+        connection.watchPending = false
+        if (connection.watchAgain && connection.link.status().state === "ready") watchRooms(kernelId, connection)
+        return
+      }
       // Keep the remembered list while a restart races subscription setup.
       if (connection.link.status().state === "ready" && !isKernelAwayMessage(errorReason(error))) {
         connection.watchProblem = `Room changes are not announced: ${errorReason(error)}`
@@ -841,8 +849,15 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       }
       return
     }
+    const locked = deviceLockedIn(event)
+    if (locked !== null) connection.inventory.setLocked(locked)
     if (event.event === "client_catalog_changed" || event.event === "room_list_changed") { connection.inventory.revalidate("changed"); return }
     if (announcesMissedEvents(event)) {
+      connection.inventory.setLocked(false)
+      if (!connection.watching && connection.link.status().state === "ready") {
+        if (connection.watchPending) connection.watchAgain = true
+        else watchRooms(kernelId, connection)
+      }
       for (const listener of [...missedEventListeners.get(kernelId) ?? []]) listener(event)
       connection.staleSnapshot = connection.staleSnapshot ?? connection.snapshot
       connection.snapshot = null
@@ -925,7 +940,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     })
     const initialSnapshot = cached && inventory.state().phase === "fresh" ? cached.snapshot : null
     const provisionalBase = initialSnapshot ?? cached?.snapshot ?? displayedSnapshots.get(kernelId) ?? null
-    connection = { link, stop: () => {}, watching: false, watchPending: false, watchFailures: 0, watchProblem: null, cancelWatchRetry: null, inventory, snapshot: initialSnapshot, staleSnapshot: provisionalBase, pendingRowChanges: [], readInvalidated: false, launch: reader, machines: machinesReader, readSentAt: null }
+    connection = { link, stop: () => {}, watching: false, watchPending: false, watchAgain: false, watchFailures: 0, watchProblem: null, cancelWatchRetry: null, inventory, snapshot: initialSnapshot, staleSnapshot: provisionalBase, pendingRowChanges: [], readInvalidated: false, launch: reader, machines: machinesReader, readSentAt: null }
     const stopStatus = link.onStatus(() => onLinkStatus(kernelId, connection))
     const stopEvents = link.onEvent(event => {
       if (event.event === "room_list_rows_changed" && !connection.inventory.reading() && restatesLists(kernelId, event as RowsChanged)) return
