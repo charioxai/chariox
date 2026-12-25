@@ -531,13 +531,19 @@ class ScreenController:
     def in_call(self):
         return self.ringing_in or self.call_active
 
+    @property
+    def _call_drawn(self):
+        return bool(self.page_call or self.ring_drawn)
+
     def _waits_for_page(self):
-        """Whether what lies under the cover may still be the unlocked screen."""
+        """Whether what lies under the cover may still be the unlocked screen, or a page that has not drawn the call."""
+        if not self.locked and self.cover_neutral:
+            return self.in_call and not self._call_drawn
         if not self.locked:
             return self._lock_pending and not self.ringing_in
         if not self.page_reports:
             return not self._lock_paint_confirmed and not self.ringing_in
-        if self.page_call or self.ring_drawn:
+        if self._call_drawn:
             return False
         if self._neutral_call_after is not None:
             # Answered on the neutral picture: that one can end it, the page has not even noticed the call.
@@ -632,20 +638,21 @@ class ScreenController:
         if self.locked and self.page_reports and not self.page_lit:
             self._cover_release_deadline = now + NEUTRAL_AFTER_SECS
             self._schedule_cover_release(NEUTRAL_AFTER_SECS)
+        self._expect_call_screen(now)
 
     def _expect_call_screen(self, now):
-        """A call rings on a lit lock screen: the page gets as long to draw it as under a cover, whatever ran before."""
-        if not (self.ringing_in and self.call_waits and self.locked and self.page_reports) or self.cover_visible:
+        """A call rings on a lit page, locked or not: the page gets as long to draw it as under a cover, whatever ran before."""
+        if not (self.ringing_in and self.call_waits and self.page_reports) or self.cover_visible:
             return
-        if self._waits_for_page():
+        if not self._call_drawn:
             self._cover_release_deadline = now + NEUTRAL_AFTER_SECS
             self._schedule_cover_release(NEUTRAL_AFTER_SECS)
 
     def _cover_silent_page(self, now):
         """The page has had its time on the glass: it is still black, or a call waits that it has not drawn."""
-        if not self.locked or self.screen_off or not self.page_reports or self.page_call or self.ring_drawn:
+        if self.screen_off or not self.page_reports or self._call_drawn:
             return None
-        if self.page_lit and not (self.ringing_in and self.call_waits):
+        if not (self.ringing_in and self.call_waits) and (self.page_lit or not self.locked):
             return None
         self.cover_visible = True
         self.cover_committed = False
@@ -790,6 +797,9 @@ class ScreenController:
         if self.page_call:
             self._end_talk()
         if not self.locked:
+            if self.cover_neutral and not self._waits_for_page():
+                self._release_when_drawn(now)
+                return "drawn"
             return None
         if self.page_lock and not self._page_lock_is_old:
             self._lock_paint_confirmed = True
@@ -840,7 +850,7 @@ class ScreenController:
             return None
         self.ring_drawn = call
         self._note_ring_screen()
-        if not self.locked or not self.cover_visible or self.screen_off:
+        if not (self.locked or self.cover_neutral) or not self.cover_visible or self.screen_off:
             return None
         if call:
             self._release_when_drawn(now)
@@ -906,7 +916,7 @@ class ScreenController:
             if self.screen_off:
                 self._wake(now, absorb_touch=False)
             elif self.cover_visible:
-                self._hide_cover_now()
+                self._uncover(now)
         elif not self.pin_configured:
             self._lock_pending = False
 
@@ -1052,8 +1062,8 @@ class ScreenController:
                 return "drawn"
             return "hold_awake"
         if self.cover_neutral:
-            if self.locked and self.page_reports and not self._waits_for_page():
-                # The lit lock screen lies under the call: no clock of our own in between.
+            if not self.locked or (self.page_reports and not self._waits_for_page()):
+                # The lit lock screen or the open phone lies under the call: no clock of our own in between.
                 self._uncover(now)
                 return "hide_cover"
             self._show_neutral(False)

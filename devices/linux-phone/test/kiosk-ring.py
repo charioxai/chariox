@@ -326,8 +326,8 @@ def a_call_before_the_phone_was_ever_dark(phone, guard, presses):
     kernel_says({"calls": []})
 
 
-def a_call_on_a_lit_lock_screen(phone, guard, presses):
-    """The lock screen is on the glass and the page hangs then: a call gets its buttons all the same, and a page that answers is never covered."""
+def a_call_on_a_lit_page(phone, guard, presses, resting, before):
+    """The page is on the glass, locked or open, and hangs then: a call gets its buttons all the same, and a page that answers is never covered."""
     tell = lambda state, told: (phone.change(CALL, "State", state), kernel_says({"calls": told}))
     seen.update(kernel_tells=True)
     kernel_says({"calls": []})
@@ -336,26 +336,29 @@ def a_call_on_a_lit_lock_screen(phone, guard, presses):
         time.sleep(silent_for)
         page("ring")
         shows = colours(2.5)
-        check(f"a page that {what} goes from its lock screen to its call: {shows}", goes(shows, LOCK_SCREEN, RINGING_SCREEN))
-        page("lock")
-        wait_for("the lock screen is back", lambda: glass().getpixel((200, 200)) == LOCK_SCREEN)
+        check(f"a page that {what} goes from its {resting} screen to its call: {shows}", goes(shows, before, RINGING_SCREEN))
+        page(resting)
+        wait_for(f"the {resting} screen is back", lambda: glass().getpixel((200, 200)) == before)
         tell(ENDED, [])
     time.sleep(0.5)
     tell(RINGING, [{**KNOWN_CALL, "card": None}])
     shows = colours(2)
-    check(f"a call that waits for nobody covers nothing: {shows}", shows == [LOCK_SCREEN])
+    check(f"a call that waits for nobody covers nothing: {shows}", shows == [before])
     tell(ENDED, [])
     time.sleep(0.5)
     for action in ("answer", "decline"):
         tell(RINGING, [KNOWN_CALL])
         shows = colours(2)
-        check(f"a page that hangs: the lock screen, then the own picture: {shows}", shows == [LOCK_SCREEN, OWN_PICTURE])
+        check(f"a page that hangs: the {resting} screen, then the own picture: {shows}", shows == [before, OWN_PICTURE])
         if action == "answer":
             guard.send_signal(signal.SIGUSR2)
             check("its Answer reaches the kernel", json.loads(presses.recv(1000)) == {"answer": "c1"})
+            tell(ACTIVE, [{**KNOWN_CALL, "card": None, "answered_at_ms": round(time.time() * 1000)}])
+            shows = colours(1.5)
+            check(f"the answered call stays on it: {shows}", shows == [OWN_PICTURE])
         tell(ENDED, [])
         shows = colours(1.5)
-        check(f"then the lock screen again: {shows}", goes(shows, OWN_PICTURE, LOCK_SCREEN))
+        check(f"then the {resting} screen again: {shows}", goes(shows, OWN_PICTURE, before))
 
 
 def wake_before_the_lock_screen_is_drawn(guard):
@@ -432,7 +435,9 @@ def main():
         print(f"drawn to told, ms: {[round(1000 * t) for t in told]}; by the title alone: {[round(1000 * t) for t in title]}", file=LOG)
         call_a_page_that_hangs(phone, guard, presses)
         the_clock_after_a_call_on_a_black_page(phone, guard)
-        a_call_on_a_lit_lock_screen(phone, guard, presses)
+        a_call_on_a_lit_page(phone, guard, presses, "lock", LOCK_SCREEN)
+        open_phone()
+        a_call_on_a_lit_page(phone, guard, presses, "open", OPEN_SCREEN)
         wake_before_the_lock_screen_is_drawn(guard)
         chromium = wake_while_the_page_starts(guard, start_page, chromium)
         check("the ring starts after the drawing and does not wait for the window title", 0 < told[0] and told[ROUNDS // 2] < TITLE_SECS)
