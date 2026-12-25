@@ -398,6 +398,7 @@ fn performance_drill_high_output_terminal_stream_coalesces_records() {
 
 #[test]
 fn performance_drill_many_agent_session_keeps_runs_isolated() {
+    chariox_kernel::register_upper_app_bootstrap();
     let worktree = DrillWorktree::new("performance_drill_many_agent_session_keeps_runs_isolated");
     let mut app =
         DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");
@@ -446,6 +447,7 @@ fn performance_drill_many_agent_session_keeps_runs_isolated() {
 
 #[test]
 fn performance_drill_provider_park_resume_reuses_existing_run() {
+    chariox_kernel::register_upper_app_bootstrap();
     let worktree = DrillWorktree::new("performance_drill_provider_park_resume_reuses_existing_run");
     let mut app =
         DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon bootstrap should succeed");

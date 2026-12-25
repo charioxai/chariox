@@ -2,5 +2,5 @@
 import { readFileSync } from "node:fs"
 export const repositoryRoot = new URL("../../", import.meta.url)
 const read = path => readFileSync(new URL(path, repositoryRoot), "utf8")
-export const localProtocolVersion = Number(read("apps/kernel/src/local/api/types.rs").match(/pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = (\d+);/)[1])
-export const relayPeerProtocolVersion = Number(read("apps/kernel/src/transport/relay_peer.rs").match(/pub const RELAY_PEER_PROTOCOL_VERSION: u32 = (\d+);/)[1])
+export const localProtocolVersion = Number(read("apps/kernel/base/src/local/api/types.rs").match(/pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = (\d+);/)[1])
+export const relayPeerProtocolVersion = Number(read("apps/kernel/base/src/transport/relay_peer.rs").match(/pub const RELAY_PEER_PROTOCOL_VERSION: u32 = (\d+);/)[1])

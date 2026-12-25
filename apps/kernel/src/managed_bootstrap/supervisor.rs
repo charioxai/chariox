@@ -761,6 +761,7 @@ pub(super) fn round_trip_path1_test_broker(peer: &mut UnixStream) -> io::Result<
     Ok(request)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(all(test, unix))]
 mod broker_proxy_tests {
     use super::*;
@@ -2022,6 +2023,7 @@ fn supervisor_error(message: &str) -> DaemonError {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(all(test, target_os = "linux"))]
 mod reload_tests {
     use super::*;

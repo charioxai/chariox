@@ -25,7 +25,7 @@ test('a failed hash assertion without the old "assertion failed" header is a mis
 })
 
 test('a wrapped hash failure keeps the registered libtest name', () => {
-  const output = '---- local::api::wrapped_protocol stdout ----\n' + panic('apps/kernel/src/local/api.rs', a, b)
+  const output = '---- local::api::wrapped_protocol stdout ----\n' + panic('apps/kernel/base/src/local/api.rs', a, b)
   assert.equal(mismatches(output)[0].test, 'local::api::wrapped_protocol')
 })
 
@@ -42,7 +42,8 @@ test('the pinned literal is replaced once, and only when it is one literal', () 
 test('a source file becomes the module path the test filter needs', () => {
   assert.equal(modulePath('apps/kernel/src/runtime/router/tests/m23_metaagent_runtime_tools/cross_room_cards.rs'), 'runtime::router::tests::m23_metaagent_runtime_tools::cross_room_cards')
   assert.equal(modulePath('apps/kernel/src/local/api/tests.rs'), 'local::api::tests')
-  assert.equal(modulePath('apps/kernel/src/runtime/state/mod.rs'), 'runtime::state')
+  assert.equal(modulePath('apps/kernel/state/src/runtime/state/mod.rs'), 'runtime::state')
+  assert.equal(modulePath('apps/kernel/state/src/runtime/state/example.rs'), 'runtime::state::example')
 })
 
 test('the modules to run include the hash tests no name filter would find', () => {
@@ -121,10 +122,11 @@ test('the command runs cargo in a checkout whose path has a space, and records t
       mkdirSync(dirname(join(checkout, path)), { recursive: true })
       cpSync(join(here, '..', path), join(checkout, path))
     }
-    mkdirSync(join(checkout, 'apps/kernel/src/local/api'), { recursive: true })
-    mkdirSync(join(checkout, 'apps/kernel/src/transport'), { recursive: true })
-    writeFileSync(join(checkout, 'apps/kernel/src/local/api/types.rs'), 'pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 7;\n')
-    writeFileSync(join(checkout, 'apps/kernel/src/transport/relay_peer.rs'), 'pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 3;\n')
+    mkdirSync(join(checkout, 'apps/kernel/base/src/local/api'), { recursive: true })
+    mkdirSync(join(checkout, 'apps/kernel/base/src/transport'), { recursive: true })
+    mkdirSync(join(checkout, 'apps/kernel/src'), { recursive: true })
+    writeFileSync(join(checkout, 'apps/kernel/base/src/local/api/types.rs'), 'pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 7;\n')
+    writeFileSync(join(checkout, 'apps/kernel/base/src/transport/relay_peer.rs'), 'pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 3;\n')
     mkdirSync(join(checkout, 'fixtures'))
     writeFileSync(join(checkout, 'fixtures/protocol-hash-pins.json'), JSON.stringify({ local: 7, relayPeer: 3 }))
     writeFileSync(join(checkout, 'apps/kernel/src/fixture.rs'), '"'+b+'";\n')
@@ -146,12 +148,12 @@ test('the command runs cargo in a checkout whose path has a space, and records t
 // Exercise the canonical entry point with fixture Cargo output, never a compiler.
 function guardedFixture(t, { pinsText = '{"local":7,"relayPeer":3}', local = 8, scenario = 'success', sameFile = false } = {}) {
   const aliased = scenario.startsWith('module-alias')
-  const protocol = aliased ? 'apps/kernel/src/transport/room_browser_snapshot_wire.rs' : 'apps/kernel/src/local/api/tests/protocol_shapes/row403.rs'
+  const protocol = aliased ? 'apps/kernel/base/src/transport/room_browser_snapshot_wire.rs' : 'apps/kernel/src/local/api/tests/protocol_shapes/row403.rs'
   const unrelated = sameFile ? protocol : 'apps/kernel/src/runtime/row403_vault.rs'
   const secretPin = 'd'.repeat(64), secretComputed = 'c'.repeat(64)
   let protocolBody = `${scenario === 'wrapped' ? '' : '#[test]'}\nfn protocol_hash() {\n let wire = serde_json::json!({"local": LOCAL_DAEMON_PROTOCOL_VERSION});\n assert_eq!(format!("{:x}", Sha256::digest(serde_json::to_vec(&wire).unwrap())), "${b}");\n}\n`
   if (aliased) {
-    protocolBody = readFileSync(new URL('../apps/kernel/src/transport/room_browser_snapshot_wire.rs', import.meta.url), 'utf8')
+    protocolBody = readFileSync(new URL('../apps/kernel/base/src/transport/room_browser_snapshot_wire.rs', import.meta.url), 'utf8')
     const pins = [...protocolBody.matchAll(/"([0-9a-f]{64})"/g)]
     assert.equal(pins.length, 1)
     protocolBody = protocolBody.replace(pins[0][1], b)
@@ -168,8 +170,8 @@ function guardedFixture(t, { pinsText = '{"local":7,"relayPeer":3}', local = 8, 
   }
   const unrelatedBody = `#[test]\nfn vault_hash() {\n assert_eq!(format!("{:x}", Sha256::digest(b"unrelated")), "${secretPin}");\n}\n`
   const sources = {
-    'apps/kernel/src/local/api/types.rs': `pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = ${local};\n`,
-    'apps/kernel/src/transport/relay_peer.rs': (aliased ? '#[path = "room_browser_snapshot_wire.rs"]\nmod snapshot_wire;\n' : '') + 'pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 3;\n',
+    'apps/kernel/base/src/local/api/types.rs': `pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = ${local};\n`,
+    'apps/kernel/base/src/transport/relay_peer.rs': (aliased ? '#[path = "room_browser_snapshot_wire.rs"]\nmod snapshot_wire;\n' : '') + 'pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 3;\n',
     [protocol]: protocolBody + (scenario === 'wrapped' ? '#[test]\nfn wrapped_protocol() { protocol_hash(); }\n' : '') + (sameFile ? unrelatedBody : ''),
     ...(!sameFile ? { [unrelated]: unrelatedBody } : {}),
   }
@@ -194,7 +196,7 @@ const pending=fs.readFileSync(protocol,'utf8').includes(${JSON.stringify(`"${b}"
 const other=fs.readFileSync(unrelated,'utf8').includes(${JSON.stringify(`"${secretPin}"`)});
 const failures=[];let output='';
 const nl=${JSON.stringify('\n')};
-const moduleOf=file=>file===protocol&&scenario==='module-alias'?'transport::relay_peer::snapshot_wire':file.slice('apps/kernel/src/'.length,-3).split('/').join('::');
+const moduleOf=file=>file===protocol&&scenario==='module-alias'?'transport::relay_peer::snapshot_wire':file.replace(/^apps\\/kernel\\/(?:base\\/)?src\\//,'').slice(0,-3).split('/').join('::');
 const mismatch=(file,name,left,right)=>{output+=["thread '"+moduleOf(file)+'::'+name+"' (1) panicked at "+file+':4:2:','  left: "'+left+'"',' right: "'+right+'"',''].join(nl);failures.push(moduleOf(file)+'::'+name)};
 if(pending&&scenario==='wrapped')output+='---- '+moduleOf(protocol)+'::wrapped_protocol stdout ----'+nl;
 if(pending)mismatch(protocol,scenario==='wrapped'?'wrapped_protocol':scenario.startsWith('module-alias')?'tests::peer_snapshot_wire_protocol_snapshot_and_hash':scenario.startsWith('split')?'person_inbox_1012_snapshot_and_hash':'protocol_hash',${JSON.stringify(a)},${JSON.stringify(b)});
@@ -214,8 +216,8 @@ process.stdout.write(output+nl+'failures:'+nl+failures.map(name=>'    '+name).jo
     run: ({ readGuard = false, ...options } = {}) => spawnSync(process.execPath, [...(readGuard ? [
       '--permission', '--allow-child-process',
       `--allow-fs-read=${join(r.root, 'scripts')}`,
-      `--allow-fs-read=${join(r.root, 'apps/kernel/src/local/api/types.rs')}`,
-      `--allow-fs-read=${join(r.root, 'apps/kernel/src/transport/relay_peer.rs')}`,
+      `--allow-fs-read=${join(r.root, 'apps/kernel/base/src/local/api/types.rs')}`,
+      `--allow-fs-read=${join(r.root, 'apps/kernel/base/src/transport/relay_peer.rs')}`,
     ] : []), join(r.root, 'scripts/rehash-protocol-snapshots.mjs')], {
       cwd: r.root, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, ...options,
     }),

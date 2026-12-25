@@ -1,6 +1,8 @@
 //! MP-08/MP-09/MP-10/MP-11: real source router + authenticated encrypted relay
 //! regression drill with synthetic credentials and a fake official CLI.
 use super::support::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use crate::config::{CredentialVaultBackend, PersistedCloudRelayProfile};
 use crate::runtime::router::CommandRouter;
 use crate::runtime::state::COPY_RETRY_INTERVAL;

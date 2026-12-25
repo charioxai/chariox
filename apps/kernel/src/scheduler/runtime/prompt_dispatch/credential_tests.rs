@@ -1,9 +1,14 @@
 use super::*;
 use crate::agent::{CreateAgentRequest, RemoteAgentBinding};
+use crate::app::DaemonApp;
 use crate::app::{KernelAgentService, KernelSessionService};
 use crate::attachment::{AttachRequest, ClientCapabilityLevel};
 use crate::config::{CredentialVaultBackend, DaemonConfig};
+use crate::error::DaemonError;
+use crate::session::PromptQueueItem;
+use crate::session::PromptSubmissionOutcome;
 use crate::session::{CreateSessionRequest, PromptStatus, DEFAULT_LOCAL_USER_ID};
+use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug)]
 enum Caller {

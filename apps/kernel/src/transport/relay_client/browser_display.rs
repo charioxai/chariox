@@ -448,6 +448,7 @@ pub(super) async fn refresh_admitted_display_poll(
         .is_some()
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -621,6 +622,7 @@ pub(super) fn stream_caller(
     )
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod resumed_delivery_tests {
     use super::{registration_credit, rejected_delivery_release, resumed_delivery};
@@ -697,6 +699,7 @@ mod resumed_delivery_tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod pump_move_tests {
     use super::super::display_pump::PumpRoute;
@@ -987,6 +990,7 @@ mod pump_move_tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod paired_tests {
     use super::*;

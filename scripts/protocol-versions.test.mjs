@@ -13,7 +13,7 @@ test("generated protocol consumers match the two runtime constants", () => {
 
 test("MP-08/MP-10/MP-11 protocol tests use the generated pair instead of landing-number literals", () => {
   const pins = []
-  for (const directory of ["apps/kernel/src", "apps/cli/src", "packages/kernel-client/src"]) {
+  for (const directory of ["apps/kernel/src", "apps/kernel/base/src", "apps/kernel/device/src", "apps/kernel/state/src", "apps/cli/src", "packages/kernel-client/src"]) {
     const root = new URL(directory + "/", repositoryRoot)
     for (const file of readdirSync(root, { recursive: true })) {
       if (!file.endsWith(".rs") && !file.endsWith(".test.ts")) continue
@@ -64,9 +64,9 @@ test("generate-protocol-versions updates voice-conversation-1041.json on a local
     "scripts/generate-protocol-versions.mjs",
     "scripts/lib/protocol-versions.mjs",
     "scripts/lib/protocol-hash-pins.mjs",
-    "apps/kernel/src/local/api/types.rs",
-    "apps/kernel/src/transport/relay_peer.rs",
-    "apps/kernel/src/agent_move/protocol-639-241.json",
+    "apps/kernel/base/src/local/api/types.rs",
+    "apps/kernel/base/src/transport/relay_peer.rs",
+    "apps/kernel/base/src/agent_move/protocol-639-241.json",
     "apps/kernel/src/local/api/tests/protocol_shapes",
     "fixtures",
     "packages/kernel-client/src/kernel-types.ts",
@@ -86,7 +86,7 @@ test("generate-protocol-versions updates voice-conversation-1041.json on a local
   assert.match(staleCheck.stderr, /voice-conversation-1041\.json is stale/)
 
   // 2. Bumping LOCAL_DAEMON_PROTOCOL_VERSION and running generate-protocol-versions.mjs rewrites it.
-  const typesPath = join(tmp, "apps/kernel/src/local/api/types.rs")
+  const typesPath = join(tmp, "apps/kernel/base/src/local/api/types.rs")
   writeFileSync(
     typesPath,
     readFileSync(typesPath, "utf8").replace(

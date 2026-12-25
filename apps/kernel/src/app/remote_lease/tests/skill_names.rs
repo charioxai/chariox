@@ -1,5 +1,7 @@
 // MP-08 / MP-10 / MP-11: the home's name view lives with the lease it was sent for.
 use super::*;
+use crate::app::DaemonApp;
+use crate::error::DaemonError;
 use crate::skill::{
     leased_names::{LeasedSkillName, LeasedSkillNames},
     v2::{SkillScope, SkillState, SkillTransferEntry, SkillTransferManifest},

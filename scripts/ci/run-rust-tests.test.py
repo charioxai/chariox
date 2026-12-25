@@ -1,4 +1,7 @@
-"""Verify kernel library sharding and batching in scripts/ci/run-rust-tests.py."""
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""Verify kernel library target builds, sharding, and batching in scripts/ci/run-rust-tests.py."""
 
 import importlib.util
 import json
@@ -35,8 +38,10 @@ class KernelLibShardRunnerTests(unittest.TestCase):
         listing = "\n".join(f"{name}: test" for name in all_tests) + "\n"
         seen_batches = []
 
-        def fake_watchdog(command, seconds):
+        def fake_watchdog(command, seconds, env=None):
             self.assertEqual(seconds, 600)
+            self.assertIn("--no-default-features", command)
+            self.assertIn("test-group-runtime", command)
             sep = command.index("--exact")
             batch = command[sep + 1:]
             seen_batches.append(batch)
@@ -47,7 +52,13 @@ class KernelLibShardRunnerTests(unittest.TestCase):
             mock.patch.object(MODULE.subprocess, "check_output", return_value=listing),
             mock.patch.object(MODULE, "with_watchdog", side_effect=fake_watchdog),
         ):
-            status = MODULE.kernel_lib_shard(shard=2, count=3, seconds=600, batch_size=2)
+            status = MODULE.kernel_lib_shard(
+                shard=2,
+                count=3,
+                seconds=600,
+                batch_size=2,
+                target="group-runtime",
+            )
 
         self.assertEqual(status, 101)
         self.assertEqual(mock_run.call_count, 2)
@@ -132,65 +143,107 @@ class KernelLibShardRunnerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             MODULE.parse_artifact_executable(cargo_json, "missing-target")
 
-    def test_build_and_run_prebuilt_kernel_lib_skips_cargo_and_validates_manifest(self):
+    def test_build_and_run_prebuilt_kernel_targets_skip_cargo_and_validate_manifest(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            src_worker = tmp_path / "src-worker"
-            src_kernel = tmp_path / "src-kernel"
-            src_worker.write_bytes(b"#!/bin/sh\nexit 0\n")
-            src_kernel.write_bytes(b"#!/bin/sh\nexit 0\n")
+            binaries = {}
+            for key in (
+                "worker",
+                "base",
+                "device",
+                "state",
+                "group-state",
+                "group-runtime",
+                "group-surface",
+            ):
+                path = tmp_path / f"src-{key}"
+                path.write_bytes(f"#!/bin/sh\necho {key}\n".encode())
+                binaries[key] = path
             out_dir = tmp_path / "artifact"
 
-            worker_json = json.dumps({
-                "reason": "compiler-artifact",
-                "target": {"name": "chariox-app-node-worker", "kind": ["bin"]},
-                "profile": {"test": False},
-                "executable": str(src_worker),
-            }) + "\n"
-            kernel_json = json.dumps({
-                "reason": "compiler-artifact",
-                "target": {"name": "chariox_kernel", "kind": ["lib"]},
-                "profile": {"test": True},
-                "executable": str(src_kernel),
-            }) + "\n"
+            def artifact_line(target_name, kind, is_test, path):
+                return json.dumps({
+                    "reason": "compiler-artifact",
+                    "target": {"name": target_name, "kind": [kind]},
+                    "profile": {"test": is_test},
+                    "executable": str(path),
+                }) + "\n"
 
-            def fake_build_check_output(cmd, text=True):
+            seen_build_cmds = []
+
+            def fake_build_check_output(cmd, text=True, env=None):
                 if cmd[0] == "git":
                     return "deadbeef\n"
+                seen_build_cmds.append(cmd)
                 if "chariox-app-node-worker" in cmd:
-                    return worker_json
-                if "--no-run" in cmd:
-                    return kernel_json
+                    return artifact_line("chariox-app-node-worker", "bin", False, binaries["worker"])
+                if "chariox-kernel-base" in cmd:
+                    return artifact_line("chariox_kernel_base", "lib", True, binaries["base"])
+                if "chariox-kernel-device" in cmd:
+                    return artifact_line("chariox_kernel_device", "lib", True, binaries["device"])
+                if "chariox-kernel-state" in cmd:
+                    return artifact_line("chariox_kernel_state", "lib", True, binaries["state"])
+                if "test-group-state" in cmd:
+                    self.assertIn("--no-default-features", cmd)
+                    return artifact_line("chariox_kernel", "lib", True, binaries["group-state"])
+                if "test-group-runtime" in cmd:
+                    self.assertIn("--no-default-features", cmd)
+                    return artifact_line("chariox_kernel", "lib", True, binaries["group-runtime"])
+                if "test-group-surface" in cmd:
+                    self.assertIn("--no-default-features", cmd)
+                    return artifact_line("chariox_kernel", "lib", True, binaries["group-surface"])
                 raise AssertionError(f"Unexpected command: {cmd}")
 
             with mock.patch.object(MODULE.subprocess, "check_output", side_effect=fake_build_check_output):
                 rc = MODULE.build_kernel_lib_artifacts(str(out_dir))
             self.assertEqual(rc, 0)
+            self.assertEqual(len(seen_build_cmds), 7)
 
             manifest = json.loads((out_dir / "manifest.json").read_text())
             self.assertEqual(manifest["source_commit"], "deadbeef")
             self.assertEqual(manifest["manifest_dir"], str(Path("apps/kernel").resolve()))
+            self.assertEqual(manifest["base_manifest_dir"], str(Path("apps/kernel/base").resolve()))
+            self.assertEqual(manifest["device_manifest_dir"], str(Path("apps/kernel/device").resolve()))
+            self.assertEqual(manifest["state_manifest_dir"], str(Path("apps/kernel/state").resolve()))
+            for key, rel in (
+                ("base_test_binary", "deps/chariox-kernel-base-lib-test"),
+                ("device_test_binary", "deps/chariox-kernel-device-lib-test"),
+                ("state_test_binary", "deps/chariox-kernel-state-lib-test"),
+                ("group_state_test_binary", "deps/chariox-kernel-group-state-lib-test"),
+                ("group_runtime_test_binary", "deps/chariox-kernel-group-runtime-lib-test"),
+                ("group_surface_test_binary", "deps/chariox-kernel-group-surface-lib-test"),
+            ):
+                self.assertEqual(manifest[key], rel)
+                self.assertTrue((out_dir / rel).is_file())
             self.assertTrue((out_dir / "chariox-app-node-worker").is_file())
-            self.assertTrue((out_dir / "deps" / "chariox-kernel-lib-test").is_file())
+            self.assertEqual(
+                sorted(manifest["targets"].keys()),
+                ["group-runtime", "group-state", "group-surface", "state"],
+            )
 
-            all_tests = [f"crate::pre_{i:02d}" for i in range(9)]
-            listing = "\n".join(f"{name}: test" for name in all_tests) + "\n"
-            seen_cmds = []
-            seen_envs = []
-            seen_cwds = []
+            listings = {
+                str((out_dir / "deps" / "chariox-kernel-state-lib-test").resolve()): "state::a: test\nstate::b: test\n",
+                str((out_dir / "deps" / "chariox-kernel-group-state-lib-test").resolve()): "runtime::state::x: test\nruntime::state::y: test\n",
+                str((out_dir / "deps" / "chariox-kernel-group-runtime-lib-test").resolve()): "runtime::actor::z: test\n",
+                str((out_dir / "deps" / "chariox-kernel-group-surface-lib-test").resolve()): "local::api::w: test\n",
+            }
+            seen_calls = []
 
             def fake_run_check_output(cmd, text=True, cwd=None, env=None):
                 if cmd[0] == "git":
                     return "deadbeef\n"
-                self.assertEqual(cmd, [str((out_dir / "deps" / "chariox-kernel-lib-test").resolve()), "--list"])
-                self.assertEqual(cwd, str(Path("apps/kernel").resolve()))
+                self.assertEqual(cmd[1:], ["--list"])
                 self.assertEqual(env["CHARIOX_APP_NODE_WORKER_BIN"], str((out_dir / "chariox-app-node-worker").resolve()))
-                return listing
+                if cmd[0].endswith("chariox-kernel-state-lib-test"):
+                    self.assertEqual(cwd, str(Path("apps/kernel/state").resolve()))
+                    self.assertEqual(env["CARGO_MANIFEST_DIR"], str(Path("apps/kernel/state").resolve()))
+                else:
+                    self.assertEqual(cwd, str(Path("apps/kernel").resolve()))
+                    self.assertEqual(env["CARGO_MANIFEST_DIR"], str(Path("apps/kernel").resolve()))
+                return listings[cmd[0]]
 
             def fake_watchdog(command, seconds, cwd=None, env=None):
-                seen_cmds.append(command)
-                seen_cwds.append(cwd)
-                seen_envs.append(env)
+                seen_calls.append((command, cwd, env))
                 return 0
 
             with (
@@ -199,36 +252,105 @@ class KernelLibShardRunnerTests(unittest.TestCase):
                 mock.patch.object(MODULE, "with_watchdog", side_effect=fake_watchdog),
             ):
                 status = MODULE.kernel_lib_shard(
-                    shard=1,
-                    count=3,
+                    shard=0,
+                    count=1,
                     seconds=600,
-                    batch_size=2,
+                    batch_size=10,
                     prebuilt_dir=str(out_dir),
+                    target="all",
                 )
 
             self.assertEqual(status, 0)
             mock_run.assert_not_called()
-            self.assertEqual(len(seen_cmds), 2)
-            self.assertEqual(seen_cmds[0][0], str((out_dir / "deps" / "chariox-kernel-lib-test").resolve()))
-            self.assertEqual(seen_cwds, [str(Path("apps/kernel").resolve())] * 2)
+            self.assertEqual(len(seen_calls), 4)
+            executed = [name for cmd, _, _ in seen_calls for name in cmd[cmd.index("--exact") + 1:]]
             self.assertEqual(
-                seen_envs[0]["CARGO_MANIFEST_DIR"],
-                str(Path("apps/kernel").resolve()),
-            )
-            self.assertEqual(
-                seen_envs[0]["CHARIOX_APP_NODE_WORKER_BIN"],
-                str((out_dir / "chariox-app-node-worker").resolve()),
+                sorted(executed),
+                ["local::api::w", "runtime::actor::z", "runtime::state::x", "runtime::state::y", "state::a", "state::b"],
             )
 
-            # Corrupting the binary or changing commit must fail closed.
+            # Duplicate test name across top-shell groups must fail closed.
+            dup_listings = dict(listings)
+            dup_listings[str((out_dir / "deps" / "chariox-kernel-group-surface-lib-test").resolve())] = "runtime::actor::z: test\n"
+            with (
+                mock.patch.object(
+                    MODULE.subprocess,
+                    "check_output",
+                    side_effect=lambda cmd, **kw: "deadbeef\n" if cmd[0] == "git" else dup_listings[cmd[0]],
+                ),
+                mock.patch.object(MODULE, "with_watchdog", return_value=0),
+            ):
+                with self.assertRaisesRegex(ValueError, "Duplicate top-shell kernel test"):
+                    MODULE.kernel_lib_shard(
+                        shard=0,
+                        count=1,
+                        seconds=600,
+                        batch_size=10,
+                        prebuilt_dir=str(out_dir),
+                        target="all",
+                    )
+
+            # Corrupting a binary, changing commit, or naming an unknown target must fail closed.
+            with self.assertRaises(ValueError):
+                MODULE.resolve_prebuilt_kernel_lib(str(out_dir), "unknown")
+
             with mock.patch.object(MODULE.subprocess, "check_output", return_value="othercommit\n"):
                 with self.assertRaises(ValueError):
-                    MODULE.resolve_prebuilt_kernel_lib(str(out_dir))
+                    MODULE.resolve_prebuilt_kernel_lib(str(out_dir), "state")
 
-            (out_dir / "deps" / "chariox-kernel-lib-test").write_bytes(b"tampered")
+            (out_dir / "deps" / "chariox-kernel-group-surface-lib-test").write_bytes(b"tampered")
             with mock.patch.object(MODULE.subprocess, "check_output", return_value="deadbeef\n"):
                 with self.assertRaises(ValueError):
-                    MODULE.resolve_prebuilt_kernel_lib(str(out_dir))
+                    MODULE.resolve_prebuilt_kernel_lib(str(out_dir), "group-surface")
+
+    def test_workspace_targets_runs_state_and_kernel_non_lib_and_doc_targets(self):
+        metadata = json.dumps({
+            "packages": [
+                {
+                    "name": "chariox-kernel",
+                    "targets": [
+                        {"name": "chariox_kernel", "kind": ["lib"], "test": True},
+                        {"name": "chariox-kernel", "kind": ["bin"], "test": True},
+                        {"name": "integration", "kind": ["test"], "test": True},
+                    ],
+                },
+                {
+                    "name": "chariox-kernel-state",
+                    "targets": [
+                        {"name": "chariox_kernel_state", "kind": ["lib"], "test": True},
+                    ],
+                },
+            ]
+        })
+        seen_runs = []
+
+        def fake_run(cmd, env=None):
+            seen_runs.append(("build", cmd))
+            return mock.Mock(returncode=0)
+
+        def fake_watchdog(cmd, seconds, env=None):
+            seen_runs.append(("run", cmd))
+            return 0
+
+        ws_cmd = ["cargo", "test", "--workspace", "--exclude", "chariox-kernel", "--exclude", "chariox-kernel-state"]
+        with (
+            mock.patch.object(MODULE.subprocess, "check_output", return_value=metadata),
+            mock.patch.object(MODULE.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(MODULE, "with_watchdog", side_effect=fake_watchdog),
+        ):
+            rc = MODULE.workspace_targets(ws_cmd, 600)
+
+        self.assertEqual(rc, 0)
+        run_cmds = [cmd for kind, cmd in seen_runs if kind == "run"]
+        self.assertEqual(
+            run_cmds,
+            [
+                ws_cmd,
+                [*MODULE.KERNEL_STATE, "--doc"],
+                [*MODULE.KERNEL, "--no-fail-fast", "--test", "integration", "--bin", "chariox-kernel"],
+                [*MODULE.KERNEL, "--doc"],
+            ],
+        )
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@
 // protocol pair: that is a shape change, and a shape change needs the bump first (AGENTS.md "Protocol changes").
 // Plain cargo runs underneath, so wrap the whole command like any other cargo job: cargo-slot.sh pnpm protocol:rehash
 import { spawnSync } from 'node:child_process'
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { HASH_PINS_PATH, parseHashPins } from './lib/protocol-hash-pins.mjs'
 import { localProtocolVersion, relayPeerProtocolVersion, repositoryRoot } from './lib/protocol-versions.mjs'
@@ -34,20 +34,21 @@ export function mismatches(output) {
   })
 }
 
-// The test filter of a module path for a kernel source file: apps/kernel/src/a/b.rs -> a::b, a/mod.rs -> a.
+// The test filter of a module path for a kernel source file: apps/kernel/(base/|state/)src/a/b.rs -> a::b, a/mod.rs -> a.
 export function modulePath(file) {
   // Rust registers this sibling file under relay_peer's explicit module alias.
   // Verify the declaration so collection and failure ownership cannot silently
   // authorize the physical filename if that wiring changes.
-  if (file === 'apps/kernel/src/transport/room_browser_snapshot_wire.rs') {
-    const source = readFileSync(new URL('apps/kernel/src/transport/relay_peer.rs', repositoryRoot), 'utf8')
+  if (file === 'apps/kernel/base/src/transport/room_browser_snapshot_wire.rs') {
+    const peerFile = file.replace(/room_browser_snapshot_wire\.rs$/, 'relay_peer.rs')
+    const source = readFileSync(new URL(peerFile, repositoryRoot), 'utf8')
     const declaration = /#\[\s*path\s*=\s*"room_browser_snapshot_wire\.rs"\s*\]\s*mod\s+snapshot_wire\s*;/g
     const code = rustCode(source)
     const matches = [...source.matchAll(declaration)].filter(match => code[match.index] === '#')
     if (matches.length !== 1) throw new Error(`cannot verify the Rust module declaration for ${file}`)
     return 'transport::relay_peer::snapshot_wire'
   }
-  const parts = file.replace(/^apps\/kernel\/src\//, '').replace(/\.rs$/, '').split('/')
+  const parts = file.replace(/^apps\/kernel\/(?:(?:base|state)\/)?src\//, '').replace(/\.rs$/, '').split('/')
   if (parts.at(-1) === 'mod') parts.pop()
   return parts.join('::')
 }
@@ -167,7 +168,7 @@ export function fileTestFilters(file, source) {
 // Every kernel module that pins a SHA-256 literal: whatever the bump changes, one of these tests pins it. A name filter would miss
 // a hash test called xroom_02_owner_lists_pending_cards_with_their_choices.
 export function hashModules() {
-  const found = spawnSync('git', ['grep', '-lE', '"[0-9a-f]{64}"', '--', 'apps/kernel/src/*.rs'], { cwd: root, encoding: 'utf8' })
+  const found = spawnSync('git', ['grep', '-lE', '"[0-9a-f]{64}"', '--', 'apps/kernel/src/*.rs', 'apps/kernel/base/src/*.rs', 'apps/kernel/state/src/*.rs'], { cwd: root, encoding: 'utf8' })
   if (found.error) throw found.error
   if (found.status !== 0) throw new Error(`cannot identify pinned modules: ${found.stderr || 'no tracked hash expectations found'}`)
   const filters = new Set()
@@ -179,7 +180,12 @@ export function hashModules() {
 }
 
 function runTests(modules) {
-  const result = spawnSync('cargo', ['test', '-q', '-p', 'chariox-kernel', '--lib', '--', ...modules], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'pipe'] })
+  const packages = [
+    ...(existsSync(`${root}apps/kernel/base/Cargo.toml`) ? ['-p', 'chariox-kernel-base'] : []),
+    ...(existsSync(`${root}apps/kernel/state/Cargo.toml`) ? ['-p', 'chariox-kernel-state'] : []),
+    '-p', 'chariox-kernel',
+  ]
+  const result = spawnSync('cargo', ['test', '-q', ...packages, '--lib', '--', ...modules], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'pipe'] })
   if (result.error) throw result.error
   if (result.status !== 0) {
     process.stdout.write(result.stdout)
@@ -299,7 +305,10 @@ function dataflowExpectation(file, source, code, owner, at) {
   const wireSource = path => {
     if (!versionInOwner || !/LocalDaemon(?:Request|Response)/.test(body) || !/serde_json::from_value/.test(body)) return false
     const url = new URL(path, new URL(file, repositoryRoot))
-    if (!url.href.startsWith(new URL('apps/kernel/src/', repositoryRoot).href) || !url.pathname.endsWith('.rs')) return false
+    const inKernelSrc = url.href.startsWith(new URL('apps/kernel/src/', repositoryRoot).href)
+      || url.href.startsWith(new URL('apps/kernel/base/src/', repositoryRoot).href)
+      || url.href.startsWith(new URL('apps/kernel/state/src/', repositoryRoot).href)
+    if (!inKernelSrc || !url.pathname.endsWith('.rs')) return false
     let included
     try { included = rustCode(readFileSync(url, 'utf8')) } catch { return false }
     // Merely mentioning a declared type is insufficient: a value of that type
@@ -429,7 +438,7 @@ function main() {
     }
     const edits = new Map(), expected = new Set()
     for (const { file, line, left, right, test: reportedTest } of found) {
-      if (!/^apps\/kernel\/src\/.*\.rs$/.test(file) || file.split('/').includes('..')) {
+      if (!/^apps\/kernel\/(?:(?:base|state)\/)?src\/.*\.rs$/.test(file) || file.split('/').includes('..')) {
         console.error(`protocol:rehash: ${file}:${line}: not a tracked kernel protocol expectation`); process.exit(1)
       }
       const text = edits.get(file) ?? readFileSync(`${root}${file}`, 'utf8')

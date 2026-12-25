@@ -186,7 +186,7 @@ jobs:
     if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     runs-on: ${{ github.event_name == 'pull_request' && 'ubuntu-latest' || fromJSON('["self-hosted","chariox-oss-big"]') }}
     timeout-minutes: 120
-    # MP-08/MP-10: CI does not consume DWARF; compile the kernel lib test binary once and share it across shards.
+    # MP-08/MP-10: CI does not consume DWARF; compile the kernel lib test binaries once and share them across legs.
     env:
       CARGO_PROFILE_DEV_DEBUG: 0
       CARGO_PROFILE_TEST_DEBUG: 0
@@ -256,12 +256,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: kernel library 1 of 3
-            shard: 0
-          - label: kernel library 2 of 3
-            shard: 1
-          - label: kernel library 3 of 3
-            shard: 2
+          - label: kernel state crate
+            target: state
+          - label: kernel library (state group)
+            target: group-state
+          - label: kernel library (runtime group)
+            target: group-runtime
+          - label: kernel library (surface group)
+            target: group-surface
 
     steps:
       - name: Check out repository
@@ -318,32 +320,43 @@ jobs:
           name: kernel-lib-bins
           path: ${{ runner.temp }}/kernel-lib-bins
 
-      - name: Test kernel library shard
+      - name: Test kernel library target
         # The kernel contains provider processes in a cgroup of its own.
-        # Reuse the prebuilt binary from rust-kernel-build instead of recompiling per shard.
+        # Reuse the prebuilt binary from rust-kernel-build instead of recompiling per leg.
         run: >-
           scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py kernel
-          --shard "$TEST_SHARD" --shards 3 --prebuilt-dir "$RUNNER_TEMP/kernel-lib-bins"
+          --target "$TEST_TARGET" --shard 0 --shards 1 --prebuilt-dir "$RUNNER_TEMP/kernel-lib-bins"
         env:
-          TEST_SHARD: ${{ matrix.shard }}
+          TEST_TARGET: ${{ matrix.target }}
           RUST_MIN_STACK: 16777216
 
       # Each Node release reserves memory in its own way, and people run the newest one (row 2177).
       - name: Set up the newest Node.js release
-        if: matrix.shard == 0
+        if: matrix.target == 'state'
         uses: actions/setup-node@v4
         with:
           node-version: latest
 
       - name: Test the workflow compiler with the newest Node.js release
-        if: matrix.shard == 0
+        if: matrix.target == 'state'
         run: |
           bins="$RUNNER_TEMP/kernel-lib-bins"
-          test_bin="$bins/$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["test_binary"])' "$bins/manifest.json")"
+          read_bin() {
+            python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$bins/manifest.json" "$1"
+          }
+          base_test_bin="$bins/$(read_bin base_test_binary)"
+          state_test_bin="$bins/$(read_bin state_test_binary)"
+          group_state_test_bin="$bins/$(read_bin group_state_test_binary)"
+          group_runtime_test_bin="$bins/$(read_bin group_runtime_test_binary)"
+          group_surface_test_bin="$bins/$(read_bin group_surface_test_binary)"
+          chmod +x "$base_test_bin" "$state_test_bin" "$group_state_test_bin" "$group_runtime_test_bin" "$group_surface_test_bin"
           export NODE="$(command -v node)"
           "$NODE" --version
-          cd apps/kernel
-          ../../scripts/ci/delegated.sh env NODE="$NODE" "$test_bin" workflow_code
+          (cd apps/kernel/base && ../../../scripts/ci/delegated.sh env NODE="$NODE" "$base_test_bin" workflow_code)
+          (cd apps/kernel/state && ../../../scripts/ci/delegated.sh env NODE="$NODE" "$state_test_bin" workflow_code)
+          (cd apps/kernel && ../../scripts/ci/delegated.sh env NODE="$NODE" "$group_state_test_bin" workflow_code)
+          (cd apps/kernel && ../../scripts/ci/delegated.sh env NODE="$NODE" "$group_runtime_test_bin" workflow_code)
+          (cd apps/kernel && ../../scripts/ci/delegated.sh env NODE="$NODE" "$group_surface_test_bin" workflow_code)
         env:
           RUST_MIN_STACK: 16777216
           RUST_TEST_THREADS: 1
@@ -491,7 +504,7 @@ jobs:
       - name: Client protocol conformance gate
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
         # The kernel contains provider processes in a cgroup of its own.
-        run: scripts/ci/delegated.sh cargo test -p chariox-kernel client_protocol_conformance -- --nocapture
+        run: scripts/ci/delegated.sh cargo test --locked -p chariox-kernel --no-default-features --features test-group-surface client_protocol_conformance -- --nocapture
 
       - name: Release session project assignment regression
         if: matrix.suite == 'workspace' && matrix.part == 'release'
@@ -507,14 +520,14 @@ jobs:
 
       - name: Kernel library with the off-Linux device module
         if: matrix.suite == 'workspace' && matrix.part == 'checks'
-        # macOS and Windows build apps/kernel/src/device/unsupported.rs instead of
+        # macOS and Windows build apps/kernel/device/src/device/unsupported.rs instead of
         # device/mod.rs; this cfg selects it on Linux, so a method the shared code
         # calls but only the Linux module has fails here, not first on a Mac.
         # -D warnings also holds that module free of code only Linux uses; the
         # rest of the kernel's off-Linux warnings need a real Mac to see.
         # The tests are checked too, so they still compile on a Mac.
         # Its own target dir keeps the different RUSTFLAGS out of the cached one.
-        run: cargo check --locked -p chariox-kernel --lib --tests
+        run: cargo check --locked -p chariox-kernel-base -p chariox-kernel-device -p chariox-kernel-state -p chariox-kernel --lib --tests
         env:
           RUSTFLAGS: --cfg chariox_device_unsupported -D warnings
           CARGO_TARGET_DIR: ${{ runner.temp }}/device-unsupported-target
@@ -536,7 +549,7 @@ jobs:
         # The kernels these tests start contain provider processes in a cgroup of their own.
         run: >-
           scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py workspace
-          --workspace-command cargo test --workspace --exclude chariox-kernel --locked --no-fail-fast
+          --workspace-command cargo test --workspace --exclude chariox-kernel --exclude chariox-kernel-state --locked --no-fail-fast
         env:
           RUST_MIN_STACK: 16777216
 

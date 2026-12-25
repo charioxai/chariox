@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 use super::*;
+use crate::runtime::state::DaemonAppStateExt as _;
 use crate::test_temp_dir::TestTempDir;
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -305,7 +306,7 @@ async fn row1392_runtime_shutdown_cleanup_completes_when_browser_host_is_wedged(
     std::fs::write(&script, WEDGED_INFLIGHT_CONTROLLER).unwrap();
 
     let app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
-    let browser_host = app.kernel_browser_host.clone();
+    let browser_host = app.kernel_browser_host();
     let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
         Arc::new(tokio::sync::Mutex::new(app)),
         4,

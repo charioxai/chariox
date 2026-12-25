@@ -7,6 +7,7 @@ use tokio::sync::oneshot;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kernel_websocket_reuses_completed_result_for_duplicate_command_id() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::directory("kernel-idempotent");
     let mut config = DaemonConfig::for_tests();
     let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();
@@ -68,6 +69,7 @@ async fn kernel_websocket_reuses_completed_result_for_duplicate_command_id() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kernel_websocket_reuses_completed_command_after_server_restart() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::directory("kernel-restart-idempotent");
     let mut config = DaemonConfig::for_tests();
     let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();
@@ -168,6 +170,7 @@ async fn kernel_websocket_reuses_completed_command_after_server_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kernel_websocket_fans_out_inflight_duplicate_command_id() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::directory("kernel-inflight-idempotent");
     let mut config = DaemonConfig::for_tests();
     let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();
@@ -247,6 +250,7 @@ async fn kernel_websocket_fans_out_inflight_duplicate_command_id() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kernel_websocket_rejects_duplicate_command_id_for_different_request() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace_a = ExecutionWorkspace::directory("kernel-conflict-a");
     let workspace_b = ExecutionWorkspace::directory("kernel-conflict-b");
     let mut config = DaemonConfig::for_tests();

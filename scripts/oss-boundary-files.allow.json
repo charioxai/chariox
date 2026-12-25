@@ -1,6 +1,6 @@
 [
   {
-    "path": "apps/kernel/src/secret_redaction.rs",
+    "path": "apps/kernel/base/src/secret_redaction.rs",
     "why": "detects leaked cloud-account secret formats (AWS access keys); not compute-provider logic"
   },
   {
@@ -28,7 +28,7 @@
     "why": "drill advice about an AI provider account's quota or billing"
   },
   {
-    "path": "apps/kernel/src/slice_provider_auth.rs",
+    "path": "apps/kernel/base/src/slice_provider_auth.rs",
     "why": "reads `billingType`, the AI provider (Claude) OAuth account field that names its plan, from the provider profile"
   },
   {
@@ -36,7 +36,7 @@
     "why": "writes a fake Claude OAuth account with the `billingType` field the provider tool stores"
   },
   {
-    "path": "apps/kernel/src/local/provider_requests/catalog.rs",
+    "path": "apps/kernel/base/src/local/provider_requests/catalog.rs",
     "why": "AI provider account catalog: the `billing_kind` of an AI service credential (subscription or prepaid), not compute rental"
   },
   {
@@ -56,27 +56,27 @@
     "why": "JSON schema $id, an identifier and not a service endpoint"
   },
   {
-    "path": "apps/kernel/src/account_profile.rs",
+    "path": "apps/kernel/base/src/account_profile.rs",
     "why": "AI provider account billing class, observed from the provider tool"
   },
   {
-    "path": "apps/kernel/src/dictation/remote.rs",
+    "path": "apps/kernel/base/src/dictation/remote.rs",
     "why": "user message for a speech-service billing refusal"
   },
   {
-    "path": "apps/kernel/src/provider/claude_runtime/events.rs",
+    "path": "apps/kernel/base/src/provider/claude_runtime/events.rs",
     "why": "keeps the AI provider's billing fields when merging a result"
   },
   {
-    "path": "apps/kernel/src/provider/prompt_signals.rs",
+    "path": "apps/kernel/base/src/provider/prompt_signals.rs",
     "why": "recognizes AI provider billing and usage-limit failures"
   },
   {
-    "path": "apps/kernel/src/provider/turn_outcome.rs",
+    "path": "apps/kernel/base/src/provider/turn_outcome.rs",
     "why": "recognizes AI provider billing failures"
   },
   {
-    "path": "apps/kernel/src/runtime/event_catalog_control.rs",
+    "path": "apps/kernel/state/src/runtime/event_catalog_control.rs",
     "why": "publisher metadata of the dummy event generator, an identifier and not a service endpoint"
   },
   {

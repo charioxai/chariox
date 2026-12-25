@@ -116,7 +116,7 @@ pub(super) fn next_program(
         crate::hot_reload::hold_unclaimed_run_for_tests(run);
     }
     let app = DaemonApp::bootstrap(config.clone()).expect("the next program starts");
-    app.adopt_handed_over_clients();
+    crate::app::daemon_lifecycle::adopt_handed_over_clients(&app);
     app
 }
 

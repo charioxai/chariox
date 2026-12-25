@@ -15,7 +15,7 @@ function primarySpan(message) {
 export function warningFromCompilerEvent(event) {
   if (event?.reason !== "compiler-message" || event.message?.level !== "warning") return null
   const span = primarySpan(event.message)
-  return {
+  const diagnostic = {
     code: event.message.code?.code ?? "warning",
     column: span?.column_start ?? 0,
     // A split kernel crate reports apps/kernel/<crate>/../src/x.rs for the same file as before the split.
@@ -23,17 +23,73 @@ export function warningFromCompilerEvent(event) {
     line: span?.line_start ?? 0,
     message: event.message.message,
   }
+  const sourceLine = span?.text?.[0]?.text
+  if (typeof sourceLine === "string") {
+    diagnostic.sourceLine = sourceLine
+  }
+  return diagnostic
 }
 
 export function warningIdentity(warning) {
   return JSON.stringify([warning.file, warning.code, warning.message])
 }
 
-export function findWarningRegressions(baseWarnings, headWarnings) {
+export function movedWarningIdentity(file, warning) {
+  return JSON.stringify([file, warning.code, warning.message, warning.sourceLine])
+}
+
+export function parseGitRenames(nulDelimitedOutput) {
+  const renames = new Map()
+  const fields = nulDelimitedOutput.split("\0")
+  let i = 0
+  while (i < fields.length) {
+    const status = fields[i++]
+    if (!status) break
+    if (status.startsWith("R")) {
+      const oldPath = fields[i++]
+      const newPath = fields[i++]
+      if (oldPath && newPath) {
+        renames.set(normalize(oldPath), normalize(newPath))
+      }
+    } else if (status.startsWith("C")) {
+      i += 2
+    } else {
+      i += 1
+    }
+  }
+  return renames
+}
+
+export function readGitRenames(repositoryRoot, baseCommit) {
+  const result = spawnSync(
+    "git",
+    ["-c", "diff.renames=true", "diff", "-M", "--name-status", "-z", baseCommit, "HEAD"],
+    { cwd: repositoryRoot, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+  )
+  if (result.status !== 0) {
+    throw new Error(
+      result.stderr || `git diff -M --name-status -z ${baseCommit} HEAD failed with exit ${result.status}`,
+    )
+  }
+  return parseGitRenames(result.stdout)
+}
+
+export function findWarningRegressions(baseWarnings, headWarnings, renamedFiles = new Map()) {
   const remainingBaseline = new Map()
+  const remainingRenamed = new Map()
+  const renamedTargets = new Set(renamedFiles.values())
+
   for (const warning of baseWarnings) {
-    const key = warningIdentity(warning)
-    remainingBaseline.set(key, (remainingBaseline.get(key) ?? 0) + 1)
+    const renamedTo = renamedFiles.get(warning.file)
+    if (renamedTo) {
+      if (typeof warning.sourceLine === "string") {
+        const key = movedWarningIdentity(renamedTo, warning)
+        remainingRenamed.set(key, (remainingRenamed.get(key) ?? 0) + 1)
+      }
+    } else {
+      const key = warningIdentity(warning)
+      remainingBaseline.set(key, (remainingBaseline.get(key) ?? 0) + 1)
+    }
   }
 
   const regressions = []
@@ -42,9 +98,17 @@ export function findWarningRegressions(baseWarnings, headWarnings) {
     const remaining = remainingBaseline.get(key) ?? 0
     if (remaining > 0) {
       remainingBaseline.set(key, remaining - 1)
-    } else {
-      regressions.push(warning)
+      continue
     }
+    if (renamedTargets.has(warning.file) && typeof warning.sourceLine === "string") {
+      const movedKey = movedWarningIdentity(warning.file, warning)
+      const movedRemaining = remainingRenamed.get(movedKey) ?? 0
+      if (movedRemaining > 0) {
+        remainingRenamed.set(movedKey, movedRemaining - 1)
+        continue
+      }
+    }
+    regressions.push(warning)
   }
   return regressions
 }
@@ -195,7 +259,8 @@ async function main() {
     })
     baseAdded = true
     const baseWarnings = await runClippy(baseWorktree, targetDir, toolchain)
-    const regressions = findWarningRegressions(baseWarnings, headWarnings)
+    const renamedFiles = readGitRenames(repositoryRoot, baseCommit)
+    const regressions = findWarningRegressions(baseWarnings, headWarnings, renamedFiles)
 
     if (regressions.length > 0) {
       console.error(`Clippy found ${regressions.length} warning regression(s) relative to ${base}:`)

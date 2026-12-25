@@ -75,6 +75,7 @@ impl LocalDaemonClient {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use crate::config::PersistedCloudRelayProfile;

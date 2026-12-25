@@ -18,6 +18,7 @@ use support::runtime_integration::{
 
 #[test]
 fn shared_opencode_endpoint_keeps_prompt_queue_running_without_managed_process() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let mock_server = MockOpenCodeServer::start(Duration::from_millis(50));
@@ -118,6 +119,7 @@ fn shared_opencode_endpoint_keeps_prompt_queue_running_without_managed_process()
 
 #[test]
 fn shared_opencode_idle_status_completes_the_prompt_without_hot_polling() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let mock_server = MockOpenCodeServer::start(Duration::from_millis(100));
@@ -217,6 +219,7 @@ fn shared_opencode_idle_status_completes_the_prompt_without_hot_polling() {
 
 #[test]
 fn event_stream_disconnect_reconnects_without_restarting_the_provider_run() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let fixture_path = create_opencode_fixture_script();
@@ -296,6 +299,7 @@ fn event_stream_disconnect_reconnects_without_restarting_the_provider_run() {
 
 #[test]
 fn event_stream_reconnect_retries_temporary_http_failures_without_restarting_the_provider_run() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let fixture_path = create_opencode_fixture_script();
@@ -383,6 +387,7 @@ fn event_stream_reconnect_retries_temporary_http_failures_without_restarting_the
 
 #[test]
 fn external_opencode_endpoint_accepts_prompts_and_streams_output() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let mock_server = MockOpenCodeServer::start(Duration::from_millis(50));
@@ -466,6 +471,7 @@ fn external_opencode_endpoint_accepts_prompts_and_streams_output() {
 
 #[test]
 fn launch_retries_temporary_event_subscription_failures() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let fixture_path = create_opencode_fixture_script();
@@ -511,6 +517,7 @@ fn launch_retries_temporary_event_subscription_failures() {
 
 #[test]
 fn shared_opencode_endpoint_routes_multi_agent_prompts_without_pty_exit() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let mock_server = MockOpenCodeServer::start(Duration::from_millis(50));
@@ -682,6 +689,7 @@ fn shared_opencode_endpoint_routes_multi_agent_prompts_without_pty_exit() {
 
 #[test]
 fn managed_opencode_fixture_without_target_port_fails_health_check() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let fixture_path = create_opencode_fixture_script();
@@ -735,6 +743,7 @@ fn managed_opencode_fixture_without_target_port_fails_health_check() {
 
 #[test]
 fn opencode_event_stream_does_not_depend_on_session_status_polling() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let fixture_path = create_opencode_fixture_script();
@@ -826,6 +835,7 @@ fn opencode_event_stream_does_not_depend_on_session_status_polling() {
 
 #[test]
 fn shared_opencode_tool_activity_keeps_prompt_alive_until_explicit_idle_after_followup_output() {
+    chariox_kernel::register_upper_app_bootstrap();
     let _guard = opencode_env_guard();
     let workspace = ExecutionWorkspace::new();
     let mock_server = MockOpenCodeServer::start(Duration::from_millis(1_000));

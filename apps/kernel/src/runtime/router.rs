@@ -64,10 +64,9 @@ mod runtime_tool_bridge;
 mod service_parity;
 mod skills_v2_dispatch;
 mod slice_relay_token_bridge;
+#[cfg(test)]
+pub(in crate::runtime) use slice_relay_token_bridge::ManagedSliceRelayIdentity;
 pub(crate) use slice_relay_token_bridge::ManagedSliceRelayTokenInstallRequest;
-pub(in crate::runtime) use slice_relay_token_bridge::{
-    managed_slice_relay_identity_from_environment, ManagedSliceRelayIdentity,
-};
 mod archived_rooms;
 mod provider_discovery;
 mod provider_updates;
@@ -79,7 +78,7 @@ mod voice_slices;
 pub(crate) const INTERACTIVE_COMMAND_QUEUE_LIMIT: usize = 128;
 
 #[derive(Clone)]
-pub(crate) struct CommandRouter {
+pub struct CommandRouter {
     /// Keeps the host App calls reach the kernel through alive as long as this router.
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     _routing_host: Arc<crate::runtime::app_event_routing_broker::RoutingHost>,
@@ -133,6 +132,28 @@ pub(crate) struct CommandRouter {
     local_ui_terminals: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
 }
 
+impl crate::runtime::state::JobRouterPort for CommandRouter {
+    fn kernel_gateway(&self) -> &Arc<crate::runtime::kernel_gateway::KernelGateway> {
+        CommandRouter::kernel_gateway(self)
+    }
+
+    fn origin_grant(
+        &self,
+        origin: crate::runtime::kernel_gateway::Origin,
+        kernel: &str,
+    ) -> Arc<dyn crate::room_exec::gateway_placement::GrantedSend> {
+        Arc::new(crate::room_exec::origin_grant::OriginGrant::new(
+            self.clone(),
+            origin,
+            kernel,
+        ))
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
 #[cfg(test)]
 impl CommandRouter {
     pub(crate) async fn send_now_order_for_test(
@@ -143,6 +164,7 @@ impl CommandRouter {
     }
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     mod agent_deadline_owner;

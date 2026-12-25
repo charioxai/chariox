@@ -4,7 +4,7 @@ import { makeRepo } from '../lib/check-fixture.mjs'
 import check from './no-kernel-credential-fetch.mjs'
 
 const peer = variants => `pub enum RelayPeerRequest {\n${variants}\n}\n`
-const files = (variants = '    CancelLeasedPrompt { session_id: String },\n') => ({ 'apps/kernel/src/transport/relay_peer.rs': peer(variants) })
+const files = (variants = '    CancelLeasedPrompt { session_id: String },\n') => ({ 'apps/kernel/base/src/transport/relay_peer.rs': peer(variants) })
 const planted = (r, label) => {
   const result = r.run(check.name)
   assert.equal(result.status, 1, label)
@@ -20,7 +20,7 @@ test('a peer protocol with no credential message passes', () => {
 
 test('a launch variant that carries a provider credential is red, with the line', () => {
   const r = makeRepo(files())
-  r.write('apps/kernel/src/transport/relay_peer.rs', peer('    CancelLeasedPrompt { session_id: String },\n    SubmitLeasedPrompt {\n        prompt: String,\n        provider_launch_credential: Option<RemoteProviderLaunchCredential>,\n    },'))
+  r.write('apps/kernel/base/src/transport/relay_peer.rs', peer('    CancelLeasedPrompt { session_id: String },\n    SubmitLeasedPrompt {\n        prompt: String,\n        provider_launch_credential: Option<RemoteProviderLaunchCredential>,\n    },'))
   assert.match(planted(r, 'launch'), /relay_peer\.rs:3: relay_peer\.rs RelayPeerRequest::SubmitLeasedPrompt moves a credential between kernels \(RemoteProviderLaunchCredential\)/)
   r.dispose()
 })
@@ -32,7 +32,7 @@ test('a request that asks another kernel for a Vault value is red', () => {
 })
 
 test('a response carrying a secret type is red', () => {
-  const r = makeRepo({ 'apps/kernel/src/transport/relay_peer.rs': 'pub enum RelayPeerResponse {\n    Fetched { value: RemoteCredentialSecretInput },\n}\n' })
+  const r = makeRepo({ 'apps/kernel/base/src/transport/relay_peer.rs': 'pub enum RelayPeerResponse {\n    Fetched { value: RemoteCredentialSecretInput },\n}\n' })
   assert.match(planted(r, 'response'), /RelayPeerResponse::Fetched moves a credential between kernels \(RemoteCredentialSecretInput\)/)
   r.dispose()
 })
@@ -57,16 +57,16 @@ test('a credential request outside the named exceptions is still red', () => {
 
 test('comments, strings and a test module do not count', () => {
   const r = makeRepo(files('    // ResolveHomeCredentialSecret { secret: RemoteCredentialSecretInput },\n    Note { text: String },\n'))
-  r.write('apps/kernel/src/transport/relay_peer.rs', `${peer('    Note { text: String },\n')}#[cfg(test)]\nmod tests {\n    pub enum RelayPeerRequest { Fake { secret: SecretToken } }\n}\n`)
+  r.write('apps/kernel/base/src/transport/relay_peer.rs', `${peer('    Note { text: String },\n')}#[cfg(test)]\nmod tests {\n    pub enum RelayPeerRequest { Fake { secret: SecretToken } }\n}\n`)
   assert.equal(r.run(check.name).status, 0)
   r.dispose()
 })
 
 test('a listed variant passes, an unlisted second one is red', () => {
   const variants = '    SubmitLeasedPrompt { c: Option<RemoteProviderLaunchCredential> },\n'
-  const r = makeRepo({ ...files(variants), 'scripts/checks/no-kernel-credential-fetch.allow.json': '[{"path":"apps/kernel/src/transport/relay_peer.rs","count":1,"why":"row 577"}]\n' })
+  const r = makeRepo({ ...files(variants), 'scripts/checks/no-kernel-credential-fetch.allow.json': '[{"path":"apps/kernel/base/src/transport/relay_peer.rs","count":1,"why":"row 577"}]\n' })
   assert.equal(r.run(check.name).status, 0)
-  r.write('apps/kernel/src/transport/relay_peer.rs', peer(`${variants}    FetchHomeVault { id: String },\n`))
+  r.write('apps/kernel/base/src/transport/relay_peer.rs', peer(`${variants}    FetchHomeVault { id: String },\n`))
   assert.match(planted(r, 'second'), /FetchHomeVault/)
   r.dispose()
 })
@@ -82,7 +82,7 @@ test('a credential type that starts with the marker is red', () => {
 
 test('an expiry-only Vault-locked response reports state without moving a credential', () => {
   for (const variant of ['ProviderAccountCopyTargetVaultLocked', 'WorkerVaultLocked']) {
-    const r = makeRepo({ 'apps/kernel/src/transport/relay_peer.rs': `pub enum RelayPeerResponse {
+    const r = makeRepo({ 'apps/kernel/base/src/transport/relay_peer.rs': `pub enum RelayPeerResponse {
     ${variant} { expires_at_ms: u64 },
 }
 ` })
@@ -92,7 +92,7 @@ test('an expiry-only Vault-locked response reports state without moving a creden
 
 test('a Vault-locked request or event still cannot ask another kernel for a value', () => {
   for (const enumName of ['RelayPeerRequest', 'RelayPeerEvent', 'PeerVaultState']) {
-    const r = makeRepo({ 'apps/kernel/src/transport/relay_peer.rs': `pub enum ${enumName} {
+    const r = makeRepo({ 'apps/kernel/base/src/transport/relay_peer.rs': `pub enum ${enumName} {
     ProviderAccountCopyTargetVaultLocked { expires_at_ms: u64 },
 }
 ` })
@@ -110,10 +110,17 @@ test('a Vault-locked response with any other payload remains red', () => {
     '(u64)',
     '{}',
   ]) {
-    const r = makeRepo({ 'apps/kernel/src/transport/relay_peer.rs': `pub enum RelayPeerResponse {
+    const r = makeRepo({ 'apps/kernel/base/src/transport/relay_peer.rs': `pub enum RelayPeerResponse {
     ProviderAccountCopyTargetVaultLocked ${fields},
 }
 ` })
     try { assert.match(planted(r, fields), /ProviderAccountCopyTargetVaultLocked moves a credential/) } finally { r.dispose() }
+  }
+})
+
+test('violations in both lower (base/src) and upper (src) relay_peer files are red', () => {
+  for (const file of ['apps/kernel/base/src/transport/relay_peer_extra.rs', 'apps/kernel/src/transport/relay_peer_extra.rs']) {
+    const r = makeRepo({ [file]: peer('    FetchExtraVaultSecret { id: String },\n') })
+    try { assert.match(planted(r, file), /RelayPeerRequest::FetchExtraVaultSecret moves a credential/) } finally { r.dispose() }
   }
 })

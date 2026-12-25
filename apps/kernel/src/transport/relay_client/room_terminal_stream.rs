@@ -466,6 +466,7 @@ impl Reader {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod protocol_shape {
     use super::*;

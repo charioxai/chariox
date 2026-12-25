@@ -42,7 +42,6 @@ mod connected_relays;
 mod connection_config;
 mod connection_state;
 mod connector;
-pub(crate) use connector::relay_refusal;
 mod daemon_requests;
 #[cfg(test)]
 pub(crate) use daemon_requests::{forwarded_answer, forwarded_answer_asked, MAX_REPLY_BYTES};
@@ -76,14 +75,15 @@ pub mod rtc_dial;
 mod sender_identity;
 mod subscriptions;
 mod turn_client;
-pub(crate) use browser_input_order::{
-    release_input_turn, send_now_key, serve_holding, BrowserInputOrder,
-};
+pub(crate) use browser_input_order::{send_now_key, serve_holding, BrowserInputOrder};
 use cloud_presence::CloudPresencePublisher;
 #[cfg(test)]
 pub(crate) use connected_relays::ConnectedWorkerRig;
+#[cfg(test)]
+pub(crate) use connected_relays::SlicePrivateRelayConnector;
 pub(crate) use connected_relays::{
-    ConnectedRelays, SlicePrivateRelayConnector, SlicePrivateRelayConnectors,
+    relay_peer_client_port_for_state, relay_peer_port_for_state, ConnectedRelays,
+    SlicePrivateRelayConnectors,
 };
 use connection_config::{relay_config_continuity, RelayConfigContinuity};
 use connection_state::{
@@ -103,12 +103,17 @@ use incoming_envelopes::{IncomingEnvelopeContext, RelayReconnectGate};
 use incoming_tasks::IncomingEnvelopeTasks;
 use local_browser::LocalBrowserDirect;
 pub(crate) use metadata_client::MainConnection;
-pub(crate) use peer_client::peer_reply_unreadable;
 #[cfg(test)]
 pub(crate) use peer_client::relay_peer_response_timed_out;
-#[cfg(test)]
+#[cfg(all(test, feature = "test-group-surface"))]
+pub use peer_client::send_peer_request_via_connected_relay_with_timeout;
+#[cfg(all(test, feature = "test-group-surface"))]
 pub use peer_client::send_peer_request_via_relay;
-pub(crate) use peer_client::send_peer_request_via_temporary_connection_with_optional_timeout;
+pub use peer_client::send_peer_request_via_temporary_connection;
+#[cfg(test)]
+pub use peer_client::send_peer_request_via_temporary_connection_with_timeout;
+#[cfg(all(test, feature = "test-group-state"))]
+pub use peer_client::LEASED_PROMPT_SUBMIT_RESPONSE_TIMEOUT;
 pub(crate) use peer_client::{
     enqueue_peer_request_via_connected_relay_authorized,
     enqueue_peer_request_via_connected_relay_with_timeout,
@@ -118,15 +123,10 @@ pub(crate) use peer_client::{
     send_peer_request_via_connected_relay_authorized,
     send_peer_request_via_temporary_connection_authenticated,
     send_peer_request_via_temporary_connection_authorized, RelayPeerResponseWaiter,
-    RELAY_PEER_RESPONSE_TIMED_OUT,
 };
 use peer_client::{resolve_pending_peer_response, RelayPeerResponseEnvelope};
-pub use peer_client::{
-    send_peer_request_via_connected_relay, send_peer_request_via_connected_relay_with_timeout,
-    send_peer_request_via_temporary_connection,
-    send_peer_request_via_temporary_connection_with_timeout, LEASED_PROMPT_SUBMIT_RESPONSE_TIMEOUT,
-};
-pub(crate) use peer_direct::{PEER_DIRECT_AMBIGUOUS_CODE, PEER_DIRECT_DISCONNECTED_CODE};
+#[cfg(test)]
+pub(crate) use peer_direct::PEER_DIRECT_DISCONNECTED_CODE;
 use peer_events::{handle_daemon_peer_event, pump_leased_projection_events};
 use peer_requests::handle_daemon_peer_request;
 #[cfg(test)]
@@ -426,7 +426,9 @@ fn relay_envelope_uses_event_lane(envelope: &RelayEnvelope) -> bool {
 
 type RelayCommandResultCache = Arc<CommandResultCache>;
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod admission_drill;
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;

@@ -1,11 +1,15 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use crate::durable_state::{
     app_installation_staging::AppVerifiedInstallationMutation as Install,
     app_publishers::AppPublisherMutation,
     apps::{AppRegistryMutation, AppRegistryOutcome},
 };
+#[allow(unused_imports)]
+use crate::runtime::state::DaemonAppStateExt as _;
 use chariox_app_runtime::{
     installation::{CapabilityApproval, CapabilityDecision, VerifiedInstallCandidate},
     publisher_trust::TrustDecision,

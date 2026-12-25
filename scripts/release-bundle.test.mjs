@@ -41,7 +41,7 @@ async function bundleInputs(root, target) {
   await copyFile(join(repository, 'deploy/release-bundle/install.sh'), join(source, 'deploy/release-bundle/install.sh'));
   await put(join(source, 'LICENSE'), 'license');
   await put(join(source, 'THIRD_PARTY_LICENSES.md'), 'third-party licences');
-  await put(join(source, 'apps/kernel/src/local/api/types.rs'), 'pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1013;\n');
+  await put(join(source, 'apps/kernel/base/src/local/api/types.rs'), 'pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1013;\n');
   const sliceBuildContext = join(root, 'slice-build-context');
   await put(join(sliceBuildContext, 'apps/kernel/slice-linux-docker/runtime-source-roots.txt'), 'apps/kernel\n');
   await put(join(sliceBuildContext, 'apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh'), '#!/bin/sh\n', 0o755);
@@ -67,8 +67,8 @@ async function fixture(context, { target = 'linux-x64', runtimeCommit = commit }
 
 test('a bundle whose source states no kernel protocol is refused', async (context) => {
   const { options } = await fixture(context);
-  await rm(join(options.sourceRoot, 'apps/kernel/src/local/api/types.rs'));
-  await assert.rejects(assemble(options), /apps\/kernel\/src\/local\/api\/types\.rs/);
+  await rm(join(options.sourceRoot, 'apps/kernel/base/src/local/api/types.rs'));
+  await assert.rejects(assemble(options), /apps\/kernel\/base\/src\/local\/api\/types\.rs/);
 });
 
 test('a bundle names the slice image of its release and refuses one it cannot use', async (context) => {
@@ -265,7 +265,7 @@ test('the slice build context exports committed roots and every Dockerfile input
 test('the bundle and install.sh put the slice build context where a release kernel looks for it', async () => {
   // A release kernel never uses its build checkout: it looks beside its real bin/, then system-wide
   // (installed_slice_script, covered by the kernel's own tests).
-  const kernel = await readFile(join(repository, 'apps/kernel/src/slice/local_docker.rs'), 'utf8');
+  const kernel = await readFile(join(repository, 'apps/kernel/base/src/slice/local_docker.rs'), 'utf8');
   const constant = name => kernel.match(new RegExp(`const ${name}: &str =\\s*"([^"]+)";`))?.[1];
   assert.equal(constant('RELEASE_SLICE_BUILD_CONTEXT'), SLICE_CONTEXT);
   assert.equal(constant('SLICE_DOCKER_PROVISIONER'), SLICE_PROVISIONER);

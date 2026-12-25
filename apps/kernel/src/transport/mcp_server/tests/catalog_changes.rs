@@ -2,7 +2,7 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-pub(super) struct Scratch(pub std::path::PathBuf);
+pub struct Scratch(pub std::path::PathBuf);
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);

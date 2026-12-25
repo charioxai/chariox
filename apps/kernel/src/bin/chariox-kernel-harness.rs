@@ -2,6 +2,7 @@ use chariox_kernel::local::run_local_harness;
 use chariox_kernel::{DaemonApp, DaemonConfig};
 
 fn main() -> Result<(), chariox_kernel::DaemonError> {
+    chariox_kernel::register_upper_app_bootstrap();
     let app = DaemonApp::bootstrap(DaemonConfig::for_tests())?;
     let report = run_local_harness(app)?;
 

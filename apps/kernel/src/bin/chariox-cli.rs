@@ -627,6 +627,7 @@ fn oldest_modified_time(paths: &[PathBuf]) -> Result<SystemTime, String> {
     Ok(oldest)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::{assess_cli_build_freshness, parse_serve_target, ServeTarget};

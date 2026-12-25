@@ -1,5 +1,7 @@
 #![allow(unused_imports)]
 use super::support::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use crate::session::PromptSubmissionOutcome;
 use futures_util::{SinkExt, StreamExt};
 use tokio::time::timeout;

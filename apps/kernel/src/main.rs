@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use chariox_kernel::{DaemonApp, DaemonConfig};
+use chariox_kernel::{DaemonApp, DaemonAppLifecycleExt as _, DaemonConfig};
 use std::time::Instant;
 
 mod allocator;
@@ -387,6 +387,7 @@ async fn async_main(
         }
     };
     chariox_kernel::provider::take_back_left_opencode_notes();
+    chariox_kernel::register_upper_app_bootstrap();
     let bootstrap_started = Instant::now();
     let app = DaemonApp::bootstrap(config)?;
     chariox_kernel::logging::info_with_fields(

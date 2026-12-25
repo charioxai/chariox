@@ -632,12 +632,12 @@ test("native release artifact exporter is inventoried separately from release ac
 
 test("current Path-1 source keeps the slice lease in the kernel launch boundary", () => {
   const source = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
-  const bootstrap = source("../../../apps/kernel/src/managed_bootstrap/mod.rs");
+  const bootstrap = source("../../../apps/kernel/base/src/managed_bootstrap/mod.rs");
   const supervisor = source("../../../apps/kernel/src/managed_bootstrap/supervisor.rs");
-  const broker = source("../../../apps/kernel/src/slice/local_docker/broker.rs");
-  const provider = source("../../../apps/kernel/src/provider/managed_isolation.rs");
+  const broker = source("../../../apps/kernel/base/src/slice/local_docker/broker.rs");
+  const provider = source("../../../apps/kernel/base/src/provider/managed_isolation.rs");
 
-  const kernelBrokerEnvStart = bootstrap.indexOf("pub(crate) const PATH1_KERNEL_SLICE_BROKER_ENVS");
+  const kernelBrokerEnvStart = bootstrap.indexOf("pub const PATH1_KERNEL_SLICE_BROKER_ENVS");
   const kernelBrokerEnvEnd = bootstrap.indexOf("];", kernelBrokerEnvStart);
   assert.ok(kernelBrokerEnvStart >= 0 && kernelBrokerEnvEnd > kernelBrokerEnvStart);
   const kernelBrokerEnvs = bootstrap.slice(kernelBrokerEnvStart, kernelBrokerEnvEnd);
@@ -1108,7 +1108,7 @@ test("an expected manual declaration that disappears is an unresolved audit gap"
 test("a scoped runtime audit does not classify unrelated inline tests", () => {
   withFixture({}, (fixture) => {
     const rule = SOURCE_AUDIT_RULES.find((rule) => rule.id === "official-provider-adapter-wiring");
-    const source = readFileSync(new URL("../../../apps/kernel/src/provider/registry.rs", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../apps/kernel/base/src/provider/registry.rs", import.meta.url), "utf8");
     fixture.addFile(rule.path, source, "100644", rule.blob);
     const report = collect(fixture);
     const entries = report.entries.filter((entry) => entry.path === rule.path);
@@ -1125,7 +1125,7 @@ test("a scoped runtime audit does not classify unrelated inline tests", () => {
 test("slice placement observations remain separate from independent removal findings", () => {
   withFixture({}, (fixture) => {
     const rule = SOURCE_AUDIT_RULES.find((rule) => rule.id === "machine-scoped-slice-creation-and-placement");
-    const source = readFileSync(new URL("../../../apps/kernel/src/slice/store.rs", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../apps/kernel/base/src/slice/store.rs", import.meta.url), "utf8");
     fixture.addFile(rule.path, source, "100644", rule.blob);
     const report = collect(fixture);
     const group = report.sourceClassifications.find((group) => group.ruleId === rule.id);
@@ -1141,7 +1141,7 @@ test("slice placement observations remain separate from independent removal find
 test("machine enrollment data shapes get explicit candidates without widening source review", () => {
   withFixture({}, (fixture) => {
     const rule = SOURCE_AUDIT_RULES.find((rule) => rule.id === "managed-bootstrap-machine-profile-shape");
-    const source = readFileSync(new URL("../../../apps/kernel/src/managed_bootstrap/cloud.rs", import.meta.url), "utf8");
+    const source = readFileSync(new URL("../../../apps/kernel/base/src/managed_bootstrap/cloud.rs", import.meta.url), "utf8");
     fixture.addFile(rule.path, source, "100644", rule.blob);
     const report = collect(fixture);
     const candidate = report.entries.find((entry) => entry.path === rule.path && entry.symbol === "ManagedCloudRelayProfile");
@@ -2202,8 +2202,8 @@ test("MP-11 native source/config/installer formats and exact fixture exclusions"
     assert.equal(classifyProductionPath("packages/app-package/fuzz/seeds/" + path), null);
   }
   assert.equal(classifyProductionPath("packages/app-package/fuzz/seeds/signed/execution.rs"), "rust");
-  assert.equal(classifyProductionPath("apps/kernel/src/runtime/state/testdata/claude-setup-token-2.1.281-start.pty"), null);
-  for (const path of ["packages/app-package/fuzz/seeds/signed/4", "apps/kernel/src/runtime/state/testdata/other.pty",
+  assert.equal(classifyProductionPath("apps/kernel/src/runtime/state_tests/testdata/claude-setup-token-2.1.281-start.pty"), null);
+  for (const path of ["packages/app-package/fuzz/seeds/signed/4", "apps/kernel/src/runtime/state_tests/testdata/other.pty",
     "scripts/macos-pkg/preinstall"]) {
     assert.throws(() => classifyProductionPath(path), /unclassified production/);
   }
@@ -2490,7 +2490,7 @@ for (const [name, lines] of [
 
 
 for (const [path, blob] of [
-  ["apps/kernel/src/runtime/state/testdata/claude-setup-token-2.1.281-start.pty", "d95a0f81eeed8d1ed7d7c015148db4ae94fcecba"],
+  ["apps/kernel/src/runtime/state_tests/testdata/claude-setup-token-2.1.281-start.pty", "d95a0f81eeed8d1ed7d7c015148db4ae94fcecba"],
   ["packages/app-package/fuzz/seeds/archive/0", "26bc3530acf221ec9be6f0aec5dac3afa24ea72c"],
   ["packages/app-package/fuzz/seeds/signed/0", "cc0d165b5ec9e865402a8192fce4003e3a0095a4"],
   ["packages/app-package/fuzz/seeds/signed/1", "d8313ed338ac58bed4f958eed6ed672edc6daabd"],

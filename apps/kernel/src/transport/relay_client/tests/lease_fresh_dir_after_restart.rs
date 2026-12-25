@@ -2,6 +2,8 @@
 //! and keeps it when its binding is renewed after the worker kernel restarted.
 //! Real local relay and worker kernel with the supplementary managed-dev-stub provider.
 use super::support::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 
 #[test]
 fn a_remote_child_without_a_folder_is_renewed_in_its_own_folder_after_the_worker_restarts() {

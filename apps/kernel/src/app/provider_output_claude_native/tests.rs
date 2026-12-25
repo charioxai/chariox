@@ -10,6 +10,44 @@ mod typed_leased_skill;
 
 use super::transcript::ClaudeTranscriptCursor;
 use super::*;
+use crate::app::DaemonApp;
+use crate::app::KernelPromptDispatch;
+use crate::error::DaemonError;
+use crate::provider::ProviderNativeInteractionBridge;
+use crate::provider::ProviderPromptSignalBatch;
+use crate::provider::RuntimeProviderRun;
+use crate::session::unix_epoch_ms;
+use crate::session::PromptAttachment;
+use crate::session::RuntimeInteraction;
+use crate::session::RuntimeInteractionKind;
+use crate::terminal::TerminalOutputKind;
+use chariox_kernel_base::app::provider_output_claude_native::attachments::format_claude_attachment_context;
+use chariox_kernel_base::app::provider_output_claude_native::attachments::join_claude_context;
+use chariox_kernel_base::app::provider_output_claude_native::permission::claude_headless_bypass_confirmation_visible;
+use chariox_kernel_base::app::provider_output_claude_native::permission::claude_headless_bypass_selection_pending;
+use chariox_kernel_base::app::provider_output_claude_native::permission::claude_headless_composer_visible;
+use chariox_kernel_base::app::provider_output_claude_native::permission::claude_headless_prompt_waiting_in_composer;
+use chariox_kernel_base::app::provider_output_claude_native::permission::claude_native_marker;
+use chariox_kernel_base::app::provider_output_claude_native::permission::claude_permission_recent_file;
+use chariox_kernel_base::app::provider_output_claude_native::permission::claude_rendered_permission_details;
+use chariox_kernel_base::app::provider_output_claude_native::permission::claude_rendered_permission_visible;
+use chariox_kernel_base::app::provider_output_claude_native::permission::read_claude_headless_submit_retry;
+use chariox_kernel_base::app::provider_output_claude_native::permission::should_bridge_claude_permission;
+use chariox_kernel_base::app::provider_output_claude_native::permission::take_claude_permission_inputs;
+use chariox_kernel_base::app::provider_output_claude_native::permission::take_matching_claude_hook_permission_tombstone;
+use chariox_kernel_base::app::provider_output_claude_native::permission::timestamp_millis;
+use chariox_kernel_base::app::provider_output_claude_native::permission::update_claude_permission_recent;
+use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_headless_bypass_selection_marker;
+use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_headless_startup_wait_marker;
+use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_headless_submit_retry;
+use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_hook_permission_tombstone;
+use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_native_marker;
+use chariox_kernel_base::app::provider_output_claude_native::permission::write_claude_permission_input;
+use chariox_kernel_base::app::provider_output_claude_native::transcript::drain_claude_transcript_file;
+use chariox_kernel_base::app::provider_output_claude_native::transcript::drain_claude_transcript_file_since;
+use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
 
 #[derive(Clone, Default)]
 struct RecordingPermissionBridge {
@@ -40,162 +78,7 @@ impl ProviderNativeInteractionBridge for RecordingPermissionBridge {
     }
 }
 
-#[derive(Clone)]
-pub(crate) struct StartupTrustBridge {
-    interactions: std::sync::Arc<std::sync::Mutex<Vec<RuntimeInteraction>>>,
-    resolution: std::sync::Arc<(
-        std::sync::Mutex<Option<crate::provider::ProviderNativeInteractionResolution>>,
-        std::sync::Condvar,
-    )>,
-}
-
-impl Default for StartupTrustBridge {
-    fn default() -> Self {
-        Self {
-            interactions: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            resolution: std::sync::Arc::new((
-                std::sync::Mutex::new(None),
-                std::sync::Condvar::new(),
-            )),
-        }
-    }
-}
-
-impl StartupTrustBridge {
-    fn wait_for_interaction(&self) -> RuntimeInteraction {
-        self.wait_for_interaction_with_pump(|| {})
-    }
-
-    pub(crate) fn wait_for_interaction_with_pump(
-        &self,
-        mut pump: impl FnMut(),
-    ) -> RuntimeInteraction {
-        for _ in 0..500 {
-            pump();
-            if let Some(interaction) = self
-                .interactions
-                .lock()
-                .expect("startup trust interactions should not be poisoned")
-                .first()
-                .cloned()
-            {
-                return interaction;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("workspace trust interaction was not projected");
-    }
-
-    fn resolve(&self, choice_id: &str, reply: &str) {
-        let (lock, wake) = &*self.resolution;
-        *lock
-            .lock()
-            .expect("startup trust resolution should not be poisoned") =
-            Some(crate::provider::ProviderNativeInteractionResolution {
-                status: "answered".to_string(),
-                choice_id: Some(choice_id.to_string()),
-                reply: Some(reply.to_string()),
-                withdrawn: false,
-            });
-        wake.notify_all();
-    }
-
-    pub(crate) fn resolve_default_no(&self) {
-        let (lock, wake) = &*self.resolution;
-        *lock
-            .lock()
-            .expect("startup trust resolution should not be poisoned") =
-            Some(crate::provider::ProviderNativeInteractionResolution {
-                status: "timed_out".to_string(),
-                choice_id: Some("deny".to_string()),
-                reply: Some("deny".to_string()),
-                withdrawn: false,
-            });
-        wake.notify_all();
-    }
-
-    pub(crate) fn resolve_withdrawn(&self) {
-        let (lock, wake) = &*self.resolution;
-        *lock
-            .lock()
-            .expect("startup trust resolution should not be poisoned") =
-            Some(crate::provider::ProviderNativeInteractionResolution {
-                status: "timed_out".to_string(),
-                choice_id: None,
-                reply: None,
-                withdrawn: true,
-            });
-        wake.notify_all();
-    }
-}
-
-impl ProviderNativeInteractionBridge for StartupTrustBridge {
-    fn request_blocking(
-        &self,
-        _session_id: &str,
-        interaction: RuntimeInteraction,
-    ) -> Result<crate::provider::ProviderNativeInteractionResolution, DaemonError> {
-        self.interactions
-            .lock()
-            .expect("startup trust interactions should not be poisoned")
-            .push(interaction);
-        let (lock, wake) = &*self.resolution;
-        let mut resolution = lock
-            .lock()
-            .expect("startup trust resolution should not be poisoned");
-        while resolution.is_none() {
-            resolution = wake
-                .wait(resolution)
-                .expect("startup trust resolution wait should not be poisoned");
-        }
-        Ok(resolution
-            .take()
-            .expect("startup trust resolution should be available"))
-    }
-}
-
-pub(crate) fn startup_readiness_run(
-    session_id: &str,
-    agent_id: &str,
-    provider_run_id: &str,
-    context_file: &std::path::Path,
-    events_file: &std::path::Path,
-    pty_command: String,
-) -> RuntimeProviderRun {
-    let request = crate::provider::LaunchProviderRequest::new(
-        session_id,
-        "claude",
-        "claude-headless",
-        "default",
-        "claude-opus",
-    )
-    .with_agent_id(agent_id)
-    .with_client_interface(crate::provider::ProviderClientInterface::NativeTui);
-    RuntimeProviderRun::new(
-        provider_run_id,
-        &request,
-        crate::provider::ProviderLaunchResult {
-            endpoint_mode: crate::provider::AgentEndpointMode::Managed,
-            process_label: format!("{provider_run_id}-process"),
-            pty_target: Some(provider_run_id.to_string()),
-            pty_program: Some("/bin/sh".to_string()),
-            pty_args: vec!["-lc".to_string(), pty_command],
-            pty_env: std::collections::BTreeMap::from([
-                (
-                    "CHARIOX_CLAUDE_NATIVE_CONTEXT".to_string(),
-                    context_file.display().to_string(),
-                ),
-                (
-                    "CHARIOX_CLAUDE_NATIVE_EVENTS".to_string(),
-                    events_file.display().to_string(),
-                ),
-            ]),
-            pty_env_remove: Vec::new(),
-            working_directory: None,
-            structured_endpoint: None,
-        },
-    )
-}
+pub use super::startup_test_helpers::{startup_readiness_run, StartupTrustBridge};
 
 #[test]
 fn claude_permission_recent_appends_every_drain_as_received() {
@@ -4749,20 +4632,19 @@ fn claude_native_skill_retry_recognizes_the_prepared_invocation_in_the_composer(
 
 mod skill_hook_fakes {
     use super::*;
-    pub(super) static HOOK_RECEIPTS: std::sync::Mutex<Vec<String>> =
-        std::sync::Mutex::new(Vec::new());
+    pub static HOOK_RECEIPTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     /// A typed worker load handed to the bridge.
     #[derive(Clone, Debug, PartialEq)]
-    pub(super) struct TypedReceipt {
-        pub(super) provider_run_id: String,
-        pub(super) prompt_id: String,
-        pub(super) skill_id: String,
-        pub(super) digest: String,
-        pub(super) home_prompt_id: Option<String>,
+    pub struct TypedReceipt {
+        pub provider_run_id: String,
+        pub prompt_id: String,
+        pub skill_id: String,
+        pub digest: String,
+        pub home_prompt_id: Option<String>,
     }
-    pub(super) static TYPED_RECEIPTS: std::sync::Mutex<Vec<TypedReceipt>> =
+    pub static TYPED_RECEIPTS: std::sync::Mutex<Vec<TypedReceipt>> =
         std::sync::Mutex::new(Vec::new());
-    pub(super) struct DeliverSkill;
+    pub struct DeliverSkill;
     impl crate::provider::skill_delivery::SkillPromptBridge for DeliverSkill {
         fn acknowledge_hook_context(
             &self,
@@ -4906,7 +4788,7 @@ mod skill_hook_fakes {
     }
     /// A local `$name` that the harness loads through its own `/name` command, so the
     /// kernel pins no skill body of its own.
-    pub(super) struct RedirectSkill;
+    pub struct RedirectSkill;
     impl crate::provider::skill_delivery::SkillPromptBridge for RedirectSkill {
         fn acknowledge_prompt(
             &self,
@@ -4971,7 +4853,7 @@ mod skill_hook_fakes {
             ))
         }
     }
-    pub(super) struct PassthroughPolicy;
+    pub struct PassthroughPolicy;
     impl NativePromptHandoffPolicy for PassthroughPolicy {
         fn prepare_context(
             &self,
@@ -5019,8 +4901,8 @@ mod skill_hook_fakes {
     /// Counts the turns the provider accepted, which is when a pending
     /// conversation handoff is consumed.
     #[derive(Default)]
-    pub(super) struct CountingPolicy {
-        pub(super) accepted: std::sync::atomic::AtomicUsize,
+    pub struct CountingPolicy {
+        pub accepted: std::sync::atomic::AtomicUsize,
     }
     impl NativePromptHandoffPolicy for CountingPolicy {
         fn prepare_context(

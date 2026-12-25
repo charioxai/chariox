@@ -13,6 +13,7 @@ use crate::local::{
 use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
 use crate::test_support::TestTempDir;
+use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -836,7 +837,7 @@ impl LockRouterHarness {
         std::env::set_var("CHARIOX_HOME", temp.path().join("home"));
         let mut app = crate::DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
         if let Some(device) = device {
-            app.device = Arc::new(device);
+            app.set_device_services(Arc::new(device));
         }
         let router = Arc::new(CommandRouter::with_interactive_capacity(
             Arc::new(Mutex::new(app)),

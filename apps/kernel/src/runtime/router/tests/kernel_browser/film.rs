@@ -2,6 +2,7 @@
 use super::*;
 use crate::device::{DeviceEnvironment, DeviceServices};
 use crate::local::KernelBrowserFilmSpot;
+use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 
@@ -42,10 +43,10 @@ async fn check() {
     let screen = root.path().join("wayland-0");
     let _screen = UnixListener::bind(&screen).unwrap();
     let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
-    app.device = Arc::new(DeviceServices::new(DeviceEnvironment {
+    app.set_device_services(Arc::new(DeviceServices::new(DeviceEnvironment {
         runtime_dir: Some(root.path().into()),
         ..DeviceEnvironment::without_buses(root.path())
-    }));
+    })));
     let router = CommandRouter::with_interactive_capacity(Arc::new(Mutex::new(app)), 4);
     let state = router.runtime_state();
     let user = crate::session::DEFAULT_LOCAL_USER_ID;

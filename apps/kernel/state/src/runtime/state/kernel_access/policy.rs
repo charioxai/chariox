@@ -1,0 +1,693 @@
+use super::*;
+
+impl KernelRuntimeState {
+    pub fn audit_access_terminal_attempt(
+        &self,
+        terminal: &str,
+        user: &str,
+        command_id: &str,
+        answer: &RespondToInteractionRequest,
+    ) -> Result<(), DaemonError> {
+        let pending = self
+            .owned
+            .pending_interactions
+            .write()
+            .get(&answer.interaction_id)
+            .cloned();
+        let Some(pending) = pending.filter(|p| {
+            p.session_id == answer.session_id
+                && p.kernel_operation_owner.as_deref() == Some(user)
+                && p.passkey_prompt.as_ref().is_some_and(|p| {
+                    matches!(
+                        p.kind,
+                        PasskeyPromptKind::AccessGrant
+                            | PasskeyPromptKind::AccessExtension
+                            | PasskeyPromptKind::Sudo
+                    )
+                })
+        }) else {
+            return Ok(());
+        };
+        let prompt = pending.passkey_prompt.as_ref().expect("access prompt");
+        self.owned.durable_state_store.append_event("kernel_access.terminal_answer", Some(command_id.into()),
+            serde_json::json!({"terminal_id":terminal,"user_id":user,"connection_class":KernelConnectionClass::Terminal,
+                "interaction_id":prompt.interaction_id,"choice_id":answer.choice_id,"outcome":"submitted"}))?;
+        // critical_approval.passkey records verification under this same interaction id.
+        Ok(())
+    }
+
+    /// Every ordinary request on this LOCAL kernel; no grant-specific session scope.
+    pub fn authorize_external_request(
+        &self,
+        grant_id: &str,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        if grant_id.starts_with("sudo:") {
+            return self.authorize_sudo_request(grant_id, request).map(|_| ());
+        }
+        if grant_id.starts_with(super::reach::REACH_PREFIX) {
+            return self.authorize_reach_request(grant_id, request);
+        }
+        if carries_passkey(request) {
+            return Err(Refusal::HumanOnly.error());
+        }
+        let owner = self.grant_owner(grant_id)?;
+        if grant_restricted_request(grant_id, request) || is_messages_rule_write(request) {
+            self.audit_human_only_denial(grant_id, &owner);
+            return Err(Refusal::HumanOnly.error());
+        }
+        if self.answers_a_person_only_card(request) {
+            self.audit_human_only_denial(grant_id, &owner);
+            return Err(Refusal::PersonCard.error());
+        }
+        Ok(())
+    }
+
+    /// Origin half of a forwarded request: the grant is live and the request
+    /// shape is allowed. The interaction an answer belongs to is owned by the
+    /// target kernel, which classifies it itself (`authorize_on_behalf_of_request`).
+    pub fn authorize_gateway_request(
+        &self,
+        grant_id: &str,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        if carries_passkey(request) {
+            return Err(Refusal::HumanOnly.error());
+        }
+        authorize_local_only_request(request)?;
+        if let Some(user_id) = grant_id.strip_prefix(super::reach::OWNER_GRANT_PREFIX) {
+            return if self.is_gateway_owner(user_id) {
+                Ok(())
+            } else {
+                Err(error(
+                    "only this kernel's owner uses the owner's gateway grant",
+                ))
+            };
+        }
+        if let Some(refusal) =
+            messages_write_refusal(&self.forwarding_grant_id(grant_id, request), request)
+        {
+            let owner = if grant_id.starts_with(super::reach::REACH_PREFIX) {
+                self.reach_for_id(grant_id)
+                    .ok_or_else(|| error("reach ended: the agent's run is no longer live"))?
+                    .owner_user_id
+            } else if grant_id.starts_with("sudo:") {
+                self.sudo_window_bound(grant_id)?.owner_user_id
+            } else {
+                self.grant_owner(grant_id)?
+            };
+            self.audit_human_only_denial(grant_id, &owner);
+            return Err(refusal.error());
+        }
+        if grant_id.starts_with(super::reach::REACH_PREFIX) {
+            return self.authorize_reach_request(grant_id, request);
+        }
+        let owner = if grant_id.starts_with("sudo:") {
+            self.sudo_window_bound(grant_id)?.owner_user_id
+        } else {
+            self.grant_owner(grant_id)?
+        };
+        if grant_restricted_request(grant_id, request) {
+            self.audit_human_only_denial(grant_id, &owner);
+            return Err(Refusal::HumanOnly.error());
+        }
+        Ok(())
+    }
+
+    /// An owner's agent (`reach:<run>`) has the owner's authority here and, through the
+    /// gateway, on the owner's other kernels: no card, passkey or /sudo, except what goes
+    /// through the person (payments, secrets).
+    pub fn authorize_reach_request(
+        &self,
+        id: &str,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        let caller = self
+            .reach_for_id(id)
+            .ok_or_else(|| error("reach ended: the agent's run is no longer live"))?;
+        let assistant_allowed = assistant_allowed_request(request) && self.reach_is_assistant(id);
+        if !assistant_allowed {
+            match super::reach::reach_need(request) {
+                super::reach::ReachNeed::Owner => {}
+                super::reach::ReachNeed::HumanOnly | super::reach::ReachNeed::Excluded => {
+                    self.audit_human_only_denial(id, &caller.owner_user_id);
+                    return Err(Refusal::HumanOnly.error());
+                }
+            }
+        }
+        self.refuse_request_while_locked(&caller.agent_id, request)?;
+        if self.answers_a_person_only_card(request) {
+            self.audit_human_only_denial(id, &caller.owner_user_id);
+            return Err(Refusal::PersonCard.error());
+        }
+        // A time-limit card is any of the owner's agents' to answer, except the agent's own: like
+        // `SetAgentDeadline`, no agent extends itself.
+        if let LocalDaemonRequest::RespondToInteraction(answer) = request {
+            if super::super::agent_deadline_status::deadline_card_agent(&answer.interaction_id)
+                == Some(caller.agent_id.as_str())
+            {
+                return Err(error(
+                    "an agent does not answer its own time limit: the person or another agent does",
+                ));
+            }
+        }
+        // No session has an empty id, so the request cannot work as written.
+        if matches!(
+            crate::runtime::session_membership::scope::request_session_scope(request),
+            Some(crate::runtime::session_membership::scope::SessionMembershipScope::SessionId(id))
+                if id.trim().is_empty()
+        ) {
+            return Err(error(
+                "this kernel request names an empty session_id; pass a session id from chariox.room.overview or ListSessions",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Who a linked-kernel directory request acts for: the owner's own grant holder, or the owner's Room agent
+    /// on its live run. `None` is a caller that is neither, and the request is refused.
+    pub fn account_kernel_actor(
+        &self,
+        command: &crate::runtime::command::KernelCommand,
+    ) -> Option<String> {
+        if let Some(grant_id) = command.external_grant_id() {
+            // An elevated agent's request carries its sudo window's identity: the window, still bound to the
+            // running turn it was authorized for, names the owner and the agent the audit records.
+            if grant_id.starts_with("sudo:") {
+                let window = self.sudo_window_bound(&grant_id).ok()?;
+                return self
+                    .is_gateway_owner(&window.owner_user_id)
+                    .then_some(window.agent_id);
+            }
+            if grant_id.starts_with(super::reach::REACH_PREFIX) {
+                let reach = self.reach_for_id(&grant_id)?;
+                return self
+                    .is_gateway_owner(&reach.owner_user_id)
+                    .then_some(reach.agent_id);
+            }
+            let grant = self.access_grant_summary(&grant_id)?;
+            return self
+                .is_gateway_owner(&grant.owner_user_id)
+                .then_some(grant.grant_id);
+        }
+        if let Some(reach_id) = command.reach_caller_id() {
+            let reach = self.reach_for_id(&reach_id)?;
+            return self
+                .is_gateway_owner(&reach.owner_user_id)
+                .then_some(reach.agent_id);
+        }
+        if command.caller.caller_kind != crate::runtime::command::KernelCallerKind::Metaagent {
+            return None;
+        }
+        let run = command.provider_run_id.as_deref()?;
+        let reach = self.reach_for_id(&format!("{}{run}", super::reach::REACH_PREFIX))?;
+        (command.caller.metaagent_id.as_deref() == Some(reach.agent_id.as_str()))
+            .then_some(reach.agent_id)
+    }
+
+    /// The kernel owner is the one person who forwards to the owner's other kernels without
+    /// an access grant: the owner's own gateway grant on this kernel.
+    pub fn is_gateway_owner(&self, user_id: &str) -> bool {
+        let daemon_id = self.owned.config_projection.snapshot().daemon_id;
+        self.owned
+            .config_projection
+            .is_kernel_owner(&daemon_id, user_id)
+    }
+
+    /// The identity a request leaves this kernel under. A text or a camera call from an owner's
+    /// agent inside a live /sudo window carries that window, so the other kernel knows the person
+    /// approved it (row 1336, row 1769). Everything else keeps the caller's own.
+    pub fn forwarding_grant_id(&self, id: &str, request: &LocalDaemonRequest) -> String {
+        id.strip_prefix(super::reach::REACH_PREFIX)
+            .filter(|_| is_sms_send(request) || is_camera_request(request))
+            .and_then(|run| self.sudo_for_run(run).ok())
+            .map_or_else(|| id.to_owned(), |window| window.entry_id)
+    }
+
+    /// `forwarding_grant_id` of a command about to leave for `kernel`. The receipt of a text is kept
+    /// there under the window it was sent under, so a status read of that command, by the same
+    /// caller, asks under that window too, also after the window ended. Reading sends nothing.
+    pub fn forwarding_identity(
+        &self,
+        id: &str,
+        kernel: &str,
+        command_id: &str,
+        request: &LocalDaemonRequest,
+    ) -> String {
+        let messages = self.messages_service();
+        if let LocalDaemonRequest::GetGatewayCommandStatus(status) = request {
+            return messages
+                .forwarded_window(&format!("{id}\n{kernel}\n{}", status.command_id))
+                .unwrap_or_else(|| id.to_owned());
+        }
+        let identity = self.forwarding_grant_id(id, request);
+        if identity != id {
+            messages
+                .note_forwarded_window(format!("{id}\n{kernel}\n{command_id}"), identity.clone());
+        }
+        identity
+    }
+
+    /// Both owner-authorized entry points keep their existing lifetime. A Room
+    /// bearer alone has neither, and revocation ends access on the next use.
+    pub fn gateway_origin(&self, id: &str) -> Option<crate::runtime::kernel_gateway::Origin> {
+        self.sweep_kernel_access();
+        let harness = if let Some(user_id) = id.strip_prefix(super::reach::OWNER_GRANT_PREFIX) {
+            self.is_gateway_owner(user_id)
+                .then(|| "Chariox".to_string())?
+        } else if id.starts_with(super::reach::REACH_PREFIX) {
+            self.reach_for_id(id)?.harness
+        } else if id.starts_with("sudo:") {
+            let turn = self.sudo_window_bound(id).ok()?;
+            self.agent_harness_name(&turn.session_id, &turn.agent_id)
+                .unwrap_or_else(|| "Chariox agent".to_string())
+        } else {
+            crate::runtime::kernel_gateway::harness_name(&self.access_grant_summary(id)?)
+        };
+        Some(crate::runtime::kernel_gateway::Origin {
+            grant_id: id.to_string(),
+            harness,
+        })
+    }
+
+    /// Target half of a forwarded request: the same shape check as the origin,
+    /// plus the target's own classification of the interaction being answered.
+    /// The origin's grant is not looked up here: it lives on the origin kernel.
+    pub fn authorize_on_behalf_of_request(
+        &self,
+        on_behalf_of: &OnBehalfOf,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        authorize_local_only_request(request)?;
+        // An owner's agent: the same classification its origin applied, so a request kept
+        // from agents is refused here too, whatever the origin decided.
+        let kept_from_agents = on_behalf_of
+            .grant_id
+            .starts_with(super::reach::REACH_PREFIX)
+            && matches!(
+                super::reach::reach_need(request),
+                super::reach::ReachNeed::HumanOnly | super::reach::ReachNeed::Excluded
+            );
+        let assistant_allowed = on_behalf_of.assistant && assistant_allowed_request(request);
+        let subject = format!("{}:{}", on_behalf_of.origin_kernel, on_behalf_of.grant_id);
+        if carries_passkey(request)
+            || (!assistant_allowed
+                && (grant_restricted_request(&on_behalf_of.grant_id, request) || kept_from_agents))
+        {
+            self.audit_human_only_denial(&subject, &on_behalf_of.harness);
+            return Err(Refusal::HumanOnly.error());
+        }
+        if let Some(refusal) = messages_write_refusal(&on_behalf_of.grant_id, request) {
+            self.audit_human_only_denial(&subject, &on_behalf_of.harness);
+            return Err(refusal.error());
+        }
+        if self.answers_a_person_only_card(request) {
+            self.audit_human_only_denial(&subject, &on_behalf_of.harness);
+            return Err(Refusal::PersonCard.error());
+        }
+        Ok(())
+    }
+
+    /// Sweeps ended grants, then names the grant's owner; an ended grant is an error.
+    fn grant_owner(&self, grant_id: &str) -> Result<String, DaemonError> {
+        self.sweep_kernel_access();
+        self.owned
+            .kernel_access
+            .lock()
+            .expect("access state poisoned")
+            .grants
+            .get(grant_id)
+            .map(|grant| grant.summary.owner_user_id.clone())
+            .ok_or_else(|| error("grant revoked or expired"))
+    }
+
+    /// A request arrived from another kernel's gateway for one of its agents. Only who
+    /// and what kind, never the payload; the request does not wait for the record.
+    pub fn audit_gateway_request(
+        &self,
+        on_behalf_of: &OnBehalfOf,
+        request: &crate::local::LocalDaemonRequest,
+    ) {
+        if !crate::runtime::kernel_gateway::ledger::is_audited(request) {
+            return;
+        }
+        let request_kind = crate::runtime::kernel_gateway::ledger::variant_name(request);
+        let recorded = self.owned.durable_state_store.append_event_detached(
+            "kernel_gateway.request",
+            Some(format!(
+                "{}:{}",
+                on_behalf_of.origin_kernel, on_behalf_of.grant_id
+            )),
+            serde_json::json!({
+                "origin_kernel": on_behalf_of.origin_kernel,
+                "harness": on_behalf_of.harness,
+                "request": request_kind,
+            }),
+        );
+        if let Err(error) = recorded {
+            crate::logging::error_with_fields(
+                "kernel_gateway",
+                "gateway request audit could not be queued",
+                serde_json::json!({"error": error.to_string()}),
+            );
+        }
+    }
+
+    /// A state-changing request this kernel's agent sent to another kernel.
+    pub fn audit_gateway_forward(
+        &self,
+        grant_id: &str,
+        kernel: &str,
+        request_kind: &str,
+        outcome: &str,
+        latency_ms: u64,
+    ) {
+        let _ = self.owned.durable_state_store.append_event(
+            "kernel_access.forward",
+            Some(grant_id.to_string()),
+            serde_json::json!({
+                "kernel": kernel,
+                "request": request_kind,
+                "outcome": outcome,
+                "latency_ms": latency_ms,
+            }),
+        );
+    }
+
+    fn audit_human_only_denial(&self, subject: &str, owner: &str) {
+        let mut state = self
+            .owned
+            .kernel_access
+            .lock()
+            .expect("access state poisoned");
+        let now = Instant::now();
+        if state
+            .last_denial
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(60))
+        {
+            let _ = self.owned.durable_state_store.append_event("kernel_access.denied", Some(subject.into()),
+                serde_json::json!({ "owner_user_id": owner, "suppressed": state.suppressed_denials }));
+            state.last_denial = Some(now);
+            state.suppressed_denials = 0;
+        } else {
+            state.suppressed_denials += 1;
+        }
+    }
+
+    // An external agent's grant answers the person's cards on their behalf. Secret entry,
+    // Vault unlock, passkeys and payments keep the terminal boundary for every choice,
+    // including refusal, without exposing interaction metadata. A pending decision that
+    // cannot be classified is refused.
+    pub fn interaction_person_only(&self, answer: &RespondToInteractionRequest) -> bool {
+        self.card_person_only(&answer.session_id, &answer.interaction_id)
+    }
+
+    /// Whether an owner's agent driving a Room through reach must leave `answer` to the person:
+    /// a card the person keeps, or a machine acquisition the owner was asked about. That is a
+    /// payment the owner decides each time; this path has none of the requester checks of
+    /// `agent answer --room` (`refuse_self_approval`).
+    pub fn reach_answer_person_only(&self, answer: &RespondToInteractionRequest) -> bool {
+        crate::runtime::state::machine_acquisition::is_machine_acquisition_decision(
+            &answer.interaction_id,
+        ) || crate::runtime::state::messages_runtime::is_sms_send_preview_interaction_id(
+            &answer.interaction_id,
+        ) || self.interaction_person_only(answer)
+    }
+
+    /// Whether `request` answers a card only the person answers: a Room's card, or one outside
+    /// any Room by the same rule.
+    pub fn answers_a_person_only_card(&self, request: &LocalDaemonRequest) -> bool {
+        match request {
+            LocalDaemonRequest::RespondToInteraction(answer) => {
+                self.interaction_person_only(answer)
+            }
+            LocalDaemonRequest::AnswerUserDomainInteraction(answer) => {
+                self.card_person_only("", &answer.interaction_id)
+            }
+            _ => false,
+        }
+    }
+
+    fn card_person_only(&self, session_id: &str, interaction_id: &str) -> bool {
+        let pending = self
+            .owned
+            .pending_interactions
+            .write()
+            .get(interaction_id)
+            .cloned();
+        let Some(pending) = pending else { return false };
+        let interaction = pending
+            .kernel_wide_interaction
+            .clone()
+            .or_else(|| pending.user_domain_interaction.clone())
+            .or_else(|| {
+                self.owned
+                    .session_store
+                    .get_session(session_id)
+                    .ok()?
+                    .active_interactions()
+                    .iter()
+                    .find(|interaction| interaction.id() == interaction_id)
+                    .cloned()
+            });
+        interaction.is_none_or(|interaction| pending.person_only(&interaction).is_some())
+    }
+}
+
+fn protected_config(path: &str) -> bool {
+    let path = path.trim().to_ascii_lowercase();
+    [
+        "kernel_access",
+        "credential_vault",
+        "relay",
+        "secret_link",
+    ]
+    .iter()
+    .any(|prefix| path == *prefix || path.starts_with(&format!("{prefix}.")))
+        // Acquiring machines without asking spends the owner's money: only the owner turns it on and
+        // sets its daily budget (row 405).
+        || path == "agents"
+        || path.starts_with("agents.offload_")
+}
+
+fn carries_passkey(request: &LocalDaemonRequest) -> bool {
+    match request {
+        LocalDaemonRequest::RespondToInteraction(answer) => answer.passkey.is_some(),
+        LocalDaemonRequest::AnswerUserDomainInteraction(answer) => answer.passkey.is_some(),
+        _ => false,
+    }
+}
+
+/// Whether `request` sends a text.
+pub fn is_sms_send(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::Messages(crate::local::MessagesRequest {
+            command: crate::local::MessagesCommand::Send { .. }
+        })
+    )
+}
+
+/// Standing-send rules outlive the grant that would set them, and a proposal is a local Room
+/// agent's own card: no grant covers either (row 1336).
+fn is_messages_rule_write(request: &LocalDaemonRequest) -> bool {
+    is_agent_messages_write(request) && !is_sms_send(request)
+}
+
+/// Why a Messages write forwarded under `grant_id` is refused, if it is. A text itself is decided
+/// by the kernel with the phone, from the person's switch there (row 1628).
+fn messages_write_refusal(grant_id: &str, request: &LocalDaemonRequest) -> Option<Refusal> {
+    if grant_id.starts_with(super::reach::OWNER_GRANT_PREFIX) {
+        return None;
+    }
+    is_messages_rule_write(request).then_some(Refusal::HumanOnly)
+}
+
+/// Messages requests that act rather than read: sending a text, proposing one, and changing the
+/// standing-send rules. From an agent they never run as the person's own (row 1336).
+pub fn is_agent_messages_write(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::Messages(crate::local::MessagesRequest {
+            command: crate::local::MessagesCommand::Send { .. }
+                | crate::local::MessagesCommand::SetRules { .. }
+                | crate::local::MessagesCommand::ProposeAgentReply { .. }
+        })
+    )
+}
+
+/// Requests the person's switches for agents decide: a change of a switch itself, the camera, which
+/// the Camera App's switches cover too, and Location with its own switch for agents. From an agent
+/// they never run as the person's own.
+pub fn is_decided_by_agent_switches(request: &LocalDaemonRequest) -> bool {
+    is_camera_request(request)
+        || matches!(
+            request,
+            LocalDaemonRequest::SetAppAgentRule(_)
+                | LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Location(_),
+                })
+        )
+}
+
+fn is_camera_request(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::Device(crate::local::DeviceRequest {
+            command: crate::local::DeviceCommand::Camera(_),
+        })
+    )
+}
+
+/// `restricted_request` for the caller behind `grant_id`. Signing the device in to or out of Cloud
+/// is open to the owner's own agents (`reach:`, `sudo:`) only: an accepted external agent works on
+/// the kernel, it does not change whose account the kernel belongs to.
+fn grant_restricted_request(grant_id: &str, request: &LocalDaemonRequest) -> bool {
+    let owners_agent =
+        grant_id.starts_with(super::reach::REACH_PREFIX) || grant_id.starts_with("sudo:");
+    restricted_request(request) || (!owners_agent && changes_cloud_identity(request))
+}
+
+fn changes_cloud_identity(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::StartCloudRelayLogin(_)
+            | LocalDaemonRequest::PollCloudRelayLogin(_)
+            | LocalDaemonRequest::LogoutCloudRelay(_)
+            | LocalDaemonRequest::ConnectCloudRelay(_)
+    )
+}
+
+/// Request shapes no grant holder or agent sends, locally or through the gateway: Vault
+/// unlock/secrets, passkeys, external-agent admission, pairing/relay-token issuance, and
+/// spend/protected configuration. Signing the device in to or out of Cloud is refused to external
+/// agents on top of this (`grant_restricted_request`); approving a sign-in stays in the person's
+/// browser session. It reads no state, so the origin, target, reach, and sudo paths share it.
+pub fn restricted_request(request: &LocalDaemonRequest) -> bool {
+    carries_passkey(request)
+        || matches!(
+            request,
+            LocalDaemonRequest::RequestKernelAccess(_)
+            | LocalDaemonRequest::GetKernelAccessStatus(_)
+            | LocalDaemonRequest::CoverKernelAccessProcess(_)
+            | LocalDaemonRequest::CoverKernelAccessJob(_)
+                | LocalDaemonRequest::ManageCredentialVault(_)
+                | LocalDaemonRequest::OwnerVault(_)
+                | LocalDaemonRequest::SetProjectEnvironmentSecret(_)
+                | LocalDaemonRequest::UnlockCredentialVault(_)
+                | LocalDaemonRequest::CreateCredentialVault(_)
+                | LocalDaemonRequest::SealCredentialVaultKey(_)
+                | LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Lock(
+                        crate::local::LockCommand::Unlock { .. }
+                            | crate::local::LockCommand::SetPin { .. }
+                            | crate::local::LockCommand::ClearPin { .. }
+                    )
+                        | crate::local::DeviceCommand::Location(
+                            crate::local::LocationCommand::SetEnabled { .. }
+                            | crate::local::LocationCommand::SetAgents { .. }
+                        )
+                        | crate::local::DeviceCommand::SignIns(_)
+                })
+                | LocalDaemonRequest::SetCredentialVaultUnlockAtStart(_)
+                // The person's own answer about an App, like the card it stands in for (`app_agent_prompt`).
+                | LocalDaemonRequest::SetAppAgentPermission(_)
+                // Single-entry credential fetches can carry literal injection headers; listing
+                // returns metadata only (and external_response redacts literal headers/keys).
+                | LocalDaemonRequest::GetCredential(_)
+                // Registry reads and imports return literal env/header credentials.
+                | LocalDaemonRequest::GetMcpServer(_)
+                | LocalDaemonRequest::ListMcpServers(_)
+                | LocalDaemonRequest::ImportMcpServers(_)
+                | LocalDaemonRequest::ApproveCloudRelayLogin(_)
+                // These expose remote admission credentials or connect to another kernel.
+                | LocalDaemonRequest::CreatePairingInvite(_)
+                | LocalDaemonRequest::JoinPairingInvite(_)
+                | LocalDaemonRequest::CreateTerminalPairingLink(_)
+                | LocalDaemonRequest::JoinTerminalPairingLink(_)
+                | LocalDaemonRequest::JoinKernelLink(_)
+                | LocalDaemonRequest::RecordPairedClient(_)
+                | LocalDaemonRequest::ConfigureRelayIssuer(_)
+                | LocalDaemonRequest::IssueRelayClientToken(_)
+                | LocalDaemonRequest::JoinSessionInvite(_)
+                | LocalDaemonRequest::ConfigureRelay(_)
+                | LocalDaemonRequest::IssueCloudRelayClientToken(_)
+                | LocalDaemonRequest::ResolveKernelClientConnection(_)
+        )
+        || matches!(request, LocalDaemonRequest::SetUserConfigValue(config)
+            if protected_config(&config.path))
+        || matches!(request, LocalDaemonRequest::UnsetUserConfigValue(config)
+            if protected_config(&config.path))
+}
+
+/// Row 1628 (tracker #388): pairing and Cloud device sign-in approval are open to an Assistant
+/// acting for the person, while remaining refused to ordinary Room agents, `/sudo`, and external
+/// agents. Only payments, accepting an external agent, and unlocking the Vault stay person-only.
+pub fn assistant_allowed_request(request: &LocalDaemonRequest) -> bool {
+    matches!(
+        request,
+        LocalDaemonRequest::ApproveCloudRelayLogin(_)
+            | LocalDaemonRequest::CreatePairingInvite(_)
+            | LocalDaemonRequest::JoinPairingInvite(_)
+            | LocalDaemonRequest::CreateTerminalPairingLink(_)
+            | LocalDaemonRequest::JoinTerminalPairingLink(_)
+            | LocalDaemonRequest::JoinKernelLink(_)
+            | LocalDaemonRequest::RecordPairedClient(_)
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[test]
+fn owner_vault_is_not_a_kernel_access_operation() {
+    assert!(restricted_request(&LocalDaemonRequest::OwnerVault(
+        crate::local::OwnerVaultRequest::Reveal { id: "entry".into() }
+    )));
+}
+
+#[cfg(any(test, feature = "test-support"))]
+#[test]
+fn provider_updates_need_only_the_owners_authority() {
+    let requests: [LocalDaemonRequest; 3] = [
+        serde_json::from_value(serde_json::json!({ "ListComponentUpdates": { "check_now": true } }))
+            .unwrap(),
+        serde_json::from_value(serde_json::json!({
+            "SkipComponentUpdate": { "install_id": "install-1", "expected_available_version": "1.0.0" }
+        }))
+        .unwrap(),
+        serde_json::from_value(serde_json::json!({
+            "ApplyComponentUpdate": { "install_id": "install-1", "expected_available_version": "1.0.0" }
+        }))
+        .unwrap(),
+    ];
+    for request in requests {
+        assert!(
+            !restricted_request(&request),
+            "an approved external agent is refused {request:?}"
+        );
+        assert!(
+            !crate::runtime::state::sudo_request_forbidden(&request),
+            "an agent is refused {request:?} through chariox_kernel_request"
+        );
+        assert_eq!(
+            super::reach::reach_need(&request),
+            super::reach::ReachNeed::Owner,
+            "the owner's agent is refused {request:?}"
+        );
+    }
+}
+
+/// These operations must run on the kernel that holds their authority.
+fn authorize_local_only_request(request: &LocalDaemonRequest) -> Result<(), DaemonError> {
+    match request {
+        LocalDaemonRequest::CloudAccountKernels(_) => Err(Refusal::LocalOnly.error()),
+        LocalDaemonRequest::RunCommand(command)
+            if matches!(command.operation, crate::local::RunCommandOperation::ExecPlace { .. }) =>
+        {
+            Err(crate::room_exec::error(
+                "exec_place_not_here",
+                "a held launch is placed by the kernel that holds it: send exec_place to that kernel's own socket",
+            ))
+        }
+        _ => Ok(()),
+    }
+}

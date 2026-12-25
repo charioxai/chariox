@@ -1210,7 +1210,7 @@ class ParseTest(unittest.TestCase):
         self.assertTrue(seen.wifi_hung)
         self.assertFalse(seen.online)
 
-    # Verbatim from the kernel's own tests of the real `mmcli -J` output (apps/kernel/src/calls/tests.rs).
+    # Verbatim from the kernel's own tests of the real `mmcli -J` output (apps/kernel/device/src/calls/tests.rs).
     LIST = """{
         "modem.voice.call": [
             "/org/freedesktop/ModemManager1/Call/3",

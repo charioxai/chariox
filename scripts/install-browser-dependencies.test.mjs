@@ -94,7 +94,7 @@ test('a system whose python3-xlib is too old for the kernel helpers is not calle
 })
 test('the look at Python imports everything that the kernel helpers import from the system', () => {
   const repository = resolve(dirname(script), '../..'), docker = join(repository, 'apps/kernel/slice-linux-docker/docker')
-  const helpers = [...new Set(readFileSync(join(repository, 'apps/kernel/src/runtime/kernel_browser_assets.rs'), 'utf8').match(/[a-z0-9_-]+\.py(?=")/g))]
+  const helpers = [...new Set(readFileSync(join(repository, 'apps/kernel/state/src/runtime/kernel_browser_assets.rs'), 'utf8').match(/[a-z0-9_-]+\.py(?=")/g))]
   assert.ok(helpers.includes('x11-keymap-fence.py') && helpers.includes('native-computer.py'), helpers.join())
   const names = code => spawnSync('/usr/bin/python3', ['-I', '-c', `import ast, sys
 for n in ast.walk(ast.parse(sys.stdin.read())):

@@ -3,7 +3,7 @@ import re
 
 PROTOCOL_FILES = {
  'protocol': ('packages/kernel-client/src/kernel-types.ts', r'LOCAL_DAEMON_PROTOCOL_VERSION\s*=\s*(\d+)\b'),
- 'relay': ('apps/kernel/src/transport/relay_peer.rs', r'RELAY_PEER_PROTOCOL_VERSION:\s*u32\s*=\s*(\d+)\b'),
+ 'relay': ('apps/kernel/base/src/transport/relay_peer.rs', r'RELAY_PEER_PROTOCOL_VERSION:\s*u32\s*=\s*(\d+)\b'),
 }
 
 def versions(read_source):

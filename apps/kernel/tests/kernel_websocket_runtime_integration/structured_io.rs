@@ -15,6 +15,7 @@ use tokio::time::sleep;
 
 #[test]
 fn kernel_websocket_state_and_cancel_ack_while_structured_provider_io_is_slow() {
+    chariox_kernel::register_upper_app_bootstrap();
     crate::run_kernel_websocket_runtime_test(async {
         let workspace = ExecutionWorkspace::new();
         let mut config = DaemonConfig::for_tests();

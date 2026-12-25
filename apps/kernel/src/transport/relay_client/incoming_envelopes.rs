@@ -740,6 +740,7 @@ fn test_peer_response_kind(
     .unwrap_or(TestPeerResponseKind::Other)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1331,6 +1332,7 @@ mod tests {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod read_cancellation_tests {
     use super::*;

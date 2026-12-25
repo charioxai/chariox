@@ -2,6 +2,8 @@
 //! when its binding is renewed after the worker kernel restarted.
 //! Real local relay and worker kernel with the supplementary managed-dev-stub provider.
 use super::support::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 
 #[test]
 fn a_rebound_remote_child_keeps_its_working_directory_after_the_worker_restarts() {

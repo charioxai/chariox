@@ -1,8 +1,17 @@
 //! MP-08 / MP-10 / MP-11: native utility lifetime regression; synthetic RPCs only.
 use super::*;
+use crate::config::DaemonConfig;
+use crate::local::api::GetProviderAuthStatusRequest;
+use crate::local::api::GetProviderCatalogRequest;
+use crate::local::api::LocalDaemonResponse;
+use crate::provider::CodexClient;
+use crate::provider::OpenCodeProviderCatalog;
+use crate::provider::OpenCodeProviderInfo;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::time::Duration;
 
 const CHILD: &str =
     "local::provider_requests::catalog::codex_refresh_tests::account_endpoint_child";

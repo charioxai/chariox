@@ -217,6 +217,7 @@ fn relay_decode_message(json: &[u8], error: &serde_json::Error) -> String {
     )
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

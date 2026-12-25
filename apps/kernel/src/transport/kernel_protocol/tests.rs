@@ -1,14 +1,24 @@
 use super::*;
 use crate::agent::RemoteAgentBinding;
 use crate::agent::{AgentInstance, GridPosition};
+use crate::config::WorkspaceLiveSyncMode;
+use crate::error::DaemonError;
+use crate::local::RelayStatus;
+use crate::local::RoomListSessionSummary;
+use crate::local::RoomListSnapshot;
 use crate::provider::RuntimeProviderRun;
+use crate::runtime::projection::AgentRuntimeActivity;
 use crate::runtime::projection::ProjectionMetadata;
+use crate::runtime::projection::SessionSnapshotProjection;
+use crate::session::WorkflowRun;
 use crate::session::{
     PromptQueueItem, PromptStatus, RuntimeInteraction, RuntimeInteractionChoice,
     RuntimeInteractionChoiceStyle, RuntimeInteractionKind, RuntimeInteractionLevel, RuntimeSession,
     WorkflowRunStatus,
 };
 use crate::terminal::TerminalOutputKind;
+use crate::terminal::TerminalOutputRecord;
+use std::collections::BTreeMap;
 
 #[test]
 fn credential_vault_locked_uses_a_stable_transport_error_code() {

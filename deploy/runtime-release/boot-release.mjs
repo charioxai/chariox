@@ -32,7 +32,7 @@ export const bootArtifacts = new Map([
   ['COPYING.VAAPI-MIT', '/usr/local/lib/chariox/display-codecs/COPYING.VAAPI-MIT'],
   ['FFMPEG-NOTICE.txt', '/usr/local/lib/chariox/display-codecs/FFMPEG-NOTICE.txt'],
   // The signed built-in Apps of a machine that Chariox starts for its owner, scanned by
-  // apps/kernel/src/runtime/builtin_apps.rs. The list is exact: the packager and the kernel refuse a missing and an
+  // apps/kernel/state/src/runtime/builtin_apps.rs. The list is exact: the packager and the kernel refuse a missing and an
   // extra App (such a machine has no camera).
   ['com.chariox.calendar.chariox-app', '/usr/local/share/chariox/apps/com.chariox.calendar.chariox-app'],
   ['com.chariox.calendar.publisher.json', '/usr/local/share/chariox/apps/com.chariox.calendar.publisher.json'],

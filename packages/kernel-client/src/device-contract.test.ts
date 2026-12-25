@@ -7,7 +7,7 @@ import {
   deviceAreas, type DeviceArea, type DeviceRequest, type PowerState,
 } from "@chariox/kernel-client/device"
 
-const kernel = new URL("../../../apps/kernel/src/local/api/", import.meta.url)
+const kernel = new URL("../../../apps/kernel/base/src/local/api/", import.meta.url)
 
 test("the public device areas follow DeviceArea::ALL in order, including lock", () => {
   const source = readFileSync(new URL("types/device.rs", kernel), "utf8")

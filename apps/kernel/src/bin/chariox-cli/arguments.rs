@@ -107,6 +107,7 @@ pub fn help_requested(args: &[String]) -> Result<bool, String> {
     Ok(help)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::help_requested;

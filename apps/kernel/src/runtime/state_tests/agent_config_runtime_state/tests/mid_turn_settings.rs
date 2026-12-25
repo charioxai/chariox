@@ -1,0 +1,3621 @@
+//! Settings changed while a turn runs: the provider's process takes them at the next finished
+//! step and the same turn goes on in a new one.
+
+use super::automatic_substitutes::{failing_task_turn_on, failing_turn_on, FailingTurn};
+use crate::provider::ProviderRunState;
+use chariox_kernel_state::runtime::state::DaemonAppStateExt as _;
+
+const NEXT_MODEL: &str = "next-model";
+
+async fn running_turn() -> FailingTurn {
+    running(failing_turn_on("dev-stub").await).await
+}
+
+async fn running(turn: FailingTurn) -> FailingTurn {
+    turn.run_in_worktree().await;
+    // The provider has the request and is working on it.
+    turn.runtime
+        .owned
+        .mark_active_prompt_delivery(
+            &turn.session_id,
+            &turn.agent_id,
+            &turn.prompt_id,
+            crate::session::DurablePromptDeliveryPhase::Delivered,
+            Some(turn.failed_run_id.clone()),
+            None,
+        )
+        .expect("delivery is marked");
+    turn
+}
+
+/// What the provider's own output starts tracking for a running turn.
+fn track_activity(turn: &FailingTurn) {
+    turn.runtime
+        .owned
+        .prompt_activity
+        .write()
+        .entry(turn.failed_run_id.clone())
+        .or_insert(crate::app::ActivePromptState {
+            prompt_id: None,
+            last_output_at: None,
+            saw_response_content: false,
+            completion_recorded: false,
+            settlement_requested: false,
+            active_tools: Default::default(),
+            active_tool_started_at_ms: Default::default(),
+            active_background_tools: Default::default(),
+        });
+}
+
+async fn change_model(turn: &FailingTurn, model: &str) -> crate::agent::AgentInstance {
+    turn.runtime
+        .update_agent_profile(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(model.to_string()),
+            None,
+        )
+        .await
+        .expect("a running agent accepts a profile change")
+}
+
+fn settings_events(turn: &FailingTurn) -> Vec<serde_json::Value> {
+    turn.runtime
+        .owned
+        .durable_state_store
+        .load_events_after(0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "agent.settings_changed")
+        .map(|event| event.payload)
+        .collect()
+}
+
+fn settings_notices(turn: &FailingTurn) -> Vec<String> {
+    turn.notices()
+        .into_iter()
+        .filter(|notice| notice.contains(" changed to ") || notice.contains(" changes to "))
+        .collect()
+}
+
+#[tokio::test]
+async fn the_turn_goes_on_in_a_new_process_when_the_model_changes() {
+    let turn = running_turn().await;
+
+    let agent = change_model(&turn, NEXT_MODEL).await;
+
+    assert_eq!(agent.model(), Some(NEXT_MODEL));
+    let old_run = turn.live_run().expect("the process keeps running");
+    assert_eq!(old_run.id(), turn.failed_run_id);
+    assert!(old_run.settings_stale());
+    assert!(
+        settings_notices(&turn).is_empty(),
+        "nothing shows before the swap"
+    );
+
+    let swapped = turn
+        .runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.failed_run_id)
+        .await
+        .expect("the swap succeeds");
+
+    assert!(swapped);
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended
+    );
+    let new_run = turn.live_run().expect("the turn goes on in a new process");
+    assert_ne!(new_run.id(), turn.failed_run_id);
+    assert_eq!(new_run.model(), NEXT_MODEL);
+    let prompt = turn.active_prompt().expect("the same turn is still active");
+    assert_eq!(prompt.id(), turn.prompt_id);
+    assert_eq!(
+        prompt.durable_delivery_provider_run_id(),
+        Some(new_run.id())
+    );
+    assert_eq!(
+        settings_notices(&turn),
+        vec![format!("Model changed to {NEXT_MODEL} by you, continuing.")]
+    );
+    let events = settings_events(&turn);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["changes"][0]["field"], "model");
+    assert_eq!(events[0]["changes"][0]["new"], NEXT_MODEL);
+    assert_eq!(events[0]["by"]["kind"], "person");
+    assert_eq!(events[0]["applies"], "at_step_boundary");
+    // The continuation is one durable recovery operation of the same turn, so a restart that
+    // interrupts the swap finds it.
+    assert!(prompt.durable_recovery_operation_id().is_some());
+}
+
+#[tokio::test]
+async fn deferred_provider_change_cases() {
+    {
+        eprintln!("case: a_provider_change_that_waits_for_turn_end_survives_the_old_runs_output");
+        assert_deferred_provider_change(false).await;
+    }
+    {
+        eprintln!("case: a_deferred_provider_change_takes_effect_after_cancellation");
+        assert_deferred_provider_change(true).await;
+    }
+}
+
+async fn assert_deferred_provider_change(cancelled: bool) {
+    let turn = running(failing_turn_on("claude").await).await;
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let (updated, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            owner,
+            Some("dev-stub".into()),
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            crate::runtime::state::agent_settings_change::SettingsContext::person(),
+        )
+        .await
+        .expect("the cross-provider change is accepted");
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert_eq!(turn.live_run().unwrap().id(), turn.failed_run_id);
+    assert_eq!(turn.live_run().unwrap().provider(), "claude");
+
+    turn.runtime
+        .apply_owned_structured_output_batch(
+            &turn.session_id,
+            &turn.failed_run_id,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                resolved_resume_state: Some(
+                    crate::provider::ProviderResumeState::from_claude_session_id("old-session"),
+                ),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("late output from the old run is accepted");
+    turn.queue_follow_up().await;
+    if cancelled {
+        let session = turn
+            .runtime
+            .owned
+            .session_store
+            .get_session(&turn.session_id)
+            .unwrap();
+        turn.runtime
+            .owned
+            .prompt_state_owner
+            .begin_cancelling_active_prompt(&session, &turn.agent_id)
+            .unwrap();
+    }
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the old turn settles and schedules the queued turn");
+
+    if cancelled {
+        // Structured abort settlement dispatches deferred queue promotions separately.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let (Some(next), Some(run)) = (turn.active_prompt(), turn.live_run()) {
+                    if next.id() != turn.prompt_id
+                        && run.id() != turn.failed_run_id
+                        && next.durable_delivery_provider_run_id() == Some(run.id())
+                    {
+                        break;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancellation dispatches the queued turn on its replacement run");
+    }
+
+    let selected = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(selected.provider(), "dev-stub");
+    assert_eq!(selected.model(), Some(NEXT_MODEL));
+    assert_eq!(
+        selected.provider_account_profile(),
+        updated.provider_account_profile()
+    );
+    let old_run = turn
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&turn.failed_run_id)
+        .unwrap();
+    assert_eq!(old_run.state(), ProviderRunState::Ended);
+    assert_eq!(old_run.provider(), "claude");
+    let next = turn.active_prompt().expect("the queued turn starts");
+    assert_eq!(next.prompt(), "implement that solution");
+    let new_run = turn.live_run().expect("the queued turn has a provider run");
+    assert_eq!(next.durable_delivery_provider_run_id(), Some(new_run.id()));
+    assert_eq!(new_run.provider(), "dev-stub");
+    assert_eq!(new_run.model(), NEXT_MODEL);
+    assert_eq!(
+        new_run.account_profile(),
+        updated.provider_account_profile()
+    );
+}
+
+#[tokio::test]
+async fn a_tool_call_that_is_still_running_is_never_ended() {
+    let turn = running_turn().await;
+    change_model(&turn, NEXT_MODEL).await;
+    turn.runtime
+        .owned
+        .prompt_activity
+        .write()
+        .entry(turn.failed_run_id.clone())
+        .or_insert(crate::app::ActivePromptState {
+            prompt_id: None,
+            last_output_at: None,
+            saw_response_content: false,
+            completion_recorded: false,
+            settlement_requested: false,
+            active_tools: Default::default(),
+            active_tool_started_at_ms: Default::default(),
+            active_background_tools: Default::default(),
+        })
+        .active_tools
+        .insert(
+            "tool-1".into(),
+            crate::provider::ProviderPromptChunk {
+                kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                merge_key: Some("tool-1".into()),
+                bytes: b"{}".to_vec(),
+            },
+        );
+
+    let swapped = turn
+        .runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.failed_run_id)
+        .await
+        .expect("waiting is not an error");
+
+    assert!(!swapped);
+    assert_eq!(turn.live_run().unwrap().id(), turn.failed_run_id);
+    assert!(settings_notices(&turn).is_empty());
+
+    turn.runtime
+        .owned
+        .prompt_activity
+        .write()
+        .get_mut(&turn.failed_run_id)
+        .unwrap()
+        .active_tools
+        .clear();
+    assert!(turn
+        .runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.failed_run_id)
+        .await
+        .unwrap());
+    assert_eq!(turn.live_run().unwrap().model(), NEXT_MODEL);
+}
+
+#[tokio::test]
+async fn several_changes_of_one_step_restart_the_process_once() {
+    let turn = running_turn().await;
+    change_model(&turn, "interim-model").await;
+    change_model(&turn, NEXT_MODEL).await;
+    turn.runtime
+        .update_agent_profile(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            None,
+            Some(Some("high".to_string())),
+        )
+        .await
+        .expect("effort changes too");
+
+    assert!(turn
+        .runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.failed_run_id)
+        .await
+        .unwrap());
+
+    let run = turn.live_run().unwrap();
+    assert_eq!((run.model(), run.variant()), (NEXT_MODEL, Some("high")));
+    assert_eq!(
+        settings_notices(&turn),
+        vec![format!(
+            "Model changed to {NEXT_MODEL}, effort changed to high by you, continuing."
+        )]
+    );
+    assert_eq!(
+        settings_events(&turn).len(),
+        3,
+        "history keeps every request"
+    );
+    // The new process is current: another step boundary changes nothing.
+    assert!(!turn
+        .runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, run.id())
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn a_change_taken_back_before_the_step_ends_shows_no_line() {
+    let turn = running_turn().await;
+    change_model(&turn, NEXT_MODEL).await;
+    change_model(&turn, "primary-model").await;
+
+    turn.runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.failed_run_id)
+        .await
+        .unwrap();
+
+    assert!(settings_notices(&turn)
+        .iter()
+        .all(|notice| !notice.contains(NEXT_MODEL)));
+}
+
+#[tokio::test]
+async fn a_stale_process_is_replaced_when_the_next_turn_starts() {
+    let turn = running_turn().await;
+    change_model(&turn, NEXT_MODEL).await;
+    // The turn ends before any step boundary reached the swap.
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the turn completes");
+    assert!(turn.active_prompt().is_none());
+
+    let next = turn
+        .runtime
+        .with_app_side_effect(|app| {
+            app.ensure_prompt_provider_run_for_agent(&turn.session_id, &turn.agent_id)
+        })
+        .await
+        .expect("the next turn launches");
+
+    assert_ne!(next, turn.failed_run_id);
+    let run = turn.runtime.owned.provider_store.get_run(&next).unwrap();
+    assert_eq!(run.model(), NEXT_MODEL);
+}
+
+#[tokio::test]
+async fn a_turn_that_is_ending_is_not_swapped() {
+    let turn = running_turn().await;
+    change_model(&turn, NEXT_MODEL).await;
+    turn.runtime
+        .owned
+        .note_prompt_settlement_requested(&turn.failed_run_id);
+    turn.runtime
+        .owned
+        .mark_prompt_completion_recorded(&turn.failed_run_id);
+
+    let swapped = turn
+        .runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.failed_run_id)
+        .await
+        .unwrap();
+
+    assert!(!swapped);
+}
+
+fn tool_batch(status: &str) -> crate::provider::ProviderPromptSignalBatch {
+    crate::provider::ProviderPromptSignalBatch {
+        chunks: vec![crate::provider::ProviderPromptChunk {
+            kind: crate::terminal::TerminalOutputKind::ProviderTool,
+            merge_key: Some("tool-1".into()),
+            bytes: serde_json::to_vec(&serde_json::json!({
+                "id": "tool-1", "tool": "Bash", "status": status
+            }))
+            .unwrap(),
+        }],
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn the_output_of_a_finished_tool_call_is_the_step_boundary() {
+    let turn = running_turn().await;
+    track_activity(&turn);
+    change_model(&turn, NEXT_MODEL).await;
+    let apply = |status: &'static str| {
+        turn.runtime.apply_owned_structured_output_batch(
+            &turn.session_id,
+            &turn.failed_run_id,
+            Vec::new(),
+            tool_batch(status),
+        )
+    };
+
+    apply("running").await.expect("the tool call starts");
+    assert_eq!(
+        turn.live_run().unwrap().id(),
+        turn.failed_run_id,
+        "a tool call that has not finished keeps its process"
+    );
+
+    apply("completed").await.expect("the tool call ends");
+    let run = turn.live_run().expect("the turn goes on");
+    assert_ne!(run.id(), turn.failed_run_id);
+    assert_eq!(run.model(), NEXT_MODEL);
+    assert_eq!(turn.active_prompt().unwrap().id(), turn.prompt_id);
+}
+
+#[tokio::test]
+async fn a_continuation_the_new_process_refuses_fails_the_turn_on_that_process() {
+    let turn = running(failing_task_turn_on("dev-stub").await).await;
+    let owned = &turn.runtime.owned;
+    owned
+        .bind_agent_task_run(
+            &turn.session_id,
+            &turn.agent_id,
+            &turn.prompt_id,
+            &turn.failed_run_id,
+        )
+        .expect("the turn is an admitted agent task");
+    let task = owned
+        .durable_state_store
+        .agent_turn_or_continuation_task(&turn.session_id, &turn.agent_id, &turn.prompt_id)
+        .unwrap()
+        .expect("the turn has its task");
+    // The owner blocks the task while the step ends: the new process cannot dispatch it.
+    owned
+        .durable_state_store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Block {
+            task: task.task_id,
+            prompt: turn.prompt_id.clone(),
+            reason: "owner blocked it".into(),
+        })
+        .unwrap();
+    change_model(&turn, NEXT_MODEL).await;
+
+    turn.runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.failed_run_id)
+        .await
+        .expect_err("the continuation is refused");
+
+    turn.assert_turn_failed();
+}
+
+#[tokio::test]
+async fn agent_profile_turn_end_holds_the_active_process_and_updates_the_next_turn() {
+    let turn = running_turn().await;
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    let (agent, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            context.clone(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert_eq!(agent.model(), Some("primary-model"));
+    assert_eq!(
+        agent.pending_profile().unwrap().model.as_deref(),
+        Some(NEXT_MODEL)
+    );
+
+    let saved = turn
+        .runtime
+        .owned
+        .durable_state_store
+        .load_events_after(0)
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|event| event.kind == "agent.updated")
+        .unwrap();
+    let restored: crate::agent::AgentInstance =
+        serde_json::from_value(saved.payload["agent"].clone()).unwrap();
+    assert_eq!(restored.pending_profile(), agent.pending_profile());
+    assert!(!turn
+        .runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.failed_run_id)
+        .await
+        .unwrap());
+    assert_eq!(turn.live_run().unwrap().id(), turn.failed_run_id);
+
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the original turn completes");
+    assert!(turn.active_prompt().is_none());
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.model(), Some(NEXT_MODEL));
+    assert!(agent.pending_profile().is_none());
+
+    let next = turn
+        .runtime
+        .with_app_side_effect(|app| {
+            app.ensure_prompt_provider_run_for_agent(&turn.session_id, &turn.agent_id)
+        })
+        .await
+        .expect("the next turn launches");
+    assert_ne!(next, turn.failed_run_id);
+    assert_eq!(turn.live_run().unwrap().model(), NEXT_MODEL);
+
+    let (idle, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some("idle-model".into()),
+            None,
+            None,
+            context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(applies, crate::local::SettingsApplies::Now);
+    assert_eq!(idle.model(), Some("idle-model"));
+    assert!(idle.pending_profile().is_none());
+}
+
+#[tokio::test]
+async fn agent_profile_turn_end_survives_reopening_the_kernel() {
+    let config = crate::config::DaemonConfig::for_tests();
+    let (app, runtime, session_id, agent_id) =
+        super::agent_config_runtime_with_config(config.clone()).await;
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    runtime
+        .update_agent_profile(
+            &session_id,
+            &agent_id,
+            owner,
+            Some("dev-stub".into()),
+            None,
+            Some("primary-model".into()),
+            None,
+        )
+        .await
+        .unwrap();
+    {
+        let mut app = app.lock().await;
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                &session_id,
+                "restart-test",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        app.prompt_owner_submit_prepared_prompt(
+            &session_id,
+            crate::session::PromptQueueItem::new(
+                "restart-turn",
+                attachment.id(),
+                &agent_id,
+                "finish this turn",
+                crate::session::PromptStatus::Queued,
+            ),
+            false,
+        )
+        .unwrap();
+    }
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    let (_, timing) = runtime
+        .update_agent_profile_as(
+            &session_id,
+            &agent_id,
+            owner,
+            None,
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(timing, crate::local::SettingsApplies::AtTurnEnd);
+    drop(runtime);
+    drop(app);
+
+    let app = super::Arc::new(super::Mutex::new(
+        super::DaemonApp::bootstrap(config).expect("reopen the durable kernel"),
+    ));
+    let runtime = super::owned_runtime_state(&app).await;
+    let agent = runtime.owned.agent_store.get_agent(&agent_id).unwrap();
+    assert_eq!(agent.model(), Some("primary-model"));
+    assert_eq!(
+        agent.pending_profile().unwrap().model.as_deref(),
+        Some(NEXT_MODEL)
+    );
+    let session = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    assert!(!runtime
+        .owned
+        .apply_agent_profile_after_turn(&session, &agent_id)
+        .unwrap());
+
+    let completion = runtime
+        .owned
+        .complete_local_prompt_without_advance(&session_id, &agent_id, None)
+        .expect("the recovered turn settles");
+    assert!(completion.is_some());
+    let agent = runtime.owned.agent_store.get_agent(&agent_id).unwrap();
+    assert_eq!(agent.model(), Some(NEXT_MODEL));
+    assert!(agent.pending_profile().is_none());
+}
+
+/// The provider's own `run_in_background` call: a child of the process, running.
+fn background_launch_batch() -> crate::provider::ProviderPromptSignalBatch {
+    crate::provider::ProviderPromptSignalBatch {
+        chunks: vec![crate::provider::ProviderPromptChunk {
+            kind: crate::terminal::TerminalOutputKind::ProviderTool,
+            merge_key: Some("toolu_bg".into()),
+            bytes: serde_json::to_vec(&serde_json::json!({
+                "id": "toolu_bg", "tool": "Bash", "status": "completed",
+                "started_at_ms": 1, "background": true, "finished_at_ms": null,
+                "input": {"command": "sleep 600", "run_in_background": true}
+            }))
+            .unwrap(),
+        }],
+        ..Default::default()
+    }
+}
+
+async fn launch_background_call(turn: &FailingTurn) {
+    turn.runtime
+        .apply_owned_structured_output_batch(
+            &turn.session_id,
+            &turn.failed_run_id,
+            Vec::new(),
+            background_launch_batch(),
+        )
+        .await
+        .expect("the background call starts");
+    turn.runtime
+        .flush_provider_history(&turn.failed_run_id)
+        .await
+        .expect("its row is stored");
+}
+
+/// MP-08 stall RCA (row 525): a settings switch between turns ended the process that still ran
+/// the agent's background command, and with it the command and the provider's notification.
+#[tokio::test]
+async fn a_stale_process_that_still_runs_a_background_call_is_kept_when_the_next_turn_starts() {
+    let turn = running_turn().await;
+    track_activity(&turn);
+    launch_background_call(&turn).await;
+    change_model(&turn, NEXT_MODEL).await;
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the turn completes");
+
+    let next = turn
+        .runtime
+        .with_app_side_effect(|app| {
+            app.ensure_prompt_provider_run_for_agent(&turn.session_id, &turn.agent_id)
+        })
+        .await
+        .expect("the next turn launches");
+
+    assert_eq!(
+        next, turn.failed_run_id,
+        "the process that runs the command is not replaced while it runs"
+    );
+}
+
+#[tokio::test]
+async fn a_process_that_runs_a_background_call_is_not_swapped_at_a_step_boundary() {
+    let turn = running_turn().await;
+    track_activity(&turn);
+    change_model(&turn, NEXT_MODEL).await;
+    launch_background_call(&turn).await;
+
+    let swapped = turn
+        .runtime
+        .swap_turn_process_at_step_boundary(&turn.session_id, &turn.failed_run_id)
+        .await
+        .unwrap();
+
+    assert!(!swapped);
+    assert_eq!(turn.live_run().unwrap().id(), turn.failed_run_id);
+}
+
+/// Row 525, found by the live drill: a model switch of an agent between turns ended its provider
+/// process at once, and the background command that process ran with it (and the notification).
+#[tokio::test]
+async fn a_model_switch_between_turns_keeps_the_process_that_runs_a_background_call() {
+    let turn = running_turn().await;
+    track_activity(&turn);
+    launch_background_call(&turn).await;
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the turn completes");
+    assert!(turn.active_prompt().is_none());
+
+    let (_, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            crate::runtime::state::agent_settings_change::SettingsContext::person(),
+        )
+        .await
+        .expect("the switch is accepted");
+
+    let run = turn.live_run().expect("the agent still has its run");
+    assert_eq!(run.id(), turn.failed_run_id);
+    assert_ne!(
+        run.state(),
+        ProviderRunState::Ended,
+        "the process that runs the command is not ended by the switch"
+    );
+    // The person is told it waits, not that it applied.
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    let notices = settings_notices(&turn);
+    assert!(
+        notices.iter().any(|notice| notice.contains(NEXT_MODEL)
+            && notice.contains("changes to")
+            && notice.contains("background command ends")),
+        "{notices:?}"
+    );
+    assert!(
+        notices.iter().all(|notice| !notice.contains("changed to")),
+        "{notices:?}"
+    );
+    // A follow-up while the command runs executes on that process, on the old model.
+    let follow_up = turn
+        .runtime
+        .with_app_side_effect(|app| {
+            app.ensure_prompt_provider_run_for_agent(&turn.session_id, &turn.agent_id)
+        })
+        .await
+        .expect("the follow-up launches");
+    assert_eq!(follow_up, turn.failed_run_id);
+    assert_ne!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&follow_up)
+            .unwrap()
+            .model(),
+        NEXT_MODEL
+    );
+
+    // The command ends; the next turn starts the new process, whose first finished step says the
+    // change took effect.
+    let ended = crate::provider::ProviderPromptSignalBatch {
+        chunks: vec![crate::provider::ProviderPromptChunk {
+            kind: crate::terminal::TerminalOutputKind::ProviderTool,
+            merge_key: Some("toolu_bg".into()),
+            bytes: serde_json::to_vec(&serde_json::json!({
+                "id": "toolu_bg", "tool": "Bash", "status": "completed",
+                "started_at_ms": 1, "background": true, "finished_at_ms": 2,
+                "input": {"command": "sleep 600", "run_in_background": true}
+            }))
+            .unwrap(),
+        }],
+        ..Default::default()
+    };
+    turn.runtime
+        .apply_owned_structured_output_batch(
+            &turn.session_id,
+            &turn.failed_run_id,
+            Vec::new(),
+            ended,
+        )
+        .await
+        .expect("the command ends");
+    turn.runtime
+        .flush_provider_history(&turn.failed_run_id)
+        .await
+        .expect("its end is stored");
+    let replaced = turn
+        .runtime
+        .with_app_side_effect(|app| {
+            app.ensure_prompt_provider_run_for_agent(&turn.session_id, &turn.agent_id)
+        })
+        .await
+        .expect("the next turn launches");
+    assert_ne!(replaced, turn.failed_run_id, "the new process starts");
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&replaced)
+            .unwrap()
+            .model(),
+        NEXT_MODEL
+    );
+    // The replacement turn only returns text: no tool call, no step boundary.
+    let reply = crate::provider::ProviderPromptSignalBatch {
+        chunks: vec![crate::provider::ProviderPromptChunk {
+            kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+            merge_key: None,
+            bytes: b"done".to_vec(),
+        }],
+        ..Default::default()
+    };
+    // The production pump prepares and applies each batch itself; the test wrapper is not on that path.
+    let prepared = turn
+        .runtime
+        .prepare_owned_structured_output_batch(&turn.session_id, &replaced, reply)
+        .expect("the batch is prepared");
+    let _ = turn
+        .runtime
+        .apply_prepared_owned_structured_output_batch(
+            &turn.session_id,
+            &replaced,
+            Vec::new(),
+            prepared,
+        )
+        .await;
+    let notices = settings_notices(&turn);
+    assert!(
+        notices
+            .iter()
+            .any(|notice| notice.contains("changed to") && notice.contains(NEXT_MODEL)),
+        "{notices:?}"
+    );
+}
+
+/// Seeds `models` as the list of the local owner's default Claude account.
+fn seed_claude_models(turn: &FailingTurn, models: &[&str]) {
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let account = turn
+        .runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, "claude", "default")
+        .expect("the default Claude account");
+    crate::test_support::seed_account_models(
+        &turn.runtime.owned.provider_catalog_projection,
+        owner,
+        "claude",
+        &account.profile_id,
+        models,
+    );
+}
+
+async fn change_model_at_turn_end(
+    turn: &FailingTurn,
+    model: &str,
+) -> Result<(crate::agent::AgentInstance, crate::local::SettingsApplies), crate::error::DaemonError>
+{
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    // A hang is the failure under test: the bound only turns it into a clear test failure.
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        turn.runtime.update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(model.into()),
+            None,
+            None,
+            context,
+        ),
+    )
+    .await
+    .expect("an at-turn-end change answers at once")
+}
+
+async fn assert_applied_at_turn_end(turn: &FailingTurn, model: &str) {
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the turn completes");
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.model(), Some(model));
+    assert!(agent.pending_profile().is_none());
+}
+
+/// Row 814: on a busy kernel provider launches and output keep the app lock. A change that waits
+/// for the turn end is a recorded intent and must not queue behind them.
+#[tokio::test]
+async fn an_at_turn_end_model_change_is_recorded_while_the_app_lock_is_held() {
+    let turn = running(failing_turn_on("claude").await).await;
+    seed_claude_models(&turn, &["primary-model", NEXT_MODEL]);
+
+    let held = turn.runtime.app.lock().await;
+    let (agent, applies) = change_model_at_turn_end(&turn, NEXT_MODEL)
+        .await
+        .expect("the change is recorded");
+    drop(held);
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert_eq!(agent.model(), Some("primary-model"));
+    assert_eq!(
+        agent.pending_profile().unwrap().model.as_deref(),
+        Some(NEXT_MODEL)
+    );
+
+    assert_applied_at_turn_end(&turn, NEXT_MODEL).await;
+}
+
+/// The catalog scope a profile change of `turn`'s agent reads for the owner's default account.
+fn default_account_catalog_key(turn: &FailingTurn, provider: &str) -> String {
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let account = turn
+        .runtime
+        .owned
+        .provider_account_profiles
+        .get(owner, provider, "default")
+        .expect("the default account");
+    let family = crate::provider::canonical_provider_family(provider).expect("a catalog");
+    crate::runtime::provider_catalog_control::provider_catalog_cache_key(
+        owner,
+        &crate::local::GetProviderCatalogRequest {
+            provider: Some(provider.into()),
+            account_profiles: std::collections::BTreeMap::from([(
+                family.to_string(),
+                account.profile_id,
+            )]),
+            ..Default::default()
+        },
+    )
+}
+
+/// A model of the offline Claude list discovery answers with when Claude lists no models.
+const OFFLINE_CLAUDE_MODEL: &str = "claude-sonnet-5-5";
+
+/// Row 814: discovering an account's model list can take many seconds. A change that waits for
+/// the turn end never waits for it: with no list held yet it is refused at once, the discovery it
+/// started publishes the list, and the same change is then recorded and applied at turn end.
+#[tokio::test]
+async fn an_at_turn_end_model_change_never_waits_for_model_discovery() {
+    crate::test_support::isolated_env_test!();
+    // A Claude that returns no model metadata: discovery answers with the offline list.
+    let _claude = crate::test_support::TestClaudeExecutable::new();
+    let turn = running(failing_turn_on("claude").await).await;
+    let key = default_account_catalog_key(&turn, "claude");
+    let projection = turn.runtime.owned.provider_catalog_projection.clone();
+    // Discovery of this account cannot finish until the test releases it.
+    let discovering = projection.lock_load(&key).await;
+
+    let refusal = change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL)
+        .await
+        .expect_err("no model list is held yet");
+    assert!(
+        refusal.to_string().contains("is still loading"),
+        "{refusal}"
+    );
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.model(), Some("primary-model"));
+    assert!(agent.pending_profile().is_none());
+
+    drop(discovering);
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let seen = projection.change_sequence();
+            if projection.cached_scoped(&key).is_some() {
+                break;
+            }
+            projection.wait_for_change_after(seen).await;
+        }
+    })
+    .await
+    .expect("the discovery the refused change started publishes the list");
+
+    let (agent, applies) = change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL)
+        .await
+        .expect("the change is recorded");
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert_eq!(
+        agent.pending_profile().unwrap().model.as_deref(),
+        Some(OFFLINE_CLAUDE_MODEL)
+    );
+    assert_applied_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL).await;
+}
+
+/// Row 814: a leased agent's turn runs on its worker, so a change for its turn end is refused at
+/// once, and the refusal names the command that does work.
+#[tokio::test]
+async fn an_at_turn_end_change_of_a_leased_agent_is_refused_with_what_to_do() {
+    let turn = running(failing_turn_on("claude").await).await;
+    let mut leased = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    leased.set_remote_execution(Some(crate::agent::RemoteAgentBinding {
+        worker_kernel_id: "worker-kernel".into(),
+        worker_machine_id: "worker-machine".into(),
+        execution_lease_id: "lease-1".into(),
+        leased_agent_id: "leased-agent".into(),
+        active_worker_provider_run_id: None,
+        relay_url: None,
+        relay_token: None,
+        relay_peer_protocol_version: None,
+        worker_worktree_id: None,
+    }));
+    turn.runtime.owned.agent_store.write().restore_agent(leased);
+
+    let refusal = change_model_at_turn_end(&turn, NEXT_MODEL)
+        .await
+        .expect_err("a leased agent keeps no change for its turn end");
+    let message = refusal.to_string();
+    assert!(message.contains("without --at-turn-end"), "{message}");
+    assert!(message.contains("once its turn has ended"), "{message}");
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.model(), Some("primary-model"));
+    assert!(agent.pending_profile().is_none());
+}
+
+/// Row 814 review: discovery that fails ends; a change for the turn end retried after that is
+/// told why, not to wait for a list that is not coming.
+#[tokio::test]
+async fn an_at_turn_end_change_shows_why_model_discovery_failed() {
+    crate::test_support::isolated_env_test!();
+    // No Codex is installed, so every discovery of the Codex list fails.
+    std::env::set_var(
+        "CHARIOX_CODEX_BIN",
+        std::env::temp_dir().join("chariox-no-codex-814"),
+    );
+    let turn = running(failing_turn_on("codex").await).await;
+    let key = default_account_catalog_key(&turn, "codex");
+    let projection = turn.runtime.owned.provider_catalog_projection.clone();
+
+    let refusal = change_model_at_turn_end(&turn, NEXT_MODEL)
+        .await
+        .expect_err("no model list is held yet");
+    assert!(
+        refusal.to_string().contains("is still loading"),
+        "{refusal}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        while projection.load_failure(&key).is_none() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the discovery the refused change started ends");
+
+    let refusal = change_model_at_turn_end(&turn, NEXT_MODEL)
+        .await
+        .expect_err("the Codex list cannot be read");
+    let message = refusal.to_string();
+    assert!(!message.contains("is still loading"), "{message}");
+    assert!(message.contains("could not be read"), "{message}");
+    let failure = projection.load_failure(&key).expect("the failure is kept");
+    assert!(message.contains(&failure), "{message} lacks {failure}");
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert!(agent.pending_profile().is_none());
+}
+
+async fn clear_effort_at_turn_end(
+    turn: &FailingTurn,
+    effort: Option<String>,
+) -> Result<(crate::agent::AgentInstance, crate::local::SettingsApplies), crate::error::DaemonError>
+{
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        turn.runtime.update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            None,
+            Some(effort),
+            None,
+            context,
+        ),
+    )
+    .await
+    .expect("an at-turn-end change answers at once")
+}
+
+// Row 814 review: clearing a running Codex agent's effort for the turn end gives it the variant
+// its model's list prefers. With no list held yet the change is refused until there is one, not
+// recorded without that variant: what the clear settles on never depends on the list being held.
+#[tokio::test]
+async fn clearing_effort_at_turn_end_resolves_the_same_with_a_cold_or_a_held_model_list() {
+    crate::test_support::isolated_env_test!();
+    clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(None).await;
+    // A blank effort is a clear, so it waits for a held list like `--clear-effort`.
+}
+
+#[tokio::test]
+async fn a_blank_effort_at_turn_end_resolves_like_clearing_it() {
+    crate::test_support::isolated_env_test!();
+    clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(Some("  ".into())).await;
+}
+
+async fn clearing_effort_resolves_the_same_with_a_cold_or_a_held_model_list(
+    effort: Option<String>,
+) {
+    // No Codex is installed: only the list the test holds is ever read.
+    std::env::set_var(
+        "CHARIOX_CODEX_BIN",
+        std::env::temp_dir().join("chariox-no-codex-814-effort"),
+    );
+    let turn = running(failing_turn_on("codex").await).await;
+    turn.runtime
+        .owned
+        .agent_store
+        .set_agent_runtime_profile_with_account_profile(
+            &turn.agent_id,
+            "codex",
+            Some("primary-model".into()),
+            Some("low".into()),
+            None,
+            crate::provider::ProviderResumeState::default(),
+        )
+        .unwrap();
+    let key = default_account_catalog_key(&turn, "codex");
+    let projection = turn.runtime.owned.provider_catalog_projection.clone();
+    let discovering = projection.lock_load(&key).await;
+
+    let refusal = clear_effort_at_turn_end(&turn, effort.clone())
+        .await
+        .expect_err("with no model list held, the variant cannot be chosen yet");
+    assert!(
+        refusal.to_string().contains("run the command again"),
+        "{refusal}"
+    );
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert!(agent.pending_profile().is_none());
+
+    let account = turn
+        .runtime
+        .owned
+        .provider_account_profiles
+        .get(crate::session::DEFAULT_LOCAL_USER_ID, "codex", "default")
+        .expect("the default Codex account");
+    crate::test_support::seed_account_models(
+        &projection,
+        crate::session::DEFAULT_LOCAL_USER_ID,
+        "codex",
+        &account.profile_id,
+        &["primary-model"],
+    );
+    let mut catalog = projection.cached_scoped(&key).expect("the list is held");
+    let model = catalog
+        .all
+        .iter_mut()
+        .flat_map(|provider| provider.models.values_mut())
+        .find(|model| model.id == "primary-model")
+        .expect("the agent's model is listed");
+    for variant in ["low", "medium", "high"] {
+        model.variants.insert(variant.into(), serde_json::json!({}));
+    }
+    projection.update_scoped(&key, catalog);
+
+    let (agent, applies) = clear_effort_at_turn_end(&turn, effort)
+        .await
+        .expect("with the list held, the change is recorded");
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert_eq!(
+        agent.pending_profile().unwrap().effort.as_deref(),
+        Some("high")
+    );
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the turn completes");
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.effort(), Some("high"));
+    drop(discovering);
+}
+
+async fn submit_next_prompt(
+    turn: &FailingTurn,
+    prompt_id: &str,
+    text: &str,
+) -> crate::app::KernelPromptSubmission {
+    let attachment = turn
+        .runtime
+        .with_app_side_effect(|app| {
+            crate::app::KernelSessionService::new(app).attach(
+                crate::attachment::AttachRequest::new(
+                    &turn.session_id,
+                    format!("next-prompt-client-{prompt_id}"),
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ),
+            )
+        })
+        .await
+        .expect("attachment should attach");
+    turn.runtime
+        .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+            session_id: turn.session_id.clone(),
+            prompt: crate::session::PromptQueueItem::new(
+                prompt_id,
+                attachment.id(),
+                &turn.agent_id,
+                text,
+                crate::session::PromptStatus::Queued,
+            ),
+            force_queue: false,
+            refresh_projection: true,
+        })
+        .await
+        .expect("next prompt should submit")
+}
+
+#[tokio::test]
+async fn at_turn_end_model_change_replaces_stale_run_on_next_submitted_prompt() {
+    let turn = running_turn().await;
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    let (_, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the active turn settles");
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.model(), Some(NEXT_MODEL));
+    assert!(agent.pending_profile().is_none());
+
+    let submission = submit_next_prompt(&turn, "next-after-turn-end", "run on next model").await;
+    assert!(matches!(
+        submission.outcome,
+        crate::session::PromptSubmissionOutcome::Started { .. }
+    ));
+    let dispatch = submission
+        .dispatch
+        .expect("started prompt carries a local dispatch");
+    assert_ne!(
+        dispatch.provider_run_id, turn.failed_run_id,
+        "next submitted prompt must launch a fresh provider run instead of reusing the stale run"
+    );
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended,
+        "stale run must be retired before starting the next turn"
+    );
+    let new_run = turn.live_run().expect("fresh provider run is live");
+    assert_eq!(new_run.id(), dispatch.provider_run_id);
+    assert_eq!(new_run.model(), NEXT_MODEL);
+}
+
+#[tokio::test]
+async fn at_turn_end_provider_effort_and_service_tier_change_applies_on_next_submitted_prompt() {
+    let turn = running(failing_turn_on("claude").await).await;
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    let (_, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some("dev-stub".into()),
+            None,
+            Some(NEXT_MODEL.into()),
+            Some(Some("high".into())),
+            Some(Some("fast".into())),
+            context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the active turn settles");
+
+    let submission = submit_next_prompt(&turn, "next-cross-provider", "run on dev-stub").await;
+    let dispatch = submission
+        .dispatch
+        .expect("started prompt carries a local dispatch");
+    assert_ne!(dispatch.provider_run_id, turn.failed_run_id);
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended
+    );
+    let new_run = turn.live_run().expect("replacement run is live");
+    assert_eq!(new_run.id(), dispatch.provider_run_id);
+    assert_eq!(new_run.provider(), "dev-stub");
+    assert_eq!(new_run.model(), NEXT_MODEL);
+    assert_eq!(new_run.variant(), Some("high"));
+    assert_eq!(new_run.service_tier(), Some("fast"));
+}
+
+#[tokio::test]
+async fn at_turn_end_replaces_stale_run_for_queued_prompt_on_complete_local_prompt_with_advance() {
+    let turn = running_turn().await;
+    turn.queue_follow_up().await;
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    let (_, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+
+    let session = turn
+        .runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    let queued = turn
+        .runtime
+        .owned
+        .prompt_state_owner
+        .peek_next_queued_prompt(&session, &turn.agent_id)
+        .expect("follow-up prompt is queued");
+
+    let completion = turn
+        .runtime
+        .complete_local_prompt_with_queued_advance_if_matches(
+            &turn.session_id,
+            &turn.agent_id,
+            Some(&turn.failed_run_id),
+            &queued,
+            Some(&turn.prompt_id),
+        )
+        .await
+        .expect("completion succeeds")
+        .expect("active prompt completed");
+    let started_next = completion
+        .completion
+        .started_next
+        .expect("queued prompt starts on the replacement run");
+    assert_eq!(started_next.prompt(), "implement that solution");
+
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(agent.model(), Some(NEXT_MODEL));
+    assert!(agent.pending_profile().is_none());
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended
+    );
+    let new_run = turn.live_run().expect("replacement run is live");
+    assert_ne!(new_run.id(), turn.failed_run_id);
+    assert_eq!(new_run.model(), NEXT_MODEL);
+}
+
+#[tokio::test]
+async fn stale_run_with_background_command_keeps_process_on_submitted_prompt_until_command_ends() {
+    let turn = running_turn().await;
+    track_activity(&turn);
+    launch_background_call(&turn).await;
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    let (_, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the turn completes");
+
+    let during_bg =
+        submit_next_prompt(&turn, "follow-up-during-bg", "check background progress").await;
+    let during_bg_dispatch = during_bg
+        .dispatch
+        .expect("follow-up during background command dispatches");
+    assert_eq!(
+        during_bg_dispatch.provider_run_id, turn.failed_run_id,
+        "process running a background command must not be ended on follow-up submission"
+    );
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("follow-up settles");
+
+    let ended = crate::provider::ProviderPromptSignalBatch {
+        chunks: vec![crate::provider::ProviderPromptChunk {
+            kind: crate::terminal::TerminalOutputKind::ProviderTool,
+            merge_key: Some("toolu_bg".into()),
+            bytes: serde_json::to_vec(&serde_json::json!({
+                "id": "toolu_bg", "tool": "Bash", "status": "completed",
+                "started_at_ms": 1, "background": true, "finished_at_ms": 2,
+                "input": {"command": "sleep 600", "run_in_background": true}
+            }))
+            .unwrap(),
+        }],
+        ..Default::default()
+    };
+    turn.runtime
+        .apply_owned_structured_output_batch(
+            &turn.session_id,
+            &turn.failed_run_id,
+            Vec::new(),
+            ended,
+        )
+        .await
+        .expect("background command ends");
+    turn.runtime
+        .flush_provider_history(&turn.failed_run_id)
+        .await
+        .expect("background command end is stored");
+
+    let after_bg = submit_next_prompt(&turn, "after-bg-ends", "run on next model now").await;
+    let after_bg_dispatch = after_bg
+        .dispatch
+        .expect("prompt after background command dispatches");
+    assert_ne!(
+        after_bg_dispatch.provider_run_id, turn.failed_run_id,
+        "once the background command ends, the next submitted prompt must replace the stale run"
+    );
+    let new_run = turn.live_run().expect("replacement run is live");
+    assert_eq!(new_run.id(), after_bg_dispatch.provider_run_id);
+    assert_eq!(new_run.model(), NEXT_MODEL);
+}
+
+#[tokio::test]
+async fn metaagent_event_wake_defers_stale_idle_run_to_queue_promotion() {
+    let turn = running_turn().await;
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    let (_, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the turn completes");
+    let agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    let attachment = turn
+        .runtime
+        .with_app_side_effect(|app| {
+            crate::app::KernelSessionService::new(app).attach(
+                crate::attachment::AttachRequest::new(
+                    &turn.session_id,
+                    "metaagent-event-client",
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ),
+            )
+        })
+        .await
+        .unwrap();
+
+    let dispatches = turn.runtime.owned.metaagent_event_prompt_for_metaagent(
+        &turn.session_id,
+        &agent,
+        "agent.message",
+        None,
+        attachment.id(),
+        "wake",
+        "wake after settings change",
+        serde_json::json!({}),
+        "test".into(),
+    );
+    assert!(
+        dispatches.local.is_empty(),
+        "wake event must not dispatch directly onto the stale idle run"
+    );
+    assert_eq!(
+        dispatches.project_queue_promotions,
+        vec![(turn.session_id.clone(), turn.agent_id.clone())],
+        "wake event must route through queue promotion to replace the stale run"
+    );
+
+    let started = turn
+        .runtime
+        .advance_project_queued_prompt_after_settlement(&turn.session_id, &turn.agent_id)
+        .await
+        .expect("queue promotion starts the wake turn on a fresh run");
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended
+    );
+    let new_run = turn.live_run().expect("replacement run is live");
+    assert_ne!(new_run.id(), turn.failed_run_id);
+    assert_eq!(new_run.model(), NEXT_MODEL);
+    let session = turn
+        .runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    let active = turn
+        .runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&session, &turn.agent_id)
+        .expect("promoted wake prompt is active");
+    assert_eq!(active.id(), started.id());
+    assert_eq!(
+        active.durable_delivery_provider_run_id(),
+        Some(new_run.id())
+    );
+}
+
+#[tokio::test]
+async fn complete_local_prompt_with_queued_advance_defers_stale_run_without_pending_profile() {
+    let turn = running(failing_turn_on("claude").await).await;
+    turn.queue_follow_up().await;
+    let (_, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some("dev-stub".into()),
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            super::super::SettingsContext::person(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert!(turn.live_run().unwrap().settings_stale());
+
+    let session = turn
+        .runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    let queued = turn
+        .runtime
+        .owned
+        .prompt_state_owner
+        .peek_next_queued_prompt(&session, &turn.agent_id)
+        .expect("follow-up prompt is queued");
+
+    let completion = turn
+        .runtime
+        .complete_local_prompt_with_queued_advance_if_matches(
+            &turn.session_id,
+            &turn.agent_id,
+            Some(&turn.failed_run_id),
+            &queued,
+            Some(&turn.prompt_id),
+        )
+        .await
+        .expect("completion succeeds")
+        .expect("active prompt completed");
+    let started_next = completion
+        .completion
+        .started_next
+        .expect("queued prompt starts on the replacement run");
+    assert_eq!(started_next.prompt(), "implement that solution");
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended
+    );
+    let new_run = turn.live_run().expect("replacement run is live");
+    assert_ne!(new_run.id(), turn.failed_run_id);
+    assert_eq!(new_run.provider(), "dev-stub");
+    assert_eq!(new_run.model(), NEXT_MODEL);
+}
+
+#[tokio::test]
+async fn at_turn_end_replaces_stale_run_for_owner_prompt_on_paused_metaagent_with_parked_backlog() {
+    let turn = running_turn().await;
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    let (_, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("active turn settles");
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended,
+        "stale run retires cleanly at turn end even before the next prompt arrives"
+    );
+
+    turn.runtime
+        .with_app_side_effect(|app| {
+            app.sessions_mut().start_or_update_metaagent_task(
+                &turn.session_id,
+                &turn.agent_id,
+                "paused task",
+            )?;
+            app.sessions_mut().set_metaagent_task_status(
+                &turn.session_id,
+                &turn.agent_id,
+                crate::session::MetaagentTaskStatus::Paused,
+            )?;
+            let attachment = crate::app::KernelSessionService::new(app).attach(
+                crate::attachment::AttachRequest::new(
+                    &turn.session_id,
+                    "parked-note-client",
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ),
+            )?;
+            app.prompt_owner_submit_prepared_prompt(
+                &turn.session_id,
+                crate::session::PromptQueueItem::new(
+                    "parked-note",
+                    attachment.id(),
+                    &turn.agent_id,
+                    "parked backlog note",
+                    crate::session::PromptStatus::Queued,
+                ),
+                true,
+            )
+        })
+        .await
+        .expect("parked backlog note queues under paused task");
+
+    let submission =
+        submit_next_prompt(&turn, "owner-while-paused", "owner prompt while paused").await;
+    assert!(matches!(
+        submission.outcome,
+        crate::session::PromptSubmissionOutcome::Started { .. }
+    ));
+    let dispatch = submission
+        .dispatch
+        .expect("owner prompt starts immediately ahead of parked backlog");
+    assert_ne!(
+        dispatch.provider_run_id, turn.failed_run_id,
+        "owner prompt on a paused agent with a parked backlog must replace the stale run"
+    );
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended
+    );
+    let new_run = turn.live_run().expect("replacement run is live");
+    assert_eq!(new_run.id(), dispatch.provider_run_id);
+    assert_eq!(new_run.model(), NEXT_MODEL);
+}
+
+async fn setup_stale_run_with_held_sudo_backlog(
+    prompt_id: &str,
+) -> (FailingTurn, crate::attachment::RuntimeAttachment) {
+    let turn = running(failing_task_turn_on("dev-stub").await).await;
+    track_activity(&turn);
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("active turn settles");
+    // Construct a live stale idle run (as when a run remained live across turn end due to a
+    // completed background command or hot reload) to exercise fallback retirement in dispatch.
+    {
+        let mut agents = turn.runtime.owned.agent_store.write();
+        agents
+            .set_agent_runtime_profile_with_account_profile(
+                &turn.agent_id,
+                "dev-stub",
+                Some(NEXT_MODEL.into()),
+                None,
+                None,
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+    }
+    turn.runtime
+        .owned
+        .provider_store
+        .mark_run_settings_stale(&turn.failed_run_id)
+        .expect("idle run marked stale for fallback retirement test");
+    assert!(turn.live_run().unwrap().settings_stale());
+
+    let crate::durable_state::agent_lifecycle::Outcome::Task(sudo_task) = turn
+        .runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+            owner: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            room: turn.session_id.clone(),
+            agent: turn.agent_id.clone(),
+            prompt: prompt_id.into(),
+            run: None,
+            now: crate::session::unix_epoch_ms(),
+        })
+        .expect("sudo task begins")
+    else {
+        unreachable!()
+    };
+    turn.runtime.owned.sudo_turns.lock().unwrap().insert(
+        "sudo-bg-entry".into(),
+        crate::local::KernelSudoTurn {
+            entry_id: "sudo-bg-entry".into(),
+            session_id: turn.session_id.clone(),
+            agent_id: turn.agent_id.clone(),
+            owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            terminal_id: "term-1".into(),
+            requester: None,
+            prompt_id: None,
+            provider_run_id: Some(turn.failed_run_id.clone()),
+            task_id: Some(sudo_task.task_id),
+            duration_minutes: 60,
+            expires_at_ms: Some(crate::session::unix_epoch_ms() + 3_600_000),
+            revision: 1,
+            warning_sent: false,
+            deadline: Some(std::time::Instant::now() + std::time::Duration::from_secs(600)),
+            placement: None,
+            limit_grant: None,
+        },
+    );
+    let session = turn
+        .runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    turn.runtime.owned.prompt_state_owner.hold_sudo_work(
+        &session,
+        &turn.agent_id,
+        "sudo-bg-entry",
+        prompt_id,
+    );
+
+    let attachment = turn
+        .runtime
+        .with_app_side_effect(|app| {
+            let attachment = crate::app::KernelSessionService::new(app).attach(
+                crate::attachment::AttachRequest::new(
+                    &turn.session_id,
+                    format!("sudo-backlog-client-{prompt_id}"),
+                    crate::attachment::ClientCapabilityLevel::FullTerminal,
+                ),
+            )?;
+            // Queue a deferred prompt so the initial retire_stale_local_run_for_next_turn
+            // (skip_if_queued = true) returns early without flushing provider history.
+            app.prompt_owner_submit_prepared_prompt(
+                &turn.session_id,
+                crate::session::PromptQueueItem::new(
+                    "deferred-backlog-prompt",
+                    attachment.id(),
+                    &turn.agent_id,
+                    "deferred while sudo work is held",
+                    crate::session::PromptStatus::Queued,
+                ),
+                true,
+            )?;
+            Ok::<_, crate::error::DaemonError>(attachment)
+        })
+        .await
+        .expect("deferred backlog prompt queues");
+    let session = turn
+        .runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    assert!(turn
+        .runtime
+        .owned
+        .prompt_state_owner
+        .peek_next_queued_prompt(&session, &turn.agent_id)
+        .is_some());
+    (turn, attachment)
+}
+
+#[tokio::test]
+async fn fallback_stale_run_retirement_admits_prompt_when_history_flush_reveals_background_command()
+{
+    let prompt_id = "sudo-bg-prompt";
+    let (turn, attachment) = setup_stale_run_with_held_sudo_backlog(prompt_id).await;
+
+    let probe = turn
+        .runtime
+        .observe_provider_history_write_for_test(&turn.failed_run_id);
+    struct ReleaseWrite(std::sync::Arc<tokio::sync::Notify>);
+    impl Drop for ReleaseWrite {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    let _release = ReleaseWrite(probe.resume.clone());
+
+    // Emit a run_in_background tool row and pause its history append before it hits SQLite.
+    turn.runtime
+        .apply_owned_structured_output_batch(
+            &turn.session_id,
+            &turn.failed_run_id,
+            Vec::new(),
+            background_launch_batch(),
+        )
+        .await
+        .expect("background call batch enqueues history write");
+    tokio::time::timeout(std::time::Duration::from_secs(2), probe.reached.notified())
+        .await
+        .expect("history write task reaches probe");
+    assert!(
+        !turn
+            .runtime
+            .owned
+            .run_has_running_background_calls(&turn.session_id, &turn.failed_run_id)
+            .unwrap(),
+        "background tool row must still be buffered before fallback retirement flushes history"
+    );
+
+    let (go, start) = tokio::sync::oneshot::channel();
+    let submit = tokio::spawn({
+        let runtime = turn.runtime.clone();
+        let session_id = turn.session_id.clone();
+        let agent_id = turn.agent_id.clone();
+        let attachment_id = attachment.id().to_string();
+        async move {
+            start.await.unwrap();
+            runtime
+                .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+                    session_id,
+                    prompt: crate::session::PromptQueueItem::new(
+                        prompt_id,
+                        &attachment_id,
+                        &agent_id,
+                        "continue sudo task while background command runs",
+                        crate::session::PromptStatus::Queued,
+                    ),
+                    force_queue: false,
+                    refresh_projection: true,
+                })
+                .await
+        }
+    });
+    *probe.finisher_task_id.lock().unwrap() = Some(submit.id());
+    go.send(()).unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        probe.flush_selected.notified(),
+    )
+    .await
+    .expect("fallback stale-run retirement must await flushing provider history");
+
+    // Release the buffered run_in_background row so fallback retirement sees it and keeps the run.
+    probe.resume.notify_one();
+
+    let submission = tokio::time::timeout(std::time::Duration::from_secs(5), submit)
+        .await
+        .expect("submit finishes after history flush")
+        .expect("submit task does not panic")
+        .expect("prompt must admit onto the retained run after history flush reveals background command");
+    assert!(matches!(
+        submission.outcome,
+        crate::session::PromptSubmissionOutcome::Started { .. }
+    ));
+    let dispatch = submission
+        .dispatch
+        .expect("started prompt carries a local dispatch");
+    assert_eq!(
+        dispatch.provider_run_id, turn.failed_run_id,
+        "prompt must admit onto the retained run that owns the running background command"
+    );
+    assert_ne!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended,
+        "run with a running background command must remain alive"
+    );
+}
+
+#[tokio::test]
+async fn fallback_stale_run_retirement_queues_prompt_when_concurrent_turn_starts_during_history_flush(
+) {
+    let prompt_id = "sudo-concurrent-prompt";
+    let (turn, attachment) = setup_stale_run_with_held_sudo_backlog(prompt_id).await;
+
+    let probe = turn
+        .runtime
+        .observe_provider_history_write_for_test(&turn.failed_run_id);
+    struct ReleaseWrite(std::sync::Arc<tokio::sync::Notify>);
+    impl Drop for ReleaseWrite {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    let _release = ReleaseWrite(probe.resume.clone());
+
+    turn.runtime
+        .apply_owned_structured_output_batch(
+            &turn.session_id,
+            &turn.failed_run_id,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("buffered-output".into()),
+                    bytes: b"buffered provider line".to_vec(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("output batch enqueues history write");
+    tokio::time::timeout(std::time::Duration::from_secs(2), probe.reached.notified())
+        .await
+        .expect("history write task reaches probe");
+
+    let (go, start) = tokio::sync::oneshot::channel();
+    let submit = tokio::spawn({
+        let runtime = turn.runtime.clone();
+        let session_id = turn.session_id.clone();
+        let agent_id = turn.agent_id.clone();
+        let attachment_id = attachment.id().to_string();
+        async move {
+            start.await.unwrap();
+            runtime
+                .submit_prepared_prompt(crate::app::KernelPreparedPromptSubmission {
+                    session_id,
+                    prompt: crate::session::PromptQueueItem::new(
+                        prompt_id,
+                        &attachment_id,
+                        &agent_id,
+                        "prompt racing with concurrent active turn",
+                        crate::session::PromptStatus::Queued,
+                    ),
+                    force_queue: false,
+                    refresh_projection: true,
+                })
+                .await
+        }
+    });
+    *probe.finisher_task_id.lock().unwrap() = Some(submit.id());
+    go.send(()).unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        probe.flush_selected.notified(),
+    )
+    .await
+    .expect("fallback stale-run retirement must await flushing provider history");
+
+    // Start a concurrent active turn while fallback retirement is yielded in flush_provider_history.
+    let session = turn
+        .runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    assert!(turn
+        .runtime
+        .owned
+        .prompt_state_owner
+        .admit_sudo_work_prompt(&session, &turn.agent_id, "sudo-bg-entry", "concurrent-turn"));
+    let concurrent = turn
+        .runtime
+        .owned
+        .prompt_state_owner
+        .submit_prepared_prompt_with_queue_policy(
+            &session,
+            crate::session::PromptQueueItem::new(
+                "concurrent-turn",
+                attachment.id(),
+                &turn.agent_id,
+                "concurrent active turn",
+                crate::session::PromptStatus::Queued,
+            ),
+            false,
+            false,
+        )
+        .expect("concurrent turn activates");
+    assert!(matches!(
+        concurrent,
+        crate::session::PromptSubmissionOutcome::Started { .. }
+    ));
+
+    probe.resume.notify_one();
+
+    let submission = tokio::time::timeout(std::time::Duration::from_secs(5), submit)
+        .await
+        .expect("submit finishes after history flush")
+        .expect("submit task does not panic")
+        .expect("prompt must queue behind the concurrent active turn instead of failing");
+    assert!(matches!(
+        submission.outcome,
+        crate::session::PromptSubmissionOutcome::Queued { .. }
+    ));
+}
+
+/// An idle agent that has finished a turn and still holds a live provider run.
+async fn idle_turn_on(provider: &str) -> FailingTurn {
+    let turn = running(failing_turn_on(provider).await).await;
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("the initial turn settles");
+    let session = turn
+        .runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    assert!(
+        turn.runtime
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, &turn.agent_id)
+            .is_none(),
+        "the agent is idle"
+    );
+    assert!(
+        turn.live_run().is_some(),
+        "the idle agent still has a live provider run to retire"
+    );
+    turn
+}
+
+/// Row 814: on a busy kernel provider launches and output hold the app lock. An idle agent with a
+/// live/parked provider run must still apply and persist profile changes (both immediate and
+/// `--at-turn-end`) without blocking on the app lock for PTY retirement.
+#[tokio::test]
+async fn an_idle_agent_profile_change_applies_while_the_app_lock_is_held() {
+    for at_turn_end in [false, true] {
+        let turn = idle_turn_on("claude").await;
+        seed_claude_models(&turn, &["primary-model", NEXT_MODEL]);
+        let mut context = super::super::SettingsContext::person();
+        context.at_turn_end = at_turn_end;
+
+        let held = turn.runtime.app.lock().await;
+        let (agent, applies) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            turn.runtime.update_agent_profile_as(
+                &turn.session_id,
+                &turn.agent_id,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                None,
+                Some(NEXT_MODEL.into()),
+                None,
+                None,
+                context,
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("idle profile change (at_turn_end={at_turn_end}) stalled behind the app lock")
+        })
+        .expect("idle profile change succeeds while app lock is held");
+        drop(held);
+
+        assert_eq!(applies, crate::local::SettingsApplies::Now);
+        assert_eq!(agent.model(), Some(NEXT_MODEL));
+        assert!(agent.pending_profile().is_none());
+        let stored = turn
+            .runtime
+            .owned
+            .agent_store
+            .get_agent(&turn.agent_id)
+            .unwrap();
+        assert_eq!(stored.model(), Some(NEXT_MODEL));
+    }
+}
+
+/// Row 814: `--at-turn-end` must remain cheap even when the target agent happens to be idle,
+/// refusing immediately while model discovery is still running instead of blocking on it.
+#[tokio::test]
+async fn an_idle_agent_at_turn_end_change_never_waits_for_model_discovery() {
+    crate::test_support::isolated_env_test!();
+    let _claude = crate::test_support::TestClaudeExecutable::new();
+    let turn = idle_turn_on("claude").await;
+    let key = default_account_catalog_key(&turn, "claude");
+    let projection = turn.runtime.owned.provider_catalog_projection.clone();
+    let discovering = projection.lock_load(&key).await;
+
+    let refusal = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL),
+    )
+    .await
+    .expect("idle --at-turn-end must not block on model discovery")
+    .expect_err("no model list is held yet");
+    assert!(
+        refusal.to_string().contains("is still loading"),
+        "{refusal}"
+    );
+    drop(discovering);
+
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let seen = projection.change_sequence();
+            if projection.cached_scoped(&key).is_some() {
+                break;
+            }
+            projection.wait_for_change_after(seen).await;
+        }
+    })
+    .await
+    .expect("background discovery publishes the held model list");
+
+    let (agent, applies) = change_model_at_turn_end(&turn, OFFLINE_CLAUDE_MODEL)
+        .await
+        .expect("with the list held, idle --at-turn-end applies immediately");
+    assert_eq!(applies, crate::local::SettingsApplies::Now);
+    assert_eq!(agent.model(), Some(OFFLINE_CLAUDE_MODEL));
+}
+
+/// Row 814: `chariox agent settings set` reads `GetAgentSettings` before sending
+/// `UpdateAgentProfile`. Reading settings must have the same `Interactive` priority so
+/// non-interactive load never starves the CLI path while direct `UpdateAgentProfile` succeeds.
+#[test]
+fn get_agent_settings_uses_interactive_priority() {
+    let request =
+        crate::local::LocalDaemonRequest::GetAgentSettings(crate::local::GetAgentSettingsRequest {
+            session_id: None,
+            agent: "provreg".into(),
+        });
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        "settings-priority",
+        None,
+        None,
+        &request,
+    );
+    assert_eq!(
+        command.priority,
+        crate::runtime::command::KernelCommandPriority::Interactive
+    );
+}
+
+/// Row 814 (round 2): `update_agent_profile` marks an idle agent's live run as `Ended` before
+/// persisting the updated profile. Even if a subsequent fallible step (such as
+/// `persist_current_local_agent_profile`) returns `Err`, the ended run's PTY process and
+/// `provider_process_tracking` entry must still be retired rather than orphaned.
+#[tokio::test]
+async fn an_idle_agent_profile_change_retires_ended_pty_even_if_persistence_fails() {
+    let turn = idle_turn_on("dev-stub").await;
+    turn.runtime
+        .update_agent_profile(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some("live-pty-model".into()),
+            None,
+        )
+        .await
+        .expect("initial idle model change retires the mock run");
+
+    let live_run_id = turn
+        .runtime
+        .with_app_side_effect(|app| {
+            app.ensure_prompt_provider_run_for_agent(&turn.session_id, &turn.agent_id)
+        })
+        .await
+        .expect("dev-stub launches a real PTY run");
+    let has_pty_before = turn
+        .runtime
+        .with_app_side_effect({
+            let live_run_id = live_run_id.clone();
+            move |app| Ok::<_, crate::error::DaemonError>(app.pty().has_process(&live_run_id))
+        })
+        .await
+        .unwrap();
+    assert!(
+        has_pty_before,
+        "precondition: dev-stub run {live_run_id} must own a live PTY"
+    );
+    let tracking_before = turn.runtime.owned.provider_process_tracking.snapshot();
+    assert!(
+        tracking_before.run_processes.contains_key(&live_run_id)
+            && !tracking_before.processes.is_empty(),
+        "precondition: dev-stub run {live_run_id} must be tracked in provider_process_tracking"
+    );
+
+    // Fence the durable writer so `persist_current_local_agent_profile` returns `Err` after
+    // `self.owned.update_agent_profile` has already ended `live_run_id`.
+    turn.runtime
+        .owned
+        .durable_state_store
+        .fence_writer()
+        .expect("durable writer fences cleanly");
+
+    let error = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            super::super::SettingsContext::person(),
+        )
+        .await
+        .expect_err("profile persistence must fail once the durable writer is fenced");
+    assert!(
+        error.to_string().contains("durable_state.fenced")
+            || error.to_string().to_lowercase().contains("fenced"),
+        "expected fenced durable writer error, got: {error}"
+    );
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&live_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended
+    );
+
+    let retired = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let has_pty = turn
+                .runtime
+                .with_app_side_effect({
+                    let live_run_id = live_run_id.clone();
+                    move |app| {
+                        Ok::<_, crate::error::DaemonError>(app.pty().has_process(&live_run_id))
+                    }
+                })
+                .await
+                .unwrap();
+            let tracking = turn.runtime.owned.provider_process_tracking.snapshot();
+            if !has_pty
+                && !tracking.run_processes.contains_key(&live_run_id)
+                && tracking.processes.is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+
+    if retired.is_err() {
+        let has_pty = turn
+            .runtime
+            .with_app_side_effect({
+                let live_run_id = live_run_id.clone();
+                move |app| Ok::<_, crate::error::DaemonError>(app.pty().has_process(&live_run_id))
+            })
+            .await
+            .unwrap();
+        let tracking = turn.runtime.owned.provider_process_tracking.snapshot();
+        turn.runtime
+            .remove_terminated_provider_processes(vec![live_run_id.clone()])
+            .await;
+        panic!(
+            "terminated provider run {live_run_id} was left with an orphaned PTY or tracking entry after post-update persistence failed (has_pty={has_pty}, run_processes={:?}, processes_len={})",
+            tracking.run_processes,
+            tracking.processes.len()
+        );
+    }
+}
+
+/// An Antigravity ACP background launch (`run_command`, `invoke_subagent`, `schedule`, etc.):
+/// ACP never emits a subsequent `tool_call_update` with `finished_at_ms`, so the event is marked
+/// `ephemeral_background: true`.
+fn ephemeral_background_launch_batch() -> crate::provider::ProviderPromptSignalBatch {
+    crate::provider::ProviderPromptSignalBatch {
+        chunks: vec![crate::provider::ProviderPromptChunk {
+            kind: crate::terminal::TerminalOutputKind::ProviderTool,
+            merge_key: Some("antigravity-tool:call_1".into()),
+            bytes: serde_json::to_vec(&serde_json::json!({
+                "id": "call_1",
+                "tool": "run_command",
+                "status": "completed",
+                "started_at_ms": 1,
+                "background": true,
+                "ephemeral_background": true,
+                "finished_at_ms": null,
+                "input": {"CommandLine": "cargo test"},
+                "output": {"text": "running as a background task"}
+            }))
+            .unwrap(),
+        }],
+        ..Default::default()
+    }
+}
+
+async fn launch_ephemeral_background_call(turn: &FailingTurn) {
+    turn.runtime
+        .apply_owned_structured_output_batch(
+            &turn.session_id,
+            &turn.failed_run_id,
+            Vec::new(),
+            ephemeral_background_launch_batch(),
+        )
+        .await
+        .expect("the ephemeral background tool row applies");
+    turn.runtime
+        .flush_provider_history(&turn.failed_run_id)
+        .await
+        .expect("its history row is stored");
+}
+
+/// Row 1088 (Cell 1): an idle Antigravity agent whose previous turn emitted an
+/// `ephemeral_background` tool call must retire its live Antigravity run on `UpdateAgentProfile`
+/// and run the next prompt on the new provider/account/model.
+#[tokio::test]
+async fn row1088_idle_agent_with_ephemeral_background_switches_provider_and_retires_old_run() {
+    let turn = running(failing_turn_on("antigravity").await).await;
+    track_activity(&turn);
+    launch_ephemeral_background_call(&turn).await;
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("initial Antigravity turn completes");
+    assert!(turn.active_prompt().is_none());
+
+    let (updated, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some("dev-stub".into()),
+            None,
+            Some(NEXT_MODEL.into()),
+            Some(Some("high".into())),
+            None,
+            super::super::SettingsContext::person(),
+        )
+        .await
+        .expect("idle profile switch from Antigravity to dev-stub succeeds");
+    assert_eq!(
+        applies,
+        crate::local::SettingsApplies::Now,
+        "ephemeral Antigravity background rows must not defer an idle provider switch"
+    );
+    assert_eq!(updated.provider(), "dev-stub");
+    assert_eq!(updated.model(), Some(NEXT_MODEL));
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended,
+        "old Antigravity run must be retired immediately on idle profile switch"
+    );
+
+    let submission = submit_next_prompt(&turn, "row1088-idle-next", "run on new provider").await;
+    assert!(matches!(
+        submission.outcome,
+        crate::session::PromptSubmissionOutcome::Started { .. }
+    ));
+    let dispatch = submission
+        .dispatch
+        .expect("started prompt carries a local dispatch");
+    assert_ne!(
+        dispatch.provider_run_id, turn.failed_run_id,
+        "next turn must not reuse the old Antigravity run"
+    );
+    let new_run = turn
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&dispatch.provider_run_id)
+        .expect("replacement run exists");
+    assert_eq!(new_run.provider(), "dev-stub");
+    assert_eq!(new_run.model(), NEXT_MODEL);
+    assert_eq!(
+        new_run.account_profile(),
+        updated.provider_account_profile()
+    );
+    assert_eq!(new_run.variant(), Some("high"));
+}
+
+/// Row 1088 (Cell 1 defense in depth): even if a live idle run's `settings_stale` flag was not
+/// set (for example after a hot reload or recovery), a run whose canonical provider family
+/// disagrees with the agent's current profile must be retired instead of reused on the next turn.
+#[tokio::test]
+async fn row1088_idle_run_with_mismatched_canonical_provider_is_marked_stale_and_replaces_on_next_turn(
+) {
+    let turn = idle_turn_on("antigravity").await;
+    // Simulate an agent record already moved to codex while an Antigravity run stayed live with
+    // `settings_stale == false` (the exact state produced if a hot reload dropped `settings_stale`).
+    {
+        let mut agents = turn.runtime.owned.agent_store.write();
+        agents
+            .set_agent_runtime_profile_with_account_profile(
+                &turn.agent_id,
+                "codex",
+                Some("gpt-6-luna".into()),
+                Some("low".into()),
+                Some("default".into()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+    }
+    assert!(
+        !turn.live_run().unwrap().settings_stale(),
+        "precondition: live run does not carry the in-memory settings_stale flag"
+    );
+    assert!(
+        turn.runtime
+            .owned
+            .local_run_settings_stale_for_next_turn(&turn.session_id, &turn.agent_id)
+            .unwrap(),
+        "canonical provider mismatch between live Antigravity run and Codex agent must mark run stale for next turn"
+    );
+    turn.runtime
+        .retire_stale_local_run_for_next_turn(&turn.session_id, &turn.agent_id, false)
+        .await
+        .expect("retiring mismatched idle run succeeds");
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended,
+        "mismatched Antigravity run must be ended before the next turn launches"
+    );
+}
+
+/// Row 1088 (Cell 2): with a turn in flight on Antigravity (including an `ephemeral_background`
+/// tool call), a turn-end profile switch stays pending (visible on `agent.pending_profile`),
+/// steers and the active turn finish on the Antigravity run, and the next turn retires the old
+/// run and runs on the new provider/account/model.
+#[tokio::test]
+async fn row1088_in_flight_turn_with_ephemeral_background_defers_profile_switch_and_applies_next_turn(
+) {
+    let turn = running(failing_turn_on("antigravity").await).await;
+    track_activity(&turn);
+    launch_ephemeral_background_call(&turn).await;
+
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    let (pending_agent, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some("dev-stub".into()),
+            None,
+            Some(NEXT_MODEL.into()),
+            Some(Some("high".into())),
+            None,
+            context,
+        )
+        .await
+        .expect("deferred profile update while turn is in flight succeeds");
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert_eq!(pending_agent.provider(), "antigravity");
+    let pending = pending_agent
+        .pending_profile()
+        .expect("pending_profile must be visible on the agent while the turn runs");
+    assert_eq!(pending.provider, "dev-stub");
+    assert_eq!(pending.model.as_deref(), Some(NEXT_MODEL));
+    assert_eq!(pending.effort.as_deref(), Some("high"));
+
+    // A steer into the in-flight turn stays on the current Antigravity run.
+    let steer_prompt = crate::session::PromptQueueItem::new(
+        "row1088-steer",
+        "attachment-steer",
+        &turn.agent_id,
+        "keep going on current run",
+        crate::session::PromptStatus::Queued,
+    );
+    let steer_dispatch = turn
+        .runtime
+        .prepare_local_active_prompt_steer_dispatch(&turn.session_id, &steer_prompt)
+        .expect("steer dispatch resolves")
+        .expect("steer targets the active turn");
+    assert_eq!(
+        steer_dispatch.provider_run_id, turn.failed_run_id,
+        "steers into an in-flight turn must stay on the current run"
+    );
+
+    // Current turn finishes on Antigravity; the pending profile commits onto the agent.
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("active Antigravity turn settles");
+    let settled_agent = turn
+        .runtime
+        .owned
+        .agent_store
+        .get_agent(&turn.agent_id)
+        .unwrap();
+    assert_eq!(settled_agent.provider(), "dev-stub");
+    assert_eq!(settled_agent.model(), Some(NEXT_MODEL));
+    assert!(settled_agent.pending_profile().is_none());
+
+    // Next turn retires the stale Antigravity run and launches on dev-stub.
+    let submission = submit_next_prompt(&turn, "row1088-after-inflight", "run on B").await;
+    assert!(matches!(
+        submission.outcome,
+        crate::session::PromptSubmissionOutcome::Started { .. }
+    ));
+    let dispatch = submission
+        .dispatch
+        .expect("started prompt carries a local dispatch");
+    assert_ne!(
+        dispatch.provider_run_id, turn.failed_run_id,
+        "next turn must launch a fresh run on B instead of reusing the Antigravity run"
+    );
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended,
+        "old Antigravity run must be ended before starting the next turn"
+    );
+    let new_run = turn
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&dispatch.provider_run_id)
+        .expect("replacement run exists");
+    assert_eq!(new_run.provider(), "dev-stub");
+    assert_eq!(new_run.model(), NEXT_MODEL);
+    assert_eq!(
+        new_run.account_profile(),
+        settled_agent.provider_account_profile()
+    );
+    assert_eq!(new_run.variant(), Some("high"));
+}
+
+/// Row 1088 (Cell 2 helper coverage): a sub-agent/helper on Antigravity whose turn launched an
+/// `ephemeral_background` tool call must not be held by `holds_task_for_background_calls`, and
+/// switching its profile applies cleanly on its next turn.
+#[tokio::test]
+async fn row1088_helper_with_ephemeral_background_switches_provider_cleanly() {
+    let turn = running(failing_task_turn_on("antigravity").await).await;
+    track_activity(&turn);
+    // Mark the agent as a child helper of a parent agent in the same session.
+    {
+        let mut agents = turn.runtime.owned.agent_store.write();
+        let mut child = agents.get_agent(&turn.agent_id).unwrap();
+        child.set_parent_agent(Some(crate::agent::AgentRef::local("parent-agent")));
+        agents.restore_agent(child);
+    }
+    launch_ephemeral_background_call(&turn).await;
+
+    assert!(
+        !turn
+            .runtime
+            .owned
+            .holds_task_for_background_calls(
+                &turn.session_id,
+                &turn.agent_id,
+                &turn.prompt_id,
+                &turn.failed_run_id,
+            )
+            .expect("background hold check succeeds"),
+        "ephemeral Antigravity background launches must not hold a helper task open"
+    );
+
+    let mut context = super::super::SettingsContext::person();
+    context.at_turn_end = true;
+    let (pending, applies) = turn
+        .runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            Some("dev-stub".into()),
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            context,
+        )
+        .await
+        .expect("helper deferred profile switch succeeds");
+    assert_eq!(applies, crate::local::SettingsApplies::AtTurnEnd);
+    assert!(pending.pending_profile().is_some());
+
+    turn.runtime
+        .settle_owned_provider_prompt(&turn.session_id, &turn.failed_run_id, true, false, true)
+        .await
+        .expect("helper active turn settles");
+
+    let submission = submit_next_prompt(&turn, "row1088-helper-next", "helper turn on B").await;
+    let dispatch = submission
+        .dispatch
+        .expect("helper next turn dispatches locally");
+    assert_ne!(dispatch.provider_run_id, turn.failed_run_id);
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&turn.failed_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Ended
+    );
+    let new_run = turn
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&dispatch.provider_run_id)
+        .expect("helper replacement run exists");
+    assert_eq!(new_run.provider(), "dev-stub");
+    assert_eq!(new_run.model(), NEXT_MODEL);
+}
+
+/// Launches a real `dev-stub` PTY run and admits an active turn on it, returning the run ID and
+/// active prompt ID.
+async fn start_real_pty_turn(turn: &FailingTurn, prompt_id: &str) -> (String, String) {
+    turn.runtime
+        .update_agent_profile(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some("live-pty-model".into()),
+            None,
+        )
+        .await
+        .expect("idle model update retires the initial mock run");
+    let submission = submit_next_prompt(turn, prompt_id, "real warm pty turn").await;
+    let dispatch = submission
+        .dispatch
+        .expect("real dev-stub turn carries a local dispatch");
+    let run_id = dispatch.provider_run_id.clone();
+    let has_pty = turn
+        .runtime
+        .with_app_side_effect({
+            let run_id = run_id.clone();
+            move |app| Ok::<_, crate::error::DaemonError>(app.pty().has_process(&run_id))
+        })
+        .await
+        .unwrap();
+    assert!(
+        has_pty,
+        "precondition: run {run_id} owns a live PTY process"
+    );
+    assert!(
+        turn.runtime
+            .owned
+            .provider_process_tracking
+            .snapshot()
+            .run_processes
+            .contains_key(&run_id),
+        "precondition: run {run_id} is tracked in provider_process_tracking"
+    );
+    (run_id, dispatch.prompt_id)
+}
+
+/// Row 1355: when `UpdateAgentProfile` (immediate or `--at-turn-end`) changes an agent's profile
+/// during an active turn and no follow-up prompt is queued, the stale warm persistent provider
+/// process must be retired cleanly at turn end rather than staying alive while idle.
+#[tokio::test]
+async fn row1355_mid_turn_profile_switch_retires_warm_process_at_turn_end_without_queued_prompt() {
+    for at_turn_end in [false, true] {
+        let turn = idle_turn_on("dev-stub").await;
+        let (live_run_id, prompt_id) =
+            start_real_pty_turn(&turn, &format!("row1355-turn-{at_turn_end}")).await;
+        turn.runtime
+            .owned
+            .mark_active_prompt_delivery(
+                &turn.session_id,
+                &turn.agent_id,
+                &prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(live_run_id.clone()),
+                None,
+            )
+            .expect("active prompt marked delivered");
+
+        let mut context = super::super::SettingsContext::person();
+        context.at_turn_end = at_turn_end;
+        let (_, applies) = turn
+            .runtime
+            .update_agent_profile_as(
+                &turn.session_id,
+                &turn.agent_id,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                None,
+                Some(NEXT_MODEL.into()),
+                None,
+                None,
+                context,
+            )
+            .await
+            .expect("mid-turn profile switch succeeds");
+        assert_ne!(applies, crate::local::SettingsApplies::Now);
+        assert_eq!(
+            turn.live_run().unwrap().id(),
+            live_run_id,
+            "warm process stays live while its in-flight turn is running"
+        );
+
+        // Turn finishes with NO queued prompt: the stale warm process must retire immediately.
+        turn.runtime
+            .settle_owned_provider_prompt(&turn.session_id, &live_run_id, true, false, true)
+            .await
+            .expect("in-flight turn settles");
+        assert_eq!(
+            turn.runtime
+                .owned
+                .provider_store
+                .get_run(&live_run_id)
+                .unwrap()
+                .state(),
+            ProviderRunState::Ended,
+            "at_turn_end={at_turn_end}: stale warm run must end at turn completion even without a queued prompt"
+        );
+        assert!(
+            turn.live_run().is_none(),
+            "at_turn_end={at_turn_end}: agent must hold no live stale run after turn end"
+        );
+        let has_pty_after = turn
+            .runtime
+            .with_app_side_effect({
+                let live_run_id = live_run_id.clone();
+                move |app| Ok::<_, crate::error::DaemonError>(app.pty().has_process(&live_run_id))
+            })
+            .await
+            .unwrap();
+        assert!(
+            !has_pty_after,
+            "at_turn_end={at_turn_end}: stale warm PTY process must be stopped at turn end"
+        );
+        assert!(
+            !turn
+                .runtime
+                .owned
+                .provider_process_tracking
+                .snapshot()
+                .run_processes
+                .contains_key(&live_run_id),
+            "at_turn_end={at_turn_end}: stale run process tracking must be cleared at turn end"
+        );
+
+        let next =
+            submit_next_prompt(&turn, &format!("row1355-next-{at_turn_end}"), "next turn").await;
+        let next_dispatch = next.dispatch.expect("next turn starts on a fresh run");
+        assert_ne!(next_dispatch.provider_run_id, live_run_id);
+        let new_run = turn
+            .runtime
+            .owned
+            .provider_store
+            .get_run(&next_dispatch.provider_run_id)
+            .unwrap();
+        assert_eq!(new_run.model(), NEXT_MODEL);
+    }
+}
+
+/// Row 1355: mid-turn profile switches also retire the stale warm process when the active turn
+/// ends via cancellation or non-terminal turn failure with no queued prompt.
+#[tokio::test]
+async fn row1355_mid_turn_profile_switch_retires_warm_process_on_cancel_and_failure_without_queue()
+{
+    for is_cancel in [true, false] {
+        let turn = idle_turn_on("dev-stub").await;
+        let (live_run_id, prompt_id) =
+            start_real_pty_turn(&turn, &format!("row1355-end-{is_cancel}")).await;
+        turn.runtime
+            .owned
+            .mark_active_prompt_delivery(
+                &turn.session_id,
+                &turn.agent_id,
+                &prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(live_run_id.clone()),
+                None,
+            )
+            .expect("active prompt marked delivered");
+
+        let mut context = super::super::SettingsContext::person();
+        context.at_turn_end = true;
+        turn.runtime
+            .update_agent_profile_as(
+                &turn.session_id,
+                &turn.agent_id,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                None,
+                Some(NEXT_MODEL.into()),
+                None,
+                None,
+                context,
+            )
+            .await
+            .expect("mid-turn deferred profile switch succeeds");
+
+        if is_cancel {
+            let session = turn
+                .runtime
+                .owned
+                .session_store
+                .get_session(&turn.session_id)
+                .unwrap();
+            turn.runtime
+                .owned
+                .prompt_state_owner
+                .begin_cancelling_active_prompt(&session, &turn.agent_id)
+                .expect("prompt enters cancelling");
+            turn.runtime
+                .settle_owned_provider_prompt(&turn.session_id, &live_run_id, true, false, true)
+                .await
+                .expect("cancelled turn settles");
+        } else {
+            turn.runtime
+                .fail_owned_provider_prompt(
+                    &turn.session_id,
+                    &live_run_id,
+                    "transient provider turn error",
+                    true,
+                )
+                .await
+                .expect("failed turn settles");
+        }
+
+        assert_eq!(
+            turn.runtime
+                .owned
+                .provider_store
+                .get_run(&live_run_id)
+                .unwrap()
+                .state(),
+            ProviderRunState::Ended,
+            "is_cancel={is_cancel}: stale warm run must end cleanly when the turn ends without a queue"
+        );
+        let has_pty_after = turn
+            .runtime
+            .with_app_side_effect({
+                let live_run_id = live_run_id.clone();
+                move |app| Ok::<_, crate::error::DaemonError>(app.pty().has_process(&live_run_id))
+            })
+            .await
+            .unwrap();
+        assert!(
+            !has_pty_after,
+            "is_cancel={is_cancel}: stale warm PTY process must be stopped when the turn ends"
+        );
+    }
+}
+
+/// Row 1355 defense in depth: if a warm run becomes stale before an undelivered non-steering
+/// prompt dispatch reaches the provider, dispatch retires the stale run and reroutes the turn to
+/// a fresh run matching the agent's updated profile instead of writing to the old process.
+#[tokio::test]
+async fn row1355_dispatch_off_stale_run_reroutes_undelivered_turn_to_fresh_profile() {
+    let turn = idle_turn_on("dev-stub").await;
+    turn.runtime
+        .update_agent_profile(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some("live-pty-model".into()),
+            None,
+        )
+        .await
+        .expect("idle model update retires the initial mock run");
+    let submission =
+        submit_next_prompt(&turn, "row1355-dispatch-race", "run on fresh profile").await;
+    let dispatch = submission
+        .dispatch
+        .expect("initial submission produces an undelivered dispatch");
+    let old_run_id = dispatch.provider_run_id.clone();
+
+    // Profile switches before the dispatch writes to `old_run_id`.
+    turn.runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            super::super::SettingsContext::person(),
+        )
+        .await
+        .expect("profile switch while dispatch is undelivered succeeds");
+    assert!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&old_run_id)
+            .unwrap()
+            .settings_stale(),
+        "precondition: old run is marked settings_stale"
+    );
+
+    let accepted = turn
+        .runtime
+        .enqueue_prompt_dispatch_with_acceptance(&dispatch)
+        .await
+        .expect("dispatch reroutes off the stale run onto a fresh run");
+    assert!(accepted, "rerouted prompt dispatch is accepted");
+    let retired_old = turn
+        .runtime
+        .owned
+        .provider_store
+        .get_run(&old_run_id)
+        .unwrap();
+    assert_eq!(
+        retired_old.state(),
+        ProviderRunState::Ended,
+        "stale run must be retired before writing the turn"
+    );
+    assert_eq!(
+        retired_old.unwritten_prompt_to_redispatch(),
+        Some(dispatch.prompt_id.as_str()),
+        "retiring a stale run before prompt write must preserve the unwritten prompt against concurrent exit reconciliation"
+    );
+    let new_run = turn.live_run().expect("fresh replacement run is live");
+    assert_ne!(new_run.id(), old_run_id);
+    assert_eq!(new_run.model(), NEXT_MODEL);
+    let active = turn.active_prompt().expect("turn remains active");
+    assert_eq!(
+        active.durable_delivery_provider_run_id(),
+        Some(new_run.id())
+    );
+}
+
+/// Row 1355 (`rev-o2432` P2): non-terminal dispatch failure (`fail_unprepared_prompt` where
+/// `retire_failed_provider == false`) and direct `CompletePrompt` (`next_queued_prompt == None`)
+/// must both retire a stale warm provider process when no follow-up prompt is queued.
+#[tokio::test]
+async fn row1355_non_terminal_dispatch_failure_and_direct_complete_retire_stale_warm_run_without_queue(
+) {
+    // Case 1: non-terminal `fail_unprepared_prompt` leaves the warm run alive unless turn-end
+    // stale-run retirement runs.
+    {
+        let turn = idle_turn_on("dev-stub").await;
+        turn.runtime
+            .update_agent_profile(
+                &turn.session_id,
+                &turn.agent_id,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                None,
+                Some("live-pty-model".into()),
+                None,
+            )
+            .await
+            .expect("idle model update retires the initial mock run");
+        let submission =
+            submit_next_prompt(&turn, "row1355-unprepared-fail", "turn that fails prep").await;
+        let dispatch = submission
+            .dispatch
+            .expect("submission produces local dispatch");
+        let live_run_id = dispatch.provider_run_id.clone();
+
+        let mut context = super::super::SettingsContext::person();
+        context.at_turn_end = true;
+        turn.runtime
+            .update_agent_profile_as(
+                &turn.session_id,
+                &turn.agent_id,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                None,
+                Some(NEXT_MODEL.into()),
+                None,
+                None,
+                context,
+            )
+            .await
+            .expect("mid-turn deferred profile switch succeeds");
+
+        let _ = turn
+            .runtime
+            .fail_unprepared_prompt(
+                dispatch,
+                crate::error::DaemonError::LocalTransport {
+                    operation: "prepare prompt",
+                    message: "skill removed before dispatch".into(),
+                },
+            )
+            .await;
+
+        assert_eq!(
+            turn.runtime
+                .owned
+                .provider_store
+                .get_run(&live_run_id)
+                .unwrap()
+                .state(),
+            ProviderRunState::Ended,
+            "non-terminal dispatch failure must retire stale warm run when idle"
+        );
+        let has_pty_after = turn
+            .runtime
+            .with_app_side_effect({
+                let live_run_id = live_run_id.clone();
+                move |app| Ok::<_, crate::error::DaemonError>(app.pty().has_process(&live_run_id))
+            })
+            .await
+            .unwrap();
+        assert!(
+            !has_pty_after,
+            "non-terminal dispatch failure must stop the stale warm PTY process"
+        );
+    }
+
+    // Case 2: direct `complete_agent_prompt_with_external_authority` with `next_queued_prompt = None`.
+    {
+        let turn = idle_turn_on("dev-stub").await;
+        let (live_run_id, _prompt_id) = start_real_pty_turn(&turn, "row1355-direct-complete").await;
+
+        let mut context = super::super::SettingsContext::person();
+        context.at_turn_end = true;
+        turn.runtime
+            .update_agent_profile_as(
+                &turn.session_id,
+                &turn.agent_id,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                None,
+                Some(NEXT_MODEL.into()),
+                None,
+                None,
+                context,
+            )
+            .await
+            .expect("mid-turn deferred profile switch succeeds");
+
+        turn.runtime
+            .complete_agent_prompt_with_external_authority(
+                &turn.session_id,
+                &turn.agent_id,
+                None,
+                None,
+            )
+            .await
+            .expect("direct CompletePrompt succeeds");
+
+        assert_eq!(
+            turn.runtime
+                .owned
+                .provider_store
+                .get_run(&live_run_id)
+                .unwrap()
+                .state(),
+            ProviderRunState::Ended,
+            "direct CompletePrompt without queue must retire stale warm run"
+        );
+        let has_pty_after = turn
+            .runtime
+            .with_app_side_effect({
+                let live_run_id = live_run_id.clone();
+                move |app| Ok::<_, crate::error::DaemonError>(app.pty().has_process(&live_run_id))
+            })
+            .await
+            .unwrap();
+        assert!(
+            !has_pty_after,
+            "direct CompletePrompt without queue must stop the stale warm PTY process"
+        );
+    }
+}
+
+/// Row 1355 (`rev-o2432` P1): on a worker kernel running a leased agent, `agent.remote_execution()`
+/// is `None` while `provider_run_projection.is_leased_provider_run(run.id())` is `true`.
+/// `dispatch_off_stale_run` must never replace a leased worker run with an unleased local run.
+#[tokio::test]
+async fn row1355_dispatch_off_stale_run_skips_leased_worker_run() {
+    let turn = idle_turn_on("dev-stub").await;
+    let submission = submit_next_prompt(&turn, "row1355-leased-skip", "leased worker turn").await;
+    let dispatch = submission
+        .dispatch
+        .expect("submission produces local dispatch");
+    let leased_run_id = dispatch.provider_run_id.clone();
+    turn.runtime
+        .owned
+        .provider_run_projection
+        .mark_leased_provider_run(&leased_run_id);
+
+    turn.runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            super::super::SettingsContext::person(),
+        )
+        .await
+        .expect("profile update marks leased run stale");
+    assert!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&leased_run_id)
+            .unwrap()
+            .settings_stale(),
+        "precondition: leased run is marked stale"
+    );
+
+    let rerouted = turn
+        .runtime
+        .dispatch_off_stale_run(&dispatch)
+        .await
+        .expect("dispatch_off_stale_run returns cleanly for leased run");
+    assert!(
+        rerouted.is_none(),
+        "dispatch_off_stale_run must skip leased worker runs instead of launching an unleased local run"
+    );
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&leased_run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Running,
+        "leased worker run must not be terminated by dispatch_off_stale_run"
+    );
+}
+
+/// Row 1355 (`rev-o2432` P2): if the active prompt is cancelled while `dispatch_off_stale_run`
+/// awaits `flush_provider_history`, it must abort without retiring the run or launching an
+/// orphaned replacement process.
+#[tokio::test]
+async fn row1355_dispatch_off_stale_run_aborts_when_prompt_cancelled_during_history_flush() {
+    let turn = idle_turn_on("dev-stub").await;
+    let submission =
+        submit_next_prompt(&turn, "row1355-cancel-race", "cancelled during flush").await;
+    let dispatch = submission
+        .dispatch
+        .expect("submission produces local dispatch");
+    let run_id = dispatch.provider_run_id.clone();
+
+    turn.runtime
+        .update_agent_profile_as(
+            &turn.session_id,
+            &turn.agent_id,
+            crate::session::DEFAULT_LOCAL_USER_ID,
+            None,
+            None,
+            Some(NEXT_MODEL.into()),
+            None,
+            None,
+            super::super::SettingsContext::person(),
+        )
+        .await
+        .expect("profile update marks run stale");
+
+    let probe = turn
+        .runtime
+        .observe_provider_history_write_for_test(&run_id);
+    struct ReleaseWrite(std::sync::Arc<tokio::sync::Notify>);
+    impl Drop for ReleaseWrite {
+        fn drop(&mut self) {
+            self.0.notify_one();
+        }
+    }
+    let _release = ReleaseWrite(probe.resume.clone());
+
+    turn.runtime
+        .apply_owned_structured_output_batch(
+            &turn.session_id,
+            &run_id,
+            Vec::new(),
+            crate::provider::ProviderPromptSignalBatch {
+                chunks: vec![crate::provider::ProviderPromptChunk {
+                    kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                    merge_key: Some("row1355-buffered-output".into()),
+                    bytes: b"buffered output".to_vec(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("output batch enqueues history write");
+    tokio::time::timeout(std::time::Duration::from_secs(2), probe.reached.notified())
+        .await
+        .expect("history write task reaches probe");
+
+    let (go, start) = tokio::sync::oneshot::channel();
+    let reroute = tokio::spawn({
+        let runtime = turn.runtime.clone();
+        let dispatch = dispatch.clone();
+        async move {
+            start.await.unwrap();
+            runtime.dispatch_off_stale_run(&dispatch).await
+        }
+    });
+    *probe.finisher_task_id.lock().unwrap() = Some(reroute.id());
+    go.send(()).unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        probe.flush_selected.notified(),
+    )
+    .await
+    .expect("dispatch_off_stale_run awaits history flush");
+
+    // Cancel the prompt while `flush_provider_history` is suspended.
+    let session = turn
+        .runtime
+        .owned
+        .session_store
+        .get_session(&turn.session_id)
+        .unwrap();
+    turn.runtime
+        .owned
+        .prompt_state_owner
+        .begin_cancelling_active_prompt(&session, &turn.agent_id)
+        .expect("active prompt enters Cancelling");
+
+    probe.resume.notify_one();
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), reroute)
+        .await
+        .expect("reroute finishes after flush resumes")
+        .expect("reroute task does not panic")
+        .expect("dispatch_off_stale_run succeeds cleanly");
+    assert!(
+        result.is_none(),
+        "cancelled prompt must not be rerouted onto a replacement run"
+    );
+    assert_eq!(
+        turn.runtime
+            .owned
+            .provider_store
+            .get_run(&run_id)
+            .unwrap()
+            .state(),
+        ProviderRunState::Running,
+        "run must not be terminated out from under a Cancelling prompt"
+    );
+    assert_eq!(
+        turn.live_run().unwrap().id(),
+        run_id,
+        "no orphaned replacement provider run should be launched for a cancelled prompt"
+    );
+}
+
+/// Row 1355: if a prompt enters `Cancelling` while `dispatch_off_stale_run` awaits
+/// `flush_provider_history`, or if a `Cancelling` prompt reaches `dispatch_off_ended_run` after
+/// its stale run ended, `enqueue_prompt_dispatch_with_acceptance` must cleanly return `Ok(false)`
+/// (dropped) with no error and no orphaned replacement provider run.
+#[tokio::test]
+async fn row1355_cancelling_prompt_during_stale_or_ended_reroute_drops_cleanly_without_orphan() {
+    // Case 1: prompt enters Cancelling while `enqueue_prompt_dispatch_with_acceptance` awaits
+    // `flush_provider_history` inside `dispatch_off_stale_run`.
+    {
+        let turn = idle_turn_on("dev-stub").await;
+        let submission = submit_next_prompt(
+            &turn,
+            "row1355-enqueue-cancel-flush",
+            "cancelled during enqueue flush",
+        )
+        .await;
+        let dispatch = submission
+            .dispatch
+            .expect("submission produces local dispatch");
+        let run_id = dispatch.provider_run_id.clone();
+
+        turn.runtime
+            .update_agent_profile_as(
+                &turn.session_id,
+                &turn.agent_id,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                None,
+                None,
+                Some(NEXT_MODEL.into()),
+                None,
+                None,
+                super::super::SettingsContext::person(),
+            )
+            .await
+            .expect("profile update marks run stale");
+
+        let probe = turn
+            .runtime
+            .observe_provider_history_write_for_test(&run_id);
+        struct ReleaseWrite(std::sync::Arc<tokio::sync::Notify>);
+        impl Drop for ReleaseWrite {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+        let _release = ReleaseWrite(probe.resume.clone());
+
+        turn.runtime
+            .apply_owned_structured_output_batch(
+                &turn.session_id,
+                &run_id,
+                Vec::new(),
+                crate::provider::ProviderPromptSignalBatch {
+                    chunks: vec![crate::provider::ProviderPromptChunk {
+                        kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                        merge_key: Some("row1355-enqueue-buffered-output".into()),
+                        bytes: b"buffered output".to_vec(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("output batch enqueues history write");
+        tokio::time::timeout(std::time::Duration::from_secs(2), probe.reached.notified())
+            .await
+            .expect("history write task reaches probe");
+
+        let (go, start) = tokio::sync::oneshot::channel();
+        let enqueue = tokio::spawn({
+            let runtime = turn.runtime.clone();
+            let dispatch = dispatch.clone();
+            async move {
+                start.await.unwrap();
+                runtime
+                    .enqueue_prompt_dispatch_with_acceptance(&dispatch)
+                    .await
+            }
+        });
+        *probe.finisher_task_id.lock().unwrap() = Some(enqueue.id());
+        go.send(()).unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            probe.flush_selected.notified(),
+        )
+        .await
+        .expect("enqueue awaits history flush");
+
+        let session = turn
+            .runtime
+            .owned
+            .session_store
+            .get_session(&turn.session_id)
+            .unwrap();
+        turn.runtime
+            .owned
+            .prompt_state_owner
+            .begin_cancelling_active_prompt(&session, &turn.agent_id)
+            .expect("active prompt enters Cancelling");
+        probe.resume.notify_one();
+
+        let accepted = tokio::time::timeout(std::time::Duration::from_secs(5), enqueue)
+            .await
+            .expect("enqueue finishes after flush resumes")
+            .expect("enqueue task does not panic")
+            .expect("cancelled dispatch drops without error");
+        assert!(
+            !accepted,
+            "prompt cancelled during stale-run history flush must drop cleanly"
+        );
+        assert_eq!(
+            turn.live_run().unwrap().id(),
+            run_id,
+            "no orphaned replacement run may be launched"
+        );
+    }
+
+    // Case 2: prompt is Cancelling after its run already ended (simulating cancellation during
+    // `retire_provider_run_process` before `dispatch_off_ended_run`).
+    {
+        let turn = idle_turn_on("dev-stub").await;
+        let submission = submit_next_prompt(
+            &turn,
+            "row1355-ended-cancel",
+            "cancelled after stale run ended",
+        )
+        .await;
+        let dispatch = submission
+            .dispatch
+            .expect("submission produces local dispatch");
+        let run_id = dispatch.provider_run_id.clone();
+
+        let ended = turn
+            .runtime
+            .owned
+            .provider_store
+            .retire_run_before_prompt_write(&turn.session_id, &run_id, &dispatch.prompt_id)
+            .expect("run retires before write");
+        turn.runtime
+            .owned
+            .clear_active_provider_run_session_pointer(&turn.session_id, &run_id)
+            .unwrap();
+        turn.runtime.owned.provider_run_projection.update(ended);
+
+        let session = turn
+            .runtime
+            .owned
+            .session_store
+            .get_session(&turn.session_id)
+            .unwrap();
+        turn.runtime
+            .owned
+            .prompt_state_owner
+            .begin_cancelling_active_prompt(&session, &turn.agent_id)
+            .expect("active prompt enters Cancelling");
+
+        let rerouted = turn
+            .runtime
+            .dispatch_off_ended_run(&dispatch)
+            .await
+            .expect("dispatch_off_ended_run returns cleanly for Cancelling prompt");
+        assert!(
+            rerouted.is_none(),
+            "dispatch_off_ended_run must not launch an orphaned replacement run for a Cancelling prompt"
+        );
+        let accepted = turn
+            .runtime
+            .enqueue_prompt_dispatch_with_acceptance(&dispatch)
+            .await
+            .expect("cancelling prompt on ended run drops cleanly without InvalidProviderRunState");
+        assert!(
+            !accepted,
+            "cancelling prompt on ended run must drop cleanly"
+        );
+        assert!(
+            turn.live_run().is_none(),
+            "dispatch_off_ended_run must not launch an orphaned replacement run for a Cancelling prompt"
+        );
+    }
+}

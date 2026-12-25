@@ -101,9 +101,9 @@ drill: try {
  receipt.controller_asset_root=assetRoot;
  if(process.env.MD_SOURCE_ASSETS==='1') {
    const assets=path.join(root,'controller-assets');await mkdir(assets);
-   const inventory=await readFile(path.resolve(here,'../kernel/src/runtime/kernel_browser_assets.rs'),'utf8');
+   const inventory=await readFile(path.resolve(here,'../kernel/state/src/runtime/kernel_browser_assets.rs'),'utf8');
    receipt.controller_assets=[];
-   for(const match of inventory.matchAll(/include_bytes!\("\.\.\/\.\.\/slice-linux-docker\/docker\/([^"/]+)"\)/g)) {
+   for(const match of inventory.matchAll(/include_bytes!\(\s*"\.\.\/\.\.\/\.\.\/slice-linux-docker\/docker\/([^"/]+)"\s*\)/g)) {
      const contents=await readFile(path.join(assetRoot,match[1]));
      await writeFile(path.join(assets,match[1]),contents);
      receipt.controller_assets.push({name:match[1],sha256:createHash('sha256').update(contents).digest('hex')});
@@ -208,8 +208,8 @@ drill: try {
   const base=path.join(home,'chariox','kernel-browser','controller-assets');
   const directories=(await readdir(base,{withFileTypes:true})).filter(d=>d.isDirectory()&&/^[a-f0-9]{64}$/.test(d.name));
   if(directories.length!==1)throw Error('MD-DISPLAY: ambiguous materialized controller assets');
-  const inventory=await readFile(path.resolve(here,'../kernel/src/runtime/kernel_browser_assets.rs'),'utf8');receipt.controller_assets=[];
-  for(const match of inventory.matchAll(/include_bytes!\("\.\.\/\.\.\/slice-linux-docker\/docker\/([^"/]+)"\)/g)){
+  const inventory=await readFile(path.resolve(here,'../kernel/state/src/runtime/kernel_browser_assets.rs'),'utf8');receipt.controller_assets=[];
+  for(const match of inventory.matchAll(/include_bytes!\(\s*"\.\.\/\.\.\/\.\.\/slice-linux-docker\/docker\/([^"/]+)"\s*\)/g)){
    const actual=await readFile(path.join(base,directories[0].name,match[1]));const expected=await readFile(path.join(assetRoot,match[1]));
    const sha256=createHash('sha256').update(actual).digest('hex');if(sha256!==createHash('sha256').update(expected).digest('hex'))throw Error('MD-DISPLAY: embedded controller differs from measured source: '+match[1]);
    receipt.controller_assets.push({name:match[1],sha256});

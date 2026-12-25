@@ -208,7 +208,7 @@ const PRODUCTION_PATH_PREFIXES = [
 // MP-11: these are exact non-executable synthetic fixtures, not source formats.
 // Changed contents/mode require a fresh exclusion decision, never inheritance.
 const EXCLUDED_FIXTURE_BLOBS = Object.freeze({
-  "apps/kernel/src/runtime/state/testdata/claude-setup-token-2.1.281-start.pty": "d95a0f81eeed8d1ed7d7c015148db4ae94fcecba",
+  "apps/kernel/src/runtime/state_tests/testdata/claude-setup-token-2.1.281-start.pty": "d95a0f81eeed8d1ed7d7c015148db4ae94fcecba",
   "packages/app-package/fuzz/seeds/archive/0": "26bc3530acf221ec9be6f0aec5dac3afa24ea72c",
   "packages/app-package/fuzz/seeds/signed/0": "cc0d165b5ec9e865402a8192fce4003e3a0095a4",
   "packages/app-package/fuzz/seeds/signed/1": "d8313ed338ac58bed4f958eed6ed672edc6daabd",

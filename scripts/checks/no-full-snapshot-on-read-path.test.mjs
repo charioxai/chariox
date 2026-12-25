@@ -7,7 +7,7 @@ const [HISTORY, READS] = READ_PATHS
 const clean = {
   [HISTORY]: 'async fn outline(state: &State, id: &str) {\n    let session = state.session_with_agents(id)?;\n}\n',
   [READS]: 'fn state(state: &State) {}\n',
-  'apps/kernel/src/runtime/state/prompt.rs': 'async fn submit(state: &State, id: &str) {\n    let session = state.session_snapshot(id).await?;\n}\n',
+  'apps/kernel/state/src/runtime/state/prompt.rs': 'async fn submit(state: &State, id: &str) {\n    let session = state.session_snapshot(id).await?;\n}\n',
 }
 
 test('a read path that builds a full Room snapshot is red; a write path, a comment and a test are not', () => {

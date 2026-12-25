@@ -1,5 +1,6 @@
 use super::*;
 use crate::local::{EventTarget, OutsideEventValue, SubscribeEventsRequest};
+use crate::test_support::TestWorktreeRuntimeMcpExt as _;
 
 // MP-08 / MP-10: Native display IDs must be translated to a home prompt
 // before this single admission. A stale control must never become a new turn.

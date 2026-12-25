@@ -2,127 +2,227 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
-pub mod account_profile;
-pub mod agent;
-pub(crate) mod agent_file_copy;
-pub mod agent_move;
-mod agent_release_notes;
-pub(crate) mod agent_temp;
+#[cfg(not(test))]
+pub use chariox_kernel_base::account_profile;
+#[cfg(test)]
+pub mod account_profile {
+    pub use chariox_kernel_base::account_profile::*;
+    pub mod account_copy {
+        pub use chariox_kernel_base::account_profile::account_copy::*;
+        #[cfg(feature = "test-group-surface")]
+        mod tests;
+    }
+}
+pub use chariox_kernel_base::agent;
+#[cfg(test)]
+pub(crate) use chariox_kernel_base::agent_file_copy;
+pub use chariox_kernel_base::agent_move;
+pub(crate) use chariox_kernel_base::agent_release_notes;
+pub(crate) use chariox_kernel_base::agent_temp;
 pub mod app;
-pub(crate) mod appearance;
-pub mod artifacts;
-pub mod attachment;
-pub(crate) mod blob_store;
-pub(crate) mod blocking_io;
-pub mod calls;
-pub mod capability;
-pub mod config;
-pub mod connector;
-pub mod credential;
-pub(crate) mod debug_trace;
+pub(crate) use chariox_kernel_base::appearance;
+pub use chariox_kernel_base::artifacts;
+pub use chariox_kernel_base::attachment;
+#[cfg(not(test))]
+pub use chariox_kernel_device::calls;
+#[cfg(test)]
+pub mod calls {
+    pub use chariox_kernel_device::calls::*;
+    #[cfg(feature = "test-group-surface")]
+    pub mod owner_voice_tests;
+}
+pub use chariox_kernel_base::capability;
+pub use chariox_kernel_base::config;
+pub use chariox_kernel_base::connector;
+pub use chariox_kernel_base::credential;
+pub(crate) use chariox_kernel_base::debug_trace;
 // Device services run on the Linux services a phone's shell uses; elsewhere every area is absent.
 // `--cfg chariox_device_unsupported` builds the off-Linux module on Linux, so CI without a Mac
 // type-checks it against the shared code that calls into `crate::device`.
-#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-pub mod device;
-#[cfg(any(not(target_os = "linux"), chariox_device_unsupported))]
-#[path = "device/unsupported.rs"]
-pub mod device;
+#[cfg(not(test))]
+pub use chariox_kernel_device::device;
+#[cfg(test)]
+pub mod device {
+    pub use chariox_kernel_device::device::*;
+    #[cfg(all(
+        feature = "test-group-surface",
+        target_os = "linux",
+        not(chariox_device_unsupported)
+    ))]
+    mod address_book_tests;
+    #[cfg(all(
+        feature = "test-group-surface",
+        target_os = "linux",
+        not(chariox_device_unsupported)
+    ))]
+    mod lock_tests;
+}
+
 // Device service v1: the device packs a machine declares and the socket clients that reach them.
-#[path = "device/interface/mod.rs"]
-pub mod device_interface;
-pub mod dictation;
-pub(crate) mod disk_scan;
-pub(crate) mod durable_prompt_state;
-pub(crate) mod durable_snapshot;
+#[cfg(not(test))]
+pub use chariox_kernel_base::dictation;
+pub use chariox_kernel_device::device_interface;
+#[cfg(test)]
+pub mod dictation {
+    pub use chariox_kernel_base::dictation::*;
+    #[cfg(feature = "test-group-surface")]
+    mod tests;
+    pub mod models {
+        pub use chariox_kernel_base::dictation::models::*;
+        #[cfg(feature = "test-group-surface")]
+        #[cfg(target_os = "linux")]
+        mod tests;
+    }
+}
+#[cfg(test)]
+pub(crate) use chariox_kernel_base::durable_prompt_state;
+pub(crate) use chariox_kernel_base::durable_snapshot;
 pub mod durable_state;
 #[cfg(test)]
-pub(crate) mod env_lock;
-pub mod error;
-pub(crate) mod event_connection;
-pub mod execution_lease;
-pub mod extension;
-mod extension_package_security;
-pub(crate) mod folder_sync;
-pub(crate) mod git_observer;
-pub(crate) mod git_worktree_placement;
-pub mod history;
-pub mod history_archive;
+pub(crate) use chariox_kernel_base::env_lock;
+pub use chariox_kernel_base::error;
+pub(crate) use chariox_kernel_base::event_connection;
+pub use chariox_kernel_base::execution_lease;
+pub use chariox_kernel_base::extension;
+pub(crate) use chariox_kernel_base::git_observer;
+#[cfg(test)]
+pub(crate) use chariox_kernel_base::git_worktree_placement;
+pub use chariox_kernel_base::history;
+pub use chariox_kernel_base::history_archive;
 #[cfg(unix)]
-pub mod hot_reload;
-pub mod io;
-pub(crate) mod jobs;
-pub mod kernel_pid_file;
-mod lease_worker_enrollment;
+pub use chariox_kernel_base::hot_reload;
+pub use chariox_kernel_base::io;
+#[cfg(test)]
+pub(crate) use chariox_kernel_base::jobs;
+pub use chariox_kernel_base::kernel_pid_file;
+pub(crate) use chariox_kernel_base::lease_worker_enrollment;
 pub mod local;
-pub mod logging;
-pub(crate) mod machine_files;
+pub use chariox_kernel_base::logging;
+pub(crate) use chariox_kernel_base::machine_files;
 pub mod managed_bootstrap;
 pub mod managed_context;
-pub mod mcp;
-pub mod messages;
-pub mod open_files;
-pub(crate) mod outbound_dial;
+pub use chariox_kernel_base::mcp;
+pub use chariox_kernel_base::messages;
+pub use chariox_kernel_base::open_files;
+pub(crate) use chariox_kernel_base::outbound_dial;
 pub mod owner_managed_bootstrap;
-pub(crate) mod person_assets;
-pub(crate) mod person_contacts;
-pub mod person_doc;
-pub(crate) mod phone_cores;
-pub(crate) mod private_directory;
-pub(crate) mod process_spawn;
-pub mod project_environment;
-pub(crate) mod prompt_assembly;
-pub mod prompt_notes;
-pub mod prompt_transcript;
-pub mod provider;
-pub mod provider_account_copy;
-mod provider_discovery;
-pub(crate) mod provider_output_policy;
-mod provider_updates;
-pub mod provider_vault_login;
-pub mod pty;
-mod publication_provider_accounts;
+pub(crate) use chariox_kernel_base::person_assets;
+pub(crate) use chariox_kernel_base::person_contacts;
+pub use chariox_kernel_base::person_doc;
+pub(crate) use chariox_kernel_base::private_directory;
+pub(crate) use chariox_kernel_base::process_spawn;
+pub use chariox_kernel_base::project_environment;
+#[cfg(test)]
+pub(crate) use chariox_kernel_base::prompt_assembly;
+pub use chariox_kernel_base::prompt_notes;
+pub use chariox_kernel_base::prompt_transcript;
+#[cfg(not(test))]
+pub use chariox_kernel_base::provider;
+#[cfg(test)]
+pub mod provider {
+    pub use chariox_kernel_base::provider::*;
+    pub mod antigravity_runtime {
+        pub use chariox_kernel_base::provider::antigravity_runtime::*;
+        pub mod events {
+            pub use chariox_kernel_base::provider::antigravity_runtime::events::*;
+            #[cfg(feature = "test-group-surface")]
+            mod tests;
+        }
+    }
+    pub mod claude_runtime {
+        pub use chariox_kernel_base::provider::claude_runtime::*;
+        #[cfg(feature = "test-group-surface")]
+        #[cfg(unix)]
+        #[path = "tests/handover_hooks.rs"]
+        mod handover_hooks;
+    }
+    pub mod codex_runtime {
+        pub use chariox_kernel_base::provider::codex_runtime::*;
+        pub mod prompt {
+            pub use chariox_kernel_base::provider::codex_runtime::prompt::*;
+            #[cfg(feature = "test-group-surface")]
+            mod cancellation_tests;
+        }
+    }
+    pub mod run_actor {
+        pub use chariox_kernel_base::provider::run_actor::*;
+        pub mod runtime_slots {
+            pub use chariox_kernel_base::provider::run_actor::runtime_slots::*;
+            #[cfg(feature = "test-group-surface")]
+            mod process_identity_tests;
+        }
+    }
+}
+pub use chariox_kernel_base::provider_account_copy;
+pub(crate) use chariox_kernel_base::provider_discovery;
+#[cfg(test)]
+pub(crate) use chariox_kernel_base::provider_output_policy;
+pub(crate) use chariox_kernel_base::provider_updates;
+pub use chariox_kernel_base::provider_vault_login;
+pub use chariox_kernel_base::pty;
 pub mod room_exec;
-pub mod room_terminal;
+pub use chariox_kernel_base::room_terminal;
 pub mod runtime;
 pub mod runtime_transport;
-pub mod scheduler;
-pub mod script;
-pub mod secret;
-pub(crate) mod secret_redaction;
-pub mod session;
-pub mod session_history_page;
-pub mod shutdown;
-pub mod skill;
-pub mod slice;
-pub mod slice_provider_auth;
-pub(crate) mod speech_rest;
-pub(crate) mod substitute_admission;
-pub mod terminal;
+#[cfg(not(test))]
+pub use chariox_kernel_base::scheduler;
+#[cfg(test)]
+pub mod scheduler {
+    pub use chariox_kernel_base::scheduler::*;
+    pub mod runtime {
+        pub use chariox_kernel_base::scheduler::runtime::*;
+        pub mod prompt_dispatch {
+            pub use chariox_kernel_base::scheduler::runtime::prompt_dispatch::*;
+            #[cfg(feature = "test-group-surface")]
+            mod credential_tests;
+        }
+    }
+}
+pub use chariox_kernel_base::script;
+#[cfg(not(test))]
+pub use chariox_kernel_base::secret;
+#[cfg(test)]
+pub mod secret {
+    pub use chariox_kernel_base::secret::*;
+    #[cfg(feature = "test-group-surface")]
+    mod tests;
+}
+pub(crate) use chariox_kernel_base::secret_redaction;
+pub use chariox_kernel_base::session;
+pub use chariox_kernel_base::session_history_page;
+pub use chariox_kernel_base::shutdown;
+pub use chariox_kernel_base::skill;
+pub use chariox_kernel_base::slice;
+pub use chariox_kernel_base::slice_provider_auth;
+#[cfg(test)]
+pub(crate) use chariox_kernel_base::speech_rest;
+#[cfg(test)]
+pub(crate) use chariox_kernel_base::substitute_admission;
+pub use chariox_kernel_base::terminal;
 pub mod transport;
-pub mod usage_accounting;
-pub mod vault_entry_copy;
-pub mod voice;
-pub mod voice_capabilities;
-pub(crate) mod watcher;
-pub mod web_bot_auth;
-pub mod workflow_code;
-pub(crate) mod workflow_node_instructions;
-pub(crate) mod workflow_publication_apps;
-pub(crate) mod workflow_publication_requirements;
-pub(crate) mod workspace_live_sync_ignore;
-pub(crate) mod workspace_live_sync_journal;
+pub use chariox_kernel_base::usage_accounting;
+pub use chariox_kernel_base::vault_entry_copy;
+pub use chariox_kernel_base::voice_capabilities;
+pub use chariox_kernel_base::web_bot_auth;
+pub use chariox_kernel_base::workflow_code;
+#[cfg(test)]
+pub(crate) use chariox_kernel_base::workspace_live_sync_journal;
+pub use chariox_kernel_device::voice;
 
-pub use app::DaemonApp;
+pub use app::{DaemonApp, DaemonAppLifecycleExt};
 pub use config::DaemonConfig;
 pub use error::DaemonError;
 pub use transport::relay_client::local_browser::local_ui::run_local_ui_ticket_cli;
 pub use transport::relay_client::rtc_dial::run_cli_rtc_dial;
 
-/// This kernel's version: the release a release build was stamped with, else the crate's.
-pub fn release_version() -> &'static str {
-    option_env!("CHARIOX_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+/// Registers the upper kernel services (`RelayClientState`, `AppControlService`, browser host,
+/// and device/calls/voice bundles) with `chariox-kernel-base` before `DaemonApp::bootstrap`.
+pub fn register_upper_app_bootstrap() {
+    app::upper_wiring::register_upper_app_bootstrap();
 }
+
+/// This kernel's version: the release a release build was stamped with, else the crate's.
+pub use chariox_kernel_base::release_version;
 
 /// Pre-computes this running kernel binary's SHA-256 on a background thread at startup (Row 609).
 pub fn init_runtime_process_identity() {
@@ -130,10 +230,15 @@ pub fn init_runtime_process_identity() {
 }
 
 #[cfg(test)]
+pub(crate) use chariox_kernel_base::boundary_constants;
+pub(crate) use chariox_kernel_base::{boundary_helpers, boundary_stores};
+#[cfg(feature = "test-group-surface")]
+#[cfg(test)]
 mod lib_tests;
 #[cfg(test)]
 pub(crate) mod test_support;
-pub(crate) mod test_temp_dir;
+#[cfg(test)]
+pub(crate) use chariox_kernel_base::test_temp_dir;
 
 #[cfg(all(feature = "native-display", target_os = "linux"))]
 pub use chariox_kernel_display::display_native;

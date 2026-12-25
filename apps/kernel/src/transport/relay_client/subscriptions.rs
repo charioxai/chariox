@@ -1555,6 +1555,7 @@ async fn wait_for_relay_room_list_change(
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::{

@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use crate::device::{Followed, PanelWatch};
@@ -43,7 +43,7 @@ use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
 use crate::transport::kernel_protocol::{map_kernel_error, KernelEvent, KernelResourceChange};
 
-pub(crate) const KERNEL_RESOURCES_SUBSCRIPTION_SCOPE: &str = "kernel_resources";
+pub(crate) use chariox_kernel_base::boundary_constants::KERNEL_RESOURCES_SUBSCRIPTION_SCOPE;
 pub(crate) const KERNEL_RESOURCES_SENTINEL_ID: &str = "__kernel_resources__";
 /// Changes with no dedicated signal, such as a one-time Vault unlock being
 /// consumed, reach clients within this interval.
@@ -95,26 +95,7 @@ pub(crate) fn may_change_resources(command_type: &str) -> bool {
             .any(|suffix| command_type.ends_with(suffix))
 }
 
-/// Bumped after every request that may change a watched resource.
-#[derive(Clone)]
-pub(crate) struct KernelResourceChanges(Arc<watch::Sender<u64>>);
-
-impl Default for KernelResourceChanges {
-    fn default() -> Self {
-        Self(Arc::new(watch::channel(0).0))
-    }
-}
-
-impl KernelResourceChanges {
-    pub(crate) fn notify(&self) {
-        self.0
-            .send_modify(|sequence| *sequence = sequence.wrapping_add(1));
-    }
-
-    fn subscribe(&self) -> watch::Receiver<u64> {
-        self.0.subscribe()
-    }
-}
+pub(crate) use chariox_kernel_base::boundary_stores::KernelResourceChanges;
 
 /// A new watch set for one subscription, read as `caller`, the sender of
 /// `WatchKernelResources`; `reply` receives the watches the kernel refused.
@@ -1579,6 +1560,7 @@ fn first_contact_request() -> LocalDaemonRequest {
     })
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 #[path = "kernel_resource_feed_tests.rs"]
 mod tests;

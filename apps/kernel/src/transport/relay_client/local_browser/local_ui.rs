@@ -1278,6 +1278,7 @@ fn local_ui_launch_url(
     Ok(launch)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 #[path = "local_ui_tests.rs"]
 mod tests;

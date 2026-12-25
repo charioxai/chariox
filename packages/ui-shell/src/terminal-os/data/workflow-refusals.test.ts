@@ -8,7 +8,7 @@ import { workflowRefusal } from "./workflow-refusals.js"
 const said = (kernel: string) => formatRollbackReason("Couldn’t change this workflow", workflowRefusal(new Error(kernel))).replace("Couldn’t change this workflow: ", "")
 const run = "workflow run `ae0d0bcdb7ac92e441d2fee807d495ae` cannot perform", queue = "workflow node reference `01a2a5271c510001` is invalid in workflow `01a2a5271c060001` for session `18f3a8e3b40bd4eb`:"
 
-// The left side is the kernel's text (apps/kernel/src/error.rs), ids included.
+// The left side is the kernel's text (apps/kernel/base/src/error.rs), ids included.
 for (const [kernel, person] of [
   [`${run} \`pause workflow run\` while Completed`, "The run is already completed."],
   [`${run} \`pause workflow run\` while Paused`, "The run is already paused."],

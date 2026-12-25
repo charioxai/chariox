@@ -819,6 +819,7 @@ fn parse_kernel_target(
     })
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::parse_kernel_request;

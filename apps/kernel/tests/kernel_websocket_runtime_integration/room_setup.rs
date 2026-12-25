@@ -45,6 +45,7 @@ async fn start_kernel_with_config(
     oneshot::Sender<()>,
     tokio::task::JoinHandle<Result<(), chariox_kernel::DaemonError>>,
 ) {
+    chariox_kernel::register_upper_app_bootstrap();
     let app = DaemonApp::bootstrap(config.clone()).expect("daemon bootstrap should succeed");
     let (shutdown, shutdown_rx) = oneshot::channel::<()>();
     let server = tokio::spawn(async move {

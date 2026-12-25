@@ -284,12 +284,12 @@ jobs:
         env:
           RUST_MIN_STACK: '16777216'
         run: |
-          # Compile once. A compile failure stops immediately; independent
+          # Compile once per crate/group. A compile failure stops immediately; independent
           # fixture failures must not hide the other selected kernel results.
           node scripts/ci-app-summary.mjs \
             --step "Test kernel App routing and durable writer (compile)" \
             --kind cargo -- \
-            cargo test --locked -p chariox-kernel --lib --no-run
+            cargo test --locked -p chariox-kernel-base -p chariox-kernel-state --lib --no-run
           run_kernel_test() {
             if [ "${RUNNER_OS:-}" = "Linux" ]; then
               scripts/ci/delegated.sh "$@"
@@ -300,46 +300,74 @@ jobs:
           app_kernel_failures=0
           for app_kernel_filter in \
             config::tests::runtime_identity::for_tests_resolves_temporary_aliases_before_opening_private_app_uploads \
+            runtime::app_worker:: \
+            session::runtime_interactions::subject_tests:: \
+            runtime::runtime_tool_catalog::tests:: \
+            provider::codex_client::mcp_reload::tests:: \
+            runtime::app_operation_budget:: \
+            runtime::prompt_state::dispatch_intent_tests \
+            app_bindings:: \
+            durable_state:: \
+          ; do
+            if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel-base App routing and durable writer" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel-base --lib "$app_kernel_filter" -- --test-threads=1; then
+              app_kernel_failures=1
+            fi
+          done
+          for app_kernel_filter in \
             runtime::app_control:: \
             runtime::app_publisher_control:: \
             runtime::app_install_control:: \
-            app_relay_ \
             runtime::app_package_upload_control:: \
             runtime::app_package_preparation:: \
             runtime::app_state_broker:: \
             runtime::app_files_broker::tests:: \
             runtime::app_http:: \
+            runtime::app_lifecycle:: \
+            runtime::state::runtime_interaction_owned_state:: \
+            runtime::state::provider_reload::tests:: \
+            runtime::state::pending_runtime_state::pollers::tests:: \
+            runtime::app_event_pump:: \
+            app_event_pump_runtime:: \
+          ; do
+            if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel-state App routing and durable writer" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel-state --lib "$app_kernel_filter" -- --test-threads=1; then
+              app_kernel_failures=1
+            fi
+          done
+          for app_kernel_filter in \
+            runtime::state::runtime_interaction_owned_state:: \
+            runtime::state::remote_prompt_worker_submission_runtime::tests::native_refresh_pending_retries_only_the_exact_pre_admission_relay_error \
+            dispatch_recovery_tests:: \
+            pump_integration_tests:: \
+            concurrent_owned_workflow_launches_preserve_single_run_admission \
+            failed_owned_queue_launch_releases_its_workspace_claim \
+          ; do
+            if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel App routing and durable writer (state group)" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel --lib --no-default-features --features test-group-state "$app_kernel_filter" -- --test-threads=1; then
+              app_kernel_failures=1
+            fi
+          done
+          for app_kernel_filter in \
+            runtime::app_control:: \
             runtime::app_worker:: \
             runtime::app_lifecycle:: \
             runtime::router::tests::session_actor_projection::kernel_operation_interactions:: \
             runtime::router::tests::session_actor_projection::runtime_interactions:: \
             runtime::native_interaction_bridge::tests:: \
-            runtime::state::runtime_interaction_owned_state:: \
-            session::runtime_interactions::subject_tests:: \
             runtime::router::tests::app_tools:: \
-            runtime::state::provider_reload::tests:: \
             runtime::state::provider_output_runtime_tests::mcp_catalog_reload:: \
-            runtime::state::pending_runtime_state::pollers::tests:: \
-            app::remote_lease::tests::catalog_admission:: \
-            runtime::runtime_tool_catalog::tests:: \
-            transport::mcp_server::catalog_stream_tests:: \
-            provider::codex_client::mcp_reload::tests:: \
-            runtime::state::remote_prompt_worker_submission_runtime::tests::native_refresh_pending_retries_only_the_exact_pre_admission_relay_error \
-            runtime::app_operation_budget:: \
-            runtime::app_event_pump:: \
-            app_event_pump_runtime:: \
-            runtime::prompt_state::dispatch_intent_tests \
-            dispatch_recovery_tests:: \
-            pump_integration_tests:: \
-            concurrent_owned_workflow_launches_preserve_single_run_admission \
-            failed_owned_queue_launch_releases_its_workspace_claim \
             app_bindings:: \
             app_binding_parser_preserves_meta_self_access \
-            app_upload_maximum_chunk \
-            durable_state:: \
-            queued_event_prompt_derives_reply_and_context_capabilities_independently \
           ; do
-            if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel App routing and durable writer" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel --lib "$app_kernel_filter" -- --test-threads=1; then
+            if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel App routing and durable writer (runtime group)" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel --lib --no-default-features --features test-group-runtime "$app_kernel_filter" -- --test-threads=1; then
+              app_kernel_failures=1
+            fi
+          done
+          for app_kernel_filter in \
+            app_relay_ \
+            app::remote_lease::tests::catalog_admission:: \
+            transport::mcp_server::catalog_stream_tests:: \
+            durable_state:: \
+          ; do
+            if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Test kernel App routing and durable writer (surface group)" --kind cargo --filter "$app_kernel_filter" -- cargo test --locked -p chariox-kernel --lib --no-default-features --features test-group-surface "$app_kernel_filter" -- --test-threads=1; then
               app_kernel_failures=1
             fi
           done
@@ -382,10 +410,10 @@ jobs:
             fi
           }
           app_protocol_failures=0
-          if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "protocol_shapes" -- cargo test --locked -p chariox-kernel --lib protocol_shapes -- --test-threads=1; then
+          if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "protocol_shapes" -- cargo test --locked -p chariox-kernel --lib --no-default-features --features test-group-surface protocol_shapes -- --test-threads=1; then
             app_protocol_failures=1
           fi
-          if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "terminal_command_catalog::tests::" -- cargo test --locked -p chariox-kernel --lib terminal_command_catalog::tests:: -- --test-threads=1; then
+          if ! run_kernel_test node scripts/ci-app-summary.mjs --step "Check shared protocol snapshots and terminal catalog" --kind cargo --filter "terminal_command_catalog::tests::" -- cargo test --locked -p chariox-kernel-state --lib terminal_command_catalog::tests:: -- --test-threads=1; then
             app_protocol_failures=1
           fi
           exit "$app_protocol_failures"

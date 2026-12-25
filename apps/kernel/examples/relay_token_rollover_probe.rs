@@ -8,7 +8,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 // Use the product encryption implementation without widening the kernel API.
 pub use chariox_kernel::error;
 #[allow(dead_code)]
-#[path = "../src/transport/relay_crypto.rs"]
+#[path = "../base/src/transport/relay_crypto.rs"]
 mod relay_crypto;
 
 #[tokio::main]

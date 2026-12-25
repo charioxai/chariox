@@ -111,13 +111,13 @@ fn first_prompt_codex_app_server() {
     }
 }
 
-pub(super) struct CodexPromptFixture {
-    pub(super) harness: LocalRouterTestHarness,
+pub struct CodexPromptFixture {
+    pub harness: LocalRouterTestHarness,
     profile_id: String,
     checks: std::path::PathBuf,
     launches: std::path::PathBuf,
-    pub(super) session_id: String,
-    pub(super) agent_id: String,
+    pub session_id: String,
+    pub agent_id: String,
     attachment_id: String,
     _worktree: crate::test_support::TestWorktree,
 }
@@ -134,11 +134,7 @@ impl CodexPromptFixture {
     }
 
     /// `server_env` is exported to the fake app-server, e.g. `UIQA_CODEX_GONE_THREAD`.
-    pub(super) fn with_server_env(
-        label: &str,
-        signed_out: bool,
-        server_env: &[(&str, &str)],
-    ) -> Self {
+    pub fn with_server_env(label: &str, signed_out: bool, server_env: &[(&str, &str)]) -> Self {
         let worktree = crate::test_support::TestWorktree::new(label);
         let root = worktree.path().to_path_buf();
         std::env::set_var("CHARIOX_HOME", root.join("state"));
@@ -243,7 +239,7 @@ impl CodexPromptFixture {
         self.submit_text("reply briefly")
     }
 
-    pub(super) fn submit_text(&self, prompt: &str) -> Result<LocalDaemonResponse, DaemonError> {
+    pub fn submit_text(&self, prompt: &str) -> Result<LocalDaemonResponse, DaemonError> {
         self.harness
             .dispatch(LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
                 session_id: self.session_id.clone(),
@@ -258,7 +254,7 @@ impl CodexPromptFixture {
         fs::read_to_string(path).unwrap_or_default().lines().count()
     }
 
-    pub(super) fn end(&self) {
+    pub fn end(&self) {
         self.harness
             .dispatch(LocalDaemonRequest::EndSession(EndSessionRequest {
                 session_id: self.session_id.clone(),

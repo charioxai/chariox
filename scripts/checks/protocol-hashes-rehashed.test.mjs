@@ -3,8 +3,8 @@ import { test } from 'node:test'
 import { makeRepo } from '../lib/check-fixture.mjs'
 import check from './protocol-hashes-rehashed.mjs'
 
-const TYPES = 'apps/kernel/src/local/api/types.rs'
-const PEER = 'apps/kernel/src/transport/relay_peer.rs'
+const TYPES = 'apps/kernel/base/src/local/api/types.rs'
+const PEER = 'apps/kernel/base/src/transport/relay_peer.rs'
 const PINS = 'fixtures/protocol-hash-pins.json'
 const files = (local, peer, pins) => ({
   [TYPES]: `pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = ${local};\n`,

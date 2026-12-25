@@ -273,5 +273,6 @@ fn presence_retry_delay(attempt: u32) -> Duration {
         .min(CLOUD_PRESENCE_RETRY_MAX_DELAY)
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;

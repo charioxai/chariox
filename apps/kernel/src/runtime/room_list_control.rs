@@ -271,6 +271,7 @@ async fn projected_room_list_full_snapshot(
     Ok(snapshot)
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod architecture_tests {
     #[test]

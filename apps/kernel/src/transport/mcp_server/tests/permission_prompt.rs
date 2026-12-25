@@ -8,7 +8,7 @@ const BROKEN_TOKEN: &str = "claude-print-broken-permission-token";
 /// Where the fixture Claude runs work, as the session rules are stated for that directory.
 const RUN_DIRECTORY: &str = "/work/app";
 
-pub(super) fn insert_claude_run(
+pub fn insert_claude_run(
     app: &mut DaemonApp,
     session_id: &str,
     agent_id: &str,
@@ -53,7 +53,7 @@ fn insert_claude_run_in_mode(
     insert_run_for_request(app, run_id, &request);
 }
 
-pub(super) fn insert_run_for_request(
+pub fn insert_run_for_request(
     app: &mut DaemonApp,
     run_id: &str,
     request: &crate::provider::LaunchProviderRequest,
@@ -77,12 +77,7 @@ pub(super) fn insert_run_for_request(
     app.providers_mut().insert_run_for_test(run);
 }
 
-pub(super) async fn rpc(
-    router: &Arc<CommandRouter>,
-    token: &str,
-    method: &str,
-    params: Value,
-) -> Value {
+pub async fn rpc(router: &Arc<CommandRouter>, token: &str, method: &str, params: Value) -> Value {
     let response = handle_json_rpc_value(
         router.clone(),
         token,

@@ -1154,7 +1154,7 @@ pub(super) async fn execute_delete_slice_request(
 pub(crate) async fn delete_agent_slice_if_unused(
     runtime_state: &KernelRuntimeState,
     config_projection: &DaemonConfigProjectionStore,
-    relay_state: Arc<RwLock<RelayClientState>>,
+    relay_peer_client: Arc<dyn crate::transport::relay_ports::RelayPeerClientPort>,
     slice: &crate::slice::SliceRecord,
 ) -> Result<(), DaemonError> {
     if !slice.delete_when_unused || !slice.agent_ids.is_empty() {
@@ -1170,7 +1170,11 @@ pub(crate) async fn delete_agent_slice_if_unused(
         .reconcile_slice_agent_attachments(&current)
         .await?;
     if current.agent_ids.is_empty() {
-        delete_slice(runtime_state, config_projection, Some(relay_state), current).await?;
+        let relay_state = relay_peer_client
+            .as_any()
+            .downcast_ref::<crate::transport::relay_client::ConnectedRelays>()
+            .map(|relays| Arc::clone(&relays.primary));
+        delete_slice(runtime_state, config_projection, relay_state, current).await?;
     }
     Ok(())
 }
@@ -1700,6 +1704,7 @@ fn managed_slice_relay_activation_nonce() -> String {
     )
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -21,6 +21,7 @@ pub(super) async fn forward_display_client_event(
     accepted
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

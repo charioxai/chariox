@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync } from "node:fs"
 
-const registry = new URL("../apps/kernel/src/runtime/state/runtime_interaction_owned_state/card_registry.rs", import.meta.url)
+const registry = new URL("../apps/kernel/state/src/runtime/state/runtime_interaction_owned_state/card_registry.rs", import.meta.url)
 const document = new URL("../docs/RUNTIME_CARD_RULES.md", import.meta.url)
 const rows = [
   "| Group | Trigger | Live state | Answerer | Retirement | Cold restart |",

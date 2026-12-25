@@ -122,6 +122,7 @@ fn parse_default_toolchain(settings_toml: &str) -> Option<String> {
     None
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::{read_system_rust_version, read_version};

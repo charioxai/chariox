@@ -5,7 +5,7 @@ import { spawnSync } from "node:child_process"
 import test from "node:test"
 
 const provisioner = await readFile(new URL("../apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh", import.meta.url), "utf8")
-const peer = await readFile(new URL("../apps/kernel/src/transport/relay_peer.rs", import.meta.url), "utf8")
+const peer = await readFile(new URL("../apps/kernel/base/src/transport/relay_peer.rs", import.meta.url), "utf8")
 const version = Number(peer.match(/RELAY_PEER_PROTOCOL_VERSION: u32 = (\d+)/)?.[1])
 const compatible = provisioner.match(/image_runtime_compatible\(\) \{[\s\S]*?\n\}/)?.[0]
 assert.ok(compatible)

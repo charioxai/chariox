@@ -319,6 +319,7 @@ fn browser_operation(command: &RoomBrowserControllerCommand) -> &'static str {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

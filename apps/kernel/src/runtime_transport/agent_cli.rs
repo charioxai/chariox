@@ -1,35 +1,18 @@
 //! The CLI inside a provider process speaks for that provider's agent; the CLI
 //! inside a job speaks for whoever placed the job, in the job's own Room.
 use base64::Engine as _;
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use hmac::Mac;
 
 use crate::local::{KernelConnectionClass, LocalDaemonRequest};
-use crate::provider::{ProviderRunState, RuntimeProviderRun};
+use crate::provider::RuntimeProviderRun;
 use crate::room_exec::LaunchIntent;
 use crate::runtime::command::{KernelCaller, KernelCallerKind, KernelCommandSource};
 use crate::runtime::router::CommandRouter;
 use crate::transport::kernel_protocol::{KernelOutgoingFrame, KernelTransportError};
 
 const PREFIX: &str = "chx_act_";
-const LABEL: &[u8] = b"chariox-agent-cli-v1\0";
-const JOB_PREFIX: &str = "chx_job_";
-const JOB_LABEL: &[u8] = b"chariox-job-cli-v1\0";
 
-pub(crate) fn token_for_run(run: &RuntimeProviderRun) -> Option<String> {
-    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(authenticator(run)?.finalize().into_bytes());
-    Some(format!("{PREFIX}{}.{signature}", run.id()))
-}
-
-/// The credential of a job no agent run of this kernel stands behind: a job another
-/// kernel placed here. It is signed with this kernel's own key, so nothing about it
-/// crosses kernels, and names the exec, which this kernel checks is still running.
-pub(crate) fn token_for_job(key: &[u8], job: &LaunchIntent) -> Option<String> {
-    let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .encode(job_authenticator(key, job)?.finalize().into_bytes());
-    Some(format!("{JOB_PREFIX}{}.{signature}", job.exec_id))
-}
+pub(crate) use crate::runtime::state::job_kernel_access::{job_authenticator, JOB_PREFIX};
 
 /// Who an admitted credential speaks for.
 #[derive(Clone)]
@@ -227,36 +210,7 @@ impl Live {
     }
 }
 
-fn job_authenticator(key: &[u8], job: &LaunchIntent) -> Option<Hmac<Sha256>> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key).ok()?;
-    for component in [
-        JOB_LABEL,
-        job.exec_id.as_bytes(),
-        b"\0",
-        job.session_id.as_bytes(),
-    ] {
-        mac.update(component);
-    }
-    Some(mac)
-}
-
-fn authenticator(run: &RuntimeProviderRun) -> Option<Hmac<Sha256>> {
-    // Every run of an agent has its own credential, whatever the way the kernel
-    // talks to the provider (managed terminal or structured endpoint): the
-    // default Claude, Codex and OpenCode launches are structured endpoints.
-    if run.state() == ProviderRunState::Ended {
-        return None;
-    }
-    run.runtime_mcp_server_url()?;
-    let agent = run.agent_instance_id()?;
-    let key = run.runtime_mcp_auth_token()?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).ok()?;
-    // Separate this credential from the MCP bearer and bind it to the launch.
-    for component in [LABEL, run.id().as_bytes(), b"\0", agent.as_bytes()] {
-        mac.update(component);
-    }
-    Some(mac)
-}
+use chariox_kernel_base::boundary_helpers::agent_cli_authenticator as authenticator;
 
 fn caller(run: &RuntimeProviderRun) -> KernelCaller {
     let mut caller = KernelCaller::for_source(&KernelCommandSource::LocalCli)

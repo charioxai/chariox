@@ -4,6 +4,8 @@
 //! Stop ends the turn at the home at once. Each time the agent is free for the next prompt.
 //! Real local relay, home and worker kernels; the worker's program is replaced in process.
 use super::support::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use crate::runtime::state::admission_cut::{self, Point};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -32,7 +34,7 @@ async fn start_worker(config: &DaemonConfig) -> Worker {
         "prompt-{}",
         PROGRAMS.fetch_add(1, Ordering::Relaxed) * 100
     ));
-    app.adopt_handed_over_clients();
+    crate::app::daemon_lifecycle::adopt_handed_over_clients(&app);
     let app = Arc::new(Mutex::new(app));
     let router = Arc::new(
         crate::runtime::router::CommandRouter::with_interactive_capacity_from_app(

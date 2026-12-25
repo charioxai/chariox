@@ -1,4 +1,6 @@
 use super::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 
 pub(super) async fn check(fixture: &LiveWorker, token: &str) {
     let status = fixture

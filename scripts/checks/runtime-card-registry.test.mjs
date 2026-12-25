@@ -17,6 +17,23 @@ test('rejects a raw card push outside the registry', () => {
   ])
 })
 
+test('rejects LiveRoomInteraction::admitted calls outside card_registry.rs across split crates', () => {
+  for (const [file, source] of [
+    ['apps/kernel/src/runtime/rogue_card.rs', 'fn bypass(i: RuntimeInteraction) { let _ = LiveRoomInteraction::admitted(i); }'],
+    ['apps/kernel/base/src/runtime/rogue_card.rs', 'fn bypass(i: RuntimeInteraction) { let _ = chariox_kernel_base::boundary_types::LiveRoomInteraction::admitted(i); }'],
+    ['apps/kernel/state/src/runtime/rogue_card.rs', 'fn bypass(i: RuntimeInteraction) { let _ = LiveRoomInteraction::admitted(i); }'],
+  ]) {
+    assert.deepEqual(check.scan({ files: [file], read: () => source }), [
+      { file, line: 1, what: 'adds a card outside its registry' },
+    ])
+  }
+  const allowed = 'apps/kernel/state/src/runtime/state/runtime_interaction_owned_state/card_registry.rs'
+  assert.deepEqual(
+    check.scan({ files: [allowed], read: () => 'fn admit(i: RuntimeInteraction) { let _ = LiveRoomInteraction::admitted(i); }' }),
+    [],
+  )
+})
+
 // Decisions in these fixtures are synthetic; they are never production approvals.
 const typesFile = 'docs/runtime-card-types.json'
 const decisionsFile = 'docs/card-decisions.json'
@@ -79,7 +96,7 @@ test('an old approval cannot be rewritten to authorize a changed class', () => {
 test('direct card constructors and the native classifier also require registration', () => {
   for (const [file, code] of [
     ['apps/kernel/src/runtime/new_card.rs', 'fn raise() { InteractionSurface::Card("fixture_unregistered"); }'],
-    ['apps/kernel/src/runtime/state/runtime_interaction_owned_state/card_registry.rs', 'fn native() { Self::named("fixture_unregistered"); }'],
+    ['apps/kernel/state/src/runtime/state/runtime_interaction_owned_state/card_registry.rs', 'fn native() { Self::named("fixture_unregistered"); }'],
   ]) {
     const ctx = fixture([])
     ctx.files.push(file)
@@ -125,4 +142,29 @@ test('card copy metadata rejects invalid or empty labels', () => {
     const entry = { type: 'fixture_copy', class: 'live browser card', copy }
     assert.ok(check.scan(fixture([entry], [syntheticDecision(entry.type, entry.class)])).some(f => f.what.includes('copy')))
   }
+})
+
+test('lower-half kernel files under apps/kernel/base/src are scanned and runtime_session exemption follows the move', () => {
+  const rogue = 'apps/kernel/base/src/app/rogue_card.rs'
+  const ctx = fixture([])
+  ctx.files.push(rogue, 'apps/kernel/base/src/session/runtime_session.rs')
+  const read = ctx.read
+  ctx.read = name => {
+    if (name === rogue) {
+      return [
+        'fn a() { session.active_interactions.push(raw); }',
+        'fn b() { interaction.with_card_type("fixture_lower_unregistered"); }',
+        'fn c() { let _ = InteractionSurface::PaneStatus; }',
+      ].join('\n')
+    }
+    if (name === 'apps/kernel/base/src/session/runtime_session.rs') {
+      return 'fn record(&mut self, card: LiveRoomInteraction) { self.active_interactions.push(card); }\n'
+    }
+    return read(name)
+  }
+  const findings = check.scan(ctx)
+  assert.ok(findings.some(f => f.file === rogue && f.what === 'adds a card outside its registry'))
+  assert.ok(findings.some(f => f.file === rogue && f.what.includes('fixture_lower_unregistered')))
+  assert.ok(findings.some(f => f.file === rogue && f.what.includes('pane status admission')))
+  assert.ok(!findings.some(f => f.file === 'apps/kernel/base/src/session/runtime_session.rs'))
 })

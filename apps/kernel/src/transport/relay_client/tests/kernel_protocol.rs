@@ -1,4 +1,6 @@
 use super::support::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 use crate::local::{
     ApproveRemoteMachineRequest, ListRemoteMachineKernelsRequest, ListRemoteMachinesRequest,
     LocalDaemonRequest, LocalDaemonResponse, RemoteMachineKernel, RemoteMachineRecord,

@@ -10,6 +10,7 @@ import {
   clippyComparisonBase,
   findWarningRegressions,
   parseCliArgs,
+  readGitRenames,
   warningFromCompilerEvent,
   warningIdentity,
 } from "./clippy-changed-lines-gate.mjs"
@@ -206,12 +207,19 @@ test("names a file the same way when its crate's manifest sits in another direct
       level: "warning",
       code: { code: "clippy::manual_is_multiple_of" },
       message: "manual implementation of `.is_multiple_of()`",
-      spans: [{ file_name: "apps/kernel/display/../src/display_native/raster.rs", line_start: 7, column_start: 1, is_primary: true }],
+      spans: [{
+        file_name: "apps/kernel/display/../src/display_native/raster.rs",
+        line_start: 7,
+        column_start: 1,
+        is_primary: true,
+        text: [{ text: "    if width % 2 == 0 {" }],
+      }],
     },
   })
   const before = warning("apps/kernel/src/display_native/raster.rs", 7, "clippy::manual_is_multiple_of", "manual implementation of `.is_multiple_of()`")
 
   assert.equal(moved.file, "apps/kernel/src/display_native/raster.rs")
+  assert.equal(moved.sourceLine, "    if width % 2 == 0 {")
   assert.deepEqual(findWarningRegressions([before], [moved]), [])
 })
 
@@ -226,4 +234,109 @@ test("compares duplicate diagnostics as a multiset", () => {
 
   assert.deepEqual(findWarningRegressions([existing], [existing, duplicate]), [duplicate])
   assert.deepEqual(findWarningRegressions([existing], [duplicate]), [])
+})
+
+test("follows git renames only when lint, message, and source code line text all match", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "clippy-rename-map-"))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const git = (...args) => execFileSync("git", [
+    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", ...args,
+  ], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim()
+
+  git("init", "-q", "-b", "main")
+  mkdirSync(join(root, "apps/kernel/src"), { recursive: true })
+  const movedBody = Array.from({ length: 20 }, (_, i) => `pub fn moved_fn_${i}() -> usize { ${i} }`).join("\n") + "\n"
+  const copiedBody = Array.from({ length: 20 }, (_, i) => `pub fn copied_fn_${i}() -> usize { ${i} }`).join("\n") + "\n"
+  writeFileSync(join(root, "apps/kernel/src/moved.rs"), movedBody)
+  writeFileSync(join(root, "apps/kernel/src/copied.rs"), copiedBody)
+  git("add", ".")
+  git("commit", "-q", "-m", "base")
+  const baseCommit = git("rev-parse", "HEAD")
+
+  // Move moved.rs into another crate, and copy (do not move) copied.rs into another crate.
+  mkdirSync(join(root, "apps/kernel/base/src"), { recursive: true })
+  git("mv", "apps/kernel/src/moved.rs", "apps/kernel/base/src/moved.rs")
+  writeFileSync(join(root, "apps/kernel/base/src/copied.rs"), copiedBody)
+  git("add", ".")
+  git("commit", "-q", "-m", "split move and copy")
+
+  const renames = readGitRenames(root, baseCommit)
+  assert.equal(renames.get("apps/kernel/src/moved.rs"), "apps/kernel/base/src/moved.rs")
+  assert.equal(renames.has("apps/kernel/src/copied.rs"), false)
+
+  const withLine = (file, line, code, message, sourceLine) => ({
+    ...warning(file, line, code, message),
+    sourceLine,
+  })
+  const oldMoved = withLine(
+    "apps/kernel/src/moved.rs",
+    10,
+    "clippy::derivable_impls",
+    "this `impl` can be derived",
+    "impl Default for Example {",
+  )
+  const sameAfterMove = withLine(
+    "apps/kernel/base/src/moved.rs",
+    14,
+    "clippy::derivable_impls",
+    "this `impl` can be derived",
+    "impl Default for Example {",
+  )
+  const newLintInMoved = withLine(
+    "apps/kernel/base/src/moved.rs",
+    18,
+    "dead_code",
+    "function `added` is never used",
+    "fn added() {}",
+  )
+  const sameLintDifferentLineText = withLine(
+    "apps/kernel/base/src/moved.rs",
+    22,
+    "clippy::derivable_impls",
+    "this `impl` can be derived",
+    "impl Default for NewlyAdded {",
+  )
+  const secondCopyInMoved = withLine(
+    "apps/kernel/base/src/moved.rs",
+    40,
+    "clippy::derivable_impls",
+    "this `impl` can be derived",
+    "impl Default for Example {",
+  )
+  const missingSourceLine = warning(
+    "apps/kernel/base/src/moved.rs",
+    14,
+    "clippy::derivable_impls",
+    "this `impl` can be derived",
+  )
+
+  // 1. Old warning in a moved file with same lint, message, and code line text passes.
+  assert.deepEqual(findWarningRegressions([oldMoved], [sameAfterMove], renames), [])
+  // 2. New warning (different lint/message) in a moved file stays red.
+  assert.deepEqual(findWarningRegressions([oldMoved], [sameAfterMove, newLintInMoved], renames), [newLintInMoved])
+  // 3. Same lint and message in a moved file on a different code line text stays red.
+  assert.deepEqual(findWarningRegressions([oldMoved], [sameLintDifferentLineText], renames), [sameLintDifferentLineText])
+  // 4. Second copy of an old warning in a moved file stays red.
+  assert.deepEqual(findWarningRegressions([oldMoved], [sameAfterMove, secondCopyInMoved], renames), [secondCopyInMoved])
+  // 5. Missing source line text fails closed (stays red).
+  assert.deepEqual(findWarningRegressions([oldMoved], [missingSourceLine], renames), [missingSourceLine])
+  // 6. Copied (not moved) file stays red even with identical lint, message, and code line text.
+  const oldCopied = withLine(
+    "apps/kernel/src/copied.rs",
+    10,
+    "clippy::derivable_impls",
+    "this `impl` can be derived",
+    "impl Default for Copied {",
+  )
+  const warningInCopy = withLine(
+    "apps/kernel/base/src/copied.rs",
+    10,
+    "clippy::derivable_impls",
+    "this `impl` can be derived",
+    "impl Default for Copied {",
+  )
+  assert.deepEqual(
+    findWarningRegressions([oldCopied], [oldCopied, warningInCopy], renames),
+    [warningInCopy],
+  )
 })

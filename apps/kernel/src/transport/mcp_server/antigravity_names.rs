@@ -14,21 +14,21 @@ use sha2::{Digest, Sha256};
 use crate::runtime::router::CommandRouter;
 use crate::transport::runtime_tools::RuntimeToolSpec;
 
-pub(super) const SERVER_PREFIX: &str = "mcp_chariox_";
+pub const SERVER_PREFIX: &str = "mcp_chariox_";
 const MAX_AGY_FULL_TOOL_NAME_LEN: usize = 64;
 const MAX_WIRE_NAME_LEN: usize = MAX_AGY_FULL_TOOL_NAME_LEN - SERVER_PREFIX.len();
 const HASH_SUFFIX_LEN: usize = 8;
 const MAX_HASHED_PREFIX_LEN: usize = MAX_WIRE_NAME_LEN - 1 - HASH_SUFFIX_LEN;
 
-pub(super) const SERVER_INSTRUCTIONS: &str = "Chariox runtime tools on this MCP server use underscores instead of dots (for example chariox.request_popup is chariox_request_popup, chariox.vault.use_env is chariox_vault_use_env, chariox.agents.run is chariox_agents_run, chariox.events.yield is chariox_events_yield).";
+pub const SERVER_INSTRUCTIONS: &str = "Chariox runtime tools on this MCP server use underscores instead of dots (for example chariox.request_popup is chariox_request_popup, chariox.vault.use_env is chariox_vault_use_env, chariox.agents.run is chariox_agents_run, chariox.events.yield is chariox_events_yield).";
 
-pub(super) fn is_antigravity_run(router: &CommandRouter, auth_token: &str) -> bool {
+pub fn is_antigravity_run(router: &CommandRouter, auth_token: &str) -> bool {
     router
         .runtime_mcp_provider_run(auth_token)
         .is_some_and(|run| run.adapter_key() == "antigravity")
 }
 
-pub(super) fn encode_tool_specs(tools: Vec<RuntimeToolSpec>) -> Vec<RuntimeToolSpec> {
+pub fn encode_tool_specs(tools: Vec<RuntimeToolSpec>) -> Vec<RuntimeToolSpec> {
     let canonicals: Vec<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
     let encoded = wire_names_for_canonicals(&canonicals);
     tools
@@ -43,7 +43,7 @@ pub(super) fn encode_tool_specs(tools: Vec<RuntimeToolSpec>) -> Vec<RuntimeToolS
 
 /// Resolves an Antigravity `tools/call` wire name back to its canonical Chariox
 /// tool name within the run's authorized catalog.
-pub(super) fn resolve_canonical_name(
+pub fn resolve_canonical_name(
     requested: &str,
     catalog_names: &[&str],
     extra_canonical: Option<&str>,
@@ -127,6 +127,7 @@ fn disambiguated_wire_name(canonical: &str, base: &str) -> String {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,6 +9,7 @@ use tokio::sync::oneshot;
 
 #[test]
 fn kernel_websocket_keeps_projects_bound_to_visible_sessions() {
+    chariox_kernel::register_upper_app_bootstrap();
     crate::run_kernel_websocket_runtime_test(async {
         let workspace = ExecutionWorkspace::new();
         let mut config = DaemonConfig::for_tests();

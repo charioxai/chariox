@@ -14,6 +14,7 @@ use tokio::sync::oneshot;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kernel_websocket_streams_session_snapshot_and_unavailable_events() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::directory("kernel-ws");
     let mut config = DaemonConfig::for_tests();
     let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();
@@ -120,6 +121,7 @@ async fn kernel_websocket_streams_session_snapshot_and_unavailable_events() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kernel_websocket_streams_workflow_run_updates() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::new();
     let mut config = DaemonConfig::for_tests();
     let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();
@@ -309,6 +311,7 @@ async fn kernel_websocket_streams_workflow_run_updates() {
 // `workflow_run_updated` per terminal transition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kernel_websocket_delivers_terminal_workflow_run_update_without_reload() {
+    chariox_kernel::register_upper_app_bootstrap();
     let workspace = ExecutionWorkspace::new();
     let mut config = DaemonConfig::for_tests();
     let (kernel_websocket_port, kernel_websocket_listener) = reserved_kernel_listener();

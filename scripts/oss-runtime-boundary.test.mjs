@@ -8,8 +8,11 @@ const root = resolve(fileURLToPath(import.meta.url), '../..')
 const read = path => readFileSync(resolve(root, path), 'utf8')
 
 test('the runtime does not run the retired rental release updater', () => {
-  for (const path of ['apps/kernel/src/runtime/managed_release_update.rs', 'apps/kernel/src/runtime/managed_release_update_evidence.rs']) {
-    assert.equal(existsSync(resolve(root, path)), false, `${path} is Cloud policy`)
+  for (const rootDir of ['apps/kernel/src', 'apps/kernel/base/src', 'apps/kernel/device/src', 'apps/kernel/state/src']) {
+    for (const file of ['runtime/managed_release_update.rs', 'runtime/managed_release_update_evidence.rs']) {
+      const path = `${rootDir}/${file}`
+      assert.equal(existsSync(resolve(root, path)), false, `${path} is Cloud policy`)
+    }
   }
   assert.doesNotMatch(read('apps/kernel/src/runtime_transport.rs'), /spawn_managed_release_update/)
   const paths = JSON.parse(read('scripts/control-plane-paths.allow.json'))

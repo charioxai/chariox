@@ -16,14 +16,14 @@ use crate::transport::runtime_tools::RuntimeToolSpec;
 const UPFRONT_TOOLS: &str = include_str!("../../../agent_upfront_tools.json");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ToolLoadingRole {
+pub enum ToolLoadingRole {
     Agent,
     SubAgent,
     Assistant,
 }
 
 impl ToolLoadingRole {
-    pub(super) fn for_run(run: &crate::provider::RuntimeProviderRun) -> Self {
+    pub fn for_run(run: &crate::provider::RuntimeProviderRun) -> Self {
         if run.is_assistant() {
             Self::Assistant
         } else if run.is_sub_agent() {
@@ -33,7 +33,7 @@ impl ToolLoadingRole {
         }
     }
 
-    pub(super) fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::Agent => "agent",
             Self::SubAgent => "sub_agent",
@@ -41,7 +41,7 @@ impl ToolLoadingRole {
         }
     }
 
-    pub(super) fn tool_loading_mode(self, agents: &UserAgentsConfig) -> ToolLoadingMode {
+    pub fn tool_loading_mode(self, agents: &UserAgentsConfig) -> ToolLoadingMode {
         match self {
             Self::Assistant => agents.assistant_tool_loading_mode(),
             Self::Agent => agents.room_agent_tool_loading_mode(),
@@ -52,7 +52,7 @@ impl ToolLoadingRole {
 
 /// Names `provider` holds upfront in `role`; empty for a provider or role the list does not name
 /// or marks with `"*"` or `"deferred-by-provider"`.
-pub(super) fn upfront_names(provider: &str, role: &str) -> &'static [String] {
+pub fn upfront_names(provider: &str, role: &str) -> &'static [String] {
     static LISTS: OnceLock<std::collections::HashMap<(String, String), Vec<String>>> =
         OnceLock::new();
     LISTS
@@ -88,7 +88,7 @@ pub(super) fn upfront_names(provider: &str, role: &str) -> &'static [String] {
 
 /// A tool listed under both `chariox.<name>` and a bare `<name>` is one tool
 /// with two names. Every provider is told only the canonical one.
-pub(super) fn without_alias_twins(tools: Vec<RuntimeToolSpec>) -> Vec<RuntimeToolSpec> {
+pub fn without_alias_twins(tools: Vec<RuntimeToolSpec>) -> Vec<RuntimeToolSpec> {
     let names: std::collections::HashSet<String> =
         tools.iter().map(|tool| tool.name.clone()).collect();
     tools
@@ -99,6 +99,7 @@ pub(super) fn without_alias_twins(tools: Vec<RuntimeToolSpec>) -> Vec<RuntimeToo
         .collect()
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

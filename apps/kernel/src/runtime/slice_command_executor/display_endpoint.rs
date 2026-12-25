@@ -202,6 +202,34 @@ fn display_tunnel_error(operation: &'static str, message: impl Into<String>) -> 
     }
 }
 
+pub(crate) async fn register_room_selkies_display_endpoint_via_port(
+    relay_peer_client: &Arc<dyn crate::transport::relay_ports::RelayPeerClientPort>,
+    config_relay_url: Option<String>,
+    slice_id: &str,
+    viewer_public_key: String,
+    worker_public_key: String,
+) -> Result<SliceDisplayEndpoint, DaemonError> {
+    let relay_state = relay_peer_client
+        .as_any()
+        .downcast_ref::<crate::transport::relay_client::ConnectedRelays>()
+        .ok_or_else(|| {
+            display_tunnel_error(
+                "register Room Selkies display",
+                "hosted relay is not connected",
+            )
+        })?
+        .primary
+        .clone();
+    register_room_selkies_display_endpoint(
+        relay_state,
+        config_relay_url,
+        slice_id,
+        viewer_public_key,
+        worker_public_key,
+    )
+    .await
+}
+
 pub(crate) async fn register_room_selkies_display_endpoint(
     relay_state: Arc<RwLock<RelayClientState>>,
     config_relay_url: Option<String>,
@@ -427,6 +455,7 @@ fn random_hex_id() -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::*;

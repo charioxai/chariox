@@ -61,9 +61,9 @@ test("provider isolation probe uses the same canonical slice identity as the per
 
 test("MP-08/MP-11 canonical signed relay admission is coordinated at the current local and peer protocols", async () => {
   const [rust, client, peer] = await Promise.all([
-    readFile(new URL("apps/kernel/src/local/api/types.rs", root), "utf8"),
+    readFile(new URL("apps/kernel/base/src/local/api/types.rs", root), "utf8"),
     readFile(new URL("packages/kernel-client/src/kernel-types.ts", root), "utf8"),
-    readFile(new URL("apps/kernel/src/transport/relay_peer.rs", root), "utf8"),
+    readFile(new URL("apps/kernel/base/src/transport/relay_peer.rs", root), "utf8"),
     readFile(new URL("apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh", root), "utf8"),
   ])
   assert.equal(Number(rust.match(/LOCAL_DAEMON_PROTOCOL_VERSION: u32 = (\d+)/)?.[1]), localProtocolVersion)

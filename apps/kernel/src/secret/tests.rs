@@ -1,10 +1,18 @@
 use super::*;
+use crate::config::UserCredentialConfig;
+use crate::config::UserCredentialVaultConfig;
 use crate::config::{
     CredentialVaultBackend, UserCredentialInjectionConfig, UserCredentialMetadataConfig,
     UserCredentialSourceConfig, UserCredentialUse,
 };
+use crate::credential::CharioxCredentialRegistry;
+use crate::error::DaemonError;
+use base64::Engine as _;
+use chariox_kernel_base::secret::http_boundary::http_error;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 mod web_bot_auth;

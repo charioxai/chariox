@@ -13,7 +13,7 @@ const wake = reply => turn("Inbox: at least 1 new event (1 timer). Read it with 
 
 test("the default drop kinds arm what an events_timer fires (FireWakes -> wake_intent)", () => {
   assert.equal(DEFAULT_KINDS[0], "wake_intent")
-  const source = readFileSync(new URL("../../apps/kernel/src/durable_state/agent_lifecycle/faults.rs", import.meta.url), "utf8")
+  const source = readFileSync(new URL("../../apps/kernel/base/src/durable_state/agent_lifecycle/faults.rs", import.meta.url), "utf8")
   for (const kind of DEFAULT_KINDS) assert.ok(source.includes(`Some("${kind}")`), `${kind} is a delivery kind`)
   assert.match(source, /Operation::FireWakes \{ \.\. \} => Some\("wake_intent"\)/)
 })

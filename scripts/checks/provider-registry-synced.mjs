@@ -10,11 +10,11 @@ import {
 } from '../lib/provider-registry-source.mjs'
 
 // State check: fixtures/provider-registry.json and any <!-- provider-registry:start/end -->
-// doc blocks must match apps/kernel/src/provider/descriptors.rs PROVIDERS.
+// doc blocks must match apps/kernel/base/src/provider/descriptors.rs PROVIDERS.
 export default {
   name: 'provider-registry-synced',
   ratchet: 'diff',
-  rule: 'One provider registry: fixtures/provider-registry.json and generated doc blocks are derived from apps/kernel/src/provider/descriptors.rs',
+  rule: 'One provider registry: fixtures/provider-registry.json and generated doc blocks are derived from apps/kernel/base/src/provider/descriptors.rs',
   rootFix: `run ${REGENERATE_COMMAND} and commit ${REGISTRY_FIXTURE_PATH} and refreshed doc blocks`,
   scan(ctx) {
     const descriptors = ctx.read(DESCRIPTORS_PATH)

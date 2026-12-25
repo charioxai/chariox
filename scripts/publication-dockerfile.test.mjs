@@ -10,10 +10,10 @@ import { test } from "node:test"
 
 const dockerfile = await readFile(new URL("../docker/publication/Dockerfile", import.meta.url), "utf8")
 const egressDockerfile = await readFile(new URL("../docker/publication-egress/Dockerfile", import.meta.url), "utf8")
-const runtimeTypes = await readFile(new URL("../apps/kernel/src/local/api/types.rs", import.meta.url), "utf8")
+const runtimeTypes = await readFile(new URL("../apps/kernel/base/src/local/api/types.rs", import.meta.url), "utf8")
 const kernelTypes = await readFile(new URL("../packages/kernel-client/src/kernel-types.ts", import.meta.url), "utf8")
 const kernelCargo = await readFile(new URL("../apps/kernel/Cargo.toml", import.meta.url), "utf8")
-const workflowCode = await readFile(new URL("../apps/kernel/src/workflow_code.rs", import.meta.url), "utf8")
+const workflowCode = await readFile(new URL("../apps/kernel/base/src/workflow_code.rs", import.meta.url), "utf8")
 const toolchainPackage = JSON.parse(await readFile(
   new URL("../docker/publication/toolchain/package.json", import.meta.url),
   "utf8",
@@ -31,7 +31,7 @@ test("MP-08/MP-10 publication protocol defaults match the shared kernel contract
 })
 
 test("publication image copies compile-time workflow examples before building the kernel", () => {
-  assert.match(workflowCode, /include_str!\("\.\.\/\.\.\/\.\.\/examples\/workflow-code\//)
+  assert.match(workflowCode, /include_str!\("\.\.\/\.\.\/\.\.\/\.\.\/examples\/workflow-code\//)
 
   const rustStageStart = dockerfile.indexOf("FROM rust:1.99.1-bookworm@sha256:")
   const nextStageStart = dockerfile.indexOf("\nFROM ", rustStageStart + 1)
@@ -50,7 +50,7 @@ test("publication image copies the appearance registry the kernel compiles in be
   const rustStageStart = dockerfile.indexOf("FROM rust:1.99.1-bookworm@sha256:")
   const rustStage = dockerfile.slice(rustStageStart, dockerfile.indexOf("\nFROM ", rustStageStart + 1))
   const registryCopy = rustStage.indexOf("COPY fixtures/appearance fixtures/appearance")
-  assert.ok(registryCopy >= 0, "the Rust build stage must copy fixtures/appearance (include_str! in apps/kernel/src/appearance/registry.rs)")
+  assert.ok(registryCopy >= 0, "the Rust build stage must copy fixtures/appearance (include_str! in apps/kernel/base/src/appearance/registry.rs)")
   assert.ok(registryCopy < rustStage.indexOf("cargo build --locked --manifest-path apps/kernel/Cargo.toml"))
 })
 
@@ -65,6 +65,7 @@ test("publication Rust build consumes the workspace lock and every kernel path d
     "COPY Cargo.toml Cargo.lock ./",
     "COPY .cargo .cargo",
     "COPY patches/ureq patches/ureq",
+    "COPY apps/kernel apps/kernel",
     "COPY apps/relay apps/relay",
     "COPY packages/device-interface packages/device-interface",
     "COPY packages/event-protocol packages/event-protocol",
@@ -87,7 +88,7 @@ test("publication Rust build consumes the workspace lock and every kernel path d
     [...kernelCargo.matchAll(/^\s*[\w-]+\s*=\s*\{[^\n}]*path\s*=\s*"([^"]+)"/gm)].map((match) => match[1]),
   )]
   assert.deepEqual(kernelPathDependencies.sort(), [
-    "../../packages/aegs-sdk", "../../packages/app-package", "../../packages/app-runtime", "../../packages/app-wasm-worker", "../../packages/device-interface", "../../packages/event-protocol", "../relay", "display",
+    "../../packages/aegs-sdk", "../../packages/app-package", "../../packages/app-runtime", "../../packages/app-wasm-worker", "../../packages/device-interface", "../../packages/event-protocol", "../relay", "base", "device", "display", "state",
   ])
   assert.match(
     rustStage,

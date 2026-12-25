@@ -91,6 +91,15 @@ function inlineCode(text) {
   return `${fence}${padded}${fence}`;
 }
 
+export function countCargoTestsRun(rawOutput) {
+  const output = stripAnsi(rawOutput).replace(/\r\n/g, '\n');
+  let total = 0;
+  for (const match of output.matchAll(/^running\s+(\d+)\s+tests?\s*$/gm)) {
+    total += Number(match[1]);
+  }
+  return total;
+}
+
 export function formatSummary({ step, kind, filter, exitCode, items }) {
   const heading = filter ? `### Failed: ${step} (${inlineCode(filter)}) — exit ${exitCode}` : `### Failed: ${step} — exit ${exitCode}`;
   const lines = [heading];
@@ -143,16 +152,26 @@ async function main() {
     process.stderr.write(chunk);
     stderrChunks.push(chunk);
   });
-  const exitCode = await new Promise((resolve, reject) => {
+  const rawExitCode = await new Promise((resolve, reject) => {
     child.on('error', reject);
     child.on('close', (code, signal) => {
       if (typeof code === 'number') resolve(code);
       else resolve(signal ? 1 : 1);
     });
   });
+  const stdoutText = Buffer.concat(stdoutChunks).toString('utf8');
+  const stderrText = Buffer.concat(stderrChunks).toString('utf8');
+  let exitCode = rawExitCode;
+  let zeroMatchMessage = '';
+  const requiresNonZeroMatches = kind === 'cargo' && Boolean(filter) && !commandArgs.includes('--no-run');
+  if (exitCode === 0 && requiresNonZeroMatches && countCargoTestsRun(stdoutText) === 0) {
+    exitCode = 1;
+    zeroMatchMessage = `cargo test matched 0 tests for filter "${filter}"`;
+    process.stderr.write(`ci-app-summary: ${zeroMatchMessage}\n`);
+  }
   if (exitCode !== 0 && process.env.GITHUB_STEP_SUMMARY) {
-    const output = `${Buffer.concat(stdoutChunks).toString('utf8')}\n${Buffer.concat(stderrChunks).toString('utf8')}`;
-    const items = extractFailures(kind, output);
+    const output = `${stdoutText}\n${stderrText}`;
+    const items = zeroMatchMessage ? [zeroMatchMessage] : extractFailures(kind, output);
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, formatSummary({ step, kind, filter, exitCode, items }), 'utf8');
   }
   // Not process.exit(): it would drop log output still queued on a pipe, right where the failure details are.

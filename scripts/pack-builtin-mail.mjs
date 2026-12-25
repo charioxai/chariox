@@ -226,9 +226,9 @@ async function main() {
 }
 
 function resolveKernelProtocolVersion() {
-  const typesRs = fs.readFileSync(path.join(repoRoot, 'apps/kernel/src/local/api/types.rs'), 'utf8');
+  const typesRs = fs.readFileSync(path.join(repoRoot, 'apps/kernel/base/src/local/api/types.rs'), 'utf8');
   const match = /^pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = (\d+);$/m.exec(typesRs);
-  if (!match) throw new Error('Could not read LOCAL_DAEMON_PROTOCOL_VERSION from apps/kernel/src/local/api/types.rs');
+  if (!match) throw new Error('Could not read LOCAL_DAEMON_PROTOCOL_VERSION from apps/kernel/base/src/local/api/types.rs');
   return match[1];
 }
 

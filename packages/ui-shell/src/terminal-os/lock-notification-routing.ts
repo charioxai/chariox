@@ -8,7 +8,7 @@ import type { KernelId } from "@chariox/terminal-domain"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 import { openInboxTarget, type OpenInboxTargetHandlers } from "./notification-center/open-inbox-target.js"
 
-/** Mirrors OSS `apps/kernel/src/runtime/shell_notifications.rs::opaque_lock_card_id`. */
+/** Mirrors OSS `apps/kernel/state/src/runtime/shell_notifications.rs::opaque_lock_card_id`. */
 export async function opaqueLockCardId(rawCardId: string): Promise<string> {
   const bytes = new TextEncoder().encode(`lock-card:${rawCardId}`)
   const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes)

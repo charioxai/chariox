@@ -266,7 +266,7 @@ async fn mcp_skill_preview_issues_a_review_and_publish_rejects_unreviewed_bytes(
 }
 
 /// Successful skill calls deliberately carry one JSON text block, without a duplicate payload.
-pub(super) fn skill_success_payload(response: &Value) -> Value {
+pub fn skill_success_payload(response: &Value) -> Value {
     assert!(response.get("error").is_none(), "{response}");
     let result = response
         .get("result")

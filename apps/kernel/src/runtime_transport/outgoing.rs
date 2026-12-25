@@ -69,6 +69,7 @@ pub(super) fn try_send_outgoing_frame(
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

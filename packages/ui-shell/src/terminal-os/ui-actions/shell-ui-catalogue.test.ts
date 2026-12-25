@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs"
 import test from "node:test"
 import { shellUiDeclarations } from "./shell-ui-catalogue.js"
 
-const kernelCopy = new URL("../../../../../apps/kernel/src/runtime/ui_surface/shell-ui-actions.json", import.meta.url)
+const kernelCopy = new URL("../../../../../apps/kernel/base/src/runtime/ui_surface/shell-ui-actions.json", import.meta.url)
 const kernelStruct = new URL("../../../../../packages/app-package/src/v2/ui_actions.rs", import.meta.url)
 
 test("the page registers exactly the kernel's declarations", () => {

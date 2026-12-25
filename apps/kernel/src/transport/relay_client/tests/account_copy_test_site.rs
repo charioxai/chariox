@@ -3,6 +3,8 @@
 //! kernel of the same site and never from the person's. Every login here is made up.
 use super::*;
 use crate::account_profile::{ProviderAccountAuthState, ProviderAccountProfileRegistry};
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 
 const LOGIN: &str = "sk-ant-oat01-SYNTHETIC-TEST-SITE-NEVER-PUBLISH";
 const SITE_REALM: &str = "copy-realm";

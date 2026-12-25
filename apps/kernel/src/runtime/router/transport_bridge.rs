@@ -432,6 +432,7 @@ fn worker_presence_is_authenticated(
         == Some(worker.public_key.as_str())
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::worker_presence_is_authenticated;

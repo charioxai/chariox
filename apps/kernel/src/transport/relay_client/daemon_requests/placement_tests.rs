@@ -12,7 +12,8 @@ use base64::Engine as _;
 
 use super::*;
 use crate::local::{LocalDaemonResponse, RunCommandOperation, RunCommandRequest, RunCommandResult};
-use crate::room_exec::gateway_placement::{GatewayExecPlacement, GrantedSend, OriginGrant};
+use crate::room_exec::gateway_placement::{GatewayExecPlacement, GrantedSend};
+use crate::room_exec::origin_grant::OriginGrant;
 use crate::room_exec::queue_tests::{limited, queued, TempDir};
 use crate::room_exec::{ExecOutcome, ExecState, ExecStream, Placement, Requester, RoomExecService};
 use crate::runtime::kernel_gateway::{origins, GatewayError};

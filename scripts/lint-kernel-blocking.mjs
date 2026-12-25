@@ -24,11 +24,11 @@
 //  | runtime/state/app_wake_pump_runtime.rs    | run_app_wake_scheduler         | app wake delivery                 |
 //  | runtime/state/provider_output_pump_runtime.rs | run_provider_output_pump_until | provider output into history  |
 //  | runtime/state/disk_pressure.rs            | run_disk_maintenance           | disk pressure scans (own task)    |
-import { readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 import { lockAcrossAwait } from './lib/kernel-lock-across-await.mjs'
 import { loopWaits } from './lib/kernel-loop-waits.mjs'
-import { registryLockOnRuntime, registryLockTable } from './lib/kernel-registry-lock-calls.mjs'
+import { registryLockOnRuntime, registryLockTable, registryLockTablePaths } from './lib/kernel-registry-lock-calls.mjs'
 import { productionSource } from './lib/rust-production-source.mjs'
 
 // Reviewed non-process receipt waits and domain output projections. Context
@@ -37,15 +37,28 @@ const domainCalls = JSON.parse(readFileSync(new URL('./kernel-domain-waits.json'
 const lockAwaits = JSON.parse(readFileSync(new URL('./kernel-lock-awaits.json', import.meta.url), 'utf8'))
 const loopAwaits = JSON.parse(readFileSync(new URL('./kernel-loop-waits.json', import.meta.url), 'utf8'))
 const registryAwaits = JSON.parse(readFileSync(new URL('./kernel-registry-lock-calls.json', import.meta.url), 'utf8'))
-const loopFunctions = {
-  'apps/kernel/src/runtime/state/agent_wake_scheduler.rs': ['run_agent_wake_scheduler', 'tick_agent_wakes', 'sweep_agent_wakes'],
-  'apps/kernel/src/runtime/state/app_wake_pump_runtime.rs': ['run_app_wake_scheduler'],
-  'apps/kernel/src/runtime/state/provider_output_pump_runtime.rs': ['run_provider_output_pump_until'],
-  'apps/kernel/src/runtime/state/disk_pressure.rs': ['run_disk_maintenance'],
+export const loopFunctions = {
+  'apps/kernel/state/src/runtime/state/agent_wake_scheduler.rs': ['run_agent_wake_scheduler', 'tick_agent_wakes', 'sweep_agent_wakes'],
+  'apps/kernel/state/src/runtime/state/app_wake_pump_runtime.rs': ['run_app_wake_scheduler'],
+  'apps/kernel/state/src/runtime/state/provider_output_pump_runtime.rs': ['run_provider_output_pump_until'],
+  'apps/kernel/state/src/runtime/state/disk_pressure.rs': ['run_disk_maintenance'],
 }
+
+export function missingConfiguredPaths(files, { loops = loopFunctions, tablePaths = registryLockTablePaths } = {}) {
+  const seen = new Set(files)
+  const missing = []
+  for (const path of Object.keys(loops)) {
+    if (!seen.has(path)) missing.push({ path, line: 1, rule: 'loop file named in lint-kernel-blocking.mjs no longer exists: update loopFunctions' })
+  }
+  for (const path of tablePaths) {
+    if (!seen.has(path)) missing.push({ path, line: 1, rule: 'registry lock definition file named in lib/kernel-registry-lock-calls.mjs no longer exists: update the path' })
+  }
+  return missing
+}
+const normalizeVisibility = text => text.replace(/\bpub\([^)]*\)/g, 'pub')
 function domainCall(code, path, match) {
-  const context = code.slice(Math.max(0, match.index - 3000), match.index).replace(/\s+/g, ' ').trim().split(' ').slice(-60).join(' ')
-  return domainCalls.some(site => site.path === path && site.method === match[1] && site.context === context)
+  const context = normalizeVisibility(code.slice(Math.max(0, match.index - 3000), match.index).replace(/\s+/g, ' ').trim().split(' ').slice(-60).join(' '))
+  return domainCalls.some(site => site.path === path && site.method === match[1] && normalizeVisibility(site.context) === context)
 }
 
 export function blockingViolations(source, path) {
@@ -66,9 +79,28 @@ export function blockingViolations(source, path) {
   return violations
 }
 
+export function kernelSourceRoots(baseDir = '.') {
+  const roots = []
+  const kernelDir = baseDir === '.' ? 'apps/kernel' : `${baseDir}/apps/kernel`
+  if (existsSync(`${kernelDir}/src`)) roots.push('apps/kernel/src')
+  if (existsSync(kernelDir)) {
+    for (const entry of readdirSync(kernelDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === 'src' || entry.name === 'tests' || entry.name === 'examples' || entry.name === 'target') continue
+      if (existsSync(`${kernelDir}/${entry.name}/src`)) {
+        roots.push(`apps/kernel/${entry.name}/src`)
+      }
+    }
+  }
+  return roots.sort()
+}
+
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
-  const files = readdirSync('apps/kernel/src', { recursive: true }).filter(path => path.endsWith('.rs')).map(path => `apps/kernel/src/${path}`).sort()
-  const violations = files.flatMap(path => blockingViolations(readFileSync(path, 'utf8'), path))
+  const roots = kernelSourceRoots('.')
+  const files = roots.flatMap(dir => readdirSync(dir, { recursive: true }).filter(path => path.endsWith('.rs')).map(path => `${dir}/${path}`)).sort()
+  const violations = [
+    ...missingConfiguredPaths(files),
+    ...files.flatMap(path => blockingViolations(readFileSync(path, 'utf8'), path)),
+  ]
   for (const violation of violations) console.error(`${violation.path}:${violation.line}: ${violation.rule}`)
   console.log(`Kernel blocking discipline: ${files.length} files checked, ${violations.length} violations`)
   process.exitCode = violations.length ? 1 : 0

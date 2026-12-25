@@ -205,7 +205,7 @@ if [[ -n "$SLICE_PRIVATE_HOST_ROOT" ]]; then
   SLICE_ACCOUNT_ROOT="$SLICE_PRIVATE_ROOT/provider-accounts/$SLICE_ACCOUNT_OWNER"
   SLICE_PROVIDER_HOME="$SLICE_PRIVATE_ROOT/provider-home"
 fi
-SLICE_RELAY_PEER_PROTOCOL_VERSION="$(sed -nE 's/^pub const RELAY_PEER_PROTOCOL_VERSION: u32 = ([0-9]+);$/\1/p' "$REPO_ROOT/apps/kernel/src/transport/relay_peer.rs" | head -n 1)"
+SLICE_RELAY_PEER_PROTOCOL_VERSION="$(sed -nE 's/^pub const RELAY_PEER_PROTOCOL_VERSION: u32 = ([0-9]+);$/\1/p' "$REPO_ROOT/apps/kernel/base/src/transport/relay_peer.rs" | head -n 1)"
 
 log() {
   printf '[slice-linux] %s\n' "$*" >&2

@@ -332,31 +332,9 @@ fn token_renewal_retry_delay(
     cloud_token_refresh_retry_delay(daemon_id, failures).max(hint)
 }
 
-pub(crate) fn cloud_retry_hint(message: &str) -> Option<Duration> {
-    let after = message.split_once("retry in ")?.1;
-    let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
-    let seconds: u64 = digits.parse().ok()?;
-    after[digits.len()..]
-        .trim_start()
-        .starts_with("second")
-        .then(|| Duration::from_secs(seconds.min(3_600)))
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::cloud_retry_hint;
 
-/// The relay refused the request outright, so nothing reached the other kernel.
-pub(crate) fn relay_refusal(error: &DaemonError) -> bool {
-    relay_refused_token(&error.to_string())
-}
-
-/// The relay says this token is no good; the kernel does not present it again.
-fn relay_refused_token(message: &str) -> bool {
-    let message = message.to_ascii_lowercase();
-    message.contains("invalid relay token")
-        || (message.contains("relay token")
-            && (message.contains("expired")
-                || message.contains("revoked")
-                || message.contains("does not allow")
-                || message.contains("does not match")))
-}
+pub(crate) use chariox_kernel_base::boundary_helpers::relay_refused_token;
 
 /// The token and the relay that refused it. The refusal ends when either the
 /// token or the relay changes: a private relay corrected to another URL must
@@ -1906,7 +1884,9 @@ async fn run_daemon_relay_connector_inner(
     local_browser.wait_stopped().await;
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod refused_token_tests;
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests;

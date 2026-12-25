@@ -1,4 +1,12 @@
 use super::*;
+use crate::app::DaemonApp;
+use crate::config::DaemonConfig;
+use crate::error::DaemonError;
+use crate::runtime::state::DaemonAppStateExt as _;
+use chariox_relay::protocol::ClientTarget;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
 #[tokio::test(flavor = "multi_thread")]
 async fn mk03_public_move_materializes_current_project_and_return_uses_fresh_root() {
     let fixture = Fixture::with_relay_fixture(false, false, false).await;
@@ -1576,11 +1584,11 @@ async fn mk03_forward_commit_retires_home_browser_presence() {
     let (fixture, session, _) = crash_fixture().await;
     {
         let home = fixture.home.lock().await;
-        home.kernel_browser_host
+        home.kernel_browser_host()
             .admit("local", &fixture.agent_id)
             .unwrap();
         assert!(home
-            .kernel_browser_host
+            .kernel_browser_host()
             .running_agents()
             .iter()
             .any(|(_, agent)| agent == &fixture.agent_id));
@@ -1591,7 +1599,7 @@ async fn mk03_forward_commit_retires_home_browser_presence() {
             .home
             .lock()
             .await
-            .kernel_browser_host
+            .kernel_browser_host()
             .running_agents()
             .iter()
             .any(|(_, agent)| agent == &fixture.agent_id),

@@ -28,10 +28,10 @@ def copy(source,dest):
  else:shutil.copy2(source,dest)
 # Fixed public-source allowlist; no daemon/controller configuration or profiles.
 files=subprocess.check_output(['git','ls-files','apps/browser-display'],cwd=checkout,text=True).splitlines()
-assets=(checkout/'apps/kernel/src/runtime/kernel_browser_assets.rs').read_text()
-files += ['apps/kernel/src/runtime/kernel_browser_assets.rs','packages/kernel-client/src/browser-relay-crypto.ts','packages/kernel-client/src/relay-frame-transport.ts','packages/ui-shell/src/kernel/browser-mirror2-security.ts','docs/MULTIDOMAIN_KERNEL_BROWSER.md']
+assets=(checkout/'apps/kernel/state/src/runtime/kernel_browser_assets.rs').read_text()
+files += ['apps/kernel/state/src/runtime/kernel_browser_assets.rs','packages/kernel-client/src/browser-relay-crypto.ts','packages/kernel-client/src/relay-frame-transport.ts','packages/ui-shell/src/kernel/browser-mirror2-security.ts','docs/MULTIDOMAIN_KERNEL_BROWSER.md']
 files += [path for path,_ in PROTOCOL_FILES.values()]
-files += ['apps/kernel/slice-linux-docker/docker/'+n for n in re.findall(r'include_bytes!\("../../slice-linux-docker/docker/([^"/]+)"\)',assets)]
+files += ['apps/kernel/slice-linux-docker/docker/'+n for n in re.findall(r'include_bytes!\(\s*"../../../slice-linux-docker/docker/([^"/]+)"\s*\)',assets)]
 for name in sorted(set(files)):
  if name.startswith('apps/kernel/'):
   built=subprocess.check_output(['git','show',build_source+':'+name],cwd=checkout)

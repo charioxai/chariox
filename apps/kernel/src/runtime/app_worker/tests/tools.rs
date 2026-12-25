@@ -9,6 +9,7 @@ use chariox_app_runtime::{
 };
 use serde_json::json;
 use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
 fn caller() -> CallerContext {
     CallerContext {

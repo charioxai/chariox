@@ -196,6 +196,7 @@ fn unexpected_response() -> DaemonError {
     }
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 mod tests {
     use super::*;

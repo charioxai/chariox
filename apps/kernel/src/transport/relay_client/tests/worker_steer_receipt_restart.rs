@@ -1,4 +1,6 @@
 use super::support::*;
+#[allow(unused_imports)]
+use crate::app::DaemonAppUpperExt as _;
 
 fn isolate_test_config(
     mut config: DaemonConfig,

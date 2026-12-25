@@ -48,8 +48,19 @@ test('a listed allowance passes, a second one in the same file is red', () => {
 
 test('an allowance in test code, a comment or a string passes', () => {
   const r = makeRepo({ [FILE]: clean })
-  r.write(FILE, '// #[allow(dead_code)]\nconst S: &str = "#[allow(dead_code)]";\n#[cfg(test)]\nmod tests {\n    #[allow(dead_code)]\n    fn helper() {}\n}\n')
+  r.write(FILE, '// #[allow(dead_code)]\nconst S: &str = "#[allow(dead_code)]";\n#[cfg(test)]\nmod tests {\n    #[allow(dead_code)]\n    fn helper() {}\n}\n#[cfg(any(test, feature = "test-support"))]\npub struct Hold(#[allow(dead_code)] u8);\n')
   r.write('apps/kernel/src/runtime/tests/support.rs', '#[allow(dead_code)]\nfn helper() {}\n')
   assert.equal(r.run(check.name).status, 0)
   r.dispose()
+})
+
+test('lower-half production allow(dead_code) and non-test-support cfg features stay red', () => {
+  const lower = 'apps/kernel/base/src/runtime/worker.rs'
+  const r1 = makeRepo({ [lower]: clean })
+  r1.write(lower, '#[allow(dead_code)]\nfn unused() {}\n')
+  planted(r1, /base\/src\/runtime\/worker\.rs:1: allows dead_code instead of deleting the unused code/)
+
+  const r2 = makeRepo({ [lower]: clean })
+  r2.write(lower, '#[cfg(any(test, feature = "native-display"))]\n#[allow(dead_code)]\nfn helper() {}\n')
+  planted(r2, /base\/src\/runtime\/worker\.rs:2: allows dead_code/)
 })

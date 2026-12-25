@@ -340,6 +340,7 @@ async fn run_blocking<T: Send + 'static>(
         })?
 }
 
+#[cfg(feature = "test-group-runtime")]
 #[cfg(test)]
 #[path = "provider_updates_tests.rs"]
 mod tests;

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chariox_event_protocol::{
@@ -67,14 +67,7 @@ impl UnackedWarningLimiter {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct EventDeliveryConnectionHealth {
-    connected: bool,
-    last_connected_at_ms: Option<u64>,
-    last_error: Option<String>,
-}
-
-static EVENT_DELIVERY_HEALTH: OnceLock<Mutex<EventDeliveryConnectionHealth>> = OnceLock::new();
+use crate::boundary_stores::{record_event_delivery_connected, record_event_delivery_disconnected};
 
 /// How long the connector stops reading AEDS frames for one delivery that found the acceptance
 /// queue full. A worker that makes room sooner ends the wait; one stalled for longer costs that
@@ -164,25 +157,6 @@ impl DeliveryAcceptanceQueue {
             .reserve()
             .await
             .map_err(|_| "event delivery worker stopped".to_string())
-    }
-}
-
-pub(crate) fn event_delivery_status(
-    runtime_state: &KernelRuntimeState,
-    config: &crate::config::DaemonConfig,
-) -> crate::local::EventDeliveryStatus {
-    let health = EVENT_DELIVERY_HEALTH
-        .get_or_init(|| Mutex::new(EventDeliveryConnectionHealth::default()))
-        .lock()
-        .expect("event delivery health lock should not be poisoned")
-        .clone();
-    crate::local::EventDeliveryStatus {
-        configured: config.event_delivery_url.is_some(),
-        connected: health.connected,
-        aeds_url: config.event_delivery_url.clone(),
-        last_connected_at_ms: health.last_connected_at_ms,
-        last_error: health.last_error,
-        active_route_count: runtime_state.active_app_route_count(),
     }
 }
 
@@ -695,22 +669,11 @@ fn reconcile_one_owner(
 }
 
 fn record_connected() {
-    let mut health = EVENT_DELIVERY_HEALTH
-        .get_or_init(|| Mutex::new(EventDeliveryConnectionHealth::default()))
-        .lock()
-        .expect("event delivery health lock should not be poisoned");
-    health.connected = true;
-    health.last_connected_at_ms = Some(crate::session::unix_epoch_ms());
-    health.last_error = None;
+    record_event_delivery_connected(crate::session::unix_epoch_ms());
 }
 
 fn record_disconnected(error: Option<String>) {
-    let mut health = EVENT_DELIVERY_HEALTH
-        .get_or_init(|| Mutex::new(EventDeliveryConnectionHealth::default()))
-        .lock()
-        .expect("event delivery health lock should not be poisoned");
-    health.connected = false;
-    health.last_error = error;
+    record_event_delivery_disconnected(error);
 }
 
 /// AEDS speaks first: a single-use nonce the hello must sign.
@@ -761,6 +724,7 @@ fn notify_test_rejected_delivery(delivery_id: &str) {
     }
 }
 
+#[cfg(feature = "test-group-surface")]
 #[cfg(test)]
 mod tests {
     use super::*;

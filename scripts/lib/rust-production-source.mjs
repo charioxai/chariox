@@ -30,12 +30,24 @@ export function rustCode(source) {
   return out.join('')
 }
 
+// Match test-only Rust attributes in raw source (while validating that the attribute starts in real code, not a comment/string):
+// #[test], #[tokio::test(...)], #[cfg(test)], #[cfg(all(test, ...))], #[cfg(feature = "test-support")],
+// #[cfg(any(test, feature = "test-support"))], #[cfg(all(any(test, feature = "test-support"), ...))].
+const TEST_ONLY_CFG = /^#\[\s*(?:test|(?:tokio::)?test(?:\([^\]]*\))?|cfg\(\s*(?:test|feature\s*=\s*"test-support"|any\(\s*(?:test\s*,\s*feature\s*=\s*"test-support"|feature\s*=\s*"test-support"\s*,\s*test)\s*\)|all\(\s*(?:test|feature\s*=\s*"test-support"|any\(\s*(?:test\s*,\s*feature\s*=\s*"test-support"|feature\s*=\s*"test-support"\s*,\s*test)\s*\))(?=[,\s)])[^\]]*)\s*\))\s*\]/
+
+export function isTestOnlyAttribute(source, code, index) {
+  if (code[index] !== '#') return null
+  const match = TEST_ONLY_CFG.exec(source.slice(index))
+  return match ? match[0].length : null
+}
+
 export function productionSource(source, path = '') {
   if (/(?:^|\/)(?:tests?|test_support)(?:[\/. _]|$)|(?:_tests|_test_support)(?:\.rs$|\/)/.test(path)) return source.replace(/[^\n]/g, ' ')
   const code = rustCode(source), out = code.split('')
-  const attribute = /#\[\s*(?:test|(?:tokio::)?test(?:\([^\]]*\))?|cfg\(\s*(?:test\s*|all\(\s*test\b[^\]]*)\))\s*\]/g
-  for (const match of code.matchAll(attribute)) {
-    let at = match.index + match[0].length
+  for (let i = 0; i < code.length; i++) {
+    const len = isTestOnlyAttribute(source, code, i)
+    if (!len) continue
+    let at = i + len
     // Skip any other attributes before the item.
     while (/\s/.test(code[at] ?? '') && at < code.length) at++
     while (code.startsWith('#[', at)) { at = code.indexOf(']', at) + 1; while (/\s/.test(code[at] ?? '') && at < code.length) at++ }
@@ -45,7 +57,8 @@ export function productionSource(source, path = '') {
       if (code[end] === '}' && --depth === 0) { end++; break }
       if (code[end] === ';' && depth === 0) { end++; break }
     }
-    for (let j = match.index; j < end; j++) if (out[j] !== '\n') out[j] = ' '
+    for (let j = i; j < end; j++) if (out[j] !== '\n') out[j] = ' '
+    i = Math.max(i, end - 1)
   }
   return out.join('')
 }

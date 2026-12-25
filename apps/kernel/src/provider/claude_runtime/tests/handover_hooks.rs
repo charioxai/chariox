@@ -4,12 +4,19 @@
 //! request and answer it where the hook waits, or the hook blocks the turn and it ends with no
 //! output. Real launch planning and claim, the hot-reload handover document, the Claude runtime
 //! and the kernel's own hook handler; the Claude stub runs the hooks its `--settings` names.
+use serde_json::json;
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
+use crate::prompt_assembly::PromptEnvelope;
+use crate::provider::ProviderPromptSignalBatch;
+use crate::provider::RuntimeProviderRun;
 use crate::provider::{LaunchProviderRequest, ProviderOwnTurnSignal, ProviderProcessService};
 use crate::test_support::TestWorktree;
+use chariox_kernel_base::provider::claude_runtime::process::write_json_line;
 use serde_json::Value;
+use std::time::Duration;
+use std::time::Instant;
 
 const STUB_WRAPPER: &str = r#"#!/bin/sh
 if [ "$1" = --version ]; then echo 2.2.0; exit 0; fi
@@ -524,7 +531,7 @@ fn a_leased_claude_turn_across_a_swap_with(
     drop(app);
     crate::hot_reload::pass_prepared_to_next_program_for_tests(prepared);
     let app = crate::app::DaemonApp::bootstrap(config.clone()).expect("the next program starts");
-    app.adopt_handed_over_clients();
+    crate::app::daemon_lifecycle::adopt_handed_over_clients(&app);
     assert!(
         crate::hot_reload::provider_handed_over(
             &leased.backing_session_id,
@@ -558,7 +565,7 @@ fn swap_again(turn: LeasedTurnAcrossASwap) -> LeasedTurnAcrossASwap {
     crate::hot_reload::pass_prepared_to_next_program_for_tests(prepared);
     let app =
         crate::app::DaemonApp::bootstrap(turn.config.clone()).expect("the next program starts");
-    app.adopt_handed_over_clients();
+    crate::app::daemon_lifecycle::adopt_handed_over_clients(&app);
     LeasedTurnAcrossASwap { app, ..turn }
 }
 

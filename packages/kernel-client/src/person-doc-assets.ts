@@ -3,7 +3,7 @@ import { isJsonObject } from "./person-doc-json.js"
 // Asset references: a theme's images, fonts, cursors and tile art are files named in the document by their
 // content, `{sha256, size, type}`, and kept beside it in each kernel's asset store. Only the shape is checked
 // here; the size limits are checked where a file enters, never in a merge. The kernel's
-// `apps/kernel/src/person_doc/assets.rs` is the same check.
+// `apps/kernel/base/src/person_doc/assets.rs` is the same check.
 export interface PersonAssetReference {
   // Lowercase hex sha256 of the file's bytes.
   readonly sha256: string
