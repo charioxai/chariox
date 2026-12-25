@@ -56,6 +56,8 @@ struct SwipeReport {
 enum SwipeSurface {
     Lock,
     KeyboardHome,
+    HomeEdge,
+    StatusBar,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -71,6 +73,10 @@ enum SwipeOutcome {
     Unlocked,
     PinStageOpened,
     HomeSent,
+    QuickOpened,
+    AboveEdge,
+    Excluded,
+    ArrivedGuard,
     Woke,
     Short,
     Sideways,
