@@ -127,3 +127,59 @@ for (const compact of [false, true]) {
     assert.ok(shell.doc.querySelector("[data-action='prompt-plus']"), "plus button returns after cancel")
   })
 }
+
+test("row 2440: dictation waveform isolates its own layer without per-bar transitions and updates DOM without re-rendering PromptBar", async t => {
+  const { dictationWaveformStyles } = await import("./dictation-waveform.js")
+  assert.match(dictationWaveformStyles, /\.dictation-waveform\s*\{[^}]*contain:\s*layout style paint/, "waveform container isolates layout/style/paint")
+  assert.doesNotMatch(dictationWaveformStyles, /\.dictation-waveform-bar\s*\{[^}]*will-change:\s*transform/, "individual waveform bars must not create 36 separate GPU layers")
+  assert.doesNotMatch(dictationWaveformStyles, /\.dictation-waveform-bar\s*\{[^}]*transition:/, "waveform bars must not run continuous CSS transform/background transitions")
+
+  let emitLevel: ((level: number) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin(_onPcm, onLevel) {
+      emitLevel = onLevel ?? null
+      return { stop: async () => speech, abort() {} }
+    },
+    async beginLive(_onPcm, onLevel) {
+      emitLevel = onLevel ?? null
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.ok(emitLevel, "dictation started with live level callback")
+
+  const bar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const waveform = shell.doc.querySelector<HTMLElement>("[data-dictation-waveform='listening']")!
+  let nonWaveformMutations = 0
+  const MutationObserverCtor = shell.doc.defaultView!.MutationObserver
+  const observer = new MutationObserverCtor((records: MutationRecord[]) => {
+    for (const record of records) {
+      const target = record.target as HTMLElement
+      if (!target.closest?.(".dictation-waveform")) nonWaveformMutations += 1
+    }
+  })
+  observer.observe(bar, { subtree: true, attributes: true, childList: true })
+  t.after(() => observer.disconnect())
+
+  const sendLevel = emitLevel as unknown as (level: number) => void
+  // Silent ticks must leave the flat waveform untouched.
+  for (let i = 0; i < 5; i += 1) sendLevel(0)
+  assert.equal(waveform.dataset.dictationSilent, "true")
+
+  // First audible tick updates immediately; rapid burst within the 100 ms frame window coalesces.
+  sendLevel(0.75)
+  assert.equal(waveform.dataset.dictationSilent, "false")
+  const bars = waveform.querySelectorAll<HTMLElement>(".dictation-waveform-bar")
+  assert.equal(bars[bars.length - 1]!.dataset.active, "true")
+  const firstTransform = bars[bars.length - 1]!.style.transform
+  sendLevel(0.25)
+  assert.equal(bars[bars.length - 1]!.style.transform, firstTransform, "burst inside frame interval is coalesced")
+  await new Promise(resolve => setTimeout(resolve, 120))
+  assert.notEqual(bars[bars.length - 1]!.style.transform, firstTransform, "coalesced level paints once frame interval elapses")
+  assert.equal(nonWaveformMutations, 0, "live level ticks must not mutate PromptBar DOM outside .dictation-waveform")
+})
