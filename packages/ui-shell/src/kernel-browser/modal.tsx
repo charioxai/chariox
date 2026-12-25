@@ -4,6 +4,7 @@ import { useCompact } from "../terminal-os/use-compact.js"
 import { PhoneBrowserPages } from "./phone-browser-pages.js"
 import type { BrowserAgentLine } from "./tab-text.js"
 import { useCallback, useEffect, useId, useLayoutEffect, useReducer, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
+import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 import { multidomainEnabled } from "../platform/multidomain-feature.js"
 import { BrowserPagePlaceholder, BrowserPageSurface } from "./BrowserPageSurface.js"
@@ -461,9 +462,19 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const openNewTab = () => {
     cancelPendingClaim()
     const from = { tabId: controller.current?.tab.tab_id ?? null }
-    openingFromRef.current = from; setOpeningFrom(from)
-    setEditing(false); setSubmitted(null); setUrl(""); selectNewTabAddress.current = true
-    void controller.open().then(() => address.current?.focus())
+    openingFromRef.current = from
+    selectNewTabAddress.current = true
+    // Put the cursor in an empty address field at the press, before open() answers (row 2465).
+    flushSync(() => {
+      setOpeningFrom(from)
+      setEditing(phone)
+      setSubmitted(null)
+      setUrl("")
+    })
+    address.current?.focus()
+    void controller.open().then(() => {
+      if (selectNewTabAddress.current && document.activeElement !== address.current) address.current?.focus()
+    })
   }
   const closeTab = (tabId?: string) => {
     if (!tabId || pendingClaim.current?.tabId === tabId) cancelPendingClaim()
@@ -632,7 +643,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
               <p className="kernel-browser-empty-message">{emptyFailureText}</p>
               <button type="button" className="button-secondary" onClick={() => { setGaveUp(false); setAttempt(count => count + 1); void controller.retry() }}>Try again</button>
             </div>
-          : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={() => { void controller.open() }}>+</button>}
+          : <button type="button" className="kernel-browser-new-tab" aria-label="Open a new tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={openNewTab}>+</button>}
       </BrowserPagePlaceholder> : null}
       {pageStopped ? <p className="kernel-browser-notice" role="status">The page view stopped. <button type="button" className="kernel-browser-notice-action" onClick={() => { void controller.retry() }}>Try again</button></p> : null}
       {notice ? <p className="kernel-browser-notice" role={!embedded && !pageStopped && !restarting && failure ? "alert" : "status"}>{notice}</p> : null}

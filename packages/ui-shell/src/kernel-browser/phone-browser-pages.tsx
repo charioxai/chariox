@@ -561,7 +561,9 @@ export function PhoneBrowserPages({
         tabIndex={editing ? 0 : -1}
         value={editing ? url : shown}
         onFocus={event => {
-          onUrlFocus(Boolean(url))
+          const hasValue = Boolean(url)
+          onUrlFocus(hasValue)
+          if (!hasValue) return
           const field = event.currentTarget
           queueMicrotask(() => { if (field.ownerDocument.activeElement === field) field.select() })
         }}
