@@ -9,6 +9,7 @@ pub mod audio;
 pub mod catalog;
 mod download;
 pub mod engine;
+pub mod hints;
 pub mod languages;
 pub mod models;
 pub mod parakeet;
@@ -233,6 +234,29 @@ impl DictationService {
         auto_selected: bool,
         from_device_screen: bool,
     ) -> Result<DictationResult, DaemonError> {
+        self.handle_with_resolution_and_hints(
+            owner,
+            command,
+            vault,
+            provider,
+            auto_selected,
+            from_device_screen,
+            Vec::new(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_with_resolution_and_hints(
+        self: &Arc<Self>,
+        owner: &str,
+        command: DictationCommand,
+        vault: Option<crate::config::UserCredentialVaultConfig>,
+        provider: DictationProvider,
+        auto_selected: bool,
+        from_device_screen: bool,
+        hints: Vec<String>,
+    ) -> Result<DictationResult, DaemonError> {
         let result = match command {
             DictationCommand::Status => Ok(DictationResult::Status {
                 status: self.status(owner),
@@ -287,7 +311,13 @@ impl DictationService {
             }
             DictationCommand::TranscribePartial { upload_id, .. } => {
                 let partial = self
-                    .transcribe_partial_with_provider(owner, &upload_id, vault.clone(), provider)
+                    .transcribe_partial_with_provider_and_hints(
+                        owner,
+                        &upload_id,
+                        vault.clone(),
+                        provider,
+                        hints,
+                    )
                     .await?;
                 Ok(DictationResult::PartialTranscript {
                     text: partial.text,
@@ -297,12 +327,13 @@ impl DictationService {
                 })
             }
             DictationCommand::Transcribe { upload_id, .. } => {
-                self.transcribe_with_resolution(
+                self.transcribe_with_resolution_and_hints(
                     owner,
                     &upload_id,
                     vault.clone(),
                     provider,
                     auto_selected,
+                    hints,
                 )
                 .await
             }
@@ -788,6 +819,26 @@ impl DictationService {
         provider: DictationProvider,
         auto_selected: bool,
     ) -> Result<DictationResult, DaemonError> {
+        self.transcribe_with_resolution_and_hints(
+            owner,
+            upload_id,
+            vault,
+            provider,
+            auto_selected,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn transcribe_with_resolution_and_hints(
+        self: &Arc<Self>,
+        owner: &str,
+        upload_id: &str,
+        vault: Option<crate::config::UserCredentialVaultConfig>,
+        provider: DictationProvider,
+        auto_selected: bool,
+        hints: Vec<String>,
+    ) -> Result<DictationResult, DaemonError> {
         let service_changed = {
             let inner = self.lock();
             if auto_selected {
@@ -869,16 +920,19 @@ impl DictationService {
                 let samples = prepare_local_samples(&pcm, !model.is_parakeet());
                 let heard = model
                     .engine
-                    .transcribe(&model.path(&service.dir), &samples, &language)
+                    .transcribe_with_hints(&model.path(&service.dir), &samples, &language, &hints)
                     .map_err(|message| refuse("dictation_transcription_failed", &message, true))?;
                 return Ok(heard);
             }
             let key = read_provider_key(&owner_owned, provider, vault.as_ref())?;
             let remote_languages = service.resolve_remote_languages(&pcm, &language);
-            match service
-                .services
-                .transcribe(provider, &key, &pcm, &remote_languages)
-            {
+            match service.services.transcribe_with_hints(
+                provider,
+                &key,
+                &pcm,
+                &remote_languages,
+                &hints,
+            ) {
                 Ok(text) => Ok(Transcription {
                     text,
                     language: remote_languages.label(),
@@ -902,7 +956,12 @@ impl DictationService {
                     let samples = prepare_local_samples(&pcm, !model.is_parakeet());
                     let heard = model
                         .engine
-                        .transcribe(&model.path(&service.dir), &samples, &language)
+                        .transcribe_with_hints(
+                            &model.path(&service.dir),
+                            &samples,
+                            &language,
+                            &hints,
+                        )
                         .map_err(|message| {
                             refuse("dictation_transcription_failed", &message, true)
                         })?;
@@ -1002,6 +1061,24 @@ impl DictationService {
         upload_id: &str,
         vault: Option<crate::config::UserCredentialVaultConfig>,
         provider: DictationProvider,
+    ) -> Result<PartialHypothesis, DaemonError> {
+        self.transcribe_partial_with_provider_and_hints(
+            owner,
+            upload_id,
+            vault,
+            provider,
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn transcribe_partial_with_provider_and_hints(
+        self: &Arc<Self>,
+        owner: &str,
+        upload_id: &str,
+        vault: Option<crate::config::UserCredentialVaultConfig>,
+        provider: DictationProvider,
+        hints: Vec<String>,
     ) -> Result<PartialHypothesis, DaemonError> {
         let remote_key = if provider == DictationProvider::Local {
             if !self.model_ready() {
@@ -1131,11 +1208,12 @@ impl DictationService {
             if let Some(key) = remote_key {
                 let remote_languages =
                     service.resolve_remote_languages(&window_pcm, &model_language);
-                match service.services.transcribe_partial(
+                match service.services.transcribe_partial_with_hints(
                     provider,
                     &key,
                     &window_pcm,
                     &remote_languages,
+                    &hints,
                 ) {
                     Ok(text) => {
                         return Ok(Transcription {
@@ -1164,7 +1242,7 @@ impl DictationService {
             let model = service.model();
             model
                 .engine
-                .transcribe(&model.path(&service.dir), &samples, &model_language)
+                .transcribe_with_hints(&model.path(&service.dir), &samples, &model_language, &hints)
                 .map_err(|message| refuse("dictation_transcription_failed", &message, true))
         })
         .await;
@@ -1519,6 +1597,8 @@ fn audio_refusal(error: AudioError) -> DaemonError {
     }
 }
 
+#[cfg(test)]
+mod hints_tests;
 #[cfg(test)]
 mod latency_tests;
 #[cfg(test)]

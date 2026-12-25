@@ -133,6 +133,15 @@ pub trait SpeechEngine: Send + Sync {
         samples: &[f32],
         languages: &RecognitionLanguages,
     ) -> Result<Transcription, String>;
+    fn transcribe_with_hints(
+        &self,
+        model: &Path,
+        samples: &[f32],
+        languages: &RecognitionLanguages,
+        _hints: &[String],
+    ) -> Result<Transcription, String> {
+        self.transcribe(model, samples, languages)
+    }
     /// Frees the loaded model; the caller decides when the engine has been idle long enough.
     fn release(&self);
 }
@@ -212,12 +221,23 @@ impl SpeechEngine for WhisperEngine {
         samples: &[f32],
         languages: &RecognitionLanguages,
     ) -> Result<Transcription, String> {
+        self.transcribe_with_hints(model, samples, languages, &[])
+    }
+
+    fn transcribe_with_hints(
+        &self,
+        model: &Path,
+        samples: &[f32],
+        languages: &RecognitionLanguages,
+        hints: &[String],
+    ) -> Result<Transcription, String> {
         if !has_whisper_speech(samples) {
             return Ok(Transcription {
                 text: String::new(),
                 language: languages.label(),
             });
         }
+        let initial_prompt = super::hints::whisper_initial_prompt(hints);
         let context = self.context(model)?;
         let _held = self.cores.hold_this_thread();
         let threads = std::thread::available_parallelism().map_or(2, |count| count.get().min(4));
@@ -247,13 +267,27 @@ impl SpeechEngine for WhisperEngine {
                             .create_state()
                             .map_err(|error| format!("cannot start the speech model: {error}"))?;
                         if span.len() == samples.len() {
-                            transcribe_whisper_span(&mut decode_state, span, Some(lang), threads)
+                            transcribe_whisper_span(
+                                &mut decode_state,
+                                span,
+                                Some(lang),
+                                threads,
+                                initial_prompt.as_deref(),
+                                hints,
+                            )
                         } else {
                             let padded = super::audio::pad_segment_silence(
                                 span,
                                 super::audio::WHISPER_PAD_SAMPLES,
                             );
-                            transcribe_whisper_span(&mut decode_state, &padded, Some(lang), threads)
+                            transcribe_whisper_span(
+                                &mut decode_state,
+                                &padded,
+                                Some(lang),
+                                threads,
+                                initial_prompt.as_deref(),
+                                hints,
+                            )
                         }
                     },
                 );
@@ -274,7 +308,14 @@ impl SpeechEngine for WhisperEngine {
         let mut decode_state = context
             .create_state()
             .map_err(|error| format!("cannot start the speech model: {error}"))?;
-        transcribe_whisper_span(&mut decode_state, samples, language.as_deref(), threads)
+        transcribe_whisper_span(
+            &mut decode_state,
+            samples,
+            language.as_deref(),
+            threads,
+            initial_prompt.as_deref(),
+            hints,
+        )
     }
 
     fn release(&self) {
@@ -363,9 +404,14 @@ fn transcribe_whisper_span(
     samples: &[f32],
     language: Option<&str>,
     threads: usize,
+    initial_prompt: Option<&str>,
+    hints: &[String],
 ) -> Result<Transcription, String> {
     let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
     params.set_language(language);
+    if let Some(prompt) = initial_prompt {
+        params.set_initial_prompt(prompt);
+    }
     params.set_n_threads(threads as i32);
     params.set_print_special(false);
     params.set_print_progress(false);
@@ -395,7 +441,7 @@ fn transcribe_whisper_span(
     }
     let detected = whisper_rs::get_lang_str(state.full_lang_id_from_state()).unwrap_or("en");
     Ok(Transcription {
-        text,
+        text: super::hints::strip_prompt_echo(&text, hints),
         language: language.unwrap_or(detected).to_string(),
     })
 }
