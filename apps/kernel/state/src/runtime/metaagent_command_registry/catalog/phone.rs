@@ -48,7 +48,7 @@ pub const COMMANDS: &[MetaCommandDoc] = &[
         policy: MetaCommandPolicy::Allow,
         authority: "kernel owner access",
         routed: true,
-        description: "Read, search, create, update, or delete the person's contacts, or list the pairs that may be one person. Works on every machine; pass `kernel` in JSON for another one.",
+        description: "Read, search, create, update, or delete the person's contacts, or list the pairs that may be one person. Dictation may mishear a name as ordinary words (like 'my car') or spell it out ('R I I K K A'): search with the heard words or spelling as given (matches spelled rows first, then by sound) and use the saved name in replies, mail, and texts. Works on every machine; pass `kernel` in JSON for another one.",
     },
     MetaCommandDoc {
         name: "settings",

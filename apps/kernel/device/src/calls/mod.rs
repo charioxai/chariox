@@ -92,7 +92,7 @@ pub use bridge::{
     BridgeHandle, CallAudioBridge, CallAudioModeState, CallAudioUse, CallStreams,
     LoopbackCallBridge, DEFAULT_CALL_SAMPLE_RATE_HZ,
 };
-pub use context::{numbers_called, other_name, other_names_in, NamedNumber};
+pub use context::{near_numbers_called, numbers_called, other_name, other_names_in, NamedNumber};
 pub use context::{CallContext, CallParty};
 pub use dsp_bridge::{DspCallBridge, DspProfile};
 pub use generic_bridge::GenericCallAudioBridge;

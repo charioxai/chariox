@@ -5546,6 +5546,118 @@ fn a_contact_saved_changed_and_deleted_in_contacts_counts_at_the_moment_of_the_c
     }
 }
 
+/// Row 2463: call.place never dials a merely similar name on its own; it returns near contacts
+/// best-first with "heard as" so the agent retries with the exact name when one fits and asks
+/// the person when two or more are near. "Ann" never reaches "Hannah".
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[test]
+fn row_2463_call_place_returns_near_names_without_auto_dialling_and_blocks_ann_to_hannah() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-by-near-name");
+    let create = |contact: crate::local::ContactDetails| {
+        rig.harness
+            .dispatch(LocalDaemonRequest::PersonContacts(
+                crate::local::PersonContactsRequest {
+                    command: crate::local::PersonContactsCommand::Create { contact },
+                },
+            ))
+            .expect("create contact");
+    };
+    let place = |name: &str| {
+        rig.finish(rig.tool(
+            "chariox.call.place",
+            serde_json::json!({"number": name, "goal": "Confirm six o'clock."}),
+        ))
+    };
+    let end = || {
+        let call = rig.open_calls().remove(0);
+        rig.call(CallCommand::Hangup {
+            call_id: call.call_id,
+        });
+        rig.until("the call is over", || rig.open_calls().is_empty());
+    };
+
+    create(crate::local::ContactDetails {
+        name: "Tuukka Korhonen".into(),
+        phones: vec![
+            crate::local::ContactPhone {
+                number: "+358401000001".into(),
+                label: Some(crate::local::ContactPhoneLabel::Mobile),
+            },
+            crate::local::ContactPhone {
+                number: "+358401000002".into(),
+                label: Some(crate::local::ContactPhoneLabel::Work),
+            },
+        ],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Stefan Weber".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+491701000015".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Stephan Weber".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+491701000016".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Hannah Berg".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+491701000021".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Joaquín Morales".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "0600100009".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+
+    let err = place("Tuka work").unwrap_err();
+    assert!(err.contains("heard as \"Tuka work\""), "{err}");
+    assert!(err.contains("Tuukka Korhonen (work, ending 0002)"), "{err}");
+    assert!(err.contains("Nothing was dialled"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    let dialled = place("Tuukka Korhonen (work, ending 0002)").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+358401000002");
+    end();
+
+    let err = place("Hoakin").unwrap_err();
+    assert!(err.contains("heard as \"Hoakin\""), "{err}");
+    assert!(err.contains("Joaquín Morales"), "{err}");
+    assert!(err.contains("Nothing was dialled"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    let dialled = place("Joaquín Morales").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "0600100009");
+    end();
+
+    let err = place("Steffan").unwrap_err();
+    assert!(err.contains("heard as \"Steffan\""), "{err}");
+    assert!(err.contains("Stefan Weber"), "{err}");
+    assert!(err.contains("Stephan Weber"), "{err}");
+    assert!(err.contains("ask the person"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    let err = place("Ann").unwrap_err();
+    assert!(!err.contains("Hannah"), "{err}");
+    assert!(rig.open_calls().is_empty());
+}
+
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[test]
 fn row_1371_known_contact_appointment_request_delivers_named_notice_and_keeps_guards() {

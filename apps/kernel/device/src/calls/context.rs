@@ -50,6 +50,11 @@ impl NamedNumber {
         }
     }
 
+    /// The contact's exact saved name (or organization) for calling back unambiguously.
+    pub fn exact_name(&self) -> &str {
+        &self.name
+    }
+
     /// Whether the person said the whole name, so nobody else can be meant.
     pub fn is_whole_name_in(&self, said: &str) -> bool {
         let said = words(said);
@@ -116,6 +121,10 @@ fn numbers_named(people: &[Person], said: &str) -> Vec<NamedNumber> {
             && said.iter().all(|word| {
                 names(word)
                     || label == Some(word.as_str())
+                    || phone_label_from_word(
+                        &chariox_kernel_base::person_contacts::name_match::fold_latin(word),
+                    )
+                    .is_some_and(|wanted| label == Some(wanted))
                     || ((3..=4).contains(&word.len())
                         && word.bytes().all(|byte| byte.is_ascii_digit())
                         && digits.ends_with(word.as_str()))
@@ -124,8 +133,47 @@ fn numbers_named(people: &[Person], said: &str) -> Vec<NamedNumber> {
 }
 
 /// The numbers saved under a name, else those of the contacts the person calls so in a nickname or a note, such as
-/// "my brother".
+/// "my brother". When the query carries an explicit spelled letter row (`"R I I K K A"`, `"R double I double K A"`),
+/// an exact spelled match takes priority over the word before it.
 pub fn numbers_called(contacts: &ShownContacts, said: &str) -> Vec<NamedNumber> {
+    if let Some(spelled) =
+        chariox_kernel_base::person_contacts::name_match::extract_spelled_query(said)
+    {
+        let mut wanted_label: Option<&'static str> = None;
+        let mut wanted_digits: Option<String> = None;
+        for word in &spelled.other_words {
+            if let Some(label) = phone_label_from_word(word) {
+                wanted_label = Some(label);
+            } else if (3..=4).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_digit()) {
+                wanted_digits = Some(word.clone());
+            }
+        }
+        let exact_people: Vec<&Person> = contacts
+            .people()
+            .iter()
+            .filter(|person| {
+                chariox_kernel_base::person_contacts::name_match::person_spelled_exact(
+                    person, &spelled,
+                ) && phones(person).any(|phone| !digits_of(&phone.number).is_empty())
+            })
+            .collect();
+        if !exact_people.is_empty() {
+            let filtered = numbers_of(&exact_people, |_, phone| {
+                let label_ok =
+                    wanted_label.is_none_or(|w| phone.label.map(phone_label_name) == Some(w));
+                let digits_ok = wanted_digits
+                    .as_deref()
+                    .is_none_or(|d| digits_of(&phone.number).ends_with(d));
+                label_ok && digits_ok
+            });
+            if !filtered.is_empty() {
+                return filtered;
+            }
+            return numbers_of(&exact_people, |_, _| true);
+        }
+        // Spelled row present with no exact match: never auto-dial from the misheard words before it.
+        return Vec::new();
+    }
     let named = numbers_named(contacts.people(), said);
     if !named.is_empty() {
         return named;
@@ -140,6 +188,162 @@ pub fn numbers_called(contacts: &ShownContacts, said: &str) -> Vec<NamedNumber> 
         .filter(|person| other_names_of(person).contains(&said))
         .collect();
     numbers_of(&nicknamed, |_, _| true)
+}
+
+/// Near contacts by sound and spelling (double letters, accents, phonetic spellings, nicknames and notes),
+/// ranked best-first when exact whole-word lookup found nobody. Never used to dial automatically: the agent
+/// sees these near names and either calls again with the exact name (when one fits) or asks the person.
+pub fn near_numbers_called(contacts: &ShownContacts, said: &str) -> Vec<NamedNumber> {
+    if let Some(spelled) =
+        chariox_kernel_base::person_contacts::name_match::extract_spelled_query(said)
+    {
+        let mut wanted_label: Option<&'static str> = None;
+        let mut wanted_digits: Option<String> = None;
+        for word in &spelled.other_words {
+            if let Some(label) = phone_label_from_word(word) {
+                wanted_label = Some(label);
+            } else if (3..=4).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_digit()) {
+                wanted_digits = Some(word.clone());
+            }
+        }
+        let scored: Vec<_> = contacts
+            .people()
+            .iter()
+            .filter(|person| phones(person).any(|phone| !digits_of(&phone.number).is_empty()))
+            .filter_map(|person| {
+                let matched =
+                    chariox_kernel_base::person_contacts::name_match::person_spelled_near(
+                        person, &spelled,
+                    )?;
+                Some((matched, person.details.name.to_lowercase(), person))
+            })
+            .collect();
+        let mut best_people =
+            chariox_kernel_base::person_contacts::name_match::keep_best_tier(scored, 5);
+        if let Some(prefix) =
+            chariox_kernel_base::person_contacts::name_match::spelled_prefix_stem(&spelled)
+        {
+            for person in contacts.people() {
+                if phones(person).any(|phone| !digits_of(&phone.number).is_empty())
+                    && chariox_kernel_base::person_contacts::name_match::person_word_starts_with(
+                        person, &prefix,
+                    )
+                    && !best_people
+                        .iter()
+                        .any(|existing| existing.ids == person.ids)
+                {
+                    best_people.push(person);
+                }
+            }
+        }
+        if !best_people.is_empty() {
+            let mut found = Vec::new();
+            for person in best_people {
+                let filtered = numbers_of(&[person], |_, phone| {
+                    let label_ok =
+                        wanted_label.is_none_or(|w| phone.label.map(phone_label_name) == Some(w));
+                    let digits_ok = wanted_digits
+                        .as_deref()
+                        .is_none_or(|d| digits_of(&phone.number).ends_with(d));
+                    label_ok && digits_ok
+                });
+                if !filtered.is_empty() {
+                    found.extend(filtered);
+                } else {
+                    found.extend(numbers_of(&[person], |_, _| true));
+                }
+            }
+            return found;
+        }
+    }
+    let split_query = |input: &str| -> (Vec<String>, Option<&'static str>, Option<String>) {
+        let mut words_out = Vec::new();
+        let mut label_out = None;
+        let mut digits_out = None;
+        for word in chariox_kernel_base::person_contacts::name_match::folded_words(input) {
+            if word == "ending" {
+                continue;
+            }
+            if let Some(label) = phone_label_from_word(&word) {
+                label_out = Some(label);
+                continue;
+            }
+            if (3..=4).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_digit()) {
+                digits_out = Some(word);
+                continue;
+            }
+            words_out.push(word);
+        }
+        (words_out, label_out, digits_out)
+    };
+    let (name_words, wanted_label, wanted_digits) = split_query(said);
+    let normalized = other_name(said);
+    let (other_words, _, _) = if normalized.is_empty() {
+        (Vec::new(), None, None)
+    } else {
+        split_query(&normalized)
+    };
+    if name_words.is_empty() && other_words.is_empty() {
+        return Vec::new();
+    }
+    let scored: Vec<_> = contacts
+        .people()
+        .iter()
+        .filter(|person| phones(person).any(|phone| !digits_of(&phone.number).is_empty()))
+        .filter_map(|person| {
+            let m_raw = if name_words.is_empty() {
+                None
+            } else {
+                chariox_kernel_base::person_contacts::name_match::person_near_match(
+                    person,
+                    &name_words,
+                )
+            };
+            let m_other = if other_words.is_empty() || other_words == name_words {
+                None
+            } else {
+                chariox_kernel_base::person_contacts::name_match::person_near_match(
+                    person,
+                    &other_words,
+                )
+            };
+            let matched = match (m_raw, m_other) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }?;
+            Some((matched, person.details.name.to_lowercase(), person))
+        })
+        .collect();
+    let best_people = chariox_kernel_base::person_contacts::name_match::keep_best_tier(scored, 5);
+    let mut found = Vec::new();
+    for person in best_people {
+        let filtered = numbers_of(&[person], |_, phone| {
+            let label_ok =
+                wanted_label.is_none_or(|w| phone.label.map(phone_label_name) == Some(w));
+            let digits_ok = wanted_digits
+                .as_deref()
+                .is_none_or(|d| digits_of(&phone.number).ends_with(d));
+            label_ok && digits_ok
+        });
+        if !filtered.is_empty() {
+            found.extend(filtered);
+        } else {
+            found.extend(numbers_of(&[person], |_, _| true));
+        }
+    }
+    found
+}
+
+fn phone_label_from_word(word: &str) -> Option<&'static str> {
+    match word {
+        "mobile" | "cell" | "movil" | "celular" => Some("mobile"),
+        "home" | "casa" => Some("home"),
+        "work" | "office" | "trabajo" | "oficina" => Some("work"),
+        "other" | "otro" => Some("other"),
+        _ => None,
+    }
 }
 
 /// The numbers of `people` that fit, each once however it is written.
@@ -1001,5 +1205,117 @@ mod tests {
         ]);
         let context = CallContext::from_contacts(&contacts, &[], Some("0100 20001"));
         assert_eq!(context.peer_display_name(), Some("Person A / Person B"));
+    }
+
+    #[test]
+    fn row_2463_near_numbers_called_ranks_sound_and_spelling_matches_and_guards_ann_vs_hannah() {
+        let mobile = ContactPhoneLabel::Mobile;
+        let work = ContactPhoneLabel::Work;
+        let contacts = ShownContacts::of_test_contacts(vec![
+            contact(
+                "1",
+                "Tuukka Korhonen",
+                &[("+358 40 100 0001", mobile), ("+358 40 100 0002", work)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "2",
+                "Stefan Weber",
+                &[("+49 170 100 0015", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "3",
+                "Stephan Weber",
+                &[("+49 170 100 0016", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "4",
+                "Álvaro Serrano",
+                &[("+34 600 100 0008", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "5",
+                "Hannah Berg",
+                &[("+49 170 100 0021", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "6",
+                "Joaquín Morales",
+                &[("0600100009", mobile)],
+                None,
+                false,
+                false,
+            ),
+        ]);
+
+        assert!(numbers_called(&contacts, "Tuka").is_empty());
+        assert!(numbers_called(&contacts, "Steffan").is_empty());
+        assert!(numbers_called(&contacts, "Alvaro").is_empty());
+        assert!(numbers_called(&contacts, "Ann").is_empty());
+
+        let tuka = near_numbers_called(&contacts, "Tuka");
+        assert_eq!(tuka.len(), 2);
+        assert_eq!(tuka[0].exact_name(), "Tuukka Korhonen");
+
+        let tuka_work = near_numbers_called(&contacts, "Tuka work");
+        assert_eq!(
+            tuka_work
+                .iter()
+                .map(NamedNumber::told_apart)
+                .collect::<Vec<_>>(),
+            ["Tuukka Korhonen (work, ending 0002)"]
+        );
+
+        let tuka_trabajo = near_numbers_called(&contacts, "Tukka trabajo");
+        assert_eq!(
+            tuka_trabajo
+                .iter()
+                .map(NamedNumber::told_apart)
+                .collect::<Vec<_>>(),
+            ["Tuukka Korhonen (work, ending 0002)"]
+        );
+
+        let exact_trabajo = numbers_called(&contacts, "Tuukka trabajo");
+        assert_eq!(
+            exact_trabajo
+                .iter()
+                .map(NamedNumber::told_apart)
+                .collect::<Vec<_>>(),
+            ["Tuukka Korhonen (work, ending 0002)"]
+        );
+
+        let steffan = near_numbers_called(&contacts, "Steffan");
+        assert_eq!(
+            steffan
+                .iter()
+                .map(NamedNumber::exact_name)
+                .collect::<Vec<_>>(),
+            ["Stefan Weber", "Stephan Weber"]
+        );
+
+        assert_eq!(
+            near_numbers_called(&contacts, "Alvaro")[0].exact_name(),
+            "Álvaro Serrano"
+        );
+        assert_eq!(
+            near_numbers_called(&contacts, "Hoakin")[0].exact_name(),
+            "Joaquín Morales"
+        );
+
+        assert!(near_numbers_called(&contacts, "Ann").is_empty());
     }
 }

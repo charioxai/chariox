@@ -8,6 +8,7 @@ mod bridge;
 mod details;
 pub mod import;
 mod joined;
+pub mod name_match;
 mod record;
 mod shown;
 pub mod vcard;

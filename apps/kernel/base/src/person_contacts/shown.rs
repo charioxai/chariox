@@ -150,44 +150,172 @@ impl ShownContacts {
     }
 
     /// The people a search finds, by name; everyone for an empty one.
+    /// Spelled letter rows (`"R I I K K A"`, `"R double I double K A"`) come first when present;
+    /// otherwise exact / word-prefix matches come first, falling back to sound and spelling
+    /// similarity (double letters, accents, phonetic spellings) ranked best-first.
     pub fn matching<'a>(&'a self, query: &str) -> Vec<&'a Person> {
         let text = query.trim().to_lowercase();
         let is_number = text.chars().any(|character| character.is_ascii_digit())
             && text
                 .chars()
                 .all(|character| character.is_ascii_digit() || " -()./+".contains(character));
+        if !text.is_empty() && !is_number {
+            if let Some(spelled) = super::name_match::extract_spelled_query(query) {
+                if !spelled.unfinished {
+                    let spelled_exact: Vec<&'a Person> = self
+                        .people
+                        .iter()
+                        .filter(|person| super::name_match::person_spelled_exact(person, &spelled))
+                        .collect();
+                    if !spelled_exact.is_empty() {
+                        return spelled_exact;
+                    }
+                }
+                let scored: Vec<_> = self
+                    .people
+                    .iter()
+                    .filter_map(|person| {
+                        let matched = super::name_match::person_spelled_near(person, &spelled)?;
+                        Some((matched, person.details.name.to_lowercase(), person))
+                    })
+                    .collect();
+                let mut spelled_near = super::name_match::keep_best_tier(scored, 10);
+                if let Some(prefix) = super::name_match::spelled_prefix_stem(&spelled) {
+                    for person in &self.people {
+                        if super::name_match::person_word_starts_with(person, &prefix)
+                            && !spelled_near
+                                .iter()
+                                .any(|existing| existing.ids == person.ids)
+                        {
+                            spelled_near.push(person);
+                        }
+                    }
+                }
+                if !spelled_near.is_empty() {
+                    return spelled_near;
+                }
+            }
+        }
         let digits = digits(&text);
         let other = other_name(&text);
-        self.people
+        let query_words: Vec<String> = text
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let holds_whole_words = |value: &str| {
+            let v_words: Vec<String> = value
+                .to_lowercase()
+                .split(|ch: char| !ch.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .map(str::to_owned)
+                .collect();
+            !query_words.is_empty()
+                && query_words
+                    .iter()
+                    .all(|qw| v_words.iter().any(|vw| vw == qw))
+        };
+        let mut whole_exact: Vec<&'a Person> = Vec::new();
+        let mut prefix_only: Vec<&'a Person> = Vec::new();
+        for person in &self.people {
+            let details = &person.details;
+            let holds_prefix = |value: &str| super::name_match::matches_word_prefixes(value, &text);
+            let holds_substr = |value: &str| value.to_lowercase().contains(&text);
+            let is_whole = text.is_empty()
+                || holds_whole_words(&details.name)
+                || details
+                    .organization
+                    .as_deref()
+                    .is_some_and(holds_whole_words)
+                || (!other.is_empty()
+                    && details
+                        .note
+                        .as_deref()
+                        .is_some_and(|note| other_names_in(note).any(|name| name == other)))
+                || details.items.iter().any(|item| match item {
+                    Item::Phone(phone) => {
+                        is_number
+                            && (same_phone_number(&phone.number, &text)
+                                || self::digits(&phone.number).contains(&digits))
+                    }
+                    Item::Email(email) => holds_substr(&email.address),
+                    Item::Alias(alias) => {
+                        holds_whole_words(alias)
+                            || (!other.is_empty()
+                                && other_names_in(alias).any(|name| name == other))
+                    }
+                    Item::Handle(handle) => holds_substr(&handle.value),
+                    Item::CardLine(_) | Item::NotSameAs(_) | Item::JoinedId(_) => false,
+                });
+            if is_whole {
+                whole_exact.push(person);
+                continue;
+            }
+            let is_prefix = holds_prefix(&details.name)
+                || details.organization.as_deref().is_some_and(holds_prefix)
+                || details
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, Item::Alias(alias) if holds_prefix(alias)));
+            if is_prefix {
+                prefix_only.push(person);
+            }
+        }
+        if !whole_exact.is_empty() || text.is_empty() || is_number {
+            return whole_exact;
+        }
+        let near = self.near_matching(&text);
+        if prefix_only.is_empty() {
+            return near;
+        }
+        if near.is_empty() {
+            return prefix_only;
+        }
+        let mut combined = near;
+        for person in prefix_only {
+            if !combined.iter().any(|existing| existing.ids == person.ids) {
+                combined.push(person);
+            }
+        }
+        combined
+    }
+
+    /// Sound and spelling fallback when an exact search finds nobody, ranked best-first.
+    pub fn near_matching<'a>(&'a self, query: &str) -> Vec<&'a Person> {
+        let raw_words = super::name_match::folded_words(query);
+        let other = other_name(query);
+        let other_words = if other.is_empty() {
+            Vec::new()
+        } else {
+            super::name_match::folded_words(&other)
+        };
+        if raw_words.is_empty() && other_words.is_empty() {
+            return Vec::new();
+        }
+        let scored: Vec<_> = self
+            .people
             .iter()
-            .filter(|person| {
-                let details = &person.details;
-                let holds = |value: &str| value.to_lowercase().contains(&text);
-                text.is_empty()
-                    || holds(&details.name)
-                    || details.organization.as_deref().is_some_and(holds)
-                    || (!other.is_empty()
-                        && details
-                            .note
-                            .as_deref()
-                            .is_some_and(|note| other_names_in(note).any(|name| name == other)))
-                    || details.items.iter().any(|item| match item {
-                        Item::Phone(phone) => {
-                            is_number
-                                && (same_phone_number(&phone.number, &text)
-                                    || self::digits(&phone.number).contains(&digits))
-                        }
-                        Item::Email(email) => holds(&email.address),
-                        Item::Alias(alias) => {
-                            holds(alias)
-                                || (!other.is_empty()
-                                    && other_names_in(alias).any(|name| name == other))
-                        }
-                        Item::Handle(handle) => holds(&handle.value),
-                        Item::CardLine(_) | Item::NotSameAs(_) | Item::JoinedId(_) => false,
-                    })
+            .filter_map(|person| {
+                let m_raw = if raw_words.is_empty() {
+                    None
+                } else {
+                    super::name_match::person_near_match(person, &raw_words)
+                };
+                let m_other = if other_words.is_empty() || other_words == raw_words {
+                    None
+                } else {
+                    super::name_match::person_near_match(person, &other_words)
+                };
+                let matched = match (m_raw, m_other) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }?;
+                Some((matched, person.details.name.to_lowercase(), person))
             })
-            .collect()
+            .collect();
+        super::name_match::keep_best_tier(scored, 10)
     }
 }
 
