@@ -25,7 +25,7 @@ import { startRoomSession, type RoomListing, type RoomSession, type RoomViewSnap
 import type { Collaboration, KernelDirectory, PendingKernelRemoval } from "../control-plane/control-plane.js"
 import { readCompletePublicSnapshot, type InventorySessionSource, type ProjectSource, type PublicSnapshot } from "../inventory/public-snapshot.js"
 import { applyConfirmedChange, applyRowsChanged, readRowsChanged, type RowsChange } from "../inventory/rows-delta.js"
-import { announcesMissedEvents, KernelRefusal, refusedByKernel, type KernelRequest, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus, type KernelSendOptions } from "../platform/kernel-link.js"
+import { announcesMissedEvents, announcesUnlock, KernelRefusal, refusedByKernel, type KernelRequest, type KernelEventRecord, type KernelId, type KernelLink, type KernelLinkStatus, type KernelSendOptions } from "../platform/kernel-link.js"
 import { pageVisibility, shareKernelLinks, type LinkLiveness, type LinkVisibility } from "../platform/shared-kernel-links.js"
 import { kernelLinkRetryDelaysMs, withRetryJitter } from "@chariox/kernel-transport/retry-delays"
 import { acknowledgeAgentOutputSeenRequest } from "@chariox/kernel-transport/agent-output"
@@ -223,6 +223,8 @@ interface KernelConnection {
   snapshot: PublicSnapshot | null
   /** Last known snapshot retained across missed-event gaps so provisional row deltas can still render while reconciliation catches up. */
   staleSnapshot: PublicSnapshot | null
+  /** Last numeric `client_catalog_changed` revision observed on this link so unchanged re-subscribe announcements stay quiet. */
+  lastCatalogRevision: number | null
   /** Row deltas that arrived while a full Room-list read was in flight, replayed onto its answer so a delayed read never reverts newer rows. */
   pendingRowChanges: RowsChange[]
   /** True when a resume or missed-events gap arrived while the current full read was in flight, invalidating its answer if a displayable snapshot already exists. */
@@ -841,8 +843,19 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       }
       return
     }
-    if (event.event === "client_catalog_changed" || event.event === "room_list_changed") { connection.inventory.revalidate("changed"); return }
+    if (event.event === "client_catalog_changed") {
+      const rawRevision = (event as { readonly revision?: unknown }).revision
+      const revision = typeof rawRevision === "number" ? rawRevision : null
+      if (revision !== null) {
+        if (connection.lastCatalogRevision !== null && revision <= connection.lastCatalogRevision) return
+        connection.lastCatalogRevision = revision
+      }
+      connection.inventory.revalidate("changed")
+      return
+    }
+    if (event.event === "room_list_changed") { connection.inventory.revalidate("changed"); return }
     if (announcesMissedEvents(event)) {
+      if (!announcesUnlock(event)) connection.lastCatalogRevision = null
       for (const listener of [...missedEventListeners.get(kernelId) ?? []]) listener(event)
       connection.staleSnapshot = connection.staleSnapshot ?? connection.snapshot
       connection.snapshot = null
@@ -925,7 +938,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     })
     const initialSnapshot = cached && inventory.state().phase === "fresh" ? cached.snapshot : null
     const provisionalBase = initialSnapshot ?? cached?.snapshot ?? displayedSnapshots.get(kernelId) ?? null
-    connection = { link, stop: () => {}, watching: false, watchPending: false, watchFailures: 0, watchProblem: null, cancelWatchRetry: null, inventory, snapshot: initialSnapshot, staleSnapshot: provisionalBase, pendingRowChanges: [], readInvalidated: false, launch: reader, machines: machinesReader, readSentAt: null }
+    connection = { link, stop: () => {}, watching: false, watchPending: false, watchFailures: 0, watchProblem: null, cancelWatchRetry: null, inventory, snapshot: initialSnapshot, staleSnapshot: provisionalBase, lastCatalogRevision: null, pendingRowChanges: [], readInvalidated: false, launch: reader, machines: machinesReader, readSentAt: null }
     const stopStatus = link.onStatus(() => onLinkStatus(kernelId, connection))
     const stopEvents = link.onEvent(event => {
       if (event.event === "room_list_rows_changed" && !connection.inventory.reading() && restatesLists(kernelId, event as RowsChanged)) return

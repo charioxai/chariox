@@ -908,32 +908,35 @@ test("browser kernel heartbeat timeout does not re-close an already closed event
   assert.equal(reconnectCloseCalls, 0)
 })
 
-test("browser kernel resumes its lane when the kernel ends one subscription of it", () => {
+test("browser kernel resumes only the ended subscription without closing the open lane socket", () => {
   const client = new BrowserKernelClient(bootstrap())
   const closedLanes: string[] = []
-  const reconnectClosures: Array<{ lane: string; message: string; recoverable: boolean; subscriptionEnded?: boolean }> = []
+  const endedCalls: Array<{ lane: string; subscription: { sessionId: string; attachmentId: string; scope: string }; message: string; recoverable: boolean }> = []
   const internals = client as unknown as {
-    heartbeatWatchdog: { stopLane(lane: "event" | "inventory_event"): void }
     reconnectController: {
       canRecoverLane(lane: "event" | "inventory_event"): boolean
-      handleEventSocketClosed(input: { lane: string; message: string; recoverable: boolean }, options?: { subscriptionEnded?: boolean }): void
+      handleSubscriptionEnded(input: { lane: string; subscription: { sessionId: string; attachmentId: string; scope: string }; message: string; recoverable: boolean }): void
     }
     socketLifecycle: { isOpen(lane: "event" | "inventory_event"): boolean; close(lane: "event" | "inventory_event"): Promise<void> }
   }
-  internals.heartbeatWatchdog = { stopLane: () => undefined }
   internals.reconnectController = {
     canRecoverLane: () => true,
-    handleEventSocketClosed: (input, options) => reconnectClosures.push({ ...input, ...options }),
+    handleSubscriptionEnded: (input) => endedCalls.push(input),
   }
   internals.socketLifecycle = { isOpen: () => true, close: async (lane) => { closedLanes.push(lane) } }
 
   ;(client as unknown as {
-    handleSubscriptionEnded(lane: "event", subscription: { sessionId: string; attachmentId: string; scope: string }): void
-  }).handleSubscriptionEnded("event", { sessionId: "session-1", attachmentId: "attachment-1", scope: "session" })
+    handleSubscriptionEnded(lane: "inventory_event", subscription: { sessionId: string; attachmentId: string; scope: string }): void
+  }).handleSubscriptionEnded("inventory_event", { sessionId: "__room_list__", attachmentId: "__room_list__", scope: "room_list" })
 
-  assert.deepEqual(closedLanes, ["event"])
-  assert.deepEqual(reconnectClosures.map(({ lane, message, recoverable, subscriptionEnded }) => ({ lane, message, recoverable, subscriptionEnded })), [
-    { lane: "event", message: "kernel subscription ended", recoverable: true, subscriptionEnded: true },
+  assert.deepEqual(closedLanes, [], "ending one subscription on an open lane must not close the socket or disturb sibling subscriptions")
+  assert.deepEqual(endedCalls.map(({ lane, subscription, message, recoverable }) => ({ lane, subscription, message, recoverable })), [
+    {
+      lane: "inventory_event",
+      subscription: { sessionId: "__room_list__", attachmentId: "__room_list__", scope: "room_list" },
+      message: "kernel subscription ended",
+      recoverable: true,
+    },
   ])
 })
 

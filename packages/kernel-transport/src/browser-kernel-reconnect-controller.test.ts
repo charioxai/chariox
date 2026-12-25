@@ -1293,3 +1293,85 @@ test("row 1622: permanently dropped kernel_resources subscription emits transpor
     message: "storage full while resuming subscription (code=storage_full retryable=false)",
   }])
 })
+
+test("row 2335: ending room_list on device lock keeps kernel_resources live and marks unlock resume as device_unlocked", async () => {
+  let locked = false
+  const harness = reconnectHarness({
+    random: () => 0,
+    sendRelaySubscribe: async (subscription, resumeFromEventId) => {
+      if (locked && subscription.scope !== "kernel_resources") {
+        throw new BrowserKernelRequestError({
+          message: "This device is locked. Enter your PIN to unlock.",
+          code: "device_locked",
+          retryable: false,
+        })
+      }
+      harness.directory.bindRelay(subscription, fakeRelayKeypair(), "sender")
+      harness.sentSubscriptions.push({ subscription, resumeFromEventId })
+    },
+  })
+  const roomList = inventorySubscription()
+  const resources = sessionSubscription({
+    key: "kernel_resources",
+    sessionId: "__kernel_resources__",
+    attachmentId: "__kernel_resources__",
+    scope: "kernel_resources",
+    relaySubscriptionId: "sub-kr-live",
+  })
+  harness.directory.set(roomList)
+  harness.directory.set(resources)
+  const liveKeypair = fakeRelayKeypair()
+  harness.directory.bindRelay(roomList, fakeRelayKeypair(), "sender")
+  harness.directory.bindRelay(resources, liveKeypair, "sender")
+
+  locked = true
+  ;(harness.controller as unknown as {
+    handleSubscriptionEnded(input: {
+      lane: "inventory_event"
+      subscription: KernelSubscriptionState
+      message: string
+      recoverable: boolean
+      diagnostic: { code: number; reason: string; wasClean: boolean }
+    }): void
+  }).handleSubscriptionEnded({
+    lane: "inventory_event",
+    subscription: roomList,
+    message: "kernel subscription ended",
+    recoverable: true,
+    diagnostic: { code: 4000, reason: "kernel subscription ended", wasClean: false },
+  })
+
+  assert.equal(resources.relayKeypair, liveKeypair, "kernel_resources stays bound while room_list ends")
+  assert.equal(roomList.relayKeypair, null, "only the ended subscription clears its binding")
+  assert.deepEqual(
+    harness.events.map(entry => ({ event: entry.event.event, session: "session_id" in entry.event ? entry.event.session_id : null })),
+    [{ event: "transport_closed", session: "__room_list__" }],
+    "sibling kernel_resources must not receive transport_closed",
+  )
+
+  harness.timer.scheduled.shift()!.callback()
+  await harness.controller.resumeKernelSubscriptions()
+  assert.equal(
+    harness.sentSubscriptions.some(entry => entry.subscription.scope === "kernel_resources"),
+    false,
+    "kernel_resources must not be re-subscribed while locked",
+  )
+  assert.equal(
+    harness.events.some(entry => entry.event.event === "transport_resumed"),
+    false,
+    "no transport_resumed may fire while locked",
+  )
+
+  locked = false
+  harness.controller.linkRestored()
+  harness.timer.scheduled.shift()!.callback()
+  await harness.controller.resumeKernelSubscriptions()
+  assert.ok(roomList.relayKeypair !== null, "room_list rebinds on unlock")
+  const resumed = harness.events.filter(entry => entry.event.event === "transport_resumed")
+  assert.deepEqual(resumed.map(entry => entry.event), [{
+    event: "transport_resumed",
+    session_id: "__room_list__",
+    resumed_from_event_id: null,
+    source: "device_unlocked",
+  }])
+})
