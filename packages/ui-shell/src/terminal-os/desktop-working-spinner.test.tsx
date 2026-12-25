@@ -7,6 +7,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { AgentRow, AssistantsMenuSection } from "./agents-panel/agents-panel-parts.js"
 import { paneStripStyles } from "./pane-strip-styles.js"
+import { phoneShellStyles } from "./phone-shell-styles.js"
 import { prototypeStyles } from "./prototype-styles.js"
 import { RoomAgentRows } from "./room-agent-rows.js"
 
@@ -33,8 +34,18 @@ test("row 1823: collapsed Room sidebar and rows without a menu keep desktop work
   )
   assert.match(
     prototypeStyles,
-    /\.room-card-state\.working\s*\{[^}]*display:\s*inline-block;[^}]*animation:\s*room-card-spin\s+calc\(var\(--ms\) \* 720\)\s+linear\s+infinite;/,
-    "desktop .room-card-state.working must be inline-block so CSS transform rotation always animates",
+    /\.room-card-state\.working\s*\{[^}]*display:\s*inline-block;[^}]*will-change:\s*transform;[^}]*animation:\s*room-card-spin\s+calc\(var\(--ms\) \* 720\)\s+linear\s+infinite;/,
+    "desktop .room-card-state.working must be inline-block and compositor-promoted so CSS transform rotation always animates",
+  )
+  assert.match(
+    prototypeStyles,
+    /\.room-agent-summary-item\.zero\s+\.room-card-state\.working\s*\{[^}]*animation:\s*none;\s*will-change:\s*auto;/,
+    "desktop zero working counter disables animation and drops compositor layer",
+  )
+  assert.match(
+    phoneShellStyles,
+    /\.terminal-os \.room-agent-summary-item\.zero \.room-card-state\.working,\s*\.terminal-os \.phone-switcher-totals \.zero \.room-card-state\.working\s*\{[^}]*animation:\s*none;\s*will-change:\s*auto;/,
+    "phone zero working counter in both dock and switcher disables animation and drops compositor layer",
   )
 
   const host = document.createElement("div")
