@@ -1161,6 +1161,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
       onTouchCancel={onCoverTouchCancel}
     >
       <OnGlass surface="lock" />
+      {blanked ? null : <OnGlass surface="lit" />}
       {talk?.state === "listening" && !blanked && (stage !== "cover" || shellOnlyLock) ? (
         <div className="device-lock-talk-strip" role="status" data-lock-talk-strip>
           <ListensMark />
