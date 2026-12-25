@@ -23,15 +23,15 @@ let refuses = false, held = null, root = null
 export const refuse = () => { refuses = true }
 export const hold = () => { let free; held = new Promise(done => { free = done }); return () => { free(); held = null } }
 const navigator = { watchKernelResource: () => () => {}, requestKernel: async (kernel, request) => { sent.push([kernel, request]); await held; if (refuses) throw new Error("away") } }
-export function show(cardCount, sound) {
+export function show(cardCount, sound, extra = {}) {
   const cards = Array.from({ length: cardCount }, (_, index) => ({ card_id: "card-" + index, kind: "message", title: "Messages", created_at_ms: 1_700_000_000_000 }))
-  const initialState = { pin_configured: true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: true, cards, ...(sound ? { sound } : {}) }
+  const initialState = { pin_configured: true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: Boolean(extra.screenBlanked), failed_attempts: 0, enforced_for_client: true, cards, ...(sound ? { sound } : {}) }
   root ??= createRoot(document.querySelector(".shell"))
-  root.render(createElement(DataProvider, { store }, createElement(DeviceLockScreen, { navigator, kernelId: "phone", machineName: "Phone", initialState, idleBlankMs: 600_000 })))
+  root.render(createElement(DataProvider, { store }, createElement(DeviceLockScreen, { navigator, kernelId: "phone", machineName: "Phone", initialState, callActive: Boolean(extra.callActive), idleBlankMs: extra.idleBlankMs ?? 600_000 })))
 }
 `
 
-async function openLockScreen(t, cardCount, sound) {
+async function openLockScreen(t, cardCount, sound, extra = {}) {
   if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) { t.skip("No local browser installed"); return null }
   assert.ok(executablePath)
   const browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] })
@@ -41,13 +41,14 @@ async function openLockScreen(t, cardCount, sound) {
   await page.goto(origin)
   const bundle = await build({ stdin: { contents: lockScreen, resolveDir: join(import.meta.dirname, "../../packages/ui-shell") }, bundle: true, write: false, format: "iife", globalName: "lock", platform: "browser", target: "es2022", define: { "import.meta.url": JSON.stringify(origin + "/client.js"), "process.env.NODE_ENV": '"production"' } })
   await page.addScriptTag({ content: bundle.outputFiles[0].text })
-  await page.evaluate(([count, sound]) => globalThis.lock.show(count, sound), [cardCount, sound])
-  await page.locator("[data-lock-cover]").waitFor()
+  await page.evaluate(([count, sound, extra]) => globalThis.lock.show(count, sound, extra), [cardCount, sound, extra])
+  await page.locator(extra.screenBlanked ? "[data-device-lock-screen]" : "[data-lock-cover]").waitFor()
   const input = await page.context().newCDPSession(page)
   const touch = (type, x, y) => input.send("Input.dispatchTouchEvent", { type, touchPoints: type === "touchEnd" ? [] : [{ x, y }] })
   return {
     page,
     stage: () => page.locator("[data-device-lock-screen]").getAttribute("data-lock-stage"),
+    blanked: () => page.locator("[data-device-lock-screen]").getAttribute("data-screen-blanked"),
     scrolled: () => page.locator("[data-lock-notifications]").evaluate(list => list.scrollTop),
     /** One finger from the middle of the element, moved by the given distance. */
     async swipe(target, dx, dy) {
@@ -55,6 +56,16 @@ async function openLockScreen(t, cardCount, sound) {
       const x = box.x + box.width / 2, y = box.y + box.height / 2
       await touch("touchStart", x, y)
       for (let step = 1; step <= 10; step++) { await touch("touchMove", x + dx * step / 10, y + dy * step / 10); await page.waitForTimeout(16) }
+      await touch("touchEnd")
+      await page.waitForTimeout(150)
+    },
+    /** One finger that drifts sideways first (triggering browser pan-x) and then swipes straight up. */
+    async curvedSwipe(target, firstDx, firstDy, thenDy) {
+      const box = await target.boundingBox()
+      const x = box.x + box.width / 2, y = box.y + box.height / 2
+      await touch("touchStart", x, y)
+      for (let step = 1; step <= 5; step++) { await touch("touchMove", x + firstDx * step / 5, y + firstDy * step / 5); await page.waitForTimeout(16) }
+      for (let step = 1; step <= 10; step++) { await touch("touchMove", x + firstDx, y + firstDy + thenDy * step / 10); await page.waitForTimeout(16) }
       await touch("touchEnd")
       await page.waitForTimeout(150)
     },
@@ -177,4 +188,81 @@ export { phoneShellStyles } from "@chariox/ui-shell/terminal-os/phone-shell-styl
     assert.ok(alone.equals(await bar()), `nothing of the ${stage} page lies over the status bar`)
     assert.equal(await lock.evaluate(element => element.getBoundingClientRect().bottom), 800, `the ${stage} page ends with the screen`)
   }
+})
+
+test("row 2380: all seven real-phone upward swipe shapes open, including those starting sideways", async t => {
+  const sound = { title: "One", line: "The Tones", playing: true }
+  const shapes = [
+    ["straight up", async (lock, target) => lock.swipe(target, 0, -240)],
+    ["slight arc (40 px out and back)", async (lock, target) => {
+      const box = await target.boundingBox()
+      const x0 = box.x + box.width / 2, y0 = box.y + box.height / 2
+      const input = await lock.page.context().newCDPSession(lock.page)
+      await input.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: x0, y: y0 }] })
+      for (let step = 1; step <= 12; step++) {
+        const frac = step / 12
+        await input.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x0 + 40 * Math.sin(Math.PI * frac), y: y0 - 240 * frac }] })
+        await lock.page.waitForTimeout(16)
+      }
+      await input.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] })
+      await lock.page.waitForTimeout(150)
+    }],
+    ["6 px across, then up", async (lock, target) => lock.curvedSwipe(target, 6, 0, -240)],
+    ["12 px across, then up", async (lock, target) => lock.curvedSwipe(target, 12, 0, -240)],
+    ["slanted 30 deg off straight up", async (lock, target) => lock.swipe(target, 138, -240)],
+    ["slanted 50 deg off at first, then up", async (lock, target) => lock.curvedSwipe(target, 36, -30, -240)],
+    ["30 px across, then up", async (lock, target) => lock.curvedSwipe(target, 30, 0, -240)],
+  ]
+  for (const [label, run] of shapes) {
+    const lock = await openLockScreen(t, 1, sound)
+    if (!lock) return
+    await run(lock, lock.page.locator('[data-action="lock-swipe-unlock"]'))
+    assert.equal(await lock.stage(), "pin", `${label} must open the lock screen`)
+  }
+  for (const [selector, firstDx] of [
+    ['[data-action="lock-swipe-unlock"]', -35],
+    ["[data-lock-cover]", 25],
+    ["[data-lock-sound]", 20],
+  ]) {
+    const lock = await openLockScreen(t, 1, sound)
+    if (!lock) return
+    await lock.curvedSwipe(lock.page.locator(selector), firstDx, -10, -240)
+    assert.equal(await lock.stage(), "pin", `${selector} with initial dx=${firstDx} must still open`)
+  }
+})
+
+test("row 2380: sideways swipes, taps, short moves, active calls, and wake-from-blank do not open the lock screen", async t => {
+  const sound = { title: "One", line: "The Tones", playing: true }
+  const lock = await openLockScreen(t, 1, sound)
+  if (!lock) return
+  const { page } = lock
+  for (const selector of ["[data-lock-cover]", '[data-action="lock-open-notification"]', "[data-lock-sound]"]) {
+    const target = page.locator(selector)
+    await lock.swipe(target, -160, 0)
+    assert.equal(await lock.stage(), "cover", `horizontal swipe on ${selector}`)
+    await lock.swipe(target, 160, -60)
+    assert.equal(await lock.stage(), "cover", `mostly-sideways diagonal swipe on ${selector}`)
+  }
+  await page.locator("[data-lock-clock]").tap()
+  assert.equal(await lock.stage(), "cover", "tap on clock does not open")
+  await lock.swipe(page.locator("[data-lock-cover]"), 0, -30)
+  assert.equal(await lock.stage(), "cover", "short upward move does not open")
+  await lock.swipe(page.locator("[data-lock-cover]"), 0, 150)
+  assert.equal(await lock.stage(), "cover", "downward swipe does not open")
+
+  const duringCall = await openLockScreen(t, 1, sound, { callActive: true })
+  if (!duringCall) return
+  await duringCall.swipe(duringCall.page.locator("[data-lock-cover]"), 0, -240)
+  assert.equal(await duringCall.stage(), "cover", "straight upward swipe during call does not open")
+  await duringCall.curvedSwipe(duringCall.page.locator('[data-action="lock-swipe-unlock"]'), 20, -10, -240)
+  assert.equal(await duringCall.stage(), "cover", "curved upward swipe during call does not open")
+
+  const blanked = await openLockScreen(t, 0, undefined, { screenBlanked: true })
+  if (!blanked) return
+  assert.equal(await blanked.blanked(), "true")
+  await blanked.swipe(blanked.page.locator("[data-device-lock-screen]"), 0, -240)
+  assert.equal(await blanked.blanked(), null, "first swipe wakes blanked lock screen")
+  assert.equal(await blanked.stage(), "cover", "wake swipe does not unlock")
+  await blanked.curvedSwipe(blanked.page.locator('[data-action="lock-swipe-unlock"]'), 20, -10, -240)
+  assert.equal(await blanked.stage(), "pin", "second swipe after wake opens even when starting sideways")
 })
