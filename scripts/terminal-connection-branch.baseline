@@ -1,7 +1,6 @@
 # Windows that read the connection to a machine themselves (connection-branch in lint-terminal-boundaries.mjs), as "<file> <name> <how many>".
 # The list only shrinks: a window that waits for its data instead lowers its number or loses its line here.
 packages/ui-shell/src/terminal-os/environment-window.tsx .connectivity 5
-packages/ui-shell/src/terminal-os/index.tsx .connectivity 4
 packages/ui-shell/src/terminal-os/kernel-setup.ts link.status() 1
 packages/ui-shell/src/terminal-os/machines/machine-tree.tsx .connectivity 7
 packages/ui-shell/src/terminal-os/machines/process-tree.ts .connectivity 7
