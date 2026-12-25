@@ -866,6 +866,7 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
         rooms.update(state => applyStars(applyRooms(state, kernelId, provisional), kernelId))
         if (connection.watchProblem) rooms.update(state => markRoomListFailed(state, kernelId, connection.watchProblem!))
         agents.update(state => applyAgents(state, kernelId, provisional))
+        assistants.update(state => applyAssistants(state, kernelId, provisional))
       }
       connection.inventory.revalidate("changed")
       return
