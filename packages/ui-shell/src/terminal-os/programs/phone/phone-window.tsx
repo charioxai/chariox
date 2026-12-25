@@ -24,7 +24,7 @@ import {
   matchContactForNumber,
   missedCallsCount,
 } from "@chariox/terminal-domain/phone"
-import { readDefaultInputMuted, unmuteDefaultInput } from "@chariox/terminal-domain/device"
+import { readKernelDefaultInputMuted, unmuteKernelDefaultInput } from "../../data/device-input-mute.js"
 import { useAction, useKeyedAction } from "../../data/use-action.js"
 import { useRecentCallDetail } from "../../data/use-call-transcript.js"
 import { useContactsData } from "../../data/use-contacts-client.js"
@@ -262,7 +262,7 @@ export const PhoneWindow = memo(function PhoneWindow({
       return
     }
     let cancelled = false
-    void readDefaultInputMuted((id, req) => navigator.requestKernel!(id, req), activeKernelId)
+    void readKernelDefaultInputMuted(navigator, activeKernelId)
       .then(muted => { if (!cancelled) setSourceMicMuted(muted) })
     return () => { cancelled = true }
   }, [personCallOpen, activeKernelId, activeCallId, activeCall?.state, activeCall?.muted, syncCount, navigator])
@@ -272,7 +272,7 @@ export const PhoneWindow = memo(function PhoneWindow({
     setUnmutingMic(true)
     setActionError(null)
     try {
-      const ok = await unmuteDefaultInput((id, req) => navigator.requestKernel!(id, req), activeKernelId)
+      const ok = await unmuteKernelDefaultInput(navigator, activeKernelId)
       if (ok) setSourceMicMuted(false)
       else showActionError("Could not unmute microphone. Check Sound settings and try again.")
     } catch {

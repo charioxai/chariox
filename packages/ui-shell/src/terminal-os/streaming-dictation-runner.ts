@@ -23,7 +23,7 @@ import {
   pcm16RmsDbfs,
   type StreamingDictationSession,
 } from "@chariox/terminal-domain/dictation/streaming-dictation"
-import { readDefaultInputMuted, unmuteDefaultInput } from "@chariox/terminal-domain/device"
+import { readKernelDefaultInputMuted, unmuteKernelDefaultInput } from "./data/device-input-mute.js"
 
 import { compactScreen } from "./use-compact.js"
 import type { BargeInHandoff, StreamingDictationOptions } from "./use-dictation.js"
@@ -72,8 +72,7 @@ export async function unmuteMicrophone(
   navigator: StreamingDictationOptions["navigator"],
   kernelId: NonNullable<StreamingDictationOptions["kernelId"]>,
 ): Promise<boolean> {
-  if (!navigator.requestKernel) return false
-  return unmuteDefaultInput((id, req) => navigator.requestKernel!(id, req), kernelId)
+  return unmuteKernelDefaultInput(navigator, kernelId)
 }
 
 export function createDictationCapture(params: {
@@ -274,8 +273,8 @@ export function createStreamingDictationCapture(params: {
         if (!kernelId) throw new DictationRecorderError("noKernel")
         if (!recorder?.beginLive) throw new DictationRecorderError("stopped")
         const startedAt = Date.now()
-        const micMutedCheck = captureKernelId && options.navigator.requestKernel
-          ? readDefaultInputMuted((id, req) => options.navigator.requestKernel!(id, req), captureKernelId)
+        const micMutedCheck = captureKernelId
+          ? readKernelDefaultInputMuted(options.navigator, captureKernelId)
           : Promise.resolve(false)
         const statusPromise = options.navigator.dictation.status(kernelId)
         // Row 2449: start microphone capture immediately on tap in parallel with kernel status and
@@ -438,7 +437,7 @@ export function createStreamingDictationCapture(params: {
         if (!live) return
         const hitLimit = reachedLimit || streamSession.limitReached
         if (!words) {
-          if (captureKernelId && options.navigator.requestKernel && await readDefaultInputMuted((id, req) => options.navigator.requestKernel!(id, req), captureKernelId)) {
+          if (captureKernelId && await readKernelDefaultInputMuted(options.navigator, captureKernelId)) {
             throw new DictationRecorderError("micMuted")
           }
           if (hitLimit) {
