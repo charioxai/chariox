@@ -6,9 +6,9 @@
 import { TextField } from "../design-system/TextField.js"
 import { ActionButton } from "../design-system/ActionButton.js"
 import { memo, useEffect, useRef, useState, type FormEvent } from "react"
-import { kernelTalksWhileLocked, type ClientStorage, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { kernelSupportsHeyPhoneWhileLocked, kernelTalksWhileLocked, type ClientStorage, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { kioskWindow } from "./kiosk-links.js"
-import { talkWhileLockedRisk, talkWhileLockedUse } from "./talk-while-locked.js"
+import { heyPhoneWhileLockedUse, talkWhileLockedUse } from "./talk-while-locked.js"
 import { ChoiceRow } from "./choice-row.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
@@ -169,6 +169,12 @@ export const LockSettingsPage = memo(function LockSettingsPage({
     if (!result.ok && result.refusal) setStatusNote(result.refusal.message)
   }
 
+  const handleHeyPhoneChange = async (value: string) => {
+    setStatusNote(null)
+    const result = await lock.setHeyPhoneWhileLocked(value === "on")
+    if (!result.ok && result.refusal) setStatusNote(result.refusal.message)
+  }
+
   const handleAutoLockChange = async (value: string) => {
     setStatusNote(null)
     const seconds = value === "off" ? null : Number(value)
@@ -268,8 +274,26 @@ export const LockSettingsPage = memo(function LockSettingsPage({
           change={value => { void handleTalkChange(value) }}
         />
         <p className="settings-note" data-lock-talk-note>
-          {talkWhileLockedUse} {talkWhileLockedRisk}
+          {talkWhileLockedUse}
         </p>
+      </> : null}
+
+      {kernelSupportsHeyPhoneWhileLocked(host.kernel) && (state?.hey_phone_while_locked !== undefined || onPhoneScreen) ? <>
+        <ChoiceRow
+          label='"Hey phone" while locked'
+          value={state?.hey_phone_while_locked ? "on" : "off"}
+          options={talkOptions}
+          disabled={lock.busy || lock.loading}
+          change={value => { void handleHeyPhoneChange(value) }}
+        />
+        <p className="settings-note" data-lock-hey-phone-note>
+          {heyPhoneWhileLockedUse}
+        </p>
+        {state?.hey_phone_status ? (
+          <p className="settings-note" role="status" data-lock-hey-phone-status>
+            {state.hey_phone_status}
+          </p>
+        ) : null}
       </> : null}
 
       <div className="device-lock-settings-row">

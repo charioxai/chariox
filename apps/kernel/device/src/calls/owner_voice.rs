@@ -43,6 +43,15 @@ const MICROPHONE: Lines = Lines {
     fits_from: 3.0,
     another_below: 3.0,
 };
+/// Wake-word-only ("Hey phone") gate calibrated on 226 real speakers (`REAL_100SPK_PROOF.md`).
+/// Scores in `[another_below, fits_from)` return `NotSure` so `wake_word.rs` checks up to `0.5 s`
+/// of immediately following speech in memory. Dictation (`MICROPHONE`) and calls (`CALL`) stay untouched.
+const WAKE_WORD: Lines = Lines {
+    others_mean: 0.163_4,
+    others_spread: 0.118_7,
+    fits_from: 2.8,
+    another_below: 1.0,
+};
 /// The model takes 10 s at once.
 const LONGEST: usize = 10 * SAMPLE_RATE;
 /// Less than this says nothing about a voice.
@@ -79,6 +88,14 @@ pub trait VoiceModel: Send + Sync {
         speech: &[f32],
         microphone: bool,
     ) -> Result<Zeroizing<Vec<f32>>, String>;
+    /// Enrollment vector averaging dry microphone speech with far-field room responses (near + far print).
+    fn vector_for_enrollment(
+        &self,
+        model: &Path,
+        speech: &[f32],
+    ) -> Result<Zeroizing<Vec<f32>>, String> {
+        self.vector(model, speech, true)
+    }
     fn release(&self);
 }
 
@@ -233,7 +250,7 @@ impl OwnerVoice {
             .0
             .iter()
             .take(PIECES)
-            .map(|piece| self.vector(piece, true))
+            .map(|piece| self.vector_for_enrollment(piece))
             .collect::<Result<Vec<_>, _>>()?;
         for (at, piece) in pieces.iter().enumerate() {
             let rest = pieces.iter().enumerate().filter(|(i, _)| *i != at);
@@ -313,13 +330,13 @@ impl OwnerVoice {
             Arc::new(OwnerCheck {
                 voice: Arc::clone(self),
                 owner: owner.to_string(),
-                microphone: false,
+                mode: CheckMode::Call,
             }) as Arc<dyn CallerVoiceCheck>
         })
     }
 
-    /// The check for what this machine's own microphone hears; `None` until the owner recorded their voice. It
-    /// loads nothing: the words come first (`load_in_order`).
+    /// The check for what this machine's own microphone hears (dictation / double-press);
+    /// `None` until the owner recorded their voice. It loads nothing: the words come first (`load_in_order`).
     pub fn check_for_microphone(
         self: &Arc<Self>,
         owner: &str,
@@ -330,7 +347,20 @@ impl OwnerVoice {
         Some(Arc::new(OwnerCheck {
             voice: Arc::clone(self),
             owner: owner.to_string(),
-            microphone: true,
+            mode: CheckMode::Microphone,
+        }))
+    }
+
+    /// Wake-word-only check ("Hey phone", `WAKE_WORD` 2.8 / 1.0) so `NotSure` triggers an in-memory
+    /// `0.5 s` follow-up check without touching dictation (`MICROPHONE`) or calls (`CALL`).
+    pub fn check_for_wake_word(self: &Arc<Self>, owner: &str) -> Option<Arc<dyn CallerVoiceCheck>> {
+        if !self.model_ready() || !self.has_print(owner) {
+            return None;
+        }
+        Some(Arc::new(OwnerCheck {
+            voice: Arc::clone(self),
+            owner: owner.to_string(),
+            mode: CheckMode::WakeWord,
         }))
     }
 
@@ -339,6 +369,20 @@ impl OwnerVoice {
         let vector = self
             .model
             .vector(&self.model_path(), speech, microphone)
+            .and_then(|vector| {
+                let usable = vector.len() == VECTOR && vector.iter().all(|value| value.is_finite());
+                usable
+                    .then_some(vector)
+                    .ok_or_else(|| "The voice check gave no usable answer.".to_string())
+            });
+        vector.map_err(|message| refuse("owner_voice_check_failed", message, true))
+    }
+
+    fn vector_for_enrollment(&self, speech: &[f32]) -> Result<Zeroizing<Vec<f32>>, DaemonError> {
+        self.uses.fetch_add(1, Ordering::SeqCst);
+        let vector = self
+            .model
+            .vector_for_enrollment(&self.model_path(), speech)
             .and_then(|vector| {
                 let usable = vector.len() == VECTOR && vector.iter().all(|value| value.is_finite());
                 usable
@@ -361,10 +405,31 @@ impl OwnerVoice {
     }
 }
 
+#[derive(Clone, Copy)]
+enum CheckMode {
+    Call,
+    Microphone,
+    WakeWord,
+}
+
+impl CheckMode {
+    fn is_microphone(self) -> bool {
+        matches!(self, Self::Microphone | Self::WakeWord)
+    }
+
+    fn lines(self) -> &'static Lines {
+        match self {
+            Self::Call => &CALL,
+            Self::Microphone => &MICROPHONE,
+            Self::WakeWord => &WAKE_WORD,
+        }
+    }
+}
+
 struct OwnerCheck {
     voice: Arc<OwnerVoice>,
     owner: String,
-    microphone: bool,
+    mode: CheckMode,
 }
 
 impl CallerVoiceCheck for OwnerCheck {
@@ -379,7 +444,8 @@ impl CallerVoiceCheck for OwnerCheck {
 
     fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
         let (voice, owner) = (Arc::clone(&self.voice), self.owner.clone());
-        let microphone = self.microphone;
+        let mode = self.mode;
+        let microphone = mode.is_microphone();
         Box::pin(async move {
             let checked = Arc::clone(&voice);
             let result = tokio::task::spawn_blocking(move || {
@@ -396,7 +462,7 @@ impl CallerVoiceCheck for OwnerCheck {
                     return Ok(VoiceMatch::NotSure);
                 }
                 let heard = checked.vector(&said[..said.len().min(LONGEST)], microphone)?;
-                let lines = if microphone { &MICROPHONE } else { &CALL };
+                let lines = mode.lines();
                 // Read only now: a print deleted meanwhile decides nothing any more.
                 Ok(checked.load(&owner).map_or(VoiceMatch::NotSure, |print| {
                     compare(&print.call, &heard, lines)
@@ -508,7 +574,7 @@ impl Worker {
         Ok(worker)
     }
 
-    fn vector(&mut self, speech: &[f32], microphone: bool) -> std::io::Result<Zeroizing<Vec<f32>>> {
+    fn vector_mode(&mut self, speech: &[f32], mode: u32) -> std::io::Result<Zeroizing<Vec<f32>>> {
         let requests = self
             .child
             .stdin
@@ -517,7 +583,7 @@ impl Worker {
         let audio: Zeroizing<Vec<u8>> =
             Zeroizing::new(speech.iter().flat_map(|s| s.to_le_bytes()).collect());
         requests.write_all(&(audio.len() as u32).to_le_bytes())?;
-        requests.write_all(&u32::from(microphone).to_le_bytes())?;
+        requests.write_all(&mode.to_le_bytes())?;
         requests.write_all(&audio)?;
         requests.flush()?;
         let mut answer = Zeroizing::new([0_u8; VECTOR * 4]);
@@ -535,6 +601,29 @@ impl Drop for Worker {
     }
 }
 
+impl LocalModel {
+    fn vector_with_mode(
+        &self,
+        model: &Path,
+        speech: &[f32],
+        mode: u32,
+    ) -> Result<Zeroizing<Vec<f32>>, String> {
+        let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        // Taken out while it works: a worker that failed once is not used again.
+        let worker = slot
+            .take()
+            .map_or_else(|| Worker::start(&self.runtime, model, &self.cores), Ok);
+        let answered = worker.and_then(|mut worker| {
+            let vector = worker.vector_mode(speech, mode)?;
+            Ok((worker, vector))
+        });
+        let (worker, vector) =
+            answered.map_err(|error| format!("The voice check stopped ({error})."))?;
+        *slot = Some(worker);
+        Ok(vector)
+    }
+}
+
 impl VoiceModel for LocalModel {
     fn prepare(&self, model: &Path) {
         let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
@@ -549,22 +638,75 @@ impl VoiceModel for LocalModel {
         speech: &[f32],
         microphone: bool,
     ) -> Result<Zeroizing<Vec<f32>>, String> {
-        let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        // Taken out while it works: a worker that failed once is not used again.
-        let worker = slot
-            .take()
-            .map_or_else(|| Worker::start(&self.runtime, model, &self.cores), Ok);
-        let answered = worker.and_then(|mut worker| {
-            let vector = worker.vector(speech, microphone)?;
-            Ok((worker, vector))
-        });
-        let (worker, vector) =
-            answered.map_err(|error| format!("The voice check stopped ({error})."))?;
-        *slot = Some(worker);
-        Ok(vector)
+        self.vector_with_mode(model, speech, u32::from(microphone))
+    }
+
+    fn vector_for_enrollment(
+        &self,
+        model: &Path,
+        speech: &[f32],
+    ) -> Result<Zeroizing<Vec<f32>>, String> {
+        self.vector_with_mode(model, speech, 2)
     }
 
     fn release(&self) {
         self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
+#[cfg(test)]
+mod row_1409_wake_word_lines_tests {
+    use super::*;
+
+    fn vector_with_cosine(cos: f32) -> Vec<f32> {
+        let mut v = vec![0.0_f32; VECTOR];
+        v[0] = cos;
+        v[1] = (1.0 - cos * cos).max(0.0).sqrt();
+        v
+    }
+
+    #[test]
+    fn row_1409_wake_word_lines_leave_dictation_and_calls_untouched() {
+        // Dictation (MICROPHONE) and calls (CALL) thresholds stay strictly unchanged.
+        assert_eq!(CALL.others_mean, 0.233_43);
+        assert_eq!(CALL.others_spread, 0.116_405);
+        assert_eq!(CALL.fits_from, 3.602);
+        assert_eq!(CALL.another_below, 1.359);
+
+        assert_eq!(MICROPHONE.others_mean, 0.163_4);
+        assert_eq!(MICROPHONE.others_spread, 0.118_7);
+        assert_eq!(MICROPHONE.fits_from, 3.0);
+        assert_eq!(MICROPHONE.another_below, 3.0);
+
+        // Wake-word-only gate: fits_from 2.8, another_below 1.0.
+        assert_eq!(WAKE_WORD.others_mean, 0.163_4);
+        assert_eq!(WAKE_WORD.others_spread, 0.118_7);
+        assert_eq!(WAKE_WORD.fits_from, 2.8);
+        assert_eq!(WAKE_WORD.another_below, 1.0);
+
+        let print = vector_with_cosine(1.0);
+
+        // z = 2.85 -> Fits for WAKE_WORD, still AnotherVoice for dictation (MICROPHONE).
+        let at_285 = vector_with_cosine(WAKE_WORD.others_mean + 2.85 * WAKE_WORD.others_spread);
+        assert_eq!(compare(&print, &at_285, &WAKE_WORD), VoiceMatch::Fits);
+        assert_eq!(
+            compare(&print, &at_285, &MICROPHONE),
+            VoiceMatch::AnotherVoice
+        );
+
+        // z = 2.0 -> NotSure for WAKE_WORD (triggers 0.5 s follow-up), AnotherVoice for dictation.
+        let at_200 = vector_with_cosine(WAKE_WORD.others_mean + 2.0 * WAKE_WORD.others_spread);
+        assert_eq!(compare(&print, &at_200, &WAKE_WORD), VoiceMatch::NotSure);
+        assert_eq!(
+            compare(&print, &at_200, &MICROPHONE),
+            VoiceMatch::AnotherVoice
+        );
+
+        // z = 0.8 -> AnotherVoice for WAKE_WORD (rejected immediately without follow-up).
+        let at_080 = vector_with_cosine(WAKE_WORD.others_mean + 0.8 * WAKE_WORD.others_spread);
+        assert_eq!(
+            compare(&print, &at_080, &WAKE_WORD),
+            VoiceMatch::AnotherVoice
+        );
     }
 }

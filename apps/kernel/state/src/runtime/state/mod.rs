@@ -1071,6 +1071,8 @@ pub mod press_to_talk;
 pub mod provider_turn_adoption;
 pub mod skills_catalog_runtime;
 pub mod voice_runtime;
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub mod wake_word;
 pub use skills_catalog_runtime::control_capabilities;
 pub use voice_runtime::PromptAnswer;
 pub mod skills_dispatch;

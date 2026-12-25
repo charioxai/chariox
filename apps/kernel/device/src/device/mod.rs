@@ -771,6 +771,18 @@ impl DeviceServices {
         self.lock.subscribe_lock_changes()
     }
 
+    pub fn subscribe_pin_wait_cancelled(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.lock.subscribe_pin_wait_cancelled()
+    }
+
+    pub fn subscribe_talk_stop(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.lock.subscribe_talk_stop()
+    }
+
+    pub fn cancel_pin_wait(&self) {
+        self.lock.cancel_pin_wait();
+    }
+
     pub fn set_call_active(&self, active: bool) {
         let _ = self.call_active_tx.send_if_modified(|current| {
             if *current == active {
@@ -820,6 +832,53 @@ impl DeviceServices {
         self.lock.talks_while_locked()
     }
 
+    pub fn hey_phone_while_locked(&self) -> bool {
+        self.lock.hey_phone_while_locked()
+    }
+
+    pub fn subscribe_lock_policy_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.lock.subscribe_policy_changes()
+    }
+
+    pub fn set_hey_phone_status(&self, status: Option<String>) {
+        if self.lock.set_hey_phone_status(status) {
+            self.panels.tell_at_once(Followed::Area(DeviceArea::Lock));
+        }
+    }
+
+    pub fn mark_voice_unlocked_turn(&self, prompt_id: &str) {
+        self.lock.mark_voice_unlocked_turn(prompt_id);
+    }
+
+    pub fn is_voice_unlocked_turn(&self, prompt_id: &str) -> bool {
+        self.lock.is_voice_unlocked_turn(prompt_id)
+    }
+
+    /// PipeWire `node.name` of the current default audio input, or `None` when no input exists.
+    pub async fn default_input_source_name(&self) -> Option<String> {
+        let sound = sound::Sound::find(
+            self.environment.runtime_dir.as_deref(),
+            self.environment.tool_path.as_deref(),
+            self.environment.waits.call,
+            None,
+        )
+        .ok()?;
+        sound.default_input_source_name().await.ok().flatten()
+    }
+
+    /// Whether a specific PipeWire `Audio/Source` `node.name` is currently present.
+    /// `None` when PipeWire could not be queried.
+    pub async fn input_source_present(&self, node_name: &str) -> Option<bool> {
+        let sound = sound::Sound::find(
+            self.environment.runtime_dir.as_deref(),
+            self.environment.tool_path.as_deref(),
+            self.environment.waits.call,
+            None,
+        )
+        .ok()?;
+        sound.input_source_present(node_name).await.ok()
+    }
+
     /// The machine warned that its battery is low, or that this is over.
     pub fn note_battery_low(&self, low: bool) {
         self.battery_low
@@ -828,7 +887,7 @@ impl DeviceServices {
 
     /// Whether a model for speech may stay loaded. `on_call`: somebody talks in a call.
     pub fn speech_rest(&self, on_call: bool) -> crate::speech_rest::Rest {
-        let talks_while_locked = self.talks_while_locked();
+        let talks_while_locked = self.talks_while_locked() || self.hey_phone_while_locked();
         if !talks_while_locked {
             return crate::speech_rest::Rest::Soon;
         }

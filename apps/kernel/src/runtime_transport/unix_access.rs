@@ -319,7 +319,9 @@ pub(super) async fn admit_frame(
                 .authorize_gateway_request(&reach.id, request)
                 .map_err(|error| Refusal::of(&error)),
             KernelIncomingFrame::Request { request, .. } => runtime_state
-                .authorize_reach_request(&reach.id, request)
+                .hold_reach_request_until_unlocked(&reach.agent_id, request)
+                .await
+                .and_then(|()| runtime_state.authorize_reach_request(&reach.id, request))
                 .map_err(|error| Refusal::of(&error)),
             KernelIncomingFrame::Subscribe {
                 kernel: Some(_), ..

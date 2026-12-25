@@ -150,6 +150,24 @@ impl DeviceServices {
         self.lock.spoken_turns()
     }
 
+    pub fn mark_voice_unlocked_turn(&self, prompt_id: &str) {
+        self.lock.mark_voice_unlocked_turn(prompt_id);
+    }
+
+    pub fn is_voice_unlocked_turn(&self, prompt_id: &str) -> bool {
+        self.lock.is_voice_unlocked_turn(prompt_id)
+    }
+
+    pub fn hey_phone_while_locked(&self) -> bool {
+        self.lock.hey_phone_while_locked()
+    }
+
+    pub fn set_hey_phone_status(&self, status: Option<String>) {
+        if self.lock.set_hey_phone_status(status) {
+            self.panels.tell(Followed::Area(DeviceArea::Lock));
+        }
+    }
+
     pub fn is_locked(&self) -> bool {
         self.lock.is_locked()
     }
@@ -168,6 +186,14 @@ impl DeviceServices {
 
     pub fn subscribe_lock_changes(&self) -> tokio::sync::watch::Receiver<bool> {
         self.lock.subscribe_lock_changes()
+    }
+
+    pub fn subscribe_pin_wait_cancelled(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.lock.subscribe_pin_wait_cancelled()
+    }
+
+    pub fn cancel_pin_wait(&self) {
+        self.lock.cancel_pin_wait();
     }
 
     #[cfg(any(test, feature = "test-support"))]

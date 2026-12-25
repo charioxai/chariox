@@ -43,6 +43,9 @@ struct PersistedLockRecord {
     /// `None`: the person was not asked yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     talk_while_locked: Option<bool>,
+    /// Opt-in "Hey phone" while locked. `None` / `Some(false)` means off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hey_phone_while_locked: Option<bool>,
     #[serde(default)]
     screen_thumbprints: BTreeSet<String>,
 }
@@ -68,6 +71,8 @@ struct LockRuntime {
     failed_attempts: u32,
     locked_until_ms: Option<u64>,
     locked_since_ms: Option<u64>,
+    /// Plain pause reason while "Hey phone" is turned on but cannot listen.
+    hey_phone_status: Option<String>,
     /// When the last lock ended. A lock can begin and end while the auto-lock loop looks elsewhere.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     unlocked_at: Option<tokio::time::Instant>,
@@ -107,13 +112,19 @@ impl LockRuntime {
 struct LockInner {
     state_path: PathBuf,
     spoken_turns: super::spoken_turns::SpokenTurns,
+    /// Turns on the locked phone whose speaker passed the owner-voice check (or ran on a phone without a PIN).
+    /// They carry unlocked conversation rights for mail, SMS, calls and Apps while Vault and payments stay person-only.
+    voice_unlocked_turns: Mutex<std::collections::HashSet<String>>,
     runtime: Mutex<LockRuntime>,
     /// Held while the state is written, so that the file always ends with the newest state.
     saving: Mutex<()>,
     policy_changes: tokio::sync::watch::Sender<u64>,
     lock_changes: tokio::sync::watch::Sender<bool>,
+    pin_wait_cancelled: tokio::sync::watch::Sender<u64>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     talk_press: tokio::sync::watch::Sender<Option<u64>>,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    talk_stop: tokio::sync::watch::Sender<u64>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     talk: Mutex<Option<crate::local::LockTalk>>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -129,10 +140,12 @@ impl LockController {
         let initially_locked = persisted.chariox_locked;
         let (policy_changes, _) = tokio::sync::watch::channel(0u64);
         let (lock_changes, _) = tokio::sync::watch::channel(initially_locked);
+        let (pin_wait_cancelled, _) = tokio::sync::watch::channel(0u64);
         Self(Arc::new(LockInner {
             spoken_turns: super::spoken_turns::SpokenTurns::load(
                 state_path.with_file_name("spoken-turns"),
             ),
+            voice_unlocked_turns: Mutex::new(std::collections::HashSet::new()),
             state_path,
             runtime: Mutex::new(LockRuntime {
                 persisted,
@@ -147,14 +160,18 @@ impl LockController {
                 failed_attempts: 0,
                 locked_until_ms: None,
                 locked_since_ms: initially_locked.then(crate::session::unix_epoch_ms),
+                hey_phone_status: None,
                 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
                 unlocked_at: None,
             }),
             saving: Mutex::new(()),
             policy_changes,
             lock_changes,
+            pin_wait_cancelled,
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk_press: tokio::sync::watch::channel(None).0,
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            talk_stop: tokio::sync::watch::channel(0u64).0,
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk: Mutex::new(None),
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -166,19 +183,76 @@ impl LockController {
         &self.0.spoken_turns
     }
 
+    /// Marks a prompt turn started after owner-voice verification (or on a phone without a PIN) so that
+    /// conversation keeps full unlocked rights (mail, SMS, calls, Apps) while Vault and payments stay person-only.
+    pub fn mark_voice_unlocked_turn(&self, prompt_id: &str) {
+        let mut turns = self
+            .0
+            .voice_unlocked_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if turns.len() >= 1_024 {
+            turns.clear();
+        }
+        turns.insert(prompt_id.to_owned());
+    }
+
+    pub fn is_voice_unlocked_turn(&self, prompt_id: &str) -> bool {
+        self.0
+            .voice_unlocked_turns
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(prompt_id)
+    }
+
+    pub fn hey_phone_while_locked(&self) -> bool {
+        self.lock_runtime().persisted.hey_phone_while_locked == Some(true)
+    }
+
+    pub fn set_hey_phone_status(&self, status: Option<String>) -> bool {
+        let changed = {
+            let mut guard = self.lock_runtime();
+            if guard.hey_phone_status == status {
+                false
+            } else {
+                guard.hey_phone_status = status;
+                true
+            }
+        };
+        if changed {
+            self.notify_state_change();
+        }
+        changed
+    }
+
     /// Follows the double press of the power key: its moment, or `None` once the phone is to stop listening.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub fn subscribe_talk_press(&self) -> tokio::sync::watch::Receiver<Option<u64>> {
         self.0.talk_press.subscribe()
     }
 
+    /// Fires whenever a human stops lock-screen talk (Stop button or power key), even for "Hey phone" turns.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn subscribe_talk_stop(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.talk_stop.subscribe()
+    }
+
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn set_talk_press(&self, pressed_ms: Option<u64>) {
+        let mut stopped = false;
         self.0.talk_press.send_if_modified(|known| {
             let changed = *known != pressed_ms;
+            if known.is_some() && pressed_ms.is_none() {
+                stopped = true;
+            }
             *known = pressed_ms;
             changed
         });
+        if stopped {
+            self.0
+                .talk_stop
+                .send_modify(|seq| *seq = seq.wrapping_add(1));
+        }
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -225,6 +299,16 @@ impl LockController {
 
     pub fn subscribe_lock_changes(&self) -> tokio::sync::watch::Receiver<bool> {
         self.0.lock_changes.subscribe()
+    }
+
+    pub fn subscribe_pin_wait_cancelled(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.0.pin_wait_cancelled.subscribe()
+    }
+
+    pub fn cancel_pin_wait(&self) {
+        self.0
+            .pin_wait_cancelled
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
     fn notify_state_change(&self) {
@@ -467,14 +551,27 @@ impl LockController {
                 Ok(self.snapshot())
             }
             LockCommand::Talk { on } => {
-                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-                self.set_talk_press(if on {
-                    crate::device_interface::since_boot_ms()
+                if !on {
+                    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                    let waiting_for_pin = self.talk().is_some_and(|talk| {
+                        talk.state == crate::local::LockTalkState::WaitsForUnlock
+                    });
+                    #[cfg(any(not(target_os = "linux"), chariox_device_unsupported))]
+                    let waiting_for_pin = false;
+                    self.cancel_pin_wait();
+                    if !waiting_for_pin {
+                        #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                        {
+                            self.set_talk_press(None);
+                            self.0
+                                .talk_stop
+                                .send_modify(|seq| *seq = seq.wrapping_add(1));
+                        }
+                    }
                 } else {
-                    None
-                });
-                #[cfg(any(not(target_os = "linux"), chariox_device_unsupported))]
-                let _ = on;
+                    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+                    self.set_talk_press(crate::device_interface::since_boot_ms());
+                }
                 Ok(self.snapshot())
             }
             LockCommand::TalkTo { agent } => {
@@ -494,6 +591,18 @@ impl LockController {
                 {
                     let mut guard = self.lock_runtime();
                     guard.persisted.talk_while_locked = Some(on);
+                }
+                self.persist().await?;
+                self.notify_state_change();
+                Ok(self.snapshot())
+            }
+            LockCommand::SetHeyPhoneWhileLocked { on } => {
+                {
+                    let mut guard = self.lock_runtime();
+                    guard.persisted.hey_phone_while_locked = Some(on);
+                    if !on {
+                        guard.hey_phone_status = None;
+                    }
                 }
                 self.persist().await?;
                 self.notify_state_change();
@@ -756,6 +865,8 @@ fn snapshot_from(guard: &LockRuntime, now_ms: u64) -> LockState {
         sound: None,
         talk: None,
         talk_while_locked: guard.persisted.talk_while_locked,
+        hey_phone_while_locked: guard.persisted.hey_phone_while_locked,
+        hey_phone_status: guard.hey_phone_status.clone(),
     }
 }
 
@@ -1752,6 +1863,59 @@ pub mod linux {
             power_key_watch,
             sleep_watch,
             react
+        );
+    }
+}
+
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
+mod row_1409_talk_stop_tests {
+    use super::*;
+    use crate::local::{LockTalk, LockTalkState};
+    use crate::test_support::TestTempDir;
+
+    #[tokio::test]
+    async fn cancelling_pin_pad_keeps_conversation_open_while_stop_ends_hey_phone_turn() {
+        let dir = TestTempDir::new("chariox-row1409-talk-stop");
+        let lock = LockController::new(dir.path().join("lock.json"));
+        let mut presses = lock.subscribe_talk_press();
+        let mut pin_cancel = lock.subscribe_pin_wait_cancelled();
+        let mut talk_stop = lock.subscribe_talk_stop();
+
+        // Start a talk turn, then enter WaitsForUnlock (PIN pad open).
+        lock.run_command(LockCommand::Talk { on: true }, None, async { false })
+            .await
+            .unwrap();
+        assert!(presses.borrow_and_update().is_some());
+        lock.set_talk(Some(LockTalk::new(LockTalkState::WaitsForUnlock)));
+        let _ = *pin_cancel.borrow_and_update();
+        let _ = *talk_stop.borrow_and_update();
+
+        // Closing the PIN pad (Talk { on: false } during WaitsForUnlock) cancels the held PIN wait
+        // WITHOUT tearing down talk_press or talk_stop, so the agent can speak its short refusal.
+        lock.run_command(LockCommand::Talk { on: false }, None, async { false })
+            .await
+            .unwrap();
+        assert!(pin_cancel.has_changed().unwrap());
+        assert!(
+            presses.borrow().is_some(),
+            "closing PIN pad must not abort the active conversation"
+        );
+        assert!(
+            !talk_stop.has_changed().unwrap(),
+            "closing PIN pad must not fire talk_stop"
+        );
+
+        // Once back in normal listening (even with talk_press=None, as in "Hey phone"),
+        // Talk { on: false } fires talk_stop immediately.
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
+        lock.set_talk_press(None);
+        let _ = *talk_stop.borrow_and_update();
+        lock.run_command(LockCommand::Talk { on: false }, None, async { false })
+            .await
+            .unwrap();
+        assert!(
+            talk_stop.has_changed().unwrap(),
+            "stopping a Hey phone turn must fire talk_stop even when talk_press was None"
         );
     }
 }

@@ -2322,6 +2322,50 @@ async fn row_1409_talking_while_locked_is_off_until_the_person_says_yes() {
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test]
+async fn row_1409_hey_phone_while_locked_defaults_off_persists_and_surfaces_pause_status() {
+    let temp = TestTempDir::new("device-lock-hey-phone-setting");
+    let path = temp.path().join("lock.json");
+    let set = async |lock: &LockController, on: bool| {
+        lock.run_command(LockCommand::SetHeyPhoneWhileLocked { on }, None, async {
+            false
+        })
+        .await
+        .unwrap()
+    };
+    let lock = LockController::new(path.clone());
+    assert!(!lock.hey_phone_while_locked());
+    assert_eq!(lock.snapshot().hey_phone_while_locked, None);
+    assert_eq!(lock.snapshot().hey_phone_status, None);
+
+    assert_eq!(set(&lock, true).await.hey_phone_while_locked, Some(true));
+    assert!(lock.hey_phone_while_locked());
+    assert!(lock.set_hey_phone_status(Some("Paused: mic disconnected".into())));
+    assert_eq!(
+        lock.snapshot().hey_phone_status.as_deref(),
+        Some("Paused: mic disconnected")
+    );
+
+    let restarted = LockController::new(path.clone());
+    assert!(
+        restarted.hey_phone_while_locked(),
+        "persisted across restart"
+    );
+    assert_eq!(
+        restarted.snapshot().hey_phone_status,
+        None,
+        "runtime pause reason is not persisted across restart"
+    );
+
+    set(&restarted, false).await;
+    assert!(!restarted.hey_phone_while_locked());
+    assert_eq!(
+        LockController::new(path).snapshot().hey_phone_while_locked,
+        Some(false)
+    );
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
 async fn row_1409_the_speech_models_stay_only_for_who_talks_to_the_locked_phone() {
     use crate::local::{LockTalk, LockTalkState};
     use crate::speech_rest::Rest;

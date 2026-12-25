@@ -1857,7 +1857,13 @@ async fn handle_incoming_payload(connection: IncomingConnection<'_>, payload: &[
                 if agent_live.is_some() {
                     if let Err(error) = router
                         .runtime_state()
-                        .authorize_reach_request(&reach.id, &request)
+                        .hold_reach_request_until_unlocked(&reach.agent_id, &request)
+                        .await
+                        .and_then(|()| {
+                            router
+                                .runtime_state()
+                                .authorize_reach_request(&reach.id, &request)
+                        })
                     {
                         let _ = try_send_outgoing_frame(
                             outgoing_tx,

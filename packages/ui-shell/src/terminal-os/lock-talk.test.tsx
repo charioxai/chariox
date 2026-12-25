@@ -181,7 +181,6 @@ test("after the words the locked phone says what the agent does, and shows its a
 test("what the person has to do first is said, and talking again is not offered", async t => {
   const phone = await lockedPhone(t)
   for (const [state, says] of [
-    ["waits_for_unlock", "Unlock the phone to go on."],
     ["no_agent", "There is nobody to talk to yet. Unlock, then create an Assistant."],
     ["turned_off", "Unlock, then turn on Talk while locked in Settings → Lock screen."],
     ["voice_not_recorded", "Unlock, then record your voice in Settings\u00a0→\u00a0Voice."],
@@ -191,6 +190,11 @@ test("what the person has to do first is said, and talking again is not offered"
     assert.equal(phone.doc.querySelector("[data-action='lock-talk-again']"), null, state)
     assert.ok(phone.doc.querySelector("[data-action='lock-swipe-unlock']"), state)
   }
+  await phone.hears("waits_for_unlock")
+  assert.ok(phone.doc.querySelector("[data-lock-pin-panel]"), "waits_for_unlock opens the PIN pad directly")
+  assert.equal(phone.text(".device-lock-pin-title"), "Enter PIN to continue")
+  await phone.click("[data-action='lock-cancel-pin']")
+  assert.deepEqual(phone.asked.at(-1), { op: "lock", action: "talk", on: false }, "closing PIN pad cancels the held action")
 })
 
 test("an unlocked phone asks once whether it may be talked to while locked, and tells which agent is open", async t => {
@@ -229,7 +233,8 @@ test("an unlocked phone asks once whether it may be talked to while locked, and 
 
   await act(async () => { field.blur(); await new Promise(resolve => setTimeout(resolve, 30)) })
   for (let i = 0; i < 40 && !question(); i++) await says()
-  assert.match(question()?.textContent ?? "", /Someone who imitates your voice, or plays a recording of it, can use your Apps/)
+  assert.match(question()?.textContent ?? "", /Press the power button twice and speak/)
+  assert.doesNotMatch(question()?.textContent ?? "", /recording|imitates/i)
   await shell.click("[data-action='talk-while-locked-on']")
   await says()
   assert.deepEqual(asked.at(-1), { op: "lock", action: "set_talk_while_locked", on: true })
