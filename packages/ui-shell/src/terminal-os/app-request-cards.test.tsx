@@ -9,6 +9,7 @@ import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { createDataStore, personInboxResource, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { bannerEntries } from "./app-requests.js"
 import { DataProvider } from "./data/data-context.js"
+import { appOfferTransport } from "./data/use-inbox-answer.js"
 import type { InboxEntry } from "./data/use-person-inbox.js"
 import { NotificationBanners } from "./notification-banner.js"
 import { NotificationCenterWindow } from "./notification-center/notification-center-window.js"
@@ -242,4 +243,17 @@ test("on the phone an App's questions are sheets, one after the other, and closi
   await act(async () => { buttons()[1]!.click(); await new Promise(done => setTimeout(done, 20)) })
   assert.deepEqual(sent.slice(1), [{ AcceptAppHostAction: { session_id: "", operation_id: "op-copy" } }])
   assert.equal(opened.length, 0)
+})
+
+test("row 2046: appOfferTransport in data/use-inbox-answer routes host-action and file-export offers through the data layer", async () => {
+  const { navigator, sent } = machine()
+  const transport = appOfferTransport(navigator, kernel.id, "")
+  const action = await transport.take("op-link")
+  const exported = await transport.takeFile("op-file")
+  assert.deepEqual(action, { kind: "open_link", url: "https://example.org/a" })
+  assert.equal(exported?.name, "notes.md")
+  assert.deepEqual(sent, [
+    { AcceptAppHostAction: { session_id: "", operation_id: "op-link" } },
+    { SaveAppFileExport: { session_id: "", operation_id: "op-file" } },
+  ])
 })

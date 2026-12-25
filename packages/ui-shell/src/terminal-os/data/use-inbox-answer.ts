@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { grantAppFolder, personInboxResource, respondToInteractionRequest, setInboxMuteRequest, type Navigator, type PersonInbox } from "@chariox/terminal-domain"
+import { grantAppFiles, grantAppFolder, personInboxResource, respondToInteractionRequest, setInboxMuteRequest, takeAppFile, takeAppHostAction, type KernelId, type Navigator, type PersonInbox } from "@chariox/terminal-domain"
 
 import { useOptimisticMultiResourceAction } from "./use-action.js"
 import type { InboxEntry } from "./use-person-inbox.js"
@@ -23,6 +23,16 @@ export async function answerInboxCard(navigator: Navigator, entry: InboxEntry, c
   const response = await navigator.requestKernel(entry.kernel.id, respondToInteractionRequest(entry.card.roomId, entry.card.interaction.id, choiceId, reply ?? null))
   const acknowledgement = entry.card.roomId === "kernel-access" ? "KernelAccessDecisionResponded" : "InteractionResponded"
   if (!response || typeof response !== "object" || !(acknowledgement in response)) throw new Error("The machine did not confirm the answer.")
+}
+
+/** Kernel transport callbacks for app file/host-action offer cards in Notification Center and App windows. */
+export function appOfferTransport(navigator: Pick<Navigator, "requestKernel">, kernelId: KernelId, roomId: string) {
+  const send = (request: Record<string, unknown>) => navigator.requestKernel(kernelId, request as Parameters<Navigator["requestKernel"]>[1])
+  return {
+    grant: (operationId: string, files: Parameters<typeof grantAppFiles>[3]) => grantAppFiles(send, roomId, operationId, files),
+    take: (operationId: string) => takeAppHostAction(send, roomId, operationId),
+    takeFile: (operationId: string) => takeAppFile(send, roomId, operationId),
+  }
 }
 
 /** The same question: one its machine raises again (a call it could not decline) or puts in other words (a refused passphrase) is new. */
