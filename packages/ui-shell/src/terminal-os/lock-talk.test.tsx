@@ -5,7 +5,7 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import { act } from "react"
-import { sendDeviceLockAction } from "./data/use-device-lock.js"
+import { sendDeviceLockAction } from "./data/use-lock-enforcement.js"
 import { glassMarks } from "./glass-mark.js"
 import { id, mount } from "./shell-test-support.js"
 

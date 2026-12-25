@@ -4,7 +4,7 @@
 import { useEffect, useState } from "react"
 import { deviceLockResource, kernelTalksWhileLocked, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 
-import { sendDeviceLockAction } from "./data/use-device-lock.js"
+import { sendDeviceLockAction } from "./data/use-lock-enforcement.js"
 import { useOptionalResource } from "./data/use-resource.js"
 import { reportUiError } from "./ui-error.js"
 
