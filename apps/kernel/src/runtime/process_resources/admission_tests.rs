@@ -5,8 +5,28 @@ use super::pressure_tests::{domain, pool, settle, writer_command, Workload, DIE_
 use super::*;
 
 /// Sleeps `delay` seconds (a build's start), takes `mib`, holds it `seconds`.
+/// When `CHX_TEST_RELEASE` is set in the child's environment, holds the memory
+/// until that file exists so a learning run cannot exit before
+/// `wait_for_resident` observes it. Passing the path via env keeps `argv`
+/// identical across `Workload::run`, `Workload::launched`, and helper scripts
+/// (where `$0` differs), so learning and follow-up runs share one admission key.
+fn heavy_python_code(mib: u64, delay: u64, seconds: u64) -> String {
+    format!(
+        "{DIE_WITH_PARENT}import os,time,sys; time.sleep({delay}); b=bytearray({mib}*1048576); p=os.environ.get(\"CHX_TEST_RELEASE\"); [time.sleep(0.05) for _ in iter(lambda: bool(p) and not os.path.exists(p), False)]; time.sleep({seconds})"
+    )
+}
+
 fn heavy(mib: u64, delay: u64, seconds: u64) -> String {
-    format!("python3 -c '{DIE_WITH_PARENT}import time,sys; time.sleep({delay}); b=bytearray({mib}*1048576); time.sleep({seconds})' heavy")
+    let code = heavy_python_code(mib, delay, seconds);
+    format!("python3 -c '{code}' heavy")
+}
+
+fn heavy_until_released(mib: u64) -> String {
+    format!("CHX_TEST_RELEASE=\"$0/release\" {}", heavy(mib, 0, 0))
+}
+
+fn release_heavy(workload: &Workload) {
+    std::fs::write(workload.dir.join("release"), "").unwrap();
 }
 
 fn state(workload: &Workload, name: &str) -> SessionProcessState {
@@ -59,8 +79,12 @@ fn wait_for_exit_recorded(workload: &Workload) {
 /// holding 900 MiB: B's run of that command does not fit and is held.
 fn held() -> (Workload, Workload, Arc<pool::Pool>) {
     let pool = pool(1536);
-    let mut first = Workload::run(domain(&pool, "first", false), &[("job", heavy(600, 0, 2))]);
+    let mut first = Workload::run(
+        domain(&pool, "first", false),
+        &[("job", heavy_until_released(600))],
+    );
     wait_for_resident(&first, 550);
+    release_heavy(&first);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while first.alive("job") || first.root_alive() {
         assert!(
@@ -683,8 +707,12 @@ fn a_launcher_chain_is_the_harness_and_only_its_later_commands_wait() {
     // A wrapper that runs the provider's server (`node` → `codex app-server`)
     // starts with the root; the commands come from the server.
     let pool = pool(1536);
-    let mut first = Workload::launched(domain(&pool, "first", false), &[("job", heavy(600, 0, 2))]);
+    let mut first = Workload::launched(
+        domain(&pool, "first", false),
+        &[("job", heavy_until_released(600))],
+    );
     wait_for_resident(&first, 550);
+    release_heavy(&first);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while first.alive("job") || first.root_alive() {
         assert!(
@@ -761,8 +789,12 @@ fn a_long_wait_inside_the_limit_does_not_emit_a_notice() {
 #[test]
 fn a_known_heavy_job_keeps_its_admission_when_its_shell_runs_a_second_job() {
     let pool = pool(1536);
-    let mut first = Workload::run(domain(&pool, "first", false), &[("job", heavy(1000, 0, 2))]);
+    let mut first = Workload::run(
+        domain(&pool, "first", false),
+        &[("job", heavy_until_released(1000))],
+    );
     wait_for_resident(&first, 900);
+    release_heavy(&first);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     while first.alive("job") || first.root_alive() {
         assert!(
@@ -860,4 +892,169 @@ fn a_held_command_whose_room_does_not_come_ends_with_the_room_and_need() {
         "the notice does not explain the block: {notice:?}"
     );
     assert!(a.root_alive(), "the other workload was stopped");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_known_heavy_command_reached_by_exec_in_place_is_still_held() {
+    let pool = pool(1536);
+    let mut first = Workload::run(
+        domain(&pool, "first", false),
+        &[("job", heavy_until_released(600))],
+    );
+    wait_for_resident(&first, 550);
+    release_heavy(&first);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while first.alive("job") || first.root_alive() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first run did not end"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    wait_for_exit_recorded(&first);
+    drop(first);
+
+    let _a = Workload::start(domain(&pool, "a", false), &[("big", 900, 0, 0)]);
+    wait_for_resident(&_a, 850);
+
+    // Block child PID P as `/bin/sh` with 0 children on a FIFO so admission
+    // samples P before `exec`, then `exec` in-place into the known heavy command.
+    let cmd = format!("{{ read _ < \"$0/go_exec\"; exec {}; }}", heavy(600, 2, 3));
+    let b = Workload::gated(domain(&pool, "b", false), &[("job", cmd)]);
+    let fifo = b.dir.join("go_exec");
+    let c_fifo = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+    // SAFETY: NUL-terminated path for mkfifo inside the test's own temp dir.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    b.go(&["job"]);
+    let pid = b.pid("job") as u32;
+
+    let seen_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let seen_before = loop {
+        if let Some(seen) = b
+            .domain
+            .state
+            .lock()
+            .unwrap()
+            .admission
+            .get(&pid)
+            .and_then(|e| e.seen.as_ref())
+        {
+            break seen.line.clone();
+        }
+        assert!(
+            std::time::Instant::now() < seen_deadline,
+            "admission never sampled pid {pid} before exec"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        !seen_before.contains("heavy"),
+        "expected pre-exec shell line, got {seen_before:?}"
+    );
+
+    std::fs::write(&fifo, b"go\n").unwrap();
+
+    let hold_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !(b.waiting("job")
+        && matches!(
+            state(&b, "job"),
+            SessionProcessState::Held(Waiting {
+                reason: WaitReason::Memory,
+                ..
+            })
+        ))
+    {
+        assert!(
+            std::time::Instant::now() < hold_deadline,
+            "exec-in-place heavy command was not held: waiting={} state={:?}",
+            b.waiting("job"),
+            state(&b, "job")
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_known_heavy_command_reached_by_same_binary_exec_is_still_held() {
+    let pool = pool(1536);
+    let mut first = Workload::run(
+        domain(&pool, "first", false),
+        &[("job", heavy_until_released(600))],
+    );
+    wait_for_resident(&first, 550);
+    release_heavy(&first);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while first.alive("job") || first.root_alive() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first run did not end"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    wait_for_exit_recorded(&first);
+    drop(first);
+
+    let _a = Workload::start(domain(&pool, "a", false), &[("big", 900, 0, 0)]);
+    wait_for_resident(&_a, 850);
+
+    // Same-binary exec (`python3` -> `exec python3`): process name (`comm`) stays
+    // `python3`, while `/proc/<pid>/cmdline` changes to the known heavy command.
+    let wrapper = format!(
+        "python3 -c '{DIE_WITH_PARENT}import os,sys; open(sys.argv[1]).read(); code=open(sys.argv[2]).read(); os.execv(sys.executable, [\"python3\", \"-c\", code, \"heavy\"])' \"$0/go_exec\" \"$0/target.py\""
+    );
+    let b = Workload::gated(domain(&pool, "b", false), &[("job", wrapper)]);
+    std::fs::write(b.dir.join("target.py"), heavy_python_code(600, 2, 3)).unwrap();
+    let fifo = b.dir.join("go_exec");
+    let c_fifo = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+    // SAFETY: NUL-terminated path for mkfifo inside the test's own temp dir.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    b.go(&["job"]);
+    let pid = b.pid("job") as u32;
+
+    let seen_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let seen_before = loop {
+        if let Some(seen) = b
+            .domain
+            .state
+            .lock()
+            .unwrap()
+            .admission
+            .get(&pid)
+            .and_then(|e| e.seen.as_ref())
+        {
+            break seen.line.clone();
+        }
+        assert!(
+            std::time::Instant::now() < seen_deadline,
+            "admission never sampled wrapper pid {pid} before exec"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(
+        seen_before.starts_with("python3") && !seen_before.contains("heavy"),
+        "expected pre-exec python3 wrapper line, got {seen_before:?}"
+    );
+
+    std::fs::write(&fifo, b"go\n").unwrap();
+
+    let hold_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while !(b.waiting("job")
+        && matches!(
+            state(&b, "job"),
+            SessionProcessState::Held(Waiting {
+                reason: WaitReason::Memory,
+                ..
+            })
+        ))
+    {
+        assert!(
+            std::time::Instant::now() < hold_deadline,
+            "same-binary exec heavy command was not held: waiting={} state={:?}",
+            b.waiting("job"),
+            state(&b, "job")
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
