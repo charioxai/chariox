@@ -119,7 +119,7 @@ class OwnPicture:
         before, self._box = self._box, Gtk.Fixed()
         self._labels = {}
         self._buttons = {}
-        parts = self._look[screen]
+        parts = self._look["ringing_unknown" if screen == "ringing" and not call["name"] else screen]
         for surface, height in (("ground", size[1]), ("bar", round(self._status_height * self._scale))):
             paper = Gtk.Box()
             paper.set_size_request(size[0], height)
@@ -135,12 +135,12 @@ class OwnPicture:
             "status": call and self._status(call),
             "avatar": initials(name),
         }
-        name_letters = self._name_letters(texts["name"], parts["name"], size) if "name" in parts else 0
+        two_lines = "name" in parts and self._two_lines(texts["name"], parts["name"], size)
         buttons = {"answer": "Answer", "decline": "Decline", "hang_up": ""}
         for part, look in parts.items():
             if "box" not in look or (part == "time" and not self._status_height):
                 continue
-            place = self._place(look["box"], size, name_letters)
+            place = self._place(look["box"], size, two_lines)
             if "svg" in look:
                 self._box.put(self._icon(part, base, place), place["x"], place["y"])
             elif part in buttons:
@@ -157,17 +157,16 @@ class OwnPicture:
         self._window.add(self._box)
         self._box.show_all()
 
-    def _name_letters(self, name, look, size):
-        """As the page does (caller-heading.tsx): a long name gets smaller letters, down to a smallest size, and then an end of "…"."""
-        room = self._place(look["box"], size, look["largest"])["width"]
-        wide = self._label(name, look, look["largest"] * self._scale).get_layout().get_pixel_size()[0]
-        return look["largest"] if wide <= room else max(look["smallest"], look["largest"] * (room - self._scale) / wide)
+    def _two_lines(self, name, look, size):
+        """As on the page, a name that does not fit takes a second line, and what does not fit there ends in "…"."""
+        place = self._place(look["box"], size)
+        return self._label(name, look, place["letters"]).get_layout().get_pixel_size()[0] > place["width"]
 
-    def _place(self, box, size, name_letters):
+    def _place(self, box, size, two_lines=False):
         width, height = (edge / self._scale for edge in size)
         place = {
-            edge: (by_width * width + by_height * height + by_status * self._status_height + by_name * name_letters + rest) * self._scale
-            for edge, (by_width, by_height, by_status, by_name, rest) in box.items()
+            edge: (by_width * width + by_height * height + by_status * self._status_height + by_second_line * two_lines + rest) * self._scale
+            for edge, (by_width, by_height, by_status, by_second_line, rest) in box.items()
         }
         return {edge: value if edge == "letters" else round(value) for edge, value in place.items()}
 
@@ -195,9 +194,14 @@ class OwnPicture:
 
     def _label(self, text, look, letters):
         label = self._Gtk.Label(label=text)
-        self._style(label, f"* {{ font: {self._font(look, letters)}; letter-spacing: {look.get('spacing', 0) * letters}px; }}")
+        self._style(label, f"* {{ font: {self._font(look, letters)}; }}")
         if look.get("tabular"):
             self._style(label, '* { font-feature-settings: "tnum"; }')
+        # A browser sets letters between the dots too, GTK's own style only on them: a name would break into lines elsewhere.
+        attributes = self._Pango.AttrList()
+        attributes.insert(self._Pango.attr_letter_spacing_new(round(look.get("spacing", 0) * letters * self._Pango.SCALE)))
+        label.set_attributes(attributes)
+        label.get_pango_context().set_round_glyph_positions(False)
         return label
 
     def _put_text(self, text, look, base, place):
@@ -205,14 +209,23 @@ class OwnPicture:
         label = self._label(text, look, place["letters"])
         self._style(label, f"* {{ color: {look[base]['text']}; }}")
         wide = label.get_layout().get_pixel_size()[0]
-        if "smallest" in look and wide > place["width"]:
+        line = place["line"]
+        if "lineHeight" in look and wide > place["width"]:
+            # `line` is the last one's.
+            line -= round(look["lineHeight"] * self._scale)
+            attributes = label.get_attributes()
+            attributes.insert(self._Pango.attr_line_height_new_absolute(round(look["lineHeight"] * self._scale * self._Pango.SCALE)))
+            label.set_attributes(attributes)
+            label.set_line_wrap(True)
+            label.set_line_wrap_mode(self._Pango.WrapMode.WORD_CHAR)
+            label.set_lines(2)
             label.set_ellipsize(self._Pango.EllipsizeMode.END)
+            label.set_justify(self._Gtk.Justification.CENTER)
             label.set_max_width_chars(1)
-            label.set_xalign(0)
             wide = 0
         label.set_size_request(place["width"], -1)
         above = label.get_layout().get_baseline() // self._Pango.SCALE
-        self._box.put(label, place["x"] - max(0, wide - place["width"]) // 2, place["line"] - above)
+        self._box.put(label, place["x"] - max(0, wide - place["width"]) // 2, line - above)
         return label
 
     def _icon(self, part, base, place):
