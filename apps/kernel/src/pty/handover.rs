@@ -43,10 +43,36 @@ enum Gate {
 
 /// Lets a hot reload stop a PTY reader between two reads, so no byte is read
 /// into memory that the next program would not receive.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct ReaderGate {
     state: Mutex<Gate>,
     changed: Condvar,
+    /// Written to when a hold or stop is requested so a blocked `poll(-1)` on
+    /// the PTY master wakes immediately without periodic polling.
+    #[cfg(unix)]
+    wake: Option<(
+        std::os::unix::net::UnixStream,
+        std::os::unix::net::UnixStream,
+    )>,
+}
+
+impl Default for ReaderGate {
+    fn default() -> Self {
+        #[cfg(unix)]
+        let wake = std::os::unix::net::UnixStream::pair()
+            .ok()
+            .and_then(|(r, w)| {
+                r.set_nonblocking(true).ok()?;
+                w.set_nonblocking(true).ok()?;
+                Some((r, w))
+            });
+        Self {
+            state: Mutex::new(Gate::default()),
+            changed: Condvar::new(),
+            #[cfg(unix)]
+            wake,
+        }
+    }
 }
 
 impl ReaderGate {
@@ -79,6 +105,8 @@ impl ReaderGate {
             *state = Gate::Stopped;
         }
         self.changed.notify_all();
+        drop(state);
+        self.signal_wake();
     }
 
     pub(crate) fn finish(&self) {
@@ -97,6 +125,37 @@ impl ReaderGate {
         let mut state = self.lock();
         if *state == Gate::Open {
             *state = Gate::HoldRequested;
+        }
+        drop(state);
+        self.signal_wake();
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn wake_fd(&self) -> Option<std::os::fd::RawFd> {
+        use std::os::fd::AsRawFd;
+        self.wake.as_ref().map(|(read, _)| read.as_raw_fd())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn drain_wake(&self) {
+        use std::io::Read;
+        let Some((mut read, _)) = self.wake.as_ref().map(|(r, w)| (r, w)) else {
+            return;
+        };
+        let mut buf = [0_u8; 64];
+        loop {
+            match read.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    }
+
+    fn signal_wake(&self) {
+        #[cfg(unix)]
+        if let Some((_, mut write)) = self.wake.as_ref().map(|(r, w)| (r, w)) {
+            use std::io::Write;
+            let _ = write.write(&[1]);
         }
     }
 
@@ -307,5 +366,56 @@ mod reader_gate_tests {
         assert!(!gate.wait_held(Duration::ZERO));
         gate.finish();
         assert!(gate.hold(Duration::ZERO));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn row_2374_reader_gate_wakes_poll_immediately_on_hold_and_stop() {
+        let gate = Arc::new(ReaderGate::default());
+        let wake_fd = gate.wake_fd().expect("unix ReaderGate has wake fd");
+        let wait_once = |fd: std::os::fd::RawFd| {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ready = unsafe { libc::poll(&mut pfd, 1, 2_000) };
+            (ready, pfd.revents)
+        };
+        let gate_thread = Arc::clone(&gate);
+        let handle = std::thread::spawn(move || {
+            let (ready, revents) = wait_once(wake_fd);
+            assert_eq!(ready, 1);
+            assert_ne!(revents & libc::POLLIN, 0);
+            gate_thread.drain_wake();
+            assert!(gate_thread.checkpoint());
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        let started = Instant::now();
+        assert!(gate.hold(Duration::from_secs(1)));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "ReaderGate hold must wake blocked poll(-1) immediately without 100ms timeout (elapsed={elapsed:?})"
+        );
+        gate.release();
+        handle.join().unwrap();
+
+        let gate_stop = Arc::clone(&gate);
+        let handle = std::thread::spawn(move || {
+            let (ready, revents) = wait_once(wake_fd);
+            assert_eq!(ready, 1);
+            assert_ne!(revents & libc::POLLIN, 0);
+            gate_stop.drain_wake();
+            assert!(!gate_stop.checkpoint());
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        let started = Instant::now();
+        gate.stop();
+        handle.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "ReaderGate stop must wake blocked poll(-1) immediately"
+        );
     }
 }
