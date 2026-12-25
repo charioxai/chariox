@@ -3514,3 +3514,20 @@ test("row 2255: a completed agent_work_updated event notifies room.state subscri
     await h.room.close()
   }
 })
+
+test("row 2335: transport_resumed followed immediately by transport_reconnect_completed refreshes the Room once", async () => {
+  const h = harness(); await settle()
+  const count = (kind: string) => h.link.requests.filter(request => kind in request).length
+  const statesBefore = count("GetSessionState")
+  const historiesBefore = count("GetSessionHistoryOutline")
+  try {
+    h.link.emit({ event: "transport_closed", session_id: "r1", recoverable: true } as unknown as KernelEventRecord, { attachmentId: "attachment" })
+    h.link.emit({ event: "transport_resumed", session_id: "r1", resumed_from_event_id: 4, source: "client_reconnect" } as unknown as KernelEventRecord, { attachmentId: "attachment" })
+    h.link.emit({ event: "transport_reconnect_completed", session_id: "r1" } as unknown as KernelEventRecord, { attachmentId: "attachment" })
+    await settle()
+    assert.equal(count("GetSessionState") - statesBefore, 1, "one GetSessionState per reconnect pair")
+    assert.equal(count("GetSessionHistoryOutline") - historiesBefore, 1, "one GetSessionHistoryOutline per reconnect pair")
+  } finally {
+    await h.room.close()
+  }
+})
