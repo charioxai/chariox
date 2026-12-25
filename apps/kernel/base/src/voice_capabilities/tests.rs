@@ -741,7 +741,7 @@ fn row_1334_openai_realtime_session_update_uses_semantic_vad_without_blind_silen
     assert_eq!(input["transcription"]["model"], "gpt-4o-transcribe");
 }
 
-/// Row 1334: on a call the service ends the caller's turn after 0.3 s of silence, although a fixed silence cuts into a
+/// Row 1334: on a call the service ends the caller's turn after 0.2 s of silence, although a fixed silence cuts into a
 /// pause. That is on purpose: the reply is only made then, not heard. `calls/turn_end.rs` decides when the caller has
 /// finished, and drops the reply when they go on. Any session that does not hold its replies keeps the service's own
 /// judgement (the test above).
@@ -756,7 +756,7 @@ fn row_1334_a_call_lets_the_service_start_its_reply_after_a_short_silence() {
         *vad,
         serde_json::json!({
             "type": "server_vad",
-            "silence_duration_ms": 300,
+            "silence_duration_ms": 200,
             "create_response": true,
             "interrupt_response": true,
         })
