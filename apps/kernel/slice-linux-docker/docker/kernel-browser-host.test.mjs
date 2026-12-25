@@ -8639,3 +8639,169 @@ test("Row 2285 v6 review P2-5: freezeIdleShown checks pauseMedia before freezing
   assert.equal(host.audioPlayingTargets.has(targetId), true, "active live MediaStream call is detected before freeze");
   assert.equal(host.frozenTargets.has(targetId), false, "active muted/video-only live call must not freeze");
 }, { shownIdleMs: 30, unwatchedMediaPauseMs: 15, backgroundFreezeMs: 30 }));
+
+test("Row 2406: cold start with saved window_layout sizes the active front tab before first load, keeps background tabs asleep (#4260), and skips screenshot wait only for restore", () => using(async ({ host, chromium, connection }, root) => {
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 2,
+    active_tab_id: "host-tab-front1",
+    groups: [],
+    tabs: [
+      { tab_id: "host-tab-bg0", url: "https://example.com/bg-zero", title: "Background Zero" },
+      { tab_id: "host-tab-front1", url: "https://example.com/front-one", title: "Front One" },
+    ],
+    card_frames: [],
+    window_layout: { width: 390, height: 704 },
+  }));
+
+  const send = connection.send;
+  const bounds = { width: 1280, height: 888, windowState: "normal" };
+  const keepaliveBounds = { width: 1280, height: 921, windowState: "normal" };
+  let activeTargetId = null;
+  const events = [];
+  const startCalls = [];
+  const origStart = chromium.start.bind(chromium);
+  chromium.start = async options => {
+    startCalls.push(options);
+    return origStart(options);
+  };
+  connection.send = async (method, params, session) => {
+    if (method === "Target.activateTarget") activeTargetId = params.targetId;
+    if (method === "Browser.getWindowForTarget") {
+      if (!fixture.popups.includes(params.targetId)) events.push({ kind: "getWindow", targetId: params.targetId });
+      return fixture.popups.includes(params.targetId)
+        ? { windowId: 8, bounds: { ...keepaliveBounds } }
+        : { windowId: 7, bounds: { ...bounds } };
+    }
+    if (method === "Browser.setWindowBounds") {
+      if (params.windowId === 8) { Object.assign(keepaliveBounds, params.bounds); return {}; }
+      events.push({ kind: "setWindowBounds", bounds: { ...params.bounds } });
+      Object.assign(bounds, params.bounds);
+      return {};
+    }
+    if (method === "Emulation.setDeviceMetricsOverride") {
+      events.push({ kind: "setMetrics", session, width: params.width, height: params.height });
+    }
+    if (method === "Page.navigate") {
+      events.push({ kind: "navigate", session, url: params.url });
+    }
+    if (method === "Page.captureScreenshot") {
+      events.push({ kind: "captureScreenshot", session });
+    }
+    if (method === "Page.getLayoutMetrics") {
+      return { cssVisualViewport: { scale: 1, zoom: 1, pageX: 0, pageY: 0 }, cssLayoutViewport: { clientWidth: bounds.width, clientHeight: bounds.height - 88 } };
+    }
+    return send(method, params, session);
+  };
+  const reconcile = host.reconcile.bind(host);
+  host.reconcile = async options => {
+    host.tabGroups = { active: async () => activeTargetId, sync: async () => true, close() {}, keepalive: async () => {}, viewport: () => null };
+    return reconcile(options);
+  };
+
+  const recovered = await host.request({ op: "start" });
+  assert.equal(recovered.active_tab_id, "host-tab-front1", "front tab stays active after restart");
+  assert.deepEqual(startCalls.at(-1)?.windowLayout, { width: 390, height: 704 }, "saved windowLayout is passed before Chrome launch");
+  assert.deepEqual(host.pageSize("host-tab-front1"), { width: 390, height: 704 });
+  assert.equal(host.deferredRestoreTabs.has("host-tab-bg0"), true, "background tab stays asleep under #4260 lazy restore");
+  assert.equal(host.deferredRestoreTabs.has("host-tab-front1"), false, "front tab is not deferred");
+
+  const frontTarget = host.tabs.get("host-tab-front1").target_id;
+  const bgTarget = host.tabs.get("host-tab-bg0").target_id;
+  const resizeGetWindow = events.filter(e => e.kind === "getWindow");
+  assert.equal(resizeGetWindow[0]?.targetId, frontTarget, "restoreWindowLayout must target the active front tab, not tab 0");
+  assert.notEqual(resizeGetWindow[0]?.targetId, bgTarget);
+
+  const boundsIdx = events.findIndex(e => e.kind === "setWindowBounds");
+  const navEvents = events.filter(e => e.kind === "navigate");
+  const firstNavIdx = events.findIndex(e => e.kind === "navigate");
+  assert(boundsIdx >= 0 && firstNavIdx > boundsIdx, "Browser.setWindowBounds runs before front tab Page.navigate");
+  const metricsBeforeNav = events.slice(0, firstNavIdx).filter(e => e.kind === "setMetrics" && e.width === 390 && e.height === 704);
+  assert(metricsBeforeNav.length >= 1, `front tab laid out at 390x704 before first navigate (got ${metricsBeforeNav.length})`);
+  assert.deepEqual(navEvents.map(e => e.url), ["https://example.com/front-one"], "only the front page navigates at cold start, and only once");
+  assert(!events.some(e => e.kind === "captureScreenshot"), "no Page.captureScreenshot during cold-start restore");
+
+  const persisted = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+  assert.deepEqual(persisted.tabs.map(t => t.url), ["https://example.com/bg-zero", "https://example.com/front-one"]);
+  assert.deepEqual(persisted.window_layout, { width: 390, height: 704 });
+  assert.equal(persisted.active_tab_id, "host-tab-front1");
+}, { realCdp: true }));
+
+test("Row 2406: cold start with no saved layout at all restores tabs directly at default geometry without window resize", () => using(async ({ host, chromium, connection }, root) => {
+  await host.request({ op: "open", url: "https://example.com/one" });
+  const second = await host.request({ op: "open", url: "https://example.com/two" });
+  assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).window_layout, null);
+
+  const send = connection.send;
+  const moves = [];
+  const startCalls = [];
+  const origStart = chromium.start.bind(chromium);
+  chromium.start = async options => {
+    startCalls.push(options);
+    return origStart(options);
+  };
+  connection.send = async (method, params, session) => {
+    if (method === "Browser.setWindowBounds" && params.windowId === 7) moves.push(params.bounds);
+    return send(method, params, session);
+  };
+
+  chromium.child.exitCode = 1;
+  const recovered = await host.request({ op: "start" });
+  assert.equal(startCalls.at(-1)?.windowLayout, null);
+  assert.deepEqual(moves, []);
+  assert.equal(host.windowLayout, null);
+  assert.equal(host.resizeSettled, null);
+  assert.equal(recovered.active_tab_id, second.active_tab_id);
+  assert.deepEqual(recovered.tabs.map(t => t.url), ["https://example.com/one", "https://example.com/two"]);
+}));
+
+test("Row 2406: an agent opening a page with nobody looking inherits restored windowLayout without stealing foreground", () => using(async ({ host, chromium, connection }) => {
+  const first = await host.request({ op: "open", url: "https://example.com/person" });
+  const send = connection.send;
+  const bounds = { width: 1280, height: 888, windowState: "normal" };
+  const keepaliveBounds = { width: 1280, height: 921, windowState: "normal" };
+  let screenshots = 0;
+  connection.send = async (method, params, session) => {
+    if (method === "Browser.getWindowForTarget") return fixture.popups.includes(params.targetId)
+      ? { windowId: 8, bounds: { ...keepaliveBounds } }
+      : { windowId: 7, bounds: { ...bounds } };
+    if (method === "Browser.setWindowBounds") {
+      if (params.windowId === 8) { Object.assign(keepaliveBounds, params.bounds); return {}; }
+      Object.assign(bounds, params.bounds);
+      return {};
+    }
+    if (method === "Page.captureScreenshot") screenshots++;
+    return send(method, params, session);
+  };
+  await host.request({ op: "resize", tab_id: first.tab_id, generation: first.generation, width: 900, height: 600 });
+  Object.assign(bounds, { width: 1280, height: 888 });
+  chromium.child.exitCode = 1;
+  const recovered = await host.request({ op: "start" });
+  const agentOpened = await host.request({ op: "open", url: "https://example.com/agent-page", _agent_input: true });
+  assert.equal(agentOpened.active_tab_id, recovered.active_tab_id, "agent open stays in background");
+  assert.deepEqual(host.pageSize(agentOpened.tab_id), { width: 900, height: 600 }, "agent page inherits restored windowLayout");
+  assert.equal(screenshots, 0, "no screenshot frame wait during restore or open");
+}));
+
+test("Row 2407: reconcile announces personSelection before activating the restored active tab so tab-groups fold cannot pull focus back to tab 0", () => using(async ({ host, connection }) => {
+  const first = await host.request({ op: "open", url: "https://example.com/bg-zero" });
+  const second = await host.request({ op: "open", url: "https://example.com/front-one" });
+  const firstTarget = host.tabs.get(first.tab_id).target_id;
+  const secondTarget = host.tabs.get(second.tab_id).target_id;
+  const order = [];
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === "Target.activateTarget") order.push(["activate", params.targetId]);
+    return origSend(method, params, session);
+  };
+  host.tabGroups = {
+    active: async () => firstTarget,
+    personSelection: async () => { order.push(["personSelection"]); },
+    close() {},
+  };
+  host.pendingActive = { tab_id: second.tab_id, until: Date.now() + 30_000 };
+  const state = await host.reconcile({ readOnly: true, focusWindow: true });
+  assert.equal(state.active_tab_id, second.tab_id);
+  const psIdx = order.findIndex(([kind]) => kind === "personSelection");
+  const actIdx = order.findIndex(([kind, target]) => kind === "activate" && target === secondTarget);
+  assert.ok(psIdx >= 0 && actIdx > psIdx, `personSelection must precede Target.activateTarget for restored active tab: ${JSON.stringify(order)}`);
+}));

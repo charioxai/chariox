@@ -552,3 +552,143 @@ test('row 1341: headed owned desktop without native-display refuses clearly when
   if(savedWorker!==undefined)process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER=savedWorker;
  }
 });
+
+test('row 2406: an agent resize without any viewer still waits for a drawn frame before a click in the newly exposed area',async()=>{
+ const {host,tab,calls}=fixture();
+ host.displays=new Map();
+ host.mirror={streams:new Map()};
+ let frameDrawn=false,releaseFrame;
+ const frameHeld=new Promise(resolve=>{releaseFrame=resolve;});
+ const send=(await host.browser.resolvePageTarget()).connection.send;
+ host.browser={
+  resolvePageTarget:async()=>({sessionId:'s',connection:{send:async(m,p,sid,opts)=>{
+   calls.push([m,p]);
+   if(m==='Page.captureScreenshot'){await frameHeld;frameDrawn=true;return {data:''};}
+   return send(m,p,sid,opts);
+  }}}),
+  inputCapture:{visibility:async()=>true},
+ };
+ let resized=false;
+ const pending=resizeBrowserPage(host,tab,{...command,width:1280,height:1040}).then(res=>{resized=true;return res;});
+ await new Promise(resolve=>setTimeout(resolve,20));
+ assert.equal(resized,false,'unwatched agent resize must wait for Page.captureScreenshot so a subsequent click in the newly exposed area is not dropped');
+ releaseFrame();
+ assert.deepEqual(await pending,{width:1280,height:1040});
+ assert.equal(frameDrawn,true);
+ // Follow-up click in the newly exposed area (y=950 > 800) succeeds after the drawn frame settled.
+ const {inputHostTab}=await import('./kernel-browser-input.mjs');
+ const sent=[];
+ const cdp={send:async(method,params)=>{sent.push([method,params]);if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'f',loaderId:'d'}}};return {};}};
+ const browser={resolvePageTarget:async()=>({connection:cdp,sessionId:'s'}),resolveInputTarget:async()=>({connection:cdp,sessionId:'s'}),inputCapture:{run:async(_c,_s,fn)=>fn()}};
+ await inputHostTab(browser,{...tab,document_id:'d'},{kind:'click',x:120,y:950},{viewport:{css_width:host.pageSize(tab.tab_id).width,css_height:host.pageSize(tab.tab_id).height}});
+ const press=sent.find(([m,p])=>m==='Input.dispatchMouseEvent'&&p.type==='mousePressed');
+ assert(press,'click in newly exposed area dispatched after resize frame');
+ assert.deepEqual([press[1].x,press[1].y],[120,950]);
+});
+
+test('row 2406: cold-start restore resize (waitForFrame: false) skips Page.captureScreenshot and never waits for resize_frame_timeout',async()=>{
+ const {host,tab,calls}=fixture(),timings=[];
+ host.displays=new Map();
+ host.mirror={streams:new Map()};
+ host.timing=name=>timings.push(name);
+ const send=(await host.browser.resolvePageTarget()).connection.send;
+ host.browser={
+  resolvePageTarget:async()=>({sessionId:'s',connection:{send:async(m,p)=>{
+   if(m==='Page.captureScreenshot')return new Promise(()=>{});
+   return send(m,p);
+  }}}),
+  inputCapture:{visibility:async()=>{calls.push('visibility');return true;}},
+ };
+ const started=performance.now();
+ assert.deepEqual(await resizeBrowserPage(host,tab,command,undefined,{waitForFrame:false}),{width:900,height:600});
+ const elapsed=performance.now()-started;
+ assert(elapsed<250,`cold-start restore resize must not wait 1 s: ${Math.round(elapsed)} ms`);
+ assert.deepEqual(timings,[]);
+ assert(!calls.includes('visibility'),'cold-start restore resize does not probe renderer visibility');
+ assert(!calls.some(call=>Array.isArray(call)&&call[0]==='Page.captureScreenshot'));
+ assert.deepEqual(host.resizeSettled,{width:900,height:600});
+});
+
+test('row 2406: a person looking via unparked display or Mirror2 still gets a drawn frame after resize',async()=>{
+ for(const viewer of ['display','mirror_with_parked_display']){
+  const {host,tab,calls}=fixture();
+  if(viewer==='mirror_with_parked_display'){
+   host.displays=new Map([['s',{tab_id:'t',parked:true,invalidate(){}}]]);
+   host.mirror={streams:new Map([['m1',{tab_id:'t'}]])};
+  }
+  host.browser.inputCapture={visibility:async()=>true};
+  assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});
+  const at=method=>calls.findIndex(call=>Array.isArray(call)&&call[0]===method);
+  assert(at('Page.captureScreenshot')>at('layout'),`expected Page.captureScreenshot after layout for ${viewer}`);
+ }
+});
+
+test('row 2406: several windows with different sizes resize independently and keep their own bounds',async()=>{
+ const tabA={tab_id:'a',target_id:'TA'},tabB={tab_id:'b',target_id:'TB'};
+ const winBounds=new Map([[7,{width:1280,height:888,windowState:'normal'}],[12,{width:1000,height:788,windowState:'normal'}]]);
+ const sizes=new Map([['a',{width:1280,height:800}],['b',{width:1000,height:700}]]);
+ const captures=[];
+ const host={
+  generation:1,tabs:new Map([['a',tabA],['b',tabB]]),
+  displays:new Map([['da',{tab_id:'a',parked:false,invalidate(){}}],['db',{tab_id:'b',parked:false,invalidate(){}}]]),
+  pageSize:id=>sizes.get(id),
+  nativeWindowInventoryAvailable:()=>false,
+  browser:{
+   nativeViewport:async tid=>{
+    const b=winBounds.get(tid==='TA'?7:12);
+    return {target_id:tid,width:b.width,height:b.height-88};
+   },
+   resolvePageTarget:async tid=>({
+    sessionId:`s-${tid}`,
+    connection:{send:async(m,p,sid)=>{
+     if(m==='Browser.getWindowForTarget'){const wid=p.targetId==='TA'?7:12;return {windowId:wid,bounds:{...winBounds.get(wid)}};}
+     if(m==='Browser.setWindowBounds'){Object.assign(winBounds.get(p.windowId),p.bounds);return {};}
+     if(m==='Page.captureScreenshot'){captures.push(sid);return {data:''};}
+     return {};
+    }},
+   }),
+   inputCapture:{visibility:async()=>true},
+  },
+  chromium:{desktop:{binding:()=>({})},display:{owned:true}},
+  chromeWindows:{retire(){}},
+  closeCompositors:async()=>{},
+  setLayout:async(t,_o,size)=>{sizes.set(t.tab_id,{...size});},
+  stateSignal:{notify(){}},
+  rebindWindows:async()=>{},
+ };
+ assert.deepEqual(await resizeBrowserPage(host,tabA,{op:'resize',tab_id:'a',generation:1,width:900,height:600}),{width:900,height:600});
+ assert.deepEqual(winBounds.get(7),{width:900,height:688,windowState:'normal'});
+ assert.deepEqual(winBounds.get(12),{width:1000,height:788,windowState:'normal'},'second window untouched when first window resizes');
+ assert.deepEqual(await resizeBrowserPage(host,tabB,{op:'resize',tab_id:'b',generation:1,width:500,height:400}),{width:500,height:400});
+ assert.deepEqual(winBounds.get(12),{width:500,height:488,windowState:'normal'});
+ assert.deepEqual(winBounds.get(7),{width:900,height:688,windowState:'normal'},'first window untouched when second window resizes');
+ assert.deepEqual(captures,['s-TA','s-TB']);
+});
+
+test('row 2406: a hidden page still draws no frame on resize even when a person is looking',async()=>{
+ const {host,tab,calls}=fixture();
+ host.mirror={streams:new Map([['m1',{tab_id:'t'}]])};
+ host.browser.inputCapture={visibility:async()=>false};
+ assert.deepEqual(await resizeBrowserPage(host,tab,command),{width:900,height:600});
+ assert(!calls.some(call=>Array.isArray(call)&&call[0]==='Page.captureScreenshot'));
+ assert.deepEqual(host.resizeSettled,{width:900,height:600});
+});
+
+test('row 2406: headless resize accounts for launchWindowSize when measuring initial inset',async()=>{
+ const tab={tab_id:'t',target_id:'T'};
+ const bounds={width:1300,height:937,windowState:'normal'};
+ const layouts=[];
+ const host={
+  generation:1,tabs:new Map([['t',tab]]),displays:new Map(),pageSize:()=>({width:1280,height:800}),
+  browser:{resolvePageTarget:async()=>({sessionId:'s',connection:{send:async(m,p)=>{
+   if(m==='Browser.setWindowBounds')Object.assign(bounds,p.bounds);
+   return {windowId:7,bounds:{...bounds}};
+  }}})},
+  chromium:{desktop:{binding:()=>null},launchWindowSize:{width:1300,height:850}},
+  chromeWindows:{retire(){}},closeCompositors:async()=>{},
+  setLayout:async(_t,_o,size)=>layouts.push(size),stateSignal:{notify(){}},rebindWindows:async()=>{},
+ };
+ assert.deepEqual(await resizeBrowserPage(host,tab,{...command,width:1300,height:850}),{width:1300,height:850});
+ assert.deepEqual(bounds,{width:1300,height:937,windowState:'normal'},'inset stays 0x87 rather than being poisoned by displayGeometry diff');
+ assert.deepEqual(layouts,[{width:1300,height:850}]);
+});
