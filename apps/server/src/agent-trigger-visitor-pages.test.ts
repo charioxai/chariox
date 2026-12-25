@@ -8,15 +8,15 @@ const empty = {agent_id: "agent", agent_alias: "Guide", online: true, enabled: t
 
 function fixture(kept: string | null = null) {
   const asked: Array<[string, Record<string, unknown>]> = []
-  let invocation: object = {status: "accepted", outcome: "queued"}, picture: object | undefined, stored = kept
+  let invocation: object = {status: "accepted", outcome: "queued"}, resendAnswer: object = {}, picture: object | undefined, stored = kept
   const answer = (how: string) => async (build: (at: typeof address) => Record<string, unknown>) => {
     const request = build(address);asked.push([how, request])
     const kind = Object.keys(request)[0]!
     return ({OpenAgentTriggerVisitor: {AgentTriggerVisitorOpened: {visitor: "visitor-1"}}, ReadAgentTriggerTranscript: {AgentTriggerTranscript: {page: empty}},
-      InvokeAgentTrigger: {AgentTriggerInvoked: {invocation}}, ReadAgentTriggerPicture: {WorkspaceFileContent: {content: picture}}, ResendTriggerDelivery: {}} as Record<string, object>)[kind]
+      InvokeAgentTrigger: {AgentTriggerInvoked: {invocation}}, ReadAgentTriggerPicture: {WorkspaceFileContent: {content: picture}}, ResendTriggerDelivery: resendAnswer} as Record<string, object>)[kind]
   }
   const pages = new VisitorPages({read: answer("read"), send: answer("send")} as never, {get: () => stored, set: value => {stored = value}})
-  return {pages, asked, stored: () => stored, invocationIs: (value: object) => {invocation = value}, pictureIs: (bytes: Buffer, more = {}) => {picture = {content_base64: bytes.toString("base64"), size_bytes: bytes.length, ...more}}}
+  return {pages, asked, stored: () => stored, invocationIs: (value: object) => {invocation = value}, resendIs: (value: object) => {resendAnswer = value}, pictureIs: (bytes: Buffer, more = {}) => {picture = {content_base64: bytes.toString("base64"), size_bytes: bytes.length, ...more}}}
 }
 
 test("row 2091: every request names the visitor the machine gave, asked for once and kept", async () => {
@@ -47,6 +47,16 @@ test("row 2091: a refused message says why in a sentence", async () => {
     f.invocationIs({status})
     await assert.rejects(f.pages.send("hello"), {message: words})
   }
+})
+
+test("row 2091: a refused resend throws the refusal sentence instead of reporting sent", async () => {
+  const f = fixture()
+  for (const [status, words] of [["limit_reached", "This page takes no more messages today."], ["busy", "Agent busy; retry shortly."]]) {
+    f.resendIs({AgentTriggerInvoked: {invocation: {status}}})
+    await assert.rejects(f.pages.resend("prompt"), {message: words})
+  }
+  f.resendIs({AgentTriggerInvoked: {invocation: {status: "accepted", outcome: "queued"}}})
+  await f.pages.resend("prompt")
 })
 
 test("row 2091: only a picture by its first bytes is shown", async () => {

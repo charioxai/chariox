@@ -35,7 +35,7 @@ export function showTriggerPage(source: TriggerPageSource): TriggerPageView {
   const expanded = new Set<string>()
   let nextBefore: number | null = null, earlierShown = false, drawn = "", activity = ""
   /** What the last button did, shown until its answer is there; or why it did nothing. */
-  let answerDue = false
+  let answerDue = false, sending = false
   const tell = (words: string, taken = false) => { notice.textContent = words; answerDue = taken }
   const tellWhy = (error: unknown) => tell(error instanceof Error ? error.message : String(error))
   const escapeHtml = (value: string) => value.replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[char]!)
@@ -69,15 +69,23 @@ export function showTriggerPage(source: TriggerPageSource): TriggerPageView {
     }
     offlineHint.textContent = pageHint(value, source.stranger)
     offlineHint.hidden = !offlineHint.textContent
-    input.disabled = send.disabled = !takesMessages(value)
+    input.disabled = !takesMessages(value)
+    send.disabled = sending || input.disabled
     render()
   }
   const workspaceImages = new AgentTriggerImages(async reference => {
     const picture = pictures.get(reference)
     if (!picture) return { kind: "unavailable", message: "image unavailable" }
-    const blob = await source.picture(picture.prompt_id, picture.image).catch(() => null)
-    // The next read draws again and so asks for it once more.
-    if (!blob) { drawn = ""; return { kind: "unavailable", message: "image unavailable" } }
+    let blob: Blob | null
+    try {
+      blob = await source.picture(picture.prompt_id, picture.image)
+    } catch {
+      // Transient read failure: clear drawn so the next read tries again.
+      drawn = ""
+      return { kind: "unavailable", message: "image unavailable" }
+    }
+    // Null means the picture can never be shown (missing, >8 MB, or not an image): keep drawn so polls do not clear selection.
+    if (!blob) return { kind: "unavailable", message: "image unavailable" }
     return { kind: "loaded", src: URL.createObjectURL(blob), sizeBytes: blob.size }
   })
   setMarkdownWorkspaceImageLoader(workspaceImages.load)
@@ -114,13 +122,14 @@ export function showTriggerPage(source: TriggerPageSource): TriggerPageView {
   })
   form.addEventListener("submit", async event => {
     event.preventDefault()
-    if (!input.value.trim()) return
+    if (sending || !input.value.trim()) return
+    sending = true
     send.disabled = true
     try {
       const outcome = await source.send(input.value)
       input.value = ""; tell(`Message ${outcome}.`, true)
     } catch (error) { tellWhy(error) }
-    finally { send.disabled = input.disabled }
+    finally { sending = false; send.disabled = input.disabled }
   })
   let shown = false
   return {

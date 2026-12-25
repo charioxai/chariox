@@ -31,17 +31,21 @@ export class VisitorPages implements TriggerPageSource {
     return picture && new Blob([Uint8Array.from(atob(picture.base64), char => char.charCodeAt(0))], { type: picture.mime })
   }
 
-  async send(prompt: string): Promise<string> {
-    const visitor = await this.known()
-    const answer = await this.connection.send<{ AgentTriggerInvoked: { invocation: Invocation } }>(address => ({ InvokeAgentTrigger: { ...address, input: { prompt }, visitor } }))
-    const { invocation } = answer.AgentTriggerInvoked
+  private checkInvocation(invocation: Invocation): string {
     if (invocation.status === "accepted") return invocation.outcome
     throw Error(sentence(invocation.status === "invalid_input" ? invocation.message : refusals[invocation.status][1]))
   }
 
+  async send(prompt: string): Promise<string> {
+    const visitor = await this.known()
+    const answer = await this.connection.send<{ AgentTriggerInvoked: { invocation: Invocation } }>(address => ({ InvokeAgentTrigger: { ...address, input: { prompt }, visitor } }))
+    return this.checkInvocation(answer.AgentTriggerInvoked.invocation)
+  }
+
   async resend(promptId: string): Promise<void> {
     const visitor = await this.known()
-    await this.connection.send(({ session_id }) => ({ ResendTriggerDelivery: { session_id, prompt_id: promptId, visitor } }))
+    const answer = await this.connection.send<{ AgentTriggerInvoked?: { invocation: Invocation } }>(({ session_id }) => ({ ResendTriggerDelivery: { session_id, prompt_id: promptId, visitor } }))
+    if (answer?.AgentTriggerInvoked) this.checkInvocation(answer.AgentTriggerInvoked.invocation)
   }
 
   private async page(before: number | null): Promise<Conversation> {

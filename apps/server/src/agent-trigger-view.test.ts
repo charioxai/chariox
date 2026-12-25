@@ -59,3 +59,47 @@ test("row 2091: \"Message queued.\" goes when the answer is there; a refusal sta
   assert.equal(part("#notice").textContent, "This page takes no more messages today.")
   assert.equal(part("#prompt").value, "And on Sunday?")
 })
+
+test("row 2091: a poll while send is in flight keeps Send disabled and blocks duplicate submission", async () => {
+  let finish!: (outcome: string) => void
+  let sends = 0
+  const { view, part, submit } = await openPage(() => { sends += 1; return new Promise(resolve => { finish = resolve }) })
+  view.show(page())
+  const pending = submit("Slow first message")
+  assert.equal(part("#send").disabled, true)
+  // A 1s poll returns before the slow send completes: Send must stay disabled.
+  view.show(page())
+  assert.equal(part("#send").disabled, true, "poll must not re-enable Send while a send is in flight")
+  await submit("Slow first message")
+  assert.equal(sends, 1, "second submit while in flight must be ignored")
+  finish("queued")
+  await pending
+  assert.equal(part("#send").disabled, false)
+})
+
+test("row 2091: a permanently unavailable picture does not force redraws on subsequent polls", async () => {
+  const origParts = new Map<string, Part>()
+  const part = (name: string) => origParts.get(name) ?? origParts.set(name, new Part()).get(name)!
+  const doc = { querySelector: part, querySelectorAll: () => [], title: "" }
+  Object.assign(globalThis, { document: doc, window: { addEventListener() {} } })
+  let throwOnRead = false
+  const { showTriggerPage } = await import("@chariox/agent-trigger-gateway/view")
+  const view = showTriggerPage({
+    earlier: async () => { throw Error("not asked") },
+    picture: async () => { if (throwOnRead) throw Error("offline"); return null },
+    resend: async () => {},
+    send: async () => "queued",
+  })
+  const loader = (doc as unknown as Record<symbol, { workspaceImageLoader?: (el: unknown, ref: string) => Promise<unknown> }>)[Symbol.for("chariox.markdown.image-state.v1")]?.workspaceImageLoader
+  assert.ok(loader, "showTriggerPage installs its workspace image loader")
+  const withPic = page(turn({ images: ["img-1.png"], answers: [{ text: "![pic](img-1.png)", at_ms: 190 }] }))
+  view.show(withPic)
+  const afterFirst = part("#conversation").drawn
+  await loader({}, "img-1.png")
+  view.show(withPic)
+  assert.equal(part("#conversation").drawn, afterFirst, "permanently unavailable image must not clear drawn and wipe selection")
+  throwOnRead = true
+  await loader({}, "img-1.png")
+  view.show(withPic)
+  assert.equal(part("#conversation").drawn, afterFirst + 1, "transient image failure still triggers retry redraw")
+})
