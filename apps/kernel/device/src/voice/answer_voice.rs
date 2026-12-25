@@ -13,6 +13,9 @@ const TOO_SLOW: &str = "voice_too_slow";
 #[derive(Default)]
 pub struct AnswerVoice {
     began: bool,
+    /// When set, skip cloud TTS and speak only through the phone's own local voice without
+    /// emitting a Room notice (used when speech recognition already confirmed the phone is offline).
+    local_only: bool,
     /// Why the chosen service does not speak.
     failed: Option<String>,
     /// Why the phone's own voice does not speak either.
@@ -20,6 +23,13 @@ pub struct AnswerVoice {
 }
 
 impl AnswerVoice {
+    pub fn local_only() -> Self {
+        Self {
+            local_only: true,
+            ..Self::default()
+        }
+    }
+
     pub async fn say(
         &mut self,
         service: &Arc<VoiceService>,
@@ -28,7 +38,7 @@ impl AnswerVoice {
         vault: UserCredentialVaultConfig,
     ) -> Result<UtteranceReady, DaemonError> {
         let chosen = service.selected_service();
-        if chosen != VoiceProvider::Local && self.failed.is_none() {
+        if !self.local_only && chosen != VoiceProvider::Local && self.failed.is_none() {
             let wait = if self.began { LATER_SOUND } else { FIRST_SOUND };
             let said = chosen_voice(service, owner, sentence, vault, chosen, wait).await;
             match said {

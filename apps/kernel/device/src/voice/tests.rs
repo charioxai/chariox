@@ -1127,6 +1127,33 @@ async fn row_1409_the_room_says_when_the_locked_phone_has_no_voice_at_all() {
     assert!(body.contains("could not be reached") && body.contains("Download it"));
 }
 
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row2432_local_only_answer_voice_skips_cloud_and_speaks_immediately() {
+    use super::answer_voice::AnswerVoice;
+    let tmp = TestTempDir::new("voice-locked-phone-local-only");
+    // Bind a listener that would catch any unexpected cloud TTS connection.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/speech", listener.local_addr().unwrap());
+    let (service, engine, vault) = phone_with_a_cloud_voice(&tmp, url, true).await;
+    let mut voice = AnswerVoice::local_only();
+    let ready = voice
+        .say(&service, OWNER, "No connection right now.", vault)
+        .await
+        .unwrap();
+    assert!(ready.total_bytes > 0);
+    let seen = engine.seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].1, "No connection right now.");
+    drop(seen);
+    assert_eq!(voice.notice(&service), None);
+    assert!(
+        listener.accept().is_err(),
+        "local_only AnswerVoice must skip cloud TTS without opening a network connection"
+    );
+}
+
 #[tokio::test]
 async fn cloud_voice_never_follows_redirects_and_scrubs_provider_errors() {
     // 1. Redirect refusal (`redirects(0)`): target server must never receive a request.

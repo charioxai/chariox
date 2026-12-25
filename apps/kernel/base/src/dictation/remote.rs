@@ -17,6 +17,9 @@ const REMOTE_PARTIAL_TIMEOUT: Duration = Duration::from_secs(12);
 /// so a blackholed cellular connection falls back to on-device speech recognition promptly instead
 /// of hanging for 100 s.
 const REMOTE_FINAL_TIMEOUT: Duration = Duration::from_secs(25);
+/// Short ceiling for live calls and locked-phone voice commands so a slow or stalled network falls
+/// back to the on-device model quickly on the same recorded audio.
+const REMOTE_CALLER_TIMEOUT: Duration = Duration::from_secs(3);
 const TRIM_FRAME_BYTES: usize = (DICTATION_SAMPLE_RATE_HZ as usize / 50) * 2; // 20 ms = 640 B
 const TRIM_PAD_FRAMES: usize = 13; // 260 ms lead/trail safety padding around active speech
 const REMOTE_CHUNK_MAX_FRAMES: usize = 20 * 50; // 20 s max per remote final-pass chunk (< 30 s model window)
@@ -55,12 +58,22 @@ impl PoolState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RemoteTimeout {
+    /// Regular prompt-bar dictation: each <= 20 s chunk gets its own ceiling so a long
+    /// recording split into several chunks is never cut off by one total budget.
+    PerChunk(Duration),
+    /// Caller / locked-phone speech: the entire utterance shares one short total ceiling.
+    TotalBudget(Duration),
+}
+
 pub struct SpeechServices {
     openai: String,
     elevenlabs: String,
     pool: Mutex<PoolState>,
     idle_pool_ttl: Duration,
     final_timeout: Duration,
+    caller_timeout: Duration,
     #[cfg(any(test, feature = "test-support"))]
     allow_insecure_prewarm: bool,
 }
@@ -112,6 +125,7 @@ impl Default for SpeechServices {
             pool: Mutex::new(PoolState::new()),
             idle_pool_ttl: IDLE_POOL_TTL,
             final_timeout: REMOTE_FINAL_TIMEOUT,
+            caller_timeout: REMOTE_CALLER_TIMEOUT,
             #[cfg(any(test, feature = "test-support"))]
             allow_insecure_prewarm: false,
         }
@@ -257,18 +271,55 @@ impl SpeechServices {
         pcm: &[u8],
         languages: &RecognitionLanguages,
     ) -> Result<String, DaemonError> {
+        self.transcribe_with_timeout(
+            provider,
+            key,
+            pcm,
+            languages,
+            RemoteTimeout::PerChunk(self.final_timeout),
+        )
+    }
+
+    pub fn transcribe_caller(
+        &self,
+        provider: DictationProvider,
+        key: &str,
+        pcm: &[u8],
+        languages: &RecognitionLanguages,
+    ) -> Result<String, DaemonError> {
+        self.transcribe_with_timeout(
+            provider,
+            key,
+            pcm,
+            languages,
+            RemoteTimeout::TotalBudget(self.caller_timeout),
+        )
+    }
+
+    fn transcribe_with_timeout(
+        &self,
+        provider: DictationProvider,
+        key: &str,
+        pcm: &[u8],
+        languages: &RecognitionLanguages,
+        timeout: RemoteTimeout,
+    ) -> Result<String, DaemonError> {
         let key = Self::validate_key(key)?;
         let Some(trimmed) = trim_remote_pcm(pcm) else {
             return Ok(String::new());
         };
         let chunks = split_remote_pcm_chunks(trimmed);
+        let (single_timeout, total_deadline) = match timeout {
+            RemoteTimeout::PerChunk(per_chunk) => (per_chunk, None),
+            RemoteTimeout::TotalBudget(total) => (total, Some(Instant::now() + total)),
+        };
         if chunks.len() == 1 {
             let text = self.transcribe_trimmed_with_timeout(
                 provider,
                 key,
                 trimmed,
                 languages,
-                Some(self.final_timeout),
+                Some(single_timeout),
             )?;
             return Ok(filter_unexpected_script(&text, languages));
         }
@@ -277,12 +328,22 @@ impl SpeechServices {
             let Some(trimmed_chunk) = trim_remote_pcm(chunk) else {
                 continue;
             };
+            let chunk_timeout = match total_deadline {
+                Some(deadline) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(network());
+                    }
+                    remaining
+                }
+                None => single_timeout,
+            };
             let part = self.transcribe_trimmed_with_timeout(
                 provider,
                 key,
                 trimmed_chunk,
                 languages,
-                Some(self.final_timeout),
+                Some(chunk_timeout),
             )?;
             let filtered = filter_unexpected_script(&part, languages);
             if !filtered.is_empty() {
@@ -440,6 +501,7 @@ impl SpeechServices {
             pool: Mutex::new(PoolState::new()),
             idle_pool_ttl: IDLE_POOL_TTL,
             final_timeout: REMOTE_FINAL_TIMEOUT,
+            caller_timeout: REMOTE_CALLER_TIMEOUT,
             allow_insecure_prewarm: false,
         }
     }
@@ -452,6 +514,7 @@ impl SpeechServices {
             pool: Mutex::new(PoolState::new()),
             idle_pool_ttl: IDLE_POOL_TTL,
             final_timeout: REMOTE_FINAL_TIMEOUT,
+            caller_timeout: REMOTE_CALLER_TIMEOUT,
             allow_insecure_prewarm: true,
         }
     }
@@ -464,6 +527,7 @@ impl SpeechServices {
             pool: Mutex::new(PoolState::new()),
             idle_pool_ttl,
             final_timeout: REMOTE_FINAL_TIMEOUT,
+            caller_timeout: REMOTE_CALLER_TIMEOUT,
             allow_insecure_prewarm: false,
         }
     }
@@ -476,6 +540,20 @@ impl SpeechServices {
             pool: Mutex::new(PoolState::new()),
             idle_pool_ttl: IDLE_POOL_TTL,
             final_timeout,
+            caller_timeout: REMOTE_CALLER_TIMEOUT,
+            allow_insecure_prewarm: false,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_test_with_caller_timeout(url: String, caller_timeout: Duration) -> Self {
+        Self {
+            openai: url.clone(),
+            elevenlabs: url,
+            pool: Mutex::new(PoolState::new()),
+            idle_pool_ttl: IDLE_POOL_TTL,
+            final_timeout: REMOTE_FINAL_TIMEOUT,
+            caller_timeout,
             allow_insecure_prewarm: false,
         }
     }

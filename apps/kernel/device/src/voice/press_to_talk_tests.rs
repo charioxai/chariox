@@ -952,3 +952,217 @@ async fn a_player_that_hangs_is_ended_and_nobody_waits_for_it() {
         hangs("", 400_000)
     );
 }
+
+#[tokio::test]
+async fn row2432_voice_check_completes_on_phone_before_sound_leaves_for_remote_stt() {
+    struct OrderingVoiceCheck {
+        result: VoiceMatch,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl CallerVoiceCheck for OrderingVoiceCheck {
+        fn compare(&self, _pcm_16khz: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+            let result = self.result;
+            let events = Arc::clone(&self.events);
+            Box::pin(async move {
+                events.lock().unwrap().push("voice_check_start");
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                events.lock().unwrap().push("voice_check_done");
+                Ok(result)
+            })
+        }
+    }
+
+    struct RemoteOrderingTranscriber {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl CallTranscriber for RemoteOrderingTranscriber {
+        fn early_decode(&self) -> bool {
+            true
+        }
+
+        fn leaves_phone(&self) -> bool {
+            true
+        }
+
+        fn transcribe_16khz_pcm<'a>(&'a self, _sound: &'a [u8]) -> CallFuture<'a, String> {
+            let events = Arc::clone(&self.events);
+            Box::pin(async move {
+                events.lock().unwrap().push("remote_stt_start");
+                Ok("turn on the porch light".to_owned())
+            })
+        }
+    }
+
+    // 1. Another person's voice on a PIN-locked phone: voice check rejects on-phone, ZERO sound leaves.
+    let other_events = Arc::new(Mutex::new(Vec::new()));
+    let (mic_other, _) = microphone(&[(3_000, 1_400), (0, 2_000)]);
+    let heard_other = listen(
+        mic_other,
+        Arc::new(RemoteOrderingTranscriber {
+            events: Arc::clone(&other_events),
+        }),
+        Some(Arc::new(OrderingVoiceCheck {
+            result: VoiceMatch::AnotherVoice,
+            events: Arc::clone(&other_events),
+        })),
+        |_| {},
+    )
+    .await;
+    assert_eq!(heard_other.state, LockTalkState::AnotherVoice);
+    let seen_other = other_events.lock().unwrap().clone();
+    assert!(
+        !seen_other.contains(&"remote_stt_start"),
+        "sound must not leave the phone when voice check fails: {seen_other:?}"
+    );
+
+    // 2. Owner's voice on a PIN-locked phone: voice check finishes BEFORE remote STT starts.
+    let owner_events = Arc::new(Mutex::new(Vec::new()));
+    let (mic_owner, _) = microphone(&[(3_000, 1_400), (0, 2_000)]);
+    let heard_owner = listen(
+        mic_owner,
+        Arc::new(RemoteOrderingTranscriber {
+            events: Arc::clone(&owner_events),
+        }),
+        Some(Arc::new(OrderingVoiceCheck {
+            result: VoiceMatch::Fits,
+            events: Arc::clone(&owner_events),
+        })),
+        |_| {},
+    )
+    .await;
+    assert_eq!(heard_owner.state, LockTalkState::Heard);
+    assert_eq!(heard_owner.words, "turn on the porch light");
+    let seen_owner = owner_events.lock().unwrap().clone();
+    let check_done = seen_owner
+        .iter()
+        .rposition(|e| *e == "voice_check_done")
+        .expect("voice check must complete");
+    let first_remote = seen_owner
+        .iter()
+        .position(|e| *e == "remote_stt_start")
+        .expect("remote STT must run after owner voice fits");
+    assert!(
+        check_done < first_remote,
+        "voice check must complete before any sound leaves for remote STT: {seen_owner:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn row2432_offline_locked_answer_speaks_short_localized_fallback_within_budget() {
+    struct ScriptedFeed {
+        items: VecDeque<(Duration, Option<String>)>,
+    }
+
+    impl SpokenSentenceFeed for ScriptedFeed {
+        fn next_sentence(
+            &mut self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>>
+        {
+            let next = self.items.pop_front();
+            Box::pin(async move {
+                match next {
+                    Some((delay, item)) => {
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        item
+                    }
+                    None => None,
+                }
+            })
+        }
+    }
+
+    // 1. Offline / stalled agent (no sentence arrives within budget): must emit localized spoken
+    // fallback right at the deadline instead of hanging silently.
+    let mut stalled = ScriptedFeed {
+        items: VecDeque::from([(Duration::from_secs(60), Some("Too late.".into()))]),
+    };
+    let mut spoken_en = Vec::new();
+    let started = Instant::now();
+    let (answer_en, used_fallback_en) = collect_spoken_answer(
+        &mut stalled,
+        Some((OFFLINE_FIRST_SENTENCE_WAIT, offline_spoken_reply("en"))),
+        600,
+        |sentence, _| spoken_en.push(sentence),
+    )
+    .await;
+    assert!(used_fallback_en);
+    assert_eq!(answer_en, "No connection right now.");
+    assert_eq!(spoken_en, vec!["No connection right now."]);
+    assert_eq!(started.elapsed(), OFFLINE_FIRST_SENTENCE_WAIT);
+
+    // 2. Spanish phone/voice language emits Spanish short phrase.
+    let mut empty = ScriptedFeed {
+        items: VecDeque::new(),
+    };
+    let mut spoken_es = Vec::new();
+    let (answer_es, used_fallback_es) = collect_spoken_answer(
+        &mut empty,
+        Some((OFFLINE_FIRST_SENTENCE_WAIT, offline_spoken_reply("es_ES"))),
+        600,
+        |sentence, _| spoken_es.push(sentence),
+    )
+    .await;
+    assert!(used_fallback_es);
+    assert_eq!(answer_es, "Ahora mismo no hay conexión.");
+    assert_eq!(spoken_es, vec!["Ahora mismo no hay conexión."]);
+
+    // 3. Normal online agent answering streams all sentences untouched.
+    let mut online = ScriptedFeed {
+        items: VecDeque::from([
+            (Duration::from_secs(1), Some("First sentence.".into())),
+            (Duration::from_secs(2), Some("Second sentence.".into())),
+        ]),
+    };
+    let mut spoken_online = Vec::new();
+    let (answer_online, used_fallback_online) =
+        collect_spoken_answer(&mut online, None, 600, |sentence, _| {
+            spoken_online.push(sentence)
+        })
+        .await;
+    assert!(!used_fallback_online);
+    assert_eq!(answer_online, "First sentence. Second sentence.");
+    assert_eq!(spoken_online, vec!["First sentence.", "Second sentence."]);
+
+    // 4. Online answer taking longer than 30 s (e.g. 31 s with tool calls) must NOT be cut off
+    // or replaced with "No connection right now." — the real answer is spoken and shown.
+    let mut slow_online = ScriptedFeed {
+        items: VecDeque::from([
+            (
+                Duration::from_secs(31),
+                Some("Your flight departs at 18:45.".into()),
+            ),
+            (Duration::from_secs(1), Some("Gate B12 is open now.".into())),
+        ]),
+    };
+    let mut spoken_slow = Vec::new();
+    let (answer_slow, used_fallback_slow) =
+        collect_spoken_answer(&mut slow_online, None, 600, |sentence, _| {
+            spoken_slow.push(sentence)
+        })
+        .await;
+    assert!(!used_fallback_slow);
+    assert_eq!(
+        answer_slow,
+        "Your flight departs at 18:45. Gate B12 is open now."
+    );
+    assert_eq!(
+        spoken_slow,
+        vec!["Your flight departs at 18:45.", "Gate B12 is open now."]
+    );
+
+    // 5. Local ask_spoken error while online never speaks "No connection right now."; offline does.
+    assert_eq!(ask_error_spoken_line(false, "en"), None);
+    assert_eq!(ask_error_spoken_line(false, "es"), None);
+    assert_eq!(
+        ask_error_spoken_line(true, "en"),
+        Some("No connection right now.")
+    );
+    assert_eq!(
+        ask_error_spoken_line(true, "es_ES"),
+        Some("Ahora mismo no hay conexión.")
+    );
+}
