@@ -162,45 +162,6 @@ impl ShownContacts {
             && text
                 .chars()
                 .all(|character| character.is_ascii_digit() || " -()./+".contains(character));
-        if !text.is_empty() && !is_number {
-            if let Some(spelled) = super::name_match::extract_spelled_query(query) {
-                if !spelled.unfinished {
-                    let spelled_exact: Vec<&'a Person> = self
-                        .people
-                        .iter()
-                        .filter(|person| super::name_match::person_spelled_exact(person, &spelled))
-                        .collect();
-                    if !spelled_exact.is_empty() {
-                        return spelled_exact;
-                    }
-                }
-                let scored: Vec<_> = self
-                    .people
-                    .iter()
-                    .filter_map(|person| {
-                        let matched = super::name_match::person_spelled_near(person, &spelled)?;
-                        Some((matched, person.details.name.to_lowercase(), person))
-                    })
-                    .collect();
-                let mut spelled_near = super::name_match::keep_best_tier(scored, 10);
-                // Any contact whose name begins with the heard letter prefix (e.g. `rii` -> `Riikka`)
-                // is kept alongside near matches so a cut-off or partial spelling never narrows to the wrong person.
-                if let Some(prefix) = super::name_match::spelled_prefix_stem(&spelled) {
-                    for person in &self.people {
-                        if super::name_match::person_word_starts_with(person, &prefix)
-                            && !spelled_near
-                                .iter()
-                                .any(|existing| existing.ids == person.ids)
-                        {
-                            spelled_near.push(person);
-                        }
-                    }
-                }
-                if !spelled_near.is_empty() {
-                    return spelled_near;
-                }
-            }
-        }
         let digits = digits(&text);
         let other = crate::calls::other_name(&text);
         let query_words: Vec<String> = text
@@ -242,13 +203,19 @@ impl ShownContacts {
                             && (same_phone_number(&phone.number, &text)
                                 || self::digits(&phone.number).contains(&digits))
                     }
-                    Item::Email(email) => holds_substr(&email.address),
+                    Item::Email(email) => {
+                        holds_whole_words(&email.address)
+                            || (text.contains('@') && holds_substr(&email.address))
+                    }
                     Item::Alias(alias) => {
                         holds_whole_words(alias)
                             || (!other.is_empty()
                                 && crate::calls::other_names_in(alias).any(|name| name == other))
                     }
-                    Item::Handle(handle) => holds_substr(&handle.value),
+                    Item::Handle(handle) => {
+                        holds_whole_words(&handle.value)
+                            || (text.contains('@') && holds_substr(&handle.value))
+                    }
                     Item::CardLine(_) | Item::NotSameAs(_) | Item::JoinedId(_) => false,
                 });
             if is_whole {
@@ -257,16 +224,57 @@ impl ShownContacts {
             }
             let is_prefix = holds_prefix(&details.name)
                 || details.organization.as_deref().is_some_and(holds_prefix)
-                || details
-                    .items
-                    .iter()
-                    .any(|item| matches!(item, Item::Alias(alias) if holds_prefix(alias)));
+                || details.items.iter().any(|item| match item {
+                    Item::Alias(alias) => holds_prefix(alias),
+                    Item::Email(email) => holds_prefix(&email.address),
+                    Item::Handle(handle) => holds_prefix(&handle.value),
+                    _ => false,
+                });
             if is_prefix {
                 prefix_only.push(person);
             }
         }
+        // Exact full-query match comes first so contacts with initials ("J. R. R. Tolkien",
+        // "A. B. C. Plumbing", "a.b.c@foo.com") are never hijacked by spelled-row parsing.
         if !whole_exact.is_empty() || text.is_empty() || is_number {
             return whole_exact;
+        }
+        if let Some(spelled) = super::name_match::extract_spelled_query(query) {
+            if !spelled.unfinished {
+                let spelled_exact: Vec<&'a Person> = self
+                    .people
+                    .iter()
+                    .filter(|person| super::name_match::person_spelled_exact(person, &spelled))
+                    .collect();
+                if !spelled_exact.is_empty() {
+                    return spelled_exact;
+                }
+            }
+            let scored: Vec<_> = self
+                .people
+                .iter()
+                .filter_map(|person| {
+                    let matched = super::name_match::person_spelled_near(person, &spelled)?;
+                    Some((matched, person.details.name.to_lowercase(), person))
+                })
+                .collect();
+            let mut spelled_near = super::name_match::keep_best_tier(scored, 10);
+            // Any contact whose name begins with the heard letter prefix (e.g. `rii` -> `Riikka`)
+            // is kept alongside near matches so a cut-off or partial spelling never narrows to the wrong person.
+            if let Some(prefix) = super::name_match::spelled_prefix_stem(&spelled) {
+                for person in &self.people {
+                    if super::name_match::person_word_starts_with(person, &prefix)
+                        && !spelled_near
+                            .iter()
+                            .any(|existing| existing.ids == person.ids)
+                    {
+                        spelled_near.push(person);
+                    }
+                }
+            }
+            if !spelled_near.is_empty() {
+                return spelled_near;
+            }
         }
         let near = self.near_matching(&text);
         if prefix_only.is_empty() {

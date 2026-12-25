@@ -145,48 +145,46 @@ fn numbers_named(people: &[Person], said: &str) -> Vec<NamedNumber> {
 /// "my brother". When the query carries an explicit spelled letter row (`"R I I K K A"`, `"R double I double K A"`),
 /// an exact spelled match takes priority over the word before it.
 pub(crate) fn numbers_called(contacts: &ShownContacts, said: &str) -> Vec<NamedNumber> {
-    if let Some(spelled) = crate::person_contacts::name_match::extract_spelled_query(said) {
-        if spelled.unfinished {
-            // Unfinished spelling (e.g. ending in dangling "double"): never auto-dial.
-            return Vec::new();
-        }
-        let mut wanted_label: Option<&'static str> = None;
-        let mut wanted_digits: Option<String> = None;
-        for word in &spelled.other_words {
-            if let Some(label) = phone_label_from_word(word) {
-                wanted_label = Some(label);
-            } else if (3..=4).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_digit()) {
-                wanted_digits = Some(word.clone());
-            }
-        }
-        let exact_people: Vec<&Person> = contacts
-            .people()
-            .iter()
-            .filter(|person| {
-                crate::person_contacts::name_match::person_spelled_exact(person, &spelled)
-                    && phones(person).any(|phone| !digits_of(&phone.number).is_empty())
-            })
-            .collect();
-        if !exact_people.is_empty() {
-            let filtered = numbers_of(&exact_people, |_, phone| {
-                let label_ok =
-                    wanted_label.is_none_or(|w| phone.label.map(phone_label_name) == Some(w));
-                let digits_ok = wanted_digits
-                    .as_deref()
-                    .is_none_or(|d| digits_of(&phone.number).ends_with(d));
-                label_ok && digits_ok
-            });
-            if !filtered.is_empty() {
-                return filtered;
-            }
-            return numbers_of(&exact_people, |_, _| true);
-        }
-        // Spelled row present with no exact match: never auto-dial from the misheard words before it.
-        return Vec::new();
-    }
+    // Check exact saved full-query names first so contacts with initials ("J. R. R. Tolkien",
+    // "A. B. C. Plumbing", "J. WU") remain directly callable and never trap in a spelled-row loop.
     let named = numbers_named(contacts.people(), said);
     if !named.is_empty() {
         return named;
+    }
+    if let Some(spelled) = crate::person_contacts::name_match::extract_spelled_query(said) {
+        if !spelled.unfinished {
+            let mut wanted_label: Option<&'static str> = None;
+            let mut wanted_digits: Option<String> = None;
+            for word in &spelled.other_words {
+                if let Some(label) = phone_label_from_word(word) {
+                    wanted_label = Some(label);
+                } else if (3..=4).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_digit())
+                {
+                    wanted_digits = Some(word.clone());
+                }
+            }
+            let exact_people: Vec<&Person> = contacts
+                .people()
+                .iter()
+                .filter(|person| {
+                    crate::person_contacts::name_match::person_spelled_exact(person, &spelled)
+                        && phones(person).any(|phone| !digits_of(&phone.number).is_empty())
+                })
+                .collect();
+            if !exact_people.is_empty() {
+                // Never fall back to another number when the caller asked for a specific label or last digits.
+                return numbers_of(&exact_people, |_, phone| {
+                    let label_ok =
+                        wanted_label.is_none_or(|w| phone.label.map(phone_label_name) == Some(w));
+                    let digits_ok = wanted_digits
+                        .as_deref()
+                        .is_none_or(|d| digits_of(&phone.number).ends_with(d));
+                    label_ok && digits_ok
+                });
+            }
+        }
+        // Unfinished or non-exact spelled row: never auto-dial from a shorter/misheard match.
+        return Vec::new();
     }
     let said = other_name(said);
     if said.is_empty() {
@@ -242,19 +240,14 @@ pub(crate) fn near_numbers_called(contacts: &ShownContacts, said: &str) -> Vec<N
         if !best_people.is_empty() {
             let mut found = Vec::new();
             for person in best_people {
-                let filtered = numbers_of(&[person], |_, phone| {
+                found.extend(numbers_of(&[person], |_, phone| {
                     let label_ok =
                         wanted_label.is_none_or(|w| phone.label.map(phone_label_name) == Some(w));
                     let digits_ok = wanted_digits
                         .as_deref()
                         .is_none_or(|d| digits_of(&phone.number).ends_with(d));
                     label_ok && digits_ok
-                });
-                if !filtered.is_empty() {
-                    found.extend(filtered);
-                } else {
-                    found.extend(numbers_of(&[person], |_, _| true));
-                }
+                }));
             }
             return found;
         }
@@ -316,19 +309,14 @@ pub(crate) fn near_numbers_called(contacts: &ShownContacts, said: &str) -> Vec<N
     let best_people = crate::person_contacts::name_match::keep_best_tier(scored, 5);
     let mut found = Vec::new();
     for person in best_people {
-        let filtered = numbers_of(&[person], |_, phone| {
+        found.extend(numbers_of(&[person], |_, phone| {
             let label_ok =
                 wanted_label.is_none_or(|w| phone.label.map(phone_label_name) == Some(w));
             let digits_ok = wanted_digits
                 .as_deref()
                 .is_none_or(|d| digits_of(&phone.number).ends_with(d));
             label_ok && digits_ok
-        });
-        if !filtered.is_empty() {
-            found.extend(filtered);
-        } else {
-            found.extend(numbers_of(&[person], |_, _| true));
-        }
+        }));
     }
     found
 }
@@ -1320,5 +1308,118 @@ mod tests {
 
         // "Ann" must NEVER reach "Hannah".
         assert!(near_numbers_called(&contacts, "Ann").is_empty());
+    }
+
+    #[test]
+    fn review_4325_unfinished_spelled_never_auto_dials_and_initials_remain_callable() {
+        let mobile = ContactPhoneLabel::Mobile;
+        let contacts = ShownContacts::of_test_contacts(vec![
+            contact(
+                "1",
+                "Ann Smith",
+                &[("+15550001001", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "2",
+                "Annette Brown",
+                &[("+15550001002", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "3",
+                "J. R. R. Tolkien",
+                &[("+15550001003", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "4",
+                "J. WU",
+                &[("+15550001004", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "5",
+                "A. B. C. Plumbing",
+                &[("+15550001005", mobile)],
+                None,
+                false,
+                false,
+            ),
+        ]);
+
+        assert!(
+            numbers_called(&contacts, "A double N double").is_empty(),
+            "unfinished spelled row must never auto-dial"
+        );
+        let near = near_numbers_called(&contacts, "A double N double");
+        let near_names: Vec<&str> = near.iter().map(NamedNumber::exact_name).collect();
+        assert!(
+            near_names.contains(&"Ann Smith") && near_names.contains(&"Annette Brown"),
+            "unfinished spelled row must return both Ann Smith and Annette Brown to ask: {near_names:?}"
+        );
+
+        assert_eq!(
+            numbers_called(&contacts, "J. R. R. Tolkien")
+                .iter()
+                .map(NamedNumber::exact_name)
+                .collect::<Vec<_>>(),
+            ["J. R. R. Tolkien"]
+        );
+        assert_eq!(
+            numbers_called(&contacts, "J. R. R. Tolkien (mobile, ending 1003)")
+                .iter()
+                .map(NamedNumber::exact_name)
+                .collect::<Vec<_>>(),
+            ["J. R. R. Tolkien"]
+        );
+        assert_eq!(
+            numbers_called(&contacts, "J. WU")
+                .iter()
+                .map(NamedNumber::exact_name)
+                .collect::<Vec<_>>(),
+            ["J. WU"]
+        );
+        assert_eq!(
+            numbers_called(&contacts, "A. B. C. Plumbing")
+                .iter()
+                .map(NamedNumber::exact_name)
+                .collect::<Vec<_>>(),
+            ["A. B. C. Plumbing"]
+        );
+
+        // P2 #6: explicit label or last digits that fit no saved number must NEVER dial or suggest another number.
+        assert!(
+            numbers_called(&contacts, "A double N work").is_empty(),
+            "spelled contact with unmatched label must never dial mobile instead"
+        );
+        assert!(
+            near_numbers_called(&contacts, "A double N work").is_empty(),
+            "spelled near contact with unmatched label must never suggest another number"
+        );
+        assert!(
+            numbers_called(&contacts, "A double N ending 9999").is_empty(),
+            "spelled contact with unmatched last digits must never dial another number"
+        );
+        assert!(
+            near_numbers_called(&contacts, "A double N ending 9999").is_empty(),
+            "spelled near contact with unmatched last digits must never suggest another number"
+        );
+        assert!(
+            near_numbers_called(&contacts, "Anette work").is_empty(),
+            "phonetic near contact with unmatched label must never suggest another number"
+        );
+        assert!(
+            near_numbers_called(&contacts, "Anette ending 9999").is_empty(),
+            "phonetic near contact with unmatched last digits must never suggest another number"
+        );
     }
 }
