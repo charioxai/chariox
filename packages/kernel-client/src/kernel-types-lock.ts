@@ -9,6 +9,7 @@ export type DeviceLockCommand =
   /** Which agent the person sees on this device's own screen: a double press of the power key talks to it. */
   | { readonly action: "talk_to"; readonly agent?: LockTalkAgent }
   | { readonly action: "set_talk_while_locked"; readonly on: boolean }
+  | { readonly action: "set_hey_phone_while_locked"; readonly on: boolean }
   | { readonly action: "set_pin"; readonly current_pin?: string; readonly new_pin: string }
   | { readonly action: "clear_pin"; readonly current_pin: string }
   | { readonly action: "set_auto_lock"; readonly seconds?: number }
@@ -73,6 +74,10 @@ export interface DeviceLockState {
   readonly talk?: LockTalk
   /** Whether a double press of the power key talks to an agent. Absent: the person was not asked yet. */
   readonly talk_while_locked?: boolean
+  /** Whether "Hey phone" listens for the owner's voice while locked. Off unless turned on. */
+  readonly hey_phone_while_locked?: boolean
+  /** Plain pause reason while "Hey phone" is turned on but paused. */
+  readonly hey_phone_status?: string
 }
 
 /** `listening` alone means that the microphone records. */

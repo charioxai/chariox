@@ -7,11 +7,14 @@ import { deviceLockRequest, deviceLockResource, kernelTalksWhileLocked, type Ker
 import { useOptionalResource } from "./data/use-resource.js"
 import { reportUiError } from "./ui-error.js"
 
-/** What the person agrees to, in one honest sentence. */
-export const talkWhileLockedRisk = "Someone who imitates your voice, or plays a recording of it, can use your Apps and give your agents work while the phone is locked."
-
-/** How it is used, on the question and in Settings. */
+/** How it is used when no voice print is recorded yet. */
 export const talkWhileLockedUse = "Press the power button twice and speak. The phone answers only you: record your voice in Settings → Voice."
+
+/** How it is used once the owner's voice print is already recorded. */
+export const talkWhileLockedReadyUse = "Press the power button twice and speak. The phone answers only you."
+
+/** How "Hey phone" works in Settings. */
+export const heyPhoneWhileLockedUse = "Say \"Hey phone\", then what you want. It listens only on this phone and answers only your voice. Pauses during calls."
 
 /** Tells the phone which agent is open on its screen, and returns whether the person still has to be asked. */
 export function useTalkWhileLocked(

@@ -377,6 +377,8 @@ pub enum LockCommand {
     },
     /// Whether a double press of the power key talks to an agent, also while the device is locked.
     SetTalkWhileLocked { on: bool },
+    /// Whether "Hey phone" listens for the owner's voice while the device is locked. Off by default.
+    SetHeyPhoneWhileLocked { on: bool },
     /// Sets the idle/screen-off auto-lock delay in seconds (`None` = manual lock only).
     SetAutoLock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -927,6 +929,13 @@ pub struct LockState {
     /// Whether a double press of the power key talks to an agent. `None`: the person was not asked yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub talk_while_locked: Option<bool>,
+    /// Whether "Hey phone" listens for the owner's voice while locked. Off unless turned on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hey_phone_while_locked: Option<bool>,
+    /// Plain reason when "Hey phone" is turned on but paused (for example, voice not recorded or its microphone
+    /// disconnected). Absent when off or listening normally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hey_phone_status: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

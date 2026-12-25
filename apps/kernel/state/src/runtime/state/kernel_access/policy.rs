@@ -114,10 +114,10 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    /// An owner's agent (`reach:<run>`) has the owner's authority here and, through the
-    /// gateway, on the owner's other kernels: no card, passkey or /sudo, except what goes
-    /// through the person (payments, secrets).
-    pub fn authorize_reach_request(
+    /// Non-lock reach authorization checks (`HumanOnly`, `Excluded`, `PersonCard`, self-deadline,
+    /// empty session_id). Must run before waiting for a locked-phone PIN unlock so forbidden
+    /// requests fail immediately without prompting the owner.
+    pub fn authorize_reach_request_policy(
         &self,
         id: &str,
         request: &LocalDaemonRequest,
@@ -135,7 +135,6 @@ impl KernelRuntimeState {
                 }
             }
         }
-        self.refuse_request_while_locked(&caller.agent_id, request)?;
         if self.answers_a_person_only_card(request) {
             self.audit_human_only_denial(id, &caller.owner_user_id);
             return Err(Refusal::PersonCard.error());
@@ -162,6 +161,21 @@ impl KernelRuntimeState {
             ));
         }
         Ok(())
+    }
+
+    /// An owner's agent (`reach:<run>`) has the owner's authority here and, through the
+    /// gateway, on the owner's other kernels: no card, passkey or /sudo, except what goes
+    /// through the person (payments, secrets).
+    pub fn authorize_reach_request(
+        &self,
+        id: &str,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        self.authorize_reach_request_policy(id, request)?;
+        let caller = self
+            .reach_for_id(id)
+            .ok_or_else(|| error("reach ended: the agent's run is no longer live"))?;
+        self.refuse_request_while_locked(&caller.agent_id, request)
     }
 
     /// Who a linked-kernel directory request acts for: the owner's own grant holder, or the owner's Room agent

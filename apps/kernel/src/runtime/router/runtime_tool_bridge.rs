@@ -372,6 +372,8 @@ impl CommandRouter {
         reach: &crate::runtime::state::reach::ReachCaller,
         request: crate::local::LocalDaemonRequest,
     ) -> Result<serde_json::Value, DaemonError> {
+        self.runtime_state
+            .authorize_reach_request_policy(&reach.id, &request)?;
         self.hold_owner_agent_request(reach, &request).await?;
         self.runtime_state
             .authorize_reach_request(&reach.id, &request)?;
