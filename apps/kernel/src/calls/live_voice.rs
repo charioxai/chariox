@@ -683,6 +683,7 @@ pub async fn run_live_voice(
     let mut last_downlink_in_hz: u32 = DEFAULT_CALL_SAMPLE_RATE_HZ;
     let mut downlink_resampler: Option<Pcm16Resampler> = None;
     let mut outbound_hpf = TelephonyHighPass::new(DEFAULT_CALL_SAMPLE_RATE_HZ);
+    let mut leading_silence = super::reply_trim::ReplyLeadingSilenceTrimmer::new();
     let shaper_cfg = outbound_hpf.config();
     crate::logging::info_with_fields(
         "calls.audio.shaper",
@@ -1212,6 +1213,7 @@ pub async fn run_live_voice(
                             session_healthy = true;
                             if reply.replaced_by_the_new_one() {
                                 outbound.truncate(reply.earlier);
+                                leading_silence.reset();
                             }
                             conversation.time(|timer| timer.mark(CallVoiceStage::SynthFirstAudio, Instant::now()));
                             last_downlink_in_hz = sample_rate_hz;
@@ -1228,8 +1230,19 @@ pub async fn run_live_voice(
                             let in_bytes = pcm.len();
                             let mut resampled = resampler.process(&pcm);
                             outbound_hpf.process_in_place(&mut resampled);
-                            let out_bytes = resampled.len();
-                            outbound.extend(resampled);
+                            let trimmed = leading_silence.process(&resampled);
+                            if let Some(trimmed_ms) = trimmed.trimmed_leading_silence_ms {
+                                crate::logging::info_with_fields(
+                                    "calls.audio.trim",
+                                    "reply leading silence trimmed",
+                                    serde_json::json!({
+                                        "call_id": conversation.call_id,
+                                        "trimmed_leading_silence_ms": trimmed_ms,
+                                    }),
+                                );
+                            }
+                            let out_bytes = trimmed.pcm.len();
+                            outbound.extend(trimmed.pcm);
                             if audio_verbose {
                                 crate::logging::info_with_fields(
                                     "calls.audio.verbose",
@@ -1301,6 +1314,7 @@ pub async fn run_live_voice(
                                 resampler.reset();
                             }
                             outbound_hpf.reset();
+                            leading_silence.reset();
                             if !was_paused_locally {
                                 if was_playing {
                                     let _ = sink.stop_playback();
@@ -1393,6 +1407,7 @@ pub async fn run_live_voice(
                                     local_barge_in.reset();
                                     turn_tracker.on_response_started(held_early);
                                     reply.started(outbound.len());
+                                    leading_silence.reset();
                                     conversation.voice_reply_began();
                                     if outbound.is_empty() {
                                         pacer.reset_burst();
@@ -1407,9 +1422,32 @@ pub async fn run_live_voice(
                                     if let Some(resampler) = downlink_resampler.as_mut() {
                                         let mut tail = resampler.flush();
                                         outbound_hpf.process_in_place(&mut tail);
-                                        outbound.extend(tail);
+                                        let trimmed = leading_silence.process(&tail);
+                                        if let Some(trimmed_ms) = trimmed.trimmed_leading_silence_ms {
+                                            crate::logging::info_with_fields(
+                                                "calls.audio.trim",
+                                                "reply leading silence trimmed",
+                                                serde_json::json!({
+                                                    "call_id": conversation.call_id,
+                                                    "trimmed_leading_silence_ms": trimmed_ms,
+                                                }),
+                                            );
+                                        }
+                                        outbound.extend(trimmed.pcm);
                                         resampler.reset();
                                     }
+                                    let flushed = leading_silence.finish();
+                                    if let Some(trimmed_ms) = flushed.trimmed_leading_silence_ms {
+                                        crate::logging::info_with_fields(
+                                            "calls.audio.trim",
+                                            "reply leading silence trimmed",
+                                            serde_json::json!({
+                                                "call_id": conversation.call_id,
+                                                "trimmed_leading_silence_ms": trimmed_ms,
+                                            }),
+                                        );
+                                    }
+                                    outbound.extend(flushed.pcm);
                                     outbound_hpf.reset();
                                     if outbound.is_empty() {
                                         local_pause = None;
@@ -1614,6 +1652,7 @@ pub async fn run_live_voice(
                 }
                 downlink_resampler = None;
                 outbound_hpf.reset();
+                leading_silence.reset();
                 pending_resume = turn_tracker.plan_resume(early_frames.voiced, was_mid_reply);
                 schedule_warm_sink(&mut warm_task, &sink);
                 continue 'session;

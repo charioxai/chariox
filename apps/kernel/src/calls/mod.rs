@@ -28,6 +28,7 @@ pub mod playback_pacer;
 pub mod policy;
 pub mod qmi_voice;
 pub mod remote_audio;
+pub mod reply_trim;
 pub mod resampler;
 pub mod speaker_profile;
 pub mod system_prompt;
