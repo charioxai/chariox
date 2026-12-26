@@ -748,14 +748,44 @@ impl AppSounds {
             .is_some_and(|s| s.run == run && s.sought == Some(position_ms))
     }
 
-    /// Whether the list of this App has a song from this folder.
-    pub fn plays_from(&self, user: &str, installation: &str, folder: &str) -> bool {
-        self.lock().sessions.get(user).is_some_and(|session| {
-            session.installation == installation
-                && session.items.iter().any(|item| {
-                    matches!(&item.source, SoundSource::Song { grant_id, .. } if grant_id == folder)
-                })
-        })
+    /// The person took `folder` back: stops the session if the current song comes from it;
+    /// otherwise keeps playing and drops any queued songs from `folder`.
+    pub fn drop_folder(&self, user: &str, installation: &str, folder: &str) -> Option<u64> {
+        let is_from = |item: &SoundItem| matches!(&item.source, SoundSource::Song { grant_id, .. } if grant_id == folder);
+        let (stopped, changed) = {
+            let mut inner = self.lock();
+            let session = inner
+                .sessions
+                .get_mut(user)
+                .filter(|session| session.installation == installation)?;
+            if is_from(&session.items[session.index]) {
+                inner.sessions.remove(user);
+                (Some(next_run()), true)
+            } else {
+                let current = session.index;
+                let mut new_index = current;
+                let mut removed = false;
+                let mut kept = Vec::with_capacity(session.items.len());
+                for (idx, item) in session.items.drain(..).enumerate() {
+                    if is_from(&item) {
+                        removed = true;
+                        if idx < current {
+                            new_index -= 1;
+                        }
+                    } else {
+                        kept.push(item);
+                    }
+                }
+                session.items = kept;
+                session.index = new_index;
+                session.skipped = session.skipped.min(session.items.len());
+                (None, removed)
+            }
+        };
+        if changed {
+            self.changed();
+        }
+        stopped
     }
 
     /// Ends what this App plays. The run to tell the host, which may still hold a paused song.
