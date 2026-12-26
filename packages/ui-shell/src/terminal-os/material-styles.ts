@@ -224,7 +224,10 @@ ${shell} .agent-pane.pane-active {
     filter: var(--frost);
     pointer-events: none;
   }
-  ${shell} .desktop-home[inert] + .window-layer > .window-frame:not([data-floating]) { backdrop-filter: none; }
+  /* Tiled windows drop backdrop-filter (shared ::before blurs once); promote each frame to its
+     own composited layer without a filter pass so asymmetric border-radius on frames and nested
+     cards does not zero wallpaper alpha or drop the frame backing store under ANGLE. */
+  ${shell} .desktop-home[inert] + .window-layer > .window-frame:not([data-floating]) { backdrop-filter: none; will-change: transform; }
   .terminal-os[data-look="original"] .shell {
     ${wall("radial-gradient(ellipse 32% 20% at 40% 34%, color-mix(in srgb, var(--tint) 48%, transparent) 35%, transparent), ")}
   }
