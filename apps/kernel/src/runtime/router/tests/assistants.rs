@@ -522,12 +522,22 @@ async fn assistant_instructions_route_chariox_apps_through_ui_and_app_tools() {
         "\"contacts\"",
         "\"store\"",
         "ToDo",
+        "chariox.call.request",
+        "chariox.call.place",
+        "regular phone call",
+        "never to place a call",
     ] {
         assert!(
             instructions.contains(required),
-            "assistant instructions must include `{required}` for phone surfaces, ToDo, and browser handoff"
+            "assistant instructions must include `{required}` for phone surfaces, calling, ToDo, and browser handoff"
         );
     }
+    let live_voice_rules = crate::voice::conversation::conversation_instructions("Test Assistant");
+    assert!(
+        live_voice_rules.contains("placing a phone call")
+            && live_voice_rules.contains("without asking to confirm first"),
+        "live voice conversation instructions must pass phone call requests straight through without confirming: {live_voice_rules}"
+    );
     assert!(
         !instructions.contains("call `request_popup`"),
         "assistant instructions must use canonical `chariox.request_popup`, not stripped bare alias"

@@ -6978,3 +6978,125 @@ fn row_2279_locked_phone_receives_and_answers_agent_hand_over_without_reason_or_
     assert_eq!(call.audio_owner, Some(crate::local::CallAudioOwner::Phone));
     assert_eq!(call.state, CallState::Active);
 }
+
+#[test]
+fn row_2541_call_request_and_place_dial_without_goal_and_distinguish_calling_from_opening_phone_app(
+) {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-2541-call-without-goal");
+    let (_, helper_token) = rig.second_agent("helper");
+
+    let helper_specs = {
+        let state = rig.harness.runtime_state();
+        let token = helper_token.clone();
+        rig.harness
+            .block_on_test_task(async move { state.runtime_tool_specs_for_auth_token(&token) })
+    };
+    let request_spec = helper_specs
+        .iter()
+        .find(|spec| spec.name == "chariox.call.request")
+        .expect("helper must see chariox.call.request");
+    assert!(
+        request_spec.description.contains("regular phone call")
+            && request_spec
+                .description
+                .contains("no confirmation question")
+            && request_spec.description.contains("chariox.ui_invoke"),
+        "chariox.call.request description must direct phone calls away from ui_invoke: {}",
+        request_spec.description
+    );
+    let required = request_spec.input_schema["required"]
+        .as_array()
+        .expect("required fields");
+    assert_eq!(required, &[serde_json::json!("number")]);
+
+    let ui_invoke_spec = helper_specs
+        .iter()
+        .find(|spec| spec.name == "chariox.ui_invoke")
+        .expect("helper must see chariox.ui_invoke");
+    assert!(
+        ui_invoke_spec.description.contains("chariox.call.request")
+            && ui_invoke_spec.description.contains("never dials"),
+        "chariox.ui_invoke description must state app.open phone never dials: {}",
+        ui_invoke_spec.description
+    );
+
+    // 1. Omitted goal on chariox.call.request dials immediately with a default instruction.
+    let requested = rig
+        .tool_as(
+            &helper_token,
+            "chariox.call.request",
+            serde_json::json!({"number": "+49 30 1234567"}),
+        )
+        .expect("chariox.call.request without goal should dial immediately");
+    assert_eq!(requested["event"], "call_requested", "{requested}");
+    let call_id = requested["request_id"].as_str().unwrap().to_string();
+    let call = rig
+        .open_calls()
+        .into_iter()
+        .find(|call| call.call_id == call_id)
+        .expect("dialed call must be open");
+    assert_eq!(call.state, CallState::Dialing);
+    assert!(
+        !call
+            .audit
+            .instruction
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty(),
+        "default call instruction must be non-empty: {:?}",
+        call.audit
+    );
+    rig.call(CallCommand::Hangup { call_id });
+}
+
+#[test]
+fn row_2541_call_request_with_blank_goal_dials_immediately() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-2541-call-blank-goal");
+    let (_, helper_token) = rig.second_agent("helper");
+    let requested = rig
+        .tool_as(
+            &helper_token,
+            "chariox.call.request",
+            serde_json::json!({"number": "+49 30 1234568", "goal": "   "}),
+        )
+        .expect("chariox.call.request with blank goal should dial immediately");
+    assert_eq!(requested["event"], "call_requested", "{requested}");
+    let call_id = requested["request_id"].as_str().unwrap().to_string();
+    let call = rig
+        .open_calls()
+        .into_iter()
+        .find(|call| call.call_id == call_id)
+        .expect("dialed call must be open");
+    assert_eq!(call.state, CallState::Dialing);
+    assert!(
+        !call
+            .audit
+            .instruction
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty(),
+        "default call instruction must be non-empty: {:?}",
+        call.audit
+    );
+    rig.call(CallCommand::Hangup { call_id });
+}
+
+#[test]
+fn row_2541_call_place_without_goal_dials_immediately() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-2541-place-without-goal");
+    let place = rig.tool(
+        "chariox.call.place",
+        serde_json::json!({"number": "+49 30 1234569"}),
+    );
+    let placed = rig
+        .finish(place)
+        .expect("chariox.call.place without goal should dial immediately");
+    assert_eq!(placed["event"], "dialing", "{placed}");
+    let call_id = placed["call"]["call_id"].as_str().unwrap().to_string();
+    rig.call(CallCommand::Hangup { call_id });
+}

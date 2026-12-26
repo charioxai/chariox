@@ -28,13 +28,18 @@ const PRESS_NOTICE_DURATION: std::time::Duration = std::time::Duration::from_sec
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 const SPOKEN_WHILE_LOCKED: &str = "Spoken on the locked phone. Call the App or Chariox tool directly; \
      when an action needs the PIN, the phone asks the person for the PIN and runs it once entered. \
-     Never tell the person you cannot do it or ask them to unlock first. Do not bypass Chariox tools \
-     with scripts or raw commands for sending, calling, paying or deleting. Your answer is read aloud: \
-     keep it short and plain.";
+     Never tell the person you cannot do it or ask them to unlock first. Whenever the person asks to \
+     call someone (in any wording, including a regular phone call), dial right away with \
+     chariox.call.request (or chariox.call.place) without asking first; only open the Phone app \
+     when they ask to open it. Do not bypass Chariox tools with scripts or raw commands for sending, \
+     calling, paying or deleting. Your answer is read aloud: keep it short and plain.";
 
 /// Spoken turns on a phone without a PIN need no lock wait; keep replies brief and plain.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-const SPOKEN_ANSWER_BRIEF: &str = "Your answer is read aloud: keep it short and plain.";
+const SPOKEN_ANSWER_BRIEF: &str = "Whenever the person asks to call someone (in any wording, \
+     including a regular phone call), dial right away with chariox.call.request (or \
+     chariox.call.place) without asking first; only open the Phone app when they ask to open it. \
+     Your answer is read aloud: keep it short and plain.";
 
 /// As much of an answer as the lock screen shows and one breath of listening takes in.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]

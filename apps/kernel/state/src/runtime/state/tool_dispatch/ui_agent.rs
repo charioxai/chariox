@@ -152,7 +152,7 @@ pub fn specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: CATALOG.into(),
-            description: "List shell/App actions a screen handles (open/drive Chariox Apps: Camera, Mail, Browser, Store, Messages, Phone, Files, installed Apps). Filter by action, prefix, or query for full inputSchema; omit filters for compact overview or paginate with cursor/limit. Run via chariox.ui_invoke.".into(),
+            description: "List shell/App actions a screen handles (open/drive Chariox Apps: Camera, Mail, Browser, Store, Messages, Phone, Files, installed Apps). Filter by action, prefix, or query for full inputSchema; omit filters for compact overview or paginate with cursor/limit. Run via chariox.ui_invoke. Opening \"phone\" only shows the Phone app; placing a phone call uses chariox.call.request (or chariox.call.place).".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -169,7 +169,7 @@ pub fn specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: INVOKE.into(),
-            description: "Run a shell/App action on screen (open/drive Chariox Apps: Camera, Mail, Browser, Store, Messages, Phone, Files); shows pointer/name. Fails if closed (UI_CLIENT_NOT_OPEN) or ambiguous (AMBIGUOUS_CLIENT), ask.".into(),
+            description: "Run a shell/App action on screen (open/drive Chariox Apps: Camera, Mail, Browser, Store, Messages, Phone, Files); shows pointer/name. app.open with \"phone\" only opens the Phone screen and never dials a call — to place any phone call, call chariox.call.request (or chariox.call.place) instead. Fails if closed (UI_CLIENT_NOT_OPEN) or ambiguous (AMBIGUOUS_CLIENT), ask.".into(),
             input_schema: json!({"type": "object", "properties": {"target": target, "action": {"type": "string"}, "input": {"type": "object"}}, "required": ["action"], "additionalProperties": false}),
         },
         RuntimeToolSpec {

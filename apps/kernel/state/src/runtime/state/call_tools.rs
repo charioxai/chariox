@@ -99,7 +99,7 @@ fn phone_specs() -> Vec<RuntimeToolSpec> {
     vec![
         spec(CALL_READ, "What was said on one of the person's phone calls: who said what, with times. Only when the person asks about a call, or for a call you asked for yourself. Without arguments: the last call. Or give a name, a number or a day; when several calls fit you get a list.", super::call_read::schema()),
         spec(CALL_STATUS, "This kernel's phone: its modem, its call agent, its open calls, and the call you are on with what was said.", serde_json::json!({"type":"object","properties":{},"additionalProperties":false})),
-        spec(CALL_REQUEST, "Ask this phone's call agent to call a saved contact by name, or a phone number, with a goal. It places the call (never an emergency number) and you get one message that says how the call ended; then read what was said with chariox.call.read and its call_id, you need not ask the person for it. Agents on another kernel of the owner send the same as the Call request `request_call` to this kernel, with `requester` naming themselves.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string","description":"The name as the person said it, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for"}},"additionalProperties":false})),
+        spec(CALL_REQUEST, "Place a phone call to a saved contact by name, or a phone number, right away with no confirmation question first. Use this whenever the person asks to call, phone, ring, dial, give a call, or place a regular phone call to someone — never just open the Phone app with chariox.ui_invoke. The phone looks the name up in its contacts at that moment (never say somebody is not in the contacts without trying) and dials through this phone's call agent (every client of the person sees the call and can hang up or take it over; emergency numbers are refused). When the call ends you get one message that says how it ended; then read what was said with chariox.call.read and its call_id without asking the person. Agents on another machine of the owner send the same as the Call request `request_call` to this machine, with `requester` naming themselves.", serde_json::json!({"type":"object","required":["number"],"properties":{"number":{"type":"string","description":"The name as the person said it, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for, as the person said it; omit when they did not state a topic — never ask them first"}},"additionalProperties":false})),
         spec(CALL_LET_AGENT_TAKE_OVER, "Let this phone's call agent take over the call the person is talking on, only when the person asked you to during that call. It is always the call agent chosen in Phone settings, never another one, and never an emergency call. The caller hears that they now talk with an automated assistant; the person sees it on every client and can take the call back. Get call_id from chariox.call.status (open_calls). When the agent cannot start within a few seconds the person stays on the call and you get the reason. If you are the call agent yourself, you talk from then on with chariox.call.speak; briefing says how.", serde_json::json!({"type":"object","required":["call_id","instruction"],"properties":{"call_id":{"type":"string"},"instruction":{"type":"string","description":"What the person wants done on the call, as they said it"}},"additionalProperties":false})),
     ]
 }
@@ -107,7 +107,7 @@ fn phone_specs() -> Vec<RuntimeToolSpec> {
 /// For this phone's call agent only.
 fn call_agent_specs() -> Vec<RuntimeToolSpec> {
     vec![
-        spec(CALL_PLACE, "Call a saved contact by name, or a phone number, for the person with a goal, when the person or your instructions ask for it. The phone looks the name up in its contacts at that moment; never say somebody is not in the contacts without trying. The kernel dials (every client of the person sees the call and can hang up or take it over), says that an automated assistant is calling once answered, and you talk with chariox.call.speak. Never for emergency numbers: those are refused and the person is offered their own call.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string","description":"The name as the person said it, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for, as the person said it"}},"additionalProperties":false})),
+        spec(CALL_PLACE, "Place a phone call to a saved contact by name, or a phone number, right away with no confirmation question first, whenever the person or your instructions ask to call, phone, ring, dial, give a call, or place a regular phone call to someone — never just open the Phone app. The phone looks the name up in its contacts at that moment; never say somebody is not in the contacts without trying. The kernel dials (every client of the person sees the call and can hang up or take it over), says that an automated assistant is calling once answered, and you talk with chariox.call.speak. Never for emergency numbers: those are refused and the person is offered their own call.", serde_json::json!({"type":"object","required":["number"],"properties":{"number":{"type":"string","description":"The name as the person said it, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for, as the person said it; omit when they did not state a topic — never ask them first"}},"additionalProperties":false})),
         spec(CALL_ANSWER, "Answer a ringing call for the person, only when the person asked you to while it rang. The kernel answers, says that an automated assistant is speaking, and you talk with chariox.call.speak.", serde_json::json!({"type":"object","required":["call_id","instruction"],"properties":{"call_id":{"type":"string"},"instruction":{"type":"string","description":"What the person asked you to do on the call"}},"additionalProperties":false})),
     ]
 }
@@ -122,10 +122,23 @@ fn in_call_specs() -> Vec<RuntimeToolSpec> {
     ]
 }
 
+const DEFAULT_CALL_GOAL: &str =
+    "Connect the person once answered, or take a message if they cannot take over.";
+
+fn call_goal_or_default(goal: &str) -> String {
+    let trimmed = goal.trim();
+    if trimmed.is_empty() {
+        DEFAULT_CALL_GOAL.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PlaceArgs {
     number: String,
+    #[serde(default)]
     goal: String,
 }
 
@@ -523,6 +536,7 @@ impl KernelRuntimeState {
             CALL_LET_AGENT_TAKE_OVER => self.let_agent_take_over(&agent, args(arguments)?).await?,
             CALL_REQUEST => {
                 let PlaceArgs { number, goal } = args(arguments)?;
+                let goal = call_goal_or_default(&goal);
                 let requester = crate::local::CallRequester {
                     kernel_id: None,
                     session_id: agent.session.id().to_string(),
@@ -681,6 +695,7 @@ impl KernelRuntimeState {
         agent: &CallAgent,
         PlaceArgs { number, goal }: PlaceArgs,
     ) -> Result<serde_json::Value, DaemonError> {
+        let goal = call_goal_or_default(&goal);
         let number = self.number_to_dial(&number).await?;
         let context = self.resolve_call_context(Some(&number)).await;
         let system_prompt_additions = self
