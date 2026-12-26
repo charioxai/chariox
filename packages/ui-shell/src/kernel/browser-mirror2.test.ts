@@ -145,6 +145,22 @@ test('MP-11: deltas reference known nodes; ops cannot write attributes into mask
   assert.throws(() => validateMirror2Packet(delta([{ op: 'fragment', id: 'n2', fragment: 'section' }]), previous), /unsafe mirror op/, 'MP-11: an element has no fragment')
   assert.throws(() => validateMirror2Packet(base(tree(element('p', { 'chariox-target': '' }))), new Map()), /unsafe mirror/)
   assert.throws(() => validateMirror2Packet(base(tree(element('x-card', { 'chariox-undefined': '' }))), new Map()), /unsafe mirror/)
+  // Row 2423: fullscreen state is valid on element, tile (<video>), frame (<iframe>), and SVG element; forged chariox-fullscreen is rejected.
+  assert.throws(() => validateMirror2Packet(base(tree(element('div', { 'chariox-fullscreen': '' }))), new Map()), /unsafe mirror/)
+  validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'element', tag: 'div', state: { fullscreen: true } })
+  validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'tile', tag: 'video', size: [432, 243], state: { fullscreen: true } })
+  validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'frame', tag: 'iframe', state: { fullscreen: true } })
+  validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'element', tag: 'svg', ns: 'svg', state: { fullscreen: true } })
+  assert.throws(() => validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'tile', tag: 'video', size: [432, 243], state: { modal: true } }), /unsafe mirror/)
+  assert.throws(() => validateMirror2Record({ id: 'n3', parent: 'n2', kind: 'text', text: 'x', state: { fullscreen: true } } as Mirror2Record), /unsafe mirror/)
+  const withMedia = new Map<string, Mirror2Record>([
+    ...previous,
+    ['n6', { id: 'n6', parent: 'n2', kind: 'tile', tag: 'video', size: [432, 243] }],
+    ['n7', { id: 'n7', parent: 'n2', kind: 'frame', tag: 'iframe' }],
+  ])
+  validateMirror2Packet(delta([{ op: 'state', id: 'n6', state: { fullscreen: true } }, { op: 'state', id: 'n7', state: { fullscreen: false } }]), withMedia)
+  assert.throws(() => validateMirror2Packet(delta([{ op: 'state', id: 'n6', state: { popover_open: true } }]), withMedia), /unsafe mirror op/)
+  assert.throws(() => validateMirror2Packet(delta([{ op: 'state', id: 'n5', state: { fullscreen: true } }]), withMedia), /unsafe mirror op/)
   // Slices: 4-aligned offsets inside a bounded whole.
   const slice = (offset: unknown, total: unknown, data = 'AAAA') => ({ ...delta([]), resources: [{ key: 'r1', resource_id: 'a'.repeat(64), mime_type: 'image/png', data_base64: data, offset, total }] } as Mirror2Packet)
   validateMirror2Packet(slice(0, 8), previous); validateMirror2Packet(slice(4, 8), previous)

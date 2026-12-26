@@ -430,8 +430,8 @@ export function sanitizeMirrorCss(text, base, resource) {
   });
   // Native pseudo state belongs to selectors, not escaped class names or page strings.
   // Keep candidate replacements until an opening block proves this segment is a selector.
-  if (/:(?:target|defined)/i.test(out)) {
-    const pseudo = /:(target|defined)(?![\w-])/iy, changes = [];
+  if (/:(?:target|defined|fullscreen|-webkit-full-screen|-moz-full-screen)/i.test(out)) {
+    const pseudo = /:(target|defined|fullscreen|-webkit-full-screen|-moz-full-screen)(?![\w-])/iy, changes = [];
     let pending = [], brackets = 0, prevColon = false;
     for (let i = 0; i < out.length; i++) {
       const c = out[i];
@@ -444,7 +444,11 @@ export function sanitizeMirrorCss(text, base, resource) {
         if (!brackets && !prevColon) {
           pseudo.lastIndex = i;
           const match = pseudo.exec(out);
-          if (match) pending.push({ at: i, length: match[0].length, value: match[1].toLowerCase() === 'target' ? '[chariox-target]' : ':not([chariox-undefined])' });
+          if (match) {
+            const name = match[1].toLowerCase();
+            const value = name === 'target' ? '[chariox-target]' : name === 'defined' ? ':not([chariox-undefined])' : '[chariox-fullscreen]';
+            pending.push({ at: i, length: match[0].length, value });
+          }
         }
         prevColon = true;
       } else if (c === '{') { changes.push(...pending); pending = []; prevColon = false; }
@@ -588,7 +592,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const SHADOW_HOSTS = new Set('article aside blockquote body div footer h1 h2 h3 h4 h5 h6 header main nav p section span'.split(' '));
     const SVG_TAGS = new Set('svg g path circle ellipse rect line polyline polygon text tspan textPath use defs symbol clipPath mask marker pattern linearGradient radialGradient stop title desc a image switch view filter feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence style'.split(' '));
     const MATH_TAGS = new Set('math mi mo mn ms mtext mrow mfrac msqrt mroot msub msup msubsup munder mover munderover mtable mtr mtd mspace mstyle mpadded mphantom menclose semantics annotation merror'.split(' '));
-    const DENY_ATTR = new Set('src srcset href xlink:href action formaction srcdoc ping data codebase nonce integrity poster background lowsrc dynsrc manifest autofocus target download http-equiv is sizes imagesrcset imagesizes chariox-target chariox-undefined chariox-href chariox-src chariox-density chariox-intrinsic chariox-sizes chariox-wheel'.split(' '));
+    const DENY_ATTR = new Set('src srcset href xlink:href action formaction srcdoc ping data codebase nonce integrity poster background lowsrc dynsrc manifest autofocus target download http-equiv is sizes imagesrcset imagesizes chariox-target chariox-undefined chariox-fullscreen chariox-href chariox-src chariox-density chariox-intrinsic chariox-sizes chariox-wheel'.split(' '));
     // Attribute denylist (audit 2026-10-10): every other attribute travels. Names the UA renders or
     // exposes keep values up to 64 KB; any other value up to 1 KB. Credential-like names never travel.
     const RENDERED = new Set('class id style title lang dir hidden tabindex role alt for placeholder width height colspan rowspan span type value checked selected disabled readonly multiple open start reversed size rows cols wrap label popover inert contenteditable slot part exportparts href align valign bgcolor border cellpadding cellspacing color face nowrap hspace vspace clear noshade frame rules text link vlink alink compact abbr scope summary datetime cite min max low high optimum media headers'.split(' '));
@@ -840,7 +844,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // (@font-face, @keyframes, ...) stays. The kernel asks for the full text once the page is quiet.
     // Match backslash escapes first so escaped class names (e.g. `.hover\:bg-sky-500`, `.before\:absolute`)
     // and quoted values are preserved verbatim while unescaped dynamic pseudo-classes/pseudo-elements are stripped.
-    const DYNAMIC = /\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|(::?(?:before|after|marker|placeholder|selection|first-line|first-letter|backdrop|file-selector-button|-webkit-[\w-]+|-moz-[\w-]+)(?![\w-])|:(?:hover|active|focus-visible|focus-within|focus|visited|target)(?![\w-]))/gi;
+    const DYNAMIC = /\\[\s\S]|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|(::?(?:before|after|marker|placeholder|selection|first-line|first-letter|backdrop|file-selector-button|-webkit-[\w-]+|-moz-[\w-]+)(?![\w-])|:(?:hover|active|focus-visible|focus-within|focus|visited|target|fullscreen)(?![\w-]))/gi;
     const stripDynamic = selector => selector.replace(DYNAMIC, (match, dynamic) => (dynamic ? '' : match));
     const skipCssEscape = (text, i) => {
       if (/[0-9a-fA-F]/.test(text[i + 1] ?? '')) {
@@ -933,7 +937,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       };
       const matches = selector => {
         // A cross-origin sheet is pruned after the sanitizer: its href values and `:target` read as the page wrote them.
-        const plain = stripDynamic(selector.replace(/\[(\s*)chariox-(href|src)(?=\s*[~|^$*]?=)/gi, '[$1$2').replace(/\[chariox-target\]/g, ''));
+        const plain = stripDynamic(selector.replace(/\[(\s*)chariox-(href|src)(?=\s*[~|^$*]?=)/gi, '[$1$2').replace(/\[chariox-(?:target|fullscreen)\]/g, ''));
         if (!plain.trim() || /(^|,)\s*(,|$)/.test(plain)) return true;
         try { return split(plain, c => c === ',').some(member => used(member.trim())); } catch { return true; }
       };
@@ -1231,7 +1235,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const forget = id => {
       const node = nodes.get(id);
       for (const child of kids.get(id) ?? []) forget(child);
-      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); intrinsicOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); scrolledIds.delete(id); stateNodes.delete(id); sentStates.delete(id); sentWaapi.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); gutters.delete(id); reportedRequirements.delete(id); pendingAbsentRoots.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
+      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); intrinsicOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); scrolledIds.delete(id); stateNodes.delete(id); fullscreenIds.delete(id); sentStates.delete(id); sentWaapi.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); gutters.delete(id); reportedRequirements.delete(id); pendingAbsentRoots.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
       if (node) ids.delete(node);
     };
     // Mirrored form controls: property writes (value, checked, selectedIndex) make no mutation record.
@@ -1736,29 +1740,66 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // Protocol 492: UA state without an attribute footprint (open popover, modal dialog, indeterminate
     // checkbox, custom element definition), sampled like form state; protocol 501: custom validity
-    // (setCustomValidity: :invalid with no message travelling). Records carry non-default values only.
-    const stateNodes = new Map(), STATE_DEFAULT = { popover_open: false, modal: false, indeterminate: false, defined: true, custom_invalid: false };
+    // (setCustomValidity: :invalid with no message travelling); Row 2423: fullscreen state across
+    // documents, frames, tiles, and shadow roots. Records carry non-default values only.
+    const stateNodes = new Map(), fullscreenIds = new Set(), STATE_DEFAULT = { popover_open: false, modal: false, indeterminate: false, defined: true, custom_invalid: false, fullscreen: false };
     const VALIDATED = new Set(['input', 'select', 'textarea', 'button']);
     let sentStates = new Map();
     const stateful = node => node.nodeType === 1 && node.namespaceURI === HTML && (node.hasAttribute('popover') || node.localName === 'dialog' || VALIDATED.has(node.localName) || node.localName.includes('-'));
+    const isFullscreen = node => {
+      if (!node || node.nodeType !== 1) return false;
+      try { return node.matches(':fullscreen'); } catch { return false; }
+    };
     const stateOf = node => {
-      const out = {};
-      if (VALIDATED.has(node.localName)) out.custom_invalid = node.validity.customError;
-      if (node.hasAttribute('popover')) out.popover_open = node.matches(':popover-open');
-      if (node.localName === 'dialog') out.modal = node.matches(':modal');
-      if (node.localName === 'input' && node.type === 'checkbox') out.indeterminate = node.indeterminate;
-      if (node.localName.includes('-')) out.defined = node.matches(':defined');
+      const out = { fullscreen: isFullscreen(node) };
+      if (node.namespaceURI === HTML) {
+        if (VALIDATED.has(node.localName)) out.custom_invalid = node.validity.customError;
+        if (node.hasAttribute('popover')) out.popover_open = node.matches(':popover-open');
+        if (node.localName === 'dialog') out.modal = node.matches(':modal');
+        if (node.localName === 'input' && node.type === 'checkbox') out.indeterminate = node.indeterminate;
+        if (node.localName.includes('-')) out.defined = node.matches(':defined');
+      }
       return out;
     };
     const stateRecord = (node, record) => {
       const state = stateOf(node), shown = Object.fromEntries(Object.entries(state).filter(([name, value]) => value !== STATE_DEFAULT[name]));
-      stateNodes.set(record.id, node); sentStates.set(record.id, state);
+      if (stateful(node)) stateNodes.set(record.id, node);
+      if (state.fullscreen) fullscreenIds.add(record.id);
+      if (stateful(node) || state.fullscreen) sentStates.set(record.id, state);
       if (Object.keys(shown).length) record.state = shown;
     };
     const stateOp = (node, id, ops) => {
       const state = stateOf(node), sent = sentStates.get(id) ?? {}, changed = Object.fromEntries(Object.entries(state).filter(([name, value]) => (sent[name] ?? STATE_DEFAULT[name]) !== value));
-      stateNodes.set(id, node); sentStates.set(id, state);
+      if (stateful(node)) stateNodes.set(id, node);
+      if (state.fullscreen) fullscreenIds.add(id); else fullscreenIds.delete(id);
+      if (stateful(node) || state.fullscreen) sentStates.set(id, state); else sentStates.delete(id);
       if (Object.keys(changed).length) ops.push({ op: 'state', id, state: changed });
+    };
+    const reconcileFullscreen = ops => {
+      const liveFs = new Set();
+      for (const root of roots.values()) {
+        if (root.nodeType !== 9 && root.nodeType !== 11) continue;
+        let fs = null;
+        try { fs = root.fullscreenElement ?? root.webkitFullscreenElement ?? null; } catch {}
+        while (fs && fs.nodeType === 1) {
+          const fid = mirrored(fs);
+          if (fid) liveFs.add(fid);
+          let deeper = null;
+          try { deeper = fs.shadowRoot?.fullscreenElement ?? null; } catch {}
+          fs = deeper && deeper !== fs ? deeper : null;
+        }
+      }
+      for (const fid of [...fullscreenIds]) {
+        if (liveFs.has(fid)) continue;
+        fullscreenIds.delete(fid);
+        const node = nodes.get(fid), kind = kindOf.get(fid);
+        if (node && (kind === 'element' || kind === 'tile' || kind === 'frame')) stateOp(node, fid, ops);
+      }
+      for (const fid of liveFs) {
+        if (fullscreenIds.has(fid)) continue;
+        const node = nodes.get(fid), kind = kindOf.get(fid);
+        if (node && (kind === 'element' || kind === 'tile' || kind === 'frame')) stateOp(node, fid, ops);
+      }
     };
     // Adopted sheets have no mutation records: identity + rule count + disabled state + media each
     // drain, and their rule text when CDP reports a constructed sheet changed (replaceSync, rule edits).
@@ -1899,6 +1940,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         // A video's poster travels as a resource key, as an image's source does: a tile without a still (a transformed or
         // cross-origin video, airbnb's icons) shows what Chrome draws before playback instead of an empty box.
         const poster = posterKey(node); if (poster) { record.res = poster; resOf.set(id, poster); }
+        if (isFullscreen(node)) stateRecord(node, record);
         spend(64); remember(record, node); return record;
       }
       if (ns === HTML && !/^[a-z][a-z0-9-]*$/.test(tag)) { record.tag = 'span'; } else record.tag = tag;
@@ -1909,8 +1951,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         let nested = null; try { nested = node.contentDocument; } catch {}
         // Cross-origin: the kernel mirrors it through the frame's own CDP session
         // (or paints it as a protected opaque region when that is unavailable).
-        if (!nested?.documentElement) { const [, , width, height] = box(node); record.kind = 'frame'; record.foreign = true; record.size = [width, height]; spend(64); remember(record, node); foreign.add(id); return record; }
+        if (!nested?.documentElement) { const [, , width, height] = box(node); record.kind = 'frame'; record.foreign = true; record.size = [width, height]; if (isFullscreen(node)) stateRecord(node, record); spend(64); remember(record, node); foreign.add(id); return record; }
         record.kind = 'frame'; record.tag = 'iframe';
+        if (isFullscreen(node)) stateRecord(node, record);
         spend(64); remember(record, node);
         walk.then = { id, depth, nested }; return record;
       }
@@ -1920,7 +1963,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (record.attrs['chariox-intrinsic']) intrinsicOf.set(id, record.attrs['chariox-intrinsic']);
       if (ns === SVG && (tag === 'image' || tag === 'use')) { const key = tag === 'image' ? svgImageKey(node) : spriteKey(node); if (key) { record.res = key; resOf.set(id, key); } }
       if (ns === HTML && formControl(node)) record.form = formRecord(node);
-      if (stateful(node)) stateRecord(node, record);
+      if (stateful(node) || isFullscreen(node)) stateRecord(node, record);
       const scrollPos = node === node.ownerDocument?.documentElement && node.ownerDocument.defaultView ? [node.ownerDocument.defaultView.scrollX, node.ownerDocument.defaultView.scrollY] : [node.scrollLeft, node.scrollTop];
       if (scrollPos[0] || scrollPos[1]) { record.scroll = scrollPos; scrolledIds.add(id); }
       spend(64 + JSON.stringify(record.attrs).length);
@@ -2508,7 +2551,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // The producer fences the old epoch before calling snapshot. Reclaim the
       // local id range without walking the previous (possibly huge) document.
       ids = new WeakMap(); clocks = new WeakMap(); serial = 0;
-      gutters.clear(); reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); keepCopy(); kids.clear(); kindOf.clear(); resOf.clear(); densityOf.clear(); intrinsicOf.clear(); cssKeys.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); scrolledIds.clear(); stateNodes.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear();
+      gutters.clear(); reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); keepCopy(); kids.clear(); kindOf.clear(); resOf.clear(); densityOf.clear(); intrinsicOf.clear(); cssKeys.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); scrolledIds.clear(); stateNodes.clear(); fullscreenIds.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear();
       pendingSheets = []; fullSheets.clear(); hostIterator = null; budget = { nodes: 0, bytes: 0 };
       if (collectWaapi(true).running) armWaapiTimer();
       newResources = [...urlKeys.values()].map(({ key, kind, url }) => ({ key, url, kind }));
@@ -2551,7 +2594,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) if (before[name] !== after[name] && name !== 'chariox-density' && name !== 'chariox-intrinsic') ops.push({ op: 'attr', id: oldId, name, value: after[name] ?? null });
         if (before.style !== after.style) { const w = waapiByNode.get(node); if (w) sentWaapi.set(oldId, w); else sentWaapi.delete(oldId); }
         if (imgChoice) { imageNodes.set(oldId, node); densityOp(oldId, after, ops); intrinsicOp(oldId, after, ops); imageOp(node, oldId, ops, imageKey(node, imgChoice)); }
-        if (stateful(node)) dirty.state.add(node); else { stateNodes.delete(oldId); sentStates.delete(oldId); }
+        if (stateful(node)) dirty.state.add(node); else { stateNodes.delete(oldId); if (!fullscreenIds.has(oldId)) sentStates.delete(oldId); }
         if (node.scrollLeft || node.scrollTop) { scrolledIds.add(oldId); ops.push({ op: 'scroll', id: oldId, scroll: [node.scrollLeft, node.scrollTop] }); }
         else if (scrolledIds.delete(oldId)) ops.push({ op: 'scroll', id: oldId, scroll: [0, 0] });
       }
@@ -2673,7 +2716,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const imgChoice = image ? imageChoice(node) : NO_IMAGE_CHOICE;
         if (image) imageOp(node, id, ops, imageKey(node, imgChoice));
         if (kind === 'tile' && node.localName === 'video' && names.has('poster')) imageOp(node, id, ops, posterKey(node));
-        if (names.has('popover') || names.has('open')) { if (stateful(node)) dirty.state.add(node); else { stateNodes.delete(id); sentStates.delete(id); } }
+        if (names.has('popover') || names.has('open')) { if (stateful(node)) dirty.state.add(node); else { stateNodes.delete(id); if (!fullscreenIds.has(id)) sentStates.delete(id); } }
         // A new input type, or a select gaining/losing `multiple` (its options become/stop being form controls), re-serializes.
         // Pages re-set the same type on every render (github.com): that keeps the viewer's node (and its focus/caret).
         if ((node.localName === 'input' && names.has('type') || node.localName === 'select' && names.has('multiple')) && controlShape(node) !== controlShapes.get(id)) { dirty.replace.add(node); continue; }
@@ -2762,6 +2805,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       else if (urgent && formNow - lastFormCheck > 2000 && formNodes.size && !tileTimer) tileTimer = setTimeout(() => { tileTimer = 0; wake(); }, 100);
       if (formNow - lastStateCheck > scanInterval && stateNodes.size) { lastStateCheck = formNow; const list = [...stateNodes.values()]; stateCursor %= list.length; for (let i = 0; i < Math.min(2000, list.length); i++) dirty.state.add(list[(stateCursor + i) % list.length]); stateCursor += 2000; }
       else if (urgent && formNow - lastStateCheck > 2000 && stateNodes.size && !tileTimer) tileTimer = setTimeout(() => { tileTimer = 0; wake(); }, 100);
+      reconcileFullscreen(ops);
       for (const node of dirty.state) { const id = mirrored(node); if (id && kindOf.get(id) === 'element' && stateful(node)) stateOp(node, id, ops); }
       for (const node of dirty.form) { const id = mirrored(node); if (id && kindOf.get(id) === 'element' && formControl(node)) { if (secretElement(node)) { const parent = nodes.get(parentOf.get(id)); replaceNode(node); if (parent) childList(parent, out, ops); } else formOp(node, id, ops); } }
       // Live focus may change a value without input events (programmatic writes), including inside same-origin frames.
@@ -3962,7 +4006,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const removed = [], collect = at => { removed.push(at); for (const child of kids.get(at) ?? []) collect(child); };
       for (const child of kids.get(id) ?? []) collect(child);
       for (const child of [...kids.get(id) ?? []]) forget(child);
-      kids.set(id, []); pendingHosts.delete(id); stateNodes.delete(id); sentStates.delete(id);
+      kids.set(id, []); pendingHosts.delete(id); stateNodes.delete(id); fullscreenIds.delete(id); sentStates.delete(id);
       const record = { id, parent: parentOf.get(id), kind: 'element' }; opaqueRecord(this, record, 'closed_shadow');
       kindOf.set(id, 'tile'); opaque.add(id);
       return { record, removed };

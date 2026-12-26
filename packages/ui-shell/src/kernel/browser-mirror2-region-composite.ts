@@ -81,7 +81,7 @@ const OVERFLOW_CLIPS = (value: string | undefined): boolean =>
   value === 'hidden' || value === 'clip' || value === 'scroll' || value === 'auto'
 
 const topLayer = (el: Element): boolean => {
-  try { return el.matches(':modal, :popover-open') } catch { return false }
+  try { return el.matches(':modal, :popover-open, [chariox-fullscreen]') } catch { return false }
 }
 
 const createsFixedContainingBlock = (style: CSSStyleDeclaration): boolean =>
