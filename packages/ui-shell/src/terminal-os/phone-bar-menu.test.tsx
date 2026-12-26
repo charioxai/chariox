@@ -78,3 +78,27 @@ test("on a phone, the Room menu closes an opened view: the narrow bar has no but
   assert.deepEqual(pressed, ["Close History"], "only that view is closed, and nothing is opened")
   assert.equal(rows().length, 0, "the menu closes")
 })
+
+test("row 2261: a workflow named 'New workflow' keeps its title in the phone bar, while an empty unnamed workflow shows 'Workflow'", async t => {
+  const named = {
+    id: "wf-named",
+    activeTabId: "t1",
+    tabs: [{ id: "t1", title: "New workflow", kind: "workflow", roomId: "room-1", workflowId: "wf-123" }],
+  } as unknown as WindowFrame
+  await phoneBar(t, named)
+  const namedBtn = document.querySelector<HTMLButtonElement>(".phone-window-title")!
+  assert.equal(namedBtn.querySelector("strong")?.textContent, "New workflow")
+  assert.equal(namedBtn.getAttribute("aria-label"), "New workflow, all windows and Desk")
+  document.querySelector(".phone-bar-host")?.parentElement?.remove()
+
+  const empty = {
+    id: "wf-empty",
+    activeTabId: "t2",
+    tabs: [{ id: "t2", title: "New workflow", kind: "workflow" }],
+  } as unknown as WindowFrame
+  await phoneBar(t, empty)
+  const emptyButtons = [...document.querySelectorAll<HTMLButtonElement>(".phone-window-title")]
+  const emptyBtn = emptyButtons.at(-1)!
+  assert.equal(emptyBtn.querySelector("strong")?.textContent, "Workflow")
+  assert.equal(emptyBtn.getAttribute("aria-label"), "Workflow, all windows and Desk")
+})

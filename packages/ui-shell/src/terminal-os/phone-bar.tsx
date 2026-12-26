@@ -126,6 +126,13 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
   const allWindows = <ActionControl action="window.focus"><button ref={switcherButton} type="button" className="bar-button" disabled={!desk} data-action="window-switcher" aria-label="All windows and Desk" aria-haspopup="dialog" onClick={() => setSwitcher(true)}><Icon name="cascade" /></button></ActionControl>
   const statusGroupRef = useRef<HTMLDivElement>(null)
   const hasStatusGroup = Boolean(frame) && !folded
+  const barTitle = frame
+    ? tab && featureId(tab) === "notifications"
+      ? "Inbox"
+      : tab?.kind === "workflow" && !tab.workflowId
+        ? "Workflow"
+        : windowTitle(frame)
+    : ""
   useLayoutEffect(() => {
     if (!hasStatusGroup) return
     const group = statusGroupRef.current
@@ -152,8 +159,8 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
     {frame ? <div ref={controlsRef} className="phone-controls" data-folded={folded || undefined} data-has-menu-trigger={windowMenu || earlyMenu ? "true" : undefined} inert={switcher && !!desk} role="group" aria-label="Window navigation">
       {(windowMenu || earlyMenu) && <PhoneLocalButton data-phone-local="window-menu" className="bar-button phone-menu-trigger" data-phone-window-menu aria-label="Window menu" aria-haspopup="menu" aria-expanded={menu === (earlyMenu ? "window" : "tabs")} onClick={e => { if (earlyMenu) toggle("window", e.currentTarget); else if (direct) { e.currentTarget.focus(); direct.open() } else toggle("tabs", e.currentTarget) }}><Icon name="menu" /></PhoneLocalButton>}
       {folded && more(windowMenu ? "more-vertical" : "menu")}
-      <ActionControl action="window.focus"><button ref={switcherButton} type="button" className="phone-window-title" data-action="window-switcher" aria-haspopup="dialog" aria-label={`${windowTitle(frame)}, all windows and Desk`} onClick={() => setSwitcher(true)}>
-        <strong>{tab && featureId(tab) === "notifications" ? "Inbox" : windowTitle(frame) === "New workflow" ? "Workflow" : windowTitle(frame)}</strong>
+      <ActionControl action="window.focus"><button ref={switcherButton} type="button" className="phone-window-title" data-action="window-switcher" aria-haspopup="dialog" aria-label={`${barTitle}, all windows and Desk`} onClick={() => setSwitcher(true)}>
+        <strong>{barTitle}</strong>
       </button></ActionControl>
       {!folded && <div ref={statusGroupRef} className="phone-status-group">
         {cameraIndicator}
