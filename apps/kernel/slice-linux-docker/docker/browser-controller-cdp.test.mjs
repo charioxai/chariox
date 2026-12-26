@@ -2071,3 +2071,63 @@ test("Row 1097: top-level Page.frameNavigated fails in-flight Page.captureScreen
   assert.deepEqual(await shotB, { data: "cG5n" });
   await connection.close();
 });
+
+test("Row 2408: configurePageTargetSession waits for Emulation.setScrollbarsHidden before sending Page.navigate", async () => {
+  let releaseScrollbars;
+  let scrollbarsSent = false;
+  let scrollbarsResolved = false;
+  let navigatedBeforeScrollbars = false;
+  const calls = [];
+  const connection = new FakeConnection();
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, sessionId, options) => {
+    calls.push(method);
+    if (method === "Emulation.setScrollbarsHidden") {
+      scrollbarsSent = true;
+      await new Promise(resolve => { releaseScrollbars = resolve; });
+      scrollbarsResolved = true;
+      return {};
+    }
+    if (method === "Page.navigate" && !scrollbarsResolved) {
+      navigatedBeforeScrollbars = true;
+    }
+    return origSend(method, params, sessionId, options);
+  };
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  try {
+    await browser.ensureConnection();
+    const attach = browser.ensureTargetSession(connection, "target-a", { navigateUrl: "https://example.test/skinned" });
+    for (let i = 0; i < 20 && !scrollbarsSent; i++) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(scrollbarsSent, true, "Emulation.setScrollbarsHidden must be sent during setup");
+    assert.equal(calls.includes("Page.navigate"), false, "Page.navigate must not be sent before Emulation.setScrollbarsHidden resolves");
+    releaseScrollbars();
+    await attach;
+    assert.equal(navigatedBeforeScrollbars, false);
+    assert.equal(calls.includes("Page.navigate"), true, "Page.navigate must run after Emulation.setScrollbarsHidden resolves");
+    assert.ok(calls.indexOf("Emulation.setScrollbarsHidden") < calls.indexOf("Page.navigate"));
+  } finally {
+    await browser.close();
+  }
+});
+
+test("Row 2408: configurePageTargetSession skips Page.navigate when Emulation.setScrollbarsHidden fails", async () => {
+  const calls = [];
+  const connection = new FakeConnection();
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, sessionId, options) => {
+    calls.push(method);
+    if (method === "Emulation.setScrollbarsHidden") throw new Error("renderer detached");
+    return origSend(method, params, sessionId, options);
+  };
+  const browser = new BrowserCdpClient({ connectionFactory: async () => connection });
+  try {
+    await browser.ensureConnection();
+    await assert.rejects(
+      browser.ensureTargetSession(connection, "target-a", { navigateUrl: "https://example.test/skinned" }),
+      /renderer detached/,
+    );
+    assert.equal(calls.includes("Page.navigate"), false, "Page.navigate must not fire after setScrollbarsHidden fails");
+  } finally {
+    await browser.close();
+  }
+});
