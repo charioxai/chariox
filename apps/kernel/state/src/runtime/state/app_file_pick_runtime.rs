@@ -7,7 +7,7 @@
 use super::app_request_card::AppRequestNames;
 use super::KernelRuntimeState;
 use crate::durable_state::app_active_release::ActiveReleaseError;
-use crate::durable_state::app_file_exports::{FileExport, FileExportCommand, FileExportReply};
+use crate::durable_state::app_file_exports::{FileExportCommand, FileExportReply};
 use crate::durable_state::app_file_grants::{
     FileGrantCommand, FilePick, GrantedFile, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES,
 };
@@ -167,80 +167,6 @@ impl KernelRuntimeState {
                     .timeout_runtime_interaction(&session, &interaction_id(&operation_id))
                     .await;
             }
-        }
-    }
-
-    /// Offers wait in the same prompt slots as picks and validations.
-    pub async fn app_file_export_pass(&self, now_ms: u64) {
-        let store = self.owned.durable_state_store.clone();
-        let Ok(Ok(pending)) = tokio::task::spawn_blocking(move || {
-            let _ = store.app_file_export(FileExportCommand::Expire { now_ms });
-            store.pending_app_file_exports(PAGE)
-        })
-        .await
-        else {
-            return;
-        };
-        for export in pending {
-            if !self
-                .app_control()
-                .begin_validation_prompt(&export.operation_id, &export.owner)
-            {
-                continue;
-            }
-            let Some(session) = self.validation_session(&export.owner) else {
-                self.app_control()
-                    .end_validation_prompt(&export.operation_id);
-                continue;
-            };
-            self.app_control()
-                .show_validation_prompt(&export.operation_id, &session);
-            let remaining_sec = export.expires_ms.saturating_sub(now_ms) / 1000;
-            let names = self
-                .app_request_names(&export.owner, &export.installation)
-                .await;
-            let interaction =
-                export_interaction(&export, &names).with_timeout_sec(remaining_sec.clamp(1, 300));
-            let receiver = match self
-                .create_kernel_operation_interaction(
-                    crate::runtime::state::InteractionSurface::named("app_file_export"),
-                    &session,
-                    &export.owner,
-                    interaction,
-                )
-                .await
-            {
-                Ok(receiver) => receiver,
-                Err(_) => {
-                    self.app_control()
-                        .end_validation_prompt(&export.operation_id);
-                    continue;
-                }
-            };
-            let runtime = self.clone();
-            tokio::spawn(async move {
-                // Abandoned, not answered: a still pending request waits for the periodic pass.
-                let Ok(resolution) = receiver.await else {
-                    runtime
-                        .app_control()
-                        .end_validation_prompt(&export.operation_id);
-                    return;
-                };
-                if resolution.status == "answered"
-                    && resolution.choice_id.as_deref() == Some("decline")
-                {
-                    let store = runtime.owned.durable_state_store.clone();
-                    let operation_id = export.operation_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        store.app_file_export(FileExportCommand::Decline {
-                            operation_id,
-                            now_ms: crate::session::unix_epoch_ms(),
-                        })
-                    })
-                    .await;
-                }
-                runtime.end_app_card(&export.operation_id);
-            });
         }
     }
 
@@ -530,43 +456,6 @@ fn pick_interaction(pick: &FilePick, names: &AppRequestNames) -> RuntimeInteract
     .with_installation_id(pick.installation.clone())
 }
 
-fn export_interaction(export: &FileExport, names: &AppRequestNames) -> RuntimeInteraction {
-    let copy = |key: &str, values: &[(&str, &str)]| names.copy("app_file_export", key, values);
-    RuntimeInteraction::for_kernel_operation(
-        export_interaction_id(&export.operation_id),
-        format!("file_export:{}", export.operation_id),
-        copy("title", &[]),
-        copy(
-            "message",
-            &[
-                ("file", export.name.as_str()),
-                ("size", file_size(export.size).as_str()),
-            ],
-        ),
-        // Saving needs the client to choose where the file goes (`SaveAppFileExport`), so a client's
-        // button does that; the kernel refuses this id as a reply.
-        vec![
-            RuntimeInteractionChoice::new(
-                "save_file",
-                copy("save", &[]),
-                "save_file",
-                Some(crate::session::RuntimeInteractionChoiceStyle::Primary),
-            ),
-            RuntimeInteractionChoice::new("decline", copy("decline", &[]), "deny", None),
-        ],
-    )
-    .with_installation_id(export.installation.clone())
-}
-
-fn file_size(bytes: u64) -> String {
-    match bytes {
-        1 => "1 byte".to_owned(),
-        0..=999 => format!("{bytes} bytes"),
-        1_000..=999_999 => format!("{} KB", bytes.div_ceil(1_000)),
-        _ => format!("{:.1} MB", bytes as f64 / 1_000_000.0),
-    }
-}
-
 #[cfg(test)]
 mod card_tests {
     use super::*;
@@ -597,29 +486,5 @@ mod card_tests {
         let card = pick_interaction(&pick, &names);
         assert_eq!(card.title(), Some("Docs asks for a file"));
         assert_eq!(card.message(), "Choose a file to share with Docs on Desk.\n\nDocs gets a copy. It does not see where the file is stored.");
-
-        let mut export = FileExport {
-            operation_id: "file-export-op2".into(),
-            owner: "alice".into(),
-            installation: "app_0123".into(),
-            generation: 1,
-            // The App chooses this name: what looks like a placeholder stays as it is.
-            name: "{machine} notes.md".into(),
-            size: 2_100,
-            state: "pending".into(),
-            expires_ms: 1,
-        };
-        let card = export_interaction(&export, &names);
-        assert_eq!(card.title(), Some("Docs offers you a file"));
-        assert_eq!(card.message(), "{machine} notes.md (3 KB) from Docs on Desk.\n\nSave file puts a copy on the device you are using.");
-        for (bytes, text) in [
-            (0, "0 bytes"),
-            (1, "1 byte"),
-            (999, "999 bytes"),
-            (2_500_000, "2.5 MB"),
-        ] {
-            export.size = bytes;
-            assert!(export_interaction(&export, &names).message().contains(text));
-        }
     }
 }

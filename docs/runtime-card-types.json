@@ -335,27 +335,6 @@
     "class": "person action or answer"
   },
   {
-    "type": "app_clipboard_write",
-    "class": "person action or answer",
-    "copy": {
-      "title": "{app} wants to copy a text on this device",
-      "message": "{text}",
-      "accept": "Copy text",
-      "decline": "Decline"
-    }
-  },
-  {
-    "type": "app_open_link",
-    "class": "person action or answer",
-    "copy": {
-      "title": "{app} wants to open a link on this device",
-      "message": "{url}",
-      "message_site": "The address below leads to {site}.\n\n{url}",
-      "accept": "Open link",
-      "decline": "Decline"
-    }
-  },
-  {
     "type": "app_file_pick",
     "class": "person action or answer",
     "copy": {
@@ -366,16 +345,6 @@
       "kinds": "It takes these kinds: {kinds}.",
       "privacy": "{app} gets a copy. It does not see where the file is stored.",
       "choose": "Choose files",
-      "decline": "Decline"
-    }
-  },
-  {
-    "type": "app_file_export",
-    "class": "person action or answer",
-    "copy": {
-      "title": "{app} offers you a file",
-      "message": "{file} ({size}) from {app} on {machine}.\n\nSave file puts a copy on the device you are using.",
-      "save": "Save file",
       "decline": "Decline"
     }
   },

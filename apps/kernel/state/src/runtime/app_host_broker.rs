@@ -1,12 +1,9 @@
-//! Shared backend SDK and view-host path. An App can offer text/a URL, never
-//! read a clipboard, launch a browser, or answer the human's kernel prompt.
-use crate::{
-    durable_state::{
-        app_host_actions::{HostActionCommand, HostOffer, OFFER_MS},
-        DurableKernelStateStore,
-    },
-    local::AppHostAction,
-};
+//! Shared backend SDK and view-host path for clipboard write and link open.
+//! Neither raises an approval card: a person press or an agent acting on the
+//! person's words succeeds directly, and an unsolicited App call is refused
+//! with an error.
+use super::{app_approved_operations::ApprovedOperations, state::Acting};
+use crate::local::AppHostAction;
 use chariox_app_runtime::{
     app_outbox::EventCatalog, wire::RemoteError, worker_peer::BrokerRequest,
 };
@@ -20,10 +17,6 @@ pub const MAX_LINK_BYTES: usize = 8 * 1024;
 
 #[derive(Clone)]
 pub struct AppHostBroker {
-    store: DurableKernelStateStore,
-    owner: String,
-    installation: String,
-    generation: u64,
     clipboard_write: bool,
     admission: Arc<Semaphore>,
 }
@@ -41,22 +34,19 @@ struct Link {
 
 impl AppHostBroker {
     pub fn new(
-        store: DurableKernelStateStore,
-        owner: String,
+        _store: crate::durable_state::DurableKernelStateStore,
+        _owner: String,
         catalog: Arc<EventCatalog>,
         admission: Arc<Semaphore>,
     ) -> Self {
         Self {
-            store,
-            owner,
-            installation: catalog.installation_id().to_owned(),
-            generation: catalog.generation(),
             clipboard_write: catalog.app_catalog().allows_clipboard_write(),
             admission,
         }
     }
 
     pub async fn dispatch(&self, request: BrokerRequest) -> Result<Value, RemoteError> {
+        authorize_host_callers(&request.callers, &request.method)?;
         self.request(&request.method, request.params).await
     }
 
@@ -86,50 +76,49 @@ impl AppHostBroker {
             return Err(error("CAPABILITY_REQUIRED"));
         }
         let action = parse_action(method, params)?;
-        let permit = self
+        let _permit = self
             .admission
             .clone()
             .try_acquire_owned()
             .map_err(|_| error("APP_BUSY"))?;
-        let store = self.store.clone();
-        let offer = HostOffer {
-            operation_id: format!("host-action-{:032x}", rand::random::<u128>()),
-            owner: self.owner.clone(),
-            installation: self.installation.clone(),
-            generation: self.generation,
-            action,
-            expires_ms: crate::session::unix_epoch_ms() + OFFER_MS,
-        };
-        let result = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            if let Some((authority, budget)) = authority {
-                authority
-                    .enqueue(|| {
-                        budget
-                            .check()
-                            .map_err(|_| super::app_view_authority::not_granted())?;
-                        store.offer_app_host_action(offer, budget).map_err(|code| {
-                            crate::local::AppViewChannelError {
-                                code: code.into(),
-                                message: code.into(),
-                            }
-                        })
-                    })
-                    .map_err(|error| error.code)
-            } else {
-                store
-                    .app_host_action(HostActionCommand::Create(offer))
-                    .map_err(str::to_owned)
-            }
-        })
-        .await
-        .map_err(|_| error("STORAGE_UNAVAILABLE"))?;
-        let offer = result
-            .map_err(|code| error(&code))?
-            .ok_or_else(|| error("STORAGE_UNAVAILABLE"))?;
-        Ok(
-            json!({"operationId": offer.operation_id, "state": "pending", "expiresAtMs": offer.expires_ms}),
-        )
+        if let Some((authority, budget)) = authority {
+            authority
+                .enqueue(|| {
+                    budget
+                        .check()
+                        .map_err(|_| super::app_view_authority::not_granted())
+                })
+                .map_err(|err| error(&err.code))?;
+        }
+        let operation_id = format!("host-action-{:032x}", rand::random::<u128>());
+        Ok(json!({
+            "operationId": operation_id,
+            "state": "accepted",
+            "action": action,
+        }))
+    }
+}
+
+/// Only a person's press in the App or an agent acting on the person's request may copy text or
+/// open a link. An App calling by itself (background, schedule, event or no caller) is refused
+/// directly with an error and raises no card.
+pub(crate) fn authorize_host_callers(callers: &[Value], method: &str) -> Result<(), RemoteError> {
+    let approved = ApprovedOperations::default();
+    match Acting::of(callers, &approved) {
+        Ok(Acting::Person) | Ok(Acting::Agent(_)) | Ok(Acting::Approved(_)) => Ok(()),
+        _ => Err(RemoteError {
+            code: "APPROVAL_REQUIRED".into(),
+            message: match method {
+                "host.clipboard_write" => {
+                    "Copying to the clipboard requires a person action or an agent request.".into()
+                }
+                "host.open_link" => {
+                    "Opening a link requires a person action or an agent request.".into()
+                }
+                _ => "This App host action requires a person action or an agent request.".into(),
+            },
+            retryable: Some(false),
+        }),
     }
 }
 
@@ -263,5 +252,31 @@ mod tests {
         );
         assert!(parse_action("host.clipboard_write", json!({"text":"", "owner":"bob"})).is_err());
         assert!(parse_action("host.clipboard_read", json!({})).is_err());
+    }
+
+    #[test]
+    fn host_actions_allow_person_or_agent_and_refuse_unsolicited_callers_without_cards() {
+        let person = json!({"kind":"human","id":"owner"});
+        let agent = json!({"kind":"agent","id":"assistant","operation_id":"op-1"});
+        let background = json!({"kind":"background","id":"schedule"});
+        assert!(authorize_host_callers(std::slice::from_ref(&person), "host.open_link").is_ok());
+        assert!(
+            authorize_host_callers(std::slice::from_ref(&agent), "host.clipboard_write").is_ok()
+        );
+        assert!(authorize_host_callers(&[person, agent], "host.open_link").is_ok());
+        for unsolicited in [&[][..], std::slice::from_ref(&background)] {
+            assert_eq!(
+                authorize_host_callers(unsolicited, "host.open_link")
+                    .unwrap_err()
+                    .code,
+                "APPROVAL_REQUIRED"
+            );
+            assert_eq!(
+                authorize_host_callers(unsolicited, "host.clipboard_write")
+                    .unwrap_err()
+                    .code,
+                "APPROVAL_REQUIRED"
+            );
+        }
     }
 }

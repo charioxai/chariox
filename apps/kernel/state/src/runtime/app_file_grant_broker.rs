@@ -1,17 +1,22 @@
 //! SDK `host.pick_file`, `host.pick_file_status`, `files.import` and
 //! `files.export` (`externalFiles: ["user_selected"]`), plus `host.pick_folder`,
 //! `host.pick_folder_status` and `host.pick_folder_cancel`
-//! (`externalFiles: ["user_folder"]`). A pick or an export returns a pending
-//! reference at once; the owner answers through a trusted kernel prompt. An
-//! import copies one granted file into private data, once; an export offers a
-//! copy of one private file for the owner to save.
+//! (`externalFiles: ["user_folder"]`). A pick returns a pending reference at
+//! once; the owner answers through a trusted kernel prompt. An import copies
+//! one granted file into private data, once; an export triggered by a person
+//! or an agent saves straight into Downloads without overwriting existing
+//! files and posts a "Saved to Downloads" notice, while unsolicited exports
+//! are refused without raising a card.
+use super::app_approved_operations::ApprovedOperations;
+use super::app_event_routing_broker::RoutingHostSlot;
 use super::app_operation_budget::AppOperationBudget;
+use super::state::Acting;
 use crate::durable_state::{
-    app_file_exports::{FileExport, FileExportCommand, FileExportReply, OFFER_MS},
     app_file_grants::{FileGrantCommand, FilePick, PickState, MAX_FILES, MAX_FILE_BYTES, PICK_MS},
     app_files::AppFileError,
-    DurableKernelStateStore,
+    DurableKernelStateStore, StoredNotice, APP_NOTIFY_NOTICE_PREFIX,
 };
+use crate::local::PersonInboxPriority;
 use base64::Engine;
 use chariox_app_package::{ExternalFileAccess, VerifiedApp};
 use chariox_app_runtime::{
@@ -23,6 +28,8 @@ use chariox_app_runtime::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -285,6 +292,7 @@ pub struct AppFileGrantBroker {
     admission: Arc<Semaphore>,
     data: PrivateData,
     user_selected: bool,
+    routing_host: RoutingHostSlot,
     #[cfg(any(test, feature = "test-support"))]
     publication_fault: Option<Arc<crate::durable_state::app_files::TestPublicationFault>>,
 }
@@ -372,6 +380,7 @@ impl AppFileGrantBroker {
         admission: Arc<Semaphore>,
         data: PrivateData,
         package: &impl VerifiedApp,
+        routing_host: RoutingHostSlot,
     ) -> Self {
         let user_selected = package
             .manifest()
@@ -385,6 +394,7 @@ impl AppFileGrantBroker {
             admission,
             data,
             user_selected,
+            routing_host,
             #[cfg(any(test, feature = "test-support"))]
             publication_fault: None,
         }
@@ -408,7 +418,7 @@ impl AppFileGrantBroker {
                 "host.pick_file_status" => service.status(request.params),
                 "host.pick_file_cancel" => service.cancel(request.params),
                 "files.import" => service.import(request.params, budget),
-                "files.export" => service.export(request.params),
+                "files.export" => service.export(request.params, &request.callers),
                 _ => Err(error("METHOD_UNAVAILABLE", false)),
             }
         })
@@ -567,7 +577,19 @@ impl AppFileGrantBroker {
 }
 
 impl AppFileGrantBroker {
-    fn export(&self, params: Value) -> Result<Value, RemoteError> {
+    fn export(&self, params: Value, callers: &[Value]) -> Result<Value, RemoteError> {
+        let approved = ApprovedOperations::default();
+        match Acting::of(callers, &approved) {
+            Ok(Acting::Person) | Ok(Acting::Agent(_)) | Ok(Acting::Approved(_)) => {}
+            _ => {
+                return Err(RemoteError {
+                    code: "APPROVAL_REQUIRED".into(),
+                    message: "Exporting a file requires a person action or an agent request."
+                        .into(),
+                    retryable: Some(false),
+                });
+            }
+        }
         let request: Export =
             serde_json::from_value(params).map_err(|_| error("INVALID_ARGUMENT", false))?;
         let name = request
@@ -576,34 +598,100 @@ impl AppFileGrantBroker {
             .next()
             .unwrap_or_default()
             .to_owned();
-        // The name is shown in the owner's trusted prompt and suggested as
-        // the saved file's name: nothing may reorder or hide what it reads.
-        if !displayable(&name) {
+        if name.is_empty()
+            || matches!(name.as_str(), "." | "..")
+            || name.contains('\\')
+            || !displayable(&name)
+        {
             return Err(error("INVALID_ARGUMENT", false));
         }
         let contents = self
             .data
             .read_file(&request.path, MAX_FILE_BYTES)
             .map_err(|_| error("INVALID_ARGUMENT", false))?;
-        let export = FileExport {
-            operation_id: format!("file-export-{:032x}", rand::random::<u128>()),
-            owner: self.owner.clone(),
-            installation: self.installation().to_owned(),
-            generation: self.catalog.generation(),
-            name,
-            size: contents.len() as u64,
-            state: "pending".into(),
-            expires_ms: crate::session::unix_epoch_ms() + OFFER_MS,
+        let downloads = downloads_dir().ok_or_else(|| error("STORAGE_UNAVAILABLE", true))?;
+        let (saved_name, _saved_path) = write_unique_download(&downloads, &name, &contents)
+            .map_err(|_| error("STORAGE_UNAVAILABLE", true))?;
+        let created_at_ms = crate::session::unix_epoch_ms();
+        let operation_id = format!("file-export-{:032x}", rand::random::<u128>());
+        let _ = self.store.record_person_notice(StoredNotice {
+            card_id: format!(
+                "{APP_NOTIFY_NOTICE_PREFIX}{created_at_ms}_{:016x}",
+                rand::random::<u64>()
+            ),
+            owner_user_id: self.owner.clone(),
+            session_id: String::new(),
+            agent_id: format!("{APP_NOTIFY_NOTICE_PREFIX}{}", self.installation()),
+            title: "Saved to Downloads".into(),
+            body: Some(saved_name.clone()),
+            link: None,
+            priority: PersonInboxPriority::Normal,
+            created_at_ms,
+            read: false,
+            seen_at_ms: None,
+            folded: 0,
+        });
+        if let Some(host) = self.routing_host.get() {
+            host.state.record_person_inbox_change();
+        }
+        Ok(json!({
+            "operationId": operation_id,
+            "state": "saved",
+            "name": saved_name,
+            "bytesWritten": contents.len(),
+        }))
+    }
+}
+
+fn downloads_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("CHARIOX_DOWNLOADS_DIR").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join("Downloads"))
+}
+
+/// Writes `contents` into `downloads` without ever overwriting an existing file.
+/// If `name` already exists, tries `stem (2).ext`, `stem (3).ext`, ... atomically via `create_new`.
+fn write_unique_download(
+    downloads: &Path,
+    name: &str,
+    contents: &[u8],
+) -> std::io::Result<(String, PathBuf)> {
+    std::fs::create_dir_all(downloads)?;
+    let path = Path::new(name);
+    let stem = path.file_stem().map_or_else(
+        || name.to_owned(),
+        |stem| stem.to_string_lossy().into_owned(),
+    );
+    let extension = path
+        .extension()
+        .map(|ext| format!(".{}", ext.to_string_lossy()));
+    for n in 1u64.. {
+        let candidate_name = if n == 1 {
+            name.to_owned()
+        } else {
+            format!("{stem} ({n}){}", extension.as_deref().unwrap_or(""))
         };
-        match self
-            .store
-            .app_file_export(FileExportCommand::Create { export, contents })
-            .map_err(|code| error(code, code == "STORAGE_UNAVAILABLE"))?
+        let candidate_path = downloads.join(&candidate_name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate_path)
         {
-            FileExportReply::Export(export) => Ok(json!({"operationId": export.operation_id})),
-            _ => Err(error("STORAGE_UNAVAILABLE", true)),
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(contents).and_then(|()| file.sync_all()) {
+                    let _ = std::fs::remove_file(&candidate_path);
+                    return Err(err);
+                }
+                return Ok((candidate_name, candidate_path));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
         }
     }
+    unreachable!("unique download names are unbounded")
 }
 
 fn reply(pick: &FilePick) -> Value {
@@ -695,6 +783,7 @@ impl AppFileGrantBroker {
             admission,
             data,
             user_selected,
+            routing_host: RoutingHostSlot::default(),
             #[cfg(any(test, feature = "test-support"))]
             publication_fault: None,
         }
@@ -779,5 +868,20 @@ mod tests {
             .read_file("big.bin", super::MAX_FOLDER_READ_BYTES)
             .unwrap_err();
         assert_eq!(super::folder_grant_error(err).code, "QUOTA_EXCEEDED");
+    }
+
+    #[test]
+    fn unique_download_never_overwrites_existing_files() {
+        let dir = crate::test_support::TestTempDir::new("chariox-r2248-unique-download");
+        let downloads = dir.path().join("Downloads");
+        let (n1, p1) = super::write_unique_download(&downloads, "notes.md", b"first").unwrap();
+        let (n2, p2) = super::write_unique_download(&downloads, "notes.md", b"second").unwrap();
+        let (n3, p3) = super::write_unique_download(&downloads, "notes.md", b"third").unwrap();
+        assert_eq!(n1, "notes.md");
+        assert_eq!(n2, "notes (2).md");
+        assert_eq!(n3, "notes (3).md");
+        assert_eq!(std::fs::read(p1).unwrap(), b"first");
+        assert_eq!(std::fs::read(p2).unwrap(), b"second");
+        assert_eq!(std::fs::read(p3).unwrap(), b"third");
     }
 }
