@@ -435,7 +435,11 @@ export async function followProviderAccountCopy(client: LocalIpcClient, offer: P
         ? "The login copy was cancelled. Copy the login again if you still need it."
         : progress.code === "provider_account_copy_cli_missing"
           ? "Install the provider’s command-line tool on the receiving machine, then retry the login copy."
-          : "The login copy could not finish. Check both machines and the receiving Vault, then retry the copy."
+          : progress.code === "provider_account_copy_nested_confinement"
+            ? "The receiving machine is already inside Bubblewrap (nested confinement) and cannot run the provider check. Start the receiving kernel outside Bubblewrap, then retry the login copy."
+            : progress.code === "provider_account_copy_confinement_unavailable"
+              ? "Provider confinement could not start on the receiving machine, so the copied login could not be checked. Check Bubblewrap and user-namespace permissions there, then retry the login copy."
+              : "The login copy could not finish. Check both machines and the receiving Vault, then retry the copy."
       throw Object.assign(new Error(message), { code: progress.code })
     }
     if (progress.wait.source_kernel_id !== offer.source_kernel_id || progress.wait.target_kernel_id !== offer.target_kernel_id || progress.wait.expires_at_ms !== wait.expires_at_ms) throw new Error("The kernel did not confirm the login copy progress")

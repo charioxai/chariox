@@ -13,11 +13,16 @@ fn failed<T>(_: T) -> DaemonError {
     failure("provider_account_copy_verification_failed")
 }
 
-/// A receiver without the provider's CLI cannot check the login; say so rather
-/// than "verification did not complete".
+/// A receiver without the provider's CLI, or unable to start provider confinement
+/// (for example nested Bubblewrap), cannot check the login; report that clearly
+/// rather than "The official provider could not check the account".
 pub fn cli_missing_or_failed(error: DaemonError) -> DaemonError {
     if matches!(error, DaemonError::ProviderExecutableNotFound { .. }) {
         failure("provider_account_copy_cli_missing")
+    } else if crate::provider::state_confinement::is_nested_confinement_error(&error) {
+        failure("provider_account_copy_nested_confinement")
+    } else if crate::provider::state_confinement::is_confinement_error(&error) {
+        failure("provider_account_copy_confinement_unavailable")
     } else {
         failed(error)
     }
@@ -95,7 +100,7 @@ pub fn verify_codex_copy(
         None,
         "codex:account-copy",
     )
-    .map_err(failed)?;
+    .map_err(cli_missing_or_failed)?;
     for name in provider_auth_env_vars("codex") {
         command.env_remove(name);
     }
@@ -129,6 +134,12 @@ pub fn verify_opencode_copy(
     crate::local::provider_requests::check_copied_opencode_login(&locator.environment()).map_err(
         |check| match check {
             OpenCodeCopyCheck::CliMissing => failure("provider_account_copy_cli_missing"),
+            OpenCodeCopyCheck::NestedConfinement => {
+                failure("provider_account_copy_nested_confinement")
+            }
+            OpenCodeCopyCheck::ConfinementUnavailable => {
+                failure("provider_account_copy_confinement_unavailable")
+            }
             OpenCodeCopyCheck::Rejected => failure("provider_account_copy_rejected"),
             OpenCodeCopyCheck::Inconclusive => failure("provider_account_copy_verification_failed"),
         },
@@ -152,5 +163,61 @@ pub fn verify_antigravity_copy(
         "authenticated" => read_staged_files("antigravity", &locator),
         "not_configured" | "expired" => Err(failure("provider_account_copy_rejected")),
         _ => Err(failure("provider_account_copy_verification_failed")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code_of(error: DaemonError) -> &'static str {
+        match error {
+            DaemonError::ProviderAccountCopy { code, .. } => code,
+            other => panic!("expected ProviderAccountCopy error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn row_2418_confinement_failures_surface_distinct_public_codes_instead_of_verification_failed()
+    {
+        let nested = DaemonError::LocalTransport {
+            operation: "kernel_state_confinement",
+            message: "provider confinement could not start: the kernel is already inside Bubblewrap (nested confinement) and cannot create its own mount namespace.".into(),
+        };
+        let mapped_nested = cli_missing_or_failed(nested);
+        assert_eq!(
+            code_of(mapped_nested),
+            "provider_account_copy_nested_confinement"
+        );
+
+        let unavailable = DaemonError::LocalTransport {
+            operation: "kernel_state_confinement",
+            message:
+                "provider confinement could not start: Linux denied Bubblewrap a mount namespace."
+                    .into(),
+        };
+        let mapped_unavailable = cli_missing_or_failed(unavailable);
+        assert_eq!(
+            code_of(mapped_unavailable),
+            "provider_account_copy_confinement_unavailable"
+        );
+
+        let missing = DaemonError::ProviderExecutableNotFound {
+            adapter_key: "antigravity".into(),
+            executable: "agy".into(),
+        };
+        assert_eq!(
+            code_of(cli_missing_or_failed(missing)),
+            "provider_account_copy_cli_missing"
+        );
+
+        let other = DaemonError::LocalTransport {
+            operation: "other",
+            message: "network timeout".into(),
+        };
+        assert_eq!(
+            code_of(cli_missing_or_failed(other)),
+            "provider_account_copy_verification_failed"
+        );
     }
 }

@@ -467,6 +467,8 @@ fn account_copy_refusals_keep_their_words_at_public_error_boundary() {
         "provider_account_copy_credential_unreadable",
         "provider_account_copy_target_credential_unreadable",
         "provider_account_copy_cli_missing",
+        "provider_account_copy_nested_confinement",
+        "provider_account_copy_confinement_unavailable",
         "provider_account_copy_replace_differs",
         "provider_account_copy_credential_too_large",
         "provider_account_copy_conflict",

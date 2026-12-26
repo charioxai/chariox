@@ -99,9 +99,12 @@ impl KernelRuntimeState {
                 .await;
                 Ok(credentials)
             }
-            // A network/launcher failure does not establish rejection. Let
-            // the ordinary provider run surface any later authentication refusal.
-            Err(ClaudeCredentialCheckError::Inconclusive(_)) => Ok(credentials),
+            // A network/launcher/confinement failure does not establish rejection. Let
+            // the ordinary provider run surface any later authentication or confinement refusal.
+            Err(
+                ClaudeCredentialCheckError::Inconclusive(_)
+                | ClaudeCredentialCheckError::Confinement { .. },
+            ) => Ok(credentials),
             Err(ClaudeCredentialCheckError::Rejected) => {
                 drop(credentials);
                 self.native_claude_fallback(request, &owner, &profile.profile_id)
