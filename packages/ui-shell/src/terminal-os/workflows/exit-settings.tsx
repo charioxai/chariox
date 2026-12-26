@@ -9,6 +9,7 @@ import type { RuntimeSessionSummary, RuntimeWorkflowEdgeSummary, RuntimeWorkflow
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
 import { SchemaControl } from "./schema-control.js"
+import { workflowNodeDisplayName } from "./workflow-node-name.js"
 import type { WorkflowSession } from "./workflow-session.js"
 
 type Action = (action: () => Promise<unknown>) => void
@@ -16,9 +17,10 @@ type Action = (action: () => Promise<unknown>) => void
 export const ExitSettings = memo(function ExitSettings({ workflow, node, session, kernelId, controller, run, listenerLocation }: { readonly workflow: RuntimeWorkflowSummary; readonly node: RuntimeWorkflowNodeSummary; readonly session: RuntimeSessionSummary; readonly kernelId: string; readonly controller: WorkflowSession; readonly run: Action; readonly listenerLocation?: (row: Record<string, unknown>) => string }) {
   const [confirming, setConfirming] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
+  const nodeAgent = session.agents?.find(candidate => candidate.id === node.agent_id)
   const output = [...(session.workflow_runs ?? [])].filter(run => run.workflow_id === workflow.id && workflowRunFinalOutputForExit(run, node.id) !== null).sort((a, b) => (b.created_at_ms ?? 0) - (a.created_at_ms ?? 0))[0]?.final_output
   return <div className="workflow-settings workflow-exit-settings">
-    <dl className="workflow-node-parameters" aria-label="Exit details"><dt>Alias</dt><dd>exit-{(workflow.nodes?.indexOf(node) ?? 0) + 1}</dd><dt>Node</dt><dd>{node.public_label || node.id}</dd><dt>Schema scope</dt><dd>Workflow final output</dd></dl>
+    <dl className="workflow-node-parameters" aria-label="Exit details"><dt>Alias</dt><dd>exit-{(workflow.nodes?.indexOf(node) ?? 0) + 1}</dd><dt>Node</dt><dd>{workflowNodeDisplayName(node, nodeAgent?.alias)}</dd><dt>Schema scope</dt><dd>Workflow final output</dd></dl>
     <ServiceSection label="Final output schema"><SchemaControl notify={setNotice} workflow={workflow} label="Final output schema" assigned={workflow.run_output_schema_ref} controller={controller} assign={id => controller.design({ kind: "workflow_update", workflow_id: workflow.id, patch: { run_output_schema_ref: id } })} /></ServiceSection>
     <ServiceSection label="Listeners"><ExitNotifications key={`${kernelId}:${session.id}:${workflow.id}:${node.id}`} session={session} kernelId={kernelId} workflowId={workflow.id} nodeId={node.id} request={value => controller.request(value)} query={value => controller.query(value)} run={run} listenerLocation={listenerLocation} /></ServiceSection>
     <ServiceSection label="Last final output"><section className="workflow-exit-output" aria-label="Last final output"><header>Last final output</header><pre>{output === undefined ? "" : JSON.stringify(output, null, 2)}</pre></section></ServiceSection>

@@ -12,6 +12,7 @@ import { workflowAlias } from "./workflow-alias.js"
 import { useWorkflowCommands } from "./workflow-commands.js"
 import { Icon } from "../icon.js"
 import { SchemaControl } from "./schema-control.js"
+import { workflowNodeDisplayName } from "./workflow-node-name.js"
 import type { WorkflowSession } from "./workflow-session.js"
 
 type Action = (action: () => Promise<unknown>) => void
@@ -27,6 +28,11 @@ export const EndpointSettings = memo(function EndpointSettings({ workflow, endpo
   const selectedQueue = queue === null ? queues[0]?.id ?? null : queues.find(item => item.id === queue)?.id ?? null
   const queued = session.workflow_queued_prompts?.filter(item => item.workflow_id === workflow.id && item.endpoint_id === endpoint.id) ?? []
   const node = workflow.nodes?.find(node => node.id === endpoint.entry_node_id)
+  const nodeLabel = (item: RuntimeWorkflowNodeSummary | null | undefined) => {
+    if (!item) return "None"
+    const agent = session.agents?.find(candidate => candidate.id === item.agent_id)
+    return workflowNodeDisplayName(item, agent?.alias)
+  }
   // A select_queue that opened this inspector waits until the queue it asked for is the one shown.
   useEffect(() => { if (initialQueue !== undefined) onQueueSelected?.(selectedQueue) }, [])
   useWorkflowCommands(hostRef, envelope => {
@@ -46,7 +52,7 @@ export const EndpointSettings = memo(function EndpointSettings({ workflow, endpo
     envelope.detail = { endpoint: endpoint.id, queue: matched.id }
   })
   return <div ref={hostRef} className="workflow-settings workflow-endpoint-settings" data-workflow-endpoint-settings>
-    <div className="workflow-endpoint-field"><span>Entry node</span><DetailsMenu className="workflow-node-schema-picker"><summary className="button-secondary"><span>{node?.public_label || node?.id || "None"}</span><Icon name="chevron" /></summary><div className="agent-option-choices">{workflow.nodes?.map(node => <ActionControl key={node.id} action="workflow.endpoint"><button type="button" className="agent-option-choice" onClick={() => run(() => controller.design({ kind: "endpoint_update", workflow_id: workflow.id, endpoint_id: endpoint.id, patch: { entry_node_id: node.id } }))}>{node.public_label || node.id} ({node.id})</button></ActionControl>)}</div></DetailsMenu></div>
+    <div className="workflow-endpoint-field"><span>Entry node</span><DetailsMenu className="workflow-node-schema-picker"><summary className="button-secondary"><span>{nodeLabel(node)}</span><Icon name="chevron" /></summary><div className="agent-option-choices">{workflow.nodes?.map(item => <ActionControl key={item.id} action="workflow.endpoint"><button type="button" className="agent-option-choice" onClick={() => run(() => controller.design({ kind: "endpoint_update", workflow_id: workflow.id, endpoint_id: endpoint.id, patch: { entry_node_id: item.id } }))}>{nodeLabel(item)}</button></ActionControl>)}</div></DetailsMenu></div>
     <label className="workflow-inspector-text"><span>Alias</span><input className="ui-input" value={alias} onChange={event => setAlias(event.target.value)} /></label><div className="workflow-node-field-actions"><ActionControl action="workflow.endpoint"><button type="button" className="button-inverted" onClick={() => run(() => controller.design({ kind: "endpoint_update", workflow_id: workflow.id, endpoint_id: endpoint.id, patch: { alias: alias.trim() ? workflowAlias(alias) : null } }))}>Save alias</button></ActionControl></div>
     <div className="workflow-endpoint-field"><span>Queue</span><DetailsMenu className="workflow-node-schema-picker"><summary className="button-secondary"><span>{queues.find(item => item.id === selectedQueue)?.alias || "No queue"}</span><Icon name="chevron" /></summary><div className="agent-option-choices">{queues.map(queue => <ActionControl key={queue.id} action="workflow.endpoint"><button type="button" className="agent-option-choice" onClick={() => setQueue(queue.id)}>{queue.alias}</button></ActionControl>)}</div></DetailsMenu></div>
     <ServiceSection label="Queued messages"><section className="workflow-settings-section workflow-endpoint-queued"><header><span>Queued messages</span><span className="workflow-settings-muted">{queued.length}</span></header>{queued.length ? queued.map(item => <article key={item.id} className="workflow-endpoint-record"><header><span>{item.source}</span><span className="workflow-settings-muted">{item.status}</span></header><p>{item.prompt}</p>{item.created_at_ms != null ? <time className="workflow-settings-muted">{exactDateTime(item.created_at_ms)}</time> : null}</article>) : <p className="workflow-settings-muted">No queued messages</p>}</section></ServiceSection>
