@@ -4,6 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -106,8 +107,49 @@ test("MP-11 the Setup-installed launcher creates both namespaces when it is root
   assert.deepEqual(calls, [browserLauncher]);
 });
 
+function etcMountFsType() {
+  try {
+    let rootType = null, etcType = null;
+    for (const line of readFileSync("/proc/self/mountinfo", "utf8").split("\n")) {
+      const sep = line.indexOf(" - ");
+      if (sep === -1) continue;
+      const mountPoint = line.slice(0, sep).split(" ")[4];
+      const fsType = line.slice(sep + 3).split(" ")[0];
+      if (mountPoint === "/etc") etcType = fsType;
+      else if (mountPoint === "/") rootType = fsType;
+    }
+    return etcType ?? rootType;
+  } catch { return null; }
+}
+
+function policyOverlaySkip() {
+  if (!policyNamespaceAvailable()) return "private namespaces unavailable";
+  // Containers whose /etc already sits on overlayfs often refuse nesting a user-namespace overlay over /etc.
+  if (etcMountFsType() !== "overlay") return false;
+  const probeRoot = mkdtempSync(path.join(os.tmpdir(), "chariox-overlay-probe-"));
+  try {
+    const layer = path.join(probeRoot, "layer"), target = path.join(probeRoot, "target");
+    mkdirSync(layer); mkdirSync(target);
+    const probe = spawnSync(
+      namespaceLauncher(),
+      ["--user", "--map-root-user", "--mount", "--", "/bin/sh", "-c", '/usr/bin/mount -t overlay overlay -o "lowerdir=$1:/etc" "$2"', "sh", layer, target],
+      { stdio: "ignore", timeout: 5000 },
+    );
+    return probe.status === 0 ? false : "overlay mount over /etc unavailable on overlayfs root";
+  } finally {
+    rmSync(probeRoot, { recursive: true, force: true });
+  }
+}
+
+const ciRequiresPolicyNamespace = Boolean(process.env.CI && process.env.CI !== "false" && process.env.CI !== "0") || process.env.GITHUB_ACTIONS === "true";
+const overlaySkip = policyOverlaySkip();
+const namespaceTest = (name, fn) => test(name, { skip: !ciRequiresPolicyNamespace && overlaySkip }, async () => {
+  if (overlaySkip) assert.fail(`browser policy namespace test cannot skip in CI: ${overlaySkip}`);
+  await fn();
+});
+
 // Browser namespaces must exclude the configured WASM data tree.
-test("MP-11 the kernel browser namespace never inherits App storage mounts", { skip: !policyNamespaceAvailable() && "private namespaces unavailable" }, async () => {
+namespaceTest("MP-11 the kernel browser namespace never inherits App storage mounts", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "chariox-f5-"));
   try {
     const storage = path.join(root, "app-wasm-state-test"), temporary = path.join(root, "private"), layer = path.join(root, "layer");
@@ -132,7 +174,7 @@ test("MP-11 the kernel browser namespace never inherits App storage mounts", { s
 // Row 2406: an owned desktop's runtime directory acquires FUSE sub-mounts (gvfs, doc)
 // once Chromium has run on it; restarting Chromium on that preserved desktop must
 // recursively bind $temporary onto /tmp so locked sub-mounts do not fail mount(2) with EINVAL.
-test("Row 2406: browser namespace bind-mounts a preserved temporary directory that holds locked sub-mounts", { skip: !policyNamespaceAvailable() && "private namespaces unavailable" }, async () => {
+namespaceTest("Row 2406: browser namespace bind-mounts a preserved temporary directory that holds locked sub-mounts", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "chariox-r2406-"));
   try {
     const storage = path.join(root, "app-wasm-state-test"), temporary = path.join(root, "private"), layer = path.join(root, "layer");
@@ -149,7 +191,7 @@ test("Row 2406: browser namespace bind-mounts a preserved temporary directory th
 });
 
 // Row 1558: the folders above the App storage are made anew in the browser's view of the machine.
-test("MP-11 the browser can pass the folders of its namespace when the kernel runs under umask 0077", { skip: !policyNamespaceAvailable() && "private namespaces unavailable" }, async () => {
+namespaceTest("MP-11 the browser can pass the folders of its namespace when the kernel runs under umask 0077", async () => {
   const root = await mkdtemp(path.join(os.tmpdir(), "chariox-umask-"));
   try {
     const temporary = path.join(root, "private"), layer = path.join(root, "layer");

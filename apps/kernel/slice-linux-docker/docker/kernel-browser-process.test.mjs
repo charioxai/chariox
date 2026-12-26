@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MD-DISPLAY-04: repeated failed browser recovery settles its real owned Xvfb.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -19,7 +21,8 @@ const launchFolders=async name=>{
 };
 
 test('MP-08/MP-10 the kernel browser screen fits its largest page and Chrome band',{skip:process.platform!=='linux'},()=>{
- const host=new HostChromium('/unstarted');
+ // Isolate from runner CHARIOX_KERNEL_BROWSER_HEADLESS=1: this checks headed desktop sizing without starting a screen.
+ const host=new HostChromium('/unstarted',{environment:{}});
  // The owned desktop holds the largest headed page (its per-side bound) and Chrome's band above it.
  assert.deepEqual(host.desktop.size,{width:pageBound.headed.side,height:pageBound.headed.side+chromeBandHeight});
  assert.equal(host.scale,1,'screen capacity never selects DSF2 rendering');
