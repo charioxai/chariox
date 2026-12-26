@@ -613,6 +613,7 @@ pub fn restricted_request(request: &LocalDaemonRequest) -> bool {
                 | LocalDaemonRequest::ConfigureRelay(_)
                 | LocalDaemonRequest::IssueCloudRelayClientToken(_)
                 | LocalDaemonRequest::ResolveKernelClientConnection(_)
+                | LocalDaemonRequest::ExportDebugBundle(_)
         )
         || matches!(request, LocalDaemonRequest::SetUserConfigValue(config)
             if protected_config(&config.path))
@@ -620,9 +621,10 @@ pub fn restricted_request(request: &LocalDaemonRequest) -> bool {
             if protected_config(&config.path))
 }
 
-/// Row 1628 (tracker #388): pairing and Cloud device sign-in approval are open to an Assistant
-/// acting for the person, while remaining refused to ordinary Room agents, `/sudo`, and external
-/// agents. Only payments, accepting an external agent, and unlocking the Vault stay person-only.
+/// Row 1628 (tracker #388): pairing, Cloud device sign-in approval, and redacted debug-bundle
+/// export are open to an Assistant acting for the person, while remaining refused to ordinary Room
+/// agents, `/sudo`, and external agents. Only payments, accepting an external agent, and unlocking
+/// the Vault stay person-only.
 pub fn assistant_allowed_request(request: &LocalDaemonRequest) -> bool {
     matches!(
         request,
@@ -633,6 +635,7 @@ pub fn assistant_allowed_request(request: &LocalDaemonRequest) -> bool {
             | LocalDaemonRequest::JoinTerminalPairingLink(_)
             | LocalDaemonRequest::JoinKernelLink(_)
             | LocalDaemonRequest::RecordPairedClient(_)
+            | LocalDaemonRequest::ExportDebugBundle(_)
     )
 }
 

@@ -13,7 +13,7 @@ use crate::runtime::credential_enrollment_control::{
     execute_arm_credential_enrollment, execute_credential_enrollment_interaction,
 };
 use crate::runtime::daemon_health_projection::execute_daemon_health_request;
-use crate::runtime::debug_bundle_control::execute_export_debug_bundle_request;
+use crate::runtime::debug_bundle_control::execute_export_debug_bundle_request_with_scrubbers;
 use crate::runtime::external_provider_session_control::execute_external_provider_session_request;
 use crate::runtime::history_executor::{
     authorize_history_request, execute_history_request, execute_prompt_input_request,
@@ -426,9 +426,13 @@ impl CommandRouter {
             LocalDaemonRequest::GetKernelResourceTelemetry(_) => boxed_handler(|| async move {
                 execute_kernel_resource_telemetry_request(self.config_projection.snapshot())
             }),
-            LocalDaemonRequest::ExportDebugBundle(request) => {
-                boxed_handler(|| async move { execute_export_debug_bundle_request(request) })
-            }
+            LocalDaemonRequest::ExportDebugBundle(request) => boxed_handler(|| async move {
+                let scrubbers = [
+                    &self.runtime_state.owned.room_secret_observations,
+                    &self.runtime_state.owned.kernel_browser_secret_observations,
+                ];
+                execute_export_debug_bundle_request_with_scrubbers(request, &scrubbers)
+            }),
             LocalDaemonRequest::GetAgentUsageSnapshot(request) => boxed_handler(|| async move {
                 let (_, kernels) = self.remote_relay_inventory_projection.snapshot();
                 let runtime_state = self.runtime_state.clone();
