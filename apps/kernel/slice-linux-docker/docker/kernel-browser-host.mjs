@@ -1266,19 +1266,27 @@ export class KernelBrowserHost {
             returnByValue: true,
           }, sessionId), 500);
           const outcome = reply?.result?.value;
+          const committedDocId = normalizeDraftUrl(tab.url) === draft.url ? (tab.document_id ?? null) : null;
           if (outcome?.status === "applied") {
-            const committedDocId = normalizeDraftUrl(tab.url) === draft.url ? (tab.document_id ?? null) : null;
-            this.formDrafts.markRestored(tabId, committedDocId);
-            return;
-          }
-          if (outcome?.status === "url_mismatch" && outcome.currentUrl && outcome.currentUrl !== "about:blank") {
+            this.formDrafts.markFieldsRestored(tabId, draft.indices, committedDocId);
+            if (!this.formDrafts.pendingFor(tabId)) return;
+            completeNoMatch = 0;
+          } else if (outcome?.status === "partial") {
+            const matchedOriginal = Array.isArray(outcome.matchedIndices)
+              ? outcome.matchedIndices.map(i => draft.indices[i]).filter(Number.isInteger)
+              : [];
+            if (matchedOriginal.length) {
+              this.formDrafts.markFieldsRestored(tabId, matchedOriginal, committedDocId);
+              if (!this.formDrafts.pendingFor(tabId)) return;
+              completeNoMatch = 0;
+            }
+          } else if (outcome?.status === "url_mismatch" && outcome.currentUrl && outcome.currentUrl !== "about:blank") {
             this.formDrafts.clearPendingRestore(tabId, { drop: true });
             void this.save().catch(() => {});
             return;
-          }
-          if (outcome?.status === "no_match" && outcome.readyState === "complete") {
+          } else if (outcome?.status === "no_match" && outcome.readyState === "complete") {
             completeNoMatch++;
-            if (completeNoMatch >= 4) {
+            if (completeNoMatch >= 6) {
               this.formDrafts.clearPendingRestore(tabId);
               return;
             }

@@ -972,3 +972,33 @@ test("Row 2520: TabFormDraftRegistry filters secrets, bounds sizes, tracks reloa
   const totalLen = bounded.fields.reduce((n, f) => n + f.value.length + f.defaultValue.length, 0);
   assert.ok(totalLen <= FORM_DRAFT_TOTAL_BYTES, `totalLen ${totalLen} <= ${FORM_DRAFT_TOTAL_BYTES}`);
 });
+
+test("Row 2520: partial restore keeps unmatched fields pending until they mount and drops only missing fields on exhaustion", () => {
+  const reg = new TabFormDraftRegistry();
+  const url = "https://mail.example.com/compose";
+  const fields = [
+    { tag: "input", type: "text", id: "subject", name: "subject", formIndex: 0, index: 0, defaultValue: "", value: "Async subject" },
+    { tag: "textarea", type: "", id: "lateBody", name: "lateBody", formIndex: 0, index: 0, defaultValue: "", value: "Mounted later" },
+  ];
+  assert.equal(reg.restoreTab("host-tab-1", { form_draft: { url, fields } }), true);
+  assert.deepEqual(reg.pendingFor("host-tab-1").indices, [0, 1]);
+
+  // First pass matches only field 0 (subject); field 1 stays pending and serialize still keeps both fields.
+  assert.equal(reg.markFieldsRestored("host-tab-1", [0], "doc-1"), false);
+  assert.deepEqual(reg.pendingFor("host-tab-1").fields.map(f => f.id), ["lateBody"]);
+  assert.deepEqual(reg.pendingFor("host-tab-1").indices, [1]);
+  assert.deepEqual(reg.serialize("host-tab-1", url, []).fields.map(f => f.id), ["subject", "lateBody"]);
+
+  // Second pass matches field 1 (lateBody); pending queue empties cleanly.
+  assert.equal(reg.markFieldsRestored("host-tab-1", [1], "doc-1"), true);
+  assert.equal(reg.pendingFor("host-tab-1"), null);
+  assert.deepEqual(reg.serialize("host-tab-1", url, []).fields.map(f => f.id), ["subject", "lateBody"]);
+
+  // If a late field never mounts and retry budget ends, clearPendingRestore keeps only matched fields.
+  const reg2 = new TabFormDraftRegistry();
+  reg2.restoreTab("host-tab-2", { form_draft: { url, fields } });
+  reg2.markFieldsRestored("host-tab-2", [0], "doc-2");
+  reg2.clearPendingRestore("host-tab-2");
+  assert.equal(reg2.pendingFor("host-tab-2"), null);
+  assert.deepEqual(reg2.serialize("host-tab-2", url, []).fields.map(f => f.id), ["subject"]);
+});

@@ -536,8 +536,10 @@ export function buildRestoreFormDraftsExpression(draft) {
     const view = document.defaultView || globalThis;
     const inputSetter = Object.getOwnPropertyDescriptor(view.HTMLInputElement?.prototype ?? HTMLInputElement.prototype, "value")?.set;
     const areaSetter = Object.getOwnPropertyDescriptor(view.HTMLTextAreaElement?.prototype ?? HTMLTextAreaElement.prototype, "value")?.set;
-    let restored = 0, matched = 0;
-    for (const field of DRAFT.fields) {
+    let restored = 0;
+    const matchedIndices = [];
+    for (let i = 0; i < DRAFT.fields.length; i++) {
+      const field = DRAFT.fields[i];
       const key = JSON.stringify([field.tag, field.type, field.formIndex, field.id, field.name]);
       let el = groups.get(key)?.[field.index] ?? null;
       if (!el && field.id) {
@@ -545,7 +547,7 @@ export function buildRestoreFormDraftsExpression(draft) {
         if (unique && unique.tagName.toLowerCase() === field.tag) el = unique;
       }
       if (!eligible(el)) continue;
-      matched++;
+      matchedIndices.push(i);
       if (el.value === field.value) continue;
       if (el.value !== field.defaultValue) continue;
       const setter = field.tag === "textarea" ? areaSetter : inputSetter;
@@ -555,7 +557,9 @@ export function buildRestoreFormDraftsExpression(draft) {
       el.dispatchEvent(new Event("change", { bubbles: true }));
       restored++;
     }
-    return { status: matched > 0 ? "applied" : "no_match", restored, matched, readyState: document.readyState };
+    const status = matchedIndices.length === DRAFT.fields.length ? "applied"
+      : matchedIndices.length > 0 ? "partial" : "no_match";
+    return { status, restored, matched: matchedIndices.length, matchedIndices, readyState: document.readyState };
   })()`;
 }
 
@@ -586,27 +590,52 @@ export class TabFormDraftRegistry {
     if (!url) return false;
     const fields = sanitizeDraftFields(raw.fields, protectedValues);
     if (!fields.length) return false;
-    this.tabs.set(tabId, { url, fields, pendingRestore: true, documentId: null });
+    this.tabs.set(tabId, {
+      url,
+      fields,
+      pendingIndices: new Set(fields.map((_, i) => i)),
+      documentId: null,
+    });
     return true;
   }
 
   pendingFor(tabId) {
     const entry = this.tabs.get(tabId);
-    return entry?.pendingRestore ? { url: entry.url, fields: entry.fields } : null;
+    if (!entry?.pendingIndices?.size) return null;
+    const indices = [...entry.pendingIndices].filter(i => i >= 0 && i < entry.fields.length);
+    if (!indices.length) return null;
+    return { url: entry.url, fields: indices.map(i => entry.fields[i]), indices };
+  }
+
+  markFieldsRestored(tabId, originalIndices, documentId = null) {
+    const entry = this.tabs.get(tabId);
+    if (!entry) return false;
+    if (Array.isArray(originalIndices)) {
+      for (const idx of originalIndices) entry.pendingIndices.delete(idx);
+    } else {
+      entry.pendingIndices.clear();
+    }
+    if (documentId && !entry.documentId) entry.documentId = documentId;
+    return entry.pendingIndices.size === 0;
   }
 
   markRestored(tabId, documentId = null) {
-    const entry = this.tabs.get(tabId);
-    if (!entry) return;
-    entry.pendingRestore = false;
-    if (documentId) entry.documentId = documentId;
+    return this.markFieldsRestored(tabId, null, documentId);
   }
 
   clearPendingRestore(tabId, { drop = false } = {}) {
     const entry = this.tabs.get(tabId);
     if (!entry) return;
-    if (drop) this.tabs.delete(tabId);
-    else entry.pendingRestore = false;
+    if (drop) {
+      this.tabs.delete(tabId);
+      return;
+    }
+    if (entry.pendingIndices.size) {
+      const kept = entry.fields.filter((_, i) => !entry.pendingIndices.has(i));
+      entry.pendingIndices.clear();
+      if (!kept.length) this.tabs.delete(tabId);
+      else entry.fields = kept;
+    }
   }
 
   noteLiveTab(tabId, url, documentId = null) {
@@ -617,7 +646,7 @@ export class TabFormDraftRegistry {
       this.tabs.delete(tabId);
       return true;
     }
-    if (!entry.pendingRestore && documentId) {
+    if (!entry.pendingIndices.size && documentId) {
       if (!entry.documentId) {
         entry.documentId = documentId;
       } else if (documentId !== entry.documentId) {
@@ -637,7 +666,7 @@ export class TabFormDraftRegistry {
       this.tabs.delete(tabId);
       return true;
     }
-    const next = { url, fields, pendingRestore: false, documentId };
+    const next = { url, fields, pendingIndices: new Set(), documentId };
     const changed = !prev || prev.url !== next.url || JSON.stringify(prev.fields) !== JSON.stringify(next.fields) || prev.documentId !== next.documentId;
     this.tabs.set(tabId, next);
     return changed;
@@ -653,12 +682,21 @@ export class TabFormDraftRegistry {
         changed = true;
         continue;
       }
-      const filtered = sanitizeDraftFields(entry.fields, protectedValues);
-      if (!filtered.length) {
+      const nextFields = [];
+      const nextPending = new Set();
+      for (let i = 0; i < entry.fields.length; i++) {
+        const sanitized = sanitizeDraftFields([entry.fields[i]], protectedValues);
+        if (!sanitized.length) { changed = true; continue; }
+        const newIdx = nextFields.length;
+        nextFields.push(sanitized[0]);
+        if (entry.pendingIndices.has(i)) nextPending.add(newIdx);
+      }
+      if (!nextFields.length) {
         this.tabs.delete(tabId);
         changed = true;
-      } else if (filtered.length !== entry.fields.length) {
-        entry.fields = filtered;
+      } else if (nextFields.length !== entry.fields.length) {
+        entry.fields = nextFields;
+        entry.pendingIndices = nextPending;
         changed = true;
       }
     }

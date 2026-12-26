@@ -7968,7 +7968,7 @@ test("Row 1835: after a load that comes to nothing the page that stays stands wh
 test("Row 2520: half-written form text survives real Browser restart without saving passwords, OTPs, or clobbering site drafts", async () => {
   const root = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row2520-form-"));
   const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row2520-apps-"));
-  const formHtml = `<!doctype html><form>
+  const formHtml = `<!doctype html><form id="composer">
     <input id="subject" name="subject" type="text">
     <textarea id="body" name="body"></textarea>
     <input id="pwd" name="password" type="password">
@@ -7976,13 +7976,20 @@ test("Row 2520: half-written form text survives real Browser restart without sav
     <input id="siteDraft" name="siteDraft" type="text">
   </form><script>
     window.__events = [];
-    for (const id of ["subject", "body", "siteDraft"]) {
-      const el = document.getElementById(id);
-      el.addEventListener("input", () => window.__events.push("input:" + id + ":" + el.value));
-      el.addEventListener("change", () => window.__events.push("change:" + id + ":" + el.value));
-    }
+    const wire = el => {
+      el.addEventListener("input", () => window.__events.push("input:" + el.id + ":" + el.value));
+      el.addEventListener("change", () => window.__events.push("change:" + el.id + ":" + el.value));
+    };
+    for (const id of ["subject", "body", "siteDraft"]) wire(document.getElementById(id));
     const saved = localStorage.getItem("site_draft");
     if (saved) document.getElementById("siteDraft").value = saved;
+    setTimeout(() => {
+      const late = document.createElement("textarea");
+      late.id = "lateBody";
+      late.name = "lateBody";
+      wire(late);
+      document.getElementById("composer").append(late);
+    }, 350);
   </script>`;
   const server = createServer((req, res) => {
     res.setHeader("Content-Type", "text/html");
@@ -8011,12 +8018,14 @@ test("Row 2520: half-written form text survives real Browser restart without sav
   };
   let host = makeHost();
   try {
-    // 1. Clean stop/start restart preserves subject + body, excludes password + OTP, and preserves site localStorage draft.
+    // 1. Clean stop/start restart preserves subject + body + async-mounted lateBody, excludes password + OTP, and preserves site localStorage draft.
     const opened = await host.request({ op: "open", url: formUrl });
     await waitLoaded(host, opened.tab_id);
+    for (let i = 0; i < 60 && !await evalIn(host, opened.tab_id, "Boolean(document.getElementById('lateBody'))"); i++) await settle(25);
     await evalIn(host, opened.tab_id, `(() => {
       document.getElementById("subject").value = "Quarterly plan";
       document.getElementById("body").value = "Half-written notes\\nline 2";
+      document.getElementById("lateBody").value = "Async composer paragraph";
       document.getElementById("pwd").value = "super-secret-password";
       document.getElementById("otp").value = "654321";
       localStorage.setItem("site_draft", "from-site-storage");
@@ -8036,20 +8045,22 @@ test("Row 2520: half-written form text survives real Browser restart without sav
       state = await evalIn(host, opened.tab_id, `({
         subject: document.getElementById("subject").value,
         body: document.getElementById("body").value,
+        lateBody: document.getElementById("lateBody")?.value ?? null,
         pwd: document.getElementById("pwd").value,
         otp: document.getElementById("otp").value,
         siteDraft: document.getElementById("siteDraft").value,
         events: window.__events,
       })`);
-      if (state.subject === "Quarterly plan" && state.body === "Half-written notes\nline 2") break;
+      if (state.subject === "Quarterly plan" && state.body === "Half-written notes\nline 2" && state.lateBody === "Async composer paragraph") break;
       await settle(50);
     }
     assert.equal(state.subject, "Quarterly plan");
     assert.equal(state.body, "Half-written notes\nline 2");
+    assert.equal(state.lateBody, "Async composer paragraph", "async-mounted field restores after immediate fields");
     assert.equal(state.pwd, "", "password stays empty after restart");
     assert.equal(state.otp, "", "OTP stays empty after restart");
     assert.equal(state.siteDraft, "from-site-storage", "site-saved localStorage draft is not overwritten");
-    assert.ok(state.events.includes("input:subject:Quarterly plan") && state.events.includes("change:body:Half-written notes\nline 2"));
+    assert.ok(state.events.includes("input:subject:Quarterly plan") && state.events.includes("change:body:Half-written notes\nline 2") && state.events.includes("input:lateBody:Async composer paragraph"));
 
     // 2. Sudden Chromium crash (SIGKILL) after debounced post-input checkpoint still restores the latest unsaved text.
     host.formDraftCheckpointMs = 100;
@@ -8079,7 +8090,7 @@ test("Row 2520: half-written form text survives real Browser restart without sav
     assert.ok(afterCrash.includes("Saved before crash"), `crash recovery restored draft (got ${JSON.stringify(afterCrash)})`);
 
     // 3. Clearing the form and restarting does not resurrect old text.
-    await evalIn(host, opened.tab_id, `document.getElementById("subject").value = ""; document.getElementById("body").value = ""; localStorage.removeItem("site_draft"); document.getElementById("siteDraft").value = ""; true`);
+    await evalIn(host, opened.tab_id, `document.getElementById("subject").value = ""; document.getElementById("body").value = ""; if (document.getElementById("lateBody")) document.getElementById("lateBody").value = ""; localStorage.removeItem("site_draft"); document.getElementById("siteDraft").value = ""; true`);
     await host.stop();
     assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs[0].form_draft, undefined);
     host = makeHost();

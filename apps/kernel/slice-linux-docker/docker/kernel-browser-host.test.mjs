@@ -7771,3 +7771,51 @@ test("Row 2520: half-written form text survives stop/start and crash recovery wh
   await host.save();
   assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs[0].form_draft, undefined, "same-URL reload clears old draft");
 }));
+
+test("Row 2520: staggered async form mount keeps unmatched fields pending across passes until all saved fields restore", { timeout: 10000 }, () => using(async ({ host, connection }, root) => {
+  const formUrl = "https://notes.example.test/async-compose";
+  const savedFields = [
+    { tag: "input", type: "text", id: "subject", name: "subject", formIndex: 0, index: 0, defaultValue: "", value: "Immediate subject" },
+    { tag: "textarea", type: "", id: "lateBody", name: "lateBody", formIndex: 0, index: 0, defaultValue: "", value: "Delayed body" },
+  ];
+  const appliedIds = [];
+  let restoreAttempts = 0;
+  const origSend = connection.send;
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+      if (params.expression.includes("return { url: location.href, readyState: document.readyState, fields }")) {
+        return { result: { value: { url: formUrl, readyState: "complete", fields: savedFields } } };
+      }
+      if (params.expression.includes("const DRAFT = ")) {
+        restoreAttempts++;
+        const match = /const DRAFT = (\{.*?\});/s.exec(params.expression);
+        const parsed = match ? JSON.parse(match[1]) : { fields: [] };
+        // Pass 1: only #subject is mounted; #lateBody mounts on pass 3 (after pass 2 sees no_match).
+        const mounted = restoreAttempts >= 3 ? new Set(["subject", "lateBody"]) : new Set(["subject"]);
+        const matchedIndices = [];
+        for (let i = 0; i < parsed.fields.length; i++) {
+          if (mounted.has(parsed.fields[i].id)) {
+            matchedIndices.push(i);
+            appliedIds.push([parsed.fields[i].id, parsed.fields[i].value]);
+          }
+        }
+        const status = matchedIndices.length === parsed.fields.length ? "applied"
+          : matchedIndices.length > 0 ? "partial" : "no_match";
+        return { result: { value: { status, restored: matchedIndices.length, matched: matchedIndices.length, matchedIndices, readyState: "complete" } } };
+      }
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  const opened = await host.request({ op: "open", url: formUrl });
+  await host.stop();
+  assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs[0].form_draft.fields.length, 2);
+
+  await host.start();
+  for (let i = 0; i < 60 && appliedIds.length < 2; i++) await new Promise(r => setTimeout(r, 25));
+  assert.deepEqual(appliedIds, [
+    ["subject", "Immediate subject"],
+    ["lateBody", "Delayed body"],
+  ]);
+  assert.equal(host.formDrafts.pendingFor(opened.tab_id), null, "pending queue clears once every staggered field has restored");
+}));
