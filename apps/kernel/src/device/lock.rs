@@ -261,6 +261,20 @@ impl LockController {
         }
     }
 
+    /// Clears a handled or cancelled press without incrementing `talk_stop` and without
+    /// clobbering a newer press that arrived concurrently.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(crate) fn clear_talk_press_if(&self, pressed_ms: u64) {
+        self.0.talk_press.send_if_modified(|known| {
+            if *known == Some(pressed_ms) {
+                *known = None;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) fn talk_active_or_just_ended(&self, grace: std::time::Duration) -> bool {
         if self.talk().is_some() || self.0.talk_press.borrow().is_some() {

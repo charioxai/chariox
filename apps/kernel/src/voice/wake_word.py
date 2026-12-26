@@ -26,7 +26,9 @@ AGC_MAX_GAIN = 20.0
 AGC_DECAY = 0.85  # per 100 ms active step so gain stays smooth across syllables
 AGC_QUIET_DECAY = 0.50  # per 100 ms quiet hangover step (-60 dB/s) so loud clicks release before quiet speech
 PREROLL_SAMPLES = int(0.3 * RATE)  # 0.3 s fed from HPF ring buffer on wake so initial /h/ is never clipped
-LOOKAHEAD_BYTES = int(0.12 * RATE) * 2  # 120 ms Zipformer chunk-16 emission lag after "Hey phone"
+TOKEN_TAIL_PAD_S = 0.08  # 80 ms decay after Zipformer's last wake-word phoneme onset
+MAX_TIMESTAMP_LAG_BYTES = int(0.85 * RATE) * 2  # sanity bound when sherpa-onnx advances internal start_time
+FALLBACK_LOOKAHEAD_BYTES = int(0.40 * RATE) * 2  # measured median Zipformer chunk-16 lag if timestamps wrap
 HANGOVER = 15  # 1.5 s kept active after last above-gate frame
 
 
@@ -75,6 +77,7 @@ def serve(model, runtime, keywords, score, threshold, max_paths="6"):
     hpf_prev_y = 0.0
     agc_env = AGC_FLOOR_RMS
     bytes_consumed = 0
+    stream_base_bytes = 0
     quiet_until = heard = 0.0
     awake = False
     hang = 0
@@ -105,6 +108,7 @@ def serve(model, runtime, keywords, score, threshold, max_paths="6"):
                 agc_env = max(rms, AGC_FLOOR_RMS)
                 gain = min(AGC_MAX_GAIN, AGC_TARGET_RMS / agc_env)
                 pre = hpf_ring[:-STEP_SAMPLES][-PREROLL_SAMPLES:]
+                stream_base_bytes = bytes_consumed - len(sound) - len(pre) * 2
                 if len(pre) > 0:
                     stream.accept_waveform(RATE, np.clip(pre * gain, -1.0, 1.0))
                 awake = True
@@ -116,7 +120,8 @@ def serve(model, runtime, keywords, score, threshold, max_paths="6"):
             agc_env = max(AGC_FLOOR_RMS, agc_env * AGC_QUIET_DECAY)
         else:
             if awake:
-                spotter.reset_stream(stream)
+                stream = spotter.create_stream()
+                stream_base_bytes = bytes_consumed
                 awake = False
                 agc_env = AGC_FLOOR_RMS
             continue
@@ -124,16 +129,34 @@ def serve(model, runtime, keywords, score, threshold, max_paths="6"):
         gain = min(AGC_MAX_GAIN, AGC_TARGET_RMS / max(agc_env, AGC_FLOOR_RMS))
         stream.accept_waveform(RATE, np.clip(hpf * gain, -1.0, 1.0))
         found = False
+        found_ts = None
+        detected_base = stream_base_bytes
         while spotter.is_ready(stream):
             spotter.decode_stream(stream)
-            if spotter.get_result(stream):
-                spotter.reset_stream(stream)
+            res = spotter.keyword_spotter.get_result(stream)
+            if res.keyword:
+                found_ts = list(res.timestamps) if res.timestamps else None
+                detected_base = stream_base_bytes
+                stream = spotter.create_stream()
+                stream_base_bytes = bytes_consumed
                 found = True
+                break
         if found and heard >= quiet_until:
             quiet_until = heard + PAUSE
-            end_offset = max(0, bytes_consumed - LOOKAHEAD_BYTES) & ~1
+            end_offset = max(0, bytes_consumed - FALLBACK_LOOKAHEAD_BYTES) & ~1
+            if found_ts:
+                candidate = (
+                    detected_base
+                    + int(round((found_ts[-1] + TOKEN_TAIL_PAD_S) * RATE)) * 2
+                ) & ~1
+                lag = bytes_consumed - candidate
+                if 0 <= lag <= MAX_TIMESTAMP_LAG_BYTES:
+                    end_offset = max(0, candidate)
+            # Keep trigger_pcm strictly <= end_offset so trigger_pcm and post_wake are 100% disjoint.
+            drop_tail = max(0, bytes_consumed - end_offset) & ~1
+            trigger = bytes(last[:-drop_tail]) if 0 < drop_tail < len(last) else bytes(last)
             try:
-                answer.write(b"HRD0" + struct.pack("<QI", end_offset, len(last)) + last)
+                answer.write(b"HRD0" + struct.pack("<QI", end_offset, len(trigger)) + trigger)
                 answer.flush()
             except BrokenPipeError:
                 return

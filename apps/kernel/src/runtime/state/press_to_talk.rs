@@ -236,9 +236,12 @@ impl KernelRuntimeState {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(super) async fn run_press_to_talk(&self) {
         self.keep_speech_loaded();
+        // Single microphone owner shared across double-press / Talk and "Hey phone" so the two
+        // listeners never open competing pw-record streams or clobber lock-screen talk state.
+        let mic_owner = tokio::sync::Mutex::new(());
         tokio::join!(
-            self.listen_to_presses(),
-            self.listen_for_hey_phone(),
+            self.listen_to_presses(&mic_owner),
+            self.listen_for_hey_phone(&mic_owner),
             self.load_speech_while_locked()
         );
     }
@@ -277,38 +280,48 @@ impl KernelRuntimeState {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn listen_to_presses(&self) {
+    async fn listen_to_presses(&self, mic_owner: &tokio::sync::Mutex<()>) {
         let device = self.device_services();
         let mut presses = device.subscribe_talk_press();
         loop {
             let pressed = *presses.borrow_and_update();
-            if pressed.is_some_and(is_fresh)
-                && !self.owned.calls.call_open()
-                && self
-                    .voice_conversations()
-                    .list(&self.kernel_owner_user_id())
-                    .is_empty()
-            {
-                // Row 2429: the kernel decides whether the phone was unlocked at press 1,
-                // never the page.
-                let started_unlocked = !device.is_locked();
-                tokio::select! {
-                    biased;
-                    changed = presses.changed() => {
-                        if changed.is_err() {
-                            return;
+            if let Some(pressed_ms) = pressed {
+                if is_fresh(pressed_ms)
+                    && !self.owned.calls.call_open()
+                    && self
+                        .voice_conversations()
+                        .list(&self.kernel_owner_user_id())
+                        .is_empty()
+                {
+                    // Row 2429: the kernel decides whether the phone was unlocked at press 1,
+                    // never the page.
+                    let started_unlocked = !device.is_locked();
+                    let mut interrupted_by_press_change = false;
+                    tokio::select! {
+                        biased;
+                        changed = presses.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            interrupted_by_press_change = true;
                         }
+                        () = self.call_opens() => {}
+                        () = async {
+                            if started_unlocked {
+                                self.talk_while_unlocked(mic_owner).await;
+                            } else {
+                                self.talk_on_lock_screen(mic_owner).await;
+                            }
+                        } => {}
+                    }
+                    if interrupted_by_press_change {
+                        device.clear_talk_press_if(pressed_ms);
                         continue;
                     }
-                    () = self.call_opens() => {}
-                    () = async {
-                        if started_unlocked {
-                            self.talk_while_unlocked().await;
-                        } else {
-                            self.talk_on_lock_screen().await;
-                        }
-                    } => {}
                 }
+                // Clear the handled, ignored, or call/unlock-cancelled press (only if still the
+                // same timestamp) so an old talk_press never remains Some(...) blocking Hey phone.
+                device.clear_talk_press_if(pressed_ms);
             }
             device.show_talk(None);
             if presses.changed().await.is_err() {
@@ -349,7 +362,7 @@ impl KernelRuntimeState {
 
     /// Ends once the phone is unlocked and nothing is left to say.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn talk_on_lock_screen(&self) {
+    async fn talk_on_lock_screen(&self, mic_owner: &tokio::sync::Mutex<()>) {
         let device = self.device_services();
         device.lock_to_talk().await;
         let unlocked = async {
@@ -387,7 +400,10 @@ impl KernelRuntimeState {
         let mut unlocked = std::pin::pin!(unlocked);
         let (heard, stt_offline) = tokio::select! {
             () = &mut unlocked => return,
-            heard = self.listen_on_lock_screen(&agent.name, voice) => heard,
+            heard = async {
+                let _mic_guard = mic_owner.lock().await;
+                self.listen_on_lock_screen(&agent.name, voice).await
+            } => heard,
         };
         let answer = async {
             if heard.state == LockTalkState::Heard {
@@ -414,7 +430,7 @@ impl KernelRuntimeState {
     /// Row 2429: double press on an unlocked phone talks to the focused agent without locking it.
     /// If the phone locks in between (timer, PIN), locked rules hold again immediately.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn talk_while_unlocked(&self) {
+    async fn talk_while_unlocked(&self, mic_owner: &tokio::sync::Mutex<()>) {
         let device = self.device_services();
         let locked_in_between = async {
             let mut locked = device.subscribe_lock_changes();
@@ -436,7 +452,10 @@ impl KernelRuntimeState {
                 device.show_talk(None);
                 return;
             }
-            heard = self.listen_while_unlocked(&agent.name) => heard,
+            heard = async {
+                let _mic_guard = mic_owner.lock().await;
+                self.listen_while_unlocked(&agent.name).await
+            } => heard,
         };
         if device.is_locked() {
             device.show_talk(None);
@@ -1226,5 +1245,148 @@ mod tests {
         assert!(locked.contains("one short plain sentence"));
         assert!(locked.contains("do not read back") || locked.contains("Do not read back"));
         assert!(locked.contains("phonetic mishearings"));
+    }
+
+    fn runtime_state_for_press_test() -> super::KernelRuntimeState {
+        let app = crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+            .expect("bootstrap");
+        let config_projection = app.config_projection_store();
+        let session_store = app.session_state_store();
+        let agent_store = app.agents().clone();
+        let attachment_store = app.attachments().clone();
+        let provider_store = app.providers().clone();
+        let provider_process_tracking = app.provider_process_tracking_store();
+        let slice_store = app.slices();
+        let session_projection = app.session_state_projection_store();
+        let provider_run_projection = app.provider_run_projection_store();
+        let operational_history_store = app.operational_history_store();
+        let durable_state_store = app.durable_state_store();
+        let prompt_state_owner = app.prompt_state_owner();
+        let active_turns = app.active_turn_store();
+        let prompt_activity = app.prompt_activity_store();
+        let prompt_workspace_claims = app.prompt_workspace_claim_store();
+        let structured_output_records = app.structured_output_record_store();
+        let terminal_stream = app.terminal_stream_store();
+        let workflow_design_events = app.workflow_design_event_store();
+        let metaagent_events = app.metaagent_event_store();
+        let workspace_coordinator = app.workspace_coordinator();
+        super::KernelRuntimeState::new_with_owned_state(
+            std::sync::Arc::new(tokio::sync::Mutex::new(app)),
+            config_projection,
+            session_store,
+            agent_store,
+            attachment_store,
+            provider_store,
+            provider_process_tracking,
+            slice_store,
+            session_projection,
+            provider_run_projection,
+            operational_history_store,
+            durable_state_store,
+            prompt_state_owner,
+            active_turns,
+            prompt_activity,
+            prompt_workspace_claims,
+            structured_output_records,
+            terminal_stream,
+            workflow_design_events,
+            metaagent_events,
+            workspace_coordinator,
+        )
+    }
+
+    #[tokio::test]
+    async fn row_2513_stale_talk_press_clears_after_unlock_so_hey_phone_resumes() {
+        let state = runtime_state_for_press_test();
+        let device = state.device_services_arc();
+        let presses = device.subscribe_talk_press();
+
+        // Lock the phone, start listen_to_presses, then trigger a double press while locked.
+        device
+            .handle(crate::local::DeviceCommand::Lock(
+                crate::local::LockCommand::Lock,
+            ))
+            .await
+            .unwrap();
+        assert!(device.is_locked());
+
+        let state_task = state.clone();
+        let runner = tokio::spawn(async move {
+            let mic_owner = tokio::sync::Mutex::new(());
+            state_task.listen_to_presses(&mic_owner).await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        device
+            .handle(crate::local::DeviceCommand::Lock(
+                crate::local::LockCommand::Talk { on: true },
+            ))
+            .await
+            .unwrap();
+        assert!(
+            presses.borrow().is_some(),
+            "Talk {{ on: true }} must set talk_press"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+        // Unlock the phone: talk_on_lock_screen exits on unlock. Stale talk_press must clear to
+        // None so Hey phone is not permanently blocked once the phone locks again.
+        device
+            .handle(crate::local::DeviceCommand::Lock(
+                crate::local::LockCommand::Unlock {
+                    pin: crate::local::DevicePin::new(""),
+                },
+            ))
+            .await
+            .unwrap();
+
+        let cleared = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut rx = device.subscribe_talk_press();
+            loop {
+                if rx.borrow_and_update().is_none() {
+                    return true;
+                }
+                if rx.changed().await.is_err() {
+                    return false;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        runner.abort();
+        assert!(
+            cleared,
+            "stale talk_press must clear to None after unlock ends the lock-screen press turn"
+        );
+    }
+
+    #[tokio::test]
+    async fn row_2513_clear_talk_press_if_preserves_newer_press_and_does_not_fire_talk_stop() {
+        let state = runtime_state_for_press_test();
+        let device = state.device_services_arc();
+        let presses = device.subscribe_talk_press();
+        let stops = device.subscribe_talk_stop();
+        let stops_before = *stops.borrow();
+
+        device
+            .handle(crate::local::DeviceCommand::Lock(
+                crate::local::LockCommand::Talk { on: true },
+            ))
+            .await
+            .unwrap();
+        let first_ms = presses.borrow().expect("first press timestamp");
+
+        // Clearing with a mismatched timestamp must NOT clobber the active press.
+        device.clear_talk_press_if(first_ms.wrapping_add(1));
+        assert_eq!(*presses.borrow(), Some(first_ms));
+
+        // Clearing with the matching timestamp clears to None without bumping talk_stop.
+        device.clear_talk_press_if(first_ms);
+        assert_eq!(*presses.borrow(), None);
+        assert_eq!(
+            *stops.borrow(),
+            stops_before,
+            "clearing a completed/cancelled press must not fire a spurious talk_stop"
+        );
     }
 }

@@ -62,6 +62,8 @@ const MIN_FOLLOW_UP_SPEECH_BYTES: usize = VAD_FRAME_BYTES * 6;
 const FOLLOW_UP_PRE_ROLL_LEAD_BYTES: usize = (BYTES_PER_SECOND * 4) / 10;
 /// Maximum wait for the KWS worker to emit `RDY0` after spawn.
 pub const READY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum time a single stdin write to the KWS worker may stall before restarting the worker.
+pub const KWS_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Interval to confirm the pinned PipeWire source still exists while streaming.
 pub const SOURCE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 /// Retry wait while paused waiting for the pinned source or worker to come back.
@@ -339,6 +341,14 @@ pub async fn read_heard_frame<R: AsyncRead + Unpin + ?Sized>(
 pub trait KwsPipe: Send {
     fn stdin_writer(&mut self) -> Option<&mut (dyn AsyncWrite + Send + Unpin)>;
     fn stdout_reader(&mut self) -> &mut (dyn AsyncRead + Send + Unpin);
+    /// Splits stdin and stdout borrows so callers can drain `HRD0` frames concurrently with
+    /// stdin writes and never deadlock on a full pipe.
+    fn io_split(
+        &mut self,
+    ) -> (
+        Option<&mut (dyn AsyncWrite + Send + Unpin)>,
+        &mut (dyn AsyncRead + Send + Unpin),
+    );
     /// Closes worker stdin (EOF) so the worker terminates cleanly.
     fn close_stdin(&mut self);
 }
@@ -392,6 +402,20 @@ impl KwsPipe for ProcessKwsPipe {
 
     fn stdout_reader(&mut self) -> &mut (dyn AsyncRead + Send + Unpin) {
         &mut self.stdout
+    }
+
+    fn io_split(
+        &mut self,
+    ) -> (
+        Option<&mut (dyn AsyncWrite + Send + Unpin)>,
+        &mut (dyn AsyncRead + Send + Unpin),
+    ) {
+        (
+            self.stdin
+                .as_mut()
+                .map(|writer| writer as &mut (dyn AsyncWrite + Send + Unpin)),
+            &mut self.stdout,
+        )
     }
 
     fn close_stdin(&mut self) {
@@ -952,6 +976,7 @@ pub async fn verify_wake_owner_voice(
 #[derive(Debug, Clone, Copy)]
 pub struct WakeTimings {
     pub ready_timeout: Duration,
+    pub write_timeout: Duration,
     pub source_check_interval: Duration,
     pub source_retry_interval: Duration,
     pub extra_voice_bytes: usize,
@@ -963,6 +988,7 @@ impl Default for WakeTimings {
     fn default() -> Self {
         Self {
             ready_timeout: READY_TIMEOUT,
+            write_timeout: KWS_WRITE_TIMEOUT,
             source_check_interval: SOURCE_CHECK_INTERVAL,
             source_retry_interval: SOURCE_RETRY_INTERVAL,
             extra_voice_bytes: EXTRA_VOICE_CHECK_BYTES,
@@ -970,6 +996,53 @@ impl Default for WakeTimings {
             owner_verify_timeout: OWNER_VERIFY_TIMEOUT,
         }
     }
+}
+
+enum StdinWriteOutcome {
+    Written,
+    Heard {
+        trigger: HeardTrigger,
+        written: usize,
+    },
+    Stalled,
+    Closed,
+}
+
+/// Writes `data` to the KWS worker's stdin while concurrently draining stdout for `HRD0` frames
+/// and enforcing a hard `timeout` so a stalled or deadlocked worker never freezes listening.
+async fn write_to_worker_or_read_heard(
+    worker: &mut dyn KwsPipe,
+    heard_buf: &mut HeardFrameBuffer,
+    data: &[u8],
+    timeout: Duration,
+) -> StdinWriteOutcome {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut written = 0usize;
+    while written < data.len() {
+        let (stdin_opt, stdout) = worker.io_split();
+        let Some(stdin) = stdin_opt else {
+            return StdinWriteOutcome::Closed;
+        };
+        tokio::select! {
+            biased;
+            heard = heard_buf.read_next(stdout) => {
+                return match heard {
+                    Ok(Some(trigger)) => StdinWriteOutcome::Heard { trigger, written },
+                    _ => StdinWriteOutcome::Closed,
+                };
+            }
+            res = stdin.write(&data[written..]) => {
+                match res {
+                    Ok(0) | Err(_) => return StdinWriteOutcome::Closed,
+                    Ok(n) => written += n,
+                }
+            }
+            () = tokio::time::sleep_until(deadline) => {
+                return StdinWriteOutcome::Stalled;
+            }
+        }
+    }
+    StdinWriteOutcome::Written
 }
 
 /// Runs the pinned wake-word loop until either `"Hey phone"` + owner voice both pass (returning
@@ -1091,16 +1164,129 @@ pub async fn wait_for_wake(
                     break;
                 }
                 Step::Audio(Ok(read)) => {
-                    let Some(stdin) = worker.stdin_writer() else {
-                        break;
+                    let pending_trigger = match write_to_worker_or_read_heard(
+                        worker.as_mut(),
+                        &mut heard_buf,
+                        &chunk[..read],
+                        timings.write_timeout,
+                    )
+                    .await
+                    {
+                        StdinWriteOutcome::Written => {
+                            let _ = room_vad.feed_pcm(&chunk[..read]);
+                            room_hpf.observe_idle_pcm(&chunk[..read]);
+                            append_bounded(&mut sent_tail, &chunk[..read], KWS_LAG_TAIL_BYTES);
+                            stream_bytes_sent = stream_bytes_sent.saturating_add(read as u64);
+                            None
+                        }
+                        StdinWriteOutcome::Heard { trigger, written } => {
+                            if written > 0 {
+                                let _ = room_vad.feed_pcm(&chunk[..written]);
+                                room_hpf.observe_idle_pcm(&chunk[..written]);
+                                append_bounded(
+                                    &mut sent_tail,
+                                    &chunk[..written],
+                                    KWS_LAG_TAIL_BYTES,
+                                );
+                                stream_bytes_sent =
+                                    stream_bytes_sent.saturating_add(written as u64);
+                            }
+                            Some((trigger, &chunk[written..read]))
+                        }
+                        StdinWriteOutcome::Stalled => {
+                            crate::logging::warn_with_fields(
+                                "voice.wake_word",
+                                "wake-word worker stdin stalled; restarting worker",
+                                serde_json::json!({
+                                    "timeout_ms": u64::try_from(timings.write_timeout.as_millis())
+                                        .unwrap_or(u64::MAX),
+                                }),
+                            );
+                            break;
+                        }
+                        StdinWriteOutcome::Closed => break,
                     };
-                    if stdin.write_all(&chunk[..read]).await.is_err() {
-                        break;
+                    if let Some((
+                        HeardTrigger {
+                            end_offset,
+                            trigger_pcm,
+                        },
+                        unread_tail,
+                    )) = pending_trigger
+                    {
+                        let detected_at = Instant::now();
+                        let mut post_wake = Zeroizing::new(Vec::new());
+                        let tail_start = stream_bytes_sent.saturating_sub(sent_tail.len() as u64);
+                        if end_offset < stream_bytes_sent {
+                            let start_in_tail = (end_offset.saturating_sub(tail_start) as usize)
+                                .min(sent_tail.len());
+                            if start_in_tail < sent_tail.len() {
+                                append_bounded(
+                                    &mut post_wake,
+                                    &sent_tail[start_in_tail..],
+                                    MAX_POST_WAKE_BUFFER_BYTES,
+                                );
+                            }
+                        }
+                        if !unread_tail.is_empty() {
+                            append_bounded(&mut post_wake, unread_tail, MAX_POST_WAKE_BUFFER_BYTES);
+                        }
+                        let mut mic_lost_during_verify = false;
+                        let gate = {
+                            let verify = verify_wake_owner_voice(
+                                trigger_pcm,
+                                post_wake,
+                                &mut *recorder,
+                                &owner_voice,
+                                room_hpf.floor_dbfs(),
+                                timings.extra_voice_bytes,
+                                timings.extra_voice_timeout,
+                                timings.owner_verify_timeout,
+                            );
+                            tokio::pin!(verify);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    outcome = &mut verify => break Some(outcome),
+                                    _ = source_check.tick() => {
+                                        if !monitor.source_present(&target).await {
+                                            mic_lost_during_verify = true;
+                                            break None;
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        if mic_lost_during_verify {
+                            pinned_lost = true;
+                            break;
+                        }
+                        match gate {
+                            Some(VoiceGateOutcome::Accepted {
+                                pre_roll,
+                                used_follow_up,
+                            }) => {
+                                let wake_to_verified_ms =
+                                    u64::try_from(detected_at.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX);
+                                let room_noise_floor_dbfs = room_vad
+                                    .observed_idle()
+                                    .then(|| room_vad.noise_floor_dbfs());
+                                worker.close_stdin();
+                                drop(worker);
+                                return WakeOutcome::Woke {
+                                    recorder,
+                                    pre_roll,
+                                    room_noise_floor_dbfs,
+                                    wake_to_verified_ms,
+                                    used_follow_up,
+                                };
+                            }
+                            Some(VoiceGateOutcome::Rejected) | None => {
+                                sent_tail = Zeroizing::new(Vec::with_capacity(KWS_LAG_TAIL_BYTES));
+                            }
+                        }
                     }
-                    let _ = room_vad.feed_pcm(&chunk[..read]);
-                    room_hpf.observe_idle_pcm(&chunk[..read]);
-                    append_bounded(&mut sent_tail, &chunk[..read], KWS_LAG_TAIL_BYTES);
-                    stream_bytes_sent = stream_bytes_sent.saturating_add(read as u64);
                 }
                 Step::Heard(Ok(None)) | Step::Heard(Err(_)) => {
                     break;

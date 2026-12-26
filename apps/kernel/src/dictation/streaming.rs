@@ -55,6 +55,11 @@ const CALL_ONSET_MIN_DBFS: f32 = -48.0;
 const CALL_ONSET_MAX_DBFS: f32 = -28.0;
 const CALL_CONTINUE_HYSTERESIS_DB: f32 = 3.5;
 const CALL_CONTINUE_MIN_DBFS: f32 = -52.0;
+/// Quiet-room onset/continue floor used ONLY when the detector is seeded from a live pre-wake
+/// room noise floor ("Hey phone"), so quiet 1 m speech (~-54 dBFS) in a -65 dBFS room is heard
+/// without altering phone-call or double-press thresholds.
+const HEY_PHONE_ONSET_MIN_DBFS: f32 = -56.0;
+const HEY_PHONE_CONTINUE_MIN_DBFS: f32 = -59.5;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialHypothesis {
@@ -729,6 +734,8 @@ pub struct BargeInDetector {
     min_speech_frames: usize,
     hangover_frames: usize,
     adaptive: bool,
+    onset_min_dbfs: f32,
+    continue_min_dbfs: f32,
     noise_floor_dbfs: f32,
     observed_idle: bool,
     steady_level: Option<(f32, usize)>,
@@ -767,6 +774,8 @@ impl BargeInDetector {
             min_speech_frames: min_speech_frames.max(1),
             hangover_frames,
             adaptive: false,
+            onset_min_dbfs: CALL_ONSET_MIN_DBFS,
+            continue_min_dbfs: CALL_CONTINUE_MIN_DBFS,
             noise_floor_dbfs: CALL_INITIAL_NOISE_FLOOR_DBFS,
             observed_idle: false,
             steady_level: None,
@@ -790,6 +799,8 @@ impl BargeInDetector {
             min_speech_frames: CALL_MIN_SPEECH_FRAMES,
             hangover_frames: CALL_HANGOVER_FRAMES,
             adaptive: true,
+            onset_min_dbfs: CALL_ONSET_MIN_DBFS,
+            continue_min_dbfs: CALL_CONTINUE_MIN_DBFS,
             noise_floor_dbfs: CALL_INITIAL_NOISE_FLOOR_DBFS,
             observed_idle: false,
             steady_level: None,
@@ -820,7 +831,7 @@ impl BargeInDetector {
     pub fn onset_threshold_dbfs(&self) -> f32 {
         if self.adaptive {
             (self.noise_floor_dbfs + CALL_ONSET_MARGIN_DB)
-                .clamp(CALL_ONSET_MIN_DBFS, CALL_ONSET_MAX_DBFS)
+                .clamp(self.onset_min_dbfs, CALL_ONSET_MAX_DBFS)
         } else {
             self.speech_threshold_dbfs
         }
@@ -828,7 +839,7 @@ impl BargeInDetector {
 
     pub fn continue_threshold_dbfs(&self) -> f32 {
         if self.adaptive {
-            (self.onset_threshold_dbfs() - CALL_CONTINUE_HYSTERESIS_DB).max(CALL_CONTINUE_MIN_DBFS)
+            (self.onset_threshold_dbfs() - CALL_CONTINUE_HYSTERESIS_DB).max(self.continue_min_dbfs)
         } else {
             self.speech_threshold_dbfs
         }
@@ -843,11 +854,14 @@ impl BargeInDetector {
     }
 
     /// Seeds the adaptive noise floor from an already-open microphone stream (such as the
-    /// wake-word listener) so post-wake speech starting at byte 0 is detected immediately.
+    /// wake-word listener) so post-wake speech starting at byte 0 is detected immediately,
+    /// including quiet 1 m speech in a quiet room, without affecting phone calls or double press.
     pub fn with_initial_noise_floor(mut self, floor_dbfs: f32) -> Self {
         if self.adaptive {
             self.noise_floor_dbfs =
                 floor_dbfs.clamp(CALL_MIN_NOISE_FLOOR_DBFS, CALL_MAX_NOISE_FLOOR_DBFS);
+            self.onset_min_dbfs = HEY_PHONE_ONSET_MIN_DBFS;
+            self.continue_min_dbfs = HEY_PHONE_CONTINUE_MIN_DBFS;
             self.observed_idle = true;
         }
         self

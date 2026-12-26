@@ -58,7 +58,7 @@ impl WakeSourceMonitor for DeviceWakeSourceMonitor {
 
 impl KernelRuntimeState {
     /// Background wake-word loop run alongside `listen_to_presses`.
-    pub(super) async fn listen_for_hey_phone(&self) {
+    pub(super) async fn listen_for_hey_phone(&self, mic_owner: &tokio::sync::Mutex<()>) {
         let device = self.device_services_arc();
         let mut hey_phone = device.subscribe_hey_phone_changes();
         let mut locked = device.subscribe_lock_changes();
@@ -256,6 +256,47 @@ impl KernelRuntimeState {
             let _ = *hey_phone.borrow_and_update();
             let _ = *locked.borrow_and_update();
             let _ = *presses.borrow_and_update();
+            let _ = *talk_stops.borrow_and_update();
+
+            // Acquire single microphone ownership before opening pw-record, yielding cleanly if
+            // lock/toggle/press/call changes while a previous press turn is releasing the mic.
+            let mic_guard = {
+                let hey_phone_off_wait = async {
+                    loop {
+                        if !device.hey_phone_while_locked() {
+                            return true;
+                        }
+                        if hey_phone.changed().await.is_err() {
+                            return false;
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    changed = locked.wait_for(|is_locked| !*is_locked) => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    turned_off = hey_phone_off_wait => {
+                        if !turned_off {
+                            return;
+                        }
+                        pinned_source = None;
+                        continue;
+                    }
+                    changed = presses.wait_for(|pressed| pressed.is_some()) => {
+                        if changed.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    () = self.call_opens() => continue,
+                    guard = mic_owner.lock() => guard,
+                }
+            };
+
             let hey_phone_turned_off = async {
                 loop {
                     if !device.hey_phone_while_locked() {
@@ -288,6 +329,13 @@ impl KernelRuntimeState {
                     }
                     WakeOutcome::Stopped
                 }
+                changed = talk_stops.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    device.show_talk(None);
+                    WakeOutcome::Stopped
+                }
                 () = self.call_opens() => WakeOutcome::Stopped,
                 woke = wait_for_wake(
                     &mut pinned_source,
@@ -307,8 +355,19 @@ impl KernelRuntimeState {
                 used_follow_up,
             } = outcome
             else {
+                drop(mic_guard);
                 continue;
             };
+
+            if !device.is_locked()
+                || !device.hey_phone_while_locked()
+                || self.owned.calls.call_open()
+                || presses.borrow_and_update().is_some()
+            {
+                drop(recorder);
+                drop(mic_guard);
+                continue;
+            }
 
             crate::logging::info_with_fields(
                 "voice.wake_word",
@@ -322,9 +381,37 @@ impl KernelRuntimeState {
             self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
             let _ = *talk_stops.borrow_and_update();
             let stream = PreRollAudio::new(pre_roll, recorder);
+            let hey_phone_turned_off_dict = async {
+                loop {
+                    if !device.hey_phone_while_locked() {
+                        return true;
+                    }
+                    if hey_phone.changed().await.is_err() {
+                        return false;
+                    }
+                }
+            };
             let talk_result = tokio::select! {
                 biased;
-                () = self.call_opens() => None,
+                () = self.call_opens() => {
+                    device.show_talk(None);
+                    None
+                }
+                changed = presses.wait_for(|pressed| pressed.is_some()) => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    device.show_talk(None);
+                    None
+                }
+                turned_off = hey_phone_turned_off_dict => {
+                    if !turned_off {
+                        return;
+                    }
+                    pinned_source = None;
+                    device.show_talk(None);
+                    None
+                }
                 changed = talk_stops.changed() => {
                     if changed.is_err() {
                         return;
@@ -347,6 +434,8 @@ impl KernelRuntimeState {
                     room_noise_floor_dbfs,
                 ) => Some(heard),
             };
+            // Release microphone ownership as soon as dictation ends or is cancelled.
+            drop(mic_guard);
 
             if let Some((heard, stt_offline)) = talk_result {
                 if heard.state == LockTalkState::Heard {
@@ -355,9 +444,36 @@ impl KernelRuntimeState {
                     let mut clear_on_unlock = device.subscribe_lock_changes();
                     let mut cleared = false;
                     loop {
+                        let hey_phone_turned_off_ans = async {
+                            loop {
+                                if !device.hey_phone_while_locked() {
+                                    return true;
+                                }
+                                if hey_phone.changed().await.is_err() {
+                                    return false;
+                                }
+                            }
+                        };
                         tokio::select! {
                             biased;
-                            () = self.call_opens() => break,
+                            () = self.call_opens() => {
+                                device.show_talk(None);
+                                break;
+                            }
+                            changed = presses.wait_for(|pressed| pressed.is_some()) => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                                break;
+                            }
+                            turned_off = hey_phone_turned_off_ans => {
+                                if !turned_off {
+                                    return;
+                                }
+                                pinned_source = None;
+                                device.show_talk(None);
+                                break;
+                            }
                             changed = talk_stops.changed() => {
                                 if changed.is_err() {
                                     return;

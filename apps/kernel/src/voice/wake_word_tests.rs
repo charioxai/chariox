@@ -57,6 +57,20 @@ impl KwsPipe for DuplexKwsPipe {
         &mut self.stdout
     }
 
+    fn io_split(
+        &mut self,
+    ) -> (
+        Option<&mut (dyn AsyncWrite + Send + Unpin)>,
+        &mut (dyn AsyncRead + Send + Unpin),
+    ) {
+        (
+            self.stdin
+                .as_mut()
+                .map(|writer| writer as &mut (dyn AsyncWrite + Send + Unpin)),
+            &mut self.stdout,
+        )
+    }
+
     fn close_stdin(&mut self) {
         self.stdin = None;
         self.stdin_closed.store(true, Ordering::SeqCst);
@@ -161,6 +175,7 @@ impl KwsWorkerFactory for ScriptedWorkerFactory {
 fn fast_timings() -> WakeTimings {
     WakeTimings {
         ready_timeout: Duration::from_secs(2),
+        write_timeout: Duration::from_millis(120),
         source_check_interval: Duration::from_millis(25),
         source_retry_interval: Duration::from_millis(25),
         extra_voice_bytes: 1_280,
@@ -1296,5 +1311,217 @@ async fn row_2513_follow_up_tracker_buffers_odd_pipewire_reads_and_recovers_risi
         &seen[1][trigger.len()..],
         &owner_speech[..EXTRA_VOICE_CHECK_BYTES],
         "Pass 2 must receive real speech after the -50 dBFS fan pause, not the fan noise"
+    );
+}
+
+/// KWS pipe whose stdin returns `Poll::Pending` forever (simulating a stalled worker or full pipe).
+struct StalledStdinKwsPipe {
+    stdout: DuplexStream,
+    stdin_closed: Arc<AtomicBool>,
+    stdin_writer_impl: Option<PendingWriter>,
+}
+
+struct PendingWriter;
+
+impl tokio::io::AsyncWrite for PendingWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        _buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::Poll::Pending
+    }
+
+    fn poll_flush(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Pending
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl KwsPipe for StalledStdinKwsPipe {
+    fn stdin_writer(&mut self) -> Option<&mut (dyn AsyncWrite + Send + Unpin)> {
+        self.stdin_writer_impl
+            .as_mut()
+            .map(|w| w as &mut (dyn AsyncWrite + Send + Unpin))
+    }
+
+    fn stdout_reader(&mut self) -> &mut (dyn AsyncRead + Send + Unpin) {
+        &mut self.stdout
+    }
+
+    fn io_split(
+        &mut self,
+    ) -> (
+        Option<&mut (dyn AsyncWrite + Send + Unpin)>,
+        &mut (dyn AsyncRead + Send + Unpin),
+    ) {
+        (
+            self.stdin_writer_impl
+                .as_mut()
+                .map(|w| w as &mut (dyn AsyncWrite + Send + Unpin)),
+            &mut self.stdout,
+        )
+    }
+
+    fn close_stdin(&mut self) {
+        self.stdin_writer_impl = None;
+        self.stdin_closed.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for StalledStdinKwsPipe {
+    fn drop(&mut self) {
+        self.close_stdin();
+    }
+}
+
+#[tokio::test]
+async fn row_2513_stalled_kws_stdin_times_out_restarts_and_wakes_on_next_worker() {
+    let monitor = Arc::new(ScriptedSourceMonitor::new("mic", &["mic"]));
+    let factory = Arc::new(ScriptedWorkerFactory::new());
+    let voice = ScriptedVoice::new([VoiceMatch::Fits]);
+
+    let (mut rec1_tx, rec1_rx) = tokio::io::duplex(8_192);
+    monitor.push_recorder(rec1_rx);
+    let (mut w1_out_tx, w1_out_rx) = tokio::io::duplex(4_096);
+    let w1_closed = Arc::new(AtomicBool::new(false));
+    factory.push_pipe(StalledStdinKwsPipe {
+        stdout: w1_out_rx,
+        stdin_closed: Arc::clone(&w1_closed),
+        stdin_writer_impl: Some(PendingWriter),
+    });
+
+    let (mut rec2_tx, rec2_rx) = tokio::io::duplex(8_192);
+    monitor.push_recorder(rec2_rx);
+    let (w2_in_tx, mut w2_in_rx) = tokio::io::duplex(8_192);
+    let (mut w2_out_tx, w2_out_rx) = tokio::io::duplex(8_192);
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w2_in_tx),
+        stdout: w2_out_rx,
+        stdin_closed: Arc::new(AtomicBool::new(false)),
+    });
+
+    let monitor_task = Arc::clone(&monitor);
+    let factory_task = Arc::clone(&factory);
+    let voice_task: Arc<dyn CallerVoiceCheck> = voice;
+    let wake_task = tokio::spawn(async move {
+        let mut pinned = None;
+        wait_for_wake(
+            &mut pinned,
+            monitor_task.as_ref(),
+            factory_task.as_ref(),
+            voice_task,
+            fast_timings(),
+            |_| {},
+        )
+        .await
+    });
+
+    w1_out_tx.write_all(&READY_FRAME).await.unwrap();
+    rec1_tx
+        .write_all(&vec![0x11u8; VAD_FRAME_BYTES])
+        .await
+        .unwrap();
+
+    let restarted = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if factory.starts.load(Ordering::SeqCst) >= 2 && w1_closed.load(Ordering::SeqCst) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        restarted,
+        "stalled KWS worker stdin write must time out, close worker 1, and start worker 2 (starts={})",
+        factory.starts.load(Ordering::SeqCst)
+    );
+
+    w2_out_tx.write_all(&READY_FRAME).await.unwrap();
+    let wake = vec![0x22u8; 640];
+    let req = vec![0x33u8; 640];
+    rec2_tx.write_all(&wake).await.unwrap();
+    rec2_tx.write_all(&req).await.unwrap();
+    let mut drain = vec![0u8; 1_280];
+    w2_in_rx.read_exact(&mut drain).await.unwrap();
+    w2_out_tx
+        .write_all(&make_heard_frame_at(640, &wake))
+        .await
+        .unwrap();
+
+    let WakeOutcome::Woke { pre_roll, .. } =
+        tokio::time::timeout(Duration::from_secs(2), wake_task)
+            .await
+            .expect("worker 2 must wake after worker 1 stall recovery")
+            .unwrap()
+    else {
+        panic!("expected Woke from worker 2");
+    };
+    assert_eq!(pre_roll, req);
+}
+
+#[tokio::test]
+async fn row_2513_kws_pipe_drains_stdout_while_stdin_blocks_avoiding_deadlock() {
+    let monitor = Arc::new(ScriptedSourceMonitor::new("mic", &["mic"]));
+    let factory = Arc::new(ScriptedWorkerFactory::new());
+    let voice = ScriptedVoice::new([VoiceMatch::Fits]);
+
+    let (mut rec_tx, rec_rx) = tokio::io::duplex(8_192);
+    monitor.push_recorder(rec_rx);
+    let (mut w_out_tx, w_out_rx) = tokio::io::duplex(8_192);
+    factory.push_pipe(StalledStdinKwsPipe {
+        stdout: w_out_rx,
+        stdin_closed: Arc::new(AtomicBool::new(false)),
+        stdin_writer_impl: Some(PendingWriter),
+    });
+
+    let monitor_task = Arc::clone(&monitor);
+    let factory_task = Arc::clone(&factory);
+    let voice_task: Arc<dyn CallerVoiceCheck> = voice;
+    let wake_task = tokio::spawn(async move {
+        let mut pinned = None;
+        wait_for_wake(
+            &mut pinned,
+            monitor_task.as_ref(),
+            factory_task.as_ref(),
+            voice_task,
+            fast_timings(),
+            |_| {},
+        )
+        .await
+    });
+
+    w_out_tx.write_all(&READY_FRAME).await.unwrap();
+    let unread_req = vec![0x44u8; VAD_FRAME_BYTES];
+    rec_tx.write_all(&unread_req).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let trigger = vec![0x10u8; 640];
+    w_out_tx
+        .write_all(&make_heard_frame_at(0, &trigger))
+        .await
+        .unwrap();
+
+    let WakeOutcome::Woke { pre_roll, .. } =
+        tokio::time::timeout(Duration::from_secs(2), wake_task)
+            .await
+            .expect("HRD0 on stdout must unblock a backpressured stdin write without deadlocking")
+            .unwrap()
+    else {
+        panic!("expected Woke when HRD0 arrives during stdin backpressure");
+    };
+    assert_eq!(
+        pre_roll, unread_req,
+        "bytes not yet written to stdin when HRD0 arrived must be preserved in pre_roll"
     );
 }

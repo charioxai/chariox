@@ -76,6 +76,34 @@ async fn hear(
 }
 
 #[tokio::test(start_paused = true)]
+async fn row_2513_hey_phone_hears_quiet_minus_54_dbfs_request_without_false_triggering_on_room_noise(
+) {
+    // -65.2 dBFS room (level 18), -54.05 dBFS quiet 1 m speech (level 65), then -65.2 dBFS silence.
+    let (reader, _) = microphone(&[(18, 400), (65, 1_200), (18, 2_500)]);
+    let last = listen_with_noise_floor(reader, Arc::new(Words), None, Some(-65.0), |_| {}).await;
+    assert_eq!(
+        last.state,
+        LockTalkState::Heard,
+        "quiet -54 dBFS post-wake speech in a -65 dBFS room must be heard, not dropped as NothingHeard: {last:?}"
+    );
+    assert!(!last.words.is_empty());
+
+    // Pure -62.3 dBFS room noise past NOBODY_SPEAKS (6 s) must still return NothingHeard (zero false triggers).
+    let (room_reader, _) = microphone(&[(25, 6_500)]);
+    let room_last =
+        listen_with_noise_floor(room_reader, Arc::new(Words), None, Some(-62.3), |_| {}).await;
+    assert_eq!(
+        room_last.state,
+        LockTalkState::NothingHeard,
+        "steady -62.3 dBFS room noise must not false-trigger post-wake dictation: {room_last:?}"
+    );
+
+    // Phone calls and double press (unseeded for_phone_call) must keep the untouched -48.0 dBFS floor.
+    let call_detector = BargeInDetector::for_phone_call();
+    assert_eq!(call_detector.onset_threshold_dbfs(), -48.0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_screen_says_listening_at_once_and_shows_the_words_as_they_come() {
     let (reader, stopped) = microphone(&[(ROOM, 500), (VOICE, 3000), (ROOM, 5000)]);
     let shown = Arc::new(Mutex::new(Vec::new()));
