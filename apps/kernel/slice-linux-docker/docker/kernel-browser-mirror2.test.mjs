@@ -9049,7 +9049,7 @@ test('Row 1106: videoLayers detects translucent linear-gradient scrims and Mirro
     rotate: 'none', scale: 'none', translate: 'none', contain: 'none', willChange: 'auto',
     contentVisibility: 'visible', mixBlendMode: 'normal', fontFamily: 'sans-serif',
     backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none', backgroundClip: 'border-box',
-    backgroundPosition: '0% 0%', backgroundSize: 'auto',
+    backgroundOrigin: 'padding-box', backgroundPosition: '0% 0%', backgroundSize: 'auto',
     borderTopLeftRadius: '0px', borderBottomRightRadius: '0px',
     pointerEvents: 'auto', zIndex: 'auto', isolation: 'auto', clipPath: 'none', maskImage: 'none', webkitMaskImage: 'none',
     paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
@@ -9127,11 +9127,20 @@ test('Row 1106: videoLayers detects translucent linear-gradient scrims and Mirro
     assert.deepEqual(layers[0].box, [0, 0, 720, 431.3], 'gradient box is relative to video box');
     assert.equal(layers[0].stops.length, 2);
 
-    // Unsupported image types (radial-gradient / url) and opaque stops (>= 0.9) must stay excluded fail-closed.
+    // Unsupported image types (radial-gradient / url), opaque stops (>= 0.9), and content-box clip/origin must stay excluded fail-closed.
     tint._style.backgroundImage = 'radial-gradient(circle, rgba(0, 0, 0, 0.5), rgba(0, 0, 0, 0))';
     assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(boxes[0].id))), []);
     tint._style.backgroundImage = 'linear-gradient(180deg, rgba(0, 0, 0, 0.95), rgba(0, 0, 0, 0))';
     assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(boxes[0].id))), []);
+    tint._style.backgroundImage = 'linear-gradient(to right, rgba(0, 0, 0, 0), rgba(0, 0, 0, 0.5))';
+    tint._style.paddingLeft = '20px';
+    tint._style.backgroundClip = 'content-box';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(boxes[0].id))), [], 'padded background-clip:content-box must be excluded fail-closed');
+    tint._style.backgroundClip = 'border-box';
+    tint._style.backgroundOrigin = 'content-box';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(boxes[0].id))), [], 'padded background-origin:content-box must be excluded fail-closed');
+    tint._style.backgroundOrigin = 'padding-box';
+    tint._style.paddingLeft = '0px';
     tint._style.backgroundImage = 'linear-gradient(to bottom, rgba(0, 0, 0, 0), rgba(0, 0, 0, 0.5))';
     const vertical = JSON.parse(JSON.stringify(obs.videoLayers(boxes[0].id)));
     assert.equal(vertical.length, 1);

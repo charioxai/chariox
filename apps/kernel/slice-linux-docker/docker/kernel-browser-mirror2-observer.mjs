@@ -3455,7 +3455,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (bgAlpha >= 0.9) return [];
         const solid = bg && bgAlpha > 0.004 ? [bg[0], bg[1], bg[2], bgAlpha] : null;
         if (style.backgroundImage === 'none') return solid ? [solid] : [];
-        if ((solid && outerAlpha < 1) || style.backgroundClip === 'text' || (style.backgroundPosition && style.backgroundPosition !== '0% 0%') || (style.backgroundSize && style.backgroundSize !== 'auto' && style.backgroundSize !== '100% 100%' && style.backgroundSize !== 'cover') || parseFloat(style.borderLeftWidth) || parseFloat(style.borderTopWidth) || parseFloat(style.borderRightWidth) || parseFloat(style.borderBottomWidth)) return [];
+        const clipOk = !style.backgroundClip || style.backgroundClip === 'border-box' || style.backgroundClip === 'padding-box';
+        const originOk = !style.backgroundOrigin || style.backgroundOrigin === 'border-box' || style.backgroundOrigin === 'padding-box';
+        if ((solid && outerAlpha < 1) || !clipOk || !originOk || (style.backgroundPosition && style.backgroundPosition !== '0% 0%') || (style.backgroundSize && style.backgroundSize !== 'auto' && style.backgroundSize !== '100% 100%' && style.backgroundSize !== 'cover') || parseFloat(style.borderLeftWidth) || parseFloat(style.borderTopWidth) || parseFloat(style.borderRightWidth) || parseFloat(style.borderBottomWidth)) return [];
         const grad = parseLinearGradient(style.backgroundImage, [x - videoBox[0], y - videoBox[1], width, height], outerAlpha);
         if (!grad) return [];
         return solid ? [solid, grad] : [grad];

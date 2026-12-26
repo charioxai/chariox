@@ -11,8 +11,8 @@ export const translation = (transform: string): boolean => {
   return m.is2D && m.a === 1 && m.b === 0 && m.c === 0 && m.d === 1
 }
 const hasMask = (value: string | undefined): boolean => Boolean(value && !/^(?:none(?:\s*,\s*none)*)$/i.test(value.trim()))
-const compositing = (style: CSSStyleDeclaration, filter: string): boolean =>
-  filter !== 'none' || !translation(style.transform) || style.rotate !== 'none' || style.scale !== 'none' || Number(style.opacity) < 1 || style.mixBlendMode !== 'normal' || hasMask(style.maskImage) || hasMask((style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage)
+const compositing = (style: CSSStyleDeclaration, filter: string, opacity = Number(style.opacity)): boolean =>
+  filter !== 'none' || !translation(style.transform) || style.rotate !== 'none' || style.scale !== 'none' || opacity < 1 || style.mixBlendMode !== 'normal' || hasMask(style.maskImage) || hasMask((style as CSSStyleDeclaration & { webkitMaskImage?: string }).webkitMaskImage)
 
 // The filter a live surface puts on a `<video>` in the page to take the page's layers out of its picture
 // (browser-mirror2-region-layers.ts), and who put it there. It is a standing animation, not an inline style: the page's own
@@ -41,6 +41,53 @@ const pageFilter = (element: Element, style: CSSStyleDeclaration): string => {
   const filter = style.filter
   own.effect = effect
   return filter
+}
+
+// Pure decorative overlays completely contained inside a live layered video (such as a linear-gradient scrim) are muted
+// via a standing opacity:0 animation while the live video already paints them, preserving hit-testing and inline styles.
+type MutedEntry = { owner: object; animation: Animation }
+const mutedByVideo = new WeakMap<Element, { owner: object; elements: Set<Element> }>()
+const mutedOverlay = new WeakMap<Element, MutedEntry>()
+export function putMutedLayers(video: HTMLVideoElement, owner: object, elements: readonly Element[]): void {
+  const prev = mutedByVideo.get(video)
+  const nextSet = new Set<Element>()
+  for (const el of elements) {
+    if (typeof (el as HTMLElement).animate !== 'function') continue
+    nextSet.add(el)
+    const cur = mutedOverlay.get(el)
+    if (cur) { cur.owner = owner; continue }
+    const animation = (el as HTMLElement).animate([{ opacity: 0 }, { opacity: 0 }], { duration: 1, fill: 'both' })
+    animation.pause()
+    mutedOverlay.set(el, { owner, animation })
+  }
+  if (prev) {
+    for (const oldEl of prev.elements) {
+      if (nextSet.has(oldEl)) continue
+      const entry = mutedOverlay.get(oldEl)
+      if (entry && entry.owner === prev.owner) { mutedOverlay.delete(oldEl); entry.animation.cancel() }
+    }
+  }
+  if (nextSet.size) mutedByVideo.set(video, { owner, elements: nextSet })
+  else mutedByVideo.delete(video)
+}
+/** With `owner`, only muted overlays that owner put there: a surface that opened since keeps its own. */
+export function dropMutedLayers(video: HTMLVideoElement, owner?: object): void {
+  const prev = mutedByVideo.get(video)
+  if (!prev || owner && prev.owner !== owner) return
+  mutedByVideo.delete(video)
+  for (const el of prev.elements) {
+    const entry = mutedOverlay.get(el)
+    if (entry && (!owner || entry.owner === owner)) { mutedOverlay.delete(el); entry.animation.cancel() }
+  }
+}
+/** The opacity the page gives the element: our standing mute animation is not the page's opacity. */
+export function pageOpacity(element: Element, style: CSSStyleDeclaration): number {
+  const own = mutedOverlay.get(element)?.animation, effect = own?.effect
+  if (!own || !effect) return Number(style.opacity)
+  own.effect = null
+  const opacity = Number(style.opacity)
+  own.effect = effect
+  return opacity
 }
 
 // A mirrored <video> renders its stream into its content box, while the kernel captures its border box.
@@ -237,7 +284,7 @@ export function compositedSize(element: HTMLElement, layout: readonly [number, n
     const view: Window | null = at.ownerDocument.defaultView
     if (view) {
       const style = view.getComputedStyle(at)
-      if ((at === element || style.display !== 'contents') && (compositing(style, pageFilter(at, style)) || (at === element && element.localName === 'video' && videoBoxInset(style)))) composited = true
+      if ((at === element || style.display !== 'contents') && (compositing(style, pageFilter(at, style), pageOpacity(at, style)) || (at === element && element.localName === 'video' && videoBoxInset(style)))) composited = true
     }
     const root = at.getRootNode?.() as (Node & { host?: Element }) | undefined
     const frame: Element | null | undefined = view?.frameElement
