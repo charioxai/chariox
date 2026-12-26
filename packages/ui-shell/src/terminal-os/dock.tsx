@@ -242,8 +242,11 @@ export const TileMenu = memo(function TileMenu({ menu, host, kept, removable, op
   const [place, setPlace] = useState<CSSProperties>({ left: menu.x, top: menu.y, visibility: "hidden" })
   useLayoutEffect(() => {
     const element = panel.current!, view = element.ownerDocument.defaultView!
-    const left = Math.max(8, Math.min(menu.x + 2, view.innerWidth - element.offsetWidth - 8))
-    const top = Math.max(8, Math.min(menu.y + 2, view.innerHeight - element.offsetHeight - 8))
+    element.style.left = "0px"
+    element.style.top = "0px"
+    const origin = element.getBoundingClientRect()
+    const left = Math.max(8, Math.min(menu.x + 2, view.innerWidth - element.offsetWidth - 8)) - origin.left
+    const top = Math.max(8, Math.min(menu.y + 2, view.innerHeight - element.offsetHeight - 8)) - origin.top
     // Make the menu visible before focusing so browsers don't ignore focus() on a hidden element and leave focus on another tile.
     element.style.left = `${left}px`
     element.style.top = `${top}px`
@@ -252,7 +255,7 @@ export const TileMenu = memo(function TileMenu({ menu, host, kept, removable, op
     menu.anchor.setAttribute("data-tile-menu-open", "true")
     element.querySelector<HTMLElement>("button")?.focus({ preventScroll: true })
     return () => { menu.anchor.removeAttribute("data-tile-menu-open") }
-  }, [menu])
+  }, [menu, host])
   useMenuKeys(menu.anchor, panel, onClose)
   useFastTouchTap(panel, compact, 'button[role="menuitem"]:not(:disabled)', ".dock-tile-menu")
   const choose = (action: () => void) => () => { onClose(); action() }

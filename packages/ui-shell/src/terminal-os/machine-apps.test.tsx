@@ -219,6 +219,81 @@ test("N5 a built-in tile's menu in the Apps sheet keeps it in the dock and remov
   assert.ok(shell.doc.querySelector("[data-dock-item='machines']") === null, "removed from the dock")
 })
 
+test("row 2427: right-click menu in the Apps launcher mounts on the viewport overlay and adjusts for any containing-block offset", async t => {
+  const shell = await mount(t)
+  scriptApps(shell.kernel, () => [todo])
+  await ready(shell)
+  await shell.click("[data-dock-item='apps']")
+  await act(async () => {
+    shell.doc.querySelector("[data-launcher-app='inst-todo']")!.dispatchEvent(
+      new shell.doc.defaultView!.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 320, clientY: 317 }),
+    )
+  })
+  const menuEl = shell.doc.querySelector<HTMLElement>(".dock-tile-menu")
+  assert.ok(menuEl, "context menu opens on right-click")
+  const sheet = shell.doc.querySelector<HTMLElement>("[aria-label='Apps'][role='dialog']")!
+  const overlay = sheet.closest<HTMLElement>(".shell-overlay")!
+  assert.equal(menuEl.parentElement === overlay, true, "menu mounts on .shell-overlay rather than inside the offset/overflow-hidden .apps-launcher-sheet")
+  assert.equal(menuEl.style.left, "322px")
+  assert.equal(menuEl.style.top, "319px")
+  // Esc still closes only the menu, leaving the Apps sheet open.
+  await shell.press({ key: "Escape" }, ".dock-tile-menu button")
+  assert.equal(shell.doc.querySelector(".dock-tile-menu"), null)
+  assert.ok(shell.doc.querySelector("[aria-label='Apps'][role='dialog']"))
+
+  // Even when a host establishes a fixed containing block at (217, 180), TileMenu compensates so the menu lands at the pointer.
+  const rectBefore = shell.doc.defaultView!.HTMLElement.prototype.getBoundingClientRect
+  shell.doc.defaultView!.HTMLElement.prototype.getBoundingClientRect = function () {
+    if (this.classList.contains("dock-tile-menu")) {
+      const left = Number.parseFloat(this.style.left) || 0
+      const top = Number.parseFloat(this.style.top) || 0
+      return new shell.doc.defaultView!.DOMRect(217 + left, 180 + top, 200, 120)
+    }
+    return rectBefore.call(this)
+  }
+  t.after(() => { shell.doc.defaultView!.HTMLElement.prototype.getBoundingClientRect = rectBefore })
+  await act(async () => {
+    shell.doc.querySelector("[data-launcher-app='inst-todo']")!.dispatchEvent(
+      new shell.doc.defaultView!.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 320, clientY: 317 }),
+    )
+  })
+  const shifted = shell.doc.querySelector<HTMLElement>(".dock-tile-menu")!
+  const placedRect = shifted.getBoundingClientRect()
+  assert.equal(placedRect.left, 322, "viewport left matches pointer + 2")
+  assert.equal(placedRect.top, 319, "viewport top matches pointer + 2")
+})
+
+test("row 2427: compact Apps sheet keeps tile context menu inside sheet focus ownership for Arrow/Enter keyboard activation", async t => {
+  const { loadPhoneSheetControls } = await import("./phone-sheet.js")
+  await loadPhoneSheetControls()
+  const shell = await mount(t, { compact: true })
+  scriptApps(shell.kernel, () => [todo])
+  await ready(shell)
+  await shell.click("[data-dock-item='apps']")
+  await settle()
+  const sheet = shell.doc.querySelector<HTMLElement>("[aria-label='Apps'][role='dialog']")!
+  assert.ok(sheet.querySelector(".phone-sheet-controls"), "compact Apps sheet mounts PhoneSheetControls")
+  await act(async () => {
+    shell.doc.querySelector("[data-launcher-app='inst-todo']")!.dispatchEvent(
+      new shell.doc.defaultView!.MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 140, clientY: 220 }),
+    )
+  })
+  const menuEl = shell.doc.querySelector<HTMLElement>(".dock-tile-menu")
+  assert.ok(menuEl, "context menu opens in compact Apps sheet")
+  const firstItem = menuEl.querySelector<HTMLButtonElement>("[data-action='tile-open']")!
+  assert.equal(shell.doc.activeElement === firstItem, true, "initial focus stays on Open instead of bouncing back to Search apps")
+  assert.equal(sheet.contains(menuEl), true, "compact context menu stays inside the PhoneSheet dialog for stacking and focus ownership")
+  // ArrowDown moves to Keep in dock and Enter activates it.
+  await shell.press({ key: "ArrowDown" }, ".dock-tile-menu [data-action='tile-open']")
+  const keepItem = menuEl.querySelector<HTMLButtonElement>("[data-action='tile-keep']")!
+  assert.equal(shell.doc.activeElement === keepItem, true, "ArrowDown moves focus to Keep in dock")
+  await shell.press({ key: "Enter" }, ".dock-tile-menu [data-action='tile-keep']")
+  assert.equal(shell.doc.querySelector(".dock-tile-menu"), null, "Enter activates Keep in dock and closes the menu")
+  const { installedAppDockId } = await import("./machine-apps.js")
+  const todoDockId = installedAppDockId(shell.kernel.kernelId, "inst-todo")
+  assert.ok(shell.doc.querySelector(`[data-dock-kept] [data-dock-item='${todoDockId}'][data-kept='true']`), "Todo is kept in the dock via keyboard activation")
+})
+
 test("Row 1152: clicking Update in an outdated machine's App window opens Settings to that machine's actionable update guide", async t => {
   const errors = captureUiErrors(t)
   const shell = await mount(t, { entries: [{ kernelId: id("k1"), displayName: "studio-box", issuer: "cloud", presence: "online" }] })
