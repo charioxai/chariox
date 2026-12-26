@@ -595,7 +595,8 @@ impl KernelRuntimeState {
                 number,
                 handler: CallHandlerChoice::Person,
             } => {
-                let placed = calls.place(&number, actor).await?;
+                let source = self.dial_source_for_number(&number).await;
+                let placed = calls.place_with_source(&number, source, actor).await?;
                 self.mark_missed_calls_handled_for_callback(&number);
                 placed
             }
@@ -610,9 +611,13 @@ impl KernelRuntimeState {
                     return Ok(CallResult::EmergencyNumber { number: dial });
                 }
                 // The person's own Agent calls request is the instruction; only the call agent dials.
+                let source = self.dial_source_for_number(&dial).await;
                 let context = self.resolve_call_context(Some(&dial)).await;
                 let binding = self.person_call_agent_binding(&instruction, context)?;
-                match calls.place_for_agent(&number, binding.clone(), actor).await {
+                match calls
+                    .place_for_agent_with_source(&number, source, binding.clone(), actor)
+                    .await
+                {
                     Ok(PlaceOutcome::Placed(call)) => {
                         self.mark_missed_calls_handled_for_callback(&number);
                         self.submit_call_prompt(&binding, &call, None).await?;
@@ -1343,6 +1348,36 @@ impl KernelRuntimeState {
         })
     }
 
+    /// Whether `raw_number` matches a contact phone saved without a country code (so abroad
+    /// dialling qualifies only saved contacts and never rewrites typed/local numbers).
+    pub async fn dial_source_for_number(
+        &self,
+        raw_number: &str,
+    ) -> crate::calls::dial_country::DialSource {
+        let Ok(normalized) = crate::calls::emergency::normalize_dial_number(raw_number) else {
+            return crate::calls::dial_country::DialSource::Direct;
+        };
+        if !crate::calls::dial_country::needs_abroad_qualification(&normalized) {
+            return crate::calls::dial_country::DialSource::Direct;
+        }
+        let Some(contacts) =
+            tokio::time::timeout(CONTACTS_LOOKUP_TIMEOUT, self.contacts_for_names())
+                .await
+                .ok()
+                .flatten()
+        else {
+            return crate::calls::dial_country::DialSource::Direct;
+        };
+        if crate::calls::dial_country::has_contact_saved_without_country_code(
+            &contacts,
+            &normalized,
+        ) {
+            crate::calls::dial_country::DialSource::SavedContactWithoutCountryCode
+        } else {
+            crate::calls::dial_country::DialSource::Direct
+        }
+    }
+
     /// Resolves owner name, own numbers, matched peer, and bounded contacts summary for a call.
     /// Bounded in time so the contacts' first read never delays ringing or answering.
     pub async fn resolve_call_context(
@@ -1677,6 +1712,7 @@ impl KernelRuntimeState {
             ));
         }
         let requested_by = self.call_requester_label(requester.as_ref());
+        let source = self.dial_source_for_number(&dial).await;
         let context = self.resolve_call_context(Some(&dial)).await;
         let binding = self
             .call_agent_binding(plain_goal, None, context)
@@ -1684,7 +1720,7 @@ impl KernelRuntimeState {
         let call = match self
             .owned
             .calls
-            .place_for_agent(&dial, binding.clone(), actor)
+            .place_for_agent_with_source(&dial, source, binding.clone(), actor)
             .await
         {
             Ok(PlaceOutcome::Placed(call)) => *call,

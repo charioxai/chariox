@@ -1314,15 +1314,34 @@ esac
     };
 
     let placed = service
-        .place("040 555 0101", owner())
+        .place_with_source(
+            "040 555 0101",
+            super::dial_country::DialSource::SavedContactWithoutCountryCode,
+            owner(),
+        )
         .await
-        .expect("roaming dial succeeds");
+        .expect("roaming saved contact dial succeeds");
     assert_eq!(placed.number.as_deref(), Some("+358405550101"));
+
+    // A local number typed on the keypad while roaming (not from a saved contact) is dialled verbatim.
+    let placed_direct = service
+        .place_with_source(
+            "030 5550123",
+            super::dial_country::DialSource::Direct,
+            owner(),
+        )
+        .await
+        .expect("roaming direct local dial succeeds");
+    assert_eq!(placed_direct.number.as_deref(), Some("0305550123"));
 
     // When nothing reliable identifies the home country while roaming, dial as saved.
     std::fs::write(&state, "roaming-unknown").unwrap();
     let placed_unknown = service
-        .place("600 555 019", owner())
+        .place_with_source(
+            "600 555 019",
+            super::dial_country::DialSource::SavedContactWithoutCountryCode,
+            owner(),
+        )
         .await
         .expect("unknown-home roaming dial succeeds");
     assert_eq!(placed_unknown.number.as_deref(), Some("600555019"));
@@ -1332,5 +1351,5 @@ esac
         .lines()
         .map(str::to_owned)
         .collect();
-    assert_eq!(dialled, vec!["+358405550101", "600555019"]);
+    assert_eq!(dialled, vec!["+358405550101", "0305550123", "600555019"]);
 }

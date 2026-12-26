@@ -1259,7 +1259,12 @@ impl CallService {
         drop(self.audio_ops.lock().await);
     }
 
-    async fn dial(&self, modem_id: &str, number: &str) -> Result<(ModemCall, String), DaemonError> {
+    async fn dial(
+        &self,
+        modem_id: &str,
+        number: &str,
+        source: dial_country::DialSource,
+    ) -> Result<(ModemCall, String), DaemonError> {
         let mut dial_number = number.to_owned();
         // A SIM swap can leave the watched modem voice-capable but unregistered.
         // Never delay an emergency dial on an ordinary service check.
@@ -1291,7 +1296,8 @@ impl CallService {
                     true,
                 ));
             }
-            if dial_country::needs_abroad_qualification(number)
+            if source == dial_country::DialSource::SavedContactWithoutCountryCode
+                && dial_country::needs_abroad_qualification(number)
                 && (modem.is_roaming() || modem.network_operator_code.is_some())
             {
                 let sim_home_mcc = if modem.sim_home_mcc.is_some() {
@@ -1302,7 +1308,7 @@ impl CallService {
                     None
                 };
                 dial_number =
-                    dial_country::qualify_for_dial(number, modem, sim_home_mcc.as_deref());
+                    dial_country::qualify_for_dial(number, source, modem, sim_home_mcc.as_deref());
             }
         }
         let call = self
