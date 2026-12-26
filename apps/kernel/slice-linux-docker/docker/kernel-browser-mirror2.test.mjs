@@ -9034,3 +9034,64 @@ test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Ru
   mirror.adoptLeavingPushed(stream, { scroll: [0, 300], ops: [{ op: 'scroll', id: 'n1', scroll: [0, 50] }] });
   assert.deepEqual(ended, [null, 'n1'], 'adoptLeavingPushed must end direct leases on both root and container scroll');
 });
+
+test('materialize waits while an image request is in-flight instead of caching partial Page.getResourceContent bytes', async () => {
+  const bodies = new BrowserResponseBodies();
+  const obs = (method, params) => bodies.observe({ sessionId: 'S', method, params });
+  const photo = 'https://www.debian.org/Pics/debconf26_group_photo.jpg';
+  const partialJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(64, 0x11)]);
+  const fullJpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(128, 0x22), Buffer.from([0xff, 0xd9])]);
+  let getResourceContentCalls = 0;
+  const world = {
+    sessionId: 'S',
+    ref: 'obs',
+    frame: { id: 'F', loaderId: 'D1', url: 'https://www.debian.org/' },
+    connection: {
+      async send(method, params) {
+        if (method === 'Page.getResourceTree') return { frameTree: { frame: { id: 'F' }, resources: [{ url: photo }] } };
+        if (method === 'Page.getResourceContent') {
+          getResourceContentCalls++;
+          return { base64Encoded: true, content: partialJpeg.toString('base64') };
+        }
+        if (method === 'Network.getResponseBody' && params.requestId === 'req-photo') {
+          return { base64Encoded: true, body: fullJpeg.toString('base64') };
+        }
+        throw new Error(`unexpected ${method}`);
+      },
+    },
+  };
+  const mirror = new Mirror2({ host: { browser: { responseBodies: bodies } } });
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.loadedCount()')) return 3;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.nearImages(')) return { near: [['r1', 684, 420, 287280]], all: ['r1'], hidden: [] };
+    throw new Error(`unexpected eval ${expr}`);
+  };
+  const stream = {
+    tab_id: 't1',
+    document_id: 'D1',
+    issued: 1,
+    acked: 1,
+    movedAt: 0,
+    pageScroll: '[0,0]',
+    frameSlots: new Map(),
+    resources: new Map([['r1', { key: 'r1', kind: 'image', url: photo, state: 'new', tries: 0, sent: false }]]),
+  };
+
+  // Start the image download: headers received, body still streaming (not finished yet).
+  obs('Network.requestWillBeSent', { requestId: 'req-photo', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: photo, method: 'GET' } });
+  obs('Network.responseReceived', { requestId: 'req-photo', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: photo, status: 200 } });
+
+  // While in-flight, materialize must NOT read partial bytes from Page.getResourceContent or cache entry as ok.
+  const whileInFlight = await mirror.materialize(world, stream, null, 3);
+  assert.equal(whileInFlight.length, 0, 'must not emit truncated in-flight image');
+  assert.equal(getResourceContentCalls, 0, 'must not call Page.getResourceContent while request is pending');
+  assert.equal(stream.resources.get('r1').state, 'waiting');
+
+  // Once Network.loadingFinished arrives (even with unchanged page loadedCount=3), materialize retries and emits full bytes.
+  obs('Network.loadingFinished', { requestId: 'req-photo' });
+  const afterFinish = await mirror.materialize(world, stream, null, 3);
+  assert.equal(afterFinish.length, 1, 'must emit image once loadingFinished arrives');
+  assert.equal(Buffer.from(afterFinish[0].data_base64, 'base64').equals(fullJpeg), true, 'must emit complete JPEG bytes');
+  assert.equal(getResourceContentCalls, 0);
+});
