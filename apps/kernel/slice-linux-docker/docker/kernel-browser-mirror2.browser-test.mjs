@@ -8089,8 +8089,14 @@ test("Row 2520: half-written form text survives real Browser restart without sav
     }
     assert.ok(afterCrash.includes("Saved before crash"), `crash recovery restored draft (got ${JSON.stringify(afterCrash)})`);
 
-    // 3. Clearing the form and restarting does not resurrect old text.
-    await evalIn(host, opened.tab_id, `document.getElementById("subject").value = ""; document.getElementById("body").value = ""; if (document.getElementById("lateBody")) document.getElementById("lateBody").value = ""; localStorage.removeItem("site_draft"); document.getElementById("siteDraft").value = ""; true`);
+    // 3. Once the async field has also mounted and restored, clearing the form and restarting does not resurrect old text.
+    for (let i = 0; i < 80; i++) {
+      const lateVal = await evalIn(host, opened.tab_id, `document.getElementById("lateBody")?.value ?? null`);
+      if (lateVal === "Async composer paragraph" && !host.formDrafts.pendingFor(opened.tab_id)) break;
+      await settle(50);
+    }
+    assert.equal(await evalIn(host, opened.tab_id, `document.getElementById("lateBody")?.value`), "Async composer paragraph");
+    await evalIn(host, opened.tab_id, `document.getElementById("subject").value = ""; document.getElementById("body").value = ""; document.getElementById("lateBody").value = ""; localStorage.removeItem("site_draft"); document.getElementById("siteDraft").value = ""; true`);
     await host.stop();
     assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs[0].form_draft, undefined);
     host = makeHost();

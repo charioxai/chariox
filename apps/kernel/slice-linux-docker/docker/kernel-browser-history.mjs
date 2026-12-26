@@ -660,14 +660,35 @@ export class TabFormDraftRegistry {
   observe(tabId, rawUrl, rawFields, { documentId = null, protectedValues = [] } = {}) {
     const prev = this.tabs.get(tabId);
     const url = normalizeDraftUrl(rawUrl, protectedValues);
-    const fields = url ? sanitizeDraftFields(rawFields, protectedValues) : [];
-    if (!url || !fields.length) {
+    const liveFields = url ? sanitizeDraftFields(rawFields, protectedValues) : [];
+    const preservedPending = [];
+    if (prev && url && prev.url === url && prev.pendingIndices?.size) {
+      const liveKeys = new Set(liveFields.map(f => JSON.stringify([f.tag, f.type, f.formIndex, f.id, f.name, f.index])));
+      for (const idx of prev.pendingIndices) {
+        const pf = prev.fields[idx];
+        if (!pf) continue;
+        const key = JSON.stringify([pf.tag, pf.type, pf.formIndex, pf.id, pf.name, pf.index]);
+        if (liveKeys.has(key)) continue;
+        const clean = sanitizeDraftFields([pf], protectedValues);
+        if (clean.length) preservedPending.push(clean[0]);
+      }
+    }
+    const merged = url ? sanitizeDraftFields([...liveFields, ...preservedPending], protectedValues) : [];
+    if (!url || !merged.length) {
       if (!prev) return false;
       this.tabs.delete(tabId);
       return true;
     }
-    const next = { url, fields, pendingIndices: new Set(), documentId };
-    const changed = !prev || prev.url !== next.url || JSON.stringify(prev.fields) !== JSON.stringify(next.fields) || prev.documentId !== next.documentId;
+    const pendingKeySet = new Set(preservedPending.map(f => JSON.stringify([f.tag, f.type, f.formIndex, f.id, f.name, f.index])));
+    const nextPending = new Set();
+    for (let i = 0; i < merged.length; i++) {
+      const f = merged[i];
+      if (pendingKeySet.has(JSON.stringify([f.tag, f.type, f.formIndex, f.id, f.name, f.index]))) nextPending.add(i);
+    }
+    const next = { url, fields: merged, pendingIndices: nextPending, documentId };
+    const prevPending = prev ? [...(prev.pendingIndices ?? [])] : [];
+    const changed = !prev || prev.url !== next.url || JSON.stringify(prev.fields) !== JSON.stringify(next.fields)
+      || JSON.stringify(prevPending) !== JSON.stringify([...nextPending]) || prev.documentId !== next.documentId;
     this.tabs.set(tabId, next);
     return changed;
   }

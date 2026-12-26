@@ -1200,7 +1200,6 @@ export class KernelBrowserHost {
   async snapshotTabFormDraft(tab, browser = this.browser) {
     if (!tab || !browser || !this.isBrowserLive(browser) || this.restoring || this.protection.unknown) return false;
     if (this.quarantinedRestoreUrls.has(tab.tab_id) || this.webBotAuthRestoreUrls.has(tab.tab_id)) return false;
-    if (this.formDrafts.pendingFor(tab.tab_id)) return false;
     if (this.secretFilledDocs.get(tab.tab_id) === tab.document_id) {
       return this.formDrafts.delete(tab.tab_id);
     }
@@ -1213,6 +1212,10 @@ export class KernelBrowserHost {
       const value = reply?.result?.value;
       if (!value || typeof value !== "object" || !Array.isArray(value.fields)) return false;
       const pageUrl = typeof value.url === "string" && value.url ? value.url : tab.url;
+      // Do not overwrite a still-pending restore draft while the restored document is still blank or loading.
+      if (this.formDrafts.pendingFor(tab.tab_id) && (pageUrl === "about:blank" || value.readyState === "loading")) {
+        return false;
+      }
       return this.formDrafts.observe(tab.tab_id, pageUrl, value.fields, {
         documentId: tab.document_id ?? null,
         protectedValues: this.protection.values,

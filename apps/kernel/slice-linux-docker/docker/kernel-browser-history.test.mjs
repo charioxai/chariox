@@ -994,6 +994,14 @@ test("Row 2520: partial restore keeps unmatched fields pending until they mount 
   assert.equal(reg.pendingFor("host-tab-1"), null);
   assert.deepEqual(reg.serialize("host-tab-1", url, []).fields.map(f => f.id), ["subject", "lateBody"]);
 
+  // Observing live DOM while field 1 is still pending updates/clears field 0 without losing pending field 1.
+  const regMid = new TabFormDraftRegistry();
+  regMid.restoreTab("host-tab-mid", { form_draft: { url, fields } });
+  regMid.markFieldsRestored("host-tab-mid", [0], "doc-m");
+  regMid.observe("host-tab-mid", url, [], { documentId: "doc-m", protectedValues: [] });
+  assert.deepEqual(regMid.serialize("host-tab-mid", url, []).fields.map(f => f.id), ["lateBody"]);
+  assert.deepEqual(regMid.pendingFor("host-tab-mid").fields.map(f => f.id), ["lateBody"]);
+
   // If a late field never mounts and retry budget ends, clearPendingRestore keeps only matched fields.
   const reg2 = new TabFormDraftRegistry();
   reg2.restoreTab("host-tab-2", { form_draft: { url, fields } });
