@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: a whole-page viewer gets only the owned window's visible page.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -126,6 +128,16 @@ test('MP-11 an attestation refusal serves the page from the CDP display, any oth
  const png=pngFallbackCommand(Error('native attestation RGB differed'),command);
  assert.deepEqual(png.codecs,['png','chariox-video-dependencies-v1','chariox-relay-binary-v96']);assert.equal(png.tab_id,'t');
  assert.deepEqual(pngFallbackCommand(Error('MD-DISPLAY: native readback unavailable'),command).codecs,png.codecs,'a readback that never starts degrades too');
+ assert.deepEqual(
+  pngFallbackCommand(Object.assign(Error('MP-08/MP-10: native browser display codec is loading in the background; retry shortly'),{nativeStage:'native_codec_unavailable',codecLoading:true}),command)?.codecs,
+  png.codecs,
+  'Row 1572: while OpenH264 loads in the background, visible-page subscribe degrades to CDP PNG immediately',
+ );
+ assert.equal(
+  pngFallbackCommand(Object.assign(Error('MP-08/MP-10: this kernel\'s native video codec library does not load on its host; run a kernel built for this host'),{nativeStage:'native_codec_incompatible'}),command),
+  null,
+  'permanent codec incompatibility still propagates',
+ );
  for(const message of ['MP-11: visible page binding retired','native attestation retired','Capture protection unavailable','stale_document_reference'])assert.equal(pngFallbackCommand(Error(message),command),null,message);
 });
 

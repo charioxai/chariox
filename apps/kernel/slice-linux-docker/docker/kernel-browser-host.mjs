@@ -58,6 +58,8 @@ import { VisitedLinks } from "./kernel-browser-visited-links.mjs";
 import { WindowForeground } from './kernel-browser-foreground.mjs';
 import { BrowserAudioHub } from './kernel-browser-audio.mjs';
 import { AppSoundListener, AppSoundPlayer } from './kernel-browser-app-sound.mjs';
+import { warmNativeCodecEnvironment } from './kernel-browser-native-codec.mjs';
+import { nativeWorkerResource } from './kernel-browser-native-worker.mjs';
 import { SampleLane } from './kernel-browser-sample-lane.mjs';
 import { DisplaySessions } from './kernel-display-resumption.mjs';
 import { DisplayDocuments } from './kernel-browser-display-document.mjs';
@@ -1407,10 +1409,16 @@ export class KernelBrowserHost {
     return this.h264 || command?.op !== 'display_subscribe' || !Array.isArray(command.codecs) ? command
       : { ...command, codecs: command.codecs.filter(codec => codec !== 'avc1.420033') };
   }
+  warmNativeCodec() {
+    if (!this.h264) return;
+    const worker = nativeWorkerResource()?.executable;
+    if (worker) warmNativeCodecEnvironment({ worker, environment: process.env });
+  }
   /** Every running stream was made for the other setting: it ends here and its viewer opens a new one. */
   async setH264(h264) {
     if (this.h264 === h264) return;
     this.h264 = h264;
+    if (h264) this.warmNativeCodec();
     await Promise.all([...this.displays.values()].map(stream => this.removeDisplay(stream)));
     await this.closeCompositors();
     this.nativeRetryAt = undefined;
@@ -3581,6 +3589,7 @@ export class KernelBrowserHost {
 
 if (process.argv[2] === "stdio" && process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const host = new KernelBrowserHost(process.argv[3], { appStorageRoot: process.argv[4] });
+  host.warmNativeCodec();
   let closing = false;
   const stop = async () => { if (closing) return; closing = true; await host.stop(); process.exit(0); };
   process.on("SIGTERM", stop);
