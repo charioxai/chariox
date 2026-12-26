@@ -1665,6 +1665,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       shapes.set(record.id, { size: record.size, display: null });
       // MP-08/MP-11: opaque pixels still occupy the author's admitted DOM layout.
       record.attrs = attributes(node, node.baseURI); stampClocks(node, record.attrs);
+      if (record.attrs['chariox-intrinsic']) intrinsicOf.set(record.id, record.attrs['chariox-intrinsic']);
     };
     const maskRecord = (node, record) => {
       const element = node.nodeType === 1;
@@ -1711,6 +1712,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const src = valueNames.has('src') ? node.getAttribute('src') : null;
       if (src !== null && src.length <= 1024 && !/javascript:|url\s*\(/i.test(src)) attrs['chariox-src'] = src;
       if (html && node.localName === 'img') { const { density, intrinsic } = imgChoice ?? imageChoice(node); if (density !== 1) attrs['chariox-density'] = String(density); if (intrinsic) attrs['chariox-intrinsic'] = intrinsic; const auto = autoSizes(node); if (auto) attrs['chariox-sizes'] = auto; }
+      if (html && node.localName === 'video' && node.videoWidth > 0 && node.videoHeight > 0) {
+        const intrinsic = intrinsicFormat(node.videoWidth, node.videoHeight);
+        if (intrinsic) attrs['chariox-intrinsic'] = intrinsic;
+      }
       if (html && node.localName === 'input' && attrs.type !== undefined) {
         // Keep password inputs as type="text" (never emit type=password to the viewer, while preserving
         // login form input[type=text] rules); drop unknown types (e.g. type="query") instead of fabricating
@@ -1801,6 +1806,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (fullscreenIds.has(fid)) continue;
         const node = nodes.get(fid), kind = kindOf.get(fid);
         if (node && (kind === 'element' || kind === 'tile' || kind === 'frame')) stateOp(node, fid, ops);
+      }
+      if (liveFs.size > 0) {
+        for (const oid of opaque) {
+          const v = nodes.get(oid);
+          if (!v || v.namespaceURI !== HTML || v.localName !== 'video') continue;
+          const intrinsic = v.videoWidth > 0 && v.videoHeight > 0 ? intrinsicFormat(v.videoWidth, v.videoHeight) : null;
+          intrinsicOp(oid, intrinsic ? { 'chariox-intrinsic': intrinsic } : {}, ops);
+        }
       }
     };
     // Adopted sheets have no mutation records: identity + rule count + disabled state + media each

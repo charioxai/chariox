@@ -31,9 +31,10 @@ export function bindPageGestures(canvas: HTMLCanvasElement, send: (input: Kernel
     const delta = touch.wheel.take(dx, dy, 0, touch.page)
     if (delta) send({ kind: "scroll", x: touch.x, y: touch.y, ...delta })
   }
+  const rotation = (): 0 | 90 => canvas.dataset.rotated === "90" ? 90 : 0
   const point = (event: MouseEvent) => {
     const page = viewport()
-    return event.isTrusted && page ? browserInputPoint(canvas.getBoundingClientRect(), event.clientX, event.clientY, page) : null
+    return event.isTrusted && page ? browserInputPoint(canvas.getBoundingClientRect(), event.clientX, event.clientY, page, rotation()) : null
   }
   const click = (event: MouseEvent) => {
     if (dragged) { clearDragReset(); dragged = false; return }
@@ -52,11 +53,14 @@ export function bindPageGestures(canvas: HTMLCanvasElement, send: (input: Kernel
     // The page copy took this canvas's place while the button was down: no click follows, and a hidden canvas has no place.
     if (start && canvas.hidden) { if (Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) < 5) send({ kind: "click", x: start.x, y: start.y }); return }
     if (!start || !page || Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) < 5) return
-    const bounds = canvas.getBoundingClientRect()
-    const geometry = roomDisplayGeometry(bounds, page, page)
+    const bounds = canvas.getBoundingClientRect(), rot = rotation()
+    const effective = rot === 90 ? { x: 0, y: 0, width: bounds.height, height: bounds.width } : bounds
+    const geometry = roomDisplayGeometry(effective, page, page)
     if (!geometry) return
     const clamp = (v: number, lo: number, size: number) => Math.min(Math.max(v, lo), lo + Math.max(0, size - 1))
-    const at = browserInputPoint(bounds, clamp(event.clientX, bounds.x + geometry.left, geometry.width), clamp(event.clientY, bounds.y + geometry.top, geometry.height), page)
+    const at = rot === 90
+      ? browserInputPoint(bounds, clamp(event.clientX, bounds.x, bounds.width), clamp(event.clientY, bounds.y, bounds.height), page, 90)
+      : browserInputPoint(bounds, clamp(event.clientX, bounds.x + geometry.left, geometry.width), clamp(event.clientY, bounds.y + geometry.top, geometry.height), page, 0)
     if (!at) return
     dragged = true
     scheduleDragReset()
@@ -106,7 +110,7 @@ export function bindPageGestures(canvas: HTMLCanvasElement, send: (input: Kernel
     if (!event.isTrusted || event.touches.length !== 1) { touch = null; return }
     const active = event.touches[0], page = viewport()
     const bounds = active && page ? canvas.getBoundingClientRect() : null
-    const at = active && page && bounds ? browserInputPoint(bounds, active.clientX, active.clientY, page) : null
+    const at = active && page && bounds ? browserInputPoint(bounds, active.clientX, active.clientY, page, rotation()) : null
     touch = active && at && bounds ? { id: active.identifier, startX: active.clientX, startY: active.clientY, lastX: active.clientX, lastY: active.clientY, x: at.x, y: at.y, moved: false, wheel: new WheelScrollAccumulator(), pendingX: 0, pendingY: 0, page, bounds } : null
   }
   const touchmove = (event: TouchEvent) => {
@@ -121,8 +125,11 @@ export function bindPageGestures(canvas: HTMLCanvasElement, send: (input: Kernel
     if (event.cancelable) event.preventDefault()
     const page = viewport()
     if (touch.bounds.width <= 0 || touch.bounds.height <= 0) touch.bounds = canvas.getBoundingClientRect()
-    const geometry = page ? roomDisplayGeometry(touch.bounds, page, page) : null
-    const dx = active.clientX - touch.lastX, dy = active.clientY - touch.lastY
+    const rot = rotation()
+    const effective = rot === 90 ? { width: touch.bounds.height, height: touch.bounds.width } : touch.bounds
+    const geometry = page ? roomDisplayGeometry(effective, page, page) : null
+    const rawDx = active.clientX - touch.lastX, rawDy = active.clientY - touch.lastY
+    const dx = rot === 90 ? rawDy : rawDx, dy = rot === 90 ? -rawDx : rawDy
     touch.lastX = active.clientX; touch.lastY = active.clientY
     if (!page || !geometry || geometry.width <= 0 || geometry.height <= 0) return
     touch.page = page

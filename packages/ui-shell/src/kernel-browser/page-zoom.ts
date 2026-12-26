@@ -29,6 +29,7 @@ export function bindPageZoom(root: HTMLElement) {
   /** Written on the layers themselves: a value they inherit would make the browser style everything in the surface again for each picture. */
   const paint = () => {
     frame = 0
+    if (root.dataset.fullscreenRotated) return
     for (const layer of root.children) if (layer.matches(LAYERS)) (layer as HTMLElement).style.transform = scale === 1 ? "" : `translate3d(${x}px, ${y}px, 0) scale(${scale})`
   }
   // The agent's pointer can come while the page is zoomed.
@@ -107,6 +108,7 @@ export function bindPageZoom(root: HTMLElement) {
   /** The browser tells a gesture to the document of its first finger. A second finger in another document gets no touchstart there: it first
    * shows in a move, and may be outside the page, on the address bar for one. */
   const joined = (event: TouchEvent) => {
+    if (root.dataset.fullscreenRotated) return false
     const view = event.view as Window
     return view !== owner && event.touches.length === 2 && owner.matchMedia(phoneMediaQuery).matches && Array.from(event.touches).every(touch => {
       const at = inSurface(view, { x: touch.clientX, y: touch.clientY })
@@ -114,6 +116,7 @@ export function bindPageZoom(root: HTMLElement) {
     })
   }
   const start = (event: TouchEvent) => {
+    if (root.dataset.fullscreenRotated) return
     if (!owner.matchMedia(phoneMediaQuery).matches) return
     stop()
     const view = event.view as Window
@@ -129,6 +132,7 @@ export function bindPageZoom(root: HTMLElement) {
     listen(true)
   }
   const move = (event: TouchEvent) => {
+    if (root.dataset.fullscreenRotated) return
     if (!pinch && joined(event)) startPinch(event)
     if (pinch && event.touches.length >= 2) {
       const held = event.cancelable

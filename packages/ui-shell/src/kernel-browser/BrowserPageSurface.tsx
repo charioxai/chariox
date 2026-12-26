@@ -17,6 +17,7 @@ import { bindPageZoom } from "./page-zoom.js"
 import { supportsBrowserChromePopups, supportsBrowserLiveResize, supportsPointerCursor } from "./mirror-policy.js"
 import { BrowserResize, type BrowserResizeCache } from "./browser-resize.js"
 import type { Mirror2Retention } from "../kernel/browser-mirror2-retention.js"
+import type { Mirror2FullscreenState } from "../kernel/browser-mirror2-types.js"
 import { browserFailureDetail, browserFailureReason, emitBrowserDiagnostic } from "./diagnostics.js"
 import { browserResizeFailure } from "./failure-wording.js"
 import type { DisplayReadiness } from "./display-readiness.js"
@@ -85,7 +86,7 @@ export class SurfacePlayback {
 }
 
 const LOST_TYPING_NOTICE_MS=12_000
-export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,suspended=false,layoutSettled=true,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onInputLost,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity}: {
+export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor="center",current=true,covered=false,suspended=false,layoutSettled=true,rotateLandscapeFullscreen=false,pointer=null,quiet=false,fixedViewport,displayReady,retention,resizeCache,track,registerHistoryPreview,contextMenuActions,onMode,onError,onInputLost,onGeneration,onPainted,onViewport,onNavigation,onPlaying,onActivity,onFullscreen}: {
   /** "top": the page hangs from the Chrome band above it instead of floating centred in a taller panel. */
   view: BrowserView; anchor?: "center"|"top"
   /** The shown, interactive Tab: it takes the person's input and sizes the shared browser window; a retained Tab follows when it becomes current. */
@@ -97,6 +98,8 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   /** The layout around the page settled (Chrome's band painted or gave up). Sizing waits for it, the person's input does not:
    *  keys typed on the painted page while the band is still coming must reach the page (VF-R11). */
   layoutSettled?: boolean
+  /** Row 2424: on a portrait phone, turn landscape page fullscreen 90deg across the full glass and resize the Tab to match. */
+  rotateLandscapeFullscreen?: boolean
   /** The agent working in this Tab, drawn over the page where its pointer is. */
   pointer?: AgentPointerShown | null
   /** The Room's Browser view draws no failure sentence: an interruption reaches onError (the host logs it) and the paint mode only. A lost press or choice reaches onInputLost too; lost typing is drawn here. */
@@ -127,6 +130,8 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   onPlaying?(view:BrowserView,playing:boolean):void
   /** Rows 497/489: the person's pointer or key in this page (in the mirrored documents too). */
   onActivity?(view:BrowserView):void
+  /** Row 2424: the mirrored page's active :fullscreen state and preferred media orientation changed. */
+  onFullscreen?(state:Mirror2FullscreenState,view:BrowserView):void
 }) {
   const inputs=useRef<HTMLDivElement>(null),host=useRef<HTMLDivElement>(null)
   // Row 486: whether the kernel's page plays video or audio comes from the mirror (its own copy never plays the page's
@@ -147,13 +152,16 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   useEffect(()=>{if(!lostTyping)return;const timer=setTimeout(()=>setLostTyping(""),LOST_TYPING_NOTICE_MS);return()=>clearTimeout(timer)},[lostTyping])
   const [contextMenu,setContextMenu]=useState<BrowserContextMenuRequest|null>(null)
   // Where the painted page sits in this surface, in px, and how many px one page CSS px takes.
-  const [placed,setPlaced]=useState<{left:number;top:number;scale:number}|null>(null)
+  const [placed,setPlaced]=useState<{left:number;top:number;scale:number;rotated?:{width:number;height:number;shiftX:number}}|null>(null)
   const anchorRef=useRef(anchor);anchorRef.current=anchor
   const currentRef=useRef(current);currentRef.current=current
   const suspendedRef=useRef(suspended);suspendedRef.current=suspended
   const suspendedOriginRef=useRef<{readonly documentId?:string;readonly paintedDocumentId?:string;readonly url:string}|null>(null)
   const settledRef=useRef(layoutSettled);settledRef.current=layoutSettled
-  const reconcileSize=useRef<(()=>void)|null>(null),refreshWatch=useRef<(()=>void)|null>(null),syncFollowRef=useRef<(()=>void)|null>(null)
+  const rotateFsRef=useRef(rotateLandscapeFullscreen);rotateFsRef.current=rotateLandscapeFullscreen
+  const fullscreenRef=useRef<Mirror2FullscreenState>({active:false,orientation:"any"})
+  const onFullscreenRef=useRef(onFullscreen);onFullscreenRef.current=onFullscreen
+  const reconcileSize=useRef<(()=>void)|null>(null),refreshWatch=useRef<(()=>void)|null>(null),syncFollowRef=useRef<(()=>void)|null>(null),relayoutRef=useRef<(()=>void)|null>(null)
   const deactivateSize=useRef<(()=>void)|null>(null)
   // MIRROR-ROBUST-STUCK: the newest view, and a counter that re-attaches the page runtime when it stops following the native document.
   const latest=useRef(view);latest.current=view
@@ -198,6 +206,44 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     deactivateSize.current=()=>{resizer?.deactivate();resizeFailure=false;clearResizeAck()}
     // Row 487: the page size of the last video frame shown; a reconnecting video (no stream yet) keeps showing that frame.
     let videoPage:{width:number;height:number}|undefined
+    let isRotated=false
+    const shouldRotate=(raw:{readonly width:number;readonly height:number}):boolean=>Boolean(
+      !fixedViewport
+      &&rotateFsRef.current
+      &&currentRef.current
+      &&!suspendedRef.current
+      &&fullscreenRef.current.active
+      &&fullscreenRef.current.orientation==="landscape"
+      &&raw.width>0&&raw.height>0
+      &&raw.width<raw.height,
+    )
+    const logicalBox=<T extends { readonly width: number; readonly height: number }>(raw:T):{readonly width:number;readonly height:number;readonly rotated:boolean}=>{
+      const rotated=shouldRotate(raw)
+      return rotated?{width:raw.height,height:raw.width,rotated:true}:{width:raw.width,height:raw.height,rotated:false}
+    }
+    const syncRotation=(raw:{readonly width:number;readonly height:number},rotated:boolean)=>{
+      if(rotated){
+        if(!isRotated){zoom?.reset();isRotated=true}
+        root.dataset.fullscreenRotated="90"
+        screen.dataset.rotated="90"
+        parent.style.width=`${raw.height}px`
+        parent.style.height=`${raw.width}px`
+        parent.style.right="auto"
+        parent.style.bottom="auto"
+        parent.style.transformOrigin="0 0"
+        parent.style.transform=`translateX(${raw.width}px) rotate(90deg)`
+      }else if(isRotated||root.dataset.fullscreenRotated){
+        isRotated=false
+        delete root.dataset.fullscreenRotated
+        delete screen.dataset.rotated
+        parent.style.width=""
+        parent.style.height=""
+        parent.style.right=""
+        parent.style.bottom=""
+        parent.style.transformOrigin=""
+        parent.style.transform=""
+      }
+    }
     const geometry=<T extends { readonly width: number; readonly height: number }>(b: T)=>{
       const live=runtime.current?.viewport
       if(live&&paintMode==="video")videoPage={width:live.width,height:live.height}
@@ -225,8 +271,13 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     const area=()=>({width:root.offsetWidth,height:root.offsetHeight})
     const bounds=()=>{
       if (!active || !painted) return null
-      const g=geometry(root.getBoundingClientRect())
-      return g ? fixedViewport ? {x:g.b.x,y:g.b.y,width:g.b.width,height:g.b.height} : {x:g.b.x+g.left,y:g.b.y+g.top,width:g.width,height:g.height} : null
+      const raw=root.getBoundingClientRect()
+      const box=logicalBox(raw)
+      const g=geometry(box)
+      if (!g) return null
+      if (fixedViewport) return {x:raw.x,y:raw.y,width:raw.width,height:raw.height}
+      if (box.rotated) return {x:raw.x,y:raw.y,width:raw.width,height:raw.height}
+      return {x:raw.x+g.left,y:raw.y+g.top,width:g.width,height:g.height}
     }
     // The window takes the area's size as soon as the area is known, before the first frame: a resize
     // after the page painted retires the band and page streams the person is about to click.
@@ -248,13 +299,18 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
       setMirrorFrameSize(resizer?.applied(wanted)??wanted)
     }
     const resize=(measured?: { readonly width: number; readonly height: number })=>{
-      if(!active||suspendedRef.current)return
-      const b=measured??area()
+      if(!active)return
+      if(suspendedRef.current){syncRotation({width:0,height:0},false);return}
+      const raw=measured??area()
+      const box=logicalBox(raw)
+      syncRotation(raw,box.rotated)
+      const b={width:box.width,height:box.height}
       requestSize(b)
       const g=geometry(b)
       if(!g){seedMirrorFrameSize(b);return}
       onViewport?.(g.reported,view)
-      setPlaced(previous=>{const next={left:g.left,top:g.top,scale:g.width/g.page.width};return previous&&Math.abs(previous.left-next.left)<.5&&Math.abs(previous.top-next.top)<.5&&Math.abs(previous.scale-next.scale)<.001?previous:next})
+      const rotMeta=box.rotated?{width:box.width,height:box.height,shiftX:raw.width}:undefined
+      setPlaced(previous=>{const next={left:g.left,top:g.top,scale:g.width/g.page.width,rotated:rotMeta};const sameRot=(!previous?.rotated&&!next.rotated)||(Boolean(previous?.rotated&&next.rotated&&Math.abs(previous.rotated.width-next.rotated.width)<.5&&Math.abs(previous.rotated.height-next.rotated.height)<.5&&Math.abs(previous.rotated.shiftX-next.rotated.shiftX)<.5));return previous&&sameRot&&Math.abs(previous.left-next.left)<.5&&Math.abs(previous.top-next.top)<.5&&Math.abs(previous.scale-next.scale)<.001?previous:next})
       if(supportsBrowserLiveResize(view.client.localDaemonProtocolVersion)){
         const size=paintMode==="mirror"
           ?(liveResize&&g.fill===1&&!resizeFailure?g.wanted:g.page)
@@ -274,7 +330,8 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
         thumbs.place({left:g.left,top:g.top,width:g.width,height:g.height})
       }
     }
-    reconcileSize.current=()=>{const b=area();if(active&&b.width>0&&b.height>0)resizer?.reconcile(browserPageWantedSize(b))}
+    reconcileSize.current=()=>{const raw=area();const b=logicalBox(raw);syncRotation(raw,b.rotated);if(active&&b.width>0&&b.height>0)resizer?.reconcile(browserPageWantedSize(b))}
+    relayoutRef.current=()=>resize()
     const releaseInput=bindBrowserCanvasInput(screen,value=>runtime.current?.input(value),view.client.localDaemonProtocolVersion,true)
     const releaseCanvasWheel=bindBrowserCanvasWheel(screen,value=>runtime.current?.input(value),()=>runtime.current?.viewport??null)
     const releaseGestures=bindPageGestures(screen,value=>runtime.current?.input(value),()=>runtime.current?.viewport??null,supportsBrowserChromePopups(view.client.localDaemonProtocolVersion),point=>{if(active)setContextMenu({clientX:point.clientX,clientY:point.clientY,editable:true,selectionText:"",canSelectAll:false})})
@@ -305,9 +362,10 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     if (initialMirrorSubscription !== undefined) delete view.initialMirrorSubscription
     // Seed the mirror layout size before startBrowserPage() creates the first iframe so
     // initial snapshots and hidden handover frames never lay out at the 1280x800 fallback.
-    seedMirrorFrameSize(area())
+    seedMirrorFrameSize(logicalBox(area()))
     setVideoMoving(false)
-    runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,shownPage:shownPageOfTab(view.tab.tab_id),displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,hideGraceMs:()=>suspendedRef.current?0:60_000,displayReady,retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onVideoMoving:moving=>{if(active)setVideoMoving(moving)},onContextMenu:request=>{if(active)setContextMenu(request)},inputAllowed:()=>(currentRef.current||!!fixedViewport),
+    fullscreenRef.current={active:false,orientation:"any"}
+    runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,shownPage:shownPageOfTab(view.tab.tab_id),displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,hideGraceMs:()=>suspendedRef.current?0:60_000,displayReady,retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onVideoMoving:moving=>{if(active)setVideoMoving(moving)},onContextMenu:request=>{if(active)setContextMenu(request)},onFullscreen:state=>{if(!active)return;fullscreenRef.current=state;onFullscreenRef.current?.(state,latest.current);resize()},inputAllowed:()=>(currentRef.current||!!fixedViewport),
       // Protocol 482 renderers own wheel/selection handling inside the sandbox.
       onMirror:mirror=>{if(!active)return;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=()=>{if(active)activity.current?.(latest.current)};releaseActivity=watchMirrorActivity(frame,noteActivity);zoom?.attach();mirror.renderer.activity=()=>{runtime.current?.pressed();zoom?.attach();unlockRemoteBrowserAudio();noteActivity()};frame.title="Browser page";lastPlacedViewport="";resize()},
       // A navigation is page activity: the cached view (os-view-cache-page) never copies a page mid-navigation.
@@ -331,7 +389,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     syncFollowRef.current=onFollowVisibility
     if(typeof document!=="undefined")document.addEventListener("visibilitychange",onFollowVisibility)
     startFollow()
-    return ()=>{active=false;suspendedOriginRef.current=null;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();zoom?.dispose();reconcileSize.current=null;deactivateSize.current=null;refreshWatch.current=null;syncFollowRef.current=null;watch.close();resizer?.close();if(typeof document!=="undefined")document.removeEventListener("visibilitychange",onFollowVisibility);stopFollow();releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
+    return ()=>{active=false;fullscreenRef.current={active:false,orientation:"any"};onFullscreenRef.current?.({active:false,orientation:"any"},latest.current);syncRotation({width:0,height:0},false);suspendedOriginRef.current=null;setContextMenu(null);unregisterHistoryPreview?.();clearResizeAck();thumbs.dispose();zoom?.dispose();reconcileSize.current=null;relayoutRef.current=null;deactivateSize.current=null;refreshWatch.current=null;syncFollowRef.current=null;watch.close();resizer?.close();if(typeof document!=="undefined")document.removeEventListener("visibilitychange",onFollowVisibility);stopFollow();releaseInput();releaseCanvasWheel();releaseGestures();releaseCursor();releaseActivity?.();observer.disconnect();unregister();unregisterNotes();element.remove();screen.remove();void(closePage?.()??runtime.current?.close());runtime.current=null}
   },[view.client,view.tab.tab_id,view.generation,view.attachmentRevision,view.deviceScaleFactor,fixedViewport?.width,fixedViewport?.height,displayReady,retention,resizeCache,followEpoch,registerHistoryPreview,onMode,onError,onInputLost,onPainted,onViewport,onNavigation])
   useLayoutEffect(()=>{
     if(suspended&&!suspendedOriginRef.current){
@@ -357,7 +415,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
   const wasInteractive=useRef(current&&!covered)
   // A selected cached page must own its keyboard before its first visible frame.
   useLayoutEffect(()=>{syncFollowRef.current?.();refreshWatch.current?.();if(suspended)runtime.current?.syncHideGrace?.();const interactive=current&&!covered&&!suspended;const activated=interactive&&!wasInteractive.current;wasInteractive.current=interactive;if(interactive)runtime.current?.restoreFocus(activated)},[current,covered,suspended,layoutSettled])
-  useEffect(()=>{refreshWatch.current?.();if(current&&!suspended&&layoutSettled)reconcileSize.current?.()},[current,suspended,layoutSettled])
+  useEffect(()=>{refreshWatch.current?.();relayoutRef.current?.();if(current&&!suspended&&layoutSettled)reconcileSize.current?.()},[current,suspended,layoutSettled,rotateLandscapeFullscreen])
   // BROWSER-UX-COLD-OPEN: a view that opens on a page it showed paints that page's last picture until the live page takes over.
   const picture=mode===null&&view.tab.document_id?lastBrowserPicture({tab_id:view.tab.tab_id,generation:view.generation,document_id:view.tab.document_id,url:view.tab.url}):null
   const mirrorDocs = contextMenu && current
@@ -372,7 +430,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     {mode===null?picture?<img className="kernel-browser-page-picture" alt="" draggable={false} src={picture} ref={element=>{if(element)excludeCaptureNode(element)}} />:<BrowserPagePlaceholder role="status">Loading page…</BrowserPagePlaceholder>:null}
     {/* The registered surface stays interactive on every tab, including agent-opened tabs. */}
     <div ref={inputs} className="kernel-browser-page-inputs" />
-    {pointer&&placed?<div className="kernel-browser-page-pointer"><AgentPointer pointer={pointer} left={placed.left+pointer.x*placed.scale} top={placed.top+pointer.y*placed.scale} /></div>:null}
+    {pointer&&placed?<div className="kernel-browser-page-pointer" style={placed.rotated?{width:`${placed.rotated.width}px`,height:`${placed.rotated.height}px`,right:"auto",bottom:"auto",transformOrigin:"0 0",transform:`translateX(${placed.rotated.shiftX}px) rotate(90deg)`}:undefined}><AgentPointer pointer={pointer} left={placed.left+pointer.x*placed.scale} top={placed.top+pointer.y*placed.scale} /></div>:null}
     {contextMenu&&current?<BrowserContextMenu request={contextMenu} readOnly={false} actions={contextMenuActions} dismissDocuments={mirrorDocs} onRestoreFocus={()=>{if(currentRef.current)runtime.current?.focusPage()}} onCut={()=>runtime.current?.deleteSelection()} onPaste={(text,targetNodeId)=>runtime.current?.pasteText(text,targetNodeId)} onSelectAll={target=>runtime.current?.selectAll(target)} onError={message=>onError(message,view)} onClose={()=>setContextMenu(null)} />:null}
   </div>
 })
