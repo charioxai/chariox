@@ -576,6 +576,7 @@ export class BrowserMirror2Renderer {
   private scrollAnsweredAt = -Infinity
   private kernelOwnsScroll = true
   private applied = new WeakMap<Node, [number, number]>() // kernel-applied positions (their scroll events are not viewer input)
+  private sentScroll = new WeakMap<Node, [number, number]>() // viewer-sent scroll_to positions (ignore DPR1 quantization echoes)
   private deferred = new Map<Node, [number, number]>() // latest kernel position per scroller that arrived while that scroller scrolled
   private deferredRoot: [number, number] | null = null
   private lastKernelRootScroll: [number, number] | null = null
@@ -1408,6 +1409,10 @@ export class BrowserMirror2Renderer {
               if (!echoFailed) this.rootScrollIncluded = Math.max(this.rootScrollIncluded, next.serial)
               else if (next.serial === this.rootScrollExpected) this.rootScrollExpected = 0 // it never arrives: the kernel's position counts
             }
+            if (echoFailed && next.action.kind === 'scroll_to') {
+              const target = next.action.node_id === null ? this.doc : this.dom.get(next.action.node_id)
+              if (target) this.sentScroll.delete(target)
+            }
             if (scrollDone && next.epoch.document_id === this.documentId && this.scrollCooldownSuppressed) {
               if (!this.scrollPendingForDoc()) { this.clearScrollOwnership(); this.flushDeferredScrolls() }
             } else if (scrollDone && next.epoch.document_id === this.documentId) {
@@ -2160,17 +2165,32 @@ export class BrowserMirror2Renderer {
     this.scrollCooldownSuppressed = false
     this.keepPlaceWhileScrolling()
   }
-  private applyElementScroll(element: Element, x: number, y: number): void {
+  // Host Chrome runs at DPR=1 and quantizes viewer-sent fractional scroll_to offsets (e.g. 47.5 -> 47).
+  // Preserve the viewer's fractional position on an axis when a non-reset kernel scroll echoes that
+  // quantized integer, while letting any >= 1px or non-echo kernel scroll take effect.
+  private resolveKernelScroll(target: Node, curX: number, curY: number, x: number, y: number, force = false): [number, number] {
+    if (force) { this.sentScroll.delete(target); return [x, y] }
+    const sent = this.sentScroll.get(target)
+    if (!sent) return [x, y]
+    const axis = (cur: number, s: number, k: number): number =>
+      !Number.isInteger(cur) && Math.abs(cur - s) < 0.01 && Number.isInteger(k) && Math.abs(k - cur) < 1 ? cur : k
+    const rx = axis(curX, sent[0], x), ry = axis(curY, sent[1], y)
+    if (Math.abs(x - sent[0]) >= 1 || Math.abs(y - sent[1]) >= 1) this.sentScroll.delete(target)
+    return [rx, ry]
+  }
+  private applyElementScroll(element: Element, x: number, y: number, force = false): void {
     const doc = (element as Node).nodeType === 9 ? element as unknown as Document : element === element.ownerDocument.documentElement ? element.ownerDocument : null
     if (doc) {
       const view = doc.defaultView
       if (view) {
-        scrollInstantly(view, x, y)
+        const [rx, ry] = this.resolveKernelScroll(doc, view.scrollX, view.scrollY, x, y, force)
+        if (force || view.scrollX !== rx || view.scrollY !== ry) scrollInstantly(view, rx, ry)
         this.applied.set(doc, [view.scrollX, view.scrollY])
       }
       return
     }
-    if (element.scrollLeft !== x || element.scrollTop !== y) scrollInstantly(element, x, y)
+    const [rx, ry] = this.resolveKernelScroll(element, element.scrollLeft, element.scrollTop, x, y, force)
+    if (element.scrollLeft !== rx || element.scrollTop !== ry) scrollInstantly(element, rx, ry)
     this.applied.set(element, [element.scrollLeft, element.scrollTop])
   }
   private applyDeferredScrolls(force: boolean): void {
@@ -2180,7 +2200,7 @@ export class BrowserMirror2Renderer {
       const target: Node = doc ?? element
       if (force || !this.targetScrolling(target)) {
         this.deferred.delete(element)
-        this.applyElementScroll(element, x, y)
+        this.applyElementScroll(element, x, y, force)
       }
     }
   }
@@ -2209,9 +2229,10 @@ export class BrowserMirror2Renderer {
     try {
       this.applyDeferredScrolls(false)
       if (this.deferredRoot && !this.targetScrolling(this.doc)) {
-        const [x, y] = this.deferredRoot
+        const [dx, dy] = this.deferredRoot
         this.deferredRoot = null
-        view.scrollTo({ left: x, top: y, behavior: 'instant' as ScrollBehavior })
+        const [x, y] = this.resolveKernelScroll(this.doc, view.scrollX, view.scrollY, dx, dy)
+        if (view.scrollX !== x || view.scrollY !== y) scrollInstantly(view, x, y)
         this.applied.set(this.doc, [view.scrollX, view.scrollY])
       }
       if (this.positionDue() && !this.targetScrolling(this.doc)) { this.positionAskedFor = this.rootScrollExpected; this.onPositionDue?.() }
@@ -2894,8 +2915,15 @@ export class BrowserMirror2Renderer {
   }
   private sendScrollPosition(target: Node): void {
     const doc = target.nodeType === 9 ? target as Document : null, id = this.ids.get(target)
-    if (doc) this.enqueue({ kind: 'scroll_to', node_id: doc === this.doc ? null : id ?? null, x: doc.defaultView?.scrollX ?? 0, y: doc.defaultView?.scrollY ?? 0 })
-    else if (id) this.enqueue({ kind: 'scroll_to', node_id: id, x: (target as Element).scrollLeft, y: (target as Element).scrollTop })
+    if (doc) {
+      const x = doc.defaultView?.scrollX ?? 0, y = doc.defaultView?.scrollY ?? 0
+      this.sentScroll.set(doc, [x, y])
+      this.enqueue({ kind: 'scroll_to', node_id: doc === this.doc ? null : id ?? null, x, y })
+    } else if (id) {
+      const el = target as Element, x = el.scrollLeft, y = el.scrollTop
+      this.sentScroll.set(el, [x, y])
+      this.enqueue({ kind: 'scroll_to', node_id: id, x, y })
+    }
   }
 
   // A wheel step the kernel's page takes (an opaque region) must add to the scroll the steps before it began: the viewer's
@@ -3742,7 +3770,7 @@ export class BrowserMirror2Renderer {
     }
     if (packet.reset) notePageFrame(this.frame, packet.document_id)
     if (packet.reset || packet.url) notePageSite(packet.document_id, packet.url)
-    if (packet.reset) { this.clearRangeSync(); this.slices.clear() }
+    if (packet.reset) { this.clearRangeSync(); this.slices.clear(); this.sentScroll = new WeakMap() }
     else if (packet.document_id === this.documentId) this.flushRangeSync()
     const complete: Mirror2Resource[] = []
     for (const slice of packet.resources) {
@@ -3885,7 +3913,9 @@ export class BrowserMirror2Renderer {
             // Keep the bounded speculative at-rest anchor across interleaved non-shifting packets
             // until Blink's deferred scroll reconciliation arrives or the timer reconciles back.
           } else if (force || rootScroll || held || !prevRoot || prevRoot[0] !== position[0] || prevRoot[1] !== position[1]) {
-            scrollInstantly(view, position[0]!, position[1]!); this.applied.set(this.doc, [view.scrollX, view.scrollY])
+            const [x, y] = this.resolveKernelScroll(this.doc, view.scrollX, view.scrollY, position[0]!, position[1]!, force)
+            if (force || view.scrollX !== x || view.scrollY !== y) scrollInstantly(view, x, y)
+            this.applied.set(this.doc, [view.scrollX, view.scrollY])
           }
         } else {
           this.clearAtRestAnchor()

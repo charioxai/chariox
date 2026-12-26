@@ -520,3 +520,53 @@ test('v7 review r2 P3: reset packet clears stale wantMaterialize after navigatio
     await mirror.close()
   }
 })
+
+test('DPR1 kernel scroll echo does not snap back a DPR2 viewer fractional scroll position', async () => {
+  const env = mockRendererEnv()
+  const internal = env.internal as unknown as {
+    dom: Map<string, Node>
+    ids: WeakMap<Node, string>
+    sendScrollPosition(target: Node): void
+    applyElementScroll(el: Element, x: number, y: number, force?: boolean): void
+    deferred: Map<Node, [number, number]>
+    applyDeferredScrolls(force: boolean): void
+  }
+  const scrollerObj = {
+    nodeType: 1,
+    localName: 'div',
+    ownerDocument: env.doc,
+    isConnected: true,
+    scrollLeft: 0,
+    scrollTop: 47.5,
+    scrollTo(opts: { left?: number; top?: number } | number, top?: number) {
+      if (typeof opts === 'number') { scrollerObj.scrollLeft = opts; scrollerObj.scrollTop = top ?? 0 }
+      else { scrollerObj.scrollLeft = opts.left ?? scrollerObj.scrollLeft; scrollerObj.scrollTop = opts.top ?? scrollerObj.scrollTop }
+    },
+  }
+  const scroller = scrollerObj as unknown as Element
+  internal.dom.set('n10', scroller)
+  internal.ids.set(scroller, 'n10')
+
+  // Viewer scrolled to 47.5 at DPR=2 and sent scroll_to(0, 47.5).
+  internal.sendScrollPosition(scroller)
+  await pause(10)
+  assert.deepEqual(env.sent.at(-1), { kind: 'scroll_to', node_id: 'n10', x: 0, y: 47.5 })
+
+  // DPR=1 kernel quantizes to 47 and echoes [0, 47] back after cooldown: viewer must stay at 47.5.
+  internal.deferred.set(scroller, [0, 47])
+  internal.applyDeferredScrolls(false)
+  assert.equal(scroller.scrollTop, 47.5, 'DPR1 integer echo must not snap DPR2 viewer back from 47.5 to 47')
+
+  // A real programmatic scroll >= 1px away (e.g. scrollTop = 0) still applies.
+  internal.deferred.set(scroller, [0, 0])
+  internal.applyDeferredScrolls(false)
+  assert.equal(scroller.scrollTop, 0, 'genuine kernel scroll >= 1px away must still apply')
+
+  // Reset (force=true) always applies the authoritative kernel position.
+  scroller.scrollTop = 47.5
+  internal.sendScrollPosition(scroller)
+  await pause(10)
+  internal.deferred.set(scroller, [0, 47])
+  internal.applyDeferredScrolls(true)
+  assert.equal(scroller.scrollTop, 47, 'reset packet (force=true) must apply authoritative scroll position')
+})
