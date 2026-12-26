@@ -236,19 +236,22 @@ type AdoptedSheetSlot = { raw: string; rendered: string; sheet: CSSStyleSheet }
 type Styled = { kind: 'css' | 'attr'; raw: string; node: Element; keys: string[]; fontStyle?: Mirror2FontStyle } | { kind: 'adopted'; raw: string[]; node: Document | ShadowRoot; keys: string[]; adopted?: AdoptedSheetSlot[] }
 // The kernel's still for a canvas proven clear (kernel-browser-mirror2.mjs CLEAR_STILL: a 1x1 transparent PNG).
 const CLEAR_STILL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGNgAAIAAAUAAXpeqz8AAAAASUVORK5CYII='
-const PENDING_IMAGE_START = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%22'
-const PENDING_IMAGE = `${PENDING_IMAGE_START}0%22 height=%220%22/%3E`
-const INTRINSIC_IMAGE_SIZE = /^(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)$/
-/** A well-formed `chariox-intrinsic` ("240x160", CSS px), or null. */
-function intrinsicSize(intrinsic?: string): [number, number] | null {
+const PENDING_IMAGE_START = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 '
+const PENDING_IMAGE = `${PENDING_IMAGE_START}width=%220%22 height=%220%22/%3E`
+const INTRINSIC_IMAGE_SIZE = /^(\d+(?:\.\d+)?)([x:])(\d+(?:\.\d+)?)$/
+/** A well-formed `chariox-intrinsic` ("240x160" definite CSS px, or "150:150" aspect-ratio-only), or null. */
+function intrinsicSize(intrinsic?: string): [number, number, boolean] | null {
   const match = intrinsic ? INTRINSIC_IMAGE_SIZE.exec(intrinsic) : null
   if (!match) return null
-  const width = Number(match[1]), height = Number(match[2])
-  return width >= 0.001 && height >= 0.001 && width <= 65536 && height <= 65536 ? [width, height] : null
+  const width = Number(match[1]), height = Number(match[3])
+  return width >= 0.001 && height >= 0.001 && width <= 65536 && height <= 65536 ? [width, height, match[2] === ':'] : null
 }
 function pendingImageUrl(intrinsic?: string): string {
   const size = intrinsicSize(intrinsic)
-  return size ? `${PENDING_IMAGE_START}${size[0]}%22 height=%22${size[1]}%22 viewBox=%220 0 ${size[0]} ${size[1]}%22/%3E` : PENDING_IMAGE
+  if (!size) return PENDING_IMAGE
+  return size[2]
+    ? `${PENDING_IMAGE_START}viewBox=%220 0 ${size[0]} ${size[1]}%22/%3E`
+    : `${PENDING_IMAGE_START}width=%22${size[0]}%22 height=%22${size[1]}%22 viewBox=%220 0 ${size[0]} ${size[1]}%22/%3E`
 }
 /** The shown picture lays out like the pending one, to the pixel its own size was rounded to (a low-quality preview is tiny). */
 function sameShape(image: HTMLImageElement, intrinsic?: string): boolean {

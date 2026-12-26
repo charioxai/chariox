@@ -7266,6 +7266,42 @@ test('MP-08/MP-10/MP-11: decoded images emit chariox-intrinsic, pending/broken o
   );
 });
 
+test('Row 2546: viewBox-only SVG images emit ratio-only chariox-intrinsic ("W:H") while sized SVGs and raster PNGs keep definite ("WxH")', () => {
+  const b64Wide = Buffer.from('<svg viewBox="0 0 600 300" xmlns="http://www.w3.org/2000/svg"><rect width="600" height="300"/></svg>').toString('base64');
+  const png150 = Buffer.from(encodePng(150, 150, Buffer.alloc(150 * 150 * 4, 255)), 'base64');
+  return mirrored(
+    `<style>.c{width:41px}</style>`
+    + `<div class="c"><img id="data_vb" src="data:image/svg+xml,%3csvg%20viewBox='0%200%20300%20300'%20xmlns='http://www.w3.org/2000/svg'%3e%3crect%20width='300'%20height='300'/%3e%3c/svg%3e"></div>`
+    + `<div class="c"><img id="data_b64_vb" src="data:image/svg+xml;base64,${b64Wide}"></div>`
+    + `<div class="c"><img id="data_style_pct" src="data:image/svg+xml,%3csvg%20style='width:100%25'%20viewBox='0%200%20300%20300'%20xmlns='http://www.w3.org/2000/svg'%3e%3crect%20width='300'%20height='300'/%3e%3c/svg%3e"></div>`
+    + `<div class="c"><img id="data_style_px" src="data:image/svg+xml,%3csvg%20style='width:150px;height:150px'%20viewBox='0%200%20300%20300'%20xmlns='http://www.w3.org/2000/svg'%3e%3crect%20width='300'%20height='300'/%3e%3c/svg%3e"></div>`
+    + `<div class="c"><img id="ext_vb" src="/vb.svg"></div>`
+    + `<div class="c"><img id="ext_pct" src="/pct.svg"></div>`
+    + `<div class="c"><img id="ext_sized" src="/sized.svg"></div>`
+    + `<div class="c"><img id="ext_png" src="/box.png"></div>`
+    + `<div class="c"><img id="ext_png_clamped" style="max-width:100%;height:auto" src="/box.png"></div>`,
+    async ({ next }) => {
+      const snap = await next();
+      const intrinsicById = Object.fromEntries(rows(snap.nodes).filter(r => r.tag === 'img' && r.attrs?.id).map(r => [r.attrs.id, r.attrs['chariox-intrinsic'] ?? null]));
+      assert.equal(intrinsicById.data_vb, '150:150', 'URI-encoded viewBox-only data SVG emits ratio-only intrinsic');
+      assert.equal(intrinsicById.data_b64_vb, '300:150', 'base64 viewBox-only data SVG emits ratio-only intrinsic');
+      assert.equal(intrinsicById.data_style_pct, '150:150', 'percentage inline style on data SVG emits ratio-only intrinsic');
+      assert.equal(intrinsicById.data_style_px, '150x150', 'definite pixel inline style on data SVG keeps definite intrinsic');
+      assert.equal(intrinsicById.ext_vb, '150:150', 'external viewBox-only SVG emits ratio-only intrinsic');
+      assert.equal(intrinsicById.ext_pct, '150:150', 'external percentage-sized SVG emits ratio-only intrinsic');
+      assert.equal(intrinsicById.ext_sized, '150x150', 'external SVG with definite width/height keeps definite intrinsic');
+      assert.equal(intrinsicById.ext_png, '150x150', 'raster 150x150 PNG keeps definite intrinsic');
+      assert.equal(intrinsicById.ext_png_clamped, '150x150', 'clamped raster 150x150 PNG keeps definite intrinsic');
+    },
+    {
+      '/vb.svg': { type: 'image/svg+xml', body: '<svg viewBox="0 0 300 300" xmlns="http://www.w3.org/2000/svg"><rect width="300" height="300"/></svg>' },
+      '/pct.svg': { type: 'image/svg+xml', body: '<svg width="100%" height="100%" viewBox="0 0 300 300" xmlns="http://www.w3.org/2000/svg"><rect width="300" height="300"/></svg>' },
+      '/sized.svg': { type: 'image/svg+xml', body: '<svg width="150" height="150" viewBox="0 0 150 150" xmlns="http://www.w3.org/2000/svg"><rect width="150" height="150"/></svg>' },
+      '/box.png': { type: 'image/png', binary: png150 },
+    },
+  );
+});
+
 test('MP-08/MP-10/MP-11: above-the-fold layout mutation while scrolled reconciles Blink anchored scroll promptly without forcing sync layout on the urgent echo', () => mirrored(
   `<style>*{margin:0}#ad{height:0;overflow:hidden}.p{height:100px}</style><div class="p">Top</div><div id="ad"></div>${Array.from({ length: 30 }, (_, i) => `<div id="p${i}" class="p">P${i}</div>`).join('')}`,
   async ({ next, evaluate }) => {
