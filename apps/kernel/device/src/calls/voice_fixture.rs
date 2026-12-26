@@ -4,6 +4,7 @@
 //! finished utterance is transcribed from a script, and the agent's voice is recorded.
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -64,6 +65,7 @@ pub struct ScriptedVoiceKit {
     held: Arc<Mutex<Option<Held>>>,
     pub voice_check: Mutex<Option<Arc<dyn CallerVoiceCheck>>>,
     next_open: Mutex<Option<OpenScript>>,
+    cascade_ready: AtomicBool,
 }
 
 impl Default for ScriptedVoiceKit {
@@ -79,6 +81,7 @@ impl Default for ScriptedVoiceKit {
             held: Arc::default(),
             voice_check: Mutex::new(None),
             next_open: Mutex::new(None),
+            cascade_ready: AtomicBool::new(true),
         }
     }
 }
@@ -207,9 +210,17 @@ impl ScriptedVoiceKit {
         });
         (entered_rx, release_tx)
     }
+    /// Controls whether the test kit reports the phone's local cascade voice as downloaded and ready.
+    pub fn set_cascade_ready(&self, ready: bool) {
+        self.cascade_ready.store(ready, Ordering::Release);
+    }
 }
 
 impl CallVoiceKit for ScriptedVoiceKit {
+    fn cascade_ready(&self) -> bool {
+        self.cascade_ready.load(Ordering::Acquire)
+    }
+
     fn open(&self, _handle: &BridgeHandle, _owner: &str) -> Result<CallVoiceParts, DaemonError> {
         if let Some(script) = self.next_open.lock().unwrap().take() {
             let _ = script.entered.send(());

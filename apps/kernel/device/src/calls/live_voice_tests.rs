@@ -1689,6 +1689,169 @@ fn row1364_fallback_notes_preserve_plain_connection_reasons_and_hide_internal_ja
     }
 }
 
+#[tokio::test]
+async fn row_2224_no_credit_live_voice_and_no_local_voice_refuses_before_accept_without_false_note()
+{
+    let live = LoopbackVoice::start(Service::OpenAi, Fault::NoCredit).await;
+    let phone = Phone::new(
+        "row2224-no-credit-no-local",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &live.url,
+        LiveVoiceSettings {
+            mode: LiveVoiceMode::Auto,
+            provider: Some("openai".into()),
+            voice: None,
+        },
+    )
+    .await;
+    phone.voice.set_cascade_ready(false);
+
+    // Before the call is accepted, start_engine tries OpenAI, sees no credit, sees local voice is
+    // not downloaded, and refuses with `call_no_voice_ready` WITHOUT accepting the call on the modem.
+    let err = phone
+        .agent_answers()
+        .await
+        .err()
+        .expect("must refuse before accepting when neither live nor local voice can speak");
+    match &err {
+        DaemonError::RelayTransport { code, message, .. } => {
+            assert_eq!(code, "call_no_voice_ready");
+            assert!(message.contains("no API credit"), "{message}");
+            assert!(message.contains("not downloaded"), "{message}");
+            assert!(
+                !message.contains("The phone's voice was used"),
+                "must never falsely claim the phone's voice was used: {message}"
+            );
+        }
+        other => panic!("expected call_no_voice_ready, got {other:?}"),
+    }
+
+    // The ringing call stayed RingingIn on the modem (never accepted and never dropped as VoiceStopped).
+    let open = phone.service.open_calls();
+    assert_eq!(open.len(), 1, "call must remain open and ringing: {open:?}");
+    assert_eq!(open[0].state, CallState::RingingIn);
+    assert_eq!(open[0].audit.voice_fallback, None);
+
+    // Actionable no-credit refusal is remembered for subsequent calls until cleared (e.g. key/setting change).
+    let next_check = phone
+        .service
+        .check_call_voice_ready(
+            "owner-1",
+            &LiveVoiceSettings {
+                mode: LiveVoiceMode::Auto,
+                provider: Some("openai".into()),
+                voice: None,
+            },
+        )
+        .await
+        .expect_err(
+            "subsequent call check must remember no-credit refusal while local voice is missing",
+        );
+    assert!(next_check.contains("no API credit"), "{next_check}");
+    assert!(
+        !next_check.contains("The phone's voice was used"),
+        "{next_check}"
+    );
+
+    phone.service.clear_live_voice_refusal();
+    phone
+        .service
+        .check_call_voice_ready(
+            "owner-1",
+            &LiveVoiceSettings {
+                mode: LiveVoiceMode::Auto,
+                provider: Some("openai".into()),
+                voice: None,
+            },
+        )
+        .await
+        .expect("clearing refusal after key/settings change lets live voice be tried again");
+
+    // With live voice off (Standard) and no local voice, check_call_voice_ready refuses immediately.
+    let off_err = phone
+        .service
+        .check_call_voice_ready(
+            "owner-1",
+            &LiveVoiceSettings {
+                mode: LiveVoiceMode::Off,
+                provider: None,
+                voice: None,
+            },
+        )
+        .await
+        .expect_err("Standard without local voice must be refused before ringing offer");
+    assert!(
+        off_err.contains("Download the phone's voice") && off_err.contains("Settings → Voice"),
+        "{off_err}"
+    );
+}
+
+#[test]
+fn row_2224_phone_voice_kit_cascade_ready_tracks_piper_binary_and_model_files() {
+    use super::agent_call::{CallVoiceKit as _, PhoneVoiceKit};
+
+    let dir = crate::test_temp_dir::TestTempDir::new("row2224-phone-voice-kit");
+    let dictation = crate::dictation::DictationService::new(dir.path().join("dictation"));
+    let bridge = Arc::new(super::bridge::LoopbackCallBridge::new());
+    let kit = PhoneVoiceKit::new(dir.path(), dictation, bridge, None);
+    assert!(
+        !kit.cascade_ready(),
+        "empty voice dir without Piper runtime and model must report cascade_ready() == false"
+    );
+
+    let voice_dir = dir.path().join("voice");
+    let voice = crate::voice::catalog::VoiceSpec::default_en();
+    let piper = voice_dir.join("runtime").join("piper").join("piper");
+    std::fs::create_dir_all(piper.parent().unwrap()).unwrap();
+    std::fs::write(&piper, b"stub-piper").unwrap();
+    assert!(
+        !kit.cascade_ready(),
+        "piper without voice model is still not ready"
+    );
+
+    let model = voice.model_path(&voice_dir);
+    let config = voice.config_path(&voice_dir);
+    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+    std::fs::write(&model, b"stub-onnx").unwrap();
+    std::fs::write(&config, b"{}").unwrap();
+    assert!(
+        kit.cascade_ready(),
+        "piper binary + model + config must report cascade_ready() == true"
+    );
+}
+
+#[test]
+fn row_2224_no_voice_notes_never_claim_phones_voice_was_used() {
+    let start = super::live_voice::no_voice_on_start_note(
+        "Your OpenAI account has no API credit. Add credit at platform.openai.com, or remove the key in Settings → Voice.",
+    );
+    assert!(
+        start.contains("no API credit") && start.contains("not downloaded"),
+        "{start}"
+    );
+    assert!(!start.contains("phone's voice was used"), "{start}");
+
+    let stopped = super::live_voice::live_voice_stopped_no_fallback_note(
+        "Live voice connection was interrupted.",
+    );
+    assert!(
+        stopped.contains("Live voice stopped") && stopped.contains("not downloaded"),
+        "{stopped}"
+    );
+    assert!(!stopped.contains("took over"), "{stopped}");
+
+    let vault = super::live_voice::no_cascade_voice_note(Some(
+        "Unlock this phone's Vault to use live voice on calls.",
+    ));
+    assert!(
+        vault.contains("Vault") && vault.contains("download the phone's voice"),
+        "{vault}"
+    );
+}
+
 #[test]
 fn live_voice_instructions_strips_agent_preamble_phone_numbers_and_forbids_spoken_summary() {
     let context = super::context::CallContext {

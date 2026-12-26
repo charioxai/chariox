@@ -704,13 +704,15 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   // A ringing call whose reason led to a settings page rings on as a banner above it.
   const [minimizedIncomingKey, setMinimizedIncomingKey] = useState<string | null>(null)
   const [revealedWhyKeys, setRevealedWhyKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const [triedAgentKeys, setTriedAgentKeys] = useState<ReadonlySet<string>>(() => new Set())
   const incomingKeys = entries.map(entry => entry.key).join("\n")
   const unavailableIncomingKeys = entries
     .filter(entry => entry.card.kind === "needs_you" && Boolean(entry.card.interaction.call?.agentUnavailable))
     .map(entry => entry.key)
     .join("\n")
   useEffect(() => {
-    if (minimizedIncomingKey && !incomingKeys.split("\n").includes(minimizedIncomingKey)) setMinimizedIncomingKey(null)
+    const activeIncoming = new Set(incomingKeys.split("\n").filter(Boolean))
+    if (minimizedIncomingKey && !activeIncoming.has(minimizedIncomingKey)) setMinimizedIncomingKey(null)
   }, [minimizedIncomingKey, incomingKeys])
   useEffect(() => {
     const stillUnavailable = new Set(unavailableIncomingKeys.split("\n").filter(Boolean))
@@ -935,6 +937,9 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                           setRevealedWhyKeys(current => current.has(activeFullIncoming.key) ? current : new Set(current).add(activeFullIncoming.key))
                           return
                         }
+                        if (choice.id === "agent_answers") {
+                          setTriedAgentKeys(current => current.has(activeFullIncoming.key) ? current : new Set([...current, activeFullIncoming.key].slice(-8)))
+                        }
                         onAnswer(activeFullIncoming, choice.id, true)
                       }}
                     >
@@ -959,7 +964,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                       : onAnswer(activeFullIncoming, "agent_answers", true)
                   }
                 />
-              ) : why && revealedWhyKeys.has(activeFullIncoming.key) ? (
+              ) : why && (revealedWhyKeys.has(activeFullIncoming.key) || triedAgentKeys.has(activeFullIncoming.key)) ? (
                 <CallAgentWhy
                   unavailable={locked ? { reason: why.reason } : why}
                   kind="ringing"
@@ -1056,6 +1061,9 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                         setRevealedWhyKeys(current => current.has(entry.key) ? current : new Set(current).add(entry.key))
                         return
                       }
+                      if (choice.id === "agent_answers") {
+                        setTriedAgentKeys(current => current.has(entry.key) ? current : new Set([...current, entry.key].slice(-8)))
+                      }
                       onAnswer(entry, choice.id, onThisDevice(entry.kernel))
                     },
                     onChooseFiles: () => {},
@@ -1072,7 +1080,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                         <small className="call-banner-status">{status}</small>
                       </span>
                     ),
-                    footer: (actionError || (why && revealedWhyKeys.has(entry.key)) || offersCallAgent(interaction)) ? (
+                    footer: (actionError || (why && (revealedWhyKeys.has(entry.key) || triedAgentKeys.has(entry.key))) || offersCallAgent(interaction)) ? (
                       <>
                         {actionError ? (
                           <p className="call-guidance-note" role="alert" data-call-action-error>
@@ -1095,7 +1103,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                                 : onAnswer(entry, "agent_answers", false)
                             }
                           />
-                        ) : why && revealedWhyKeys.has(entry.key) ? <CallAgentWhy unavailable={why} kind="ringing" kernelId={entry.kernel.id} /> : null}
+                        ) : why && (revealedWhyKeys.has(entry.key) || triedAgentKeys.has(entry.key)) ? <CallAgentWhy unavailable={why} kind="ringing" kernelId={entry.kernel.id} /> : null}
                       </>
                     ) : null,
                   },

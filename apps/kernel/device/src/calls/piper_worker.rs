@@ -41,6 +41,12 @@ struct RunningPiper {
     cores: SpeechCores,
 }
 
+/// Whether the local Piper binary and voice model files required by [`RunningPiper`] exist on disk.
+pub fn is_voice_ready(dir: &Path, voice: &VoiceSpec) -> bool {
+    let binary = dir.join("runtime").join("piper").join("piper");
+    binary.is_file() && voice.model_path(dir).is_file() && voice.config_path(dir).is_file()
+}
+
 impl RunningPiper {
     fn spawn(
         dir: &Path,
@@ -53,7 +59,7 @@ impl RunningPiper {
         let model_path = voice.model_path(dir);
         let config_path = voice.config_path(dir);
 
-        if !binary.is_file() || !model_path.is_file() || !config_path.is_file() {
+        if !is_voice_ready(dir, voice) {
             return Err(super::refuse(
                 "voice_model_missing",
                 "The local voice model is not downloaded. Download it, then try again.",

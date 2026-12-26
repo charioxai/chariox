@@ -667,6 +667,13 @@ impl KernelRuntimeState {
                 let answered = calls
                     .answer_by_agent(&call_id, binding.clone(), actor)
                     .await;
+                if let Err(DaemonError::RelayTransport { code, message, .. }) = &answered {
+                    if code == "call_no_voice_ready" {
+                        if let Some(updated) = calls.mark_call_no_voice(&call_id, message) {
+                            self.publish_calls(vec![updated]).await;
+                        }
+                    }
+                }
                 let (call, _) = self.or_read_calls_again(answered).await?;
                 match calls.open_call(&call.call_id) {
                     Some(open)
@@ -886,6 +893,10 @@ impl KernelRuntimeState {
                 .iter()
                 .all(|call| call.state == CallState::RingingIn);
             now.refusal = Some(no_internet(ringing));
+        } else if now.refusal.is_none() {
+            if let Some(voice_refusal) = self.call_voice_refusal(None).await {
+                now.refusal = Some(voice_refusal);
+            }
         }
         Some(crate::local::CallAgentStatus {
             provider: choice.provider,
@@ -908,6 +919,30 @@ impl KernelRuntimeState {
         })
     }
 
+    /// Whether at least one voice (local phone voice or live voice) can speak for an agent call (row 2224).
+    async fn call_voice_refusal(&self, call_id: Option<&str>) -> Option<Refusal> {
+        if self.owned.calls.local_voice_ready() {
+            return None;
+        }
+        if let Some(reason) = call_id.and_then(|id| self.owned.calls.call_no_voice_reason(id)) {
+            return Some(Refusal {
+                reason: reason.into(),
+                remedy: Some(CallAgentRemedy::CallAgent),
+            });
+        }
+        let owner = self.owned.config_projection.local_owner_user_id();
+        let live_voice = self.owned.voice.live_voice(&owner);
+        self.owned
+            .calls
+            .check_call_voice_ready(&owner, &live_voice)
+            .await
+            .err()
+            .map(|reason| Refusal {
+                reason: reason.into(),
+                remedy: Some(CallAgentRemedy::CallAgent),
+            })
+    }
+
     /// Whether the call agent can answer the ringing call. An agent that only finishes its turn for the call before
     /// can: the ringing call waits for it.
     async fn ringing_call_offer(&self, call_id: &str) -> CallAgentOffer {
@@ -920,10 +955,16 @@ impl KernelRuntimeState {
         if !settings_help && self.owned.device.mobile_data_cut().await {
             return CallAgentOffer::Cannot(no_internet(true).into());
         }
-        match refusal {
-            Some(refusal) => CallAgentOffer::Cannot(refusal.into()),
-            None if waits => CallAgentOffer::Waits,
-            None => CallAgentOffer::Can,
+        if let Some(refusal) = refusal {
+            return CallAgentOffer::Cannot(refusal.into());
+        }
+        if let Some(voice_refusal) = self.call_voice_refusal(Some(call_id)).await {
+            return CallAgentOffer::Cannot(voice_refusal.into());
+        }
+        if waits {
+            CallAgentOffer::Waits
+        } else {
+            CallAgentOffer::Can
         }
     }
 
@@ -2219,6 +2260,16 @@ impl KernelRuntimeState {
                 if code == crate::calls::MICROPHONE_STAYED_ON =>
             {
                 unavailable(registered_words(CALL_CARD_TYPE, MICROPHONE_ON_WORDS))
+            }
+            Err(DaemonError::RelayTransport { code, message, .. })
+                if code == "call_no_voice_ready" =>
+            {
+                self.owned
+                    .calls
+                    .mark_call_no_voice(call_id, &message)
+                    .ok_or_else(|| {
+                        call_error("call_not_ringing", "This call is no longer ringing.")
+                    })
             }
             Err(error) => Err(error),
         }

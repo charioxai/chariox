@@ -1580,6 +1580,46 @@ pub fn fallback_mid_call_note(reason: &str) -> String {
     }
 }
 
+/// Person-facing reason when live voice could not start AND the phone's own voice is not downloaded
+/// (row 2224: never claims the phone's voice was used).
+pub fn no_voice_on_start_note(reason: &str) -> String {
+    if is_person_facing_reason(reason) {
+        format!(
+            "Live voice was unavailable: {} The phone's own voice is not downloaded.",
+            ensure_sentence_punct(reason)
+        )
+    } else {
+        "Live voice was unavailable, and the phone's own voice is not downloaded. Set up a voice in Settings → Voice."
+            .to_owned()
+    }
+}
+
+/// Person-facing note when live voice stopped mid-call AND the phone's own voice is not downloaded
+/// (row 2224: never claims the phone's voice took over).
+pub fn live_voice_stopped_no_fallback_note(reason: &str) -> String {
+    if is_person_facing_reason(reason) {
+        format!(
+            "Live voice stopped: {} The phone's own voice is not downloaded, so the call ended.",
+            ensure_sentence_punct(reason)
+        )
+    } else {
+        "Live voice stopped, and the phone's own voice is not downloaded, so the call ended."
+            .to_owned()
+    }
+}
+
+/// Person-facing reason when live voice is not active (off, missing key, or locked Vault) AND the
+/// phone's own voice is not downloaded (row 2224).
+pub fn no_cascade_voice_note(live_plan_reason: Option<&str>) -> String {
+    if live_plan_reason.is_some_and(|reason| reason.contains("Vault")) {
+        "Unlock this phone's Vault for live voice, or download the phone's voice in Settings → Voice."
+            .to_owned()
+    } else {
+        "No call voice is ready. Download the phone's voice or set up a live voice in Settings → Voice."
+            .to_owned()
+    }
+}
+
 /// The service's own reason as an error, so it reads the same as a failed send's.
 fn closed(reason: String) -> DaemonError {
     crate::voice_capabilities::duplex::duplex_error("voice_duplex_closed", &reason, false)

@@ -176,6 +176,16 @@ pub struct CallAgentUsageLimit {
     pub reset_at_ms: Option<u64>,
 }
 
+/// Actionable live-voice account/key refusal observed when trying to start a call's live voice
+/// (row 2224: e.g. no API credit, refused key). Cleared on a successful live-voice connection,
+/// when live-voice settings change, or when a Vault secret is updated/deleted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveVoiceRefusal {
+    pub owner_id: String,
+    pub provider_id: String,
+    pub reason: String,
+}
+
 struct CallServiceState {
     policy: CallPolicy,
     policy_warning: Option<&'static str>,
@@ -187,6 +197,8 @@ struct CallServiceState {
     start_block: Option<CallAgentStartBlock>,
     /// Account limit hit on a call turn; clears at reset, on capacity recovery, or account switch.
     call_agent_usage_limit: Option<CallAgentUsageLimit>,
+    /// Live-voice account/key refusal remembered while no local voice is downloaded (row 2224).
+    live_voice_refusal: Option<LiveVoiceRefusal>,
     /// Calls with kernel call audio, by modem and modem call id.
     active_calls: BTreeMap<(String, String), ActiveCall>,
     /// The voice-capable modem the kernel watches.
@@ -613,6 +625,7 @@ impl CallService {
                 discovered_run: None,
                 start_block: None,
                 call_agent_usage_limit: None,
+                live_voice_refusal: None,
                 active_calls: BTreeMap::new(),
                 modem: None,
                 calls: BTreeMap::new(),
@@ -1392,6 +1405,77 @@ impl CallService {
             });
         }
         Ok(live_voice.pick(&keys.provider_ids))
+    }
+
+    /// Whether the phone's own cascade voice (local Piper runtime + model) can speak on a call now.
+    pub fn local_voice_ready(&self) -> bool {
+        self.voice_kit.cascade_ready()
+    }
+
+    /// Returns the remembered actionable live-voice refusal for `(owner_id, provider_id)`, if any.
+    pub fn live_voice_refusal(&self, owner_id: &str, provider_id: &str) -> Option<String> {
+        self.lock()
+            .live_voice_refusal
+            .as_ref()
+            .filter(|refusal| {
+                refusal.owner_id == owner_id
+                    && refusal.provider_id.eq_ignore_ascii_case(provider_id)
+            })
+            .map(|refusal| refusal.reason.clone())
+    }
+
+    /// Remembers an actionable live-voice account/key refusal (row 2224).
+    pub fn record_live_voice_refusal(&self, owner_id: &str, provider_id: &str, reason: String) {
+        self.lock().live_voice_refusal = Some(LiveVoiceRefusal {
+            owner_id: owner_id.to_owned(),
+            provider_id: provider_id.to_owned(),
+            reason,
+        });
+        self.changes.record_change();
+    }
+
+    /// Clears any remembered live-voice refusal (after a successful live-voice start, settings
+    /// change, or Vault key update) and any per-call no-voice markers.
+    pub fn clear_live_voice_refusal(&self) {
+        let mut state = self.lock();
+        let had_refusal = state.live_voice_refusal.take().is_some();
+        let mut cleared_call = false;
+        for tracked in state.calls.values_mut() {
+            if tracked.no_voice_reason.take().is_some() {
+                cleared_call = true;
+            }
+        }
+        drop(state);
+        if had_refusal || cleared_call {
+            self.changes.record_change();
+        }
+    }
+
+    /// Checks whether at least one voice can speak for an agent call (row 2224):
+    /// - if the phone's own local voice is ready, cascade can always speak (`Ok(())`);
+    /// - otherwise a live voice must be planned (`LiveVoicePick::Live`) and not already refused for
+    ///   an actionable account/key reason (e.g. no API credit).
+    pub async fn check_call_voice_ready(
+        &self,
+        owner_id: &str,
+        live_voice: &crate::voice_capabilities::LiveVoiceSettings,
+    ) -> Result<(), String> {
+        use crate::voice_capabilities::LiveVoicePick;
+        if self.local_voice_ready() {
+            return Ok(());
+        }
+        match self.plan_call_voice(owner_id, live_voice).await {
+            Ok(LiveVoicePick::Live { provider_id, .. }) => {
+                if let Some(reason) = self.live_voice_refusal(owner_id, &provider_id) {
+                    return Err(live_voice::no_voice_on_start_note(&reason));
+                }
+                Ok(())
+            }
+            Ok(LiveVoicePick::StepByStep { reason }) => {
+                Err(live_voice::no_cascade_voice_note(reason.as_deref()))
+            }
+            Err(_) => Err(live_voice::no_cascade_voice_note(None)),
+        }
     }
 
     /// Hangs up any active calls whose duration reached `policy.max_call_duration_secs`.
