@@ -1054,10 +1054,10 @@ impl CallService {
             .as_ref()
             .map(|modem| modem.id.clone())
             .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
-        let call = self.dial(&modem_id, &number).await?;
+        let (call, dialled_number) = self.dial(&modem_id, &number).await?;
         let now_ms = crate::session::unix_epoch_ms();
         let (mut snapshot, adopted_existing) =
-            self.reserve_outgoing_tracked(&modem_id, &call, &number, now_ms, true, |s| {
+            self.reserve_outgoing_tracked(&modem_id, &call, &dialled_number, now_ms, true, |s| {
                 s.audit.handler_chosen_by = Some(actor);
                 bind(s, &binding);
                 if let LiveVoicePick::StepByStep {

@@ -6704,3 +6704,79 @@ fn row_2214_incoming_call_from_blocked_number_is_still_declined() {
     assert!(rig.open_calls().is_empty());
     assert!(rig.card("incoming_call").is_none());
 }
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[test]
+fn row_2464_agent_call_place_qualifies_local_contact_number_abroad_without_confirmation_card() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-2464-roaming-country");
+    let create = |name: &str, number: &str| {
+        rig.harness
+            .dispatch(LocalDaemonRequest::PersonContacts(
+                crate::local::PersonContactsRequest {
+                    command: crate::local::PersonContactsCommand::Create {
+                        contact: crate::local::ContactDetails {
+                            name: name.into(),
+                            phones: vec![crate::local::ContactPhone {
+                                number: number.into(),
+                                label: Some(crate::local::ContactPhoneLabel::Mobile),
+                            }],
+                            ..Default::default()
+                        },
+                    },
+                },
+            ))
+            .expect("create contact");
+    };
+    let place = |who: &str| {
+        rig.finish(rig.tool(
+            "chariox.call.place",
+            serde_json::json!({"number": who, "goal": "Confirm dinner."}),
+        ))
+    };
+    let end = || {
+        let call = rig.open_calls().remove(0);
+        rig.call(CallCommand::Hangup {
+            call_id: call.call_id,
+        });
+        rig.until("the call is over", || rig.open_calls().is_empty());
+    };
+
+    create("Aino Niemi", "040 555 0101");
+    create("Mateo Ruiz", "600 555 019");
+
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+
+    // Finnish SIM roaming on a German network: agent dials +358405550101 immediately with no card.
+    modem.simulate_network_context(vec![], Some("24405"), Some("26201"), Some("roaming"));
+    let dialled = place("Aino Niemi").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+358405550101");
+    let cards = rig.harness.runtime_state().list_person_inbox_cards();
+    assert!(
+        !cards
+            .iter()
+            .any(|card| matches!(card.body, PersonInboxCardBody::NeedsYou { .. })),
+        "roaming qualification must not raise a confirmation card: {cards:?}"
+    );
+    end();
+
+    // Spanish own-number roaming in UK without SIM MCC: dials +34600555019, never +44.
+    modem.simulate_network_context(
+        vec!["+34600555010".into()],
+        None,
+        Some("23410"),
+        Some("roaming"),
+    );
+    let dialled = place("Mateo Ruiz").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+34600555019");
+    end();
+
+    // Unknown home country while roaming in Germany: dials as saved (600555019), never +49.
+    modem.simulate_network_context(vec![], None, Some("26201"), Some("roaming"));
+    let dialled = place("Mateo Ruiz").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "600555019");
+    end();
+}
