@@ -188,7 +188,7 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     CREATE TABLE IF NOT EXISTS agent_working_questions(task_id TEXT PRIMARY KEY,reason TEXT NOT NULL,reply TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_question_blocks(task_id TEXT PRIMARY KEY,blocked_revision INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_lifecycle_quarantine(kind TEXT NOT NULL,id TEXT NOT NULL,payload TEXT NOT NULL,at_ms INTEGER NOT NULL,PRIMARY KEY(kind,id));
-    CREATE TABLE IF NOT EXISTS agent_source_occurrences(sequence INTEGER PRIMARY KEY AUTOINCREMENT,room_id TEXT NOT NULL,source_id TEXT NOT NULL,occurrence_id TEXT NOT NULL,success INTEGER NOT NULL,public_answer TEXT,UNIQUE(room_id,source_id,occurrence_id));
+    CREATE TABLE IF NOT EXISTS agent_source_occurrences(sequence INTEGER PRIMARY KEY AUTOINCREMENT,room_id TEXT NOT NULL,source_id TEXT NOT NULL,occurrence_id TEXT NOT NULL,success INTEGER NOT NULL,public_answer TEXT,peer_only INTEGER NOT NULL DEFAULT 0,UNIQUE(room_id,source_id,occurrence_id));
     CREATE TABLE IF NOT EXISTS agent_inbox(sequence INTEGER PRIMARY KEY AUTOINCREMENT,room_id TEXT NOT NULL,agent_id TEXT NOT NULL,source_id TEXT NOT NULL,occurrence_id TEXT NOT NULL,payload TEXT NOT NULL,UNIQUE(room_id,agent_id,source_id,occurrence_id));
     CREATE TABLE IF NOT EXISTS agent_inbox_refusals(sequence INTEGER PRIMARY KEY,first_refused_at_ms INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS agent_inbox_start_failures(sequence INTEGER PRIMARY KEY,attempts INTEGER NOT NULL,last_error TEXT NOT NULL,retry_at_ms INTEGER NOT NULL);
@@ -224,6 +224,12 @@ pub fn initialize(db: &mut Connection) -> Result<(), DaemonError> {
     if !columns.iter().any(|c| c == "public_answer") {
         db.execute_batch("ALTER TABLE agent_source_occurrences ADD COLUMN public_answer TEXT")
             .map_err(sql)?;
+    }
+    if !columns.iter().any(|c| c == "peer_only") {
+        db.execute_batch(
+            "ALTER TABLE agent_source_occurrences ADD COLUMN peer_only INTEGER NOT NULL DEFAULT 0",
+        )
+        .map_err(sql)?;
     }
     let columns: Vec<String> = db
         .prepare("PRAGMA table_info(agent_delegation_messages)")

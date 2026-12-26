@@ -2036,6 +2036,12 @@ impl KernelRuntimeState {
                     }
                 }
             }
+        } else if turn_ended {
+            // A correction only ends the turn when its dispatch failed.
+            let success = !correction
+                && task.state != ExecutionState::Cancelled
+                && failure.is_none_or(|outcome| !outcome.is_error());
+            self.report_peer_turn_end(&task, success, public_answer)?;
         }
         // A turn that leaves armed work is waiting. Ending that wait later must not resurrect
         // its output as a completion; a subsequent turn will record its own unread output.
