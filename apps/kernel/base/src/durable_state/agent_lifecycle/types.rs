@@ -1141,6 +1141,17 @@ pub enum Operation {
         success: bool,
         now: u64,
     },
+    /// A followed agent's turn ended while it still holds other unfinished tasks,
+    /// left background work running, or parked in a wait/block. Reports only to
+    /// live peer followers without settling non-peer delegate obligations.
+    PeerTurnEnded {
+        public_answer: Option<serde_json::Value>,
+        room: String,
+        agent: String,
+        occurrence: String,
+        success: bool,
+        now: u64,
+    },
     Sweep {
         now: u64,
         busy_recipients: Vec<(String, String)>,
