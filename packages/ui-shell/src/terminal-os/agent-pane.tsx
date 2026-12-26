@@ -440,8 +440,8 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
         {agent.startedBy ? <span>Started by {agent.startedBy}</span> : null}
         {finding ? <PaneFind scroll={scroll} request={finding} initialQuery={findQuery.text} querySeq={findQuery.seq} stepRequest={findStep} close={closeFind} /> : null}
         {subAgent
-          ? <SubAgentConfig deskActive={deskActive} name={agent.name} settings={subAgent.settings} idle={agent.status === "idle"} status={<AgentDot status={agent.status} />} />
-          : <AgentConfig ready={ready} deskActive={deskActive} navigator={navigator} target={{ kernelId, sessionId: roomId, agentId: agent.id }} agent={agent} session={session} idle={!(requestFailed && agent.status !== "unreachable") && agent.status === "idle"} status={<AgentDot status={requestFailed && agent.status !== "unreachable" ? "error" : agent.status} />} />}
+          ? <SubAgentConfig deskActive={deskActive} name={agent.name} settings={subAgent.settings} idle={agent.status === "idle"} status={<AgentDot status={agent.status} label />} />
+          : <AgentConfig ready={ready} deskActive={deskActive} navigator={navigator} target={{ kernelId, sessionId: roomId, agentId: agent.id }} agent={agent} session={session} idle={!(requestFailed && agent.status !== "unreachable") && agent.status === "idle"} status={<AgentDot status={requestFailed && agent.status !== "unreachable" ? "error" : agent.status} label />} />}
         <span className="pane-actions">
           {floating ? floating.actions : subAgent ? null : <>
           <ActionControl action="agent.carry"><button type="button" className={`pane-action carry-agent-action${carry?.carried?.target.agentId === agent.id && carry.carried.target.sessionId === roomId && carry.carried.target.kernelId === kernelId ? " active" : ""}`} data-pane-action="carry" data-tooltip-shortcut="carryAgent" data-tooltip="Carry agent with you" aria-label={`Carry ${agent.name} with you`} onClick={() => carry?.start({ kernelId, sessionId: roomId, agentId: agent.id }, windowTab(), session, interactionBrowser, canControlGoal)}><Icon name="carry" /></button></ActionControl>
