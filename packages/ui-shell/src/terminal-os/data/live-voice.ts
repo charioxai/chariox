@@ -19,11 +19,19 @@ export interface LiveVoiceStatus {
   readonly service: string
 }
 
+export type LiveVoiceScope = "call" | "talk"
+
 type Asks = Pick<Navigator, "requestKernel">
-type VoiceReply = { readonly Voice?: { readonly result?: { readonly status?: { readonly live_voice?: unknown }; readonly providers?: unknown } } }
+type VoiceReply = { readonly Voice?: { readonly result?: { readonly status?: { readonly live_voice?: unknown; readonly talk_live_voice?: unknown }; readonly providers?: unknown } } }
 
 const ask = async (navigator: Asks, kernelId: KernelId, command: Record<string, unknown>) =>
   (await navigator.requestKernel(kernelId, { Voice: { command } }) as VoiceReply).Voice?.result
+
+const statusFieldOf = (scope: LiveVoiceScope): "live_voice" | "talk_live_voice" =>
+  scope === "talk" ? "talk_live_voice" : "live_voice"
+
+const saveOpOf = (scope: LiveVoiceScope): "set_live_voice" | "set_talk_live_voice" =>
+  scope === "talk" ? "set_talk_live_voice" : "set_live_voice"
 
 function choiceOf(value: unknown): LiveVoiceChoice | null {
   const choice = value as Partial<Record<keyof LiveVoiceChoice, unknown>> | null | undefined
@@ -43,12 +51,12 @@ function liveServicesOf(providers: unknown): readonly { readonly id: string; rea
       : [])
 }
 
-export async function readLiveVoice(navigator: Asks, kernelId: KernelId): Promise<LiveVoiceStatus> {
+export async function readLiveVoice(navigator: Asks, kernelId: KernelId, scope: LiveVoiceScope = "call"): Promise<LiveVoiceStatus> {
   const [status, capabilities] = await Promise.all([
     ask(navigator, kernelId, { op: "status" }),
     ask(navigator, kernelId, { op: "capabilities" }),
   ])
-  const choice = choiceOf(status?.status?.live_voice), services = liveServicesOf(capabilities?.providers)
+  const choice = choiceOf(status?.status?.[statusFieldOf(scope)]), services = liveServicesOf(capabilities?.providers)
   // As the machine picks: the chosen service, or with none chosen the first one whose key is saved.
   const service = choice?.provider ? services.find(entry => entry.id === choice.provider) : services.find(entry => entry.keyed) ?? services[0]
   const name = service?.name ?? "live voice"
@@ -59,8 +67,8 @@ export async function readLiveVoice(navigator: Asks, kernelId: KernelId): Promis
 }
 
 /** Sends the choice; answers what the machine keeps now. */
-export async function saveLiveVoice(navigator: Asks, kernelId: KernelId, { mode, provider, voice }: LiveVoiceChoice): Promise<LiveVoiceChoice> {
-  const kept = choiceOf((await ask(navigator, kernelId, { op: "set_live_voice", live_voice: { mode, provider, voice } }))?.status?.live_voice)
+export async function saveLiveVoice(navigator: Asks, kernelId: KernelId, { mode, provider, voice }: LiveVoiceChoice, scope: LiveVoiceScope = "call"): Promise<LiveVoiceChoice> {
+  const kept = choiceOf((await ask(navigator, kernelId, { op: saveOpOf(scope), live_voice: { mode, provider, voice } }))?.status?.[statusFieldOf(scope)])
   if (!kept) throw new Error("The machine did not confirm the voice.")
   return kept
 }

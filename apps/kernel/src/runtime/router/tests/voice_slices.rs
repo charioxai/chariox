@@ -961,3 +961,204 @@ esac
         other => panic!("expected SlicesListed, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn row_2215_and_2518_owner_agent_changes_call_and_talk_live_voice_without_card_while_foreign_callers_stay_refused(
+) {
+    use crate::voice_capabilities::{LiveVoiceMode, LiveVoiceSettings};
+
+    crate::test_support::isolated_env_test!();
+    let f = fixture("live-voice-parity");
+    let voice_status = || {
+        LocalDaemonRequest::Voice(VoiceRequest {
+            command: VoiceCommand::Status,
+        })
+    };
+    let read_pair = |response: LocalDaemonResponse| match response {
+        LocalDaemonResponse::Voice {
+            result: VoiceResult::Status { status },
+        } => (status.live_voice, status.talk_live_voice),
+        other => panic!("unexpected voice response: {other:?}"),
+    };
+
+    // Owner's agent sets Calls live voice to Standard (off) directly via `voice` command (no card, no question).
+    let call_off = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_live_voice", "mode": "off" }),
+        )
+        .await
+        .expect("owner agent may set call live voice");
+    assert!(call_off.ok, "{:?}", call_off.payload);
+
+    // Owner's agent sets Talk live voice to Live (auto, gemini/aoede) independently.
+    let talk_live = f
+        .run(
+            "voice",
+            serde_json::json!({
+                "action": "set_talk_live_voice",
+                "mode": "auto",
+                "provider": "gemini",
+                "voice": "aoede"
+            }),
+        )
+        .await
+        .expect("owner agent may set Talk live voice");
+    assert!(talk_live.ok, "{:?}", talk_live.payload);
+
+    let (call_choice, talk_choice) = read_pair(f.person_request(voice_status()).await.unwrap());
+    assert_eq!(call_choice.mode, LiveVoiceMode::Off);
+    assert_eq!(talk_choice.mode, LiveVoiceMode::Auto);
+    assert_eq!(talk_choice.provider.as_deref(), Some("gemini"));
+    assert_eq!(talk_choice.voice.as_deref(), Some("aoede"));
+
+    // Switching Talk to Standard and back to Live without naming provider/voice keeps the stored provider and voice.
+    let talk_off = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_talk_live_voice", "mode": "off" }),
+        )
+        .await
+        .unwrap();
+    assert!(talk_off.ok, "{:?}", talk_off.payload);
+    let (_, talk_choice) = read_pair(f.person_request(voice_status()).await.unwrap());
+    assert_eq!(talk_choice.mode, LiveVoiceMode::Off);
+    assert_eq!(talk_choice.provider.as_deref(), Some("gemini"));
+    assert_eq!(talk_choice.voice.as_deref(), Some("aoede"));
+
+    let talk_back_live = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_talk_live_voice", "mode": "auto" }),
+        )
+        .await
+        .unwrap();
+    assert!(talk_back_live.ok, "{:?}", talk_back_live.payload);
+    let (_, talk_choice) = read_pair(f.person_request(voice_status()).await.unwrap());
+    assert_eq!(talk_choice.mode, LiveVoiceMode::Auto);
+    assert_eq!(talk_choice.provider.as_deref(), Some("gemini"));
+    assert_eq!(talk_choice.voice.as_deref(), Some("aoede"));
+
+    // Changing provider without naming a voice drops the old provider's voice id.
+    let talk_openai = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_talk_live_voice", "mode": "auto", "provider": "openai" }),
+        )
+        .await
+        .unwrap();
+    assert!(talk_openai.ok, "{:?}", talk_openai.payload);
+    let (_, talk_choice) = read_pair(f.person_request(voice_status()).await.unwrap());
+    assert_eq!(talk_choice.provider.as_deref(), Some("openai"));
+    assert_eq!(talk_choice.voice, None);
+
+    // Explicit `null` clears voice or provider when asked.
+    let talk_marin = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_talk_live_voice", "mode": "auto", "voice": "marin" }),
+        )
+        .await
+        .unwrap();
+    assert!(talk_marin.ok, "{:?}", talk_marin.payload);
+    let (_, talk_choice) = read_pair(f.person_request(voice_status()).await.unwrap());
+    assert_eq!(talk_choice.provider.as_deref(), Some("openai"));
+    assert_eq!(talk_choice.voice.as_deref(), Some("marin"));
+
+    let talk_clear_voice = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_talk_live_voice", "mode": "auto", "voice": null }),
+        )
+        .await
+        .unwrap();
+    assert!(talk_clear_voice.ok, "{:?}", talk_clear_voice.payload);
+    let (_, talk_choice) = read_pair(f.person_request(voice_status()).await.unwrap());
+    assert_eq!(talk_choice.provider.as_deref(), Some("openai"));
+    assert_eq!(talk_choice.voice, None);
+
+    let talk_clear_provider = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_talk_live_voice", "mode": "off", "provider": null }),
+        )
+        .await
+        .unwrap();
+    assert!(talk_clear_provider.ok, "{:?}", talk_clear_provider.payload);
+
+    // Calls live voice preserves chosen provider/voice across mode flips too, independently of Talk.
+    let call_live = f
+        .run(
+            "voice",
+            serde_json::json!({
+                "action": "set_live_voice",
+                "mode": "auto",
+                "provider": "openai",
+                "voice": "marin"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(call_live.ok, "{:?}", call_live.payload);
+    let call_off_keep = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_live_voice", "mode": "off" }),
+        )
+        .await
+        .unwrap();
+    assert!(call_off_keep.ok, "{:?}", call_off_keep.payload);
+    let call_live_again = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_live_voice", "mode": "auto" }),
+        )
+        .await
+        .unwrap();
+    assert!(call_live_again.ok, "{:?}", call_live_again.payload);
+
+    let (call_choice, talk_choice) = read_pair(f.person_request(voice_status()).await.unwrap());
+    assert_eq!(call_choice.mode, LiveVoiceMode::Auto);
+    assert_eq!(call_choice.provider.as_deref(), Some("openai"));
+    assert_eq!(call_choice.voice.as_deref(), Some("marin"));
+    assert_eq!(talk_choice.mode, LiveVoiceMode::Off);
+    assert_eq!(talk_choice.provider, None);
+    assert_eq!(talk_choice.voice, None);
+
+    // Non-owner / foreign callers remain refused for both SetLiveVoice and SetTalkLiveVoice.
+    for user_id in [Some("another-account"), None] {
+        for command in [
+            VoiceCommand::SetLiveVoice {
+                live_voice: LiveVoiceSettings {
+                    mode: LiveVoiceMode::Off,
+                    provider: None,
+                    voice: None,
+                },
+            },
+            VoiceCommand::SetTalkLiveVoice {
+                live_voice: LiveVoiceSettings {
+                    mode: LiveVoiceMode::Auto,
+                    provider: Some("openai".into()),
+                    voice: None,
+                },
+            },
+        ] {
+            let request = LocalDaemonRequest::Voice(VoiceRequest { command });
+            let mut cmd =
+                KernelCommand::from_local_request("foreign-live-voice-probe", None, None, &request);
+            let mut caller = KernelCaller::for_source(&KernelCommandSource::LocalCli)
+                .with_connection_class(crate::local::KernelConnectionClass::KernelAgent);
+            caller.caller_id = "agent-cli:foreign-run".into();
+            caller.user_id = user_id.map(str::to_owned);
+            cmd.caller = caller;
+            let refused = f.router.dispatch(cmd, request).await.unwrap_err();
+            assert!(
+                matches!(refused, DaemonError::UserDomainRefused { .. }),
+                "{user_id:?}: {refused:?}"
+            );
+        }
+    }
+    let (after_call, after_talk) = read_pair(f.person_request(voice_status()).await.unwrap());
+    assert_eq!(after_call, call_choice);
+    assert_eq!(after_talk, talk_choice);
+}

@@ -95,6 +95,38 @@ impl CommandRouter {
                 None,
                 Some(VoiceCommand::SetVoice { voice }),
             ),
+            VoiceCommandArgs::SetLiveVoice {
+                mode,
+                provider,
+                voice,
+                machine,
+            } => {
+                let live_voice = self
+                    .merge_live_voice(reach, machine.as_deref(), false, mode, provider, voice)
+                    .await?;
+                (
+                    VoiceTarget::Voice,
+                    machine,
+                    None,
+                    Some(VoiceCommand::SetLiveVoice { live_voice }),
+                )
+            }
+            VoiceCommandArgs::SetTalkLiveVoice {
+                mode,
+                provider,
+                voice,
+                machine,
+            } => {
+                let live_voice = self
+                    .merge_live_voice(reach, machine.as_deref(), true, mode, provider, voice)
+                    .await?;
+                (
+                    VoiceTarget::Voice,
+                    machine,
+                    None,
+                    Some(VoiceCommand::SetTalkLiveVoice { live_voice }),
+                )
+            }
             VoiceCommandArgs::DownloadModel { target, machine } => (
                 target,
                 machine,
@@ -163,6 +195,61 @@ impl CommandRouter {
                     .collect()
             })
             .unwrap_or_default())
+    }
+
+    /// Merges an agent's live-voice update with the stored choice so switching Live/Standard
+    /// preserves the person's chosen provider and voice unless explicitly changed or cleared.
+    async fn merge_live_voice(
+        &self,
+        reach: &ReachCaller,
+        machine: Option<&str>,
+        is_talk: bool,
+        mode: crate::voice_capabilities::LiveVoiceMode,
+        provider: Option<Option<String>>,
+        voice: Option<Option<String>>,
+    ) -> Result<crate::voice_capabilities::LiveVoiceSettings, DaemonError> {
+        let current = if provider.is_none() || voice.is_none() {
+            let status = self
+                .dispatch_owner_parity_request(
+                    reach,
+                    VOICE,
+                    machine,
+                    LocalDaemonRequest::Voice(VoiceRequest {
+                        command: VoiceCommand::Status,
+                    }),
+                )
+                .await?;
+            let field = if is_talk {
+                "talk_live_voice"
+            } else {
+                "live_voice"
+            };
+            serde_json::from_value::<crate::voice_capabilities::LiveVoiceSettings>(
+                status["Voice"]["result"]["status"][field].clone(),
+            )
+            .unwrap_or_default()
+        } else {
+            crate::voice_capabilities::LiveVoiceSettings::default()
+        };
+        let next_provider = match provider {
+            Some(explicit) => explicit,
+            None => current.provider.clone(),
+        };
+        let same_provider = match (current.provider.as_deref(), next_provider.as_deref()) {
+            (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+            (None, None) => true,
+            _ => false,
+        };
+        let next_voice = match voice {
+            Some(explicit) => explicit,
+            None if same_provider => current.voice,
+            None => None,
+        };
+        Ok(crate::voice_capabilities::LiveVoiceSettings {
+            mode,
+            provider: next_provider,
+            voice: next_voice,
+        })
     }
 
     pub(super) async fn slices_command(

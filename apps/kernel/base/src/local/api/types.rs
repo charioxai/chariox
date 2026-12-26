@@ -1016,4 +1016,5 @@ pub use workspace::*;
 /// Local 1100 (row 2214, relay peer unchanged): CallPolicy drops outbound_requires_confirmation and outbound_allowed_numbers.
 /// Local 1102 (row 2406, relay peer unchanged): MirrorNext adds optional `materialize` to flush scroll-gated mirror2 backfills on demand.
 /// Local 1103 (row 1409, relay peer unchanged): opt-in "Hey phone" wake word while locked (`LockCommand::SetHeyPhoneWhileLocked`, `LockState.hey_phone_while_locked`, `LockState.hey_phone_status`).
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1103;
+/// Local 1104 (rows 2215/2518, relay peer unchanged): separate Talk live voice (`VoiceStatus.talk_live_voice`, `VoiceCommand::SetTalkLiveVoice`) and open both `SetLiveVoice` and `SetTalkLiveVoice` to the owner's agents.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1104;

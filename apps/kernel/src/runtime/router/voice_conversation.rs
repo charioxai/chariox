@@ -127,7 +127,7 @@ impl CommandRouter {
             .sessions()
             .configured_duplex_providers(owner, Some(vault.clone()))
             .await?;
-        let live_voice = self.runtime_state.voice_service().live_voice(owner);
+        let live_voice = self.runtime_state.voice_service().talk_live_voice(owner);
         // Only a locked Vault hides which keys exist: ask for the unlock then, and hold it while the session reads
         // its key. A person with no key is never asked; one who does not unlock talks on the step-by-step voices.
         let mut _unlocked = None;
