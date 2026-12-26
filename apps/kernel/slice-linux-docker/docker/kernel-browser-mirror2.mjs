@@ -2244,7 +2244,8 @@ export class Mirror2 {
   // busy page's next task before the long poll re-arms.
   async materialize(main, stream, kind, drained, shownOnly = false) {
     const worlds = new Map([[0, main], ...[...stream.frameSlots].map(([slot, entry]) => [slot, entry.child])]);
-    let counts = 0; for (const [slot, world] of worlds) counts += !slot && Number.isSafeInteger(drained) ? drained : await this.evaluate(world, `${world.ref}.loadedCount()`).catch(() => 0);
+    let counts = this.host.browser?.responseBodies?.settled ?? 0;
+    for (const [slot, world] of worlds) counts += !slot && Number.isSafeInteger(drained) ? drained : await this.evaluate(world, `${world.ref}.loadedCount()`).catch(() => 0);
     // A waiting resource is retried once per load count, counted when it is actually attempted: a font-only credit, or a
     // packet budget a font filled, leaves images their retry.
     stream.loadedCount = counts;
@@ -2336,6 +2337,9 @@ export class Mirror2 {
   }
   async resourceBody(world, url, maxBytes = RESOURCE_BYTES) {
     return this.host.browser?.responseBodies?.read(world, url, maxBytes) ?? null;
+  }
+  resourcePending(world, url) {
+    return this.host.browser?.responseBodies?.isPending?.(world, url) === true;
   }
   async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false } = {}) {
     // Top-document element images: near the view first; the rest wait.
@@ -2497,6 +2501,10 @@ export class Mirror2 {
     // its bytes. Ask the renderer only on the existing fallback cache miss.
     let body = await this.resourceBody(world, entry.url) ?? (unhashedUrl !== entry.url ? await this.resourceBody(world, unhashedUrl) : null);
     if (body) return body;
+    // Do not fall back to Page.getResourceContent while the frame still has an in-flight
+    // response for this URL: Chromium returns partial bytes (e.g. a truncated progressive JPEG)
+    // that would pass magic-byte sniffing and stay cached permanently.
+    if (this.resourcePending(world, entry.url) || (unhashedUrl !== entry.url && this.resourcePending(world, unhashedUrl))) return undefined;
     // The response index itself proves this exact frame/document fetched
     // the URL. A cache miss retains the existing Resource Timing/tree gate.
     const loadedKeys = await page.loaded(), frameMap = loadedKeys.has(entry.key) ? null : await page.frames();

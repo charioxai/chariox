@@ -13,7 +13,7 @@ const url = value => typeof value === 'string' && value.length <= 8192 && /^http
 const cacheableStatus = status => status === undefined || (status >= 200 && status < 300 && status !== 204 && status !== 205 && status !== 206) || status === 304;
 const cacheableMethod = method => method !== 'HEAD' && method !== 'OPTIONS';
 export class BrowserResponseBodies {
-  constructor() { this.requests = new Map(); this.loaded = new Map(); this.frames = new Map(); }
+  constructor() { this.requests = new Map(); this.loaded = new Map(); this.frames = new Map(); this.settled = 0; }
   clear() { this.requests.clear(); this.loaded.clear(); this.frames.clear(); }
   drop(sessionId) {
     for (const [id, entry] of this.requests) if (entry.sessionId === sessionId) this.requests.delete(id);
@@ -130,13 +130,16 @@ export class BrowserResponseBodies {
       if (this.requests.size > MAX) this.requests.delete(this.requests.keys().next().value);
     } else if (method === 'Network.loadingFinished') {
       const entry = this.requests.get(id); this.requests.delete(id);
+      if (entry) this.settled++;
       if (!entry || !entry.frameId || !entry.loaderId || !cacheableMethod(entry.method) || !cacheableStatus(entry.status)) return;
       for (const address of entry.urls) {
         const lookup = key(sessionId, entry.frameId, entry.loaderId, address);
         this.loaded.delete(lookup); this.loaded.set(lookup, entry);
         if (this.loaded.size > MAX) this.loaded.delete(this.loaded.keys().next().value);
       }
-    } else if (method === 'Network.loadingFailed') this.requests.delete(id);
+    } else if (method === 'Network.loadingFailed') {
+      if (this.requests.delete(id)) this.settled++;
+    }
   }
   // Row 342 F3: the stylesheets this document has finished loading, known from Network events (the browser's, not the
   // page's: a page busy with its own load does not delay the list), so their bodies can be read before the snapshot names them.
@@ -165,10 +168,26 @@ export class BrowserResponseBodies {
     }
   }
   forgetFonts(world) { for (const entry of this.loaded.values()) if (entry.sessionId === world.sessionId) entry.ahead = undefined; }
+  candidates(world) {
+    const documentId = world?.documentId ?? world?.frame?.loaderId;
+    if (!documentId || typeof world?.frame?.id !== 'string') return [];
+    return [{ frameId: world.frame.id, loaderId: documentId }, ...this.sameOriginChildren(world).reverse()];
+  }
+  isPending(world, address) {
+    const list = this.candidates(world);
+    if (!list.length) return false;
+    const allowed = new Set(list.map(c => key(c.frameId, c.loaderId)));
+    for (const entry of this.requests.values()) {
+      if (entry.sessionId !== world.sessionId || !entry.frameId || !entry.loaderId) continue;
+      if (!cacheableMethod(entry.method) || !cacheableStatus(entry.status)) continue;
+      if (!allowed.has(key(entry.frameId, entry.loaderId))) continue;
+      if (entry.urls.has(address)) return true;
+    }
+    return false;
+  }
   async read(world, address, maxBytes = MAX_RESPONSE_BODY_BYTES) {
-    const documentId = world.documentId ?? world.frame?.loaderId;
-    if (!documentId || typeof world.frame?.id !== 'string') return null;
-    const candidates = [{ frameId: world.frame.id, loaderId: documentId }, ...this.sameOriginChildren(world).reverse()];
+    const candidates = this.candidates(world);
+    if (!candidates.length) return null;
     for (const candidate of candidates) {
       const lookup = key(world.sessionId, candidate.frameId, candidate.loaderId, address), entry = this.loaded.get(lookup);
       if (!entry) continue;
