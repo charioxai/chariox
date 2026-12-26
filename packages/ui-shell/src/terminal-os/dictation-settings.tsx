@@ -19,6 +19,7 @@ import {
 } from "@chariox/terminal-domain"
 import {
   notifyVoiceBargeInChanged,
+  readVoiceBargeInEnabled,
   voiceBargeInKey,
   type KernelVoice,
   type VoiceBargeInChoice,
@@ -129,10 +130,10 @@ export const DictationSettings = memo(function DictationSettings({ dictation, vo
   readonly focus: boolean
 }) {
   const root = useRef<HTMLDivElement>(null)
-  const [bargeIn, setBargeIn] = useState<VoiceBargeInChoice>(() => (storage && principal && storage.read(voiceBargeInKey(principal)) === "disabled") ? "disabled" : "enabled")
+  const [bargeIn, setBargeIn] = useState<VoiceBargeInChoice>(() => (storage && principal && readVoiceBargeInEnabled(storage, principal)) ? "enabled" : "disabled")
   useEffect(() => {
     if (!storage || !principal) return
-    setBargeIn(storage.read(voiceBargeInKey(principal)) === "disabled" ? "disabled" : "enabled")
+    setBargeIn(readVoiceBargeInEnabled(storage, principal) ? "enabled" : "disabled")
   }, [storage, principal])
   // The machine is the one the top bar picked: no picker here.
   const selected = useSelectedMachine().kernel

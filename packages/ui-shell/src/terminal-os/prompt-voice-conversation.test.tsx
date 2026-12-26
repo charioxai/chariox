@@ -390,3 +390,132 @@ test("folded phone prompt during Talk shows live Talk state and End button witho
   assert.equal(shell.doc.querySelector("[data-action='end-voice-conversation']"), null, "folded Talk button disappears once Talk ends")
   assert.equal(bar.getAttribute("data-phone-folded"), "true", "prompt bar stays folded after ending Talk")
 })
+
+test("Row 2567: PromptSound never opens the microphone during read-aloud by default (even with stale v1 enabled), mute still stops, and explicit opt-in works", async t => {
+  const { default: PromptSound } = await import("./prompt-sound.js")
+  const { promptSoundKey, voiceBargeInKey, notifyVoiceBargeInChanged } = await import("@chariox/terminal-domain/voice")
+  const { createElement } = await import("react")
+  const { createRoot } = await import("react-dom/client")
+  const shell = await mount(t)
+  shell.kernel.voice.configured = true
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await shell.openRoom()
+
+  const values = new Map<string, unknown>([
+    [promptSoundKey("owner").name, "audible"],
+    // Stale v1 "enabled" from an older build must NOT keep barge-in active.
+    ["chariox.os.v1.voice-barge-in.owner", "enabled"],
+  ])
+  const storage: import("@chariox/terminal-domain").ClientStorage = {
+    read: key => values.get(key.name) as never,
+    write: (key, value) => { values.set(key.name, value); return { saved: true } },
+  }
+
+  let beginLiveCalls = 0
+  let livePcmCb: ((pcm: Uint8Array) => void) | null = null
+  const recorder: import("@chariox/terminal-domain").DictationRecorder = {
+    async begin() { return { stop: async () => new Uint8Array(0), abort() {} } },
+    async beginLive(onPcm) {
+      beginLiveCalls += 1
+      livePcmCb = onPcm
+      return { stop: async () => {}, abort() { livePcmCb = null } }
+    },
+  }
+
+  let playerStops = 0
+  let playedChunks = 0
+  const pendingPlays: Array<() => void> = []
+  const player: import("@chariox/ui-web-platform/browser-voice-player").VoicePlayer = {
+    async play() {
+      playedChunks += 1
+      await new Promise<void>(resolve => { pendingPlays.push(resolve) })
+    },
+    stop() {
+      playerStops += 1
+      while (pendingPlays.length > 0) pendingPlays.shift()!()
+    },
+    async close() {
+      while (pendingPlays.length > 0) pendingPlays.shift()!()
+    },
+  }
+
+  let bargeInTriggers = 0
+  const speakerBridgeRef: { current: import("./use-dictation.js").VoicePlaybackBridge | null } = { current: null }
+  const host = shell.doc.createElement("div")
+  shell.doc.body.append(host)
+  const root = createRoot(host)
+  let unmounted = false
+  const unmountHost = async () => {
+    if (unmounted) return
+    unmounted = true
+    await act(async () => { root.unmount() })
+    host.remove()
+  }
+  t.after(unmountHost)
+
+  const focusedAgent = { kernelId: shell.kernel.kernelId, sessionId: "session-1", agentId: "agent-1" }
+  await act(async () => {
+    root.render(createElement(PromptSound, {
+      navigator: shell.navigator,
+      storage,
+      principal: "owner",
+      focusedAgent,
+      kernelId: shell.kernel.kernelId,
+      openVoiceSettings: () => {},
+      notify: () => {},
+      player,
+      dictationRecorder: recorder,
+      speakerBridgeRef,
+      onBargeIn: handoff => {
+        bargeInTriggers += 1
+        handoff.takeLiveRecording?.(() => {})?.abort()
+      },
+    }))
+  })
+  await settle(30)
+
+  const readAloudId = `voice-${shell.kernel.voiceConversations.filter(c => c.op === "read_aloud" || c.op === "start").length}`
+  await act(async () => {
+    shell.kernel.emitVoiceConversation(readAloudId, { kind: "state", state: "speaking" })
+    shell.kernel.emitVoiceConversation(readAloudId, { kind: "audio", seq: 0, sample_rate_hz: 22_050, pcm_base64: "AAAAAA==" })
+  })
+  await settle(40)
+
+  assert.equal(playedChunks, 1, "read-aloud audio plays")
+  assert.equal(beginLiveCalls, 0, "microphone must NOT open during read-aloud when barge-in is OFF by default")
+  assert.equal(speakerBridgeRef.current?.isBargeInEnabled(), false, "speaker bridge reports barge-in disabled by default")
+  assert.equal(bargeInTriggers, 0)
+
+  // Mute button stops playback immediately.
+  const muteBtn = host.querySelector<HTMLButtonElement>("[data-action='toggle-mute']")!
+  const stopsBeforeMute = playerStops
+  await act(async () => { muteBtn.click() })
+  await settle(30)
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "mute button turns speaker OFF")
+  assert.ok(playerStops > stopsBeforeMute, "mute button stops playback immediately")
+
+  // Re-unmute and explicitly opt in via the current setting -> mic opens and sustained speech interrupts.
+  await act(async () => { muteBtn.click() })
+  await settle(30)
+  storage.write(voiceBargeInKey("owner"), "enabled")
+  await act(async () => { notifyVoiceBargeInChanged("owner", "enabled") })
+  const nextReadAloudId = `voice-${shell.kernel.voiceConversations.filter(c => c.op === "read_aloud" || c.op === "start").length}`
+  await act(async () => {
+    shell.kernel.emitVoiceConversation(nextReadAloudId, { kind: "state", state: "speaking" })
+    shell.kernel.emitVoiceConversation(nextReadAloudId, { kind: "audio", seq: 0, sample_rate_hz: 22_050, pcm_base64: "BBBBBB==" })
+  })
+  await settle(60)
+  assert.equal(beginLiveCalls, 1, "explicitly opted-in user opens barge-in mic while speaking")
+  assert.ok(livePcmCb, "live PCM callback registered after explicit opt-in")
+
+  // Sustained loud frames trigger barge-in once opted in.
+  const loud = new Uint8Array(640 * 4)
+  const dv = new DataView(loud.buffer)
+  for (let i = 0; i < loud.byteLength / 2; i += 1) {
+    dv.setInt16(i * 2, i % 2 === 0 ? 14_000 : -14_000, true)
+  }
+  await act(async () => { livePcmCb!(loud) })
+  await settle(30)
+  assert.equal(bargeInTriggers, 1, "explicit opt-in still interrupts on sustained speech")
+  await unmountHost()
+})

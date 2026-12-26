@@ -17,16 +17,16 @@ export const voiceSetupKey = (principal: string, kernelId: KernelId) => clientSt
 
 export type VoiceBargeInChoice = "enabled" | "disabled"
 
-/** Persisted per-principal conversation barge-in preference (defaults to enabled when unmuted). */
+/** Persisted per-principal conversation barge-in preference (defaults to disabled; v2 ignores stale v1 defaults). */
 export const voiceBargeInKey = (principal: string) => clientStorageChoiceKey(
-  `chariox.os.v1.voice-barge-in.${encodeURIComponent(principal)}`,
+  `chariox.os.v2.voice-barge-in.${encodeURIComponent(principal)}`,
   ["enabled", "disabled"] as const,
 )
 
 const bargeInListeners = new Set<(principal: string, choice: VoiceBargeInChoice) => void>()
 
 export function readVoiceBargeInEnabled(storage: ClientStorage, principal: string): boolean {
-  return storage.read(voiceBargeInKey(principal)) !== "disabled"
+  return storage.read(voiceBargeInKey(principal)) === "enabled"
 }
 
 export function notifyVoiceBargeInChanged(principal: string, choice: VoiceBargeInChoice): void {
