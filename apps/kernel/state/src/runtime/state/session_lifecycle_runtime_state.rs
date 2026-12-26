@@ -88,7 +88,7 @@ impl KernelRuntimeState {
             .collect::<std::collections::BTreeSet<_>>();
         if matches!(
             request.project_selection,
-            crate::session::SessionProjectSelection::Default
+            crate::session::SessionProjectSelection::Default {}
         ) {
             let name = crate::runtime::workspace_git_common::workspace_display_label(
                 &request.workspace_id,

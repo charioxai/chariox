@@ -38,6 +38,7 @@ impl RemoteAgentBinding {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct GitWorktreePlacement {
     pub target_directory: Option<String>,
     pub branch: Option<String>,

@@ -43,6 +43,7 @@ impl CollaborationLevel {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SessionAgentDefaults {
     pub provider: String,
     pub model: Option<String>,
@@ -119,6 +120,7 @@ impl SessionAgentDefaults {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CreateSessionRequest {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_subscribe: bool,
@@ -176,7 +178,7 @@ impl CreateSessionRequest {
             metaagent: false,
             hidden: false,
             owner_user_id: default_session_owner_user_id(),
-            project_selection: super::SessionProjectSelection::Default,
+            project_selection: super::SessionProjectSelection::Default {},
             setup: None,
             default_project_name_hint: None,
             created_by_agent_id: None,

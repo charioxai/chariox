@@ -17,9 +17,10 @@ pub enum RuntimeProjectStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionProjectSelection {
-    Default,
+    // Serde discards extra fields on an internally tagged unit variant.
+    Default {},
     Existing {
         project_id: String,
     },
@@ -31,7 +32,7 @@ pub enum SessionProjectSelection {
 
 impl Default for SessionProjectSelection {
     fn default() -> Self {
-        Self::Default
+        Self::Default {}
     }
 }
 
