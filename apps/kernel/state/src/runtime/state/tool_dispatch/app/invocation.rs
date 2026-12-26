@@ -269,6 +269,19 @@ impl KernelRuntimeState {
         )
         .await
     }
+    pub async fn app_lease_on_demand_for_person(
+        &self,
+        owner: &str,
+        installation: &str,
+    ) -> Result<crate::runtime::app_worker::AppWorkerLease, DaemonError> {
+        crate::runtime::app_on_demand::app_lease_on_demand_for_person(
+            self.app_control(),
+            &self.owned.durable_state_store,
+            owner,
+            installation,
+        )
+        .await
+    }
     pub async fn evict_idle_app(&self, owner: &str, installation: &str) {
         crate::runtime::app_on_demand::evict_idle_app(
             self.app_control(),

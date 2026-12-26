@@ -112,8 +112,22 @@ impl KernelRuntimeState {
         let operation_budget = tracked
             .operation_budget()
             .fork(move || cancelled.is_cancelled());
+        // An open App page polls continuously on its own (`view_changes`, `view_state`,
+        // Camera's `camera_preview_frame`/`camera_status`, hide/close `camera_viewfinder_stop`);
+        // only an explicit person press or open may take foreground under memory pressure
+        // or clear a failed worker's restart backoff/quarantine.
+        let is_background_poll = is_background_poll_view_method(tool);
+        let explicit_person = is_explicit_person_view_call(&caller, tool);
         let leased = tokio::select! {
-            result = self.app_lease_on_demand(&binding.owner, &binding.installation) => result,
+            result = async {
+                if explicit_person {
+                    self.app_lease_on_demand_for_person(&binding.owner, &binding.installation)
+                        .await
+                } else {
+                    self.app_lease_on_demand(&binding.owner, &binding.installation)
+                        .await
+                }
+            } => result,
             () = authority.cancelled() => return Err(domain_refusal(agent_not_granted())),
             () = tracked.cancelled() => return Err(not_admitted(view_error("CANCELLED", "The calling view went away"))),
         };
@@ -125,6 +139,13 @@ impl KernelRuntimeState {
                     .await =>
             {
                 return Err(not_admitted(coded(app_call_errors::updating())));
+            }
+            Err(DaemonError::LocalTransport {
+                operation: "app.tools",
+                message,
+            })
+            | Err(DaemonError::AppViewUnavailable { message }) => {
+                return Err(not_admitted(view_error("APP_UNAVAILABLE", &message)));
             }
             Err(_) => return Err(unavailable(ViewCallErrorDisposition::NotAdmitted)),
         };
@@ -168,9 +189,12 @@ impl KernelRuntimeState {
                 domain_refusal(err)
             }
         })?;
-        let slot = lease
-            .reserve_call(Duration::from_secs(30))
-            .map_err(|err| not_admitted(view_call_error(err)))?;
+        let slot = if is_background_poll {
+            lease.reserve_call_quiet(Duration::from_secs(30))
+        } else {
+            lease.reserve_call(Duration::from_secs(30))
+        }
+        .map_err(|err| not_admitted(view_call_error(err)))?;
         slot.validate_input(&tool, &input)
             .map_err(|error| domain_refusal(coded(app_call_errors::input_error(&error))))?;
         let permit = self
@@ -258,6 +282,25 @@ impl KernelRuntimeState {
             .map(|prompt| prompt.id().to_owned())
             .filter(|id| CallerContext::valid_id(id))
     }
+}
+
+/// Returns `true` when a view method is an open page's automatic background poll
+/// or hide/close teardown call rather than an explicit person open or button press.
+pub fn is_background_poll_view_method(method: &str) -> bool {
+    matches!(
+        method,
+        "view_state"
+            | "view_changes"
+            | "camera_preview_frame"
+            | "camera_status"
+            | "camera_viewfinder_stop"
+    )
+}
+
+/// Returns `true` when the view call is an explicit person action (not an open
+/// page's automatic background poll or an agent call).
+pub fn is_explicit_person_view_call(caller: &ViewCaller<'_>, tool: &str) -> bool {
+    matches!(caller, ViewCaller::Owner(_)) && !is_background_poll_view_method(tool)
 }
 
 /// Who a view call runs as: the owner's view, or an agent's backend-served view call.
@@ -544,6 +587,52 @@ pub mod tests {
         }
         drop(store);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn background_view_polls_are_not_treated_as_explicit_person_presses() {
+        let owner = ViewCaller::Owner(None);
+        for poll in [
+            "view_changes",
+            "view_state",
+            "camera_preview_frame",
+            "camera_status",
+            "camera_viewfinder_stop",
+        ] {
+            assert!(
+                is_background_poll_view_method(poll),
+                "{poll} must be classified as a background poll"
+            );
+            assert!(
+                !is_explicit_person_view_call(&owner, poll),
+                "{poll} must not count as an explicit person press"
+            );
+        }
+        for press in [
+            "calendar_list",
+            "mail_accounts",
+            "camera_viewfinder_start",
+            "camera_capture_photo",
+            "camera_set_settings",
+        ] {
+            assert!(
+                !is_background_poll_view_method(press),
+                "{press} must not be classified as a background poll"
+            );
+            assert!(
+                is_explicit_person_view_call(&owner, press),
+                "{press} must count as an explicit person press"
+            );
+        }
+        let remote = ViewCaller::RemoteAssistant {
+            actor: "assistant@origin",
+            approved: false,
+        };
+        assert!(!is_explicit_person_view_call(&remote, "calendar_list"));
+        assert!(!is_explicit_person_view_call(
+            &remote,
+            "camera_capture_photo"
+        ));
     }
 
     #[test]

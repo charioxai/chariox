@@ -94,9 +94,21 @@ main > footer {
   border-top: 1px solid var(--chariox-line);
   grid-row: 4;
 }
-#status {
+#statusBar {
   grid-column: 1/-1;
   grid-row: 3;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#statusBar:has(#status:empty):has(#retry[hidden]) {
+  display: none;
+}
+#status {
+  flex: 1 1 auto;
+}
+#retry {
+  flex: 0 0 auto;
 }
 nav {
   display: flex;

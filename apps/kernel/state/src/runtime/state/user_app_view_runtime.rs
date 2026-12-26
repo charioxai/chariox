@@ -359,9 +359,12 @@ impl KernelRuntimeState {
                     self.app_control().views().keep_pumping(&request.view_id);
                     return Ok(failed(AppRequestErrorCode::NotFound));
                 }
+                // An open page asks for news all the time, on every screen: only the rest is a press.
+                let is_background_poll =
+                    super::app_view_runtime::is_background_poll_view_method(&request.method);
                 // Track active foreground use so memory-pressure eviction always
-                // knows which visible App is currently in front (never lease renewals).
-                if !is_meta_method {
+                // knows which visible App is currently in front (never lease renewals or polls).
+                if !is_meta_method && !is_background_poll {
                     if let Some(lease) = self
                         .app_control()
                         .active_app_lease(owner, &binding.installation)
@@ -369,8 +372,7 @@ impl KernelRuntimeState {
                         lease.touch();
                     }
                 }
-                // An open page asks for news all the time, on every screen: only the rest is a press.
-                if !matches!(request.method.as_str(), "view_state" | "view_changes") {
+                if !is_background_poll {
                     tracked.pressed_on(self.sound_place(&command.caller, command.same_computer));
                 }
                 let origin_client = crate::runtime::ui_surface::person_client(&command.caller);
@@ -634,6 +636,16 @@ impl KernelRuntimeState {
         }
         if let Some(lease) = self.app_control().active_app_lease(owner, installation) {
             lease.touch();
+        } else {
+            // Opening an App window starts its worker immediately (including after a prior
+            // crash or dormancy pause) so the first call attaches to the live start.
+            let state = self.clone();
+            let (warm_owner, warm_installation) = (owner.to_owned(), installation.to_owned());
+            tokio::spawn(async move {
+                let _ = state
+                    .app_lease_on_demand_for_person(&warm_owner, &warm_installation)
+                    .await;
+            });
         }
         Ok(Ok((view, without_files(frontend))))
     }

@@ -48,8 +48,24 @@ pub struct AppToolReply {
 
 impl AppWorkerLease {
     pub fn reserve_call(&self, timeout: Duration) -> Result<AppCallSlot, AppWorkerError> {
+        self.reserve_call_with_touch(timeout, true)
+    }
+
+    /// Reserves a call slot without advancing foreground LRU recency, used for
+    /// automatic open-view background polls (`view_changes`, `view_state`, etc.).
+    pub fn reserve_call_quiet(&self, timeout: Duration) -> Result<AppCallSlot, AppWorkerError> {
+        self.reserve_call_with_touch(timeout, false)
+    }
+
+    fn reserve_call_with_touch(
+        &self,
+        timeout: Duration,
+        counts_as_use: bool,
+    ) -> Result<AppCallSlot, AppWorkerError> {
         self.0.available()?;
-        self.touch();
+        if counts_as_use {
+            self.touch();
+        }
         let slot = self.0.peer.reserve(timeout).map_err(peer_error)?;
         Ok(AppCallSlot {
             live: self.0.clone(),
