@@ -708,7 +708,7 @@ test("1365 Wave 12: minimized phone windows preserve layout via content-visibili
 test("1365 Wave 13: usePhoneNavigation preserves windowActions identity across unchanged refreshes and phone cards use content-visibility:auto", async () => {
   assert.match(notificationCenterStyles, /@media \(max-width: 700px\)[\s\S]*\.center-card-grid\s*\{[^}]*display\s*:\s*flex/)
   assert.match(notificationCenterStyles, /\.center-card-grid\s*>\s*\.center-card\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
-  assert.match(storeStyles, /\.store-window\[data-compact="true"\]\s*\.store-card\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
+  assert.match(storeStyles, /\.store-window\[data-compact="true"\]\s*\.store-card:nth-child\(n\s*\+\s*9\)\s*\{[^}]*content-visibility\s*:\s*auto[^}]*contain-intrinsic-size\s*:/)
 
   const host = document.createElement("div")
   host.innerHTML = `<div class="desktop"><section data-window-id="w-nav"><button type="button" data-phone-section="inbox" aria-current="true">Inbox</button></section></div><div id="mount"></div>`
