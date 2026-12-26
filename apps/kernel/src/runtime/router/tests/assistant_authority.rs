@@ -1165,3 +1165,159 @@ fn assistant_is_still_refused_vault_unlock_and_reveal() {
         .join()
         .unwrap_or_else(|error| std::panic::resume_unwind(error));
 }
+
+#[test]
+fn assistant_starts_slice_provider_login_while_sitter_guest_and_external_stay_refused() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant_slice_login");
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (_assistant, assistant_token, sitter_token) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    let (room_id, guest_agent_token) = {
+                        let mut app = app.lock().await;
+                        let room_id = app
+                            .sessions()
+                            .list_sessions()
+                            .into_iter()
+                            .find(|session| session.assistant().is_none())
+                            .expect("sitter room")
+                            .id()
+                            .to_string();
+                        let (_, invite) = app
+                            .sessions_mut()
+                            .create_session_invite(
+                                &room_id,
+                                "invite-guest-slice-login".to_string(),
+                                crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+                                None,
+                                Some(1),
+                                crate::session::CollaborationLevel::Private,
+                            )
+                            .unwrap();
+                        app.sessions_mut()
+                            .join_session_invite(
+                                &room_id,
+                                invite.invite_id(),
+                                "guest-user".to_string(),
+                                1,
+                            )
+                            .unwrap();
+                        let mut guest_agent_req =
+                            crate::agent::CreateAgentRequest::new(room_id.clone(), "dev-stub");
+                        guest_agent_req.alias = Some("guest-agent".to_string());
+                        guest_agent_req.owner_user_id = "guest-user".to_string();
+                        guest_agent_req.works_for_a_guest = true;
+                        let guest_agent = app.spawn_agent(guest_agent_req).unwrap();
+                        let guest_agent_token = launch_test_provider(
+                            &mut app,
+                            &room_id,
+                            guest_agent.id(),
+                            "dev-stub",
+                            "dev-stub",
+                            "model",
+                        )
+                        .runtime_mcp_auth_token()
+                        .unwrap()
+                        .to_string();
+                        (room_id, guest_agent_token)
+                    };
+
+                    let login_req = LocalDaemonRequest::StartSliceProviderLogin(
+                        crate::local::StartSliceProviderLoginRequest {
+                            slice_ref: "nonexistent-slice-for-auth-check".to_string(),
+                            provider: "codex".to_string(),
+                            account_profile: "default".to_string(),
+                        },
+                    );
+                    let login_json = serde_json::to_value(&login_req).unwrap();
+
+                    // 1. Assistant passes the authority gate for StartSliceProviderLogin (start
+                    //    only; the person still completes sign-in) and reaches slice resolution.
+                    let assistant_err =
+                        kernel_request(&router, &assistant_token, login_json.clone())
+                            .await
+                            .unwrap_err();
+                    assert!(
+                        !assistant_err.contains("Only the person")
+                            && assistant_err.contains("nonexistent-slice-for-auth-check"),
+                        "Assistant must pass authority check and reach slice resolution, got: {assistant_err}"
+                    );
+
+                    // 2. Owner's own Room agent also passes authority check (parity with
+                    //    StartProviderLogin; interactive sign-in stays with the person).
+                    let sitter_err = kernel_request(&router, &sitter_token, login_json.clone())
+                        .await
+                        .unwrap_err();
+                    assert!(
+                        !sitter_err.contains("Only the person")
+                            && sitter_err.contains("nonexistent-slice-for-auth-check"),
+                        "owner Room agent must pass authority check and reach slice resolution: {sitter_err}"
+                    );
+
+                    // 3. Guest (invited guest terminal, uninvited guest terminal, and guest Room
+                    //    agent) stays refused at the authority gate.
+                    for user in ["guest-user", "stranger-user"] {
+                        let mut cmd = remote_command_for_request(&login_req, Some(user));
+                        cmd.caller.connection_class =
+                            Some(crate::local::KernelConnectionClass::Terminal);
+                        let err = router
+                            .dispatch(cmd, login_req.clone())
+                            .await
+                            .expect_err("guest terminal must stay refused from starting slice login");
+                        assert!(
+                            !err.to_string().contains("nonexistent-slice-for-auth-check"),
+                            "{user} terminal must be refused before slice resolution: {err}"
+                        );
+                    }
+                    let guest_agent_err =
+                        kernel_request(&router, &guest_agent_token, login_json)
+                            .await
+                            .unwrap_err();
+                    assert!(
+                        !guest_agent_err.contains("nonexistent-slice-for-auth-check"),
+                        "guest Room agent must be refused before slice resolution: {guest_agent_err}"
+                    );
+
+                    // 4. Outside / external agent (even with an approved access grant) stays refused.
+                    let external_grant = router
+                        .runtime_state()
+                        .insert_access_grant_for_test(&room_id);
+                    let mut ext_cmd = KernelCommand::from_local_request(
+                        "ext-slice-login",
+                        None,
+                        None,
+                        &login_req,
+                    );
+                    ext_cmd.caller.caller_id = external_grant;
+                    ext_cmd.caller.connection_class =
+                        Some(crate::local::KernelConnectionClass::ExternalAgent);
+                    ext_cmd.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+                    let ext_err = router
+                        .dispatch(ext_cmd, login_req)
+                        .await
+                        .expect_err("external agent must stay refused from starting slice login");
+                    assert!(
+                        ext_err.to_string().contains("Only the person"),
+                        "external agent must stay refused at authority gate: {ext_err}"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}

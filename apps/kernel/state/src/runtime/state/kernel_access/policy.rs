@@ -545,7 +545,10 @@ fn is_camera_request(request: &LocalDaemonRequest) -> bool {
 fn grant_restricted_request(grant_id: &str, request: &LocalDaemonRequest) -> bool {
     let owners_agent =
         grant_id.starts_with(super::reach::REACH_PREFIX) || grant_id.starts_with("sudo:");
-    restricted_request(request) || (!owners_agent && changes_cloud_identity(request))
+    restricted_request(request)
+        || (!owners_agent
+            && (changes_cloud_identity(request)
+                || matches!(request, LocalDaemonRequest::StartSliceProviderLogin(_))))
 }
 
 fn changes_cloud_identity(request: &LocalDaemonRequest) -> bool {
