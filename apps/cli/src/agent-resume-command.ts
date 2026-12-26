@@ -1,9 +1,7 @@
 import type { SendRequest } from "./kernel-files.js"
 import { CommandFailure, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
 import { resolveAgentTarget } from "./agent-deadline-command.js"
-import { reportFailure, withKernel } from "./kernels-command.js"
-import { defaultKernelEndpoint } from "./cli-options.js"
-import { LocalIpcClient } from "./ipc.js"
+import { reportFailure, withAgentKernel } from "./kernels-command.js"
 import { updateAgentConfigRequest } from "./ipc-requests.js"
 
 function nonBlankFlag(flags: Map<string, string | boolean>, name: string): string | undefined {
@@ -51,12 +49,7 @@ export async function runAgentResumeCommand(argv: string[]): Promise<boolean> {
     const session = nonBlankFlag(flags, "--session")
     const socket = nonBlankFlag(flags, "--socket")
     const run = (send: SendRequest) => runAgentResume(positionals[0]!, cancel, session, send)
-    let result: unknown
-    if (socket || kernel) result = await withKernel({ socket, kernel, timeoutSeconds: 30 }, run)
-    else {
-      const client = new LocalIpcClient(defaultKernelEndpoint(), { controlRequestRetryDeadlineMs: 0, controlResponseStallMs: 30000 })
-      try { result = await run(body => client.send(body)) } finally { await client.close() }
-    }
+    const result = await withAgentKernel({ socket, kernel, timeoutSeconds: 30 }, run)
     console.log(JSON.stringify(result))
   } catch (error) { reportFailure(error, kernel ?? null) }
   return true

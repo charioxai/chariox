@@ -2,7 +2,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { AssistantView } from "@chariox/kernel-client/kernel-types"
 import { CommandFailure, parseArguments } from "./agent-command-table.js"
-import { runAssistantVerb, type AssistantVerb } from "./assistant-command.js"
+import { runAssistantCommand, runAssistantVerb, type AssistantVerb } from "./assistant-command.js"
+import { replyWith, startFakeKernel } from "./fake-unix-kernel.test-support.js"
 
 function assistant(id: string, isDefault: boolean): AssistantView {
   return {
@@ -69,4 +70,46 @@ test("a machine older than protocol 1040 is named as incompatible", async () => 
   const send = async () => { throw new Error("invalid local request: unknown variant `Assistants`, expected one of `ListSessions`") }
   await assert.rejects(run("list", [], send),
     (error: CommandFailure) => error.code === "kernel_incompatible" && /Assistants requires kernel protocol 1040 or newer/.test(error.message))
+})
+
+test("row 2391: assistant list uses CHARIOX_DAEMON_SOCKET when CHARIOX_KERNEL_URL is unset", async t => {
+  const kernel = await startFakeKernel((socket, frame) => {
+    replyWith(socket, frame, { response: { Assistants: { result: { kind: "listed", assistants: [assistant("assistant-sock", true)] } } } })
+  })
+  const output: unknown[] = []
+  const stderr: string[] = []
+  const saved = {
+    url: process.env.CHARIOX_KERNEL_URL,
+    token: process.env.CHARIOX_AGENT_CLI_TOKEN,
+    port: process.env.CHARIOX_KERNEL_PORT,
+    socket: process.env.CHARIOX_DAEMON_SOCKET,
+    exit: process.exitCode,
+  }
+  t.mock.method(console, "log", (value: unknown) => { output.push(JSON.parse(String(value))) })
+  t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => { stderr.push(String(chunk)); return true })
+  try {
+    delete process.env.CHARIOX_KERNEL_URL
+    delete process.env.CHARIOX_AGENT_CLI_TOKEN
+    process.env.CHARIOX_KERNEL_PORT = "1"
+    process.env.CHARIOX_DAEMON_SOCKET = kernel.path
+    process.exitCode = undefined
+    assert.equal(await runAssistantCommand(["assistant", "list"]), true)
+    assert.deepEqual(stderr, [])
+    assert.equal(process.exitCode, undefined)
+    assert.deepEqual(kernel.frames.map(frame => frame.request), [{ Assistants: { action: "list" } }])
+    assert.deepEqual(output, [{ assistants: [assistant("assistant-sock", true)] }])
+    // Explicit --socket overrides both CHARIOX_KERNEL_URL and CHARIOX_DAEMON_SOCKET.
+    process.env.CHARIOX_KERNEL_URL = "ws://127.0.0.1:1/kernel"
+    process.env.CHARIOX_DAEMON_SOCKET = "/tmp/nonexistent-row2391.sock"
+    assert.equal(await runAssistantCommand(["assistant", "list", "--socket", kernel.path]), true)
+    assert.deepEqual(stderr, [])
+    assert.equal(kernel.frames.length, 2)
+  } finally {
+    if (saved.url === undefined) delete process.env.CHARIOX_KERNEL_URL; else process.env.CHARIOX_KERNEL_URL = saved.url
+    if (saved.token === undefined) delete process.env.CHARIOX_AGENT_CLI_TOKEN; else process.env.CHARIOX_AGENT_CLI_TOKEN = saved.token
+    if (saved.port === undefined) delete process.env.CHARIOX_KERNEL_PORT; else process.env.CHARIOX_KERNEL_PORT = saved.port
+    if (saved.socket === undefined) delete process.env.CHARIOX_DAEMON_SOCKET; else process.env.CHARIOX_DAEMON_SOCKET = saved.socket
+    process.exitCode = saved.exit
+    await kernel.close()
+  }
 })

@@ -64,3 +64,40 @@ test("privileged CLI forwards --machine and reports the kernel's cross-machine V
     await kernel.close()
   }
 })
+
+test("row 2391: privileged run uses CHARIOX_DAEMON_SOCKET when CHARIOX_KERNEL_URL is unset", async t => {
+  const kernel = await startFakeKernel((socket, frame) => {
+    replyWith(socket, frame, {
+      response: { OwnerVault: { result: { action: "privileged_run", outcome: { exit_code: 0, stdout: "ok\n", stderr: "" } } } },
+    })
+  })
+  const output: unknown[] = []
+  const stderr: string[] = []
+  const saved = {
+    url: process.env.CHARIOX_KERNEL_URL,
+    token: process.env.CHARIOX_AGENT_CLI_TOKEN,
+    port: process.env.CHARIOX_KERNEL_PORT,
+    socket: process.env.CHARIOX_DAEMON_SOCKET,
+    exit: process.exitCode,
+  }
+  t.mock.method(console, "log", (value: unknown) => { output.push(JSON.parse(String(value))) })
+  t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => { stderr.push(String(chunk)); return true })
+  try {
+    delete process.env.CHARIOX_KERNEL_URL
+    delete process.env.CHARIOX_AGENT_CLI_TOKEN
+    process.env.CHARIOX_KERNEL_PORT = "1"
+    process.env.CHARIOX_DAEMON_SOCKET = kernel.path
+    process.exitCode = undefined
+    assert.equal(await runPrivilegedCommand(["privileged", "run", "--entry", "pw", "--", "true"]), true)
+    assert.deepEqual(stderr, [])
+    assert.equal(process.exitCode, 0)
+    assert.deepEqual(output, [{ exit_code: 0, stdout: "ok\n", stderr: "" }])
+  } finally {
+    if (saved.url === undefined) delete process.env.CHARIOX_KERNEL_URL; else process.env.CHARIOX_KERNEL_URL = saved.url
+    if (saved.token === undefined) delete process.env.CHARIOX_AGENT_CLI_TOKEN; else process.env.CHARIOX_AGENT_CLI_TOKEN = saved.token
+    if (saved.port === undefined) delete process.env.CHARIOX_KERNEL_PORT; else process.env.CHARIOX_KERNEL_PORT = saved.port
+    if (saved.socket === undefined) delete process.env.CHARIOX_DAEMON_SOCKET; else process.env.CHARIOX_DAEMON_SOCKET = saved.socket
+    process.exitCode = saved.exit
+    await kernel.close()
+  }
+})
