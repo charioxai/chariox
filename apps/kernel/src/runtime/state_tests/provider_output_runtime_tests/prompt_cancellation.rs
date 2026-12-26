@@ -3061,7 +3061,10 @@ async fn completed_prompt_abort_retries_pending_output_publication_quietly() {
         .owned
         .provider_store
         .write()
-        .push_finished_structured_output_poll_for_test(dispatch.provider_run_id.clone(), Ok(None));
+        .push_finished_structured_output_poll_for_test(
+            dispatch.provider_run_id.clone(),
+            Ok(Some(Default::default())),
+        );
     let publication_guard = runtime
         .owned
         .provider_store
