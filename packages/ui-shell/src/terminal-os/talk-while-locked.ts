@@ -55,7 +55,7 @@ export function useTalkWhileLocked(
   const now = desired === undefined ? null : JSON.stringify([phone, desired?.session_id ?? null, desired?.agent_id ?? null])
   useEffect(() => {
     if (!phone || !unlocked || desired === undefined || now === null || told === now) return
-    if (sameTalkAgent(desired, savedTalkTo)) {
+    if (told === null && sameTalkAgent(desired, savedTalkTo)) {
       setTold(now)
       return
     }

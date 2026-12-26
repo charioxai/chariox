@@ -6,7 +6,7 @@ import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import { act } from "react"
 import { glassMarks } from "./glass-mark.js"
-import { id, mount } from "./shell-test-support.js"
+import { FakeKernel, id, mount } from "./shell-test-support.js"
 
 const locked = {
   pin_configured: true,
@@ -348,6 +348,15 @@ test("row 2507: choosing a second assistant on the phone persists in the kernel,
       const command = (request as { Device?: { command?: Record<string, unknown> } }).Device?.command
       if (command?.op === "lock" && command.action === "talk_to") {
         asked.push(command)
+        savedTalkTo = command.agent as { session_id: string; agent_id: string } | undefined
+        lock = { ...lock, ...(savedTalkTo ? { talk_to: savedTalkTo } : {}) }
+        if (!savedTalkTo) delete lock.talk_to
+        queueMicrotask(() => {
+          shell.kernel.emit({
+            event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: JSON.stringify(lock),
+            body: { snapshot: { data: { result: { op: "lock", lock } } } },
+          } as never)
+        })
         return { Device: { result: { op: "lock", lock } } } as T
       }
       return send<T>(request)
@@ -384,5 +393,114 @@ test("row 2507: choosing a second assistant on the phone persists in the kernel,
     const pill = shell.doc.querySelector<HTMLElement>("[data-voice-conversation-pill]")
     assert.ok(pill, "Talk pill renders")
     assert.match(pill.querySelector(".voice-pill-agent")?.textContent ?? "", /Work/, "Talk pill shows Work receives it")
+    // End Talk, open a Room, then close that Room and return Home: the chosen assistant (Work) must survive!
+    await act(async () => { talkBtn.click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+    await shell.openRoom()
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    const moreBtn = shell.doc.querySelector<HTMLButtonElement>(".phone-more-trigger")
+    assert.ok(moreBtn, "phone window menu trigger is present")
+    await act(async () => { moreBtn.click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+    const closeRoomBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='phone-close-window']")
+    assert.ok(closeRoomBtn, "Close window menu item is present")
+    await act(async () => { closeRoomBtn.click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+    const homeInputAfterRoom = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+    assert.equal(homeInputAfterRoom.placeholder, "Ask Work…", "returning Home after visiting a Room keeps Work chosen")
+    assert.deepEqual(
+      asked[asked.length - 1]?.agent,
+      { session_id: second.thread.session_id, agent_id: second.thread.agent_id },
+      "returning Home re-syncs Work as kernel talk_to",
+    )
   }
+})
+
+test("multi-machine reload does not clobber phone talk_to when another machine's assistants load first", async (t) => {
+  const savedWork = {
+    assistant_id: "asst-work",
+    name: "Work",
+    is_default: false,
+    provider: "claude",
+    model: "claude-sonnet-4-6",
+    effort: "medium",
+    account_profile: null,
+    activity: "idle" as const,
+    created_at_ms: 2_000,
+    default_since_ms: null,
+    machine_alias: "phone",
+    thread: { session_id: "room-asst-work", agent_id: "agent-asst-work" },
+  }
+  const remoteOther = {
+    assistant_id: "asst-remote",
+    name: "Laptop",
+    is_default: true,
+    provider: "claude",
+    model: "claude-sonnet-4-6",
+    effort: "medium",
+    account_profile: null,
+    activity: "idle" as const,
+    created_at_ms: 1_000,
+    default_since_ms: 1_000,
+    machine_alias: "laptop",
+    thread: { session_id: "room-remote", agent_id: "agent-remote" },
+  }
+  const phone = new FakeKernel(id("phone"))
+  const remote = new FakeKernel(id("remote"))
+  phone.assistants = [savedWork]
+  remote.assistants = [remoteOther]
+  // Hold phone's RoomListSnapshot while remote's assistants load first.
+  let releasePhoneSnapshot!: () => void
+  const phoneSnapshotGate = new Promise<void>(resolve => { releasePhoneSnapshot = resolve })
+  const asked: Record<string, unknown>[] = []
+  const lock = {
+    ...locked,
+    locked: false,
+    chariox_locked: false,
+    talk_while_locked: true,
+    talk_to: { session_id: savedWork.thread.session_id, agent_id: savedWork.thread.agent_id },
+  }
+  const origPhoneSend = phone.send.bind(phone)
+  phone.send = async function<T>(request: Parameters<typeof origPhoneSend>[0]): Promise<T> {
+    if ("GetRoomListSnapshot" in request) await phoneSnapshotGate
+    const command = (request as { Device?: { command?: Record<string, unknown> } }).Device?.command
+    if (command?.op === "lock" && command.action === "talk_to") {
+      asked.push(command)
+      return { Device: { result: { op: "lock", lock } } } as T
+    }
+    return origPhoneSend<T>(request)
+  }
+  const shell = await mount(t, {
+    compact: true,
+    url: "https://phone.chariox.test/",
+    entries: [
+      { kernelId: id("phone"), displayName: "phone", issuer: "cloud", presence: "online" },
+      { kernelId: id("remote"), displayName: "laptop", issuer: "cloud", presence: "online" },
+    ],
+    kernels: [phone, remote],
+    localKernelId: id("phone"),
+  })
+  await act(async () => remote.setStatus({ state: "ready", protocol: 1101 }))
+  await act(async () => phone.setStatus({ state: "ready", protocol: 1101 }))
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  // Remote's assistants are already in navigator.assistants while phone's snapshot is still gated.
+  assert.ok(id("remote") in shell.navigator.assistants.get(), "remote machine's assistants loaded first")
+  assert.equal(id("phone") in shell.navigator.assistants.get(), false, "phone's own assistants have not arrived yet")
+
+  // Push lock state before phone's own RoomListSnapshot arrives.
+  await act(async () => {
+    phone.emit({
+      event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: "r-multi-1",
+      body: { snapshot: { data: { result: { op: "lock", lock } } } },
+    } as never)
+  })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+  assert.equal(asked.some(cmd => !cmd.agent), false, "must not send talk_to: None before phone kernel's own assistants arrive")
+
+  // Release phone's RoomListSnapshot: Work is restored cleanly without ever wiping talk_to.
+  releasePhoneSnapshot()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+  const input = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(input.placeholder, "Ask Work…", "phone Home restores Work once phone's own assistants arrive")
+  assert.equal(asked.some(cmd => !cmd.agent), false, "still never cleared talk_to")
 })

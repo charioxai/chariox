@@ -283,6 +283,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   useEffect(() => () => ownedAssistantsController?.dispose(), [ownedAssistantsController])
   const assistantsController = providedAssistants ?? ownedAssistantsController!
   const assistantRows = useStore(assistantsController.rows)
+  const assistantsByKernel = useStore(navigator.assistants)
   const assistantMachinesRef = useRef<readonly { readonly id: KernelId; readonly name: string }[]>([])
   const nextAssistantMachines = useMemo(() => kernelChoicesOutline.map(kernel => ({ id: kernel.id, name: kernel.name })), [kernelChoicesOutline])
   if (nextAssistantMachines.length !== assistantMachinesRef.current.length || nextAssistantMachines.some((m, i) => m.id !== assistantMachinesRef.current[i]!.id || m.name !== assistantMachinesRef.current[i]!.name)) {
@@ -1088,6 +1089,11 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       && row.agent_id === syncedKernelTalkTo.agent_id
     ) ?? null
   }, [phoneLockKernel, syncedKernelTalkTo, assistantRows])
+  useEffect(() => {
+    if (floating && chosenPhoneAssistantKey === null && kernelHomeAssistant) {
+      setChosenPhoneAssistantKey(assistantKey(kernelHomeAssistant))
+    }
+  }, [floating, chosenPhoneAssistantKey, kernelHomeAssistant])
   const phoneHomeAssistant = useMemo(() => {
     if (!floating) return null
     if (chosenPhoneAssistantKey !== null) {
@@ -1102,12 +1108,14 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       : floating && phoneHomeAssistant?.session_id && phoneHomeAssistant.agent_id
         ? { kernelId: phoneHomeAssistant.kernel_id, sessionId: phoneHomeAssistant.session_id, agentId: phoneHomeAssistant.agent_id }
         : null
-  // Never clobber a kernel-persisted talk_to before the page has matched it against the loaded assistants list.
+  const phoneLockAssistantsLoaded = phoneLockKernel !== null
+    && (phoneLockKernel in assistantsByKernel || assistantRows.some(row => row.kernel_id === phoneLockKernel))
+  // Never clobber a kernel-persisted talk_to before phoneLockKernel's own assistants snapshot has arrived.
   const waitingForKernelAssistant = chosenPhoneAssistantKey === null
     && syncedKernelTalkTo !== null
     && syncedKernelTalkTo !== undefined
     && talkingTo === null
-    && assistantRows.length === 0
+    && !phoneLockAssistantsLoaded
   const talkSyncTarget = syncedKernelTalkTo === undefined || waitingForKernelAssistant ? undefined : talkingTo
   const { asksAboutTalk, savedTalkTo } = useTalkWhileLocked(navigator, kernelChoicesOutline, phoneLockKernel, talkSyncTarget, Boolean(kiosk))
   useEffect(() => {
