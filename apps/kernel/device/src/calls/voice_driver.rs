@@ -16,43 +16,54 @@ use tokio::task::JoinHandle;
 
 const CAPTURE_CHANNEL_CAPACITY: usize = 128;
 const OUTBOUND_TICK_INTERVAL: Duration = Duration::from_millis(20);
-/// Keep an active call open across brief TTS/STT glitches (row 2498), but end the call once
-/// consecutive failures — or continuous broken voice beyond [`BROKEN_VOICE_TIMEOUT`] (strictly
-/// under `SPEAK_WAIT` = 20 s so a silent caller is never left on a dead line) — prove the voice
-/// is genuinely broken rather than transiently interrupted.
-const MAX_CONSECUTIVE_TTS_FAILURES: usize = 3;
-const MAX_CONSECUTIVE_STT_FAILURES: usize = 5;
-const BROKEN_VOICE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Staggered retry delays when fallback TTS fails transiently (row 2498): waiting sentences stay
+/// queued in order and are spoken as soon as voice recovers, with no arbitrary hang-up timer.
+const TTS_RETRY_BACKOFFS: [Duration; 4] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
+fn tts_retry_delay(attempt: u32) -> Duration {
+    let idx = usize::try_from(attempt.saturating_sub(1))
+        .unwrap_or(TTS_RETRY_BACKOFFS.len() - 1)
+        .min(TTS_RETRY_BACKOFFS.len() - 1);
+    TTS_RETRY_BACKOFFS[idx]
+}
+
+/// Returns true only when the voice error is permanent (no voice can come back, e.g. missing
+/// local voice model or invalid credentials). Transient process/network failures stay retryable
+/// so an active call is never hung up during a brief outage (row 2498).
+fn is_unrecoverable_voice_error(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::RelayTransport {
+            retryable: false,
+            code,
+            ..
+        } if code != "voice_synthesis_timeout"
+    ) || matches!(
+        error,
+        DaemonError::ExternalRequestFailed {
+            retryable: false,
+            ..
+        }
+    )
+}
+
+type InFlightTts = (String, JoinHandle<Result<Vec<u8>, DaemonError>>);
 
 /// Runs a full-duplex call voice loop with independent capture reading, 20 ms paced playback
 /// replenishment, and background Whisper/Piper inference so audio keeps flowing and barge-in
 /// interrupts promptly even during slow inference. Guarantees unconditional capture and playback
 /// teardown on success, error, max duration, or cancellation.
 pub async fn run_call_voice_duplex_owned(
-    session: CallAgentSession,
-    capture: Box<dyn CallAudioCapture>,
-    cancel: Arc<AtomicBool>,
-    conversation: impl DuplexConversation,
-    initial_greeting: Option<String>,
-) -> Result<DuplexCallRunSummary, DaemonError> {
-    run_call_voice_duplex_owned_with_broken_voice_timeout(
-        session,
-        capture,
-        cancel,
-        conversation,
-        initial_greeting,
-        BROKEN_VOICE_TIMEOUT,
-    )
-    .await
-}
-
-pub(super) async fn run_call_voice_duplex_owned_with_broken_voice_timeout(
     mut session: CallAgentSession,
     mut capture: Box<dyn CallAudioCapture>,
     cancel: Arc<AtomicBool>,
     mut conversation: impl DuplexConversation,
     initial_greeting: Option<String>,
-    broken_voice_timeout: Duration,
 ) -> Result<DuplexCallRunSummary, DaemonError> {
     let mut summary = DuplexCallRunSummary {
         frames_processed: 0,
@@ -94,15 +105,14 @@ pub(super) async fn run_call_voice_duplex_owned_with_broken_voice_timeout(
             )
         })?;
 
-    let mut in_flight_tts: Option<JoinHandle<Result<Vec<u8>, DaemonError>>> = None;
+    let mut in_flight_tts: Option<InFlightTts> = None;
+    let mut tts_retry_at: Option<tokio::time::Instant> = None;
+    let mut tts_retry_attempt: u32 = 0;
     let mut warm_task: Option<JoinHandle<()>> = None;
     // A second utterance interrupts audio, not the preceding message. Poll
     // transcription in capture order, one recognition at a time.
     let mut turns: VecDeque<CallFuture<'static, String>> = VecDeque::new();
     let mut capture_eof = false;
-    let mut consecutive_tts_failures: usize = 0;
-    let mut first_tts_failure: Option<(tokio::time::Instant, String)> = None;
-    let mut consecutive_stt_failures: usize = 0;
     let mut pacer = PlaybackPacer::new();
     let sink = session.sink_arc();
     let speech_notify = conversation.speech_notify();
@@ -112,7 +122,8 @@ pub(super) async fn run_call_voice_duplex_owned_with_broken_voice_timeout(
         if let Some(greeting) = initial_greeting.as_deref() {
             if let Some(first_sentence) = session.prepare_greeting_sentences(greeting) {
                 session.mark_opening_greeting_pending();
-                in_flight_tts = Some(session.spawn_synthesize_sentence(first_sentence));
+                let task = session.spawn_synthesize_sentence(first_sentence.clone());
+                in_flight_tts = Some((first_sentence, task));
             }
         }
 
@@ -125,28 +136,37 @@ pub(super) async fn run_call_voice_duplex_owned_with_broken_voice_timeout(
                 break;
             }
 
-            if !session.is_agent_speaking() && in_flight_tts.is_none() {
+            if capture_eof && tts_retry_at.is_some() {
+                tts_retry_at = None;
+                tts_retry_attempt = 0;
+                session.clear_pending_sentences();
+            }
+
+            if !session.is_agent_speaking() && in_flight_tts.is_none() && tts_retry_at.is_none() {
                 if let Some(speech) = conversation.next_speech(session.caller_speaking()) {
                     if let Some(first) = session.prepare_greeting_sentences(&speech) {
-                        in_flight_tts = Some(session.spawn_synthesize_sentence(first));
+                        let task = session.spawn_synthesize_sentence(first.clone());
+                        in_flight_tts = Some((first, task));
                     }
                 }
             }
             // Keep at most one sentence ahead. Leave its result in the task
             // until playback drains so an interruption can discard the rest.
-            if in_flight_tts.is_none() {
+            if in_flight_tts.is_none() && tts_retry_at.is_none() && !capture_eof {
                 if let Some(next_sentence) = session.pop_next_pending_sentence() {
-                    in_flight_tts = Some(session.spawn_synthesize_sentence(next_sentence));
+                    let task = session.spawn_synthesize_sentence(next_sentence.clone());
+                    in_flight_tts = Some((next_sentence, task));
                 }
             }
 
             let has_outbound = session.has_outbound_pcm();
             let has_tts = in_flight_tts.is_some();
+            let has_retry = tts_retry_at.is_some();
             let has_turn = !turns.is_empty();
             let wait_for_speech =
-                !session.is_agent_speaking() && !has_tts && speech_notify.is_some();
+                !session.is_agent_speaking() && !has_tts && !has_retry && speech_notify.is_some();
 
-            if capture_eof && !has_outbound && !has_tts && !has_turn {
+            if capture_eof && !has_outbound && !has_tts && !has_retry && !has_turn {
                 break;
             }
 
@@ -154,6 +174,11 @@ pub(super) async fn run_call_voice_duplex_owned_with_broken_voice_timeout(
                 () = async {
                     speech_notify.as_ref().expect("guarded by wait_for_speech").notified().await;
                 }, if wait_for_speech => {}
+                () = async {
+                    tokio::time::sleep_until(tts_retry_at.expect("guarded by has_retry")).await;
+                }, if has_retry => {
+                    tts_retry_at = None;
+                }
                 maybe_frame = frame_rx.recv(), if !capture_eof => {
                     let Some(frame) = maybe_frame else {
                         capture_eof = true;
@@ -180,9 +205,11 @@ pub(super) async fn run_call_voice_duplex_owned_with_broken_voice_timeout(
                         }
                         CallLoopEvent::BargeInInterrupted => {
                             pacer.reset_burst();
-                            if let Some(tts) = in_flight_tts.take() {
+                            if let Some((_, tts)) = in_flight_tts.take() {
                                 tts.abort();
                             }
+                            tts_retry_at = None;
+                            tts_retry_attempt = 0;
                             schedule_warm_sink(&mut warm_task, &sink);
                         }
                         CallLoopEvent::SpeechStarted => {
@@ -205,28 +232,8 @@ pub(super) async fn run_call_voice_duplex_owned_with_broken_voice_timeout(
                     conversation.on_event(&event, session.is_agent_speaking());
                 }
                 _ = playback_tick.tick() => {
-                    if let Some((since, _)) = first_tts_failure.as_ref() {
-                        if since.elapsed() >= broken_voice_timeout && !has_tts && !has_outbound {
-                            let (_, last_error) = first_tts_failure.take().expect("checked above");
-                            crate::logging::warn_with_fields(
-                                "calls.voice",
-                                "call voice stayed broken past timeout; ending call",
-                                serde_json::json!({
-                                    "call_id": session.call_id(),
-                                    "consecutive_failures": consecutive_tts_failures,
-                                    "broken_ms": broken_voice_timeout.as_millis() as u64,
-                                    "error": last_error,
-                                }),
-                            );
-                            return Err(super::refuse(
-                                "calls_tts_failed",
-                                format!("Call voice stayed broken: {last_error}"),
-                                true,
-                            ));
-                        }
-                    }
                     if !has_outbound {
-                        session.update_speaking(has_tts);
+                        session.update_speaking(has_tts || has_retry);
                         if !session.is_agent_speaking() {
                             session.finish_outbound_playback()?;
                             pacer.reset_burst();
@@ -237,112 +244,78 @@ pub(super) async fn run_call_voice_duplex_owned_with_broken_voice_timeout(
                         }
                         continue;
                     }
-                    flush_due_outbound(&mut session, &mut pacer, &mut summary, &mut conversation, has_tts)?;
-                    session.update_speaking(has_tts);
+                    flush_due_outbound(&mut session, &mut pacer, &mut summary, &mut conversation, has_tts || has_retry)?;
+                    session.update_speaking(has_tts || has_retry);
                     if !session.is_agent_speaking() {
                         pacer.reset_burst();
                         // Between two sentences of one reply the line is briefly idle; the reply ends with the last.
-                        if !has_tts {
+                        if !has_tts && !has_retry {
                             conversation.on_stage(LoopStage::ReplyFinished);
                         }
                     }
                 }
 
                 tts_res = async {
-                    in_flight_tts.as_mut().expect("guarded by has_tts").await
+                    (&mut in_flight_tts.as_mut().expect("guarded by has_tts").1).await
                 }, if has_tts && !has_outbound => {
-                    in_flight_tts = None;
+                    let (sentence, _) = in_flight_tts.take().expect("guarded by has_tts");
                     let pcm = match tts_res {
                         Ok(Ok(pcm)) => {
-                            consecutive_tts_failures = 0;
-                            first_tts_failure = None;
+                            tts_retry_attempt = 0;
+                            tts_retry_at = None;
                             pcm
                         }
                         Ok(Err(error)) => {
-                            consecutive_tts_failures += 1;
-                            if first_tts_failure.is_none() {
-                                first_tts_failure =
-                                    Some((tokio::time::Instant::now(), error.to_string()));
-                            }
-                            while session.pop_next_pending_sentence().is_some() {}
-                            session.update_speaking(false);
-                            pacer.reset_burst();
-                            conversation.on_stage(LoopStage::ReplyFinished);
-                            conversation.on_event(
-                                if session.caller_speaking() {
-                                    &CallLoopEvent::Listening
-                                } else {
-                                    &CallLoopEvent::Silent
-                                },
-                                false,
-                            );
-                            if consecutive_tts_failures >= MAX_CONSECUTIVE_TTS_FAILURES {
+                            if is_unrecoverable_voice_error(&error) {
                                 crate::logging::warn_with_fields(
                                     "calls.voice",
-                                    "call voice stayed broken across consecutive clips; ending call",
+                                    "call voice cannot recover; ending call",
                                     serde_json::json!({
                                         "call_id": session.call_id(),
-                                        "consecutive_failures": consecutive_tts_failures,
                                         "error": error.to_string(),
                                     }),
                                 );
                                 return Err(error);
                             }
-                            crate::logging::warn_with_fields(
-                                "calls.voice",
-                                "call voice clip synthesis failed; keeping call open",
-                                serde_json::json!({
-                                    "call_id": session.call_id(),
-                                    "consecutive_failures": consecutive_tts_failures,
-                                    "error": error.to_string(),
-                                }),
-                            );
+                            session.requeue_pending_sentence_front(sentence);
+                            tts_retry_attempt = tts_retry_attempt.saturating_add(1);
+                            let retry_in = tts_retry_delay(tts_retry_attempt);
+                            tts_retry_at = Some(tokio::time::Instant::now() + retry_in);
+                            session.update_speaking(true);
+                            pacer.reset_burst();
+                            if tts_retry_attempt == 1 || tts_retry_attempt.is_multiple_of(5) {
+                                crate::logging::warn_with_fields(
+                                    "calls.voice",
+                                    "call voice clip synthesis failed; keeping call open and queued sentences",
+                                    serde_json::json!({
+                                        "call_id": session.call_id(),
+                                        "attempt": tts_retry_attempt,
+                                        "retry_ms": retry_in.as_millis() as u64,
+                                        "error": error.to_string(),
+                                    }),
+                                );
+                            }
                             continue;
                         }
                         Err(error) => {
-                            consecutive_tts_failures += 1;
-                            while session.pop_next_pending_sentence().is_some() {}
-                            session.update_speaking(false);
+                            session.requeue_pending_sentence_front(sentence);
+                            tts_retry_attempt = tts_retry_attempt.saturating_add(1);
+                            let retry_in = tts_retry_delay(tts_retry_attempt);
+                            tts_retry_at = Some(tokio::time::Instant::now() + retry_in);
+                            session.update_speaking(true);
                             pacer.reset_burst();
-                            conversation.on_stage(LoopStage::ReplyFinished);
-                            conversation.on_event(
-                                if session.caller_speaking() {
-                                    &CallLoopEvent::Listening
-                                } else {
-                                    &CallLoopEvent::Silent
-                                },
-                                false,
-                            );
-                            let err = super::refuse(
-                                "calls_tts_failed",
-                                format!("Background TTS task failed: {error}."),
-                                true,
-                            );
-                            if first_tts_failure.is_none() {
-                                first_tts_failure =
-                                    Some((tokio::time::Instant::now(), err.to_string()));
-                            }
-                            if consecutive_tts_failures >= MAX_CONSECUTIVE_TTS_FAILURES {
+                            if tts_retry_attempt == 1 || tts_retry_attempt.is_multiple_of(5) {
                                 crate::logging::warn_with_fields(
                                     "calls.voice",
-                                    "background TTS task stayed broken across consecutive clips; ending call",
+                                    "background TTS task failed; keeping call open and queued sentences",
                                     serde_json::json!({
                                         "call_id": session.call_id(),
-                                        "consecutive_failures": consecutive_tts_failures,
-                                        "error": err.to_string(),
+                                        "attempt": tts_retry_attempt,
+                                        "retry_ms": retry_in.as_millis() as u64,
+                                        "error": error.to_string(),
                                     }),
                                 );
-                                return Err(err);
                             }
-                            crate::logging::warn_with_fields(
-                                "calls.voice",
-                                "background TTS task failed; keeping call open",
-                                serde_json::json!({
-                                    "call_id": session.call_id(),
-                                    "consecutive_failures": consecutive_tts_failures,
-                                    "error": err.to_string(),
-                                }),
-                            );
                             continue;
                         }
                     };
@@ -361,19 +334,14 @@ pub(super) async fn run_call_voice_duplex_owned_with_broken_voice_timeout(
                 text = async { turns.front_mut().expect("pending transcription").await }, if has_turn => {
                     turns.pop_front();
                     let text = match text {
-                        Ok(text) => {
-                            consecutive_stt_failures = 0;
-                            text
-                        }
+                        Ok(text) => text,
                         Err(error) => {
-                            consecutive_stt_failures += 1;
-                            if consecutive_stt_failures >= MAX_CONSECUTIVE_STT_FAILURES {
+                            if is_unrecoverable_voice_error(&error) {
                                 crate::logging::warn_with_fields(
                                     "calls.voice",
-                                    "caller transcription stayed broken across consecutive turns; ending call",
+                                    "caller transcription cannot recover; ending call",
                                     serde_json::json!({
                                         "call_id": session.call_id(),
-                                        "consecutive_failures": consecutive_stt_failures,
                                         "error": error.to_string(),
                                     }),
                                 );
@@ -384,7 +352,6 @@ pub(super) async fn run_call_voice_duplex_owned_with_broken_voice_timeout(
                                 "caller transcription failed; keeping call open",
                                 serde_json::json!({
                                     "call_id": session.call_id(),
-                                    "consecutive_failures": consecutive_stt_failures,
                                     "error": error.to_string(),
                                 }),
                             );
@@ -424,7 +391,7 @@ pub(super) async fn run_call_voice_duplex_owned_with_broken_voice_timeout(
 
     // Unconditional teardown: abort all background inference tasks, stop playback, and ensure
     // the capture thread calls `capture.stop_capture()` and exits before returning.
-    if let Some(tts) = in_flight_tts.take() {
+    if let Some((_, tts)) = in_flight_tts.take() {
         tts.abort();
     }
     if let Some(task) = warm_task.take() {

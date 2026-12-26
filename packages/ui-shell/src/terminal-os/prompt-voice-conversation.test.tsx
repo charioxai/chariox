@@ -85,6 +85,19 @@ test("Row 1248: Prompt bar Talk button starts a live voice conversation with no 
   await settle(20)
   assert.equal(audio.downlinkStops, 1, "barge-in stop_playback halts downlink audio")
 
+  // 3b. While reconnecting, Talk leaves "speaking", shows "Reconnecting", and returns to "listening" once recovered.
+  await act(async () => {
+    shell.kernel.emitVoiceConversation("voice-1", { kind: "state", state: "reconnecting" })
+  })
+  await settle(20)
+  assert.equal(talkBtn.dataset.voiceState, "reconnecting")
+  assert.equal(talkBtn.dataset.tooltip, "Reconnecting — press to end")
+  await act(async () => {
+    shell.kernel.emitVoiceConversation("voice-1", { kind: "state", state: "listening" })
+  })
+  await settle(20)
+  assert.equal(talkBtn.dataset.voiceState, "listening")
+
   // 4. Talk stays active when switching to another window (Voice everywhere).
   await shell.click("[data-dock-item='files']")
   await settle(30)

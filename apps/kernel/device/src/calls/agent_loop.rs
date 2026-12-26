@@ -1246,6 +1246,14 @@ impl CallAgentSession {
         self.pending_outbound_sentences.pop_front()
     }
 
+    pub fn requeue_pending_sentence_front(&mut self, sentence: String) {
+        self.pending_outbound_sentences.push_front(sentence);
+    }
+
+    pub fn clear_pending_sentences(&mut self) {
+        self.pending_outbound_sentences.clear();
+    }
+
     pub fn update_speaking(&mut self, synthesizing: bool) {
         // A caller can interrupt even in the gap between two sentences.
         self.agent_speaking =

@@ -2100,10 +2100,26 @@ async fn failed_voice_clip_or_transcription_never_hangs_up_active_call() {
         let _ = tx.send(silence_frame_20ms());
     }
     let reply_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-    while sink.pcm_bytes().is_empty() && std::time::Instant::now() < reply_deadline {
+    while !tts
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s == "Yes, I am still here.")
+        && std::time::Instant::now() < reply_deadline
+    {
         let _ = tx.send(silence_frame_20ms());
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
+    assert!(
+        tts.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s == "Yes, I am still here."),
+        "voice must recover on the same call once TTS/STT works again: {:?}",
+        tts.calls.lock().unwrap()
+    );
     assert!(
         !sink.pcm_bytes().is_empty(),
         "voice must recover on the same call once TTS/STT works again"
@@ -2119,20 +2135,36 @@ async fn failed_voice_clip_or_transcription_never_hangs_up_active_call() {
     assert_eq!(summary.turns_completed, 1);
 }
 
+struct PermanentMissingVoiceTts;
+
+impl TtsEngine for PermanentMissingVoiceTts {
+    fn synthesize(
+        &self,
+        _dir: &std::path::Path,
+        _voice: &crate::voice::catalog::VoiceSpec,
+        _text: &str,
+    ) -> Result<SynthesizedAudio, DaemonError> {
+        Err(super::refuse(
+            "voice_model_missing",
+            "The local voice model is not downloaded. Download it, then try again.",
+            false,
+        ))
+    }
+
+    fn release(&self) {}
+}
+
 #[tokio::test]
-async fn voice_staying_broken_past_timeout_ends_active_call() {
-    let dir = TestTempDir::new("chariox-r2498-broken-voice-timeout");
-    let tts = Arc::new(FlakyOutageTts {
-        fail_first: AtomicUsize::new(10),
-        calls: Mutex::new(Vec::new()),
-    });
+async fn unrecoverable_voice_error_ends_active_call_with_clear_reason() {
+    let dir = TestTempDir::new("chariox-r2498-unrecoverable-voice");
+    let tts = Arc::new(PermanentMissingVoiceTts);
     let transcriber = Arc::new(FlakyOutageTranscriber {
         fail_first: AtomicUsize::new(0),
         calls: AtomicUsize::new(0),
     });
     let sink = Arc::new(BufferCallAudioSink::new());
     let cfg = CallAgentConfig::new(
-        "2498-timeout",
+        "2498-unrecoverable",
         "0",
         "+14155550199",
         ModemCallDirection::Incoming,
@@ -2144,7 +2176,7 @@ async fn voice_staying_broken_past_timeout_ends_active_call() {
         Arc::new(StaticResponder {
             reply: Ok("Unreachable".to_string()),
         }),
-        tts.clone(),
+        tts,
         sink.clone(),
     );
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2153,16 +2185,13 @@ async fn voice_staying_broken_past_timeout_ends_active_call() {
         stops: Arc::new(AtomicUsize::new(0)),
     });
     let cancel = Arc::new(AtomicBool::new(false));
-    let driver = tokio::spawn(
-        super::voice_driver::run_call_voice_duplex_owned_with_broken_voice_timeout(
-            session,
-            capture,
-            cancel,
-            ResponderOnly,
-            Some("Greeting that fails and never recovers.".to_string()),
-            std::time::Duration::from_millis(120),
-        ),
-    );
+    let driver = tokio::spawn(super::voice_driver::run_call_voice_duplex_owned(
+        session,
+        capture,
+        cancel,
+        ResponderOnly,
+        Some("Greeting when no voice can come back.".to_string()),
+    ));
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
     while !driver.is_finished() && std::time::Instant::now() < deadline {
@@ -2171,15 +2200,15 @@ async fn voice_staying_broken_past_timeout_ends_active_call() {
     }
     assert!(
         driver.is_finished(),
-        "a voice that stays broken past the timeout must end the call even without another reply"
+        "an unrecoverable voice error must end the call immediately"
     );
     let err = driver
         .await
         .unwrap()
-        .expect_err("broken voice past timeout must return Err to end the call");
+        .expect_err("unrecoverable voice error must return Err with a clear reason");
     assert!(
-        err.to_string().contains("stayed broken"),
-        "expected broken-voice error, got: {err}"
+        err.to_string().contains("voice_model_missing"),
+        "expected voice_model_missing error, got: {err}"
     );
     assert!(
         sink.pcm_bytes().is_empty(),

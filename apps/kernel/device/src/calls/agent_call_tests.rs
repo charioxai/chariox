@@ -765,92 +765,126 @@ async fn a_broken_voice_ends_the_agents_call() {
         }
     };
 
-    // 1. A single transient clip failure keeps the call open: the caller hears silence (no
-    //    partial or corrupt audio), their words still reach the agent, and a subsequent
-    //    successful clip resets the consecutive-failure streak.
+    // 1. Transient TTS outage mid-reply: Sentence 1 plays, then TTS breaks before Sentence 2.
+    //    The call stays up across multiple retries, Sentences 2 & 3 are kept in order and spoken
+    //    once voice recovers, and Sentence 1 is never spoken twice.
+    let hold_first = phone.voice.tts.hold("First sentence before outage.");
+    let multi_turn = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move {
+            conversation
+                .speak(
+                    "First sentence before outage. Second sentence kept during outage. Third sentence after recovery.",
+                    true,
+                )
+                .await
+        })
+    };
+    let wait_first_started = Instant::now() + Duration::from_secs(5);
+    while !phone
+        .voice
+        .tts
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s == "First sentence before outage.")
+    {
+        assert!(
+            Instant::now() < wait_first_started,
+            "first sentence did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Break TTS transiently before releasing sentence 1 so sentence 2 fails synthesis.
     phone
         .voice
         .tts
         .broken
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let pcm_before_transient = phone.voice.sink.pcm_bytes().len();
-    let transient_turn = {
-        let conversation = conversation.clone();
-        tokio::spawn(async move { conversation.speak("First clip fails.", true).await })
-    };
-    wait_failed_count(1).await;
-    phone.until_quiet(&conversation).await;
+    drop(hold_first);
+
+    // Wait through 3+ failed retry attempts on sentence 2 (proving no arbitrary 3-clip hangup).
+    wait_failed_count(3).await;
     assert_eq!(
         phone.modem.get_call("0", &modem_call).unwrap().state,
         ModemCallState::Active,
-        "a single transient TTS failure must not hang up the active call"
-    );
-    assert_eq!(
-        phone.voice.sink.pcm_bytes().len(),
-        pcm_before_transient,
-        "caller hears silence (zero broken PCM) when the clip fails"
-    );
-    phone.voice.caller_says("Hello, are you there?");
-    assert_eq!(
-        transient_turn.await.unwrap().0,
-        Heard::Reply("Hello, are you there?".into()),
-        "caller speech still reaches the agent after a transient clip failure"
+        "transient TTS outage must keep the active call open across retries"
     );
 
-    // Recovery resets the failure streak and speaks normally.
+    // Restore voice: sentence 2 and sentence 3 must be spoken in order without repeating sentence 1.
     phone
         .voice
         .tts
         .broken
         .store(false, std::sync::atomic::Ordering::SeqCst);
-    let recovered_turn = {
-        let conversation = conversation.clone();
-        tokio::spawn(async move { conversation.speak("Yes, I am here.", true).await })
-    };
-    phone.until_spoken("Yes, I am here.").await;
+    phone.until_spoken("Third sentence after recovery.").await;
     phone.until_quiet(&conversation).await;
-    assert!(
-        phone.voice.sink.pcm_bytes().len() > pcm_before_transient,
-        "recovered voice plays audio to the caller"
-    );
-    phone.voice.caller_says("Great, thanks.");
+    let spoken = phone.voice.tts.calls.lock().unwrap().clone();
+    let s1_count = spoken
+        .iter()
+        .filter(|s| s.as_str() == "First sentence before outage.")
+        .count();
+    let s2_count = spoken
+        .iter()
+        .filter(|s| s.as_str() == "Second sentence kept during outage.")
+        .count();
+    let s3_count = spoken
+        .iter()
+        .filter(|s| s.as_str() == "Third sentence after recovery.")
+        .count();
+    assert_eq!(s1_count, 1, "sentence 1 must never be repeated: {spoken:?}");
     assert_eq!(
-        recovered_turn.await.unwrap().0,
-        Heard::Reply("Great, thanks.".into())
+        s2_count, 1,
+        "sentence 2 must be kept and spoken once: {spoken:?}"
+    );
+    assert_eq!(
+        s3_count, 1,
+        "sentence 3 must be kept and spoken once: {spoken:?}"
+    );
+    phone.voice.caller_says("Got all three sentences.");
+    assert_eq!(
+        multi_turn.await.unwrap().0,
+        Heard::Reply("Got all three sentences.".into())
     );
 
-    // 2. A voice that stays broken across 3 consecutive clips ends the call cleanly:
-    //    failures 1 and 2 keep the call open with silence on the line; failure 3 ends it.
+    // 2. A caller who speaks during a transient TTS outage interrupts the waiting sentences and
+    //    their speech still reaches the agent.
     phone
         .voice
         .tts
         .broken
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let pcm_before_broken = phone.voice.sink.pcm_bytes().len();
-    for (idx, caller_line) in ["Still there?", "Can you hear me?"].into_iter().enumerate() {
-        let attempt = {
-            let conversation = conversation.clone();
-            let text = format!("Broken clip {}.", idx + 1);
-            tokio::spawn(async move { conversation.speak(&text, true).await })
-        };
-        wait_failed_count(2 + idx).await;
-        phone.until_quiet(&conversation).await;
-        assert_eq!(
-            phone.modem.get_call("0", &modem_call).unwrap().state,
-            ModemCallState::Active,
-            "call remains open on broken clip {}",
-            idx + 1
-        );
-        assert_eq!(
-            phone.voice.sink.pcm_bytes().len(),
-            pcm_before_broken,
-            "caller hears silence on broken clip {}",
-            idx + 1
-        );
-        phone.voice.caller_says(caller_line);
-        assert_eq!(attempt.await.unwrap().0, Heard::Reply(caller_line.into()));
-    }
+    let failed_before_barge = phone.voice.tts.failed_calls.lock().unwrap().len();
+    let barge_turn = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move {
+            conversation
+                .speak("Waiting sentence that caller interrupts.", true)
+                .await
+        })
+    };
+    wait_failed_count(failed_before_barge + 1).await;
+    phone.voice.caller_says("Hold on, I can hear you now.");
+    assert_eq!(
+        barge_turn.await.unwrap().0,
+        Heard::Interrupted("Hold on, I can hear you now.".into()),
+        "caller speech during transient TTS outage must interrupt and reach the agent"
+    );
+    phone
+        .voice
+        .tts
+        .broken
+        .store(false, std::sync::atomic::Ordering::SeqCst);
 
+    // 3. An unrecoverable voice error (no voice can come back, retryable=false) ends the call
+    //    immediately with a clear reason.
+    phone
+        .voice
+        .tts
+        .permanent_broken
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let pcm_before_broken = phone.voice.sink.pcm_bytes().len();
     let (heard, _) = conversation.speak("Can I take a message?", true).await;
     assert_eq!(heard, Heard::Ended(ConversationEnd::CallEnded));
     assert_eq!(
@@ -861,6 +895,51 @@ async fn a_broken_voice_ends_the_agents_call() {
     phone
         .assert_voice_stopped(&call_id, &modem_call, &conversation)
         .await;
+}
+
+#[tokio::test]
+async fn hangup_works_immediately_while_cascade_voice_is_retrying() {
+    let phone = Phone::new("calls-agent-hangup-during-retry").await;
+    let (call_id, modem_call, conversation) = phone
+        .agent_answers("+491701234567", "Take a message.", None)
+        .await;
+    phone.caller_starts(&conversation).await;
+
+    phone
+        .voice
+        .tts
+        .broken
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let waiting = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak("First. Second.", true).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while phone.voice.tts.failed_calls.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < deadline, "expected retry attempts");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let hangup_at = Instant::now();
+    let ended = phone.service.hangup(&call_id, person()).await.unwrap();
+    assert_eq!(
+        waiting.await.unwrap().0,
+        Heard::Ended(ConversationEnd::CallEnded)
+    );
+    assert!(
+        hangup_at.elapsed() < Duration::from_secs(1),
+        "Hang up during fallback voice retry took {:?}",
+        hangup_at.elapsed()
+    );
+    assert_eq!(
+        ended.state,
+        CallState::Ended {
+            reason: CallEndReason::HungUp
+        }
+    );
+    assert!(phone.service.open_call(&call_id).is_none());
+    assert!(!phone.bridge.is_bridged(&modem_call));
+    assert!(conversation.ended().is_some());
 }
 
 #[tokio::test]

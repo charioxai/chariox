@@ -475,12 +475,12 @@ async fn close_losing_transport(transport: Box<dyn DuplexFrontTransport>) {
     drop(transport);
 }
 
-async fn abort_and_close_in_flight(
-    in_flight: &mut tokio::task::JoinSet<(
-        usize,
-        Result<(Box<dyn DuplexFrontTransport>, bool), DaemonError>,
-    )>,
-) {
+type DialAttemptOutcome = (
+    usize,
+    Result<(Box<dyn DuplexFrontTransport>, bool), DaemonError>,
+);
+
+async fn abort_and_close_in_flight(in_flight: &mut tokio::task::JoinSet<DialAttemptOutcome>) {
     in_flight.abort_all();
     while let Some(joined) = in_flight.join_next().await {
         if let Ok((_, Ok((transport, _)))) = joined {
@@ -550,10 +550,7 @@ where
     let mut network_regained = crate::outbound_dial::subscribe_network_regained();
     let _ = network_regained.borrow_and_update();
 
-    let mut in_flight: tokio::task::JoinSet<(
-        usize,
-        Result<(Box<dyn DuplexFrontTransport>, bool), DaemonError>,
-    )> = tokio::task::JoinSet::new();
+    let mut in_flight: tokio::task::JoinSet<DialAttemptOutcome> = tokio::task::JoinSet::new();
     let mut attempt_seq: usize = 0;
     let mut fast_fail_idx: usize = 0;
     let mut next_launch_at = tokio::time::Instant::now();
@@ -621,6 +618,10 @@ where
                         // Close every other in-flight or simultaneous connection before committing
                         // the winner so two live sessions are never active at the same time.
                         abort_and_close_in_flight(&mut in_flight).await;
+                        if pump.is_ended() {
+                            close_losing_transport(transport).await;
+                            return ReconnectResult::Ended;
+                        }
                         crate::logging::info_with_fields(
                             params.log_component,
                             "live voice reconnected mid-session",

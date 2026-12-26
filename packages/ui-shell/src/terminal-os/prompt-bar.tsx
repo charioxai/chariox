@@ -1036,7 +1036,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const voiceConversationSpeakerControlRef = useRef<((speaker: boolean) => void) | null>(null)
   const voiceConversationMicMuteControlRef = useRef<((muted: boolean) => void) | null>(null)
   const [voiceConversationActive, setVoiceConversationActive] = useState(false)
-  const [voiceConversationState, setVoiceConversationState] = useState<"connecting" | "listening" | "thinking" | "speaking" | null>(null)
+  const [voiceConversationState, setVoiceConversationState] = useState<"connecting" | "listening" | "thinking" | "speaking" | "reconnecting" | null>(null)
   const [voiceConversationSpeaker, setVoiceConversationSpeaker] = useState<boolean | null>(null)
   const [voiceConversationMicMuted, setVoiceConversationMicMuted] = useState<boolean | null>(null)
   const [voiceConversationProblem, setVoiceConversationProblem] = useState<string | null>(null)
@@ -1949,7 +1949,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     {phone.active && phone.folded ? (
       <>
         {voiceConversationState ? (() => {
-          const stateText = voiceConversationState === "connecting" ? "Connecting" : voiceConversationState === "listening" ? "Listening" : voiceConversationState === "thinking" ? "Thinking" : "Speaking"
+          const stateText = voiceConversationState === "connecting" ? "Connecting" : voiceConversationState === "reconnecting" ? "Reconnecting" : voiceConversationState === "listening" ? "Listening" : voiceConversationState === "thinking" ? "Thinking" : "Speaking"
           return (
             <button
               type="button"

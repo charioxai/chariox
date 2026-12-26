@@ -1043,6 +1043,14 @@ async fn run_live_conversation(
         let session_id = current.summary.session_id.clone();
         let input_rate_hz = current.summary.input_sample_rate_hz;
         shared.set_active_session_id(Some(session_id.clone()));
+        if shared.closed.load(Ordering::SeqCst) || *stop_rx.borrow() {
+            let _ = plan
+                .sessions
+                .stop_session(&plan.owner_id, &session_id)
+                .await;
+            shared.set_active_session_id(None);
+            break 'session None;
+        }
 
         // Replay uncommitted user speech buffered before/during reconnect without discarding it
         // until the new session commits it, so an immediate setting refusal never drops words.
@@ -1304,6 +1312,7 @@ async fn run_live_conversation(
             DropDecision::Stop(final_reason) => break 'session Some(final_reason),
         };
 
+        shared.set_state(VoiceConversationState::Reconnecting);
         let mut pump = ConversationReconnectPump {
             frames_rx: &mut frames_rx,
             stop_rx: &mut stop_rx,
@@ -1355,9 +1364,21 @@ async fn run_live_conversation(
 
         match outcome {
             ReconnectResult::Reconnected(next_session) => {
+                if shared.closed.load(Ordering::SeqCst) || *stop_rx.borrow() {
+                    let _ = plan
+                        .sessions
+                        .stop_session(&plan.owner_id, &next_session.summary.session_id)
+                        .await;
+                    break 'session None;
+                }
                 current = next_session;
                 let has_agent_work = shared.in_flight_agent_work.load(Ordering::SeqCst) > 0
                     || shared.has_pending_agent_answers();
+                shared.set_state(if has_agent_work {
+                    VoiceConversationState::Thinking
+                } else {
+                    VoiceConversationState::Listening
+                });
                 pending_resume = if has_agent_work {
                     turn_tracker.set_response_active(false);
                     None

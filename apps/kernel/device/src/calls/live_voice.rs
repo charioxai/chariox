@@ -1301,6 +1301,7 @@ pub async fn run_live_voice(
                     phrase,
                     delay: RECONNECT_HOLD_CUE_DELAY,
                     silence_since: None,
+                    last_caller_voice: None,
                     triggered: false,
                     synth: None,
                 }
@@ -1312,6 +1313,7 @@ pub async fn run_live_voice(
             caller_voice: &mut caller_voice,
             playback: ReconnectPlayback {
                 outbound: &mut outbound,
+                hold_outbound: VecDeque::new(),
                 pacer: &mut pacer,
                 sink: sink.as_ref(),
                 spoke: &mut spoke,
@@ -1460,6 +1462,7 @@ struct ReconnectHoldCue {
     phrase: &'static str,
     delay: std::time::Duration,
     silence_since: Option<Instant>,
+    last_caller_voice: Option<Instant>,
     triggered: bool,
     synth: Option<tokio::task::JoinHandle<Result<Vec<u8>, DaemonError>>>,
 }
@@ -1490,7 +1493,13 @@ impl CallReconnectPump<'_> {
         if cue.triggered {
             return;
         }
-        if !self.playback.outbound.is_empty() || self.conversation.is_muted() {
+        if !self.playback.outbound.is_empty()
+            || !self.playback.hold_outbound.is_empty()
+            || self.conversation.is_muted()
+            || cue
+                .last_caller_voice
+                .is_some_and(|at| at.elapsed() < CALLER_HANGOVER)
+        {
             cue.silence_since = None;
             return;
         }
@@ -1542,6 +1551,12 @@ impl ReconnectPump for CallReconnectPump<'_> {
                     frame = self.frame_rx.recv() => {
                         let Some(frame) = frame else { return };
                         let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
+                        if voiced {
+                            if let Some(cue) = self.hold_cue.as_mut() {
+                                cue.last_caller_voice = Some(Instant::now());
+                                cue.silence_since = None;
+                            }
+                        }
                         self.conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
                         self.caller_voice.feed_pcm(&frame);
                         self.conversation.caller_sound(&frame, voiced);
@@ -1573,7 +1588,7 @@ impl ReconnectPump for CallReconnectPump<'_> {
                                         "pcm_bytes": pcm.len(),
                                     }),
                                 );
-                                self.playback.outbound.extend(pcm);
+                                self.playback.hold_outbound.extend(pcm);
                                 if !self.playback.pump(self.conversation) {
                                     return;
                                 }
@@ -1617,6 +1632,7 @@ impl ReconnectPump for CallReconnectPump<'_> {
 
 struct ReconnectPlayback<'a> {
     outbound: &'a mut VecDeque<u8>,
+    hold_outbound: VecDeque<u8>,
     pacer: &'a mut PlaybackPacer,
     sink: &'a dyn CallAudioSink,
     spoke: &'a mut bool,
@@ -1646,13 +1662,33 @@ impl ReconnectPlayback<'_> {
         {
             return false;
         }
+        if self.outbound.is_empty() && !self.hold_outbound.is_empty() && !conversation.is_muted() {
+            let due = self.pacer.frames_due(Instant::now());
+            for _ in 0..due {
+                if self.hold_outbound.is_empty() || conversation.is_muted() {
+                    break;
+                }
+                let len = VAD_FRAME_BYTES.min(self.hold_outbound.len());
+                let frame: Vec<u8> = self.hold_outbound.drain(..len).collect();
+                conversation.set_speaking(true, None);
+                if self.sink.write_16khz_pcm(&frame).is_err() {
+                    return false;
+                }
+                self.pacer.record_frame_written();
+                *self.spoke = true;
+            }
+            if self.hold_outbound.is_empty() {
+                let _ = self.sink.finish_turn_playback();
+            }
+        }
         let waits = self.reply.waits(conversation.is_muted());
         if *self.reply_playing && (waits || self.outbound.is_empty()) {
             *self.reply_playing = false;
             let _ = self.sink.finish_turn_playback();
             conversation.time(|timer| timer.reply_finished());
         }
-        let talks = !waits && !self.outbound.is_empty();
+        let talks = (!waits && !self.outbound.is_empty())
+            || (!conversation.is_muted() && !self.hold_outbound.is_empty());
         conversation.set_speaking(talks, None);
         true
     }

@@ -39,7 +39,7 @@ export const phonePromptStyles = `
   .terminal-os .phone-folded-voice { display: inline-flex; align-items: center; gap: var(--density-gap); min-height: var(--touch-target); padding-inline: 0.875rem; border: var(--rule); border-radius: 1rem; background: color-mix(in srgb, var(--accent) 16%, var(--panel)); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); box-shadow: var(--window-shadow); cursor: var(--cursor-pointer); white-space: nowrap; }
   .terminal-os .phone-folded-voice .icon { width: var(--size-20); height: var(--size-20); flex: 0 0 auto; }
   .terminal-os .phone-folded-voice-end { font-weight: 600; }
-  .terminal-os .phone-folded-voice[data-voice-state="connecting"] { animation: voice-talk-pulse calc(var(--desk-slide-duration) * 4) ease-in-out infinite; }
+  .terminal-os .phone-folded-voice[data-voice-state="connecting"], .terminal-os .phone-folded-voice[data-voice-state="reconnecting"] { animation: voice-talk-pulse calc(var(--desk-slide-duration) * 4) ease-in-out infinite; }
   .terminal-os .phone-folded-voice[data-voice-state="thinking"] { background: color-mix(in srgb, var(--accent) 20%, var(--panel)); border-color: var(--accent); animation: voice-talk-pulse calc(var(--desk-slide-duration) * 5) ease-in-out infinite; }
   .terminal-os .phone-folded-voice[data-voice-state="speaking"] { background: var(--accent); color: var(--paper); border-color: var(--accent); }
   .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="muted"] { background: color-mix(in srgb, var(--accent) 16%, var(--panel)); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 44%, transparent); }

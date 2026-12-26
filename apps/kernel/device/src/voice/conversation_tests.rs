@@ -367,6 +367,7 @@ enum ScriptMode {
     Normal,
     RejectTurnDetection,
     RejectAllSettings,
+    HoldHandshake,
 }
 
 struct StandInRealtime {
@@ -387,11 +388,20 @@ impl StandInRealtime {
         tokio::spawn(async move {
             let mut idx = 0usize;
             while let Ok((stream, _)) = listener.accept().await {
-                let mode = modes.get(idx).copied().unwrap_or(ScriptMode::Normal);
+                let mode = modes
+                    .get(idx)
+                    .copied()
+                    .or_else(|| modes.last().copied())
+                    .unwrap_or(ScriptMode::Normal);
                 idx += 1;
                 let mut rx = send_task.subscribe();
                 let recv_log = Arc::clone(&recv_task);
                 tokio::spawn(async move {
+                    if matches!(mode, ScriptMode::HoldHandshake) {
+                        let _held = stream;
+                        let _ = rx.recv().await;
+                        return;
+                    }
                     let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
                         return;
                     };
@@ -443,6 +453,9 @@ impl StandInRealtime {
                             }
                             cmd = rx.recv() => {
                                 let Ok(frame) = cmd else { break };
+                                if frame["type"] == "__drop" {
+                                    break;
+                                }
                                 if frame["type"] == "__close" {
                                     let code = frame["code"].as_u64().unwrap_or(1000) as u16;
                                     let reason = frame["reason"].as_str().unwrap_or("bye").to_owned();
@@ -923,4 +936,104 @@ async fn conversation_end_succeeds_when_duplex_session_is_already_removed() {
         .end("owner-1", &view.conversation_id, "done")
         .await
         .expect("ending a conversation whose duplex session was already removed must return Ok");
+}
+
+#[tokio::test]
+async fn conversation_emits_reconnecting_state_recovers_and_ends_promptly_during_outage() {
+    let dir = TestTempDir::new("conv-reconnecting-state");
+    let standin = StandInRealtime::start(&[
+        ScriptMode::Normal,
+        ScriptMode::Normal,
+        ScriptMode::HoldHandshake,
+    ])
+    .await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        Arc::clone(&sessions),
+        device,
+        vec![Duration::from_millis(20)],
+    );
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        reply: "ok".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Assistant".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let mut watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("conn 1 ready", || {
+        !standin.received("session.update").is_empty()
+    })
+    .await;
+
+    let _ = standin.send.send(json!({
+        "type": "response.output_audio.delta",
+        "delta": base64::engine::general_purpose::STANDARD.encode(vec![1u8; 640]),
+    }));
+    let _ = standin.send.send(json!({ "type": "__drop" }));
+
+    let mut saw_reconnecting = false;
+    let mut saw_listening_after = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline && !saw_listening_after {
+        if let Ok(Ok(VoiceConversationFeedEvent::State { state })) =
+            tokio::time::timeout(Duration::from_millis(200), watch.events.recv()).await
+        {
+            if state == VoiceConversationState::Reconnecting {
+                saw_reconnecting = true;
+            } else if saw_reconnecting && state == VoiceConversationState::Listening {
+                saw_listening_after = true;
+            }
+        }
+    }
+    assert!(
+        saw_reconnecting,
+        "feed must emit Reconnecting state on drop"
+    );
+    assert!(
+        saw_listening_after,
+        "feed must leave Reconnecting and return to Listening once reconnected"
+    );
+
+    let _ = standin.send.send(json!({ "type": "__drop" }));
+    until("entered reconnecting on second drop", || {
+        conversations
+            .list("owner-1")
+            .first()
+            .is_some_and(|v| v.state == VoiceConversationState::Reconnecting)
+    })
+    .await;
+
+    let end_at = std::time::Instant::now();
+    conversations
+        .end("owner-1", &view.conversation_id, "user ended")
+        .await
+        .unwrap();
+    assert!(
+        end_at.elapsed() < Duration::from_secs(1),
+        "ending Talk during outage took {:?}",
+        end_at.elapsed()
+    );
+    assert!(conversations.list("owner-1").is_empty());
+    assert_eq!(sessions.active_session_count(), 0);
 }
