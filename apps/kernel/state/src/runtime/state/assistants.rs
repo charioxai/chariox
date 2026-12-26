@@ -160,10 +160,11 @@ impl KernelRuntimeState {
     }
 
     /// This machine's assistants as `person` sees them. Each person has a default of their own, so
-    /// another person's default is listed without the mark. When `person` has visible assistants
-    /// here but none is marked default (e.g. their stored default is hidden or was deleted), their
-    /// first visible one stands in as default (`default_since_ms: Some(0)` so an explicit default
-    /// on another machine still wins) without clobbering a hidden default's stored flag.
+    /// another person's default is listed without the mark. When `person` has a stored default
+    /// here that is currently hidden, their first visible assistant stands in as default
+    /// (`default_since_ms: Some(0)` so an explicit default on another machine still wins) without
+    /// clobbering the hidden default's stored flag. If `person` has never set a default on this
+    /// machine, none is marked default until they set one or prompt via `ensure_default`.
     pub fn list_assistants(&self, person: &str) -> Vec<AssistantView> {
         let mut views = Vec::new();
         let mut first_own = None;
@@ -190,7 +191,7 @@ impl KernelRuntimeState {
             }
             views.push(view);
         }
-        if !has_visible_default {
+        if !has_visible_default && self.default_assistant(person).is_some() {
             if let Some(index) = first_own {
                 views[index].is_default = true;
                 views[index].default_since_ms = Some(0);
@@ -214,6 +215,25 @@ impl KernelRuntimeState {
             .iter()
             .filter_map(|room| self.assistant_view(room))
             .find(|assistant| assistant.is_default)
+    }
+
+    /// The default assistant of `person` here for callers that must resolve an assistant without
+    /// storing a default (e.g. double-press and Hey phone): their visible default first, else
+    /// their first visible assistant, else a hidden stored default if no visible assistant exists.
+    pub fn default_or_first_assistant_readonly(&self, person: &str) -> Option<AssistantView> {
+        let own = self.own_assistant_rooms(person);
+        let visible: Vec<_> = own
+            .iter()
+            .filter(|room| Self::is_visible_assistant_room(room))
+            .filter_map(|room| self.assistant_view(room))
+            .collect();
+        if let Some(assistant) = visible.iter().find(|assistant| assistant.is_default) {
+            return Some(assistant.clone());
+        }
+        if let Some(first) = visible.into_iter().next() {
+            return Some(first);
+        }
+        self.default_assistant(person)
     }
 
     /// The default of `person` for a home prompt: their visible default first; else their first

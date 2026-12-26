@@ -108,7 +108,6 @@ export async function runCreateAssistant(options: {
   readonly selectedKernel: OutlineKernel | null | undefined
   readonly navigator: Navigator
   readonly controller: AssistantsController
-  readonly existingCount: number
   readonly openAssistant: (row: PersonAssistantRow) => void
   readonly announce: (message: string) => void
 }): Promise<void> {
@@ -132,7 +131,7 @@ export async function runCreateAssistant(options: {
       provider,
       ...(model ? { model } : {}),
       accountProfile,
-      makeDefault: options.existingCount === 0,
+      makeDefault: false,
     })
     options.openAssistant(created)
   } catch (error) {

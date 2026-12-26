@@ -1118,12 +1118,11 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     const startInput = personInput.current
     void import("./assistants/assistant-actions.js").then(m => m.runCreateAssistant({
       machineId, outline: kernelChoicesOutline, selectedKernel: selectedMachine.kernel, navigator, controller: assistantsController,
-      existingCount: assistantRows.length,
       // Opening it finishes the person's own click: that is their navigation.
       openAssistant: row => { if (personInput.current === startInput) openAssistant(row) },
       announce,
     }))
-  }, [kernelChoicesOutline, selectedMachine.kernel, navigator, assistantsController, assistantRows.length, openAssistant, announce])
+  }, [kernelChoicesOutline, selectedMachine.kernel, navigator, assistantsController, openAssistant, announce])
   const mutateAssistant = useCallback((change: () => void | Promise<void>) => { void import("./assistants/assistant-actions.js").then(m => m.runAssistantMutation(change, announce)) }, [announce])
   const setDefaultAssistant = useCallback((key: string) => mutateAssistant(() => assistantsController.setDefault(key)), [mutateAssistant, assistantsController])
   const renameAssistant = useCallback((key: string, name: string) => mutateAssistant(() => assistantsController.rename(key, name)), [mutateAssistant, assistantsController])

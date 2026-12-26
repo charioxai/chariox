@@ -3,9 +3,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 
-import { clearProviderRegistry, registeredProviders, setProviderRegistry, type KernelId, type KernelLaunch, type KernelsState, type LaunchState, type Navigator, type PersonAssistantRow, type ProviderAccountProfile } from "@chariox/terminal-domain"
+import { clearProviderRegistry, createStore, registeredProviders, setProviderRegistry, type AssistantsController, type AssistantCreateOptions, type KernelId, type KernelLaunch, type KernelsState, type LaunchState, type Navigator, type OutlineKernel, type PersonAssistantRow, type ProviderAccountProfile } from "@chariox/terminal-domain"
 import type { EnsureDefaultAssistantInput } from "../prompt-bar.js"
-import { resolveAndEnsureDefaultAssistant, waitForLaunchReady } from "./assistant-actions.js"
+import { resolveAndEnsureDefaultAssistant, runCreateAssistant, waitForLaunchReady } from "./assistant-actions.js"
 
 const previousRegistry = registeredProviders()
 test.before(() => {
@@ -225,4 +225,49 @@ test("row 2580 signed-out provider listed ahead of OpenCode does not take the fi
     model: "opencode/deepseek-v4.1-flash-free",
     accountProfile: "opencode-1",
   }])
+})
+
+test("row 2392: runCreateAssistant passes makeDefault=false even when no assistants exist yet", async () => {
+  const calls: AssistantCreateOptions[] = []
+  const opened: PersonAssistantRow[] = []
+  const announced: string[] = []
+  const kernelId = "k-second" as KernelId
+  const outline: readonly OutlineKernel[] = [{ id: kernelId, name: "Second Machine" } as OutlineKernel]
+  const navigator = { launch: createStore({ byKernel: { [kernelId]: launch } }) } as unknown as Navigator
+  const controller = {
+    rows: createStore<readonly PersonAssistantRow[]>([]),
+    create: async (opts: AssistantCreateOptions) => {
+      calls.push(opts)
+      return {
+        id: "assistant-1",
+        kernel_id: opts.kernelId,
+        machine: opts.machineName,
+        unreachable: false,
+        name: "Assistant",
+        is_default: false,
+        default_since_ms: null,
+        status: "idle",
+        provider: opts.provider ?? "claude",
+        model: opts.model ?? "default",
+        account_profile: opts.accountProfile ?? null,
+        effort: null,
+        last_active_ms: 1,
+      }
+    },
+  } as unknown as AssistantsController
+
+  await runCreateAssistant({
+    machineId: kernelId,
+    outline,
+    selectedKernel: outline[0],
+    navigator,
+    controller,
+    openAssistant: row => { opened.push(row) },
+    announce: msg => { announced.push(msg) },
+  })
+
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0]?.makeDefault, false, "creating a new Assistant must never pass makeDefault=true")
+  assert.equal(opened.length, 1)
+  assert.deepEqual(announced, [])
 })

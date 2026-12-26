@@ -307,7 +307,7 @@ async fn assistants(
                 choices,
             )
             .await?;
-            if make_default || runtime_state.default_assistant(&owner).is_none() {
+            if make_default {
                 runtime_state
                     .set_default_assistant(&owner, &assistant)
                     .await?;

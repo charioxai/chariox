@@ -41,10 +41,10 @@ const SPOKEN_ANSWER_BRIEF: &str = "Your answer is read aloud: keep it short and 
 const SHOWN_CHARS: usize = 600;
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-pub(super) struct TalkAgent {
-    pub(super) session_id: String,
-    pub(super) agent_id: String,
-    pub(super) name: String,
+pub struct TalkAgent {
+    pub session_id: String,
+    pub agent_id: String,
+    pub name: String,
 }
 
 /// The agent's answer to one prompt, sentence by sentence while it is written.
@@ -625,9 +625,9 @@ impl KernelRuntimeState {
         self.tell_own_voice(owner, agent, &voice);
     }
 
-    /// The agent on the phone's screen, and otherwise the default Assistant.
+    /// The agent on the phone's screen, and otherwise the default (or first visible) Assistant.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    pub(super) fn talk_agent(&self, owner: &str) -> Option<TalkAgent> {
+    pub fn talk_agent(&self, owner: &str) -> Option<TalkAgent> {
         let on_screen = self.device_services().talk_to().and_then(|agent| {
             let (session_id, _, _) = self
                 .resolve_app_prompt_target(owner, &agent.agent_id, Some(&agent.session_id))
@@ -644,7 +644,7 @@ impl KernelRuntimeState {
             })
         });
         on_screen.or_else(|| {
-            let assistant = self.default_assistant(owner)?;
+            let assistant = self.default_or_first_assistant_readonly(owner)?;
             Some(TalkAgent {
                 session_id: assistant.thread.session_id,
                 agent_id: assistant.thread.agent_id,
