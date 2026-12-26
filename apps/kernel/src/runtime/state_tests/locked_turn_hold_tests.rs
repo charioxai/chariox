@@ -496,3 +496,64 @@ async fn row_1409_reach_policy_rejects_human_only_before_unlock_wait() {
         "expected locked-phone refusal, got: {lock_err}"
     );
 }
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_2429_unlocked_spoken_turn_counts_like_typed_and_is_not_held_when_locked_afterwards() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let device = f.runtime.device_services();
+    device
+        .handle(crate::local::DeviceCommand::Lock(
+            crate::local::LockCommand::SetPin {
+                current_pin: None,
+                new_pin: crate::local::DevicePin::new("1234"),
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(device.is_pin_configured());
+    assert!(!device.is_locked());
+
+    // A sentence spoken on an already-unlocked phone (with PIN configured) counts like a typed
+    // turn and must NOT be added to spoken_turns.
+    let unlocked_prompt_id = f
+        .runtime
+        .ask_spoken_for_owner(&f.owner, &f.room, &f.child, "check my notes")
+        .await
+        .unwrap();
+    assert!(
+        !device.spoken_turns().has(&unlocked_prompt_id),
+        "unlocked spoken turn must not enter spoken_turns"
+    );
+
+    // Locking the phone afterwards must NOT hold that turn back.
+    device
+        .handle(crate::local::DeviceCommand::Lock(
+            crate::local::LockCommand::Lock,
+        ))
+        .await
+        .unwrap();
+    assert!(device.is_locked());
+    assert!(
+        !f.runtime.turn_waits_for_unlock(&f.room, &f.child),
+        "locking after an unlocked spoken turn must not hold it"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        f.runtime.hold_until_unlocked(&f.room, &f.child),
+    )
+    .await
+    .expect("unlocked spoken turn must not wait for unlock")
+    .unwrap();
+
+    // By contrast, a turn spoken while locked with a PIN MUST still enter spoken_turns.
+    let locked_prompt_id = f
+        .runtime
+        .ask_spoken_for_owner(&f.owner, &f.room, &f.child, "send an email")
+        .await
+        .unwrap();
+    assert!(
+        device.spoken_turns().has(&locked_prompt_id),
+        "locked spoken turn with PIN must enter spoken_turns"
+    );
+}
