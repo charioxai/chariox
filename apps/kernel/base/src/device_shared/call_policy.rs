@@ -557,8 +557,9 @@ pub fn save_call_agent_ref(dir: &Path, bound: Option<&CallAgentRef>) -> Result<(
 
 const CALL_AGENT_USAGE_LIMIT_FILE_NAME: &str = "call_agent_usage_limit.json";
 
-/// Saved account usage limit for the call agent, if present, valid, and not already past
-/// `reset_at_ms`. Expired records are removed on load.
+/// Saved account usage limit for the call agent, if present, valid, with a named `reset_at_ms`
+/// still in the future. Expired or unnamed-end records are removed on load so restarts never trap
+/// an account without a known reset time.
 pub fn load_call_agent_usage_limit(dir: &Path, now_ms: u64) -> Option<CallAgentUsageLimit> {
     let path = dir.join(CALL_AGENT_USAGE_LIMIT_FILE_NAME);
     let bytes = match std::fs::read(&path) {
@@ -587,10 +588,11 @@ pub fn load_call_agent_usage_limit(dir: &Path, now_ms: u64) -> Option<CallAgentU
     if limit.provider.trim().is_empty() || limit.account_profile.trim().is_empty() {
         return None;
     }
-    if limit
-        .reset_at_ms
-        .is_some_and(|reset_at_ms| reset_at_ms <= now_ms)
-    {
+    let Some(reset_at_ms) = limit.reset_at_ms else {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
+    if reset_at_ms <= now_ms {
         let _ = std::fs::remove_file(&path);
         return None;
     }
@@ -602,7 +604,8 @@ pub fn save_call_agent_usage_limit(
     limit: Option<&CallAgentUsageLimit>,
 ) -> Result<(), DaemonError> {
     let path = dir.join(CALL_AGENT_USAGE_LIMIT_FILE_NAME);
-    let written = match limit {
+    let persisted = limit.filter(|limit| limit.reset_at_ms.is_some());
+    let written = match persisted {
         None => match std::fs::remove_file(&path) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
             _ => Ok(()),

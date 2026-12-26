@@ -1326,20 +1326,75 @@ fn row_1273_call_agent_usage_limit_persists_across_service_restart_until_reset_o
     let after_switch = make_service();
     assert_eq!(after_switch.call_agent_usage_limit(), None);
 
-    // Explicit clear removes the persisted file even after recording a limit without reset_at_ms.
-    let indefinite_limit = CallAgentUsageLimit {
+    // Explicit clear removes a persisted limit with a named end.
+    let second_limit = CallAgentUsageLimit {
         provider: "claude".into(),
         account_profile: "backup".into(),
         stopped_at_ms: now,
-        reset_at_ms: None,
+        reset_at_ms: Some(now + 1_800_000),
     };
-    after_switch.record_call_agent_usage_limit(indefinite_limit.clone());
-    assert_eq!(
-        make_service().call_agent_usage_limit(),
-        Some(indefinite_limit)
-    );
+    after_switch.record_call_agent_usage_limit(second_limit.clone());
+    assert_eq!(make_service().call_agent_usage_limit(), Some(second_limit));
     after_switch.clear_call_agent_usage_limit();
     assert_eq!(make_service().call_agent_usage_limit(), None);
+}
+
+#[test]
+fn row_1273_usage_limit_without_named_end_is_not_persisted_across_restart() {
+    let dir = TestTempDir::new("calls-usage-limit-unnamed-end");
+    let now = crate::session::unix_epoch_ms();
+    let make_service = || {
+        CallService::with_parts(
+            dir.path().to_path_buf(),
+            Arc::new(MockModemBackend::new()),
+            Arc::new(LoopbackCallBridge::new()),
+        )
+    };
+
+    // Seed a persisted limit with a named end, then record one without a named end.
+    let service = make_service();
+    service.record_call_agent_usage_limit(CallAgentUsageLimit {
+        provider: "claude".into(),
+        account_profile: "default".into(),
+        stopped_at_ms: now,
+        reset_at_ms: Some(now + 3_600_000),
+    });
+    assert!(dir.path().join("call_agent_usage_limit.json").exists());
+
+    let unnamed = CallAgentUsageLimit {
+        provider: "claude".into(),
+        account_profile: "default".into(),
+        stopped_at_ms: now,
+        reset_at_ms: None,
+    };
+    service.record_call_agent_usage_limit(unnamed.clone());
+    assert_eq!(service.call_agent_usage_limit(), Some(unnamed));
+    assert!(
+        !dir.path().join("call_agent_usage_limit.json").exists(),
+        "unnamed-end limit must not leave a persisted file on disk"
+    );
+    assert_eq!(
+        make_service().call_agent_usage_limit(),
+        None,
+        "restart frees a call agent whose limit had no named end"
+    );
+
+    // An on-disk file lacking reset_at_ms is also ignored and removed on load.
+    std::fs::write(
+        dir.path().join("call_agent_usage_limit.json"),
+        serde_json::json!({
+            "provider": "claude",
+            "account_profile": "default",
+            "stopped_at_ms": now,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert_eq!(make_service().call_agent_usage_limit(), None);
+    assert!(
+        !dir.path().join("call_agent_usage_limit.json").exists(),
+        "unnamed-end usage limit file should be removed on load"
+    );
 }
 
 #[test]

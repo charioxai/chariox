@@ -1018,6 +1018,30 @@ impl ProviderAccountProfile {
             || (!credits.is_empty() && credits.iter().all(healthy))
     }
 
+    /// Whether this account currently reports at least one applicable quota or credit meter for
+    /// `model`, so later meter polls can observe capacity returning without a named reset time.
+    pub fn has_usage_meter(&self, model: Option<&str>, now_ms: u64) -> bool {
+        if self.auth_state != ProviderAccountAuthState::Authenticated
+            || !matches!(
+                self.usage.availability,
+                ProviderAccountUsageAvailability::Available
+                    | ProviderAccountUsageAvailability::Partial
+            )
+        {
+            return false;
+        }
+        self.usage.meters.iter().any(|meter| {
+            usage_meter_applies_to_model(&self.provider, model, meter)
+                && !meter.is_retired(now_ms)
+                && matches!(
+                    meter.kind,
+                    ProviderAccountUsageMeterKind::RollingLimit
+                        | ProviderAccountUsageMeterKind::CreditBalance
+                        | ProviderAccountUsageMeterKind::SpendLimit
+                )
+        })
+    }
+
     /// Reuse prompt admission's plan/model and freshness policy. Missing
     /// reporting and authentication failures are not evidence of exhaustion.
     /// When this account's usage is back for `model`: `Some(None)` when it is

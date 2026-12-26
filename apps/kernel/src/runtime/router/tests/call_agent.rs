@@ -6703,3 +6703,94 @@ fn row_2214_incoming_call_from_blocked_number_is_still_declined() {
     assert!(rig.open_calls().is_empty());
     assert!(rig.card("incoming_call").is_none());
 }
+
+#[test]
+fn row_1273_usage_limit_without_named_end_and_no_meter_allows_next_call_to_try() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-unnamed-limit-same-life");
+    let state = rig.harness.runtime_state();
+
+    // Call #1 hits a usage-limit error with no named reset time on an account without a usage meter.
+    let call_1 = rig.ring("+12025550173");
+    rig.call(CallCommand::Answer {
+        call_id: call_1.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let conversation = state.calls().conversation(&call_1.call_id).unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    state.calls().test_voice().caller_says("Hello there.");
+    let run_id = rig.harness.with_app(|app| {
+        app.providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string()
+    });
+    rig.harness
+        .block_on_test_task(state.fail_provider_run_for_test(
+            &rig.session_id,
+            &run_id,
+            crate::provider::ProviderRunTermination::explicit_provider_error(
+                "claude",
+                "You've hit your usage limit",
+                crate::session::unix_epoch_ms(),
+            ),
+        ))
+        .expect("failed turn settles");
+    rig.until("call_hand_over", || rig.card("call_hand_over").is_some());
+    rig.answer_card("call_hand_over", "decline");
+    rig.until("call 1 ended", || {
+        !rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == call_1.call_id)
+    });
+
+    let recorded = state
+        .calls()
+        .call_agent_usage_limit()
+        .expect("usage limit recorded in memory");
+    assert_eq!(recorded.reset_at_ms, None);
+
+    // Without a named end and without an account meter, the same kernel life does not stay
+    // permanently refused: once warmed again, the call agent is ready and the next call tries it.
+    rig.harness
+        .block_on_test_task(state.warm_call_agent(None))
+        .unwrap();
+    let token = rig.harness.with_app(|app| {
+        app.providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .runtime_mcp_auth_token()
+            .unwrap()
+            .to_string()
+    });
+    rig.harness.list_mcp_tools(&token);
+
+    let status = rig.status().call_agent.expect("call agent status");
+    assert!(
+        matches!(status.state, crate::local::CallAgentState::Ready),
+        "unnamed-end limit without a meter must not leave call agent refused: {:?}",
+        status.state
+    );
+
+    let call_2 = rig.ring("+12025550174");
+    rig.call(CallCommand::Answer {
+        call_id: call_2.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    assert!(
+        rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == call_2.call_id && call.handler == CallHandler::Agent),
+        "next call must be allowed to try the call agent"
+    );
+    rig.call(CallCommand::Hangup {
+        call_id: call_2.call_id,
+    });
+}
