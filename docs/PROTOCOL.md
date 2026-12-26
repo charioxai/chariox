@@ -1148,7 +1148,9 @@ change after the command's own tool call ends.
 `agent settings [<agent>]` shows the active settings and any pending profile. Add `--at-turn-end`
 to a provider profile change to keep a local agent's active turn on its current profile. The
 command takes the same selections as the ordinary profile update and sends
-`UpdateAgentProfileAtTurnEnd`. An idle agent returns `now`. A busy agent returns `at_turn_end`
+`UpdateAgentProfileAtTurnEnd`. If validation needs a model list that is still loading, the
+request waits for that account's list and reports any discovery error directly. Once validated,
+an idle agent returns `now`. A busy agent returns `at_turn_end`
 with `agent.pending_profile` containing the validated provider, account profile, model and effort.
 The kernel saves that profile and applies it at settlement, before the next turn starts. If the
 kernel restarts during the turn, the pending profile remains until recovery settles the turn.
