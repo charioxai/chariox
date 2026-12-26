@@ -84,3 +84,22 @@ test('paintTileInk does not overwrite subsequent author style updates when clear
   assert.equal(host.style.getPropertyValue('overflow-y'), 'clip')
   assert.equal(host.style.getPropertyValue('position'), 'fixed')
 })
+
+test('Row 2545: paintTileInk keeps left/top at 0px and positions via transform translate', () => {
+  const host = makeFakeHost({}, 'relative')
+  paintTileInk(host, { x: 708, y: 642, width: 60, height: 184 }, 'blob:collapsed')
+  const ink = Array.from(host.children).find(isTileInk) as unknown as { style: ReturnType<typeof makeFakeStyle> }
+  assert.ok(ink)
+  assert.equal(ink.style.getPropertyValue('left'), '0px')
+  assert.equal(ink.style.getPropertyValue('top'), '0px')
+  assert.equal(ink.style.getPropertyValue('transform'), 'translate(708px, 642px)')
+  assert.equal(ink.style.getPropertyValue('width'), '60px')
+  assert.equal(ink.style.getPropertyValue('height'), '184px')
+
+  paintTileInk(host, { x: 504, y: 642, width: 264, height: 184 }, 'blob:expanded')
+  assert.equal(ink.style.getPropertyValue('left'), '0px')
+  assert.equal(ink.style.getPropertyValue('top'), '0px')
+  assert.equal(ink.style.getPropertyValue('transform'), 'translate(504px, 642px)')
+  assert.equal(ink.style.getPropertyValue('width'), '264px')
+  assert.equal(ink.style.getPropertyValue('height'), '184px')
+})
