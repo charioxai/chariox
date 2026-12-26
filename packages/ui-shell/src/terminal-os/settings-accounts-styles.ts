@@ -8,8 +8,8 @@ export const settingsAccountsStyles = `
 .terminal-os .settings-accounts-refresh { justify-self: start; }
 .terminal-os .settings-copy-offer { display: flex; }
 .terminal-os .settings-copy-offer > .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
-.terminal-os .settings-account-add, .terminal-os [data-action="refresh-copy-logins"] { display: inline-flex; width: auto; justify-self: start; align-items: center; min-height: var(--density-row-compact); padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); font-weight: 500; flex: 0 0 auto; }
-.terminal-os .settings-account-add.settings-account-add:disabled { background: color-mix(in srgb, var(--ink) 4%, transparent); color: var(--muted); opacity: 1; }
+.terminal-os .settings-account-add, .terminal-os .settings-account-signin, .terminal-os [data-action="refresh-copy-logins"] { display: inline-flex; width: auto; justify-self: start; align-items: center; min-height: var(--density-row-compact); padding: var(--density-pad-block) var(--density-pad-inline); border: var(--rule); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: var(--density-radius); background: var(--panel); color: var(--ink); font-weight: 500; flex: 0 0 auto; }
+.terminal-os .settings-account-add.settings-account-add:disabled, .terminal-os .settings-account-signin.settings-account-signin:disabled { background: color-mix(in srgb, var(--ink) 4%, transparent); color: var(--muted); opacity: 1; }
 .terminal-os .settings-account, .terminal-os .settings-account-empty { min-height: calc(var(--density-row) + var(--ui-text)); }
 .terminal-os .settings-account { border-bottom: var(--rule); container-type: inline-size; min-width: 0; }
 .terminal-os .settings-account-head { position: relative; min-width: 0; }
