@@ -625,30 +625,93 @@ fn inline_promoted_successor_after_stale_lease_starts_projection_drain_and_settl
             PromptSubmissionOutcome::Queued { .. }
         ));
 
-        // Simulate the worker having forgotten the lease after an update, then run the
-        // stale-lease recovery path while NO projection drain task is active (matching
-        // the drain exiting while the inline successor was Accepted/Dispatching).
+        // Hold the projection serial lock so the prior projection drain cannot race into a
+        // worker RPC while we forget the worker lease, then hold the worker app lock across
+        // inline promotion so the worker lease refresh pauses while the promoted successor
+        // is Accepted/Dispatching. Once the successor is promoted, releasing the serial lock
+        // lets the prior drain tick, observe Accepted/Dispatching, and exit cleanly.
         let stale_binding = fixture.binding().await;
         let stale_run = stale_binding
             .active_worker_provider_run_id
             .clone()
             .expect("active worker run");
-        {
-            let mut worker = fixture.app_worker.lock().await;
-            RemoteLeaseRuntime::new(&mut worker).forget_live_leases_for_test();
+        let runtime_state = fixture.router.runtime_state().clone();
+        let drain_key = (fixture.session_id.clone(), fixture.agent_id.clone());
+        let serial_guard = runtime_state
+            .owned
+            .remote_prompt_projection_serial
+            .lock(&fixture.session_id, &fixture.agent_id)
+            .await;
+        let mut worker_guard = fixture.app_worker.lock().await;
+        RemoteLeaseRuntime::new(&mut worker_guard).forget_live_leases_for_test();
+
+        let recovery_state = runtime_state.clone();
+        let recovery_session_id = fixture.session_id.clone();
+        let recovery_agent_id = fixture.agent_id.clone();
+        let recovery_binding = stale_binding.clone();
+        let recovery_run = stale_run.clone();
+        let recovery = tokio::spawn(async move {
+            recovery_state
+                .end_accepted_remote_prompt_run(
+                    &recovery_session_id,
+                    &recovery_agent_id,
+                    &recovery_binding,
+                    &recovery_run,
+                    "worker restarted during update",
+                    "leased_agent_not_found",
+                )
+                .await
+        });
+
+        let promoted_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if fixture
+                .home_active_prompt()
+                .await
+                .is_some_and(|prompt| prompt.prompt() == "QUEUED_INLINE_AFTER_UPDATE\n")
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < promoted_deadline,
+                "timed out waiting for inline successor promotion: {:?}",
+                fixture.home_active_prompt().await
+            );
+            sleep(Duration::from_millis(20)).await;
         }
-        fixture
-            .router
-            .runtime_state()
-            .end_accepted_remote_prompt_run(
-                &fixture.session_id,
-                &fixture.agent_id,
-                &stale_binding,
-                &stale_run,
-                "worker restarted during update",
-                "leased_agent_not_found",
-            )
+        drop(serial_guard);
+
+        let drain_exit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let drain_active = runtime_state
+                .owned
+                .remote_prompt_projection_drains
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&drain_key);
+            if !drain_active {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < drain_exit_deadline,
+                "prior projection drain did not exit while inline successor was Accepted/Dispatching"
+            );
+            sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            !runtime_state
+                .owned
+                .remote_prompt_projection_drains
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(&drain_key),
+            "no projection drain may be active before acknowledge_inline_successor runs"
+        );
+        drop(worker_guard);
+
+        recovery
             .await
+            .expect("stale-lease recovery task should join")
             .expect("stale turn ends and promotes queued successor inline");
 
         // The inline successor must now be delivered on a refreshed lease on the worker.
