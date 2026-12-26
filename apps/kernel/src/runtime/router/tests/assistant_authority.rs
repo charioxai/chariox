@@ -1165,3 +1165,190 @@ fn assistant_is_still_refused_vault_unlock_and_reveal() {
         .join()
         .unwrap_or_else(|error| std::panic::resume_unwind(error));
 }
+
+#[test]
+fn assistant_locks_vault_while_sitter_guest_and_external_stay_refused() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    const PASSKEY: &str = "vault-lock-test-passkey-1234";
+                    let home = crate::test_support::TestWorktree::new("assistant_vault_lock");
+                    let vault = home.path().join(".vault").join("assistant-lock-vault.json");
+                    crate::secret::create_chariox_encrypted_vault_for_test(&vault, PASSKEY)
+                        .unwrap();
+                    crate::secret::unlock_chariox_encrypted_vault(
+                        &vault,
+                        PASSKEY,
+                        crate::secret::VaultUnlockLease::KernelShutdown,
+                    )
+                    .unwrap();
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    config.user_config.credential_vault.backend =
+                        crate::config::CredentialVaultBackend::CharioxEncrypted;
+                    config.user_config.credential_vault.path = vault.display().to_string();
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (_assistant, assistant_token, sitter_token) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    let (room_id, guest_agent_token) = {
+                        let mut app = app.lock().await;
+                        let room_id = app
+                            .sessions()
+                            .list_sessions()
+                            .into_iter()
+                            .find(|session| session.assistant().is_none())
+                            .expect("sitter room")
+                            .id()
+                            .to_string();
+                        let (_, invite) = app
+                            .sessions_mut()
+                            .create_session_invite(
+                                &room_id,
+                                "invite-guest-lock".to_string(),
+                                crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+                                None,
+                                Some(1),
+                                crate::session::CollaborationLevel::Private,
+                            )
+                            .unwrap();
+                        app.sessions_mut()
+                            .join_session_invite(
+                                &room_id,
+                                invite.invite_id(),
+                                "guest-user".to_string(),
+                                1,
+                            )
+                            .unwrap();
+                        let mut guest_agent_req =
+                            crate::agent::CreateAgentRequest::new(room_id.clone(), "dev-stub");
+                        guest_agent_req.alias = Some("guest-agent".to_string());
+                        guest_agent_req.owner_user_id = "guest-user".to_string();
+                        guest_agent_req.works_for_a_guest = true;
+                        let guest_agent = app.spawn_agent(guest_agent_req).unwrap();
+                        let guest_agent_token = launch_test_provider(
+                            &mut app,
+                            &room_id,
+                            guest_agent.id(),
+                            "dev-stub",
+                            "dev-stub",
+                            "model",
+                        )
+                        .runtime_mcp_auth_token()
+                        .unwrap()
+                        .to_string();
+                        (room_id, guest_agent_token)
+                    };
+
+                    // 1. Assistant locks the unlocked Vault; locking protects without exposing secrets.
+                    let locked = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({ "LockCredentialVault": null }),
+                    )
+                    .await
+                    .expect("Assistant must be able to lock the Vault");
+                    assert_eq!(locked["CredentialVaultLocked"]["status"]["unlocked"], false);
+                    assert!(
+                        !crate::secret::chariox_encrypted_vault_status(&vault)
+                            .unwrap()
+                            .unlocked,
+                        "Vault must be locked after Assistant LockCredentialVault"
+                    );
+
+                    // Re-unlock as owner to prove non-Assistant callers stay refused.
+                    crate::secret::unlock_chariox_encrypted_vault(
+                        &vault,
+                        PASSKEY,
+                        crate::secret::VaultUnlockLease::KernelShutdown,
+                    )
+                    .unwrap();
+                    assert!(
+                        crate::secret::chariox_encrypted_vault_status(&vault)
+                            .unwrap()
+                            .unlocked
+                    );
+
+                    // 2. Ordinary Room agent stays refused.
+                    let sitter_refused = kernel_request(
+                        &router,
+                        &sitter_token,
+                        serde_json::json!({ "LockCredentialVault": null }),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        sitter_refused
+                            .contains("Only the owner of this machine can lock its Vault"),
+                        "ordinary Room agent must stay refused: {sitter_refused}"
+                    );
+
+                    // 3. Guest (terminal and guest Room agent) stays refused.
+                    for user in ["guest-user", "stranger-user"] {
+                        let req = LocalDaemonRequest::LockCredentialVault(
+                            crate::local::LockCredentialVaultRequest,
+                        );
+                        let mut cmd = remote_command_for_request(&req, Some(user));
+                        cmd.caller.connection_class =
+                            Some(crate::local::KernelConnectionClass::Terminal);
+                        assert!(
+                            router.dispatch(cmd, req).await.is_err(),
+                            "{user} terminal must stay refused from locking the Vault"
+                        );
+                    }
+                    assert!(
+                        kernel_request(
+                            &router,
+                            &guest_agent_token,
+                            serde_json::json!({ "LockCredentialVault": null }),
+                        )
+                        .await
+                        .is_err(),
+                        "guest Room agent must stay refused from locking the Vault"
+                    );
+
+                    // 4. Outside / external agent (even with an approved access grant) stays refused.
+                    let external_grant = router
+                        .runtime_state()
+                        .insert_access_grant_for_test(&room_id);
+                    let ext_req = LocalDaemonRequest::LockCredentialVault(
+                        crate::local::LockCredentialVaultRequest,
+                    );
+                    let mut ext_cmd =
+                        KernelCommand::from_local_request("ext-vault-lock", None, None, &ext_req);
+                    ext_cmd.caller.caller_id = external_grant;
+                    ext_cmd.caller.connection_class =
+                        Some(crate::local::KernelConnectionClass::ExternalAgent);
+                    ext_cmd.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+                    let ext_err = router
+                        .dispatch(ext_cmd, ext_req)
+                        .await
+                        .expect_err("external agent must stay refused from locking the Vault");
+                    assert!(
+                        ext_err
+                            .to_string()
+                            .contains("Only the owner of this machine can lock its Vault"),
+                        "unexpected external-agent refusal: {ext_err}"
+                    );
+                    assert!(
+                        crate::secret::chariox_encrypted_vault_status(&vault)
+                            .unwrap()
+                            .unlocked,
+                        "refused callers must leave the Vault unlocked"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}

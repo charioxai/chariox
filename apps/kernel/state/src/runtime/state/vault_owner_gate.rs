@@ -18,6 +18,9 @@ mod wording {
 enum Who {
     /// The owner's own client.
     Owner,
+    /// The owner's own client or their Assistant (protective operations that never unlock or
+    /// reveal Vault values).
+    OwnerOrAssistant,
     /// A person at a client, or an agent of the owner: signing in a provider
     /// account, by starting its official login or saving a token handed over.
     PersonOrOwnerAgent,
@@ -44,9 +47,11 @@ fn who_may(request: &LocalDaemonRequest) -> Option<(Who, &'static str, &'static 
         LocalDaemonRequest::SetProjectEnvironmentSecret(_) => {
             (Who::Owner, "vault_change_owner_only", wording::CHANGE)
         }
-        LocalDaemonRequest::LockCredentialVault(_) => {
-            (Who::Owner, "vault_lock_owner_only", wording::LOCK)
-        }
+        LocalDaemonRequest::LockCredentialVault(_) => (
+            Who::OwnerOrAssistant,
+            "vault_lock_owner_only",
+            wording::LOCK,
+        ),
         LocalDaemonRequest::SetProviderAccountCredential(_)
         | LocalDaemonRequest::SendProviderLoginVaultEntry(_) => (
             Who::PersonOrOwnerAgent,
@@ -92,6 +97,10 @@ impl KernelRuntimeState {
         let allowed = host
             || match who {
                 Who::Owner => self.owner_client_user_id(command).is_ok(),
+                Who::OwnerOrAssistant => {
+                    self.owner_client_user_id(command).is_ok()
+                        || self.assistant_caller(command).is_some()
+                }
                 Who::PersonOrOwnerAgent => command.is_terminal_caller() || is_agent(command, class),
                 Who::OwnerOrAgent => {
                     self.owner_client_user_id(command).is_ok() || is_agent(command, class)
