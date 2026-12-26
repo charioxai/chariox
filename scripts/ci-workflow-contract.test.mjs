@@ -522,3 +522,128 @@ test("node CI job runs workspace tests with --no-bail and fails non-zero listing
   const green = spawnSync("pnpm", ["-r", "--no-bail", "--workspace-concurrency=1", "run", "test"], { cwd: root, encoding: "utf8" })
   assert.equal(green.status, 0, `expected exit 0 when all packages pass:\n${green.stdout}\n${green.stderr}`)
 })
+
+function assertSetupEnrollmentDrillGate(source) {
+  const rustJob = yamlJobBlock(source, "rust")
+  const wsTestIdx = rustJob.indexOf("      - name: Test workspace packages and kernel integration\n")
+  const pnpmStepIdx = rustJob.indexOf("      - name: Set up pnpm for Setup enrollment drill\n")
+  const drillStepIdx = rustJob.indexOf("      - name: Setup enrollment drill\n")
+  assert.ok(wsTestIdx >= 0, "rust job must include Test workspace packages and kernel integration")
+  assert.ok(pnpmStepIdx > wsTestIdx, "rust job must set up pnpm after kernel integration tests for the Setup enrollment drill")
+  assert.ok(drillStepIdx > pnpmStepIdx, "rust job must run Setup enrollment drill after setting up pnpm")
+
+  const sliceStep = start => {
+    const end = rustJob.indexOf("\n      - name:", start + 1)
+    return rustJob.slice(start, end < 0 ? undefined : end)
+  }
+  const pnpmStep = sliceStep(pnpmStepIdx)
+  assert.match(pnpmStep, /^        if: matrix\.suite == 'workspace' && matrix\.part == 'tests'$/m)
+  assert.match(pnpmStep, /^        uses: pnpm\/action-setup@v4$/m)
+
+  const drillStep = sliceStep(drillStepIdx)
+  assert.match(drillStep, /^        if: matrix\.suite == 'workspace' && matrix\.part == 'tests'$/m)
+  assert.doesNotMatch(drillStep, /^\s*continue-on-error:/m, "Setup enrollment drill cannot ignore failures")
+  const runBody = drillStep.split("        run: |\n")[1]
+  assert.ok(runBody, "Setup enrollment drill must have a shell run block")
+  const script = runBody
+    .split("\n")
+    .filter(line => line.startsWith("          "))
+    .map(line => line.slice(10))
+    .join("\n")
+  assert.doesNotMatch(script, /\|\||set \+e|;\s*true\b/, "Setup enrollment drill must not mask failures")
+  assert.match(script, /pnpm install --frozen-lockfile --ignore-scripts --filter @chariox\/kernel-client/)
+  assert.match(script, /scripts\/ci\/delegated\.sh node --test apps\/setup\/enrollment-drill\.test\.mjs/)
+  return script
+}
+
+test("row 2200: CI runs apps/setup/enrollment-drill.test.mjs against the built chariox-kernel binary", async t => {
+  const script = assertSetupEnrollmentDrillGate(workflow)
+
+  for (const [label, target, replacement] of [
+    ["removed drill step", "      - name: Setup enrollment drill\n", "      - name: Skipped\n"],
+    ["removed pnpm setup", "      - name: Set up pnpm for Setup enrollment drill\n", "      - name: Skipped\n"],
+    ["masked failure", "apps/setup/enrollment-drill.test.mjs", "apps/setup/enrollment-drill.test.mjs || true"],
+    [
+      "continue-on-error added",
+      "      - name: Setup enrollment drill\n",
+      "      - name: Setup enrollment drill\n        continue-on-error: true\n",
+    ],
+  ]) {
+    const mutated = workflow.replace(target, replacement)
+    assert.notEqual(mutated, workflow, `mutation ${label} must change workflow`)
+    assert.throws(() => assertSetupEnrollmentDrillGate(mutated), label)
+  }
+
+  const root = await mkdtemp(join(tmpdir(), "setup-enrollment-ci-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const tools = join(root, "tools")
+  const defaultBinDir = join(root, "target/debug")
+  const customTarget = join(root, "custom-target")
+  const customBinDir = join(customTarget, "debug")
+  const program = async (path, text, mode = 0o755) => writeFile(path, `#!/bin/bash\n${text}\n`, { mode })
+  await Promise.all([
+    mkdir(tools, { recursive: true }),
+    mkdir(defaultBinDir, { recursive: true }),
+    mkdir(customBinDir, { recursive: true }),
+    mkdir(join(root, "scripts/ci"), { recursive: true }),
+  ])
+  await Promise.all([
+    copyFile(new URL("ci/delegated.sh", import.meta.url), join(root, "scripts/ci/delegated.sh")),
+    program(join(tools, "pnpm"), 'echo "pnpm:$*"'),
+    program(join(tools, "node"), 'echo "node:$*:kernel=$CHARIOX_BYOM_DRILL_KERNEL"'),
+    program(join(tools, "sudo"), `exec env -i PATH="${tools}:/usr/bin:/bin" "$@"`),
+    program(
+      join(tools, "systemd-run"),
+      'keep=(); while [ "$1" != -- ]; do case "$1" in --setenv=*) keep+=("${1#--setenv=}");; esac; shift; done; shift; exec env -i "${keep[@]}" "$@"',
+    ),
+    program(join(defaultBinDir, "chariox-kernel"), "exit 0"),
+    program(join(customBinDir, "chariox-kernel"), "exit 0"),
+  ])
+
+  const baseEnv = { PATH: `${tools}:/usr/bin:/bin`, HOME: root }
+  const defaultRun = spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
+    cwd: root,
+    encoding: "utf8",
+    env: baseEnv,
+  })
+  assert.equal(defaultRun.status, 0, defaultRun.stderr)
+  assert.equal(
+    defaultRun.stdout,
+    [
+      "pnpm:install --frozen-lockfile --ignore-scripts --filter @chariox/kernel-client",
+      `node:--test apps/setup/enrollment-drill.test.mjs:kernel=${join(defaultBinDir, "chariox-kernel")}`,
+      "",
+    ].join("\n"),
+  )
+
+  const customRun = spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...baseEnv, CARGO_TARGET_DIR: customTarget },
+  })
+  assert.equal(customRun.status, 0, customRun.stderr)
+  assert.equal(
+    customRun.stdout,
+    [
+      "pnpm:install --frozen-lockfile --ignore-scripts --filter @chariox/kernel-client",
+      `node:--test apps/setup/enrollment-drill.test.mjs:kernel=${join(customBinDir, "chariox-kernel")}`,
+      "",
+    ].join("\n"),
+  )
+
+  await rm(join(customBinDir, "chariox-kernel"))
+  const missingRun = spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...baseEnv, CARGO_TARGET_DIR: customTarget },
+  })
+  assert.notEqual(missingRun.status, 0, "missing debug/chariox-kernel must fail closed")
+
+  await program(join(customBinDir, "chariox-kernel"), "exit 0", 0o644)
+  const nonExecRun = spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
+    cwd: root,
+    encoding: "utf8",
+    env: { ...baseEnv, CARGO_TARGET_DIR: customTarget },
+  })
+  assert.notEqual(nonExecRun.status, 0, "non-executable debug/chariox-kernel must fail closed")
+})
