@@ -1835,3 +1835,65 @@ test("a read begun before Hide acknowledgement cannot clear the prediction when 
   await h.service.configuration(agent, true)
   assert.equal(h.service.hiddenNow(agent, false), false, "a later authoritative read can settle it")
 })
+
+test("row 2296: a prompt sent while reconnecting waits visibly and delivers once after reconnect", async t => {
+  const h = harness()
+  t.after(() => h.service.close())
+  h.emitStatus({ state: "reconnecting", reason: "target daemon disconnected from relay" })
+  const sending = h.service.submit({ kind: "agent", source: "window", agent }, "hello during 17s restart gap", [])
+  for (let n = 0; n < 30; n++) await Promise.resolve()
+  const waitingRow = h.service.pending.get()[0]
+  assert.equal(waitingRow?.state, "waiting", "prompt waits visibly while the link is reconnecting")
+  assert.equal(h.requests.filter(request => "SubmitPrompt" in request).length, 0, "nothing sent while link is down")
+  h.emitStatus({ state: "ready", protocol: 1090 })
+  await sending
+  assert.equal(h.requests.filter(request => "SubmitPrompt" in request).length, 1, "delivered once after reconnect")
+})
+
+test("row 2296: a prompt that hits target_not_connected just before status flips waits for reconnect and delivers once", async t => {
+  let submitAttempts = 0
+  const linkStatus = { current: { state: "ready", protocol: 1090 } as import("../platform/kernel-link.js").KernelLinkStatus }
+  const statusListeners = new Set<(status: import("../platform/kernel-link.js").KernelLinkStatus) => void>()
+  const emitStatus = (next: import("../platform/kernel-link.js").KernelLinkStatus) => {
+    linkStatus.current = next
+    for (const listener of [...statusListeners]) listener(next)
+  }
+  const fakeLink = {
+    kernelId: agent.kernelId,
+    status: () => linkStatus.current,
+    onStatus: (listener: (status: import("../platform/kernel-link.js").KernelLinkStatus) => void) => {
+      statusListeners.add(listener)
+      return () => statusListeners.delete(listener)
+    },
+    onEvent: () => () => {},
+    watchRoomList: async () => {},
+    watchResources: async () => [],
+    watchSession: async () => {},
+    unwatchSession: async () => {},
+    close: async () => {},
+    send: async <T,>(request: Record<string, unknown>): Promise<T> => {
+      if ("AttachSessionView" in request) {
+        return { SessionViewAttached: { attachment: { id: "att-1", session_id: agent.sessionId } } } as T
+      }
+      if ("SubmitPrompt" in request) {
+        submitAttempts += 1
+        if (submitAttempts === 1) {
+          emitStatus({ state: "reconnecting", reason: "target daemon is not connected to relay" })
+          throw Object.assign(new Error("target daemon is not connected to relay"), { code: "target_not_connected" })
+        }
+        return { PromptSubmitted: { session_id: agent.sessionId, outcome: { Started: { prompt: { id: "p-after-reconnect" } } } } } as T
+      }
+      return {} as T
+    },
+  }
+  const service = startPromptService(() => fakeLink, noRooms)
+  t.after(() => service.close())
+  const sending = service.submit({ kind: "agent", source: "window", agent }, "sent right at disconnect edge", [])
+  for (let n = 0; n < 40; n++) await Promise.resolve()
+  assert.equal(submitAttempts, 1, "first attempt proved daemon was not connected")
+  assert.equal(service.pending.get()[0]?.state, "waiting", "transitions to waiting instead of rejecting back into draft")
+  emitStatus({ state: "ready", protocol: 1090 })
+  await sending
+  assert.equal(submitAttempts, 2, "retried once after reconnect and succeeded")
+  assert.equal(service.pending.get()[0]?.state, "accepted")
+})

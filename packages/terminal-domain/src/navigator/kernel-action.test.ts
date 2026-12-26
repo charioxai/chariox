@@ -88,13 +88,13 @@ test("a signed-out machine and one that needs an update give their own words at 
   assert.match(second.result.value!, /Update this machine/)
 })
 
-test("a link that stopped being ready inside the 5 s grace still waits: the action is not sent into a down link", async () => {
+test("a link that stopped being ready waits immediately as Reconnecting: the action is not sent into a down link", async () => {
   const page = setup("online")
   page.kernels.update(state => applyLinkStatus(state, a, { state: "ready", protocol: 1 }, 0))
   page.kernels.update(state => applyLinkStatus(state, a, { state: "reconnecting", reason: "transport disconnected" }, 1_000))
-  assert.equal(page.kernels.get().byId[a]?.connectivity.state, "connected", "the dot stays green for the grace")
+  assert.equal(page.kernels.get().byId[a]?.connectivity.state, "reconnecting", "row 2296: a lost link turns to Reconnecting immediately")
   const { result } = page.wait(); await flush()
-  assert.equal(result.value, undefined, "the display state is not the link: nothing is sent while the link is down")
+  assert.equal(result.value, undefined, "nothing is sent while the link is down")
   page.kernels.update(state => applyLinkStatus(state, a, { state: "ready", protocol: 1 }, 2_000)); await flush()
   assert.equal(result.value, "ready")
 })

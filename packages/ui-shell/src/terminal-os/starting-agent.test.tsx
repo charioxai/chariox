@@ -52,3 +52,12 @@ test("row 2067: the message says that the agent is starting, not that it is stil
   assert.match(page.container.textContent ?? "", /list\s*stopping…$/)
   assert.deepEqual(placePendingPrompts([prompt], [], [], false, new Map()).turn, [prompt])
 })
+
+test("row 2296: a prompt waiting on a reconnecting link visibly says sending at once", () => {
+  const waiting: PendingUserPrompt = { id: "p-wait", agent, text: "hello during restart", attachments: [], state: "waiting", sentAtMs: Date.now() }
+  const page = render(<PendingPrompts rows={[waiting]} />)
+  assert.match(page.container.textContent ?? "", /sending…/, "waiting prompt shows sending immediately without a 2s blank delay")
+  const freshSending: PendingUserPrompt = { ...waiting, state: "sending", sentAtMs: Date.now() }
+  page.rerender(<PendingPrompts rows={[freshSending]} />)
+  assert.doesNotMatch(page.container.textContent ?? "", /sending…/, "normal connected send keeps the 2s quiet window")
+})
