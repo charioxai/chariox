@@ -5623,36 +5623,104 @@ fn row_2463_call_place_returns_near_names_without_auto_dialling_and_blocks_ann_t
         }],
         ..Default::default()
     });
+    create(crate::local::ContactDetails {
+        name: "Veikko Halonen".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+358401000031".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Veikko Korhonen".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+358401000032".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Clara Lind".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+46701000041".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Klara Lindholm".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+46701000042".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
 
-    let err = place("Tuka work").unwrap_err();
-    assert!(err.contains("heard as \"Tuka work\""), "{err}");
+    // When 1 contact has 2 numbers, "Tuka" asks which number (never guesses).
+    let err = place("Tuka").unwrap_err();
+    assert!(
+        err.contains("Tuukka Korhonen (mobile, ending 0001)"),
+        "{err}"
+    );
     assert!(err.contains("Tuukka Korhonen (work, ending 0002)"), "{err}");
     assert!(err.contains("Nothing was dialled"), "{err}");
     assert!(rig.open_calls().is_empty());
 
-    let dialled = place("Tuukka Korhonen (work, ending 0002)").unwrap();
+    // When label narrows to 1 number, "Tuka work" dials at once with no confirmation card.
+    let dialled = place("Tuka work").unwrap();
     assert_eq!(dialled["event"], "dialing");
     assert_eq!(dialled["call"]["number"], "+358401000002");
     end();
 
-    let err = place("Hoakin").unwrap_err();
-    assert!(err.contains("heard as \"Hoakin\""), "{err}");
-    assert!(err.contains("Joaquín Morales"), "{err}");
-    assert!(err.contains("Nothing was dialled"), "{err}");
-    assert!(rig.open_calls().is_empty());
-
-    let dialled = place("Joaquín Morales").unwrap();
+    // Accent-stripped "Joaquin" and misheard "Hoakin" each fit 1 contact -> dial at once.
+    let dialled = place("Joaquin").unwrap();
     assert_eq!(dialled["event"], "dialing");
     assert_eq!(dialled["call"]["number"], "0600100009");
     end();
 
-    let err = place("Steffan").unwrap_err();
-    assert!(err.contains("heard as \"Steffan\""), "{err}");
-    assert!(err.contains("Stefan Weber"), "{err}");
-    assert!(err.contains("Stephan Weber"), "{err}");
-    assert!(err.contains("ask the person"), "{err}");
+    let dialled = place("Hoakin").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "0600100009");
+    end();
+
+    // Row 2483: spelled first + last name together uniquely dials Veikko Halonen at once.
+    let dialled = place("V-E-I-K-K-O H-A-L-O-N-E-N").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+358401000031");
+    end();
+
+    // Row 2484: partial spoken "Klara" asks because of same-sound sibling Clara Lind;
+    // full name "Klara Lindholm" and spelled "K-L-A-R-A" dial Klara Lindholm at once.
+    let err = place("Klara").unwrap_err();
+    assert!(
+        err.contains("Clara Lind") && err.contains("Klara Lindholm"),
+        "{err}"
+    );
     assert!(rig.open_calls().is_empty());
 
+    let dialled = place("Klara Lindholm").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+46701000042");
+    end();
+
+    let dialled = place("K-L-A-R-A").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+46701000042");
+    end();
+
+    // Two phonetic matches ask which one.
+    let err = place("Steffan").unwrap_err();
+    assert!(err.contains("Stefan Weber"), "{err}");
+    assert!(err.contains("Stephan Weber"), "{err}");
+    assert!(err.contains("Ask the person"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    // Unfinished cut-off spelling never auto-dials.
+    let err = place("V double E double").unwrap_err();
+    assert!(err.contains("Nothing was dialled"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    // Unknown short name never reaches Hannah.
     let err = place("Ann").unwrap_err();
     assert!(!err.contains("Hannah"), "{err}");
     assert!(rig.open_calls().is_empty());

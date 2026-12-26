@@ -358,3 +358,25 @@ test("Row 2250: the whole menu of Contacts stays inside the window, whichever si
   }
   assert.deepEqual(outside, [])
 })
+
+test("Row 2463: Contacts search asks the kernel matcher and shows misheard and accent-stripped matches", async t => {
+  const joaquin = madeUpContact("c-1", "Joaquín Morales", { phones: [{ number: "+34600000104" }] })
+  const tuukka = madeUpContact("c-2", "Tuukka Korhonen", { phones: [{ number: "+35840000105" }] })
+  const client = new FakeContacts([joaquin, tuukka])
+  client.searchHandler = query => {
+    if (query === "Hoakin" || query === "Joaquin") return [joaquin]
+    if (query === "Tuka") return [tuukka]
+    return []
+  }
+  const { host, click, type } = await mountContacts(t, client)
+  await click("[data-action='contacts-open-search']")
+  await type(".contacts-search-input", "Hoakin")
+  await settle()
+  assert.deepEqual(names(host), ["Joaquín Morales"])
+  assert.ok(client.log.includes("search:Hoakin"))
+
+  await type(".contacts-search-input", "Tuka")
+  await settle()
+  assert.deepEqual(names(host), ["Tuukka Korhonen"])
+  assert.ok(client.log.includes("search:Tuka"))
+})

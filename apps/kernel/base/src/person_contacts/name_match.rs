@@ -1,8 +1,9 @@
 //! Accent-folding and phonetic/spelling similarity for contact names across languages.
 //!
-//! Used as a fallback only after exact / whole-word matching finds nothing, by both
-//! `ShownContacts::matching` (`contacts search`) and `calls::context::near_numbers_called`
-//! (`chariox.call.place` near-match suggestions). Never used to auto-dial a contact.
+//! Shared by `ShownContacts::matching` (`contacts list` / Contacts search) and
+//! `calls::context` (`numbers_called` / `near_numbers_called` for `chariox.call.place`).
+//! Exact/accent-folded matches, spelled rows, and single unambiguous spoken near matches
+//! act at once; unfinished or non-exact spelled rows, multiple candidates, and unknown names ask.
 
 use super::details::Item;
 use super::joined::Person;
@@ -20,12 +21,14 @@ pub struct NearMatch {
     pub extra_words: u8,
 }
 
-/// Folds Latin diacritics and ligatures to ASCII lowercase while keeping other scripts lowercase.
+/// Folds Latin diacritics (NFC and NFD combining marks) and ligatures to ASCII lowercase
+/// while keeping other scripts lowercase.
 pub fn fold_latin(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         for lower in ch.to_lowercase() {
             match lower {
+                '\u{0300}'..='\u{036f}' => {}
                 'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' | 'ă' | 'ą' => out.push('a'),
                 'æ' => out.push_str("ae"),
                 'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => out.push('e'),
@@ -910,12 +913,34 @@ pub fn spelled_prefix_stem(query: &SpelledQuery) -> Option<String> {
     (chars.len() >= 3).then(|| chars.into_iter().collect())
 }
 
-/// Whether any word in `person`'s primary name or aliases begins with `prefix`.
+/// Single folded words and consecutive multi-word concatenations (`"veikko"`, `"halonen"`,
+/// `"veikkohalonen"`) paired with the word count covered by each span.
+fn phrase_spelled_candidates(phrase: &str) -> Vec<(String, usize)> {
+    let words = folded_words(phrase);
+    let mut out = Vec::with_capacity(words.len() * 2);
+    for w in &words {
+        out.push((w.clone(), 1));
+    }
+    for start in 0..words.len() {
+        let mut joined = words[start].clone();
+        for (offset, next) in words[start + 1..].iter().enumerate() {
+            joined.push_str(next);
+            out.push((joined.clone(), offset + 2));
+        }
+    }
+    out
+}
+
+/// Whether any word or consecutive multi-word span in `person`'s primary name or aliases begins with `prefix`.
 pub fn person_word_starts_with(person: &Person, prefix: &str) -> bool {
     if prefix.is_empty() {
         return false;
     }
-    let starts = |phrase: &str| folded_words(phrase).iter().any(|w| w.starts_with(prefix));
+    let starts = |phrase: &str| {
+        phrase_spelled_candidates(phrase)
+            .iter()
+            .any(|(cand, _)| cand.starts_with(prefix))
+    };
     if starts(&person.details.name) {
         return true;
     }
@@ -925,7 +950,7 @@ pub fn person_word_starts_with(person: &Person, prefix: &str) -> bool {
     })
 }
 
-/// Scores a spelled letter sequence against a single candidate contact word.
+/// Scores a spelled letter sequence against a single candidate contact word or joined multi-word name.
 /// Returns `Some(0)` on exact accent-folded spelling, `Some(1)` on identical sound key,
 /// or `Some(2..)` on bounded spoken-letter confusion distance (`M/N`, `I/E/Y`, `K/J/A`, etc.).
 pub fn spelled_word_score(spelled: &str, candidate_folded: &str) -> Option<u8> {
@@ -958,10 +983,15 @@ pub fn spelled_word_score(spelled: &str, candidate_folded: &str) -> Option<u8> {
     }
 }
 
-/// Exact accent-folded whole-word match of a spelled query against a person's name or aliases.
+/// Exact accent-folded match of a spelled query against a single word or consecutive multi-word span
+/// (e.g. `"V-E-I-K-K-O H-A-L-O-N-E-N"` -> `"veikkohalonen"`) in a person's name or aliases.
 pub fn person_spelled_exact(person: &Person, query: &SpelledQuery) -> bool {
     let matches_word = |spelled: &str| {
-        let matches_phrase = |phrase: &str| folded_words(phrase).iter().any(|w| w == spelled);
+        let matches_phrase = |phrase: &str| {
+            phrase_spelled_candidates(phrase)
+                .iter()
+                .any(|(cand, _)| cand == spelled)
+        };
         if matches_phrase(&person.details.name) {
             return true;
         }
@@ -973,19 +1003,55 @@ pub fn person_spelled_exact(person: &Person, query: &SpelledQuery) -> bool {
     matches_word(&query.primary) || query.double_u_exact.as_deref().is_some_and(matches_word)
 }
 
+/// Whether every spoken query word has the exact same phonetic skeleton (`sound_word`)
+/// as a word in `person`'s primary name (or organization when `include_org` is true).
+/// Strictly requires exact `sound_word` equality (no edit distance) so merely similar names
+/// never match, and ignores 1-letter tokens so initials never collide.
+pub fn person_matches_same_sound(
+    person: &Person,
+    query_words: &[String],
+    include_org: bool,
+) -> bool {
+    if query_words.is_empty() {
+        return false;
+    }
+    let q_sounds: Vec<String> = query_words
+        .iter()
+        .map(|w| sound_word(&fold_latin(w)))
+        .collect();
+    if q_sounds.iter().any(|s| s.chars().count() < 2) {
+        return false;
+    }
+    let mut target_sounds: Vec<String> = folded_words(&person.details.name)
+        .into_iter()
+        .map(|w| sound_word(&w))
+        .collect();
+    if include_org {
+        if let Some(org) = person.details.organization.as_deref() {
+            target_sounds.extend(folded_words(org).into_iter().map(|w| sound_word(&w)));
+        }
+    }
+    q_sounds
+        .iter()
+        .all(|qs| target_sounds.iter().any(|ts| ts == qs))
+}
+
 /// Best near-match score for a spelled query (primary + alternates) against a person's name or aliases.
 pub fn person_spelled_near(person: &Person, query: &SpelledQuery) -> Option<NearMatch> {
     let mut best: Option<NearMatch> = None;
     let mut consider = |phrase: &str, source_rank: u8| {
-        let cand_words = folded_words(phrase);
-        let extra = cand_words.len().saturating_sub(1).min(usize::from(u8::MAX)) as u8;
+        let total_words = folded_words(phrase).len();
+        let candidates = phrase_spelled_candidates(phrase);
         for (alt_idx, spelled) in std::iter::once(&query.primary)
             .chain(query.alternates.iter())
             .enumerate()
         {
             let alt_penalty: u16 = if alt_idx == 0 { 0 } else { 1 };
-            for cw in &cand_words {
-                if let Some(word_score) = spelled_word_score(spelled, cw) {
+            for (cand, span_len) in &candidates {
+                if let Some(word_score) = spelled_word_score(spelled, cand) {
+                    let extra = total_words
+                        .saturating_sub(*span_len)
+                        .min(usize::from(u8::MAX)) as u8;
                     let m = NearMatch {
                         score: u16::from(word_score).saturating_add(alt_penalty),
                         source_rank,

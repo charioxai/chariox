@@ -161,18 +161,9 @@ impl ShownContacts {
                 .all(|character| character.is_ascii_digit() || " -()./+".contains(character));
         let digits = digits(&text);
         let other = other_name(&text);
-        let query_words: Vec<String> = text
-            .split(|ch: char| !ch.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let query_words = super::name_match::folded_words(&text);
         let holds_whole_words = |value: &str| {
-            let v_words: Vec<String> = value
-                .to_lowercase()
-                .split(|ch: char| !ch.is_alphanumeric())
-                .filter(|w| !w.is_empty())
-                .map(str::to_owned)
-                .collect();
+            let v_words = super::name_match::folded_words(value);
             !query_words.is_empty()
                 && query_words
                     .iter()
@@ -239,7 +230,39 @@ impl ShownContacts {
             return whole_exact;
         }
         if !whole_exact.is_empty() {
-            whole_exact.extend(prefix_only);
+            // Row 2484: when a spoken partial name matched literally (not an email address and
+            // not a full first+last name uniquely fitting one person), also surface contacts whose
+            // name truly sounds the same (strict `sound_word` equality) so call/text/mail ask one
+            // short question instead of acting on the wrong sibling (e.g. "Klara" -> Clara/Klara).
+            let exact_full_name_matches = if query_words.len() >= 2 && !text.contains('@') {
+                whole_exact
+                    .iter()
+                    .filter(|person| {
+                        super::name_match::folded_words(&person.details.name) == query_words
+                    })
+                    .count()
+            } else {
+                0
+            };
+            if !text.contains('@') && exact_full_name_matches != 1 {
+                for person in &self.people {
+                    if super::name_match::person_matches_same_sound(person, &query_words, true)
+                        && !whole_exact
+                            .iter()
+                            .any(|existing| existing.ids == person.ids)
+                    {
+                        whole_exact.push(person);
+                    }
+                }
+            }
+            for person in prefix_only {
+                if !whole_exact
+                    .iter()
+                    .any(|existing| existing.ids == person.ids)
+                {
+                    whole_exact.push(person);
+                }
+            }
             return whole_exact;
         }
         if let Some(spelled) = super::name_match::extract_spelled_query(query) {

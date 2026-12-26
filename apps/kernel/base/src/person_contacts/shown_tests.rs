@@ -506,3 +506,95 @@ fn review_4325_spelled_a_before_double_initials_and_email_word_boundaries() {
         "single-letter prefix j must not drop Julia when J. R. R. Tolkien exists: {j_hits:?}"
     );
 }
+
+#[test]
+fn row_2463_2483_2484_twenty_invented_names_accents_misheard_spelled_and_siblings() {
+    let book = ShownContacts::new(
+        &[
+            contact("1", "José García", "+34600000101"),
+            contact("2", "Søren Lindqvist", "+4520000102"),
+            contact("3", "Álvaro Muñoz", "+34600000103"),
+            contact("4", "Joaquín Morales", "+34600000104"),
+            contact("5", "Tuukka Korhonen", "+35840000105"),
+            contact("6", "Riikka Salo", "+35840000106"),
+            contact("7", "François Lefèvre", "+33600000107"),
+            contact("8", "Łukasz Kowalski", "+48500000108"),
+            contact("9", "Özgür Demir", "+90530000109"),
+            contact("10", "Päivi Nieminen", "+35840000110"),
+            contact("11", "Jyrki Mäkinen", "+35840000111"),
+            contact("12", "Benoît Chevalier", "+33600000112"),
+            contact("13", "Štěpán Novák", "+420600000113"),
+            contact("14", "Chiara Rossi", "+39330000114"),
+            contact("15", "Ilkka Virtanen", "+35840000115"),
+            contact("16", "Veikko Halonen", "+35840000116"),
+            contact("17", "Niamh Gallagher", "+353870000117"),
+            contact("18", "Björn Sjöberg", "+46700000118"),
+            contact("19", "Güneş Aydın", "+90530000119"),
+            contact("20", "Klara Lindholm", "+46700000120"),
+            contact("21", "Clara Lind", "+46700000121"),
+            contact("22", "Carla Morales", "+34600000122"),
+            contact("23", "Stefan Weber", "+491700000123"),
+            contact("24", "Stephan Weber", "+491700000124"),
+            contact("25", "Hannah Berg", "+491700000125"),
+            contact("26", "Rika Koskinen", "+35840000126"),
+            contact("27", "Veikko Korhonen", "+35840000127"),
+            // NFD-decomposed accent (combining acute accent) as produced by macOS/iOS vCards
+            contact("28", "Ines\u{0301} Duarte", "+351910000128"),
+        ],
+        1,
+    );
+
+    // Accent-stripped and misheard queries across all 20 invented names find the exact contact.
+    let single_cases = [
+        ("Jose Garcia", "José García"),
+        ("Soren Lindqvist", "Søren Lindqvist"),
+        ("Alvaro Munoz", "Álvaro Muñoz"),
+        ("Hoakin", "Joaquín Morales"),
+        ("Tuka", "Tuukka Korhonen"),
+        ("Francois Lefevre", "François Lefèvre"),
+        ("Lukasz", "Łukasz Kowalski"),
+        ("Ozgur Demir", "Özgür Demir"),
+        ("Pevy", "Päivi Nieminen"),
+        ("Jurki", "Jyrki Mäkinen"),
+        ("Benoit Chevalier", "Benoît Chevalier"),
+        ("Stepan Novak", "Štěpán Novák"),
+        ("Kiara", "Chiara Rossi"),
+        ("Ilka", "Ilkka Virtanen"),
+        ("V-E-I-K-K-O H-A-L-O-N-E-N", "Veikko Halonen"),
+        ("V E I K K O H A L O N E N", "Veikko Halonen"),
+        ("N-I-A-M-H", "Niamh Gallagher"),
+        ("Bjorn Sjoberg", "Björn Sjöberg"),
+        ("Gunes Aydin", "Güneş Aydın"),
+        ("Ines Duarte", "Ines\u{0301} Duarte"),
+    ];
+    for (query, expected) in single_cases {
+        assert_eq!(
+            names(&book.matching(query)),
+            [expected],
+            "query {query:?} must uniquely find {expected:?}"
+        );
+    }
+
+    // Row 2484: partial spoken names surface same-sound siblings, never merely similar Carla.
+    assert_eq!(
+        names(&book.matching("Klara")),
+        ["Klara Lindholm", "Clara Lind"]
+    );
+    assert_eq!(
+        names(&book.matching("Riikka")),
+        ["Riikka Salo", "Rika Koskinen"]
+    );
+    // Limit (b): full first+last matching one person never asks for a sibling.
+    assert_eq!(names(&book.matching("Klara Lindholm")), ["Klara Lindholm"]);
+    assert_eq!(names(&book.matching("Clara Lind")), ["Clara Lind"]);
+    // Limit (a): spelled name stays exact and never pulls in a same-sound sibling.
+    assert_eq!(names(&book.matching("R-I-I-K-K-A")), ["Riikka Salo"]);
+    assert_eq!(names(&book.matching("R-I-K-A")), ["Rika Koskinen"]);
+    assert_eq!(names(&book.matching("K-L-A-R-A")), ["Klara Lindholm"]);
+    // Two phonetic matches stay ambiguous; "Ann" never reaches "Hannah".
+    assert_eq!(
+        names(&book.matching("Steffan")),
+        ["Stefan Weber", "Stephan Weber"]
+    );
+    assert!(book.matching("Ann").is_empty());
+}

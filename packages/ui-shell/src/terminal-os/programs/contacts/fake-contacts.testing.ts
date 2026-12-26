@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // A machine's contacts for tests: one list every change goes to, as the kernel keeps it. Made-up contacts only.
 import type { KernelId } from "@chariox/terminal-domain"
-import type { Contact, ContactPair, KernelContactsClient } from "@chariox/terminal-domain/contacts"
+import { filterContacts, type Contact, type ContactPair, type KernelContactsClient } from "@chariox/terminal-domain/contacts"
 
 export const madeUpContact = (id: string, name: string, more: Partial<Contact> = {}): Contact => ({
   id, name, phones: [], emails: [], aliases: [], handles: [], favorite: false, is_me: false, ...more,
@@ -20,10 +20,16 @@ export class FakeContacts implements KernelContactsClient {
   pageSize = 1000
   constructor(public contacts: Contact[], readonly kernelId = "phone-1" as KernelId) {}
 
+  searchHandler?: (query: string) => readonly Contact[]
   async list(offset = 0) {
     this.log.push(`list:${offset}`)
     const next = offset + this.pageSize
     return { contacts: this.contacts.slice(offset, next), total: this.contacts.length, ...next < this.contacts.length ? { next_offset: next } : {} }
+  }
+  async search(query: string) {
+    this.log.push(`search:${query}`)
+    const found = this.searchHandler ? this.searchHandler(query) : filterContacts(this.contacts, query)
+    return { contacts: [...found], total: found.length }
   }
   async create(draft: Omit<Contact, "id">) {
     const created = { ...draft, id: `new-${this.contacts.length}` }
