@@ -23,10 +23,69 @@ if sys.platform == \"linux\": ctypes.CDLL(None).prctl(1,9)
 start,rate,top=map(int,sys.argv[1:4])
 b=[bytearray(start*1048576)] if start else []
 total=start
+step=8/rate if rate else 0
+next_at=time.monotonic()
 while rate and total<top:
-    b.append(bytearray(8*1048576)); total+=8; time.sleep(8/rate)
+    b.append(bytearray(8*1048576)); total+=8
+    next_at+=step
+    delay=next_at-time.monotonic()
+    if delay>0: time.sleep(delay)
+    elif delay<-step: next_at=time.monotonic()
 time.sleep(60)
 ";
+
+/// Under CPU contention, faulting an 8 MiB chunk takes non-zero time; pacing
+/// against `time.monotonic()` keeps the effective growth rate near `rate`
+/// instead of drifting below `RATE * 3 / 4`, while resetting after a long
+/// pause (`SIGSTOP`/`SIGCONT`) avoids a catch-up allocation burst.
+#[test]
+fn alloc_paces_against_allocation_overhead_and_does_not_burst_after_a_stall() {
+    let check = r#"import ctypes,sys,time,types
+source=sys.argv[1]
+now=[0.0]
+def fake_monotonic():
+    return now[0]
+sleeps=[]
+def fake_sleep(dt):
+    if dt == 60:
+        return
+    sleeps.append(dt)
+    now[0]+=dt
+alloc_times=[]
+step_num=[0]
+class FakeBytearray(bytes):
+    def __new__(cls, n):
+        if n == 8*1048576:
+            step_num[0]+=1
+            # Simulate 18 ms allocation/page-fault overhead per 8 MiB step,
+            # plus a 200 ms pause (as from SIGSTOP/SIGCONT) on step 10.
+            now[0]+=0.018
+            if step_num[0] == 10:
+                now[0]+=0.200
+            alloc_times.append(now[0])
+        return b""
+fake_time=types.SimpleNamespace(sleep=fake_sleep, monotonic=fake_monotonic)
+sys.argv=["alloc.py","100","200","300"]
+scope={"bytearray":FakeBytearray,"__fake_time":fake_time}
+exec(source.replace("import ctypes,sys,time","import ctypes,sys; time=__fake_time"),scope)
+# Steps 1..9 (before the simulated pause): effective rate must stay near 200 MiB/s.
+steady_elapsed=alloc_times[8]-alloc_times[0]
+steady_rate=(8*8)/steady_elapsed
+assert 150.0 <= steady_rate <= 250.0, f"steady_rate={steady_rate}"
+# Steps 11..25 (after the 200 ms pause): must resume paced, not burst immediately.
+post_pause_gaps=[alloc_times[i]-alloc_times[i-1] for i in range(11,len(alloc_times))]
+assert min(post_pause_gaps) >= 0.035, f"post-pause burst detected: min gap {min(post_pause_gaps)}"
+"#;
+    let output = std::process::Command::new("python3")
+        .args(["-c", check, ALLOC])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 
 /// Exercise both workloads with the platform and libc surface macOS provides.
 #[test]
@@ -1045,6 +1104,7 @@ fn a_startup_spike_does_not_keep_a_slow_grower_paused() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_steady_fast_grower_stays_paused_once_and_ends_with_the_reason() {
+    crate::test_support::isolated_env_test!();
     take_wait_events();
     const RATE: u64 = 200;
     let pool = pool(1536);
