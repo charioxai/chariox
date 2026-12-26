@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 1248: live voice conversations between a person and one of their agents.
 //!
 //! A conversation runs on the same live session engine as an agent call ([`DuplexSessionManager`]): the live model
@@ -122,17 +125,86 @@ enum Engine {
     },
 }
 
+/// One finished agent result queued for delivery to the live voice after a mid-work reconnect
+/// (or background handover).
+#[derive(Clone, Debug)]
+struct PendingAgentAnswer {
+    text: String,
+    /// True when the agent's answer already stands in the Room pane's history, so the live voice
+    /// reading it aloud must not mirror a second copy into pane history.
+    suppress_pane_mirror: bool,
+}
+
+/// Tracks whether the live voice's current spoken reply is reading aloud an answer that already
+/// stands in the agent's pane history, so pane history keeps each answer once by origin rather
+/// than by comparing text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AgentReadbackState {
+    /// Direct voice reply, handover sentence, or spoken failure reason: mirror into pane history.
+    #[default]
+    Mirror,
+    /// A pane-stored agent answer was just handed to the live voice; its next spoken response is
+    /// the readback of that answer.
+    AwaitingReadback,
+    /// The live voice is speaking that readback response.
+    InReadback,
+    /// The person interrupted mid-readback; suppress any trailing cancelled transcript of that
+    /// readback until `ResponseFinished` or the next `ResponseStarted`.
+    ReadbackInterrupted,
+}
+
+impl AgentReadbackState {
+    fn expect_readback(&mut self) {
+        *self = Self::AwaitingReadback;
+    }
+
+    fn on_response_started(&mut self) {
+        *self = match *self {
+            Self::AwaitingReadback | Self::InReadback => Self::InReadback,
+            Self::ReadbackInterrupted | Self::Mirror => Self::Mirror,
+        };
+    }
+
+    fn on_barge_in(&mut self) {
+        *self = match *self {
+            Self::InReadback | Self::ReadbackInterrupted => Self::ReadbackInterrupted,
+            Self::AwaitingReadback | Self::Mirror => Self::Mirror,
+        };
+    }
+
+    fn on_response_finished(&mut self) {
+        *self = match *self {
+            Self::InReadback | Self::ReadbackInterrupted => Self::Mirror,
+            Self::AwaitingReadback => Self::AwaitingReadback,
+            Self::Mirror => Self::Mirror,
+        };
+    }
+
+    fn should_mirror_voice(&mut self) -> bool {
+        match *self {
+            Self::Mirror => true,
+            Self::AwaitingReadback => {
+                *self = Self::InReadback;
+                false
+            }
+            Self::InReadback | Self::ReadbackInterrupted => false,
+        }
+    }
+}
+
 /// What the feed, the invoker and the action pump share.
 pub(super) struct Shared {
     view: Mutex<VoiceConversationView>,
     pub(super) feed: broadcast::Sender<VoiceConversationFeedEvent>,
+    history_mirror: broadcast::Sender<VoiceConversationFeedEvent>,
     speaker: AtomicBool,
     audio_seq: AtomicU64,
     last_pushed_seq: Mutex<Option<u64>>,
     watchers: AtomicUsize,
     active_session_id: Mutex<Option<String>>,
     in_flight_agent_work: AtomicUsize,
-    pending_agent_answers: Mutex<VecDeque<String>>,
+    pending_tool_readbacks: AtomicUsize,
+    pending_agent_answers: Mutex<VecDeque<PendingAgentAnswer>>,
     agent_answer_ready: Notify,
     agent_tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     closed: AtomicBool,
@@ -156,12 +228,14 @@ impl Shared {
                 started_at_unix_ms: crate::session::unix_epoch_ms(),
             }),
             feed: broadcast::channel(FEED_BUFFER).0,
+            history_mirror: broadcast::channel(FEED_BUFFER).0,
             speaker: AtomicBool::new(true),
             audio_seq: AtomicU64::new(0),
             last_pushed_seq: Mutex::new(None),
             watchers: AtomicUsize::new(0),
             active_session_id: Mutex::new(None),
             in_flight_agent_work: AtomicUsize::new(0),
+            pending_tool_readbacks: AtomicUsize::new(0),
             pending_agent_answers: Mutex::new(VecDeque::new()),
             agent_answer_ready: Notify::new(),
             agent_tasks: Mutex::new(Vec::new()),
@@ -195,6 +269,22 @@ impl Shared {
         }
     }
 
+    fn note_pane_answer_returned(&self) {
+        self.pending_tool_readbacks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn take_pane_answer_returned(&self) -> bool {
+        self.pending_tool_readbacks
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                count.checked_sub(1)
+            })
+            .is_ok()
+    }
+
+    fn clear_pane_answer_returned(&self) {
+        self.pending_tool_readbacks.store(0, Ordering::SeqCst);
+    }
+
     fn has_pending_agent_answers(&self) -> bool {
         !self
             .pending_agent_answers
@@ -203,14 +293,21 @@ impl Shared {
             .is_empty()
     }
 
-    fn pop_pending_agent_answer(&self) -> Option<String> {
+    fn push_pending_agent_answer(&self, answer: PendingAgentAnswer) {
+        self.pending_agent_answers
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push_back(answer);
+    }
+
+    fn pop_pending_agent_answer(&self) -> Option<PendingAgentAnswer> {
         self.pending_agent_answers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .pop_front()
     }
 
-    fn requeue_pending_agent_answer(&self, answer: String) {
+    fn requeue_pending_agent_answer(&self, answer: PendingAgentAnswer) {
         self.pending_agent_answers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -229,8 +326,16 @@ impl Shared {
             changed
         };
         if changed {
-            let _ = self.feed.send(VoiceConversationFeedEvent::State { state });
+            let event = VoiceConversationFeedEvent::State { state };
+            let _ = self.history_mirror.send(event.clone());
+            let _ = self.feed.send(event);
         }
+    }
+
+    fn send_ended(&self, reason: String) {
+        let event = VoiceConversationFeedEvent::Ended { reason };
+        let _ = self.history_mirror.send(event.clone());
+        let _ = self.feed.send(event);
     }
 }
 
@@ -719,12 +824,7 @@ impl VoiceConversations {
                 Ok(())
             }
         };
-        let _ = conversation
-            .shared
-            .feed
-            .send(VoiceConversationFeedEvent::Ended {
-                reason: reason.to_owned(),
-            });
+        conversation.shared.send_ended(reason.to_owned());
         stopped
     }
 
@@ -757,6 +857,18 @@ impl VoiceConversations {
         self.owned(owner_id, conversation_id)
             .ok()
             .map(|conversation| conversation.shared.feed.subscribe())
+    }
+
+    /// Passive subscription for mirroring live voice captions into the focused agent's pane
+    /// history: omits voice readbacks of answers already stored in the agent's pane.
+    pub fn subscribe_history_mirror(
+        &self,
+        owner_id: &str,
+        conversation_id: &str,
+    ) -> Option<broadcast::Receiver<VoiceConversationFeedEvent>> {
+        self.owned(owner_id, conversation_id)
+            .ok()
+            .map(|conversation| conversation.shared.history_mirror.subscribe())
     }
 }
 
@@ -868,6 +980,10 @@ impl AgentToolInvoker for ThinkingInvoker {
                 if shared_task.closed.load(Ordering::SeqCst) {
                     return;
                 }
+                let has_pane_answer = matches!(&result, Ok(answer) if !answer.trim().is_empty());
+                if has_pane_answer {
+                    shared_task.note_pane_answer_returned();
+                }
                 match reply_tx.send(result) {
                     Ok(()) => {
                         if remaining == 0
@@ -878,25 +994,36 @@ impl AgentToolInvoker for ThinkingInvoker {
                         }
                     }
                     Err(detached_result) => {
-                        let spoken = match detached_result {
-                            Ok(answer) if !answer.trim().is_empty() => format!(
-                                "The agent finished working on the person's request and replied:\n{}\n\
-                                 Tell the person this answer briefly and naturally.",
-                                answer.trim()
+                        if has_pane_answer {
+                            shared_task.take_pane_answer_returned();
+                        }
+                        let (spoken, suppress_pane_mirror) = match detached_result {
+                            Ok(answer) if !answer.trim().is_empty() => (
+                                format!(
+                                    "The agent finished working on the person's request and replied:\n{}\n\
+                                     Tell the person this answer briefly and naturally.",
+                                    answer.trim()
+                                ),
+                                true,
                             ),
-                            Ok(_) => "The agent finished working on the person's request. \
-                                      Let the person know briefly."
-                                .to_owned(),
-                            Err(error) => format!(
-                                "The agent could not finish the request: {}. Tell the person briefly.",
-                                reconnect::daemon_error_reason(&error)
+                            Ok(_) => (
+                                "The agent finished working on the person's request. \
+                                 Let the person know briefly."
+                                    .to_owned(),
+                                false,
+                            ),
+                            Err(error) => (
+                                format!(
+                                    "The agent could not finish the request: {}. Tell the person briefly.",
+                                    reconnect::daemon_error_reason(&error)
+                                ),
+                                false,
                             ),
                         };
-                        shared_task
-                            .pending_agent_answers
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .push_back(spoken);
+                        shared_task.push_pending_agent_answer(PendingAgentAnswer {
+                            text: spoken,
+                            suppress_pane_mirror,
+                        });
                         shared_task.agent_answer_ready.notify_one();
                         if remaining == 0
                             && !shared_task.has_pending_agent_answers()
@@ -1031,12 +1158,15 @@ async fn run_live_conversation(
     let mut turn_tracker = TurnReplyTracker::default();
     let mut pending_resume: Option<ResumePrompt> = None;
     let mut policy = ReconnectPolicy::new(TurnEnd::Certain);
+    let mut readback = AgentReadbackState::Mirror;
 
     let end_reason: Option<String> = 'session: loop {
         let session_started_at = Instant::now();
         let mut session_healthy = false;
         let session_id = current.summary.session_id.clone();
         let input_rate_hz = current.summary.input_sample_rate_hz;
+        readback = AgentReadbackState::Mirror;
+        shared.clear_pane_answer_returned();
         shared.set_active_session_id(Some(session_id.clone()));
 
         // Replay uncommitted user speech buffered before/during reconnect without discarding it
@@ -1062,13 +1192,16 @@ async fn run_live_conversation(
 
         if initial_failure.is_none() {
             while let Some(answer) = shared.pop_pending_agent_answer() {
-                let guidance = DuplexGuidance::new(answer.clone()).with_speak_now(true);
+                let guidance = DuplexGuidance::new(answer.text.clone()).with_speak_now(true);
                 match plan
                     .sessions
                     .send_guidance(&plan.owner_id, &session_id, guidance)
                     .await
                 {
                     Ok(()) => {
+                        if answer.suppress_pane_mirror {
+                            readback.expect_readback();
+                        }
                         pending_resume = None;
                         turn_tracker.mark_resume_sent();
                         clear_thinking_if_idle(&shared);
@@ -1149,13 +1282,17 @@ async fn run_live_conversation(
                     () = shared.agent_answer_ready.notified() => {
                         let mut send_err = None;
                         while let Some(answer) = shared.pop_pending_agent_answer() {
-                            let guidance = DuplexGuidance::new(answer.clone()).with_speak_now(true);
+                            let guidance =
+                                DuplexGuidance::new(answer.text.clone()).with_speak_now(true);
                             match plan
                                 .sessions
                                 .send_guidance(&plan.owner_id, &session_id, guidance)
                                 .await
                             {
                                 Ok(()) => {
+                                    if answer.suppress_pane_mirror {
+                                        readback.expect_readback();
+                                    }
                                     turn_tracker.mark_resume_sent();
                                     clear_thinking_if_idle(&shared);
                                 }
@@ -1205,7 +1342,11 @@ async fn run_live_conversation(
                                 } else {
                                     VoiceCaptionSpeaker::Voice
                                 };
+                                let mirror_caption = is_user || readback.should_mirror_voice();
                                 if let Some(caption) = captions.add(speaker, &text) {
+                                    if mirror_caption {
+                                        let _ = shared.history_mirror.send(caption.clone());
+                                    }
                                     let _ = shared.feed.send(caption);
                                 }
                                 let trimmed = text.trim();
@@ -1224,7 +1365,13 @@ async fn run_live_conversation(
                                     turn_tracker.on_user_transcript_committed(false);
                                 }
                             }
+                            DuplexAction::AgentToolCompleted { .. } => {
+                                if shared.take_pane_answer_returned() {
+                                    readback.expect_readback();
+                                }
+                            }
                             DuplexAction::StopPlayback => {
+                                readback.on_barge_in();
                                 turn_tracker.on_stop_playback();
                                 captions.close_line();
                                 let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
@@ -1233,14 +1380,20 @@ async fn run_live_conversation(
                                 }
                             }
                             DuplexAction::Mark(mark) => match mark {
-                                DuplexMark::CallerSpeechStarted | DuplexMark::CallerWords => {
+                                DuplexMark::CallerSpeechStarted => {
+                                    readback.on_barge_in();
+                                    turn_tracker.on_user_speech_activity();
+                                }
+                                DuplexMark::CallerWords => {
                                     turn_tracker.on_user_speech_activity();
                                 }
                                 DuplexMark::ResponseStarted => {
+                                    readback.on_response_started();
                                     uncommitted.clear();
                                     turn_tracker.on_response_started(false);
                                 }
                                 DuplexMark::ResponseFinished => {
+                                    readback.on_response_finished();
                                     captions.close_line();
                                     turn_tracker.on_response_finished(false);
                                     if shared.in_flight_agent_work.load(Ordering::SeqCst) == 0
@@ -1377,9 +1530,7 @@ async fn run_live_conversation(
         return;
     };
     if conversations.open().remove(&conversation_id).is_some() {
-        let _ = shared
-            .feed
-            .send(VoiceConversationFeedEvent::Ended { reason });
+        shared.send_ended(reason);
     }
 }
 
@@ -1509,9 +1660,7 @@ async fn read_aloud(
         return;
     };
     if conversations.open().remove(&conversation_id).is_some() {
-        let _ = shared
-            .feed
-            .send(VoiceConversationFeedEvent::Ended { reason });
+        shared.send_ended(reason);
     }
 }
 
