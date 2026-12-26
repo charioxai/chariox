@@ -1364,6 +1364,13 @@ impl KernelRuntimeState {
                     &dispatch.prompt,
                     &dispatch.attachments,
                 );
+                // The prior projection drain exits if it ticks while this inline successor
+                // is Accepted/Dispatching (for example while refreshing a stale worker lease
+                // after an update). Start or re-arm the drain now that the worker run is live.
+                self.spawn_remote_prompt_projection_drain(
+                    dispatch.session_id.clone(),
+                    dispatch.agent_id.clone(),
+                );
             }
             RemotePromptDispatchSettlement::BindingChanged(prompt) => {
                 self.report_uncertain_remote_dispatch(dispatch, &prompt);
