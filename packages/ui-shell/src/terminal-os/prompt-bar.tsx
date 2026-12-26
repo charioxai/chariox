@@ -5,7 +5,7 @@ import { workflowNodeAgentName as humanTargetName, workflowNodeDisplayName } fro
 import { AgentTriggerMenu, AgentUsageMenu, DictationBanner, DictationModelMenu, DictationWaveform, NewRoomPromptSettings, PromptNotificationSourceMenu } from "./lazy-surfaces.js"
 import { useKernelRestarted } from "./kernel-unreachable.js"
 import { createWorktreeValue, deviceLockRequest, promptStarting, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, localSessionRestarted, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
-import { isUnlockedTalkRunning, UnlockedTalkGlassMark, unlockedTalkLabel, unlockedTalkLevels, unlockedTalkProblemText, type UnlockedTalk } from "./unlocked-talk-state.js"
+import { isUnlockedTalkRunning, UnlockedTalkGlassMark, unlockedTalkLabel, unlockedTalkLevels, unlockedTalkProblemText, useAutoClearNothingHeardTalk, type UnlockedTalk } from "./unlocked-talk-state.js"
 import { createPortal, flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
 import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts } from "./data/prompt-draft-events.js"
@@ -197,6 +197,7 @@ type PromptBarProps = {
   readonly openRoom: (agent: AgentRef & { readonly title: string }) => Promise<void>
   readonly notify: (message: string) => void
   readonly unlockedTalk?: UnlockedTalk | null | undefined
+  readonly unlockedTalkSurfaceKey?: string | undefined
 }
 
 type PromptBarInnerProps = PromptBarProps & {
@@ -245,6 +246,7 @@ function samePromptBarInnerProps(prev: PromptBarInnerProps, next: PromptBarInner
     && prev.openRoom === next.openRoom
     && prev.notify === next.notify
     && prev.unlockedTalk === next.unlockedTalk
+    && prev.unlockedTalkSurfaceKey === next.unlockedTalkSurfaceKey
 }
 
 export function PromptBar(props: PromptBarProps) {
@@ -337,7 +339,7 @@ export function promptAgentsSignature(agents: ReturnType<Navigator["agents"]["ge
   return parts.join("\x1e")
 }
 
-const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, unlockedTalk = null, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
+const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, unlockedTalk = null, unlockedTalkSurfaceKey, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
   // The Room just created and its first agent are known before the Navigator lists them.
   const [opening, setOpening] = useState<(AgentRef & { readonly title: string }) | null>(null)
@@ -798,7 +800,11 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   useEffect(() => { if (panel !== "plus") setPlusOrigin("button") }, [panel])
   useChoiceMenu(panel === "plus" && !triggerMenu ? plus.current : null, plusMenu, () => setPanel(null), null, "auto", plusOrigin !== "slash", false, plusOrigin === "slash" ? input.current : null)
   const unlockedTalkRunning = Boolean(unlockedTalk && isUnlockedTalkRunning(unlockedTalk.talk.state))
-  const unlockedTalkProblem = unlockedTalk ? unlockedTalkProblemText(unlockedTalk.talk.state) : null
+  const [stoppingUnlockedTalk, setStoppingUnlockedTalk] = useState(false)
+  const stoppingUnlockedTalkRef = useRef(false)
+  const unlockedTalkProblem = unlockedTalk && !(unlockedTalk.talk.state === "nothing_heard" && stoppingUnlockedTalk)
+    ? unlockedTalkProblemText(unlockedTalk.talk.state)
+    : null
   const fileInput = useRef<HTMLInputElement | null>(null)
   const phone = usePhonePrompt(storage, principal, unlockedTalkRunning || unlockedTalkProblem !== null)
   useFastTouchTap(plusMenu, phone.active && panel === "plus", 'button[role="menuitem"]:not(:disabled)', ".prompt-plus-menu")
@@ -1057,7 +1063,6 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const clearDoublePressReadAloudDefer = useCallback(() => {
     setDeferReadAloudAfterDoublePress(false)
   }, [])
-  const [stoppingUnlockedTalk, setStoppingUnlockedTalk] = useState(false)
   const wasUnlockedTalkRunningRef = useRef(false)
   useEffect(() => {
     const wasRunning = wasUnlockedTalkRunningRef.current
@@ -1069,18 +1074,27 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   }, [unlockedTalkRunning, markVoiceQuestion])
   const unlockedTalkWaveLevels = useMemo(() => unlockedTalkLevels(unlockedTalk?.talk.levels), [unlockedTalk?.talk.levels])
   useLayoutEffect(() => {
+    stoppingUnlockedTalkRef.current = false
     setStoppingUnlockedTalk(false)
-  }, [unlockedTalk?.talk.state])
+  }, [unlockedTalk?.kernelId, unlockedTalk?.talk.state])
   const stopUnlockedTalk = useCallback(() => {
-    if (!unlockedTalk || stoppingUnlockedTalk) return
+    if (!unlockedTalk || stoppingUnlockedTalkRef.current) return
+    stoppingUnlockedTalkRef.current = true
     setStoppingUnlockedTalk(true)
     void navigator
       .requestKernel(unlockedTalk.kernelId, deviceLockRequest({ action: "talk", on: false }) as unknown as Record<string, unknown>)
       .catch(error => {
+        stoppingUnlockedTalkRef.current = false
         setStoppingUnlockedTalk(false)
         reportUiError("device.lock.talk", error)
       })
-  }, [navigator, unlockedTalk, stoppingUnlockedTalk])
+  }, [navigator, unlockedTalk])
+  useAutoClearNothingHeardTalk({
+    active: unlockedTalk?.talk.state === "nothing_heard" && !stoppingUnlockedTalk,
+    surfaceKey: unlockedTalkSurfaceKey,
+    onDismiss: stopUnlockedTalk,
+    rootRef: phone.bar,
+  })
   const selectedSetup = useRef(new Set<KernelId>())
   const dictationNotice = (message: string | null) => {
     setDictationProblem(message)

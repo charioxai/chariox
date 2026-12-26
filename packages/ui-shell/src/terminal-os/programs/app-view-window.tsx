@@ -63,6 +63,7 @@ import { useCompact } from "../use-compact.js"
 import { useAppAgentPick } from "./use-app-agent-pick.js"
 import { useDictation } from "../use-dictation.js"
 import { reportUiError } from "../ui-error.js"
+import { notifyEmbeddedUserActivity } from "../../embedded-user-activity.js"
 import { KioskLinkContext } from "../shell-link.js"
 import { ensureHeadStyle, useHeadStyle, warmHeadStyle } from "../head-style.js"
 import { appViewStyles } from "./app-view-styles.js"
@@ -499,6 +500,10 @@ export const AppViewWindow = memo(function AppViewWindow({
             if (!mountedRef.current || activeMountTokenRef.current !== token) return
             contentReadySignaledRef.current = true
             revealAfterBootCall(token)
+          },
+          onUserActivity: () => {
+            if (!mountedRef.current) return
+            notifyEmbeddedUserActivity(surface.current?.ownerDocument ?? document)
           },
         })
         mountedHandlesRef.current.set(mountedHandle, isBuiltIn)

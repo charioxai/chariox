@@ -29,7 +29,7 @@ import {
 // Shared by Web and Desktop hosts. The verified frontend bytes attach to the static host;
 // `call(method, input, options?)` is the client's own authority over the App's backend, served to the page over a private port.
 // `allowedOrigins` comes from the kernel's trusted tier and needs the trusted host; an untrusted App passes none.
-export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins, theme, call, timeoutMs = 10000, confirmLeave = null, onContentReady = null }) {
+export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins, theme, call, timeoutMs = 10000, confirmLeave = null, onContentReady = null, onUserActivity = null }) {
   if (typeof call !== 'function') throw new Error('An App view needs the call that serves its backend');
   const isBuiltIn = Array.isArray(allowedOrigins);
   // The latest theme travels with every attach, so a reloaded host starts in the current theme, not the first one.
@@ -201,6 +201,12 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
     if (data?.type === 'chariox.app-host.content-ready') {
       if (!closed && typeof onContentReady === 'function') {
         try { onContentReady(); } catch {}
+      }
+      return;
+    }
+    if (data?.type === 'chariox.app-host.user-activity') {
+      if (!closed && typeof onUserActivity === 'function') {
+        try { onUserActivity(); } catch {}
       }
       return;
     }

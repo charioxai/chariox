@@ -17,6 +17,7 @@ let stopRelay = () => {};
 let stopTheme = () => {};
 let contentReadySent = false;
 let contentReadyFallbackTimer = null;
+let lastUserActivityAt = 0;
 
 function notifyContentReady() {
   if (tornDown || contentReadySent) return;
@@ -47,6 +48,14 @@ function bindPort(nextPort) {
 addEventListener('message', async event => {
   if (frame && event.source === frame.contentWindow && event.data?.type === 'chariox.app-view.content-ready') {
     notifyContentReady();
+    return;
+  }
+  if (frame && event.source === frame.contentWindow && event.data?.type === 'chariox.app-view.user-activity') {
+    const now = Date.now();
+    if (!tornDown && now - lastUserActivityAt >= 100) {
+      lastUserActivityAt = now;
+      try { port?.postMessage({ type: 'chariox.app-host.user-activity' }); } catch {}
+    }
     return;
   }
   if (event.source !== parent || event.source === window || event.origin !== location.origin) return;
