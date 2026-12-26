@@ -341,7 +341,6 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .settings-kernels { display: grid; gap: var(--size-2); }
 .terminal-os :is(.settings-kernel-inventory, .settings-terminal-inventory) { display: grid; gap: var(--density-gap); }
 .terminal-os :is(.settings-kernel-management-row, .settings-terminal-management-row) { display: flex; align-items: center; gap: var(--density-gap); padding: var(--density-pad-block) 0; border-bottom: var(--rule); }
-.terminal-os .settings-kernel-management-row .kernel-status-dot { align-self: flex-start; margin-top: var(--density-pad-inline); }
 .terminal-os :is(.settings-kernel-management-row, .settings-terminal-management-row) > button { flex: 0 0 auto; }
 .terminal-os .settings-terminal-management-row > span { display: grid; min-width: 0; flex: 1; }
 .terminal-os .settings-kernel-offline > summary { cursor: var(--cursor-pointer); }
