@@ -1689,6 +1689,434 @@ fn row1364_fallback_notes_preserve_plain_connection_reasons_and_hide_internal_ja
     }
 }
 
+#[tokio::test]
+async fn row_2224_no_credit_live_voice_and_no_local_voice_refuses_before_accept_without_false_note()
+{
+    let live = LoopbackVoice::start_each(&[
+        (Service::NoCredit, Duration::ZERO),
+        (Service::Talks, Duration::ZERO),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2224-no-credit-no-local",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &live.url,
+        LiveVoiceSettings {
+            mode: LiveVoiceMode::Auto,
+            provider: Some("openai".into()),
+            voice: None,
+        },
+    )
+    .await;
+    phone.voice.set_cascade_ready(false);
+
+    // Before the call is accepted, start_engine tries OpenAI, sees no credit, sees local voice is
+    // not downloaded, and refuses with `call_no_voice_ready` WITHOUT accepting the call on the modem.
+    let err = phone
+        .agent_answers()
+        .await
+        .err()
+        .expect("must refuse before accepting when neither live nor local voice can speak");
+    match &err {
+        DaemonError::RelayTransport { code, message, .. } => {
+            assert_eq!(code, "call_no_voice_ready");
+            assert!(message.contains("no API credit"), "{message}");
+            assert!(message.contains("not downloaded"), "{message}");
+            assert!(
+                !message.contains("The phone's voice was used"),
+                "must never falsely claim the phone's voice was used: {message}"
+            );
+        }
+        other => panic!("expected call_no_voice_ready, got {other:?}"),
+    }
+
+    // The ringing call stayed RingingIn on the modem (never accepted and never dropped as VoiceStopped).
+    let open = phone.service.open_calls();
+    assert_eq!(open.len(), 1, "call must remain open and ringing: {open:?}");
+    assert_eq!(open[0].state, CallState::RingingIn);
+    assert_eq!(open[0].audit.voice_fallback, None);
+    let call1_id = open[0].call_id.clone();
+
+    // Per-call refusal keeps this ringing call blocked on the card until it ends or voice/Vault
+    // state changes (`clear_call_no_voice_reasons`).
+    phone.service.mark_call_no_voice(&call1_id, "no credit");
+    assert_eq!(
+        phone.service.call_no_voice_reason(&call1_id).as_deref(),
+        Some("no credit")
+    );
+    phone.service.clear_call_no_voice_reasons();
+    assert_eq!(phone.service.call_no_voice_reason(&call1_id), None);
+    phone.service.mark_call_no_voice(&call1_id, "no credit");
+    assert_eq!(
+        phone.service.call_no_voice_reason(&call1_id).as_deref(),
+        Some("no credit")
+    );
+    phone
+        .service
+        .decline(&call1_id, talking_person())
+        .await
+        .unwrap();
+
+    // A later call is NOT permanently locked out: once credit is restored (or rate limit clears),
+    // the next call tries live voice again before accepting and succeeds without changing settings.
+    phone
+        .service
+        .check_call_voice_ready(
+            OWNER,
+            &LiveVoiceSettings {
+                mode: LiveVoiceMode::Auto,
+                provider: Some("openai".into()),
+                voice: None,
+            },
+        )
+        .await
+        .expect("next call must be allowed to retry live voice without changing settings");
+    let (call2_id, _, _) = phone
+        .agent_answers()
+        .await
+        .expect("next call succeeds once live voice works again");
+    assert_eq!(
+        phone.service.open_call(&call2_id).unwrap().state,
+        CallState::Active
+    );
+    let _ = phone.service.agent_hang_up(&call2_id, None, "Done.").await;
+
+    // With live voice off (Standard) and no local voice, check_call_voice_ready refuses immediately.
+    let off_err = phone
+        .service
+        .check_call_voice_ready(
+            OWNER,
+            &LiveVoiceSettings {
+                mode: LiveVoiceMode::Off,
+                provider: None,
+                voice: None,
+            },
+        )
+        .await
+        .expect_err("Standard without local voice must be refused before ringing offer");
+    assert!(
+        off_err.contains("Download the phone's voice") && off_err.contains("Settings → Voice"),
+        "{off_err}"
+    );
+}
+
+#[tokio::test]
+async fn row_2224_hand_to_agent_with_kept_opening_and_no_local_voice_waits_for_live_connect_and_keeps_person_on_call(
+) {
+    // Session 1 prepares the kept opening; Session 2 refuses with NoCredit on the hand-over itself.
+    let live = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::NoCredit, Duration::ZERO),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2224-handover-kept-opening",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &live.url,
+        LiveVoiceSettings {
+            mode: LiveVoiceMode::Auto,
+            provider: Some("openai".into()),
+            voice: None,
+        },
+    )
+    .await;
+
+    // Prepare and cache the kept hand-over opening on disk.
+    let binding = hand_over_binding(&phone);
+    phone.service.prepare_hand_over(vec![binding.clone()]);
+    live.until_received("response.create", |_| true).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while phone
+        .service
+        .openings
+        .get(super::opening::OpeningOf {
+            owner_id: &binding.owner_id,
+            provider_id: "openai",
+            voice: binding.live_voice.voice.as_deref(),
+            text: &binding.context.hand_over_disclosure(),
+        })
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "kept opening was not saved");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Now the phone has NO local Piper voice downloaded while the person talks on an active call.
+    phone.voice.set_cascade_ready(false);
+    let incoming = phone
+        .modem
+        .simulate_incoming_call("0", "+491701234568")
+        .unwrap();
+    let call_id = phone
+        .service
+        .reconcile(12 * 60)
+        .await
+        .unwrap()
+        .remove(0)
+        .call_id;
+    phone
+        .service
+        .answer(&call_id, talking_person())
+        .await
+        .unwrap();
+    phone.service.audio_settled().await;
+    let (_, bridge) = phone.service.test_parts();
+
+    // Hand-over MUST wait for live voice to connect (ignoring the background opening shortcut)
+    // and refuse BEFORE cutting the person's microphone when live voice fails with NoCredit.
+    let err = phone
+        .service
+        .hand_to_agent(&call_id, binding, talking_person())
+        .await
+        .err()
+        .expect("hand_to_agent must refuse when live voice fails and no local voice is downloaded");
+    match &err {
+        DaemonError::RelayTransport { code, message, .. } => {
+            assert_eq!(code, "call_no_voice_ready");
+            assert!(message.contains("no API credit"), "{message}");
+            assert!(message.contains("not downloaded"), "{message}");
+        }
+        other => panic!("expected call_no_voice_ready, got {other:?}"),
+    }
+    assert_eq!(
+        bridge.audio_use(&incoming.id),
+        Some(super::CallAudioUse::Person),
+        "person's microphone must never be cut when live voice fails without a local voice"
+    );
+    let active = phone
+        .service
+        .open_call(&call_id)
+        .expect("person's call must stay active, never hung up");
+    assert_eq!(active.state, CallState::Active);
+    assert_eq!(active.handler, CallHandler::Person);
+}
+
+#[tokio::test]
+async fn row_2224_hand_to_agent_with_kept_opening_and_no_local_voice_speaks_disclosure_once_when_live_voice_works(
+) {
+    // Session 1 prepares the kept opening; Session 2 talks on hand-over without local voice.
+    let live = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::Talks, Duration::ZERO),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2224-handover-kept-opening-works",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &live.url,
+        LiveVoiceSettings {
+            mode: LiveVoiceMode::Auto,
+            provider: Some("openai".into()),
+            voice: None,
+        },
+    )
+    .await;
+
+    let binding = hand_over_binding(&phone);
+    phone.service.prepare_hand_over(vec![binding.clone()]);
+    live.until_received("response.create", |_| true).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while phone
+        .service
+        .openings
+        .get(super::opening::OpeningOf {
+            owner_id: &binding.owner_id,
+            provider_id: "openai",
+            voice: binding.live_voice.voice.as_deref(),
+            text: &binding.context.hand_over_disclosure(),
+        })
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "kept opening was not saved");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // With no local voice downloaded, start_engine ignores the kept opening audio so live voice
+    // must receive `Start with exactly:` (never `You have just said`) and speak the disclosure once.
+    phone.voice.set_cascade_ready(false);
+    phone
+        .modem
+        .simulate_incoming_call("0", "+491701234569")
+        .unwrap();
+    let call_id = phone
+        .service
+        .reconcile(12 * 60)
+        .await
+        .unwrap()
+        .remove(0)
+        .call_id;
+    phone
+        .service
+        .answer(&call_id, talking_person())
+        .await
+        .unwrap();
+    phone.service.audio_settled().await;
+    let before_sessions = live.received("session.update").len();
+    let before_audio = phone.voice.sink.total_bytes_written();
+
+    let (_snapshot, conversation) = phone
+        .service
+        .hand_to_agent(&call_id, binding, talking_person())
+        .await
+        .expect("hand_to_agent must succeed when live voice talks");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while live.received("session.update").len() <= before_sessions {
+        assert!(
+            Instant::now() < deadline,
+            "session 2 never sent session.update"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let session2 = live.received("session.update").pop().unwrap();
+    let instructions = session2["session"]["instructions"]
+        .as_str()
+        .expect("session 2 instructions");
+    assert!(
+        instructions.contains("Start with exactly:"),
+        "kept opening ignored without local voice must tell live voice to speak it: {instructions}"
+    );
+    assert!(
+        !instructions.contains("You have just said"),
+        "instructions must not claim the opening was already said when kept audio is skipped: {instructions}"
+    );
+
+    until("live voice speaks the hand-over disclosure", || {
+        phone.voice.sink.total_bytes_written() > before_audio && !conversation.is_agent_speaking()
+    })
+    .await;
+    assert!(
+        phone.voice.spoken().is_empty(),
+        "local cascade voice must not speak when not downloaded: {:?}",
+        phone.voice.spoken()
+    );
+    let _ = phone.service.agent_hang_up(&call_id, None, "Done.").await;
+}
+
+#[tokio::test]
+async fn row_2224_place_for_agent_with_no_credit_and_no_local_voice_refuses_before_dialing() {
+    let live = LoopbackVoice::start(Service::NoCredit).await;
+    let phone = Phone::new(
+        "row2224-place-no-credit-no-local",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &live.url,
+        LiveVoiceSettings {
+            mode: LiveVoiceMode::Auto,
+            provider: Some("openai".into()),
+            voice: None,
+        },
+    )
+    .await;
+    phone.voice.set_cascade_ready(false);
+
+    let binding = hand_over_binding(&phone);
+    let err = phone
+        .service
+        .place_for_agent("+12025552225", binding, talking_person())
+        .await
+        .err()
+        .expect("place_for_agent must refuse before dialing when live voice fails and no local voice exists");
+    match &err {
+        DaemonError::RelayTransport { code, message, .. } => {
+            assert_eq!(code, "call_no_voice_ready");
+            assert!(message.contains("no API credit"), "{message}");
+            assert!(message.contains("not downloaded"), "{message}");
+            assert!(
+                !message.contains("phone's voice was used"),
+                "must never falsely claim the phone's voice was used: {message}"
+            );
+        }
+        other => panic!("expected call_no_voice_ready, got {other:?}"),
+    }
+
+    let modem_calls = super::modem::ModemBackend::list_calls(phone.modem.as_ref(), "0")
+        .await
+        .unwrap();
+    assert!(
+        modem_calls.is_empty(),
+        "modem must never dial when neither live nor local voice can speak: {modem_calls:?}"
+    );
+    assert!(
+        phone.service.open_calls().is_empty(),
+        "no open outgoing call should exist after pre-dial voice refusal"
+    );
+}
+
+#[test]
+fn row_2224_phone_voice_kit_cascade_ready_tracks_piper_binary_and_model_files() {
+    use super::agent_call::{CallVoiceKit as _, PhoneVoiceKit};
+
+    let dir = crate::test_temp_dir::TestTempDir::new("row2224-phone-voice-kit");
+    let dictation = crate::dictation::DictationService::new(dir.path().join("dictation"));
+    let bridge = Arc::new(super::bridge::LoopbackCallBridge::new());
+    let kit = PhoneVoiceKit::new(dir.path(), dictation, bridge, None);
+    assert!(
+        !kit.cascade_ready(),
+        "empty voice dir without Piper runtime and model must report cascade_ready() == false"
+    );
+
+    let voice_dir = dir.path().join("voice");
+    let voice = crate::voice::catalog::VoiceSpec::default_en();
+    let piper = voice_dir.join("runtime").join("piper").join("piper");
+    std::fs::create_dir_all(piper.parent().unwrap()).unwrap();
+    std::fs::write(&piper, b"stub-piper").unwrap();
+    assert!(
+        !kit.cascade_ready(),
+        "piper without voice model is still not ready"
+    );
+
+    let model = voice.model_path(&voice_dir);
+    let config = voice.config_path(&voice_dir);
+    std::fs::create_dir_all(model.parent().unwrap()).unwrap();
+    std::fs::write(&model, b"stub-onnx").unwrap();
+    std::fs::write(&config, b"{}").unwrap();
+    assert!(
+        kit.cascade_ready(),
+        "piper binary + model + config must report cascade_ready() == true"
+    );
+}
+
+#[test]
+fn row_2224_no_voice_notes_never_claim_phones_voice_was_used() {
+    let start = super::live_voice::no_voice_on_start_note(
+        "Your OpenAI account has no API credit. Add credit at platform.openai.com, or remove the key in Settings → Voice.",
+    );
+    assert!(
+        start.contains("no API credit") && start.contains("not downloaded"),
+        "{start}"
+    );
+    assert!(!start.contains("phone's voice was used"), "{start}");
+
+    let stopped = super::live_voice::live_voice_stopped_no_fallback_note(
+        "Live voice connection was interrupted.",
+    );
+    assert!(
+        stopped.contains("Live voice stopped") && stopped.contains("not downloaded"),
+        "{stopped}"
+    );
+    assert!(!stopped.contains("took over"), "{stopped}");
+
+    let vault = super::live_voice::no_cascade_voice_note(Some(
+        "Unlock this phone's Vault to use live voice on calls.",
+    ));
+    assert!(
+        vault.contains("Vault") && vault.contains("download the phone's voice"),
+        "{vault}"
+    );
+}
+
 #[test]
 fn live_voice_instructions_strips_agent_preamble_phone_numbers_and_forbids_spoken_summary() {
     let context = super::context::CallContext {

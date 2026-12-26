@@ -293,8 +293,9 @@ impl CallService {
     }
 
     /// Starts the planned live voice: it connects and starts its opening line. A voice that cannot talk leaves the
-    /// call to the phone's own voice, with the reason. `ready` is the opening line's sound when the phone has it: the
-    /// phone says it, and nothing waits for the voice to connect.
+    /// call to the phone's own voice when it is downloaded, or refuses with `call_no_voice_ready` before any call is
+    /// accepted when no local voice can speak (row 2224). `ready` is the opening line's sound when the phone has it:
+    /// the phone says it, and nothing waits for the voice to connect.
     async fn start_engine(
         &self,
         call_id: &str,
@@ -303,16 +304,27 @@ impl CallService {
         ready: Option<Vec<u8>>,
         brief: LiveVoiceBrief<'_>,
         owner_id: &str,
-    ) -> (CallVoiceEngine, VoiceAudit) {
+    ) -> Result<(CallVoiceEngine, VoiceAudit), DaemonError> {
         let (provider_id, voice) = match plan {
             LiveVoicePick::StepByStep { reason } => {
-                return (
+                if !self.local_voice_ready() {
+                    return Err(refuse(
+                        "call_no_voice_ready",
+                        super::live_voice::no_cascade_voice_note(reason.as_deref()),
+                        false,
+                    ));
+                }
+                return Ok((
                     CallVoiceEngine::Cascade,
                     VoiceAudit::cascade(self.local_voice_services(), reason),
-                )
+                ));
             }
             LiveVoicePick::Live { provider_id, voice } => (provider_id, voice),
         };
+        // Without a downloaded local voice we cannot fall back if the background live connection
+        // fails, so ignore the kept opening audio and wait for live voice to connect and speak the
+        // opening line before returning (and before cutting the mic).
+        let ready = self.local_voice_ready().then_some(ready).flatten();
         let instructions = live_voice_instructions(&LiveVoiceBrief {
             greeting_said: ready.is_some(),
             ..brief
@@ -348,7 +360,7 @@ impl CallService {
                 pcm,
                 connecting,
             };
-            return (CallVoiceEngine::Live(LiveStart::Opening(opening)), audit);
+            return Ok((CallVoiceEngine::Live(LiveStart::Opening(opening)), audit));
         }
         let started = self
             .connect_live_voice(
@@ -364,9 +376,21 @@ impl CallService {
         match started {
             Ok(live) => {
                 let audit = audit(live.stand_in);
-                (CallVoiceEngine::Live(LiveStart::Talking(live)), audit)
+                Ok((CallVoiceEngine::Live(LiveStart::Talking(live)), audit))
             }
             Err(reason) => {
+                if !self.local_voice_ready() {
+                    crate::logging::warn_with_fields(
+                        "calls.voice",
+                        "the live voice could not start and the phone's own voice is not downloaded; refusing call voice",
+                        serde_json::json!({ "call_id": call_id, "reason": reason }),
+                    );
+                    return Err(refuse(
+                        "call_no_voice_ready",
+                        super::live_voice::no_voice_on_start_note(&reason),
+                        false,
+                    ));
+                }
                 crate::logging::warn_with_fields(
                     "calls.voice",
                     "the live voice could not start; the call uses this phone's voice",
@@ -376,10 +400,10 @@ impl CallService {
                 // An outgoing call's agent was briefed for the live voice when it dialed; an incoming call's agent
                 // is briefed after this, for the voice the call really has.
                 conversation.live_voice_failed(&note, !brief.incoming);
-                (
+                Ok((
                     CallVoiceEngine::Cascade,
                     VoiceAudit::cascade(self.local_voice_services(), Some(note)),
-                )
+                ))
             }
         }
     }
@@ -597,9 +621,9 @@ impl CallService {
         );
         let on_fallback = {
             let (me, call_id) = (me.clone(), call_id.clone());
-            Box::new(move |reason: String| {
+            Box::new(move |reason: String, fallback_active: bool| {
                 if let Some(service) = me.upgrade() {
-                    service.live_voice_stopped(&call_id, reason);
+                    service.live_voice_stopped(&call_id, reason, fallback_active);
                 }
             })
         };
@@ -620,6 +644,7 @@ impl CallService {
             config,
             greeting,
             engine,
+            self.local_voice_ready(),
             on_fallback,
             on_exit,
         )
@@ -726,14 +751,20 @@ impl CallService {
         }
     }
 
-    /// The live voice failed during the call and the cascade took over: the record says so, with the reason.
-    fn live_voice_stopped(&self, call_id: &str, reason: String) {
+    /// The live voice failed during the call: when `fallback_active` is true the cascade took over,
+    /// otherwise no local voice is downloaded so the record keeps only the live service and true reason.
+    fn live_voice_stopped(&self, call_id: &str, reason: String, fallback_active: bool) {
         let local = self.local_voice_services();
         if let Some(open) = self.lock().calls.get_mut(call_id) {
             let mut services = open.snapshot.audit.voice_services.clone();
-            services.extend(local);
+            let mode = if fallback_active {
+                services.extend(local);
+                CallVoiceMode::Cascade
+            } else {
+                open.snapshot.audit.voice_mode
+            };
             VoiceAudit {
-                mode: CallVoiceMode::Cascade,
+                mode,
                 services,
                 fallback: Some(reason),
             }
@@ -805,6 +836,9 @@ impl CallService {
         actor: CallActor,
     ) -> Result<(CallSnapshot, Arc<AgentConversation>), DaemonError> {
         self.agent_busy()?;
+        self.check_call_voice_ready(&binding.owner_id, &binding.live_voice)
+            .await
+            .map_err(|reason| refuse("call_no_voice_ready", reason, false))?;
         let plan = self
             .plan_call_voice(&binding.owner_id, &binding.live_voice)
             .await?;
@@ -818,7 +852,7 @@ impl CallService {
         // While the phone still rings: a live voice that cannot talk is known before the caller hears anything, and
         // the one that can has its opening line ready when the call is answered. Stop immediately if the person
         // declines or takes over while the engine connects.
-        let (engine, voice_audit) = tokio::select! {
+        let started = tokio::select! {
             biased;
             interrupt = self.wait_for_answer_interrupt(call_id) => {
                 self.finish_action(call_id, None);
@@ -839,6 +873,14 @@ impl CallService {
                 },
                 &binding.owner_id,
             ) => started,
+        };
+        let (engine, voice_audit) = match started {
+            Ok(started) => started,
+            Err(error) => {
+                // Release acting without accepting on the modem: the call stays ringing (row 2224).
+                self.finish_action(call_id, None);
+                return Err(error);
+            }
         };
         if let Err(error) = self
             .answer_ringing(call_id, &mut tracked, CallAudioUse::KernelVoice)
@@ -1061,6 +1103,9 @@ impl CallService {
             return Ok(PlaceOutcome::EmergencyNumber(number));
         }
         self.agent_busy()?;
+        self.check_call_voice_ready(&binding.owner_id, &binding.live_voice)
+            .await
+            .map_err(|reason| refuse("call_no_voice_ready", reason, false))?;
         let plan = self
             .plan_call_voice(&binding.owner_id, &binding.live_voice)
             .await?;
@@ -1070,6 +1115,51 @@ impl CallService {
             .as_ref()
             .map(|modem| modem.id.clone())
             .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
+        let outgoing_greeting = greeting(
+            CallDirection::Outgoing,
+            binding.opening.as_deref(),
+            &binding.context,
+        );
+        // Without a downloaded local voice we cannot fall back once the callee picks up, so prove
+        // the live voice service can open and speak before dialing the remote number (row 2224).
+        if !self.local_voice_ready() {
+            if let LiveVoicePick::Live { provider_id, voice } = &plan {
+                let probe_conversation =
+                    self.new_conversation("outgoing-voice-check", &binding, &plan);
+                let instructions = live_voice_instructions(&LiveVoiceBrief {
+                    greeting: &outgoing_greeting,
+                    greeting_said: false,
+                    incoming: false,
+                    instruction: &binding.instruction,
+                    context: &binding.context,
+                    system_prompt_additions: binding.system_prompt_additions.as_deref(),
+                });
+                let live = self
+                    .connect_live_voice(
+                        "outgoing-voice-check",
+                        &probe_conversation,
+                        &binding.owner_id,
+                        provider_id,
+                        voice.clone(),
+                        &instructions,
+                        true,
+                    )
+                    .await
+                    .map_err(|reason| {
+                        crate::logging::warn_with_fields(
+                            "calls.voice",
+                            "the live voice could not start and the phone's own voice is not downloaded; refusing outgoing call before dialing",
+                            serde_json::json!({ "reason": reason }),
+                        );
+                        refuse(
+                            "call_no_voice_ready",
+                            super::live_voice::no_voice_on_start_note(&reason),
+                            false,
+                        )
+                    })?;
+                live.close().await;
+            }
+        }
         let call = self.dial(&modem_id, &number).await?;
         let now_ms = crate::session::unix_epoch_ms();
         let (mut snapshot, adopted_existing) =
@@ -1117,11 +1207,7 @@ impl CallService {
                 AgentCall {
                     conversation,
                     voice: None,
-                    greeting: greeting(
-                        CallDirection::Outgoing,
-                        binding.opening.as_deref(),
-                        &binding.context,
-                    ),
+                    greeting: outgoing_greeting,
                     voice_plan: plan,
                     owner_id: binding.owner_id.clone(),
                     context: binding.context.clone(),
@@ -1173,7 +1259,7 @@ impl CallService {
         else {
             return;
         };
-        let (engine, voice_audit) = self
+        let (engine, voice_audit) = match self
             .start_engine(
                 call_id,
                 &conversation,
@@ -1189,7 +1275,32 @@ impl CallService {
                 },
                 &owner_id,
             )
-            .await;
+            .await
+        {
+            Ok(started) => started,
+            Err(error) => {
+                let reason = super::live_voice::reason(&error);
+                if let Some(open) = self.lock().calls.get_mut(call_id) {
+                    VoiceAudit {
+                        mode: CallVoiceMode::None,
+                        services: Vec::new(),
+                        fallback: Some(reason.clone()),
+                    }
+                    .apply(&mut open.snapshot);
+                }
+                conversation.live_voice_failed(&reason, false);
+                crate::logging::warn_with_fields(
+                    "calls.voice",
+                    "an outgoing agent call was answered but no voice could speak; hanging up",
+                    serde_json::json!({ "call_id": call_id, "reason": reason }),
+                );
+                conversation.end(ConversationEnd::CallEnded);
+                let _ = self
+                    .hangup_call(&tracked.modem_id, &tracked.modem_call_id)
+                    .await;
+                return;
+            }
+        };
         let still_agent_owned = || {
             conversation.ended().is_none()
                 && matches!(
@@ -1502,6 +1613,9 @@ impl CallService {
                 false,
             ));
         }
+        self.check_call_voice_ready(&binding.owner_id, &binding.live_voice)
+            .await
+            .map_err(|reason| refuse("call_no_voice_ready", reason, false))?;
         let plan = self
             .plan_call_voice(&binding.owner_id, &binding.live_voice)
             .await?;
@@ -1661,7 +1775,19 @@ impl CallService {
                 .await
         });
         let (end, refused) = tokio::select! {
-            started = &mut starting => return started.map_err(|_| not_started()),
+            started = &mut starting => {
+                return match started {
+                    Ok(Ok(engine)) => Ok(engine),
+                    Ok(Err(error)) => {
+                        conversation.end(ConversationEnd::PersonTookOver);
+                        Err(error)
+                    }
+                    Err(_) => {
+                        conversation.end(ConversationEnd::PersonTookOver);
+                        Err(not_started())
+                    }
+                };
+            }
             () = self.call_is_over(&conversation.call_id) => (
                 ConversationEnd::CallEnded,
                 refuse("call_not_found", "The call ended.", false),
@@ -1677,7 +1803,7 @@ impl CallService {
         };
         conversation.end(end);
         tokio::spawn(async move {
-            if let Ok((engine, _)) = starting.await {
+            if let Ok(Ok((engine, _))) = starting.await {
                 engine.close().await;
             }
         });

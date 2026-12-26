@@ -88,6 +88,7 @@ pub async fn execute_user_config_request(
             let (status, action) = runtime_state
                 .unlock_credential_vault_for_owner(&owner, request)
                 .await?;
+            runtime_state.calls().clear_call_no_voice_reasons();
             Ok(LocalDaemonResponse::CredentialVaultUnlocked {
                 status,
                 action: action.to_string(),
@@ -98,6 +99,7 @@ pub async fn execute_user_config_request(
             let status = runtime_state
                 .create_credential_vault_for_owner(&owner, request)
                 .await?;
+            runtime_state.calls().clear_call_no_voice_reasons();
             Ok(LocalDaemonResponse::CredentialVaultUnlocked {
                 status,
                 action: "created".to_string(),
@@ -344,6 +346,7 @@ pub async fn execute_set_credential_secret_request(
             .await?;
     }
     service.set_vault_secret(&request.key, &request.value)?;
+    runtime_state.calls().clear_call_no_voice_reasons();
     if !request.value.is_empty() {
         runtime_state.refill_environment_secrets_at_vault_key(&request.key)?;
     }

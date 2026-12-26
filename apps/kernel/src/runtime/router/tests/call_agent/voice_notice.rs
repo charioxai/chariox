@@ -71,3 +71,111 @@ fn row_1965_a_person_who_never_set_up_a_live_voice_is_not_told_on_every_call() {
     let_the_watchdog_look(&rig);
     assert!(voice_notices(&rig).is_empty(), "{:?}", voice_notices(&rig));
 }
+
+#[test]
+fn row_2224_no_voice_blocks_ringing_card_and_refuses_answer_and_place_without_false_notice() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-2224-no-voice");
+    rig.harness
+        .runtime_state()
+        .calls()
+        .test_voice()
+        .set_cascade_ready(false);
+
+    // 1. Live voice off (Standard) + no local voice: status is Unavailable, ringing card omits
+    //    `agent_answers`, and direct Answer/Place refuse before accepting/dialing.
+    rig.harness
+        .dispatch(LocalDaemonRequest::Voice(VoiceRequest {
+            command: VoiceCommand::SetLiveVoice {
+                live_voice: LiveVoiceSettings {
+                    mode: LiveVoiceMode::Off,
+                    provider: None,
+                    voice: None,
+                },
+            },
+        }))
+        .expect("set Standard");
+
+    let status = rig.status();
+    match status.call_agent.expect("call agent configured").state {
+        crate::local::CallAgentState::Unavailable { reason, remedy } => {
+            assert!(reason.contains("Download the phone's voice"), "{reason}");
+            assert_eq!(remedy, Some(crate::local::CallAgentRemedy::CallAgent));
+        }
+        other => panic!("expected Unavailable when no voice can speak, got {other:?}"),
+    }
+
+    let ringing = rig.ring("+12025552224");
+    rig.until("the ringing card", || rig.card("incoming_call").is_some());
+    let (_, card) = rig.card("incoming_call").expect("ringing card");
+    assert!(
+        card.choice("agent_answers").is_none(),
+        "ringing card must not offer agent_answers when no voice can speak: {card:?}"
+    );
+    let why = card
+        .call()
+        .and_then(|c| c.agent_unavailable.as_ref())
+        .expect("ringing card must explain why agent is unavailable");
+    assert!(why.reason.contains("Download the phone's voice"), "{why:?}");
+    assert_eq!(why.remedy, Some(crate::local::CallAgentRemedy::CallAgent));
+
+    // Direct CallCommand::Answer { handler: Agent } refuses before accepting on the modem.
+    let answer_err = rig
+        .harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: CallCommand::Answer {
+                call_id: ringing.call_id.clone(),
+                handler: CallHandlerChoice::Agent {
+                    instruction: "Screen the call.".into(),
+                },
+            },
+        }))
+        .expect_err("Answer for agent must refuse before accepting when no voice can speak");
+    assert!(
+        answer_err
+            .to_string()
+            .contains("Download the phone's voice"),
+        "{answer_err}"
+    );
+    let still_ringing = rig
+        .open_calls()
+        .into_iter()
+        .find(|c| c.call_id == ringing.call_id)
+        .expect("call must stay ringing, never accepted and dropped");
+    assert_eq!(still_ringing.state, CallState::RingingIn);
+
+    // Direct CallCommand::Place { handler: Agent } refuses before dialing.
+    let place_err = rig
+        .harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: CallCommand::Place {
+                number: "+12025552225".into(),
+                handler: CallHandlerChoice::Agent {
+                    instruction: "Book dentist.".into(),
+                },
+            },
+        }))
+        .expect_err("Place for agent must refuse before dialing when no voice can speak");
+    assert!(
+        place_err.to_string().contains("Download the phone's voice"),
+        "{place_err}"
+    );
+
+    // Decline cleanly; zero false "The phone's voice was used" notices were ever emitted.
+    rig.call(CallCommand::Decline {
+        call_id: ringing.call_id,
+    });
+    let_the_watchdog_look(&rig);
+    let false_notices: Vec<_> = rig
+        .notices()
+        .into_iter()
+        .filter(|(_, body)| {
+            body.as_deref()
+                .is_some_and(|b| b.contains("phone's voice was used"))
+        })
+        .collect();
+    assert!(
+        false_notices.is_empty(),
+        "must never emit false phone-voice notice: {false_notices:?}"
+    );
+}

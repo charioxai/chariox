@@ -1580,6 +1580,55 @@ pub fn fallback_mid_call_note(reason: &str) -> String {
     }
 }
 
+/// Reads a registered `incoming_call` copy entry (`docs/runtime-card-types.json`), substituting
+/// `{reason}` when provided.
+fn incoming_call_copy(key: &str, reason: Option<&str>) -> String {
+    let template = crate::session::runtime_card_copy("incoming_call", key).unwrap_or_else(|| {
+        panic!("incoming_call copy `{key}` must be registered in docs/runtime-card-types.json")
+    });
+    match reason {
+        Some(reason) => template.replace("{reason}", reason),
+        None => template.to_owned(),
+    }
+}
+
+/// Person-facing reason when live voice could not start AND the phone's own voice is not downloaded
+/// (row 2224: never claims the phone's voice was used).
+pub fn no_voice_on_start_note(reason: &str) -> String {
+    if is_person_facing_reason(reason) {
+        incoming_call_copy(
+            "agent_no_voice_live_failed",
+            Some(&ensure_sentence_punct(reason)),
+        )
+    } else {
+        incoming_call_copy("agent_no_voice_live_unavailable", None)
+    }
+}
+
+/// Person-facing note when live voice stopped mid-call AND the phone's own voice is not downloaded
+/// (row 2224: never claims the phone's voice took over).
+pub fn live_voice_stopped_no_fallback_note(reason: &str) -> String {
+    if is_person_facing_reason(reason) {
+        format!(
+            "Live voice stopped: {} The phone's own voice is not downloaded, so the call ended.",
+            ensure_sentence_punct(reason)
+        )
+    } else {
+        "Live voice stopped, and the phone's own voice is not downloaded, so the call ended."
+            .to_owned()
+    }
+}
+
+/// Person-facing reason when live voice is not active (off, missing key, or locked Vault) AND the
+/// phone's own voice is not downloaded (row 2224).
+pub fn no_cascade_voice_note(live_plan_reason: Option<&str>) -> String {
+    if live_plan_reason.is_some_and(|reason| reason.contains("Vault")) {
+        incoming_call_copy("agent_no_voice_vault_locked", None)
+    } else {
+        incoming_call_copy("agent_no_voice", None)
+    }
+}
+
 /// The service's own reason as an error, so it reads the same as a failed send's.
 fn closed(reason: String) -> DaemonError {
     crate::voice_capabilities::duplex::duplex_error("voice_duplex_closed", &reason, false)

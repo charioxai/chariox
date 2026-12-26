@@ -122,6 +122,10 @@ pub struct CallVoiceParts {
 /// Opens the voice of a call whose audio path the bridge holds.
 pub trait CallVoiceKit: Send + Sync {
     fn open(&self, handle: &BridgeHandle, owner: &str) -> Result<CallVoiceParts, DaemonError>;
+    /// Whether the phone's own cascade voice (local Piper runtime + voice model) can speak on a call now.
+    fn cascade_ready(&self) -> bool {
+        true
+    }
     /// Makes what the phone's own voice will say first, so the call does not wait for it. It may take seconds.
     fn prepare(&self, text: &str) -> Result<(), DaemonError> {
         let _ = text;
@@ -139,6 +143,10 @@ impl CallVoiceKit for NoCallVoice {
             "This machine has no call voice for an agent.",
             false,
         ))
+    }
+
+    fn cascade_ready(&self) -> bool {
+        false
     }
 }
 
@@ -189,6 +197,13 @@ impl CallVoiceKit for PhoneVoiceKit {
                 .as_ref()
                 .and_then(|voice| voice.check_for(owner)),
         })
+    }
+
+    fn cascade_ready(&self) -> bool {
+        super::piper_worker::is_voice_ready(
+            &self.voice_dir,
+            &crate::voice::catalog::VoiceSpec::default_en(),
+        )
     }
 
     fn prepare(&self, text: &str) -> Result<(), DaemonError> {
@@ -1286,13 +1301,15 @@ impl CallVoiceEngine {
 /// Starts the call's voice on its own thread (the streams block); the disclosure is the first thing said. A live voice
 /// that fails hands the call's streams to the cascade: it says the disclosure when the caller has not heard the live
 /// voice yet, else a short apology, and `on_fallback` gets the line the person reads about it.
+#[allow(clippy::too_many_arguments)]
 pub fn start_voice(
     conversation: Arc<AgentConversation>,
     parts: CallVoiceParts,
     mut config: CallAgentConfig,
     greeting: String,
     engine: CallVoiceEngine,
-    on_fallback: Box<dyn FnOnce(String) + Send>,
+    cascade_ready: bool,
+    on_fallback: Box<dyn FnOnce(String, bool) + Send>,
     on_exit: Box<dyn FnOnce() + Send>,
 ) -> Result<std::thread::JoinHandle<()>, DaemonError> {
     config.voice_dir = parts.voice_dir.clone();
@@ -1356,6 +1373,23 @@ pub fn start_voice(
                             capture,
                             say,
                         } => {
+                            if !cascade_ready {
+                                crate::logging::warn_with_fields(
+                                    "calls.voice",
+                                    "the live voice failed and the phone's own voice is not downloaded; ending call",
+                                    serde_json::json!({ "call_id": conversation.call_id, "reason": reason }),
+                                );
+                                let note =
+                                    super::live_voice::live_voice_stopped_no_fallback_note(&reason);
+                                conversation.lock().live_stopped = true;
+                                on_fallback(note.clone(), false);
+                                conversation.live_voice_failed(&note, false);
+                                conversation.attach_sink(None);
+                                conversation.lock().agent_speaking = false;
+                                conversation.changed.notify_waiters();
+                                on_exit();
+                                return;
+                            }
                             crate::logging::warn_with_fields(
                                 "calls.voice",
                                 "the live voice failed; the call goes on in the cascade",
@@ -1367,7 +1401,7 @@ pub fn start_voice(
                             let note = super::live_voice::fallback_mid_call_note(&reason);
                             // The record first: whoever the agent's event wakes reads the voice the call has now.
                             conversation.lock().live_stopped = true;
-                            on_fallback(note.clone());
+                            on_fallback(note.clone(), true);
                             conversation.live_voice_failed(&note, true);
                             let line = match say {
                                 FallbackLine::Greeting => Some(greeting),

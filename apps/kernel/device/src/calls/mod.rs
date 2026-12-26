@@ -1394,6 +1394,34 @@ impl CallService {
         Ok(live_voice.pick(&keys.provider_ids))
     }
 
+    /// Whether the phone's own cascade voice (local Piper runtime + model) can speak on a call now.
+    pub fn local_voice_ready(&self) -> bool {
+        self.voice_kit.cascade_ready()
+    }
+
+    /// Checks whether at least one voice can speak for an agent call (row 2224):
+    /// - if the phone's own local voice is ready, cascade can always speak (`Ok(())`);
+    /// - otherwise a live voice must be planned (`LiveVoicePick::Live`); live voice is verified
+    ///   before accepting on the modem or cutting the microphone, so topping up credit or waiting
+    ///   out a rate limit works on the next call without changing phone settings.
+    pub async fn check_call_voice_ready(
+        &self,
+        owner_id: &str,
+        live_voice: &crate::voice_capabilities::LiveVoiceSettings,
+    ) -> Result<(), String> {
+        use crate::voice_capabilities::LiveVoicePick;
+        if self.local_voice_ready() {
+            return Ok(());
+        }
+        match self.plan_call_voice(owner_id, live_voice).await {
+            Ok(LiveVoicePick::Live { .. }) => Ok(()),
+            Ok(LiveVoicePick::StepByStep { reason }) => {
+                Err(live_voice::no_cascade_voice_note(reason.as_deref()))
+            }
+            Err(_) => Err(live_voice::no_cascade_voice_note(None)),
+        }
+    }
+
     /// Hangs up any active calls whose duration reached `policy.max_call_duration_secs`.
     pub async fn enforce_max_duration(&self, now_ms: u64) -> Result<Vec<String>, DaemonError> {
         let expired: Vec<(String, String)> = {

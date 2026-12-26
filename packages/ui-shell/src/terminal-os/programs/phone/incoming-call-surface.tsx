@@ -87,6 +87,19 @@ const callChoices = (interaction: RoomInteraction): readonly RoomInteractionChoi
     ? [...interaction.choices, { id: "agent_answers", label: runtimeCardCopy.incoming_call.agent_answers, style: null, requiresPasskey: false, unlock: null }]
     : interaction.choices
 
+// Survives IncomingCallSurface unmounting in index.tsx during the brief gap while the kernel
+// closes the ringing card to probe live voice and re-opens it with agentUnavailable (row 2224).
+const recentTriedAgentKeys: string[] = []
+const MAX_RECENT_TRIED_AGENT_KEYS = 8
+function rememberTriedAgentKey(key: string): void {
+  const existing = recentTriedAgentKeys.indexOf(key)
+  if (existing >= 0) recentTriedAgentKeys.splice(existing, 1)
+  recentTriedAgentKeys.push(key)
+  if (recentTriedAgentKeys.length > MAX_RECENT_TRIED_AGENT_KEYS) {
+    recentTriedAgentKeys.splice(0, recentTriedAgentKeys.length - MAX_RECENT_TRIED_AGENT_KEYS)
+  }
+}
+
 /** Extract the call id from an `incoming_call` interaction id (`call-ring-<call_id>`), when present. */
 export function callIdFromIncomingInteraction(interactionId: string): string | null {
   const match = /^call-ring-(.+)$/.exec(interactionId.trim())
@@ -704,13 +717,19 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   // A ringing call whose reason led to a settings page rings on as a banner above it.
   const [minimizedIncomingKey, setMinimizedIncomingKey] = useState<string | null>(null)
   const [revealedWhyKeys, setRevealedWhyKeys] = useState<ReadonlySet<string>>(() => new Set())
+  const [triedAgentKeys, setTriedAgentKeys] = useState<ReadonlySet<string>>(() => new Set(recentTriedAgentKeys))
+  const markTriedAgentKey = (key: string) => {
+    rememberTriedAgentKey(key)
+    setTriedAgentKeys(new Set(recentTriedAgentKeys))
+  }
   const incomingKeys = entries.map(entry => entry.key).join("\n")
   const unavailableIncomingKeys = entries
     .filter(entry => entry.card.kind === "needs_you" && Boolean(entry.card.interaction.call?.agentUnavailable))
     .map(entry => entry.key)
     .join("\n")
   useEffect(() => {
-    if (minimizedIncomingKey && !incomingKeys.split("\n").includes(minimizedIncomingKey)) setMinimizedIncomingKey(null)
+    const activeIncoming = new Set(incomingKeys.split("\n").filter(Boolean))
+    if (minimizedIncomingKey && !activeIncoming.has(minimizedIncomingKey)) setMinimizedIncomingKey(null)
   }, [minimizedIncomingKey, incomingKeys])
   useEffect(() => {
     const stillUnavailable = new Set(unavailableIncomingKeys.split("\n").filter(Boolean))
@@ -935,6 +954,9 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                           setRevealedWhyKeys(current => current.has(activeFullIncoming.key) ? current : new Set(current).add(activeFullIncoming.key))
                           return
                         }
+                        if (choice.id === "agent_answers") {
+                          markTriedAgentKey(activeFullIncoming.key)
+                        }
                         onAnswer(activeFullIncoming, choice.id, true)
                       }}
                     >
@@ -953,13 +975,14 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                   navigator={dictationNavigator}
                   dictationRecorder={dictationRecorder}
                   onOpenDictationSettings={onOpenDictationSettings}
-                  onSubmit={text =>
-                    onGuideIncoming
+                  onSubmit={text => {
+                    markTriedAgentKey(activeFullIncoming.key)
+                    return onGuideIncoming
                       ? onGuideIncoming(activeFullIncoming, text, true)
                       : onAnswer(activeFullIncoming, "agent_answers", true)
-                  }
+                  }}
                 />
-              ) : why && revealedWhyKeys.has(activeFullIncoming.key) ? (
+              ) : why && (revealedWhyKeys.has(activeFullIncoming.key) || triedAgentKeys.has(activeFullIncoming.key)) ? (
                 <CallAgentWhy
                   unavailable={locked ? { reason: why.reason } : why}
                   kind="ringing"
@@ -1056,6 +1079,9 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                         setRevealedWhyKeys(current => current.has(entry.key) ? current : new Set(current).add(entry.key))
                         return
                       }
+                      if (choice.id === "agent_answers") {
+                        markTriedAgentKey(entry.key)
+                      }
                       onAnswer(entry, choice.id, onThisDevice(entry.kernel))
                     },
                     onChooseFiles: () => {},
@@ -1072,7 +1098,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                         <small className="call-banner-status">{status}</small>
                       </span>
                     ),
-                    footer: (actionError || (why && revealedWhyKeys.has(entry.key)) || offersCallAgent(interaction)) ? (
+                    footer: (actionError || (why && (revealedWhyKeys.has(entry.key) || triedAgentKeys.has(entry.key))) || offersCallAgent(interaction)) ? (
                       <>
                         {actionError ? (
                           <p className="call-guidance-note" role="alert" data-call-action-error>
@@ -1089,13 +1115,14 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                             navigator={dictationNavigator}
                             dictationRecorder={dictationRecorder}
                             onOpenDictationSettings={onOpenDictationSettings}
-                            onSubmit={text =>
-                              onGuideIncoming
+                            onSubmit={text => {
+                              markTriedAgentKey(entry.key)
+                              return onGuideIncoming
                                 ? onGuideIncoming(entry, text, false)
                                 : onAnswer(entry, "agent_answers", false)
-                            }
+                            }}
                           />
-                        ) : why && revealedWhyKeys.has(entry.key) ? <CallAgentWhy unavailable={why} kind="ringing" kernelId={entry.kernel.id} /> : null}
+                        ) : why && (revealedWhyKeys.has(entry.key) || triedAgentKeys.has(entry.key)) ? <CallAgentWhy unavailable={why} kind="ringing" kernelId={entry.kernel.id} /> : null}
                       </>
                     ) : null,
                   },
