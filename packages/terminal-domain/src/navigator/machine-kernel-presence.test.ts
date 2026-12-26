@@ -258,7 +258,7 @@ test("a kernel that drops briefly while its sibling stays listed keeps its place
       const b = navigator.kernels.get().byId["aee8-5"]!
       assert.notEqual(b.machinePresence, "stopped", `+${wait} ms: one list's silence inside the link's reconnect grace is no stop verdict`)
       assert.equal(kernelAvailability(b).listed, true, `+${wait} ms: every picker still offers it`)
-      assert.equal(kernelRemovable({ connectivity: kernelConnectivity(b) }), wait >= 10_000 ? "confirm" : null, `+${wait} ms: Machines asks before removing a reconnecting kernel`)
+      assert.equal(kernelRemovable({ connectivity: kernelConnectivity(b) }), "confirm", `+${wait} ms: Machines asks before removing a reconnecting kernel`)
     }
     assert.equal(connectivityLabel(kernelConnectivity(navigator.kernels.get().byId["aee8-5"]!)), "Reconnecting…")
     await comeBack("aee8-5")

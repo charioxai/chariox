@@ -347,6 +347,9 @@ export function advanceConnectivity(state: KernelsState, now: number): KernelsSt
       connectivity = { state: "reconnecting", reason: item.link.reason, since: item.failedSince }
     } else if (elapsed >= connectionOfflineMs && item.failedAttempts >= connectionOfflineAttempts && !lostRecently(item, now)) {
       connectivity = item.presence === "offline" ? { state: "offline" } : { state: "unreachable", reason: "The machine has not answered repeated connection attempts." }
+    } else if (!settled && item.link?.state === "reconnecting" && !item.link.transportReady) {
+      // Once the link itself is lost (socket closed or target disconnected), show Reconnecting immediately instead of holding a green dot.
+      connectivity = { state: "reconnecting", reason: item.link.reason, since: item.failedSince }
     } else if (!settled && (
       // The relay itself reported this kernel disconnected: certain, so leave green at once while still allowing offline settlement.
       (item.link?.state === "reconnecting" && isKernelTargetAwayMessage(item.link.reason))
