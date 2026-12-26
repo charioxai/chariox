@@ -374,7 +374,7 @@ export class DisplayStream {
   endLease(){if(this.leased||this.leaseTimer)this.keyReason='lease_end';clearInterval(this.leaseTimer);this.leaseTimer=null;this.encoder?.nativeRetireState?.(this.encoder.nativeSession);}
   // `reencode` false: the frame in hand is itself an independent key, so the producer's chain already restarts with it.
   // `reason` labels the key this forces (frame_out timing).
-  invalidate(reencode=true,reason='invalidated') { if(this.leased||this.leaseTimer)this.endLease();this.motionActive=false;this.shiftHold=false;this.compositorSerial=null;this.compositorCommittedSerial=null;this.previous = null; this.exact = false; this.deliveredExact = null; this.repair = null;this.repairSerial=null; this.capture?.invalidate();this.refiner?.invalidate();if(reencode){this.producer?.invalidate();this.keyReason=reason;} }
+  invalidate(reencode=true,reason='invalidated') { if(this.leased||this.leaseTimer)this.endLease();this.motionActive=false;this.shiftHold=false;this.compositorSerial=null;this.compositorCommittedSerial=null;this.previous = null; this.exact = false; this.deliveredExact = null; this.repair = null;this.repairSerial=null; this.capture?.invalidate();this.refiner?.invalidate();if(reencode){this.producer?.invalidate();this.keyReason=reason;} this.producer?.wakeReady?.(); }
   async frame(source, documentId, afterSequence, validate = async () => true, currentBinding = () => true, leaseCurrent = currentBinding) {
     const codec={};
     const epoch=this.deliveryEpoch??0;
@@ -703,6 +703,7 @@ export class DisplayStream {
     else this.producer?.dropPending();
     this.refiner?.invalidate();
     if (this.parked) this.regionSource?.park?.(true);
+    this.producer?.wakeReady?.();
   }
   waitUnparked(ms, signal) {
     if (!this.silent || signal?.aborted) return Promise.resolve();

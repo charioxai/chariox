@@ -398,9 +398,11 @@ test("active, non-exact, recently pushed, refining, repairing, or reset displayP
   }
 });
 
-test("resting settled displayPushCredit still wakes immediately when producer delivers a frame", async () => {
+test("resting settled displayPushCredit wakes immediately when producer wakes without abort", async () => {
   let wakeProducer = null;
-  let ready = false;
+  let woke = false;
+  let nowMs = 5_000;
+  const now = () => nowMs;
   const stream = {
     tab_id: "tab-1",
     parked: false,
@@ -408,12 +410,16 @@ test("resting settled displayPushCredit still wakes immediately when producer de
     codec: "avc1.420033",
     exact: true,
     repair: null,
-    pushedAt: 0,
+    pushedAt: 1_000,
     producer: {
       waitReady(ms, signal) {
         return new Promise((resolve) => {
           const timer = setTimeout(resolve, ms);
-          wakeProducer = () => { clearTimeout(timer); resolve(); };
+          wakeProducer = () => {
+            woke = true;
+            clearTimeout(timer);
+            resolve();
+          };
           signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
         });
       },
@@ -442,13 +448,119 @@ test("resting settled displayPushCredit still wakes immediately when producer de
     compositorFor: async () => stream.regionSource,
     timing: () => {},
   };
-  const ac = new AbortController();
   const t0 = performance.now();
-  const pending = displayPushCredit(host, stream, { generation: 1, after_sequence: 1, push: { reset: false } }, ac.signal);
-  setTimeout(() => { ready = true; ac.abort(); wakeProducer?.(); }, 15);
+  const pending = displayPushCredit(host, stream, { generation: 1, after_sequence: 1, push: { reset: false } }, undefined, { now });
+  setTimeout(() => {
+    nowMs = 6_000;
+    wakeProducer?.();
+  }, 15);
   await pending;
-  assert.equal(ready, true);
-  assert.ok(performance.now() - t0 < 200, "extended idle wait must still wake immediately on event/abort");
+  assert.equal(woke, true);
+  assert.ok(performance.now() - t0 < 200, "extended idle wait must wake immediately on producer wakeReady alone");
+});
+
+test("parked stream with pending standbyDueAt or open standby keeps 100 ms budget and endStandby wakes producer", async () => {
+  const { DisplayStream } = await import("./kernel-browser-display.mjs");
+  for (const [label, patch] of [
+    ["standbyDueAt scheduled", { standbyDueAt: 5_150, standbyOpen: false }],
+    ["standbyOpen armed", { standbyDueAt: undefined, standbyOpen: true }],
+  ]) {
+    const waits = [];
+    const stream = {
+      parked: true,
+      silent: true,
+      ...patch,
+      standbyDue: () => false,
+      waitUnparked: async (ms) => { waits.push(ms); },
+      regionLease: { isAlive: () => true },
+      regionSource: { valid: () => true },
+      regionWindow: { isCurrent: () => true },
+      resetForDelivery() {},
+    };
+    const host = { generation: 1, timing: () => {} };
+    await displayPushCredit(host, stream, { generation: 1, after_sequence: 1, push: { reset: false } });
+    assert.deepEqual(waits, [100], `${label} must keep 100 ms budget instead of 750 ms`);
+  }
+
+  let wakes = 0;
+  const ds = new DisplayStream({
+    subscription_id: "sub-standby",
+    tab_id: "tab-1",
+    generation: 1,
+    document_id: "doc-1",
+    codec: "avc1.420033",
+    bitrate: 2_000_000,
+    device_scale_factor: 1,
+    css_width: 400,
+    css_height: 300,
+    tab_display: true,
+    dependencies: true,
+  }, { timing: () => {}, encoder: { close: async () => {}, nativeRetireState() {} } });
+  ds.viewParked = true;
+  ds.standbyOpen = true;
+  ds.producer = {
+    holdsVideo: false,
+    dropPending() {},
+    invalidate() {},
+    wakeReady() { wakes += 1; },
+    close: async () => {},
+  };
+  ds.park(true, true);
+  assert.equal(ds.standbyOpen, false);
+  assert.ok(wakes >= 1, "park(true, true) ending standby while viewParked must wake producer waitReady");
+  await ds.close();
+});
+
+test("MotionEncoder invalidate and source fence immediately wake a 750 ms resting waitReady", async () => {
+  const { MotionEncoder } = await import("./kernel-browser-motion.mjs");
+  const { DirectVideoCapture } = await import("./kernel-browser-direct-video.mjs");
+
+  // 1. Invalidate when source can no longer produce (e.g. Vault protection change or rebind closing old source).
+  let validFlag = true;
+  const listeners = new Set();
+  const fakeSource = {
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+    sample: () => null,
+    valid: () => validFlag,
+  };
+  const me = new MotionEncoder(fakeSource, { encode: async () => ({ data_base64: "AA==", key: true }), discard() {} }, {
+    bitrate: 2_000_000,
+    codec: "avc1.420033",
+    valid: () => validFlag,
+  });
+  const t1 = performance.now();
+  const wait1 = me.waitReady(750);
+  setTimeout(() => { validFlag = false; me.invalidate(true, "protection"); }, 15);
+  await wait1;
+  assert.ok(performance.now() - t1 < 200, "MotionEncoder.invalidate when source cannot produce must wake 750 ms waitReady immediately");
+  await me.close();
+
+  // 2. DirectVideoCapture permanent fence wakes MotionEncoder waitReady immediately.
+  const dvc = new DirectVideoCapture({
+    connection: { subscribe: () => () => {}, send: async () => ({}) },
+    sessionId: "s1",
+    executionContextId: 1,
+    worldRef: "w",
+    tab: { tab_id: "tab-1", document_id: "doc-1" },
+    regionId: "r1",
+    width: 320,
+    height: 180,
+    bitrate: 2_000_000,
+    policy: { unknown: false },
+    allowed: () => true,
+  });
+  const me2 = new MotionEncoder(dvc, { encode: async () => ({ data_base64: "AA==", key: true }), discard() {} }, {
+    bitrate: 2_000_000,
+    codec: "avc1.420033",
+    valid: () => dvc.valid(),
+  });
+  const t2 = performance.now();
+  const wait2 = me2.waitReady(750);
+  setTimeout(() => dvc.fence("navigation", true), 15);
+  await wait2;
+  assert.ok(performance.now() - t2 < 200, "DirectVideoCapture permanent fence must wake 750 ms waitReady immediately");
+  await me2.close();
+  await dvc.close();
 });
 
 test("parked silent displayPushCredit uses extended idle budget (750 ms) when no explicit budget is passed", async () => {

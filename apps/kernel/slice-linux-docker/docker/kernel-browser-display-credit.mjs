@@ -330,7 +330,9 @@ const PUSH_IDLE_AFTER_MS = 1000;
 
 function pushCreditBudgetMs(stream, command, now) {
   if (command.push?.reset) return PUSH_BUDGET_MS;
-  if (stream.silent) return PUSH_IDLE_BUDGET_MS;
+  if (stream.silent) {
+    return stream.standbyOpen || stream.standbyDueAt !== undefined ? PUSH_BUDGET_MS : PUSH_IDLE_BUDGET_MS;
+  }
   if (
     stream.producer
     && stream.exact
