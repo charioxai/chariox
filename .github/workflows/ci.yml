@@ -88,7 +88,24 @@ jobs:
         run: pnpm build
 
       - name: Test
-        run: pnpm test
+        run: |
+          rc=0
+          failed=""
+          run_group() {
+            name="$1"; shift
+            if ! "$@"; then
+              rc=1
+              failed="${failed}${failed:+, }${name}"
+            fi
+          }
+          run_group "root-scripts" node --test scripts/*.test.mjs scripts/checks/*.test.mjs scripts/drills/live-drill-record.test.mjs
+          run_group "review-regressions" pnpm run test:review-regressions
+          run_group "slice-provisioner" pnpm run test:slice-provisioner
+          run_group "workspace-packages" pnpm -r --no-bail --workspace-concurrency=1 run test
+          if [ "$rc" -ne 0 ]; then
+            echo "Node test failures: $failed" >&2
+          fi
+          exit "$rc"
 
       - name: Test the boot release packager and installer as root
         # The installer accepts only root-owned files, so these tests are skipped for another user.

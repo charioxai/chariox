@@ -6,6 +6,7 @@ import { existsSync, readFileSync, readdirSync } from "node:fs"
 import { join } from "node:path"
 import test from "node:test"
 import { chromium } from "playwright-core"
+import { atLeastPx, atMostPx } from "./measure-px.mjs"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 const skip = !executablePath && !process.env.REQUIRE_BROWSER_TESTS ? "No local browser installed" : false
@@ -120,12 +121,14 @@ test("a refused sign-in is not repeated or reloaded, a sign-in the network cut o
   await refused.page.locator('[data-terminal-boot="error"]').waitFor({ state: "attached" })
   await quiet(refused.page)
   assert.equal(refused.loads.length, 1)
-  assert.deepEqual(await refused.page.evaluate(() => {
+  const shown = await refused.page.evaluate(() => {
     const alert = document.querySelector('[role="alert"]'), link = alert.querySelector("a"), light = color => { const [r, g, b] = color.match(/[\d.]+/g).map(Number); return (r + g + b) / 3 }
-    const inside = element => { const at = element.getBoundingClientRect(); return at.height > 0 && at.top >= 0 && at.bottom <= innerHeight && at.left >= 0 && at.right <= innerWidth }
+    const box = element => element.getBoundingClientRect().toJSON()
     const look = getComputedStyle(alert), middle = link.getBoundingClientRect()
-    return { text: inside(alert), link: inside(link), onTop: document.elementFromPoint(middle.x + middle.width / 2, middle.y + middle.height / 2) === link, readable: Math.abs(light(look.color) - light(look.backgroundColor)) > 100 }
-  }), { text: true, link: true, onTop: true, readable: true }, "row 1793: the person sees why it did not start, and Reload")
+    return { alert: box(alert), link: box(link), viewport: { width: innerWidth, height: innerHeight }, onTop: document.elementFromPoint(middle.x + middle.width / 2, middle.y + middle.height / 2) === link, readable: Math.abs(light(look.color) - light(look.backgroundColor)) > 100 }
+  })
+  const inside = at => at.height > 0 && atLeastPx(at.top, 0) && atMostPx(at.bottom, shown.viewport.height) && atLeastPx(at.left, 0) && atMostPx(at.right, shown.viewport.width)
+  assert.deepEqual({ text: inside(shown.alert), link: inside(shown.link), onTop: shown.onTop, readable: shown.readable }, { text: true, link: true, onTop: true, readable: true }, "row 1793: the person sees why it did not start, and Reload")
   assert.equal(refusals, 1, "a refusal is an answer: it is not asked for again")
   const methods = []
   const cut = await open(t, (file, load, request) => {
