@@ -133,15 +133,21 @@ export function liveFrame(layers: HTMLElement): HTMLIFrameElement | undefined {
 // True when the click reached an element of the new document that matches what the user aimed at.
 export function replayHeldClick(frame: HTMLIFrameElement | undefined, held: HeldClick, now: number): boolean {
   const doc = frame?.contentDocument, view = doc?.defaultView
-  if (!doc || !view || now - held.at > (held.point ? WINDOW_CLICK_MAX_AGE_MS : MAX_AGE_MS) || !samePageUrl(held.page, pageOfFrame(frame))) return false
+  const livePage = pageOfFrame(frame)
+  const sameDocument = !!held.page && held.page === livePage
+  if (!doc || !view || now - held.at > (held.point ? WINDOW_CLICK_MAX_AGE_MS : MAX_AGE_MS)) return false
+  if (!sameDocument && !samePageUrl(held.page, livePage)) return false
   if (held.point) {
+    // Window clicks carry no captured element fingerprint, so they are only safe within the exact same document.
+    if (!sameDocument) return false
     const aimed = captureClickOn(frame, { button: 0, clientX: held.x, clientY: held.y, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false } as MouseEvent, now)
     return !!aimed && replayHeldClick(frame, aimed, now)
   }
   const under = aimed(deepElementFromPoint(doc, held.x, held.y))
   // The page may have shifted: a unique element with the same fingerprint is still what the user aimed at.
+  // Across a different document at the same URL, require uniqueness so a shifted repeated button cannot press another row.
   let target: Element | undefined
-  if (under && same(under, held)) {
+  if (sameDocument && under && same(under, held)) {
     target = under
   } else {
     const { matches, complete } = queryByTagDeep(doc, held.tag)

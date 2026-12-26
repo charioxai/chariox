@@ -133,3 +133,37 @@ for (const [names, likeness] of [[['Alice', 'Bob'], 'only the text'], [['Card', 
   assert.equal(reaim(doc, aim, true), 'gone', 'the card is gone')
   dom.window.close()
 })
+
+test('Row 1840: reaim compares href and uniqueOnly refuses repeated links across same-URL reloads', () => {
+  const dom1 = new JSDOM('<!doctype html><body><a href="/hide?id=1">hide</a><a href="/hide?id=2">hide</a></body>')
+  const link1 = dom1.window.document.querySelectorAll('a')[0]!
+  link1.getBoundingClientRect = () => ({ left: 10, top: 10, x: 10, y: 10, width: 60, height: 20, right: 70, bottom: 30, toJSON() {} })
+  const aim1 = aimOf(link1, [20, 20], dom1.window.document)
+
+  // Another link with the same text at the same point but a different href must be refused.
+  const domOtherHref = new JSDOM('<!doctype html><body><a href="/hide?id=99">hide</a></body>')
+  const other = domOtherHref.window.document.querySelector('a')!
+  other.getBoundingClientRect = () => ({ left: 10, top: 10, x: 10, y: 10, width: 60, height: 20, right: 70, bottom: 30, toJSON() {} })
+  domOtherHref.window.document.elementFromPoint = () => other
+  assert.equal(typeof reaim(domOtherHref.window.document, aim1, true), 'string')
+  assert.equal(reaim(domOtherHref.window.document, aim1, true, true), 'gone')
+
+  // Repeated identical links with the same href are refused when uniqueOnly is set (same-URL reload).
+  const domDup = new JSDOM('<!doctype html><body><a href="/hide">hide</a><a href="/hide">hide</a></body>')
+  const dup0 = domDup.window.document.querySelectorAll('a')[0]!
+  dup0.getBoundingClientRect = () => ({ left: 10, top: 10, x: 10, y: 10, width: 60, height: 20, right: 70, bottom: 30, toJSON() {} })
+  const dupAim = aimOf(dup0, [20, 20], domDup.window.document)
+  domDup.window.document.elementFromPoint = () => dup0
+  assert.equal(reaim(domDup.window.document, dupAim, true, true), 'ambiguous')
+
+  // Unique link with identical href and text is accepted when uniqueOnly is set.
+  const domUnique = new JSDOM('<!doctype html><body><a href="/hide?id=1">hide</a><a href="/hide?id=2">hide</a></body>')
+  const matched = reaim(domUnique.window.document, aim1, true, true)
+  assert.equal(typeof matched, 'object')
+  assert.equal((matched as { element: Element }).element.getAttribute('href'), '/hide?id=1')
+
+  dom1.window.close()
+  domOtherHref.window.close()
+  domDup.window.close()
+  domUnique.window.close()
+})
