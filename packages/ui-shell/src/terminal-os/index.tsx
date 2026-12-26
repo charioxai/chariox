@@ -945,6 +945,10 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const handleLockEmergencyCallChange = useCallback((next: { readonly callId: string | null; readonly placing: boolean }) => {
     setLockEmergencyCall(prev => (prev.callId === next.callId && prev.placing === next.placing ? prev : next))
   }, [])
+  // Row 2390: allow unlocking the locked phone while the agent is in a call, keeping the call alive and docked on the open phone.
+  const [unlockOverCall, setUnlockOverCall] = useState<{ readonly callId: string; readonly nonce: number; readonly initialDigit?: string | undefined } | null>(null)
+  const [minimizedAgentCallId, setMinimizedAgentCallId] = useState<string | null>(null)
+  const unlockOverCallNonceRef = useRef(0)
   const previousLockedKernelRef = useRef<KernelId | null>(null)
   useEffect(() => {
     const currentLocked = enforcedLock?.kernel.id ?? null
@@ -1177,6 +1181,21 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     return false
   }
   const callLock = enforcedLock?.kernel.id ?? null
+  const activeAgentCallIdsKey = activeAgentCalls.entries.map(entry => entry.call.call_id).join("\n")
+  useEffect(() => {
+    if (!screenLocked) {
+      if (unlockOverCall !== null) setUnlockOverCall(null)
+      return
+    }
+    if (unlockOverCall && !activeAgentCallIdsKey.split("\n").includes(unlockOverCall.callId)) {
+      setUnlockOverCall(null)
+    }
+  }, [screenLocked, unlockOverCall, activeAgentCallIdsKey])
+  useEffect(() => {
+    if (minimizedAgentCallId && !activeAgentCallIdsKey.split("\n").includes(minimizedAgentCallId)) {
+      setMinimizedAgentCallId(null)
+    }
+  }, [minimizedAgentCallId, activeAgentCallIdsKey])
   // Over the lock screen only this phone's own calls are shown, whoever answers them: the person or the agent.
   const callOfLock = callLock !== null
     && [incomingCalls, activeAgentCalls.entries, activeAgentCalls.answered].some(calls => calls.some(entry => entry.kernel.id === callLock))
@@ -1196,6 +1215,13 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           locked={callLock !== null}
           lockOwnedCallId={screenLocked ? lockEmergencyCall.callId : null}
           lockPlacingEmergency={screenLocked && lockEmergencyCall.placing}
+          suppressLockedAgentCallId={screenLocked ? unlockOverCall?.callId ?? null : null}
+          minimizedAgentCallId={minimizedAgentCallId}
+          onMinimizedAgentCallIdChange={setMinimizedAgentCallId}
+          onUnlockLockedAgentCall={(callId, initialDigit) => {
+            unlockOverCallNonceRef.current += 1
+            setUnlockOverCall({ callId, nonce: unlockOverCallNonceRef.current, ...(initialDigit ? { initialDigit } : {}) })
+          }}
           localKernelId={localKernelId}
           pendingKeys={answeringCalls}
           incomingActionErrors={incomingCallErrors}
@@ -1558,7 +1584,12 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           onOpenCamera={cameraBuiltIn ? () => actions.openApp(cameraBuiltIn.id) : undefined}
           onEmergencyCallChange={handleLockEmergencyCallChange}
           callActive={callOfLock}
+          unlockRequest={unlockOverCall}
+          onCancelUnlockRequest={() => setUnlockOverCall(null)}
           onUnlocked={({ startTalk: wantsTalk }) => {
+            const unlockedCallId = unlockOverCall?.callId ?? null
+            if (unlockedCallId) setMinimizedAgentCallId(unlockedCallId)
+            setUnlockOverCall(null)
             previousLockedKernelRef.current = null
             passkeys.wake(enforcedLock.kernel.id)
             if (wantsTalk) startTalk()

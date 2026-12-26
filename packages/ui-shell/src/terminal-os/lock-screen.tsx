@@ -314,6 +314,8 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   onUnlocked,
   onEmergencyCallChange,
   callActive = false,
+  unlockRequest,
+  onCancelUnlockRequest,
   idleBlankMs,
 }: {
   readonly navigator: Navigator
@@ -329,6 +331,10 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   readonly onEmergencyCallChange?: ((state: { readonly callId: string | null; readonly placing: boolean }) => void) | undefined
   /** True while an incoming or active call renders over the lock screen, keeping the status bar unblanked (Row 1554). */
   readonly callActive?: boolean | undefined
+  /** Triggered when the person swipes up or presses unlock from a call over the lock screen (Row 2390). */
+  readonly unlockRequest?: { readonly nonce: number; readonly initialDigit?: string | undefined } | null | undefined
+  /** Returns to the call over the lock screen when the person cancels PIN entry (Row 2390). */
+  readonly onCancelUnlockRequest?: (() => void) | undefined
   /** Optional override for the locked-screen idle-to-black delay (ms); defaults to 6000 ms. */
   readonly idleBlankMs?: number | undefined
 }) {
@@ -598,7 +604,23 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
     setPendingTarget(null)
     emergency.clearError()
     setStage("cover")
+    onCancelUnlockRequest?.()
   }
+
+  const openPinStageRef = useRef(openPinStage)
+  openPinStageRef.current = openPinStage
+  const handledUnlockNonceRef = useRef<number | null>(null)
+  useEffect(() => {
+    if (!unlockRequest) {
+      handledUnlockNonceRef.current = null
+      return
+    }
+    if (handledUnlockNonceRef.current === unlockRequest.nonce) return
+    handledUnlockNonceRef.current = unlockRequest.nonce
+    setIdleBlanked(false)
+    setLocalWokeKernelBlank(true)
+    openPinStageRef.current(unlockRequest.initialDigit ? { initialDigit: unlockRequest.initialDigit } : undefined)
+  }, [unlockRequest])
 
   const openEmergency = () => {
     setPin("")
