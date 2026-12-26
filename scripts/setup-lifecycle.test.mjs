@@ -406,6 +406,7 @@ test("runLifecycle writes RED summary.json and returns exitCode 1 when 1-install
     home,
     uid: 1000,
     exists: p => p.startsWith(home) && pathEntryExists(p),
+    systemctl: () => "",
     createControlPlane: () => ({
       apiUrl: "http://127.0.0.1:1",
       approvals: [],
@@ -681,6 +682,7 @@ exec sleep 30
 `)
   await chmod(fakeSetup, 0o755)
 
+  const deadlineSystemctlCalls = []
   const result = await runLifecycle({
     bundleDir,
     evidence,
@@ -691,10 +693,12 @@ exec sleep 30
     home,
     uid: 1000,
     exists: p => p.startsWith(home) && pathEntryExists(p),
+    systemctl: (...args) => { deadlineSystemctlCalls.push(args); return "" },
     createControlPlane: () => ({ apiUrl: "http://127.0.0.1:1", approvals: [], stop() {} }),
   })
   assert.equal(result.verdict, "RED")
   assert.equal(result.exitCode, 1)
+  assert.ok(deadlineSystemctlCalls.some(args => args[0] === "daemon-reload"))
   const summary = JSON.parse(await readFile(join(evidence, "summary.json"), "utf8"))
   assert.equal(summary.verdict, "RED")
   const cells = JSON.parse(await readFile(join(evidence, "cells.json"), "utf8"))
@@ -726,6 +730,7 @@ exit 1
 `)
   await chmod(fakeSetup, 0o755)
 
+  const cleanupSystemctlCalls = []
   const result = await runLifecycle({
     bundleDir,
     evidence,
@@ -737,12 +742,19 @@ exit 1
     home,
     uid: 1000,
     exists: p => p.startsWith(home) && pathEntryExists(p),
+    systemctl: (...args) => { cleanupSystemctlCalls.push(args); return "" },
     createControlPlane: () => ({ apiUrl: "http://127.0.0.1:1", approvals: [], stop() {} }),
   })
   assert.equal(result.verdict, "RED")
   assert.equal(result.exitCode, 1)
   const summary = JSON.parse(await readFile(join(evidence, "summary.json"), "utf8"))
   assert.equal(summary.verdict, "RED")
+  const cells = JSON.parse(await readFile(join(evidence, "cells.json"), "utf8"))
+  assert.ok(cells.some(c => c.name === "cleanup uninstall works" && c.status === "bad"), "cleanup timeout must be recorded as a bad cell")
+  assert.ok(
+    cleanupSystemctlCalls.some(args => args.join(" ") === "disable --now chariox-machine-local.service"),
+    `expected fallback disable --now call, got ${JSON.stringify(cleanupSystemctlCalls)}`,
+  )
   assert.equal(pathEntryExists(paths.root), false, "fallback teardown must remove install root after cleanup uninstall timeout")
   assert.equal(pathEntryExists(paths.nodeDir), false, "fallback teardown must remove nodeDir")
   assert.equal(pathEntryExists(paths.providersDir), false, "fallback teardown must remove providersDir")

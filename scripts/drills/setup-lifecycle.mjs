@@ -383,10 +383,11 @@ export async function runLifecycle({
   model = null,
   leaveClean = false,
   deadlineMs = 25 * 60_000,
-  cleanupUninstallTimeoutMs = 120_000,
+  cleanupUninstallTimeoutMs = 45_000,
   home = homedir(),
   uid = userInfo().uid,
   exists = pathEntryExists,
+  systemctl = (...args) => execFileSync("systemctl", ["--user", ...args], { encoding: "utf8" }).trim(),
   createControlPlane = createLoopbackControlPlane,
   createBundleServer = createLoopbackBundleServer,
   createModelServer = createLoopbackModelServer,
@@ -409,7 +410,6 @@ export async function runLifecycle({
     say(`${good ? "good" : "BAD "} ${name}${detail ? `: ${detail}` : ""}`)
     return good
   }
-  const systemctl = (...args) => execFileSync("systemctl", ["--user", ...args], { encoding: "utf8" }).trim()
   const property = name => systemctl("show", DEFAULT_SERVICE, `--property=${name}`, "--value")
 
   const runAbort = new AbortController()
@@ -778,9 +778,10 @@ export async function runLifecycle({
           timeoutMs: cleanupUninstallTimeoutMs,
         }).catch(error => {
           say(`cleanup uninstall warning: ${error.message}`)
-          return { good: false }
+          return { good: false, detail: error.message }
         })
         if (!cleaned.good) {
+          cell("cleanup uninstall works", false, cleaned.detail || "cleanup uninstall failed")
           try {
             systemctl("disable", "--now", DEFAULT_SERVICE)
           } catch (error) {
