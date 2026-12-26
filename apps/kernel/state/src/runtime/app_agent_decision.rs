@@ -3,7 +3,7 @@
 //! batch. It reads only the signed groups and the person's rules, never the App.
 use crate::durable_state::app_agent_rules::{AgentRules, AgentSwitch, ExceptionScope};
 use chariox_app_package::v2::{
-    group_of, ActionDoes, AgentActionGroup, UiActionDeclaration, VIEW_TOOLS,
+    group_of, ActionDoes, ActionLabel, AgentActionGroup, UiActionDeclaration, VIEW_TOOLS,
 };
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -90,16 +90,37 @@ impl AppFacts {
         if VIEW_TOOLS.contains(&action) {
             return self.decide_overview(rules, agent_id, input);
         }
-        // A preview answers what a call would do; it is off with the action it belongs to.
+        // A preview answers what a call would do; it is off with the action it belongs to and
+        // reads App state, so it also follows the strictest reading group.
         let previewed = self
             .declared
             .iter()
             .filter(|declared| declared.confirmation_view.as_deref() == Some(action))
             .find_map(|declared| group_of(&self.groups, &declared.name));
-        match previewed {
-            Some(group) if rules.switch(group) == AgentSwitch::Off => Decision::Off(group),
-            _ => Decision::Run(Because::StartsAllowed),
+        if let Some(group) = previewed {
+            if rules.switch(group) == AgentSwitch::Off {
+                return Decision::Off(group);
+            }
+            return self.decide_overview(rules, agent_id, input);
         }
+        Decision::Run(Because::StartsAllowed)
+    }
+
+    /// Whether any reading group (or a v1 App's single `everything` group) is turned off.
+    pub fn overview_turned_off(&self, rules: &AgentRules) -> Option<&AgentActionGroup> {
+        self.groups.iter().find(|group| {
+            (group.does == ActionDoes::Read || group.is_undeclared())
+                && rules.switch(group) == AgentSwitch::Off
+        })
+    }
+
+    /// Whether any security/account-setup group (or a v1 App's single `everything` group) is
+    /// turned off.
+    pub fn security_turned_off(&self, rules: &AgentRules) -> Option<&AgentActionGroup> {
+        self.groups.iter().find(|group| {
+            (group.labels.contains(&ActionLabel::Security) || group.is_undeclared())
+                && rules.switch(group) == AgentSwitch::Off
+        })
     }
 
     /// An App's state and changes show whatever its groups can read, so they follow the
@@ -265,7 +286,62 @@ mod tests {
             decide(&[("send", AgentSwitch::Off)], "send_preview"),
             "off send"
         );
+        assert_eq!(
+            decide(&[("read", AgentSwitch::Off)], "send_preview"),
+            "off read",
+            "a confirmation preview reads App state, so Read=Off holds it too"
+        );
         assert_eq!(decide(&[], "send_preview"), "run StartsAllowed");
+    }
+
+    #[test]
+    fn overview_and_security_turned_off_match_read_security_and_v1_groups() {
+        let mut facts = facts();
+        facts.groups.push(
+            serde_json::from_value(json!({
+                "id": "accounts",
+                "name": "Set up accounts",
+                "does": "change",
+                "labels": ["security"],
+                "actions": ["sign_in"]
+            }))
+            .unwrap(),
+        );
+        assert!(facts.overview_turned_off(&rules(&[])).is_none());
+        assert!(facts.security_turned_off(&rules(&[])).is_none());
+        assert_eq!(
+            facts
+                .overview_turned_off(&rules(&[("read", AgentSwitch::Off)]))
+                .map(|g| g.id.as_str()),
+            Some("read")
+        );
+        assert_eq!(
+            facts
+                .security_turned_off(&rules(&[("accounts", AgentSwitch::Off)]))
+                .map(|g| g.id.as_str()),
+            Some("accounts")
+        );
+        assert!(facts
+            .security_turned_off(&rules(&[("accounts", AgentSwitch::Ask)]))
+            .is_none());
+
+        let v1 = AppFacts {
+            app_name: "Legacy".into(),
+            groups: serde_json::from_value(json!([
+                {"id": "everything", "name": "Everything this App does", "does": "change", "actions": ["run"]}
+            ]))
+            .unwrap(),
+            ..Default::default()
+        };
+        let v1_off = rules(&[("everything", AgentSwitch::Off)]);
+        assert_eq!(
+            v1.overview_turned_off(&v1_off).map(|g| g.id.as_str()),
+            Some("everything")
+        );
+        assert_eq!(
+            v1.security_turned_off(&v1_off).map(|g| g.id.as_str()),
+            Some("everything")
+        );
     }
 
     #[test]

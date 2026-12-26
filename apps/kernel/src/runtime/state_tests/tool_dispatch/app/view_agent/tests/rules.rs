@@ -772,3 +772,151 @@ async fn card_276_send_mail_waits_for_unlock_on_locked_phone() {
     assert_eq!(test_backend::asked(&rig.session, "send_mail").len(), 1);
     assert!(open_card(&rig).is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_1775_confirmation_previews_leave_agent_mcp_catalog_and_control_requests_honor_off() {
+    let mut send = action("mail_send");
+    send.confirmation_view = Some("mail_send_preview".into());
+    let declared = vec![action("mail_search"), send, action("mail_sign_in")];
+    let mut config = DaemonConfig::for_tests();
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        relay_url: "wss://cloud-relay".into(),
+        user_id: "alice".into(),
+        realm_id: "test".into(),
+        ..Default::default()
+    });
+    let mut rig = rig_from(false, false, config);
+    let custom_groups: Vec<AgentActionGroup> = serde_json::from_value(json!([
+        {"id": "read", "name": "Read mail", "does": "read", "labels": ["private"], "actions": ["mail_search"]},
+        {"id": "send", "name": "Send mail", "does": "change", "labels": ["reaches_people"], "actions": ["mail_send"]},
+        {"id": "accounts", "name": "Set up accounts", "does": "change", "labels": ["security"], "actions": ["mail_sign_in"]}
+    ]))
+    .unwrap();
+    let generation = rig.install_signed_v2_app_with_groups(
+        "com.chariox.mail",
+        "1.0.0",
+        &declared,
+        custom_groups.clone(),
+        json!({}),
+        false,
+    );
+    rig.grant().await;
+    let mut context = rig.context_at(generation, declared);
+    context.facts.groups = custom_groups;
+    let app = Fixture { rig, context };
+
+    // 1. Confirmation-view preview tools are never projected into an agent's MCP tool list.
+    let projected = app
+        .rig
+        .runtime
+        .app_control()
+        .app_extension_tools_for_agent(&app.rig.agent, &std::collections::BTreeSet::new())
+        .unwrap();
+    assert!(
+        projected
+            .iter()
+            .any(|tool| tool.tool_name.starts_with("app_mail_send_")),
+        "declared action mail_send is projected: {projected:?}"
+    );
+    assert!(
+        !projected
+            .iter()
+            .any(|tool| tool.tool_name.contains("mail_send_preview")),
+        "confirmationView preview must not be projected as an agent MCP tool: {projected:?}"
+    );
+
+    // Bind an existing account so we prove agent RevokeAppAccount leaves it intact while the
+    // owner's own RevokeAppAccount removes it.
+    app.rig
+        .runtime
+        .owned
+        .durable_state_store
+        .app_account_command(AccountCommand::Bind {
+            owner: "alice".into(),
+            installation: APP.into(),
+            binding: AccountBinding::http(
+                "alice".into(),
+                "mail-account".into(),
+                "entry-alice".into(),
+                RouteSafety::Write,
+                1,
+            ),
+        })
+        .unwrap();
+
+    // 2. When Read mail is Off, ListAppAccounts is refused with TURNED_OFF for agents (including
+    // forwarded reach, /sudo, and outside grants), while the owner's own request still succeeds.
+    app.set("read", AgentSwitch::Off).await;
+    let list_accounts = || {
+        LocalDaemonRequest::ListAppAccounts(crate::local::AppWorkerRequest {
+            installation_id: APP.into(),
+        })
+    };
+    for grant in FORWARDED_FOR_AGENTS {
+        let said = app.forwarded(grant, list_accounts()).await;
+        assert_eq!(said.unwrap_err(), "TURNED_OFF", "{grant}");
+    }
+    let owner_list = app.forwarded("owner:alice", list_accounts()).await.unwrap();
+    assert!(
+        owner_list["AppAccounts"]["accounts"]
+            .as_array()
+            .is_some_and(|accounts| accounts.iter().any(|a| a["account"] == "alice")),
+        "{owner_list}"
+    );
+
+    // 3. When Set up accounts (security) is Off, StartAppOAuth, GrantAppAccount, and
+    // RevokeAppAccount are refused with TURNED_OFF for agents, while the owner still succeeds.
+    app.set("accounts", AgentSwitch::Off).await;
+    let start_oauth = || {
+        LocalDaemonRequest::StartAppOAuth(crate::local::StartAppOAuthRequest {
+            installation_id: APP.into(),
+            sign_in: "google".into(),
+            account: "carol".into(),
+            email: "carol@example.test".into(),
+            present_in_session_id: None,
+        })
+    };
+    let grant_account = || {
+        LocalDaemonRequest::GrantAppAccount(crate::local::GrantAppAccountRequest {
+            installation_id: APP.into(),
+            account: "alice".into(),
+            credential: "mail-account".into(),
+            vault_credential_id: "cred-1".into(),
+            allow: chariox_app_package::RouteSafety::Write,
+            auth_kind: None,
+            tcp_endpoints: vec![],
+        })
+    };
+    let revoke_account = || {
+        LocalDaemonRequest::RevokeAppAccount(crate::local::RevokeAppAccountRequest {
+            installation_id: APP.into(),
+            account: "alice".into(),
+        })
+    };
+    for grant in FORWARDED_FOR_AGENTS {
+        assert_eq!(
+            app.forwarded(grant, start_oauth()).await.unwrap_err(),
+            "TURNED_OFF",
+            "StartAppOAuth {grant}"
+        );
+        assert_eq!(
+            app.forwarded(grant, grant_account()).await.unwrap_err(),
+            "TURNED_OFF",
+            "GrantAppAccount {grant}"
+        );
+        assert_eq!(
+            app.forwarded(grant, revoke_account()).await.unwrap_err(),
+            "TURNED_OFF",
+            "RevokeAppAccount {grant}"
+        );
+    }
+    let owner_revoke = app
+        .forwarded("owner:alice", revoke_account())
+        .await
+        .unwrap();
+    assert_eq!(
+        owner_revoke["AppAccounts"]["accounts"],
+        json!([]),
+        "{owner_revoke}"
+    );
+}
