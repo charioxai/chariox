@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -680,11 +682,13 @@ All unit tests pass.
             call_id,
             prompt,
             reply,
+            stored_in_pane,
         } => {
             assert_eq!(call_id, "fc_e2e_1");
             assert_eq!(prompt, "Summarize the refactor");
             assert!(reply.contains("Refactored the duplex manager cleanly."));
             assert!(!reply.contains("secret_rust_code"));
+            assert!(stored_in_pane);
         }
         other => panic!("expected AgentToolCompleted, got: {other:?}"),
     }
@@ -1225,6 +1229,7 @@ async fn manager_slow_agent_tool_does_not_block_caller_barge_in() {
             call_id: "fc_slow".into(),
             prompt: "Run the full test suite".into(),
             reply: "Slow agent finished.".into(),
+            stored_in_pane: true,
         }
     );
     manager

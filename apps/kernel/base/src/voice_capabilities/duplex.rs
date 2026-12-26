@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Duplex voice front that invokes a Room's Chariox agent as a tool.
 //!
 //! Connects to realtime speech endpoints directly over WebSocket (zero provider
@@ -260,6 +262,32 @@ pub trait DuplexFrontTransport: Send {
     fn next_event<'a>(&'a mut self) -> BoxFuture<'a, Result<Option<DuplexEvent>, DaemonError>>;
 }
 
+/// Outcome of asking a Chariox agent from a voice front.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentToolOutcome {
+    /// Plain-language text for the voice front or step-by-step Talk to speak.
+    pub text: String,
+    /// True when the answer already stands in the agent's pane history, so live Talk must not
+    /// mirror its spoken readback a second time.
+    pub stored_in_pane: bool,
+}
+
+impl AgentToolOutcome {
+    pub fn in_pane(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            stored_in_pane: true,
+        }
+    }
+
+    pub fn spoken_only(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            stored_in_pane: false,
+        }
+    }
+}
+
 /// Invokes a Chariox agent through the normal kernel prompt/turn path.
 pub trait AgentToolInvoker: Send + Sync {
     fn invoke_agent<'a>(
@@ -268,6 +296,20 @@ pub trait AgentToolInvoker: Send + Sync {
         agent_id: &'a str,
         prompt: &'a str,
     ) -> BoxFuture<'a, Result<String, DaemonError>>;
+
+    /// Invokes the agent and reports whether its answer already stands in pane history.
+    fn invoke_agent_outcome<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: &'a str,
+        prompt: &'a str,
+    ) -> BoxFuture<'a, Result<AgentToolOutcome, DaemonError>> {
+        Box::pin(async move {
+            self.invoke_agent(session_id, agent_id, prompt)
+                .await
+                .map(AgentToolOutcome::in_pane)
+        })
+    }
 }
 
 /// Per-turn timing points of a duplex conversation.
@@ -303,6 +345,7 @@ pub enum DuplexAction {
         call_id: String,
         prompt: String,
         reply: String,
+        stored_in_pane: bool,
     },
     GuidanceApplied {
         text: String,

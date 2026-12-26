@@ -817,3 +817,1029 @@ fn live_voice_captions_mirror_into_agent_pane_and_settle_cleanly() {
         "spoken agent caption must populate turn summary"
     );
 }
+
+const SILENT_PCM_B64: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+struct ScriptedTalkHarness {
+    harness: LocalRouterTestHarness,
+    session_id: String,
+    agent_id: String,
+    conversation_id: String,
+    server_tx: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+    client_frames: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    device: crate::voice::conversation::ConversationWatch,
+    _temp: crate::test_temp_dir::TestTempDir,
+}
+
+impl ScriptedTalkHarness {
+    fn start(label: &str) -> Self {
+        let temp = crate::test_temp_dir::TestTempDir::new(label);
+        let config = Self::vault_config(&temp);
+        Self::start_with_config(temp, config)
+    }
+
+    fn vault_config(temp: &crate::test_temp_dir::TestTempDir) -> crate::config::DaemonConfig {
+        let vault_path = temp.path().join("vault.json");
+        let vault = crate::config::UserCredentialVaultConfig {
+            backend: crate::config::CredentialVaultBackend::CharioxEncrypted,
+            service: "voice-conversation".into(),
+            path: vault_path.display().to_string(),
+            ..Default::default()
+        };
+        crate::secret::create_chariox_encrypted_vault_for_test(&vault_path, "synthetic-passphrase")
+            .unwrap();
+        crate::secret::unlock_chariox_encrypted_vault(
+            &vault.path,
+            "synthetic-passphrase",
+            crate::secret::VaultUnlockLease::KernelShutdown,
+        )
+        .unwrap();
+        let mut config = crate::config::DaemonConfig::for_tests();
+        config.user_config.credential_vault = vault;
+        config
+    }
+
+    fn start_with_config(
+        temp: crate::test_temp_dir::TestTempDir,
+        config: crate::config::DaemonConfig,
+    ) -> Self {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let stand_in = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::env::set_var(
+            "CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI",
+            format!("ws://{}/v1/realtime", stand_in.local_addr().unwrap()),
+        );
+        let harness = LocalRouterTestHarness::with_config(config);
+        std::env::remove_var("CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI");
+        let vault = harness.runtime_state().credential_vault_config();
+        crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &vault)
+            .unwrap()
+            .set_vault_secret(
+                &crate::voice_capabilities::duplex_vault_key(
+                    crate::session::DEFAULT_LOCAL_USER_ID,
+                    "openai",
+                ),
+                "synthetic-live-voice-key",
+            )
+            .unwrap();
+        let (session_id, agent_id) = owners_room(&harness);
+
+        let (server_tx, mut server_rx) =
+            tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+        let client_frames = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&client_frames);
+        harness.block_on(async move {
+            stand_in.set_nonblocking(true).unwrap();
+            let listener = tokio::net::TcpListener::from_std(stand_in).unwrap();
+            tokio::spawn(async move {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                loop {
+                    tokio::select! {
+                        outbound = server_rx.recv() => {
+                            let Some(frame) = outbound else { break };
+                            if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        inbound = ws.next() => {
+                            let Some(Ok(frame)) = inbound else { break };
+                            if let Message::Text(text) = frame {
+                                if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.as_str()) {
+                                    seen.lock().unwrap().push(value);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        });
+
+        let VoiceConversationResult::Conversation { conversation: talk } =
+            conversation(&harness, None, start(&session_id, &agent_id)).unwrap()
+        else {
+            panic!("expected started live conversation");
+        };
+        assert_eq!(
+            talk.engine,
+            crate::local::VoiceConversationEngine::Live {
+                provider_id: "openai".into(),
+                stand_in: true,
+            }
+        );
+        let device = watched(&harness, &talk.conversation_id);
+        let h = Self {
+            harness,
+            session_id,
+            agent_id,
+            conversation_id: talk.conversation_id,
+            server_tx,
+            client_frames,
+            device,
+            _temp: temp,
+        };
+        h.wait_client_frame("initial session.update", |f| f["type"] == "session.update");
+        h
+    }
+
+    fn send_openai(&self, frame: serde_json::Value) {
+        self.server_tx.send(frame).unwrap();
+    }
+
+    fn client_frame_count(&self) -> usize {
+        self.client_frames.lock().unwrap().len()
+    }
+
+    fn wait_client_frame(
+        &self,
+        what: &str,
+        pred: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        self.wait_client_frame_since(0, what, pred)
+    }
+
+    fn wait_client_frame_since(
+        &self,
+        since: usize,
+        what: &str,
+        pred: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        wait_until(what, || {
+            self.client_frames
+                .lock()
+                .unwrap()
+                .iter()
+                .skip(since)
+                .find(|frame| pred(frame))
+                .cloned()
+        })
+    }
+
+    fn wait_active_prompt(&self, request: &str) -> String {
+        wait_until("agent prompt becomes active", || {
+            self.harness.with_app(|app| {
+                let session = app.sessions().get_session(&self.session_id).ok()?;
+                let prompt = session.active_prompt_for_agent(&self.agent_id)?;
+                (prompt.prompt() == request)
+                    .then(|| prompt.durable_delivery_provider_run_id().map(str::to_owned))
+                    .flatten()
+            })
+        })
+    }
+
+    fn agent_writes(&self, provider_run_id: &str, text: &str) {
+        self.harness.with_app_mut(|app| {
+            app.fan_out_output_for_agent(
+                &self.session_id,
+                provider_run_id,
+                Some(&self.agent_id),
+                crate::terminal::TerminalOutputKind::ProviderOutput,
+                None,
+                Vec::new(),
+                text.as_bytes(),
+            );
+        });
+    }
+
+    fn agent_completes(&self) {
+        self.harness
+            .dispatch(LocalDaemonRequest::FocusAgent(
+                crate::local::FocusAgentRequest {
+                    session_id: self.session_id.clone(),
+                    agent_id: self.agent_id.clone(),
+                },
+            ))
+            .unwrap();
+        let LocalDaemonResponse::PromptCompleted { .. } = self
+            .harness
+            .dispatch(LocalDaemonRequest::CompletePrompt(
+                crate::local::CompletePromptRequest {
+                    session_id: self.session_id.clone(),
+                },
+            ))
+            .unwrap()
+        else {
+            panic!("expected PromptCompleted");
+        };
+    }
+
+    fn agent_cancels_without_answer(&self) {
+        let LocalDaemonResponse::SessionAttached { attachment } = self
+            .harness
+            .dispatch(LocalDaemonRequest::AttachToSession(
+                crate::local::AttachToSessionRequest {
+                    session_id: self.session_id.clone(),
+                    client_id: "person-terminal".into(),
+                    capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+                },
+            ))
+            .unwrap()
+        else {
+            panic!("expected SessionAttached");
+        };
+        self.harness
+            .dispatch(LocalDaemonRequest::CancelActivePrompt(
+                crate::local::CancelActivePromptRequest {
+                    session_id: self.session_id.clone(),
+                    attachment_id: attachment.id().to_owned(),
+                    target_agent_id: Some(self.agent_id.clone()),
+                    expected_prompt_id: None,
+                    expected_stop_ends: None,
+                },
+            ))
+            .unwrap();
+    }
+
+    fn send_direct_exchange(&self, user_text: &str, voice_chunks: &[&str], voice_final: &str) {
+        self.send_openai(serde_json::json!({ "type": "input_audio_buffer.speech_started" }));
+        self.send_openai(serde_json::json!({ "type": "input_audio_buffer.speech_stopped" }));
+        self.send_openai(serde_json::json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": user_text,
+        }));
+        self.send_openai(serde_json::json!({ "type": "response.created" }));
+        self.send_openai(serde_json::json!({
+            "type": "response.output_audio.delta",
+            "delta": SILENT_PCM_B64,
+        }));
+        for chunk in voice_chunks {
+            self.send_openai(serde_json::json!({
+                "type": "response.output_audio_transcript.delta",
+                "delta": chunk,
+            }));
+        }
+        self.send_openai(serde_json::json!({
+            "type": "response.output_audio_transcript.done",
+            "transcript": voice_final,
+        }));
+        self.send_openai(serde_json::json!({ "type": "response.done" }));
+    }
+
+    fn send_voice_reply(&self, voice_chunks: &[&str], voice_final: &str) {
+        self.send_openai(serde_json::json!({ "type": "response.created" }));
+        self.send_openai(serde_json::json!({
+            "type": "response.output_audio.delta",
+            "delta": SILENT_PCM_B64,
+        }));
+        for chunk in voice_chunks {
+            self.send_openai(serde_json::json!({
+                "type": "response.output_audio_transcript.delta",
+                "delta": chunk,
+            }));
+        }
+        self.send_openai(serde_json::json!({
+            "type": "response.output_audio_transcript.done",
+            "transcript": voice_final,
+        }));
+        self.send_openai(serde_json::json!({ "type": "response.done" }));
+    }
+
+    fn outline_turns(&self) -> Vec<crate::local::SessionHistoryOutlineTurn> {
+        outline_turns_from(&self.harness, &self.session_id, &self.agent_id)
+    }
+
+    fn wait_for_text_in_outline(&self, needle: &str) {
+        wait_until(needle, || {
+            let turns = self.outline_turns();
+            (count_text_in_outline(&turns, needle) >= 1).then_some(())
+        });
+    }
+
+    fn drain_watch_captions(&mut self) -> Vec<(crate::local::VoiceCaptionSpeaker, String)> {
+        let mut captions = Vec::new();
+        while let Ok(event) = self.device.events.try_recv() {
+            if let crate::local::VoiceConversationFeedEvent::Caption { speaker, text, .. } = event {
+                captions.push((speaker, text));
+            }
+        }
+        captions
+    }
+
+    fn end(&self) {
+        conversation_ended(&self.harness, &self.conversation_id);
+    }
+}
+
+fn outline_turns_from(
+    harness: &LocalRouterTestHarness,
+    session_id: &str,
+    agent_id: &str,
+) -> Vec<crate::local::SessionHistoryOutlineTurn> {
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = harness
+        .dispatch(LocalDaemonRequest::GetSessionHistoryOutline(
+            crate::local::GetSessionHistoryOutlineRequest {
+                session_id: session_id.to_owned(),
+                after_sequence: None,
+                include_prefetched_content: false,
+                agent_ids: Some(vec![agent_id.to_owned()]),
+                latest_prompt_count: Some(20),
+                cursor: None,
+            },
+        ))
+        .unwrap()
+    else {
+        panic!("expected SessionHistoryOutline");
+    };
+    agents
+        .into_iter()
+        .find(|entry| entry.agent_id == agent_id)
+        .map(|entry| entry.turns)
+        .unwrap_or_default()
+}
+
+fn count_text_in_outline(turns: &[crate::local::SessionHistoryOutlineTurn], needle: &str) -> usize {
+    let mut total = 0;
+    for turn in turns {
+        for entry in &turn.entries {
+            total += entry.entry.text.matches(needle).count();
+        }
+        if let Some(summary) = &turn.summary {
+            total += summary.entry.text.matches(needle).count();
+        }
+    }
+    total
+}
+
+fn turn_assistant_texts(turn: &crate::local::SessionHistoryOutlineTurn) -> Vec<String> {
+    let mut texts = Vec::new();
+    for entry in &turn.entries {
+        if entry.entry.kind == crate::history::SessionHistoryEntryKind::ProviderOutput {
+            texts.push(entry.entry.text.clone());
+        }
+    }
+    if let Some(summary) = &turn.summary {
+        if summary.entry.kind == crate::history::SessionHistoryEntryKind::ProviderOutput {
+            texts.push(summary.entry.text.clone());
+        }
+    }
+    texts
+}
+
+#[test]
+fn talk_direct_voice_answer_stands_once() {
+    crate::test_support::isolated_env_test!();
+    let talk = ScriptedTalkHarness::start("talk-direct-once");
+    let answer = "Paris is the capital of France and sits on the Seine.";
+    talk.send_direct_exchange(
+        "What is the capital of France?",
+        &[
+            "Paris is the capital ",
+            "of France and sits ",
+            "on the Seine.",
+        ],
+        answer,
+    );
+    talk.wait_for_text_in_outline(answer);
+    talk.end();
+
+    let turns = talk.outline_turns();
+    assert_eq!(turns.len(), 1, "direct voice exchange is one turn");
+    assert_eq!(
+        count_text_in_outline(&turns, answer),
+        1,
+        "direct voice answer must appear exactly once: {turns:?}"
+    );
+    assert_eq!(
+        turn_assistant_texts(&turns[0]),
+        vec![answer.to_owned()],
+        "direct voice turn must have one assistant text"
+    );
+}
+
+#[test]
+fn talk_quick_agent_handover_keeps_agent_text_once_without_readback_or_paraphrase() {
+    crate::test_support::isolated_env_test!();
+    let mut talk = ScriptedTalkHarness::start("talk-quick-handover");
+
+    // 1) Verbatim readback (the exact 08:55 phone case) with a handover sentence spoken first.
+    let since = talk.client_frame_count();
+    let handover_line = "I am asking the agent to check the deploy schedule.";
+    talk.send_openai(serde_json::json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "Check the deploy schedule.",
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.output_audio.delta",
+        "delta": SILENT_PCM_B64,
+    }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.output_audio_transcript.delta",
+        "delta": handover_line,
+    }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.output_audio_transcript.done",
+        "transcript": handover_line,
+    }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call_sched_1",
+        "name": "ask_chariox_agent",
+        "arguments": serde_json::json!({ "prompt": "Check the deploy schedule." }).to_string(),
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.done" }));
+
+    let run_id = talk.wait_active_prompt("Check the deploy schedule.");
+    let verbatim = "The deploy is confirmed for Thursday at ten.";
+    talk.agent_writes(&run_id, verbatim);
+    talk.agent_completes();
+    talk.wait_client_frame_since(since, "tool output sent to voice", |f| {
+        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+    });
+    talk.wait_client_frame_since(since, "response.create after tool output", |f| {
+        f["type"] == "response.create"
+    });
+    talk.send_voice_reply(
+        &["The deploy is confirmed ", "for Thursday at ten."],
+        verbatim,
+    );
+
+    // 2) Paraphrase readback (the 08:54 phone case: 404 bytes vs 293 bytes).
+    let since2 = talk.client_frame_count();
+    talk.send_openai(serde_json::json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "Check the test suite.",
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call_tests_2",
+        "name": "ask_chariox_agent",
+        "arguments": serde_json::json!({ "prompt": "Check the test suite." }).to_string(),
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.done" }));
+
+    let run_id2 = talk.wait_active_prompt("Check the test suite.");
+    let agent_text2 = "All forty-two unit and integration checks passed on the branch.";
+    let paraphrase2 = "Every check passed cleanly.";
+    talk.agent_writes(&run_id2, agent_text2);
+    talk.agent_completes();
+    talk.wait_client_frame_since(since2, "second tool output sent to voice", |f| {
+        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+    });
+    talk.wait_client_frame_since(since2, "second response.create", |f| {
+        f["type"] == "response.create"
+    });
+    talk.send_voice_reply(&[paraphrase2], paraphrase2);
+
+    // Trailing direct turn synchronizes the mirror task without sleeps.
+    talk.send_direct_exchange("Thanks.", &["Happy to help."], "Happy to help.");
+    talk.wait_for_text_in_outline("Happy to help.");
+    let captions = talk.drain_watch_captions();
+    talk.end();
+
+    // Live feed still receives the voice's spoken captions.
+    assert!(
+        captions
+            .iter()
+            .any(|(s, t)| *s == crate::local::VoiceCaptionSpeaker::Voice && t.contains(verbatim)),
+        "live feed must still carry the spoken readback caption"
+    );
+
+    let turns = talk.outline_turns();
+    assert_eq!(
+        count_text_in_outline(&turns, handover_line),
+        1,
+        "handover sentence spoken by the voice itself must stand once as its own line: {turns:?}"
+    );
+    assert_eq!(
+        count_text_in_outline(&turns, verbatim),
+        1,
+        "verbatim agent answer must appear exactly once, not doubled by voice readback: {turns:?}"
+    );
+    assert_eq!(
+        count_text_in_outline(&turns, agent_text2),
+        1,
+        "second agent answer must appear exactly once: {turns:?}"
+    );
+    assert_eq!(
+        count_text_in_outline(&turns, paraphrase2),
+        0,
+        "paraphrased voice readback of an agent answer must not be written into pane history: {turns:?}"
+    );
+    assert_eq!(
+        count_text_in_outline(&turns, "Happy to help."),
+        1,
+        "direct voice turn after handovers must still stand once: {turns:?}"
+    );
+}
+
+#[test]
+fn talk_slow_agent_with_direct_question_in_between_keeps_each_answer_once() {
+    crate::test_support::isolated_env_test!();
+    let talk = ScriptedTalkHarness::start("talk-slow-in-between");
+
+    // Start slow agent work.
+    let since = talk.client_frame_count();
+    talk.send_openai(serde_json::json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "Run the slow check.",
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call_slow_1",
+        "name": "ask_chariox_agent",
+        "arguments": serde_json::json!({ "prompt": "Run the slow check." }).to_string(),
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.done" }));
+    let run_id = talk.wait_active_prompt("Run the slow check.");
+
+    // While the slow agent is still working, person asks a simple question the voice answers directly.
+    let direct_answer = "Two plus two is four.";
+    talk.send_direct_exchange("What is two plus two?", &[direct_answer], direct_answer);
+    talk.wait_for_text_in_outline(direct_answer);
+
+    // Slow agent now finishes and voice reads back its answer.
+    let slow_answer = "The slow check finished with zero warnings.";
+    talk.agent_writes(&run_id, slow_answer);
+    talk.agent_completes();
+    talk.wait_client_frame_since(since, "slow tool output sent to voice", |f| {
+        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+    });
+    talk.wait_client_frame_since(since, "response.create after slow tool", |f| {
+        f["type"] == "response.create"
+    });
+    talk.send_voice_reply(&[slow_answer], slow_answer);
+
+    // Sync mirror task.
+    talk.send_direct_exchange("All good?", &["All good here."], "All good here.");
+    talk.wait_for_text_in_outline("All good here.");
+    talk.end();
+
+    let turns = talk.outline_turns();
+    assert_eq!(
+        count_text_in_outline(&turns, direct_answer),
+        1,
+        "in-between direct voice answer must stand once: {turns:?}"
+    );
+    assert_eq!(
+        count_text_in_outline(&turns, slow_answer),
+        1,
+        "slow agent answer must stand once without duplicate readback: {turns:?}"
+    );
+    assert_eq!(count_text_in_outline(&turns, "All good here."), 1);
+}
+
+#[test]
+fn talk_interruption_mid_readback_leaks_nothing_and_keeps_next_direct_reply() {
+    crate::test_support::isolated_env_test!();
+    let talk = ScriptedTalkHarness::start("talk-barge-in-readback");
+
+    let since = talk.client_frame_count();
+    talk.send_openai(serde_json::json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "When does my package arrive?",
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call_pkg_1",
+        "name": "ask_chariox_agent",
+        "arguments": serde_json::json!({ "prompt": "When does my package arrive?" }).to_string(),
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.done" }));
+
+    let run_id = talk.wait_active_prompt("When does my package arrive?");
+    let agent_answer = "Your package arrives on Friday afternoon.";
+    talk.agent_writes(&run_id, agent_answer);
+    talk.agent_completes();
+    talk.wait_client_frame_since(since, "tool output sent", |f| {
+        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+    });
+    let before_barge = talk.client_frame_count();
+    talk.wait_client_frame_since(since, "response.create sent", |f| {
+        f["type"] == "response.create"
+    });
+
+    // Voice begins reading back, then person interrupts mid-reading.
+    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.output_audio.delta",
+        "delta": SILENT_PCM_B64,
+    }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.output_audio_transcript.delta",
+        "delta": "Your package arrives ",
+    }));
+    talk.send_openai(serde_json::json!({ "type": "input_audio_buffer.speech_started" }));
+    talk.wait_client_frame_since(before_barge, "response.cancel on barge-in", |f| {
+        f["type"] == "response.cancel"
+    });
+    // Provider flushes the truncated cancelled readback transcript and ends the cancelled response.
+    talk.send_openai(serde_json::json!({
+        "type": "response.output_audio_transcript.done",
+        "transcript": "Your package arrives",
+    }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.done",
+        "response": { "status": "cancelled" },
+    }));
+
+    // Person's interrupting direct question must be answered and mirrored normally.
+    let next_answer = "Today is Saturday.";
+    talk.send_direct_exchange("What day is today?", &[next_answer], next_answer);
+    talk.wait_for_text_in_outline(next_answer);
+    talk.end();
+
+    let turns = talk.outline_turns();
+    assert_eq!(
+        count_text_in_outline(&turns, agent_answer),
+        1,
+        "agent answer must appear once: {turns:?}"
+    );
+    assert_eq!(
+        count_text_in_outline(&turns, "Your package arrives"),
+        1,
+        "truncated cancelled readback must not leak a second fragment into history: {turns:?}"
+    );
+    assert_eq!(
+        count_text_in_outline(&turns, next_answer),
+        1,
+        "direct voice reply after barge-in must stand once: {turns:?}"
+    );
+}
+
+#[test]
+fn talk_agent_failure_keeps_spoken_reason_in_history() {
+    crate::test_support::isolated_env_test!();
+    let talk = ScriptedTalkHarness::start("talk-agent-failure");
+
+    let since = talk.client_frame_count();
+    talk.send_openai(serde_json::json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "Deploy to staging.",
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call_fail_1",
+        "name": "ask_chariox_agent",
+        "arguments": serde_json::json!({ "prompt": "Deploy to staging." }).to_string(),
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.done" }));
+
+    let _run_id = talk.wait_active_prompt("Deploy to staging.");
+    // Agent stops without writing any answer in the pane.
+    talk.agent_cancels_without_answer();
+    talk.wait_client_frame_since(since, "failure tool output sent to voice", |f| {
+        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+    });
+    talk.wait_client_frame_since(since, "response.create after agent failure", |f| {
+        f["type"] == "response.create"
+    });
+
+    let spoken_reason = "The agent stopped without an answer for that request.";
+    talk.send_voice_reply(&[spoken_reason], spoken_reason);
+    talk.wait_for_text_in_outline(spoken_reason);
+    talk.end();
+
+    let turns = talk.outline_turns();
+    assert_eq!(
+        count_text_in_outline(&turns, spoken_reason),
+        1,
+        "when the agent fails without an answer, the voice's spoken reason must stand in history: {turns:?}"
+    );
+}
+
+#[test]
+fn talk_history_after_restart_keeps_each_answer_once() {
+    crate::test_support::isolated_env_test!();
+    let temp = crate::test_temp_dir::TestTempDir::new("talk-restart-history");
+    let config = ScriptedTalkHarness::vault_config(&temp);
+    let session_id;
+    let agent_id;
+    let agent_answer = "The build finished cleanly with zero errors.";
+    let direct_answer = "Ready for the next step.";
+    {
+        let talk = ScriptedTalkHarness::start_with_config(
+            crate::test_temp_dir::TestTempDir::new("talk-restart-inner"),
+            config.clone(),
+        );
+        session_id = talk.session_id.clone();
+        agent_id = talk.agent_id.clone();
+
+        let since = talk.client_frame_count();
+        talk.send_openai(serde_json::json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "Check the build.",
+        }));
+        talk.send_openai(serde_json::json!({ "type": "response.created" }));
+        talk.send_openai(serde_json::json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": "call_restart_1",
+            "name": "ask_chariox_agent",
+            "arguments": serde_json::json!({ "prompt": "Check the build." }).to_string(),
+        }));
+        talk.send_openai(serde_json::json!({ "type": "response.done" }));
+
+        let run_id = talk.wait_active_prompt("Check the build.");
+        talk.agent_writes(&run_id, agent_answer);
+        talk.agent_completes();
+        talk.wait_client_frame_since(since, "tool output sent", |f| {
+            f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+        });
+        talk.wait_client_frame_since(since, "response.create sent", |f| {
+            f["type"] == "response.create"
+        });
+        talk.send_voice_reply(&[agent_answer], agent_answer);
+
+        talk.send_direct_exchange("Are we ready?", &[direct_answer], direct_answer);
+        talk.wait_for_text_in_outline(direct_answer);
+        talk.end();
+    }
+
+    // Reopen a brand-new kernel router on the exact same operational.db & state.db.
+    let restarted = LocalRouterTestHarness::with_config(config);
+    let turns = outline_turns_from(&restarted, &session_id, &agent_id);
+    assert_eq!(
+        count_text_in_outline(&turns, agent_answer),
+        1,
+        "after restart, agent answer must still appear exactly once: {turns:?}"
+    );
+    assert_eq!(
+        count_text_in_outline(&turns, direct_answer),
+        1,
+        "after restart, direct voice answer must still appear exactly once: {turns:?}"
+    );
+}
+
+#[test]
+fn talk_agent_completion_mid_direct_response_keeps_direct_answer_and_suppresses_later_readback() {
+    crate::test_support::isolated_env_test!();
+    let talk = ScriptedTalkHarness::start("talk-overlap-mid-response");
+
+    // Start slow agent work.
+    let since = talk.client_frame_count();
+    talk.send_openai(serde_json::json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "Run the nightly audit.",
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call_overlap_1",
+        "name": "ask_chariox_agent",
+        "arguments": serde_json::json!({ "prompt": "Run the nightly audit." }).to_string(),
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.done" }));
+    let run_id = talk.wait_active_prompt("Run the nightly audit.");
+
+    // Person asks a direct question and the voice starts answering it BEFORE the slow agent finishes.
+    let direct_answer = "Noon is twelve o'clock.";
+    talk.send_openai(serde_json::json!({ "type": "input_audio_buffer.speech_started" }));
+    talk.send_openai(serde_json::json!({ "type": "input_audio_buffer.speech_stopped" }));
+    talk.send_openai(serde_json::json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "What time is noon?",
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.output_audio.delta",
+        "delta": SILENT_PCM_B64,
+    }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.output_audio_transcript.delta",
+        "delta": "Noon is ",
+    }));
+
+    // Mid-response, the slow agent finishes and sends its tool result back to live voice.
+    let agent_answer = "Nightly audit passed cleanly.";
+    talk.agent_writes(&run_id, agent_answer);
+    talk.agent_completes();
+    talk.wait_client_frame_since(since, "overlap tool output sent to voice", |f| {
+        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+    });
+    talk.wait_client_frame_since(since, "response.create after overlap tool", |f| {
+        f["type"] == "response.create"
+    });
+
+    // The in-flight direct response completes its transcript and finishes.
+    talk.send_openai(serde_json::json!({
+        "type": "response.output_audio_transcript.done",
+        "transcript": direct_answer,
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.done" }));
+
+    // Then the live voice starts its readback response for the completed agent tool result.
+    talk.send_voice_reply(&[agent_answer], agent_answer);
+
+    // Trailing direct turn synchronizes the mirror task without sleeps.
+    talk.send_direct_exchange("Thanks.", &["You are welcome."], "You are welcome.");
+    talk.wait_for_text_in_outline("You are welcome.");
+    talk.end();
+
+    let turns = talk.outline_turns();
+    assert_eq!(
+        count_text_in_outline(&turns, direct_answer),
+        1,
+        "in-flight direct voice answer must still stand once when an agent finishes mid-response: {turns:?}"
+    );
+    assert_eq!(
+        count_text_in_outline(&turns, agent_answer),
+        1,
+        "later readback of the agent answer must not be written twice: {turns:?}"
+    );
+}
+
+#[test]
+fn talk_barge_in_before_readback_response_started_does_not_duplicate_readback() {
+    crate::test_support::isolated_env_test!();
+    let talk = ScriptedTalkHarness::start("talk-barge-before-readback");
+
+    let since = talk.client_frame_count();
+    talk.send_openai(serde_json::json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "Check inventory.",
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call_inv_1",
+        "name": "ask_chariox_agent",
+        "arguments": serde_json::json!({ "prompt": "Check inventory." }).to_string(),
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.done" }));
+
+    let run_id = talk.wait_active_prompt("Check inventory.");
+    let agent_answer = "Inventory is fully stocked.";
+    talk.agent_writes(&run_id, agent_answer);
+    talk.agent_completes();
+    talk.wait_client_frame_since(since, "inventory tool output sent to voice", |f| {
+        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+    });
+    talk.wait_client_frame_since(since, "response.create after inventory tool", |f| {
+        f["type"] == "response.create"
+    });
+
+    // Person makes a brief sound after tool completion but BEFORE ResponseStarted arrives.
+    talk.send_openai(serde_json::json!({ "type": "input_audio_buffer.speech_started" }));
+    talk.send_openai(serde_json::json!({ "type": "input_audio_buffer.speech_stopped" }));
+
+    // The readback response still follows and must not be duplicated into pane history.
+    talk.send_voice_reply(&[agent_answer], agent_answer);
+
+    // Trailing direct turn synchronizes the mirror task without sleeps.
+    talk.send_direct_exchange("Got it.", &["Sure thing."], "Sure thing.");
+    talk.wait_for_text_in_outline("Sure thing.");
+    talk.end();
+
+    let turns = talk.outline_turns();
+    assert_eq!(
+        count_text_in_outline(&turns, agent_answer),
+        1,
+        "readback after pre-response speech onset must still stand once: {turns:?}"
+    );
+    assert_eq!(count_text_in_outline(&turns, "Sure thing."), 1);
+}
+
+#[test]
+fn prompt_the_agent_returns_plain_spoken_only_sentences_for_stopped_and_still_working() {
+    use crate::voice_capabilities::duplex::AgentToolInvoker;
+    use crate::voice_capabilities::{
+        AgentPromptOutcomeHandler, AgentToolInvocation, AgentToolOutcome, SpokenAgentToolBridge,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let harness = LocalRouterTestHarness::new();
+    let (session_id, agent_id) = owners_room(&harness);
+    let LocalDaemonResponse::SessionAttached { attachment } = harness
+        .dispatch(LocalDaemonRequest::AttachToSession(
+            crate::local::AttachToSessionRequest {
+                session_id: session_id.clone(),
+                client_id: "voice-conversation".into(),
+                capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+            },
+        ))
+        .unwrap()
+    else {
+        panic!("expected SessionAttached");
+    };
+    let command = crate::runtime::command::KernelCommand::from_local_request(
+        "cmd-step-by-step-outcomes",
+        None,
+        None,
+        &LocalDaemonRequest::VoiceConversation(VoiceConversationRequest {
+            command: start(&session_id, &agent_id),
+        }),
+    );
+    let asker = Arc::new(super::super::voice_conversation::PromptTheAgent {
+        router: harness.router_for_test(),
+        command,
+        attachment_id: attachment.id().to_owned(),
+    });
+
+    // 1) Agent stops without an answer: plain sentence (never Err/DaemonError::to_string()),
+    //    and stored_in_pane = false so live Talk still mirrors its spoken explanation.
+    let asker_for_stopped = Arc::clone(&asker);
+    let stopped_handler: AgentPromptOutcomeHandler =
+        Arc::new(move |invocation: AgentToolInvocation| {
+            let asker = Arc::clone(&asker_for_stopped);
+            Box::pin(async move {
+                asker
+                    .ask_with_timeout(
+                        &invocation.room_session_id,
+                        &invocation.agent_id,
+                        &invocation.prompt,
+                        Duration::from_secs(5),
+                    )
+                    .await
+            })
+        });
+    let bridge_stopped = SpokenAgentToolBridge::from_outcome(stopped_handler);
+
+    let ask_task = harness.spawn_test_task({
+        let session_id = session_id.clone();
+        let agent_id = agent_id.clone();
+        async move {
+            bridge_stopped
+                .invoke_agent_outcome(&session_id, &agent_id, "Deploy now.")
+                .await
+        }
+    });
+    wait_until("active prompt for stop test", || {
+        harness.with_app(|app| {
+            let session = app.sessions().get_session(&session_id).ok()?;
+            session
+                .active_prompt_for_agent(&agent_id)
+                .filter(|p| p.prompt() == "Deploy now.")
+                .map(|_| ())
+        })
+    });
+    let LocalDaemonResponse::SessionAttached { attachment: term } = harness
+        .dispatch(LocalDaemonRequest::AttachToSession(
+            crate::local::AttachToSessionRequest {
+                session_id: session_id.clone(),
+                client_id: "person-terminal".into(),
+                capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+            },
+        ))
+        .unwrap()
+    else {
+        panic!("expected SessionAttached");
+    };
+    harness
+        .dispatch(LocalDaemonRequest::CancelActivePrompt(
+            crate::local::CancelActivePromptRequest {
+                session_id: session_id.clone(),
+                attachment_id: term.id().to_owned(),
+                target_agent_id: Some(agent_id.clone()),
+                expected_prompt_id: None,
+                expected_stop_ends: None,
+            },
+        ))
+        .unwrap();
+    let outcome_stopped = harness.block_on(ask_task).unwrap().unwrap();
+    assert_eq!(
+        outcome_stopped,
+        AgentToolOutcome::spoken_only("The agent stopped without an answer.")
+    );
+
+    // 2) Agent still working past the wait timeout: plain sentence for both step-by-step and live
+    //    Talk, with stored_in_pane = false.
+    let asker_for_timeout = Arc::clone(&asker);
+    let timeout_handler: AgentPromptOutcomeHandler =
+        Arc::new(move |invocation: AgentToolInvocation| {
+            let asker = Arc::clone(&asker_for_timeout);
+            Box::pin(async move {
+                asker
+                    .ask_with_timeout(
+                        &invocation.room_session_id,
+                        &invocation.agent_id,
+                        &invocation.prompt,
+                        Duration::from_millis(50),
+                    )
+                    .await
+            })
+        });
+    let bridge_timeout = SpokenAgentToolBridge::from_outcome(timeout_handler);
+    let outcome_timeout = harness.block_on(async {
+        bridge_timeout
+            .invoke_agent_outcome(&session_id, &agent_id, "Run long migration.")
+            .await
+            .unwrap()
+    });
+    assert_eq!(
+        outcome_timeout,
+        AgentToolOutcome::spoken_only(
+            "The agent is still working on it; the answer will be in its pane."
+        )
+    );
+    let plain_step_by_step = harness.block_on(async {
+        bridge_timeout
+            .invoke_agent(&session_id, &agent_id, "Run another long task.")
+            .await
+            .unwrap()
+    });
+    assert_eq!(
+        plain_step_by_step,
+        "The agent is still working on it; the answer will be in its pane."
+    );
+}

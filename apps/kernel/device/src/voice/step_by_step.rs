@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1248: a voice conversation without a live voice model (no live key saved, or live voice off). It runs on the
 //! same parts as a cascade call: the energy endpointer finds where the person stopped talking, the call recognizer
 //! (the person's language) turns it into words, the agent answers that as the person's prompt in its pane, and the
@@ -113,7 +115,7 @@ async fn answer(
         .invoker
         .invoke_agent(&parts.session_id, &parts.agent_id, &words)
         .await
-        .unwrap_or_else(|error| error.to_string());
+        .unwrap_or_else(|error| crate::voice_capabilities::user_facing_error_message(&error));
     caption(VoiceCaptionSpeaker::Voice, &reply);
     captions
         .lock()
