@@ -633,6 +633,9 @@ export class BrowserCdpClient {
       ...(this.passwordCapture ? [this.passwordCapture.install(connection, sessionId)] : []),
       this.pageFonts.install(connection, sessionId),
     ];
+    // Attach settlement handlers immediately so an earlier setup command rejecting while
+    // scrollbarsCall is still pending never becomes an unhandled rejection.
+    const setupResults = Promise.allSettled(setupCalls);
     // Queue focus-emulation hold synchronously before Page.navigate without awaiting it in setupCalls,
     // so a busy renderer never stalls createTab while normal opens acquire the lease before navigation swaps.
     if (preholdFocus && this.inputCapture) {
@@ -655,7 +658,7 @@ export class BrowserCdpClient {
         }
       }
     }
-    const results = await Promise.allSettled(setupCalls);
+    const results = await setupResults;
     const failed = results.find((result) => result.status === "rejected");
     if (failed) {
       if (navigatePromise) navigatePromise.catch(() => {});
