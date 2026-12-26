@@ -842,6 +842,10 @@ impl BargeInDetector {
         self.last_stats
     }
 
+    pub fn utterance_speech_frames(&self) -> usize {
+        self.utterance_speech_frames
+    }
+
     pub fn reset(&mut self) {
         self.speaking = false;
         self.speech_streak = 0;
