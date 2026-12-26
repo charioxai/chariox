@@ -595,7 +595,16 @@ impl RoomEnvironment {
             );
             self.emit(EnvironmentEventKind::HealthChanged);
         }
-        self.settle_health_lifecycle();
+        // Only a non-Ready component update (or active controller recovery) can
+        // demote an already Ready Room; a healthy Browser refresh on a
+        // browser-only Room must not degrade it because Desktop/Streamer are
+        // unconfigured.
+        if state != EnvironmentComponentHealthState::Ready
+            || self.lifecycle != EnvironmentLifecycle::Ready
+            || self.browser_controller_recovering
+        {
+            self.settle_health_lifecycle();
+        }
     }
 
     // Component receipts and the aggregate are committed by the same owner.

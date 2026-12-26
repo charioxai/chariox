@@ -66,6 +66,16 @@ async fn fixture() -> (
         .await
         .unwrap();
     assert_eq!(started.lifecycle, Lifecycle::Ready);
+    // The local browser controller fixture has no bound headed slice; mark
+    // Desktop and Streamer Ready so the health tests below exercise full-Room
+    // Ready -> Degraded -> Ready transitions.
+    for component in [Component::Desktop, Component::Streamer] {
+        state
+            .update_room_environment_component_health(&session_id, component, Health::Ready, None)
+            .unwrap();
+    }
+    let started = state.room_environment_snapshot(&session_id).unwrap();
+    assert_eq!(started.lifecycle, Lifecycle::Ready);
     assert!(started.health.iter().all(|h| h.state == Health::Ready));
     let slices = app.lock().await.slices();
     (state, session_id, tool, slices)

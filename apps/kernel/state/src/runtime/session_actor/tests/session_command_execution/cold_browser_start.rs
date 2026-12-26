@@ -327,10 +327,35 @@ async fn row_2413_local_controller_start_reaches_ready_and_grants_desktop_and_ta
         environment.lifecycle,
         crate::session::EnvironmentLifecycle::Ready
     );
-    assert!(environment
-        .health
-        .iter()
-        .all(|h| h.state == crate::session::EnvironmentComponentHealthState::Ready));
+    for component in [
+        crate::session::EnvironmentComponent::BrowserController,
+        crate::session::EnvironmentComponent::Browser,
+    ] {
+        let health = environment
+            .health
+            .iter()
+            .find(|h| h.component == component)
+            .expect("browser component health");
+        assert_eq!(
+            health.state,
+            crate::session::EnvironmentComponentHealthState::Ready
+        );
+    }
+    for component in [
+        crate::session::EnvironmentComponent::Desktop,
+        crate::session::EnvironmentComponent::Streamer,
+    ] {
+        let health = environment
+            .health
+            .iter()
+            .find(|h| h.component == component)
+            .expect("desktop component health");
+        assert_ne!(
+            health.state,
+            crate::session::EnvironmentComponentHealthState::Ready,
+            "local browser-only start must not advertise headed Desktop/Streamer Ready"
+        );
+    }
     let tab_id = environment
         .focused_tab_id
         .clone()

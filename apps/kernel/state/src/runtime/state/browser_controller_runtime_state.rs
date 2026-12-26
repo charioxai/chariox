@@ -258,31 +258,47 @@ impl KernelRuntimeState {
                     message: "browser_controller_unavailable: slice is not running".into(),
                 });
             }
+            if slice.display_mode == crate::slice::SliceDisplayMode::Headed {
+                // A headed slice is not published as running until its provisioner has
+                // started and health-checked both the desktop and selected streamer,
+                // then discovered the worker kernel. Controller reconciliation above
+                // proves that this is still the bound worker for the Room.
+                self.update_room_environment_component_health(
+                    session_id,
+                    EnvironmentComponent::Desktop,
+                    EnvironmentComponentHealthState::Ready,
+                    None,
+                )
+                .map_err(|error| environment_runtime_error(operation, error))?;
+                let environment = self
+                    .update_room_environment_component_health(
+                        session_id,
+                        EnvironmentComponent::Streamer,
+                        EnvironmentComponentHealthState::Ready,
+                        None,
+                    )
+                    .map_err(|error| environment_runtime_error(operation, error))?;
+                if environment.lifecycle == EnvironmentLifecycle::Ready {
+                    return Ok(environment);
+                }
+                return self
+                    .transition_room_environment(session_id, EnvironmentLifecycle::Ready)
+                    .map_err(|error| environment_runtime_error(operation, error));
+            }
         }
-        // Controller reconciliation above proved the Room's browser controller and
-        // browser (including canonical physical display verification when headed)
-        // are ready. Settle desktop/streamer health and move out of Starting/Degraded
-        // so Ready state and human takeover are never blocked on local or slice starts.
-        self.update_room_environment_component_health(
-            session_id,
-            EnvironmentComponent::Desktop,
-            EnvironmentComponentHealthState::Ready,
-            None,
-        )
-        .map_err(|error| environment_runtime_error(operation, error))?;
+        // Without a bound headed slice, never advertise Desktop/Streamer as Ready,
+        // and preserve Degraded readiness fences for computer input recovery.
+        // Still complete Starting -> Ready once BrowserController and Browser are
+        // verified so local or non-headed starts never remain stuck in Starting.
         let environment = self
-            .update_room_environment_component_health(
-                session_id,
-                EnvironmentComponent::Streamer,
-                EnvironmentComponentHealthState::Ready,
-                None,
-            )
+            .room_environment_snapshot(session_id)
             .map_err(|error| environment_runtime_error(operation, error))?;
-        if environment.lifecycle == EnvironmentLifecycle::Ready {
-            return Ok(environment);
+        if environment.lifecycle == EnvironmentLifecycle::Starting {
+            return self
+                .transition_room_environment(session_id, EnvironmentLifecycle::Ready)
+                .map_err(|error| environment_runtime_error(operation, error));
         }
-        self.transition_room_environment(session_id, EnvironmentLifecycle::Ready)
-            .map_err(|error| environment_runtime_error(operation, error))
+        Ok(environment)
     }
 
     pub async fn restore_browser_controller_viewport(

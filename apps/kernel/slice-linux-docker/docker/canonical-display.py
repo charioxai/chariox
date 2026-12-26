@@ -35,7 +35,14 @@ def remaining():
 
 
 def run(*args):
-    result = subprocess.run(args, capture_output=True, text=True, timeout=min(1, remaining()), check=False)
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=min(1, remaining()), check=False)
+    except FileNotFoundError as error:
+        missing = error.filename or (args[0] if args else "display command")
+        raise DisplayError(f"display_program_missing: required display program `{missing}` is not installed") from None
+    except subprocess.TimeoutExpired as error:
+        cmd = error.cmd[0] if isinstance(error.cmd, (list, tuple)) and error.cmd else (args[0] if args else "display command")
+        raise DisplayError(f"display_program_timeout: display command `{cmd}` timed out") from None
     if result.returncode:
         raise DisplayError("canonical display command failed")
     return result.stdout
@@ -213,14 +220,16 @@ def apply_vnc(width, height):
             if geometry() != (width, height):
                 raise DisplayError("canonical physical display changed during framebuffer verification")
         except BaseException as error:
+            primary = str(error) if isinstance(error, DisplayError) else type(error).__name__
             _deadline = started + 28
             try:
                 observer.request_update()
                 resize(*previous)
                 observer.expect_resize(*previous)
-            except BaseException:
-                raise DisplayError("canonical framebuffer rollback failed") from None
-            raise DisplayError("canonical framebuffer apply failed: " + type(error).__name__) from None
+            except BaseException as rollback_error:
+                rollback = str(rollback_error) if isinstance(rollback_error, DisplayError) else type(rollback_error).__name__
+                raise DisplayError("canonical framebuffer rollback failed: " + primary + "; " + rollback) from None
+            raise DisplayError("canonical framebuffer apply failed: " + primary) from None
     finally:
         if observer is not None:
             observer.close()
