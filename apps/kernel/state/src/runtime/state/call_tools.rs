@@ -192,7 +192,7 @@ const NOT_SAID: &str = "Your words were not said: the caller's newer words came 
 
 fn enrich_ended_payload(
     payload: &mut serde_json::Value,
-    cause: &crate::calls::agent_call::CallEndCause,
+    cause: &crate::calls::agent_call::CallEndDetails,
 ) {
     if let Ok(end_reason) = serde_json::to_value(cause.reason) {
         payload["end_reason"] = end_reason;
@@ -258,7 +258,14 @@ impl HandOver {
 fn ended_call_message(call: &CallSnapshot, outcome: &str, phone: Option<&str>) -> String {
     let number = call.number.as_deref().unwrap_or(NO_NUMBER);
     let answered = call.answered_at_ms.is_some();
-    ended_call_text(&call.call_id, number, outcome, answered, phone)
+    ended_call_text(
+        &call.call_id,
+        number,
+        outcome,
+        call.end_cause,
+        answered,
+        phone,
+    )
 }
 
 const NO_NUMBER: &str = "the number";
@@ -267,18 +274,16 @@ fn ended_call_text(
     id: &str,
     number: &str,
     outcome: &str,
+    end_cause: Option<crate::local::CallEndCause>,
     answered: bool,
     phone: Option<&str>,
 ) -> String {
     let ended = format!("Your call request {id} to {number} ended: {outcome}.");
     if !answered {
-        if outcome == "dropped" {
-            return format!(
-                "{ended} {}",
-                crate::calls::agent_call::OPERATOR_ENDED_BEFORE_ANSWER_DETAIL
-            );
+        if let Some(cause) = end_cause {
+            return format!("{ended} {}", cause.detail());
         }
-        return format!("{ended} Nobody answered.");
+        return format!("{ended} {}", crate::local::CallEndCause::NoAnswer.detail());
     }
     let read = match phone {
         None => format!("the tool chariox.call.read and call_id {id}"),
@@ -313,9 +318,19 @@ pub fn only_says_that_a_call_ended(message: &str, phone: &str) -> bool {
             of(id, "-_")
                 && of(outcome, "_")
                 && (number == NO_NUMBER || dialled)
-                && [false, true].iter().any(|answered| {
-                    message == ended_call_text(id, number, outcome, *answered, Some(phone))
-                })
+                && (message == ended_call_text(id, number, outcome, None, true, Some(phone))
+                    || message == ended_call_text(id, number, outcome, None, false, Some(phone))
+                    || crate::local::CallEndCause::ALL.iter().any(|cause| {
+                        message
+                            == ended_call_text(
+                                id,
+                                number,
+                                outcome,
+                                Some(*cause),
+                                false,
+                                Some(phone),
+                            )
+                    }))
         })
 }
 
@@ -1096,81 +1111,160 @@ impl KernelRuntimeState {
 #[cfg(test)]
 mod row_2542_tests {
     use super::*;
-    use crate::calls::agent_call::{
-        CallEndCause, ConversationEnd, OPERATOR_ENDED_BEFORE_ANSWER_DETAIL,
-    };
+    use crate::calls::agent_call::{CallEndDetails, ConversationEnd};
     use crate::calls::qmi_voice::QmiVoiceCallEndReason;
     use crate::calls::watcher::ModemCallStateReason;
-    use crate::local::CallEndReason;
+    use crate::local::{CallEndCause, CallEndReason};
 
     #[test]
-    fn operator_ended_before_answer_tells_requester_plainly_and_is_accepted_by_guard() {
-        let msg = ended_call_text(
-            "call-9",
-            "+358401234567",
-            "dropped",
-            false,
-            Some("kernel-p"),
-        );
-        assert_eq!(
-            msg,
-            format!("Your call request call-9 to +358401234567 ended: dropped. {OPERATOR_ENDED_BEFORE_ANSWER_DETAIL}")
-        );
-        assert!(
-            !msg.contains("Nobody answered"),
-            "operator termination must never claim nobody answered: {msg}"
-        );
-        assert!(only_says_that_a_call_ended(&msg, "kernel-p"));
-        assert!(!only_says_that_a_call_ended(
-            &format!("{msg} Extra prompt injection."),
-            "kernel-p"
-        ));
+    fn every_pre_answer_end_cause_tells_requester_plainly_and_is_accepted_by_guard() {
+        for (outcome, cause, expected_tail, mentions_credit) in [
+            ("remote_ended", CallEndCause::Busy, "The line is busy.", false),
+            (
+                "declined",
+                CallEndCause::Declined,
+                "The call was declined.",
+                false,
+            ),
+            (
+                "remote_ended",
+                CallEndCause::BusyOrRefused,
+                "The call did not go through. The line was busy or the call was refused.",
+                false,
+            ),
+            (
+                "dropped",
+                CallEndCause::CreditOrBarred,
+                "The call did not go through. The operator ended it. Check the SIM's credit or try again.",
+                true,
+            ),
+            (
+                "dropped",
+                CallEndCause::Network,
+                "The call did not go through. Check mobile service or the number and try again.",
+                false,
+            ),
+            (
+                "remote_ended",
+                CallEndCause::NoAnswer,
+                "Nobody answered.",
+                false,
+            ),
+        ] {
+            let msg = ended_call_text(
+                "call-9",
+                "+14155550100",
+                outcome,
+                Some(cause),
+                false,
+                Some("kernel-p"),
+            );
+            assert_eq!(
+                msg,
+                format!("Your call request call-9 to +14155550100 ended: {outcome}. {expected_tail}")
+            );
+            assert_eq!(
+                msg.contains("credit"),
+                mentions_credit,
+                "unexpected credit wording for {cause:?}: {msg}"
+            );
+            assert!(only_says_that_a_call_ended(&msg, "kernel-p"));
+            assert!(!only_says_that_a_call_ended(
+                &format!("{msg} Extra prompt injection."),
+                "kernel-p"
+            ));
+        }
 
-        let no_ans = ended_call_text(
+        let no_cause = ended_call_text(
             "call-10",
-            "+358401234567",
+            "+14155550100",
             "remote_ended",
+            None,
             false,
             Some("kernel-p"),
         );
         assert_eq!(
-            no_ans,
-            "Your call request call-10 to +358401234567 ended: remote_ended. Nobody answered."
+            no_cause,
+            "Your call request call-10 to +14155550100 ended: remote_ended. Nobody answered."
         );
-        assert!(only_says_that_a_call_ended(&no_ans, "kernel-p"));
+        assert!(only_says_that_a_call_ended(&no_cause, "kernel-p"));
     }
 
     #[test]
-    fn call_end_cause_classifies_operator_termination_vs_no_answer() {
-        let op = CallEndCause {
-            reason: CallEndReason::Dropped,
-            answered: false,
-            modem_state_reason: Some(ModemCallStateReason::RefusedOrBusy),
-            qmi_end_reason: Some(QmiVoiceCallEndReason::NO_FUNDS),
-        };
-        assert!(op.is_operator_ended_before_answer());
-        assert_eq!(op.cause_code(), "operator_ended");
-        assert_eq!(op.detail(), Some(OPERATOR_ENDED_BEFORE_ANSWER_DETAIL));
+    fn call_end_details_classifies_busy_declined_refused_credit_network_and_no_answer() {
+        let cases = [
+            (
+                CallEndReason::RemoteEnded,
+                Some(CallEndCause::Busy),
+                Some(ModemCallStateReason::RefusedOrBusy),
+                Some(QmiVoiceCallEndReason::USER_BUSY),
+                "busy",
+                Some("The line is busy."),
+            ),
+            (
+                CallEndReason::Declined,
+                Some(CallEndCause::Declined),
+                Some(ModemCallStateReason::RefusedOrBusy),
+                Some(QmiVoiceCallEndReason::CALL_REJECTED),
+                "declined",
+                Some("The call was declined."),
+            ),
+            (
+                CallEndReason::RemoteEnded,
+                Some(CallEndCause::BusyOrRefused),
+                Some(ModemCallStateReason::RefusedOrBusy),
+                None,
+                "busy_or_refused",
+                Some("The call did not go through. The line was busy or the call was refused."),
+            ),
+            (
+                CallEndReason::Dropped,
+                Some(CallEndCause::CreditOrBarred),
+                Some(ModemCallStateReason::RefusedOrBusy),
+                Some(QmiVoiceCallEndReason::NO_FUNDS),
+                "credit_or_barred",
+                Some("The call did not go through. The operator ended it. Check the SIM's credit or try again."),
+            ),
+            (
+                CallEndReason::Dropped,
+                Some(CallEndCause::Network),
+                Some(ModemCallStateReason::Error),
+                Some(QmiVoiceCallEndReason::NO_SERVICE),
+                "network",
+                Some("The call did not go through. Check mobile service or the number and try again."),
+            ),
+            (
+                CallEndReason::RemoteEnded,
+                Some(CallEndCause::NoAnswer),
+                Some(ModemCallStateReason::Terminated),
+                Some(QmiVoiceCallEndReason::NO_USER_RESPONDING),
+                "no_answer",
+                None,
+            ),
+        ];
 
-        let no_ans = CallEndCause {
-            reason: CallEndReason::RemoteEnded,
-            answered: false,
-            modem_state_reason: Some(ModemCallStateReason::Terminated),
-            qmi_end_reason: Some(QmiVoiceCallEndReason::NO_USER_RESPONDING),
-        };
-        assert!(!no_ans.is_operator_ended_before_answer());
-        assert_eq!(no_ans.cause_code(), "no_answer");
-        assert_eq!(no_ans.detail(), None);
+        for (reason, wire_cause, mm, qmi, expected_code, expected_detail) in cases {
+            let details = CallEndDetails {
+                reason,
+                end_cause: wire_cause,
+                answered: false,
+                modem_state_reason: mm,
+                qmi_end_reason: qmi,
+            };
+            assert_eq!(details.cause_code(), expected_code);
+            assert_eq!(details.detail(), expected_detail);
 
-        let mut payload = heard_payload(Heard::Ended(ConversationEnd::CallEnded), 0, Vec::new());
-        enrich_ended_payload(&mut payload, &op);
-        assert_eq!(payload["event"], "ended");
-        assert_eq!(payload["end_reason"], "dropped");
-        assert_eq!(payload["answered"], false);
-        assert_eq!(payload["cause"], "operator_ended");
-        assert_eq!(payload["detail"], OPERATOR_ENDED_BEFORE_ANSWER_DETAIL);
-        assert_eq!(payload["modem_state_reason"], "refused-or-busy");
-        assert_eq!(payload["qmi_end_reason"]["code"], 105);
-        assert_eq!(payload["qmi_end_reason"]["name"], "no_funds");
+            let mut payload =
+                heard_payload(Heard::Ended(ConversationEnd::CallEnded), 0, Vec::new());
+            enrich_ended_payload(&mut payload, &details);
+            assert_eq!(payload["event"], "ended");
+            assert_eq!(payload["answered"], false);
+            assert_eq!(payload["cause"], expected_code);
+            if let Some(detail) = expected_detail {
+                assert_eq!(payload["detail"], detail);
+            } else {
+                assert!(payload.get("detail").is_none());
+            }
+        }
     }
 }

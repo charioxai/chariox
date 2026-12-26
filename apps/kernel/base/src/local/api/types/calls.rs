@@ -359,6 +359,65 @@ pub enum CallEndReason {
     VoiceStopped,
 }
 
+/// Closed list of why an outgoing call ended before anyone answered (Local 1114, row 2542).
+/// Carries no number, name, or free text; the sentence for each cause lives in `CallEndCause::detail`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallEndCause {
+    /// The called person's line is busy (`USER_BUSY`, SIP 486).
+    Busy,
+    /// The called person declined or rejected the call (`REJECTED_BY_USER`, `CALL_REJECTED`, `INCOMING_REJECTED`, SIP 603).
+    Declined,
+    /// The modem reported refused or busy without a QMI cause distinguishing the two.
+    BusyOrRefused,
+    /// The call rang out with no answer (`NO_USER_RESPONDING`, `USER_ALERTING_NO_ANSWER`).
+    NoAnswer,
+    /// The operator rejected the call for credit, barring, or network policy (`NO_FUNDS`, barring, network rejection).
+    CreditOrBarred,
+    /// A network or mobile service failure unrelated to SIM credit.
+    Network,
+}
+
+impl CallEndCause {
+    pub const ALL: [Self; 6] = [
+        Self::Busy,
+        Self::Declined,
+        Self::BusyOrRefused,
+        Self::NoAnswer,
+        Self::CreditOrBarred,
+        Self::Network,
+    ];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Busy => "busy",
+            Self::Declined => "declined",
+            Self::BusyOrRefused => "busy_or_refused",
+            Self::NoAnswer => "no_answer",
+            Self::CreditOrBarred => "credit_or_barred",
+            Self::Network => "network",
+        }
+    }
+
+    /// Plain sentence for each cause, shared by call notifications and Phone UI.
+    pub const fn detail(self) -> &'static str {
+        match self {
+            Self::Busy => "The line is busy.",
+            Self::Declined => "The call was declined.",
+            Self::BusyOrRefused => {
+                "The call did not go through. The line was busy or the call was refused."
+            }
+            Self::NoAnswer => "Nobody answered.",
+            Self::CreditOrBarred => {
+                "The call did not go through. The operator ended it. Check the SIM's credit or try again."
+            }
+            Self::Network => {
+                "The call did not go through. Check mobile service or the number and try again."
+            }
+        }
+    }
+}
+
 /// Who is on the call for the person's side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -518,6 +577,9 @@ pub struct CallSnapshot {
     /// The call has a text and it is not in this answer: why (row 1802).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_locked: Option<CallTextLock>,
+    /// Why an outgoing call ended before anyone answered (Local 1114, row 2542).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_cause: Option<CallEndCause>,
 }
 
 /// Why the text of an ended call, or a text message that was read, cannot be read now.

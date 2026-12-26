@@ -70,6 +70,33 @@ fn call_hand_to_agent_1042_round_trip() {
 }
 
 #[test]
+fn call_end_cause_1114_round_trip_and_rejects_unknown_value() {
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1114);
+    };
+    for (wire, cause) in [
+        ("busy", crate::local::CallEndCause::Busy),
+        ("declined", crate::local::CallEndCause::Declined),
+        ("busy_or_refused", crate::local::CallEndCause::BusyOrRefused),
+        ("no_answer", crate::local::CallEndCause::NoAnswer),
+        (
+            "credit_or_barred",
+            crate::local::CallEndCause::CreditOrBarred,
+        ),
+        ("network", crate::local::CallEndCause::Network),
+    ] {
+        let value = serde_json::json!(wire);
+        let parsed: crate::local::CallEndCause = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(parsed, cause);
+        assert_eq!(serde_json::to_value(parsed).unwrap(), value);
+    }
+    assert!(
+        serde_json::from_value::<crate::local::CallEndCause>(serde_json::json!("free_text"))
+            .is_err()
+    );
+}
+
+#[test]
 fn calls_wire_types_1042_contract_hash() {
     assert_eq!(
         LOCAL_DAEMON_PROTOCOL_VERSION,
@@ -83,7 +110,7 @@ fn calls_wire_types_1042_contract_hash() {
                 "../../../../../base/src/local/api/types/calls.rs"
             ))
         ),
-        "218561dcaae0b9f52ebcf347f12517853351abe5fcd4c2828b30a56958f59593"
+        "dbb7791ac327e2381a5de45d30ed0b2adb50f89a6252e35a598007cdf2166a57"
     );
 }
 

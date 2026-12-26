@@ -44,6 +44,8 @@ impl QmiVoiceCallEndReason {
     pub const NO_SERVICE: Self = Self(21);
     pub const RELEASE_NORMAL: Self = Self(25);
     pub const CLIENT_END: Self = Self(29);
+    pub const REJECTED_BY_BS: Self = Self(40);
+    pub const ACCESS_FAILURE_REJECT_ORDER: Self = Self(52);
     pub const INCOMING_REJECTED: Self = Self(102);
     pub const SETUP_REJECTED: Self = Self(103);
     pub const NETWORK_END: Self = Self(104);
@@ -62,7 +64,15 @@ impl QmiVoiceCallEndReason {
     pub const CALL_REJECTED: Self = Self(149);
     pub const DESTINATION_OUT_OF_ORDER: Self = Self(152);
     pub const FACILITY_REJECTED: Self = Self(154);
+    pub const NORMAL_UNSPECIFIED: Self = Self(156);
     pub const TEMPORARY_FAILURE: Self = Self(159);
+    pub const REQUESTED_FACILITY_NOT_SUBSCRIBED: Self = Self(165);
+    pub const INCOMING_CALLS_BARRED_WITHIN_CUG: Self = Self(166);
+    pub const ACM_LIMIT_EXCEEDED: Self = Self(170);
+    pub const OUTGOING_CALLS_BARRED_WITHIN_CUG: Self = Self(189);
+    pub const SERVICE_NOT_SUBSCRIBED: Self = Self(211);
+    pub const SIP_403_FORBIDDEN: Self = Self(309);
+    pub const SSAC_REJECT: Self = Self(313);
 
     pub fn code(self) -> u16 {
         self.0
@@ -74,6 +84,8 @@ impl QmiVoiceCallEndReason {
             21 => "no_service",
             25 => "release_normal",
             29 => "client_end",
+            40 => "rejected_by_bs",
+            52 => "access_failure_reject_order",
             102 => "incoming_rejected",
             103 => "setup_rejected",
             104 => "network_end",
@@ -92,7 +104,15 @@ impl QmiVoiceCallEndReason {
             149 => "call_rejected",
             152 => "destination_out_of_order",
             154 => "facility_rejected",
+            156 => "normal_unspecified",
             159 => "temporary_failure",
+            165 => "requested_facility_not_subscribed",
+            166 => "incoming_calls_barred_within_cug",
+            170 => "acm_limit_exceeded",
+            189 => "outgoing_calls_barred_within_cug",
+            211 => "service_not_subscribed",
+            309 => "sip_403_forbidden",
+            313 => "ssac_reject",
             _ => "unknown",
         }
     }
@@ -105,13 +125,44 @@ impl QmiVoiceCallEndReason {
         )
     }
 
-    /// True when the operator/network or baseband terminated/rejected the call rather than normal clearing or ring-out.
-    pub fn is_operator_or_network_failure(self) -> bool {
-        !self.is_no_answer()
-            && !matches!(
-                self,
-                Self::RELEASE_NORMAL | Self::CLIENT_END | Self::NORMAL_CALL_CLEARING
-            )
+    /// Classifies a QMI call end reason on an outgoing pre-answer termination into the closed
+    /// `CallEndCause` enum (Local 1114, row 2542). Returns `None` for normal local clearing.
+    pub fn outgoing_pre_answer_cause(self) -> Option<crate::local::CallEndCause> {
+        use crate::local::CallEndCause;
+        match self {
+            Self::RELEASE_NORMAL
+            | Self::CLIENT_END
+            | Self::NORMAL_CALL_CLEARING
+            | Self::NORMAL_UNSPECIFIED => None,
+            // 3GPP Cause 17 (`USER_BUSY`); Qualcomm IMS also maps SIP 486/600 busy responses here.
+            Self::USER_BUSY => Some(CallEndCause::Busy),
+            // 3GPP Cause 21 (`CALL_REJECTED`) / user reject; Qualcomm IMS also maps SIP 603 Decline here.
+            Self::INCOMING_REJECTED | Self::REJECTED_BY_USER | Self::CALL_REJECTED => {
+                Some(CallEndCause::Declined)
+            }
+            Self::NO_USER_RESPONDING | Self::USER_ALERTING_NO_ANSWER => {
+                Some(CallEndCause::NoAnswer)
+            }
+            // Reasons that genuinely indicate no credit, barring, or operator/network rejection.
+            Self::NO_FUNDS
+            | Self::CALL_BARRED
+            | Self::OPERATOR_DETERMINED_BARRING
+            | Self::REJECTED_BY_NETWORK
+            | Self::SETUP_REJECTED
+            | Self::NETWORK_END
+            | Self::FACILITY_REJECTED
+            | Self::REQUESTED_FACILITY_NOT_SUBSCRIBED
+            | Self::INCOMING_CALLS_BARRED_WITHIN_CUG
+            | Self::ACM_LIMIT_EXCEEDED
+            | Self::OUTGOING_CALLS_BARRED_WITHIN_CUG
+            | Self::SERVICE_NOT_SUBSCRIBED
+            | Self::SIP_403_FORBIDDEN
+            | Self::REJECTED_BY_BS
+            | Self::ACCESS_FAILURE_REJECT_ORDER
+            | Self::SSAC_REJECT => Some(CallEndCause::CreditOrBarred),
+            // Any other network/service failure: never claim SIM credit.
+            _ => Some(CallEndCause::Network),
+        }
     }
 }
 

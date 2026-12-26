@@ -1368,7 +1368,7 @@ impl CallService {
     pub fn stop_agent_voice_with_cause(
         &self,
         call_id: &str,
-        cause: super::agent_call::CallEndCause,
+        cause: super::agent_call::CallEndDetails,
     ) {
         if let Some(conversation) = self.conversation(call_id) {
             conversation.end_with_cause(ConversationEnd::CallEnded, cause);
