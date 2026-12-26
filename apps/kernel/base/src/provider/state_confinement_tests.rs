@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Real processes started through the kernel's own launch paths, against a
 //! kernel home of dummy secrets.
 use std::collections::BTreeMap;
@@ -44,7 +46,7 @@ impl DummyKernelHome {
     pub fn new() -> Self {
         let env = crate::env_lock::lock();
         let root = TestTempDir::new("state-confinement");
-        let home = root.path().join("home");
+        let home = root.path().join(".chariox");
         for file in SECRET_FILES {
             write(&home.join(file), SECRET);
         }
