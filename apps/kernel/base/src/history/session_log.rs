@@ -30,10 +30,27 @@ pub enum SessionHistoryEntryKind {
     Notice,
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeNoticeKind {
+    /// Shown to the person in the agent pane as a calm status line.
+    #[default]
+    Status,
+    /// Shown to the person in the agent pane as an error/alert.
+    Error,
+    /// Shown to the person in the agent pane as an assistant-level workflow note.
+    WorkflowNote,
+    /// Internal kernel, attachment, or task-transition telemetry; kept in history and logs
+    /// rather than drawn in the agent conversation pane.
+    Internal,
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionHistoryNoticeReason {
     AgentDeadlineReached,
+    SteerUnconfirmed,
+    PromptUnconfirmed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -48,6 +65,8 @@ pub struct SessionHistoryEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_author: Option<String>,
     pub kind: SessionHistoryEntryKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_kind: Option<RuntimeNoticeKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_reason: Option<SessionHistoryNoticeReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -482,6 +501,7 @@ impl SessionHistoryEntry {
             prompt_origin: Some(PromptOrigin::Chariox),
             prompt_author: None,
             kind: SessionHistoryEntryKind::UserPrompt,
+            notice_kind: None,
             notice_reason: None,
             merge_key: None,
             source: None,
@@ -526,6 +546,7 @@ impl SessionHistoryEntry {
                 TerminalOutputKind::ContextCompacted => SessionHistoryEntryKind::ContextCompacted,
                 TerminalOutputKind::PromptEcho => SessionHistoryEntryKind::UserPrompt,
             },
+            notice_kind: None,
             notice_reason: None,
             merge_key,
             source: None,
@@ -554,6 +575,7 @@ impl SessionHistoryEntry {
             prompt_origin: None,
             prompt_author: None,
             kind: SessionHistoryEntryKind::Notice,
+            notice_kind: Some(RuntimeNoticeKind::Status),
             notice_reason: None,
             merge_key: None,
             source: None,
@@ -566,6 +588,16 @@ impl SessionHistoryEntry {
             text: text.into(),
             timestamp_ms: super::unix_epoch_ms(),
         }
+    }
+
+    pub fn with_notice_kind(mut self, notice_kind: RuntimeNoticeKind) -> Self {
+        self.notice_kind = Some(notice_kind);
+        self
+    }
+
+    pub fn with_notice_reason(mut self, notice_reason: SessionHistoryNoticeReason) -> Self {
+        self.notice_reason = Some(notice_reason);
+        self
     }
 
     #[allow(
@@ -632,6 +664,7 @@ impl SessionHistoryEntry {
             prompt_origin: Some(PromptOrigin::External),
             prompt_author: None,
             kind,
+            notice_kind: None,
             notice_reason: None,
             merge_key,
             source: Some(SessionHistoryEntrySource::ExternalProviderObserved),

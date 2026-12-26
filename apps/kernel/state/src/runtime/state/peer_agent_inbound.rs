@@ -416,7 +416,7 @@ impl KernelRuntimeState {
             unreachable!()
         };
         if !duplicate {
-            self.owned.record_notice_for_agent(
+            self.owned.record_internal_notice_for_agent(
                 room,
                 None,
                 Some(target.id()),

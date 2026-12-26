@@ -141,6 +141,38 @@ impl DaemonApp {
         )
     }
 
+    pub fn record_internal_notice(
+        &mut self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        message: impl Into<String>,
+    ) -> RuntimeNoticeRecord {
+        ProviderOutputFanout::new(self).record_notice_with_kind(
+            session_id,
+            provider_run_id,
+            recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Internal,
+            message,
+        )
+    }
+
+    pub fn record_error_notice(
+        &mut self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        message: impl Into<String>,
+    ) -> RuntimeNoticeRecord {
+        ProviderOutputFanout::new(self).record_notice_with_kind(
+            session_id,
+            provider_run_id,
+            recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Error,
+            message,
+        )
+    }
+
     pub fn record_notice_for_agent(
         &mut self,
         session_id: &str,
@@ -154,6 +186,42 @@ impl DaemonApp {
             provider_run_id,
             agent_id,
             recipient_attachment_ids,
+            message,
+        )
+    }
+
+    pub fn record_internal_notice_for_agent(
+        &mut self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        agent_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        message: impl Into<String>,
+    ) -> RuntimeNoticeRecord {
+        ProviderOutputFanout::new(self).record_notice_for_agent_with_kind(
+            session_id,
+            provider_run_id,
+            agent_id,
+            recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Internal,
+            message,
+        )
+    }
+
+    pub fn record_error_notice_for_agent(
+        &mut self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        agent_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        message: impl Into<String>,
+    ) -> RuntimeNoticeRecord {
+        ProviderOutputFanout::new(self).record_notice_for_agent_with_kind(
+            session_id,
+            provider_run_id,
+            agent_id,
+            recipient_attachment_ids,
+            crate::history::RuntimeNoticeKind::Error,
             message,
         )
     }

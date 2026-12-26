@@ -324,7 +324,7 @@ impl KernelRuntimeState {
         let recipients = owned
             .attachment_store
             .list_session_attachment_ids(session_id);
-        owned.record_notice(
+        owned.record_error_notice(
             session_id,
             Some(provider_run_id),
             recipients,

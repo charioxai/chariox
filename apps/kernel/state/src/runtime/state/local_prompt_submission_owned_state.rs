@@ -385,7 +385,7 @@ impl KernelRuntimeOwnedState {
             crate::session::PromptSubmissionOutcome::Queued { prompt }
                 if !crate::session::is_internal_prompt_echo_id(prompt.id()) =>
             {
-                self.record_notice_for_agent(
+                self.record_internal_notice_for_agent(
                     &session_id,
                     provider_run_id.as_deref(),
                     Some(&target_agent_id),

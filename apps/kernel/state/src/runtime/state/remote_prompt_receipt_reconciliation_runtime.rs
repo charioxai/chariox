@@ -535,8 +535,7 @@ impl KernelRuntimeState {
     }
 
     /// Shows `sentence` in the prompt's turn, once however often it is reported. The provider error
-    /// reported beside it stays folded away while the turn is open. The page knows the sentence by its
-    /// first words (`terminal-runtime-notice.ts`).
+    /// reported beside it stays folded away while the turn is open.
     pub fn show_unconfirmed_remote_prompt(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
@@ -558,7 +557,8 @@ impl KernelRuntimeState {
                 None,
                 Some(&dispatch.agent_id),
                 sentence,
-            ),
+            )
+            .with_notice_reason(crate::history::SessionHistoryNoticeReason::PromptUnconfirmed),
             self.owned
                 .attachment_store
                 .list_session_attachment_ids(&dispatch.session_id),

@@ -409,7 +409,7 @@ impl KernelRuntimeOwnedState {
                     workflow_run_id,
                     workflow_node_run_id,
                 );
-                self.record_notice(
+                self.record_error_notice(
                     session_id,
                     provider_run_id,
                     self.attachment_store
@@ -604,7 +604,7 @@ impl KernelRuntimeOwnedState {
                 |_| update.workflow_run.status_notice_suffix(),
                 |run| run.status_notice_suffix(),
             );
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             None,
             self.attachment_store

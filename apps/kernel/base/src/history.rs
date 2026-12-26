@@ -42,7 +42,7 @@ pub use operational_session::{
 pub use session_log::{
     external_provider_observed_merge_key, external_provider_observed_merge_key_prefix,
     external_provider_observed_state_merge_key, parse_external_provider_observed_id,
-    ExternalProviderObservedId, SessionHistoryEntry, SessionHistoryEntryKind,
+    ExternalProviderObservedId, RuntimeNoticeKind, SessionHistoryEntry, SessionHistoryEntryKind,
     SessionHistoryEntrySource, SessionHistoryExternalObservation, SessionHistoryNoticeReason,
     SessionHistoryPromptAttachment, SessionHistoryStore,
     EXTERNAL_PROVIDER_ACTIVE_PROMPT_SETTLED_REASON, EXTERNAL_PROVIDER_ACTIVE_PROMPT_STARTED_REASON,
@@ -309,6 +309,12 @@ impl HistoryEvent {
                 serde_json::to_value(prompt_origin).unwrap_or(serde_json::Value::Null),
             );
         }
+        if let Some(notice_kind) = entry.notice_kind {
+            metadata.insert(
+                "notice_kind".to_string(),
+                serde_json::to_value(notice_kind).unwrap_or(serde_json::Value::Null),
+            );
+        }
         if let Some(reason) = entry.notice_reason {
             metadata.insert(
                 "notice_reason".to_string(),
@@ -509,6 +515,13 @@ impl HistoryEvent {
                 .cloned()
                 .and_then(|value| serde_json::from_value(value).ok()),
             kind,
+            notice_kind: self
+                .metadata
+                .get("notice_kind")
+                .and_then(|kind| RuntimeNoticeKind::deserialize(kind).ok())
+                .or_else(|| {
+                    (kind == SessionHistoryEntryKind::Notice).then_some(RuntimeNoticeKind::Status)
+                }),
             notice_reason: self
                 .metadata
                 .get("notice_reason")

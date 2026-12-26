@@ -20,10 +20,10 @@ test("terminalTurnActivitySummary ignores non-object JSON payloads and guards in
   assert.match(summary, /Edited 1 file/)
 })
 
-test("terminalRuntimeNoticeEffect requires finite 4xx-5xx JSON status and hashes astral code points distinctly", () => {
-  assert.equal(terminalRuntimeNoticeEffect('{"status":1e999}'), "info")
-  assert.equal(terminalRuntimeNoticeEffect('{"status":999}'), "info")
-  assert.equal(terminalRuntimeNoticeEffect('{"status":503}'), "failure")
+test("terminalRuntimeNoticeEffect follows kernel notice_kind and hashes astral code points distinctly", () => {
+  assert.equal(terminalRuntimeNoticeEffect("status"), "info")
+  assert.equal(terminalRuntimeNoticeEffect("internal"), "info")
+  assert.equal(terminalRuntimeNoticeEffect("error"), "failure")
   assert.notEqual(terminalRuntimeNoticeMessageHash("🚀"), terminalRuntimeNoticeMessageHash("🔥"))
 })
 

@@ -6,6 +6,7 @@ export type TerminalOutputRole = "user" | ProviderTranscriptRole
 export type TerminalOutputEntry = {
   readonly key: string
   readonly role: TerminalOutputRole
+  readonly noticeKind?: "status" | "error" | "workflow_note" | "internal"
   readonly agentId: string | null
   turnId?: string
   turnTracking?: "none"

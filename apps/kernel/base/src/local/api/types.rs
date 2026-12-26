@@ -1014,4 +1014,4 @@ pub use workspace::*;
 ///   brings what several accounts of one person made on this kernel together, after an approval by each of them.
 ///
 /// Local 1100 (row 2214, relay peer unchanged): CallPolicy drops outbound_requires_confirmation and outbound_allowed_numbers.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1100;
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1106;

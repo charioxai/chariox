@@ -22,7 +22,7 @@ fn panes_history_508_range_steering_and_initial_content_snapshot() {
         ),
         (
             include_str!("../../../../../base/src/terminal/stream/records.rs"),
-            "3bafac3a254a66e112f6c6373d370fdce14f238621d5b55d321a4c698ac0b4b3",
+            "04c7442bc487ecc1918850556915e6e45ffcbb439c7d8989d4bb291bd8be8ece",
         ),
     ] {
         assert_eq!(

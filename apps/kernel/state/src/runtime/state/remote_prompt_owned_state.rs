@@ -439,7 +439,7 @@ impl KernelRuntimeOwnedState {
                 })
             }
             crate::session::PromptSubmissionOutcome::Queued { prompt } => {
-                self.record_notice_for_agent(
+                self.record_internal_notice_for_agent(
                     &session_id,
                     None,
                     Some(&target_agent_id),
@@ -831,7 +831,7 @@ impl KernelRuntimeOwnedState {
             .remote_execution()
             .map(|remote| remote.worker_kernel_id.clone())
             .unwrap_or_else(|| "remote".to_string());
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             None,
             self.other_attachment_ids(session_id, attachment_id),

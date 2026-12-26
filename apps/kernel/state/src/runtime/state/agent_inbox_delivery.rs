@@ -1651,18 +1651,27 @@ impl KernelRuntimeState {
             }
             return Ok(());
         }
-        self.owned.record_notice_for_agent(
+        let (notice_kind, notice_text) = if state == "failed" {
+            (
+                crate::history::RuntimeNoticeKind::Error,
+                ledger::opencode_steer_conflict_notice(event.sequence),
+            )
+        } else {
+            let kind = match event.state.as_str() {
+                "accepted" | "pending" => crate::history::RuntimeNoticeKind::Internal,
+                _ => crate::history::RuntimeNoticeKind::Status,
+            };
+            (kind, ledger::receipt_notice(&event))
+        };
+        self.owned.record_notice_for_agent_with_kind(
             room,
             None,
             Some(agent),
             self.owned
                 .attachment_store
                 .list_session_attachment_ids(room),
-            if state == "failed" {
-                ledger::opencode_steer_conflict_notice(event.sequence)
-            } else {
-                ledger::receipt_notice(&event)
-            },
+            notice_text,
+            notice_kind,
         );
         Ok(())
     }
