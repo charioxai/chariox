@@ -570,9 +570,10 @@ export async function openNativeAppView(
     }
     openedViewId = opened.view_id
     const renew = () => link.send<Leased>({ CallUserAppView: { view_id: opened.view_id, method: "chariox.lease", input: {} } })
+    const leasedAt = Date.now()
     const leaseMs = grantedLeaseMs(await renew())
     if (leaseMs === null) throw new Error("The machine did not grant the view a lease")
-    return { viewId: opened.view_id, generation: opened.generation, leaseMs, renew }
+    return { viewId: opened.view_id, generation: opened.generation, leaseMs, leasedAt, renew }
   })()
 
   let tierMissing = false
@@ -619,11 +620,33 @@ export async function openNativeAppView(
     throw error
   }
 
-  const { viewId, generation, leaseMs, renew } = openResult.value
+  const { viewId, generation, leaseMs, leasedAt, renew } = openResult.value
   const delivery = deliveryResult.value
   if (delivery.descriptor.generation !== generation) {
     await closeOpenedView()
     throw new Error("The App was updated while its view opened")
+  }
+  const held = async () => {
+    const views = (await link.send<Listed>({ ListUserAppViews: {} })).UserAppViewsListed?.views
+    if (!Array.isArray(views)) throw new Error("The machine did not list the App views")
+    return views.some(view => view.view_id === viewId)
+  }
+  let lastRenewedAt = leasedAt
+  if (Date.now() - lastRenewedAt >= leaseMs / 2) {
+    try {
+      const stillHeld = await held()
+      if (!stillHeld) {
+        openedViewId = null
+        throw new Error("The App view lease expired while loading")
+      }
+      const refreshStartedAt = Date.now()
+      const refreshedMs = grantedLeaseMs(await renew())
+      if (refreshedMs === null) throw new Error("The machine did not grant the view a lease")
+      lastRenewedAt = refreshStartedAt
+    } catch (error) {
+      await closeOpenedView()
+      throw error
+    }
   }
   let ended = false, stopRenewing = () => {}
   const close = async () => {
@@ -631,12 +654,7 @@ export async function openNativeAppView(
     // A view the kernel already ended has nothing left to close.
     if (!ended) await link.send({ CloseUserAppView: { view_id: viewId } })
   }
-  const held = async () => {
-    const views = (await link.send<Listed>({ ListUserAppViews: {} })).UserAppViewsListed?.views
-    if (!Array.isArray(views)) throw new Error("The machine did not list the App views")
-    return views.some(view => view.view_id === viewId)
-  }
-  let lastRenewedAt = Date.now(), renewInFlight = false, beatAgain = false
+  let renewInFlight = false, beatAgain = false
   let markEnded = () => {}
   const endedSignal = new Promise<void>(resolve => { markEnded = resolve })
   // A closed or crashed tab never closes its view; the kernel ends it once nothing renews it, so renew well inside the lease.
@@ -681,6 +699,7 @@ export async function openNativeAppView(
     }
   }
   const timer = setInterval(() => { void beat() }, leaseMs / 4)
+  if (stale()) void beat()
   // Coming back (the tab shown again, the link ready, the transport resumed) checks the view at once, not at the next beat.
   const wake = () => { if (!ended && stale()) void beat() }
   const doc = typeof document !== "undefined" ? document : undefined

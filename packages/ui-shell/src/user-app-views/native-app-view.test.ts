@@ -123,6 +123,7 @@ test("Row 1600: openNativeAppView pipelines OpenUserAppView with bundle delivery
   let releaseOpenView: () => void = () => {}
   let sawClientDeliveryOpenWhileOpenPending = false
   let releaseDeliveryClose: () => void = () => {}
+  let sawDeliveryClose = false
   let openPending = false
 
   kernel.link.send = async <T,>(request: Request): Promise<T> => {
@@ -135,6 +136,7 @@ test("Row 1600: openNativeAppView pipelines OpenUserAppView with bundle delivery
       if (openPending) sawClientDeliveryOpenWhileOpenPending = true
     }
     if (request.ClientAppView?.Close) {
+      sawDeliveryClose = true
       await new Promise<void>(resolve => { releaseDeliveryClose = resolve })
     }
     return baseSend<T>(request)
@@ -147,7 +149,59 @@ test("Row 1600: openNativeAppView pipelines OpenUserAppView with bundle delivery
   const view = await opening
   t.after(() => { releaseDeliveryClose(); return view.close().catch(() => undefined) })
   assert.ok(view.viewId.startsWith("user-app-"), "openNativeAppView must resolve without waiting for ClientAppView.Close")
+  await settle()
+  assert.equal(sawDeliveryClose, true, "ClientAppView.Close must still be dispatched in the background")
   releaseDeliveryClose()
+})
+
+test("Row 1600: slow cold delivery past half the lease verifies and refreshes the view before returning, and fails cleanly if reaped", async t => {
+  t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 2_000_000 })
+  const makePausedKernel = async () => {
+    const kernel = await fakeKernel()
+    const baseSend = kernel.link.send.bind(kernel.link)
+    let markCheckReached: () => void = () => {}
+    const checkReached = new Promise<void>(resolve => { markCheckReached = resolve })
+    let releaseCheck: () => void = () => {}
+    kernel.link.send = async <T,>(request: Request): Promise<T> => {
+      if (request.ClientAppView?.Check) {
+        markCheckReached()
+        await new Promise<void>(resolve => { releaseCheck = resolve })
+      }
+      return baseSend<T>(request)
+    }
+    return { kernel, checkReached, releaseCheck: () => releaseCheck() }
+  }
+
+  // 1) 45s cold delivery (>= leaseMs / 2) with view still held: checks ListUserAppViews and renews lease before returning.
+  const slowHeld = await makePausedKernel()
+  const opening = openNativeAppView(slowHeld.kernel.link, "k-slow-held" as KernelId, "installed")
+  await slowHeld.checkReached
+  t.mock.timers.tick(45_000)
+  slowHeld.releaseCheck()
+  const view = await opening
+  t.after(() => view.close().catch(() => undefined))
+  assert.deepEqual(slowHeld.kernel.calls, ["lease", "list", "lease"], "slow delivery past leaseMs/2 checks ListUserAppViews and refreshes lease before returning")
+
+  // 2) 20s cold delivery (>= leaseMs / 4, < leaseMs / 2): returns without blocking and fires an immediate background beat.
+  const slowWarm = await makePausedKernel()
+  const openingWarm = openNativeAppView(slowWarm.kernel.link, "k-slow-warm" as KernelId, "installed")
+  await slowWarm.checkReached
+  t.mock.timers.tick(20_000)
+  slowWarm.releaseCheck()
+  const warmView = await openingWarm
+  t.after(() => warmView.close().catch(() => undefined))
+  await settle()
+  assert.deepEqual(slowWarm.kernel.calls, ["lease", "lease"], "slow delivery past leaseMs/4 triggers an immediate background lease beat")
+
+  // 3) 65s cold delivery where the kernel reaped the view before delivery finished: detects via ListUserAppViews without a refused lease.
+  const slowReaped = await makePausedKernel()
+  const openingReaped = openNativeAppView(slowReaped.kernel.link, "k-slow-reaped" as KernelId, "installed")
+  await slowReaped.checkReached
+  t.mock.timers.tick(65_000)
+  slowReaped.kernel.views.clear()
+  slowReaped.releaseCheck()
+  await assert.rejects(openingReaped, /lease expired while loading/)
+  assert.deepEqual(slowReaped.kernel.calls, ["lease", "list"], "reaped view is detected via ListUserAppViews without sending a refused chariox.lease")
 })
 
 test("Row 1600: openNativeAppView closes the opened kernel view when tier admission refuses", async () => {
