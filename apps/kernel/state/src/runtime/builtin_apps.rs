@@ -104,10 +104,17 @@ pub fn builtin_apps_dir() -> Option<PathBuf> {
     if !chariox_kernel_base::is_test_harness() {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                for candidate in [dir.join("builtin-apps"), dir.join("../share/chariox/apps")] {
-                    if candidate.is_dir() {
-                        return Some(candidate);
-                    }
+                let beside = dir.join("builtin-apps");
+                if beside.is_dir() {
+                    return Some(beside);
+                }
+            }
+            if let Some(layout) =
+                chariox_kernel_base::release_layout::InstalledReleaseLayout::detect(&exe)
+            {
+                let candidate = layout.builtin_apps_dir();
+                if candidate.is_dir() {
+                    return Some(candidate);
                 }
             }
         }
