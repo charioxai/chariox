@@ -3147,10 +3147,10 @@ fn viewfinder_child_process_runs_at_lowered_nice_priority() {
 }
 
 #[test]
-fn thermal_guard_state_machine_smooths_5s_average_ignores_single_spikes_and_instant_stops_at_80c() {
+fn thermal_guard_state_machine_steps_down_at_60c_and_80c_with_5c_hysteresis_and_never_stops() {
     use super::camera_thermal::{
         read_max_thermal_celsius, CameraThermalGuard, ThermalAction, THERMAL_AVG_WINDOW,
-        THERMAL_DOWNSHIFT_SUSTAIN, THERMAL_SAMPLE_INTERVAL,
+        THERMAL_SAMPLE_INTERVAL,
     };
     use std::time::Instant;
 
@@ -3167,416 +3167,98 @@ fn thermal_guard_state_machine_smooths_5s_average_ignores_single_spikes_and_inst
 
     let t0 = Instant::now();
 
-    // 1. Cold-start single-sample 72 C spike (e.g. Chromium page load on Camera open) must NOT trip.
-    let cold_guard = CameraThermalGuard::with_config(
+    // 1. Opening at 60 C / 70 C steps down to Downshift AT ONCE (no 20 s wait, never stops).
+    let warm_open = CameraThermalGuard::with_config(
         temp.path().to_path_buf(),
-        THERMAL_DOWNSHIFT_SUSTAIN,
         THERMAL_AVG_WINDOW,
         THERMAL_SAMPLE_INTERVAL,
     );
-    set_c(72.0);
-    assert_eq!(read_max_thermal_celsius(temp.path()), Some(72.0));
-    assert_eq!(cold_guard.evaluate_at(t0), ThermalAction::Normal);
-    // Throttled follow-up calls within sample_interval must not fabricate extra spike samples.
-    assert_eq!(
-        cold_guard.evaluate_at(t0 + Duration::from_millis(200)),
-        ThermalAction::Normal
-    );
-    // Phone settles back to 55 C across the 5 s window -> stays Normal.
-    set_c(55.0);
-    for s in 1..=6 {
-        assert_eq!(
-            cold_guard.evaluate_at(t0 + Duration::from_secs(s)),
-            ThermalAction::Normal
-        );
-    }
+    set_c(70.0);
+    assert_eq!(read_max_thermal_celsius(temp.path()), Some(70.0));
+    assert_eq!(warm_open.evaluate_at(t0), ThermalAction::Downshift);
 
-    // 2. Mid-stream single-sample 72 C spike on a 55 C phone must NOT trip or downshift.
-    set_c(72.0);
-    assert_eq!(
-        cold_guard.evaluate_at(t0 + Duration::from_secs(7)),
-        ThermalAction::Normal
-    );
-    set_c(55.0);
-    assert_eq!(
-        cold_guard.evaluate_at(t0 + Duration::from_secs(8)),
-        ThermalAction::Normal
-    );
-
-    // 3. Sustained >= 60 C (5 s rolling avg) for 20 s transitions to Downshift; dips below 60 C reset
-    // the sustain timer; hysteresis holds between 55 C and 60 C and clears once avg < 55 C.
-    let guard = CameraThermalGuard::with_config(
+    // 2. Opening at 80 C or 95 C steps down to Low AT ONCE (never stops).
+    let hot_open = CameraThermalGuard::with_config(
         temp.path().to_path_buf(),
-        THERMAL_DOWNSHIFT_SUSTAIN,
-        THERMAL_AVG_WINDOW,
-        Duration::ZERO,
-    );
-    set_c(54.0);
-    assert_eq!(guard.evaluate_at(t0), ThermalAction::Normal);
-
-    // Warm up to 62 C: once the 5 s rolling average crosses 60 C (at t+6 s), hold 14 s, then cool to
-    // 58.5 C so the 5 s rolling average drops below 60 C at t+24 s (18 s < 20 s) and resets warm_since.
-    set_c(62.0);
-    for s in 6..=20 {
-        assert_eq!(
-            guard.evaluate_at(t0 + Duration::from_secs(s)),
-            ThermalAction::Normal,
-            "must not downshift before 20 s sustained at t+{s}s"
-        );
-    }
-    set_c(58.5);
-    for s in 21..=26 {
-        assert_eq!(
-            guard.evaluate_at(t0 + Duration::from_secs(s)),
-            ThermalAction::Normal,
-            "rolling avg should drop below 60 C before 20 s at t+{s}s"
-        );
-    }
-
-    // Sustained 60.0 C across 5 s window (avg reaches 60.0 C at t+32 s) for a full 20 s -> Downshift at t+52 s.
-    set_c(60.0);
-    for s in 27..=51 {
-        assert_eq!(
-            guard.evaluate_at(t0 + Duration::from_secs(s)),
-            ThermalAction::Normal,
-            "expected Normal before 20 s sustain completes at t+{s}s"
-        );
-    }
-    assert_eq!(
-        guard.evaluate_at(t0 + Duration::from_secs(52)),
-        ThermalAction::Downshift
-    );
-
-    // Hysteresis keeps Downshift active while 5 s rolling avg is between 55 C and 60 C.
-    set_c(57.0);
-    for s in 53..=59 {
-        assert_eq!(
-            guard.evaluate_at(t0 + Duration::from_secs(s)),
-            ThermalAction::Downshift
-        );
-    }
-    // Once 5 s rolling avg cools below 55 C, Downshift clears back to Normal.
-    set_c(54.0);
-    for s in 60..=65 {
-        let _ = guard.evaluate_at(t0 + Duration::from_secs(s));
-    }
-    assert_eq!(
-        guard.evaluate_at(t0 + Duration::from_secs(66)),
-        ThermalAction::Normal
-    );
-
-    // 4. Sustained >= 70 C across the 5 s rolling window trips Stop (even with 1.3 s frame jitter).
-    let hot_guard = CameraThermalGuard::with_config(
-        temp.path().to_path_buf(),
-        THERMAL_DOWNSHIFT_SUSTAIN,
-        THERMAL_AVG_WINDOW,
-        THERMAL_SAMPLE_INTERVAL,
-    );
-    set_c(70.5);
-    assert_eq!(hot_guard.evaluate_at(t0), ThermalAction::Normal);
-    assert_eq!(
-        hot_guard.evaluate_at(t0 + Duration::from_millis(1300)),
-        ThermalAction::Normal
-    );
-    assert_eq!(
-        hot_guard.evaluate_at(t0 + Duration::from_millis(2600)),
-        ThermalAction::Normal
-    );
-    assert_eq!(
-        hot_guard.evaluate_at(t0 + Duration::from_millis(3900)),
-        ThermalAction::Normal
-    );
-    assert_eq!(
-        hot_guard.evaluate_at(t0 + Duration::from_millis(5200)),
-        ThermalAction::Stop
-    );
-    // Resetting after a stop preserves recent window samples so an immediate retry while still hot refuses.
-    hot_guard.reset();
-    assert_eq!(
-        hot_guard.evaluate_at(t0 + Duration::from_millis(6200)),
-        ThermalAction::Stop
-    );
-
-    // 5. Raw instantaneous >= 80 C stops immediately on sample 1 (cold start AND mid-stream).
-    let instant_cold = CameraThermalGuard::with_config(
-        temp.path().to_path_buf(),
-        THERMAL_DOWNSHIFT_SUSTAIN,
         THERMAL_AVG_WINDOW,
         THERMAL_SAMPLE_INTERVAL,
     );
     set_c(80.0);
-    assert_eq!(instant_cold.evaluate_at(t0), ThermalAction::Stop);
-
-    // Mid-stream 80 C on a cool 55 C phone also stops immediately without waiting 5 s.
+    assert_eq!(hot_open.evaluate_at(t0), ThermalAction::Low);
+    set_c(95.0);
     assert_eq!(
-        cold_guard.evaluate_at(t0 + Duration::from_secs(9)),
-        ThermalAction::Stop
+        hot_open.evaluate_at(t0 + Duration::from_secs(1)),
+        ThermalAction::Low
+    );
+
+    // 3. Step-by-step hysteresis on cooling: 82 -> 76 (stays Low) -> 74 (Downshift)
+    //    -> 56 (stays Downshift) -> 54 (Normal).
+    let guard = CameraThermalGuard::with_config(
+        temp.path().to_path_buf(),
+        THERMAL_AVG_WINDOW,
+        Duration::ZERO,
+    );
+    set_c(82.0);
+    assert_eq!(guard.evaluate_at(t0), ThermalAction::Low);
+
+    set_c(76.0);
+    assert_eq!(
+        guard.evaluate_at(t0 + Duration::from_secs(6)),
+        ThermalAction::Low,
+        "76 C stays Low until < 75 C"
+    );
+
+    set_c(74.0);
+    assert_eq!(
+        guard.evaluate_at(t0 + Duration::from_secs(12)),
+        ThermalAction::Downshift,
+        "74 C steps up to Downshift (< 75 C)"
+    );
+
+    set_c(56.0);
+    assert_eq!(
+        guard.evaluate_at(t0 + Duration::from_secs(18)),
+        ThermalAction::Downshift,
+        "56 C stays Downshift until < 55 C"
+    );
+
+    set_c(54.0);
+    assert_eq!(
+        guard.evaluate_at(t0 + Duration::from_secs(24)),
+        ThermalAction::Normal,
+        "54 C steps up to Normal (< 55 C)"
+    );
+
+    // 4. Mid-stream single-sample 72 C spike on a cool 50 C phone stays Normal (5 s average).
+    set_c(50.0);
+    for s in 30..=34 {
+        assert_eq!(
+            guard.evaluate_at(t0 + Duration::from_secs(s)),
+            ThermalAction::Normal
+        );
+    }
+    set_c(72.0);
+    assert_eq!(
+        guard.evaluate_at(t0 + Duration::from_secs(35)),
+        ThermalAction::Normal
+    );
+
+    // 5. Resetting on close evaluates live temperature immediately on reopen.
+    set_c(85.0);
+    guard.reset();
+    assert_eq!(
+        guard.evaluate_at(t0 + Duration::from_secs(36)),
+        ThermalAction::Low
     );
 
     // 6. Empty / absent sysfs tree returns Normal cleanly.
     let empty = TestTempDir::new("camera-thermal-empty");
     let empty_guard = CameraThermalGuard::with_config(
         empty.path().to_path_buf(),
-        THERMAL_DOWNSHIFT_SUSTAIN,
         THERMAL_AVG_WINDOW,
         Duration::ZERO,
     );
     assert_eq!(empty_guard.evaluate_at(t0), ThermalAction::Normal);
-}
-
-#[tokio::test]
-async fn thermal_guard_downshifts_live_viewfinder_to_640x360_10fps_and_stops_with_plain_message_at_70c(
-) {
-    use super::camera::CameraController;
-    use super::camera_linux::LinuxCameraBackend;
-    use super::camera_thermal::{
-        CameraThermalGuard, CAMERA_THERMAL_STOP_CODE, CAMERA_THERMAL_STOP_MESSAGE,
-    };
-    use super::panel::Panels;
-    use crate::error::DaemonError;
-    use std::os::unix::fs::PermissionsExt;
-    use std::sync::Arc;
-
-    let temp = TestTempDir::new("camera-thermal-live-guard");
-    let led = temp.path().join("led");
-    std::fs::write(&led, "0").unwrap();
-    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
-    let bin = std::path::PathBuf::from(&tools);
-    let inspect = bin.join("gst-inspect-1.0");
-    std::fs::write(&inspect, "#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let thermal_dir = temp.path().join("thermal");
-    let zone0 = thermal_dir.join("thermal_zone0");
-    std::fs::create_dir_all(&zone0).unwrap();
-    let set_temp_c = |c: f64| {
-        std::fs::write(zone0.join("temp"), format!("{}\n", (c * 1000.0) as i64)).unwrap();
-    };
-    set_temp_c(45.0);
-
-    let args_log = temp.path().join("gst-args.log");
-    let events_log = temp.path().join("gst-events.log");
-    let gst = bin.join("gst-launch-1.0");
-    std::fs::write(
-        &gst,
-        format!(
-            "#!/bin/sh\n\
-             PATH=\"$PATH:/usr/bin:/bin\"\n\
-             LOG='{}'\n\
-             ARGS='{}'\n\
-             echo \"$@\" > \"$ARGS\"\n\
-             trap 'echo closed >> \"$LOG\"; exit 0' INT TERM\n\
-             echo start >> \"$LOG\"\n\
-             i=0\n\
-             while :; do\n\
-               printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n\
-               i=$((i+1))\n\
-               sleep 0.01\n\
-             done\n",
-            events_log.display(),
-            args_log.display()
-        ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&gst, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let backend = Arc::new(
-        LinuxCameraBackend::new(
-            Some(temp.path().to_path_buf()),
-            Some(tools),
-            Duration::from_secs(10),
-        )
-        .with_flash_leds(Vec::new())
-        .with_viewfinder_idle(Duration::from_secs(10))
-        .with_thermal_guard(CameraThermalGuard::with_config(
-            thermal_dir.clone(),
-            Duration::from_millis(100),
-            Duration::from_millis(250),
-            Duration::ZERO,
-        )),
-    );
-    let controller = Arc::new(CameraController::with_backend(
-        backend,
-        temp.path().join("camera.json"),
-        temp.path().join("Pictures/Camera"),
-    ));
-    let panels = Panels::new();
-    let count_event = |what: &str| {
-        std::fs::read_to_string(&events_log)
-            .unwrap_or_default()
-            .lines()
-            .filter(|l| *l == what)
-            .count()
-    };
-
-    // Configure 720p @ 1.5x zoom (Miguel's live setting: 960x540 @ 15 fps normally).
-    controller
-        .run(
-            CameraCommand::SetSettings {
-                camera_id: None,
-                lens: Some(CameraFacing::Back),
-                mode: None,
-                resolution: Some(CameraResolution {
-                    width: 1280,
-                    height: 720,
-                }),
-                flash: None,
-                timer_seconds: None,
-                zoom_tenths: Some(15),
-            },
-            "ui",
-            &panels,
-        )
-        .await
-        .unwrap();
-
-    // 1. Cold-start transient 72 C spike must NOT refuse StartViewfinder; once settled to 45 C,
-    // preview starts normally at 960x540 @ 15 fps.
-    set_temp_c(72.0);
-    controller
-        .run(
-            CameraCommand::StartViewfinder {
-                camera_id: None,
-                lens: Some(CameraFacing::Back),
-            },
-            "ui",
-            &panels,
-        )
-        .await
-        .unwrap();
-    set_temp_c(45.0);
-    tokio::time::sleep(Duration::from_millis(280)).await;
-    let frame_normal = controller.preview_frame_only(&panels).await.unwrap();
-    assert_eq!((frame_normal.width, frame_normal.height), (360, 640));
-    let args_normal = std::fs::read_to_string(&args_log).unwrap();
-    assert!(
-        args_normal.contains("capsfilter caps=video/x-raw !")
-            && args_normal.contains("videorate drop-only=true max-rate=15")
-            && args_normal.contains("video/x-raw,width=960,height=540"),
-        "normal 1.5x preview should run 960x540 @ 15 fps: {args_normal}"
-    );
-    assert_eq!(count_event("start"), 1);
-
-    // 2. Sustained >= 60 C (rolling avg crosses 60 C after 250 ms window, then holds 100 ms sustain):
-    // automatically restarts at 640x360 @ 10 fps!
-    set_temp_c(61.5);
-    tokio::time::sleep(Duration::from_millis(280)).await;
-    let _ = controller.preview_frame_only(&panels).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(130)).await;
-    let frame_down = controller.preview_frame_only(&panels).await.unwrap();
-    assert_eq!(
-        (frame_down.width, frame_down.height),
-        (240, 426),
-        "downshifted 1.5x preview should report actual 640x360 cropped dims (240x426)"
-    );
-    let args_down = std::fs::read_to_string(&args_log).unwrap();
-    assert!(
-        args_down.contains("capsfilter caps=video/x-raw !")
-            && args_down.contains("videorate drop-only=true max-rate=10")
-            && args_down.contains("video/x-raw,width=640,height=360"),
-        "thermal downshift must reconfigure viewfinder to 640x360 @ 10 fps: {args_down}"
-    );
-    assert_eq!(
-        count_event("closed"),
-        1,
-        "old 15 fps pipeline must close cleanly"
-    );
-    assert_eq!(
-        count_event("start"),
-        2,
-        "downshifted 10 fps pipeline must start cleanly"
-    );
-
-    // 3. Sustained >= 70 C across the rolling window stops viewfinder cleanly, clears in_use/viewfinder_open,
-    // and surfaces the plain-language reason!
-    set_temp_c(70.5);
-    // Single-sample jump right after 61.5 C averages < 70 C and must not stop on sample 1.
-    let _ = controller.preview_frame_only(&panels).await.unwrap();
-    // Wait past the 250 ms window so earlier 61.5 C samples age out, then feed samples every 140 ms
-    // (< 250 ms window) so the rolling average stays >= 70 C across a full 250 ms observation span.
-    tokio::time::sleep(Duration::from_millis(280)).await;
-    let _ = controller.preview_frame_only(&panels).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(140)).await;
-    let _ = controller.preview_frame_only(&panels).await;
-    tokio::time::sleep(Duration::from_millis(140)).await;
-    let err = controller.preview_frame_only(&panels).await.unwrap_err();
-    match err {
-        DaemonError::MachineRequest { code, message } => {
-            assert_eq!(code, CAMERA_THERMAL_STOP_CODE);
-            assert_eq!(message, CAMERA_THERMAL_STOP_MESSAGE);
-        }
-        other => panic!("expected camera_thermal_limit MachineRequest, got {other:?}"),
-    }
-    assert_eq!(
-        count_event("closed"),
-        2,
-        "thermal stop must close active gst pipeline"
-    );
-    let CameraResult::State { state } = controller
-        .run(CameraCommand::Status {}, "ui", &panels)
-        .await
-        .unwrap()
-    else {
-        panic!("expected State");
-    };
-    assert!(
-        !state.active.viewfinder_open,
-        "viewfinder_open must clear on thermal stop"
-    );
-    assert!(
-        !state.active.in_use,
-        "camera in_use pill must clear on thermal stop"
-    );
-
-    // 4. While still >= 70 C immediately after stopping, StartViewfinder is refused with the same plain
-    // message and spawns nothing.
-    let start_err = controller
-        .run(
-            CameraCommand::StartViewfinder {
-                camera_id: None,
-                lens: Some(CameraFacing::Back),
-            },
-            "ui",
-            &panels,
-        )
-        .await
-        .unwrap_err();
-    match start_err {
-        DaemonError::MachineRequest { code, message } => {
-            assert_eq!(code, CAMERA_THERMAL_STOP_CODE);
-            assert_eq!(message, CAMERA_THERMAL_STOP_MESSAGE);
-        }
-        other => panic!("expected camera_thermal_limit on StartViewfinder, got {other:?}"),
-    }
-    assert_eq!(
-        count_event("start"),
-        2,
-        "refused StartViewfinder must not spawn pipeline"
-    );
-
-    // 5. Once cooled to 48 C past the rolling window, StartViewfinder + PreviewFrame recovers cleanly at 15 fps.
-    set_temp_c(48.0);
-    tokio::time::sleep(Duration::from_millis(280)).await;
-    controller
-        .run(
-            CameraCommand::StartViewfinder {
-                camera_id: None,
-                lens: Some(CameraFacing::Back),
-            },
-            "ui",
-            &panels,
-        )
-        .await
-        .unwrap();
-    let frame_recovered = controller.preview_frame_only(&panels).await.unwrap();
-    assert_eq!((frame_recovered.width, frame_recovered.height), (360, 640));
-    let args_recovered = std::fs::read_to_string(&args_log).unwrap();
-    assert!(args_recovered.contains("videorate drop-only=true max-rate=15"));
-
-    controller
-        .run(CameraCommand::StopViewfinder {}, "ui", &panels)
-        .await
-        .unwrap();
 }
 
 /// The Camera App waits for the next state instead of asking again and again.
@@ -4010,4 +3692,326 @@ fn row2471_review_regressions_malformed_sof_slow_cross_early_exit_and_epipe_free
         sigs.contains("sigint") && !sigs.contains("sigpipe") && !sigs.contains("write_err"),
         "stdout_reader must keep draining until SIGINT teardown completes without SIGPIPE/EPIPE: {sigs:?}"
     );
+}
+
+#[tokio::test]
+async fn row_2565_camera_thermal_guard_steps_down_and_never_stops_or_refuses() {
+    use super::camera::CameraController;
+    use super::camera_linux::LinuxCameraBackend;
+    use super::camera_thermal::CameraThermalGuard;
+    use super::panel::Panels;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    let temp = TestTempDir::new("camera-thermal-row2565");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+    let inspect = bin.join("gst-inspect-1.0");
+    std::fs::write(&inspect, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let thermal_dir = temp.path().join("thermal");
+    let zone0 = thermal_dir.join("thermal_zone0");
+    std::fs::create_dir_all(&zone0).unwrap();
+    let set_temp_c = |c: f64| {
+        std::fs::write(zone0.join("temp"), format!("{}\n", (c * 1000.0) as i64)).unwrap();
+    };
+
+    let vf_args_log = temp.path().join("gst-vf-args.log");
+    let photo_args_log = temp.path().join("gst-photo-args.log");
+    let gst = bin.join("gst-launch-1.0");
+    // Emit distinct numbered JPEGs (`dark0000`..`dark0006` during settle, then `bright0007+`) so
+    // the test proves a step change never delivers an unsettled dark frame to the viewfinder, and
+    // records photo pipeline args separately from viewfinder args.
+    std::fs::write(
+        &gst,
+        format!(
+            "#!/bin/sh\n\
+             PATH=\"$PATH:/usr/bin:/bin\"\n\
+             VF_ARGS='{}'\n\
+             PHOTO_ARGS='{}'\n\
+             is_vf=0\n\
+             for a in \"$@\"; do case \"$a\" in src::stream-role=view-finder) is_vf=1;; esac; done\n\
+             if [ \"$is_vf\" -eq 0 ]; then\n\
+               echo \"$@\" > \"$PHOTO_ARGS\"\n\
+               i=0; while [ \"$i\" -lt 8 ]; do printf '\\377\\330\\377\\376\\000\\011fullpic\\377\\331'; i=$((i+1)); done\n\
+               exit 0\n\
+             fi\n\
+             echo \"$@\" > \"$VF_ARGS\"\n\
+             trap 'exit 0' INT TERM\n\
+             i=0\n\
+             while :; do\n\
+               if [ \"$i\" -lt 7 ]; then\n\
+                 printf '\\377\\330\\377\\376\\000\\012dark%04d\\377\\331' \"$i\"\n\
+               else\n\
+                 printf '\\377\\330\\377\\376\\000\\014bright%04d\\377\\331' \"$i\"\n\
+               fi\n\
+               i=$((i+1))\n\
+               sleep 0.005\n\
+             done\n",
+            vf_args_log.display(),
+            photo_args_log.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gst, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let backend = Arc::new(
+        LinuxCameraBackend::new(
+            Some(temp.path().to_path_buf()),
+            Some(tools),
+            Duration::from_secs(10),
+        )
+        .with_flash_leds(Vec::new())
+        .with_viewfinder_idle(Duration::from_secs(10))
+        .with_thermal_guard(CameraThermalGuard::with_config(
+            thermal_dir.clone(),
+            Duration::from_millis(200),
+            Duration::ZERO,
+        )),
+    );
+    let controller = Arc::new(CameraController::with_backend(
+        backend,
+        temp.path().join("camera.json"),
+        temp.path().join("Pictures/Camera"),
+    ));
+    let panels = Panels::new();
+
+    // Configure 1280x720 @ 1.5x zoom on back portrait sensor (960x540 normal, 640x360 warm, 320x180 hot).
+    controller
+        .run(
+            CameraCommand::SetSettings {
+                camera_id: None,
+                lens: Some(CameraFacing::Back),
+                mode: None,
+                resolution: Some(CameraResolution {
+                    width: 1280,
+                    height: 720,
+                }),
+                flash: None,
+                timer_seconds: None,
+                zoom_tenths: Some(15),
+            },
+            "ui",
+            &panels,
+        )
+        .await
+        .unwrap();
+
+    let assert_viewfinder_open = |state: &crate::local::CameraState, label: &str| {
+        assert!(
+            state.active.viewfinder_open && state.active.in_use,
+            "viewfinder must stay open at {label}: {:?}",
+            state.active
+        );
+    };
+    let assert_settled = |data_base64: &str, label: &str| {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data_base64)
+            .expect("valid base64 preview JPEG");
+        let s = String::from_utf8_lossy(&bytes);
+        assert!(
+            s.contains("bright") && !s.contains("dark"),
+            "step change must never deliver unsettled dark frame at {label}: {s:?}"
+        );
+    };
+
+    // 1. Opening while hot (95 C) is accepted and starts immediately at 320x180 @ 5 fps.
+    set_temp_c(95.0);
+    controller
+        .run(
+            CameraCommand::StartViewfinder {
+                camera_id: None,
+                lens: Some(CameraFacing::Back),
+            },
+            "ui",
+            &panels,
+        )
+        .await
+        .expect("opening camera at 95 C must never be refused");
+    let frame_95 = controller
+        .preview_frame_only(&panels)
+        .await
+        .expect("preview at 95 C must keep running");
+    assert_eq!((frame_95.width, frame_95.height), (120, 212));
+    assert_settled(&frame_95.data_base64, "95 C");
+    let args_95 = std::fs::read_to_string(&vf_args_log).unwrap();
+    assert!(
+        args_95.contains("videorate drop-only=true max-rate=5")
+            && args_95.contains("video/x-raw,width=320,height=180"),
+        "expected 320x180 @ 5 fps at 95 C: {args_95}"
+    );
+
+    // Full-size photo works at 95 C (Low step).
+    let CameraResult::Captured { item: photo_95, .. } = controller
+        .run(
+            CameraCommand::CapturePhoto {
+                camera_id: None,
+                lens: Some(CameraFacing::Back),
+                resolution: None,
+                flash: None,
+                timer_seconds: None,
+                zoom_tenths: None,
+            },
+            "ui",
+            &panels,
+        )
+        .await
+        .expect("full-size photo at 95 C must succeed")
+    else {
+        panic!("expected Captured");
+    };
+    assert_eq!((photo_95.width, photo_95.height), (720, 1280));
+    let p_args = std::fs::read_to_string(&photo_args_log).unwrap();
+    assert!(
+        p_args.contains("video/x-raw,width=1280,height=720"),
+        "photo at 95 C must capture full 1280x720: {p_args}"
+    );
+
+    // 2. Step up: 82 C (Low) -> 76 C (still Low, hysteresis) -> 74 C (Downshift 640x360 @ 10 fps)
+    //    -> 56 C (still Downshift, hysteresis) -> 54 C (Normal 960x540 @ 15 fps).
+    set_temp_c(82.0);
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    let frame_82 = controller.preview_frame_only(&panels).await.unwrap();
+    assert_eq!((frame_82.width, frame_82.height), (120, 212));
+    assert_settled(&frame_82.data_base64, "82 C");
+
+    set_temp_c(76.0);
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    let frame_76 = controller.preview_frame_only(&panels).await.unwrap();
+    assert_eq!(
+        (frame_76.width, frame_76.height),
+        (120, 212),
+        "76 C must stay in Low step until < 75 C"
+    );
+
+    set_temp_c(74.0);
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    let frame_74 = controller.preview_frame_only(&panels).await.unwrap();
+    assert_eq!(
+        (frame_74.width, frame_74.height),
+        (240, 426),
+        "74 C must step up to 640x360 @ 10 fps"
+    );
+    assert_settled(&frame_74.data_base64, "74 C");
+    let args_74 = std::fs::read_to_string(&vf_args_log).unwrap();
+    assert!(
+        args_74.contains("videorate drop-only=true max-rate=10")
+            && args_74.contains("video/x-raw,width=640,height=360"),
+        "expected 640x360 @ 10 fps at 74 C: {args_74}"
+    );
+    if let CameraResult::State { state } = controller
+        .run(CameraCommand::Status {}, "ui", &panels)
+        .await
+        .unwrap()
+    {
+        assert_viewfinder_open(&state, "74 C");
+    }
+
+    // Full-size photo works at 70 C (Downshift step).
+    set_temp_c(70.0);
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    let frame_70 = controller.preview_frame_only(&panels).await.unwrap();
+    assert_eq!((frame_70.width, frame_70.height), (240, 426));
+    let CameraResult::Captured { item: photo_70, .. } = controller
+        .run(
+            CameraCommand::CapturePhoto {
+                camera_id: None,
+                lens: Some(CameraFacing::Back),
+                resolution: None,
+                flash: None,
+                timer_seconds: None,
+                zoom_tenths: None,
+            },
+            "ui",
+            &panels,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Captured");
+    };
+    assert_eq!((photo_70.width, photo_70.height), (720, 1280));
+
+    // Hysteresis at 56 C stays in Downshift; 54 C steps up to Normal (15 fps).
+    set_temp_c(56.0);
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    let frame_56 = controller.preview_frame_only(&panels).await.unwrap();
+    assert_eq!(
+        (frame_56.width, frame_56.height),
+        (240, 426),
+        "56 C must stay in Downshift until < 55 C"
+    );
+
+    set_temp_c(54.0);
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    let frame_54 = controller.preview_frame_only(&panels).await.unwrap();
+    assert_eq!(
+        (frame_54.width, frame_54.height),
+        (360, 640),
+        "54 C must step up to Normal 960x540 @ 15 fps"
+    );
+    assert_settled(&frame_54.data_base64, "54 C");
+    let args_54 = std::fs::read_to_string(&vf_args_log).unwrap();
+    assert!(
+        args_54.contains("videorate drop-only=true max-rate=15")
+            && args_54.contains("video/x-raw,width=960,height=540"),
+        "expected 960x540 @ 15 fps at 54 C: {args_54}"
+    );
+    if let CameraResult::State { state } = controller
+        .run(CameraCommand::Status {}, "ui", &panels)
+        .await
+        .unwrap()
+    {
+        assert_viewfinder_open(&state, "54 C");
+    }
+
+    // Step back down to 80 C -> 320x180 @ 5 fps without closing viewfinder, then close cleanly.
+    set_temp_c(80.0);
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    let frame_80 = controller.preview_frame_only(&panels).await.unwrap();
+    assert_eq!((frame_80.width, frame_80.height), (120, 212));
+    assert_settled(&frame_80.data_base64, "80 C");
+    if let CameraResult::State { state } = controller
+        .run(CameraCommand::Status {}, "ui", &panels)
+        .await
+        .unwrap()
+    {
+        assert_viewfinder_open(&state, "80 C");
+    }
+
+    // Full-size photo at Normal (54 C) also works, and closing always works.
+    set_temp_c(54.0);
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    let CameraResult::Captured { item: photo_54, .. } = controller
+        .run(
+            CameraCommand::CapturePhoto {
+                camera_id: None,
+                lens: Some(CameraFacing::Back),
+                resolution: None,
+                flash: None,
+                timer_seconds: None,
+                zoom_tenths: None,
+            },
+            "ui",
+            &panels,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected Captured");
+    };
+    assert_eq!((photo_54.width, photo_54.height), (720, 1280));
+
+    let CameraResult::State { state: closed } = controller
+        .run(CameraCommand::StopViewfinder {}, "ui", &panels)
+        .await
+        .unwrap()
+    else {
+        panic!("expected State");
+    };
+    assert!(!closed.active.viewfinder_open && !closed.active.in_use);
 }
