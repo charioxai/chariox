@@ -2615,3 +2615,34 @@ async fn row_1524_the_kernels_calls_hold_the_auto_lock_until_the_call_or_its_mod
     auto_lock(true, "the modem went away in the call").await;
     events.abort();
 }
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_2507_chosen_talk_to_agent_survives_kernel_restart() {
+    let temp = TestTempDir::new("device-lock-talk-to-restart");
+    let path = temp.path().join("lock.json");
+    let second = crate::local::LockTalkAgent {
+        session_id: "session-assistant-2".into(),
+        agent_id: "agent-assistant-2".into(),
+    };
+
+    let lock = LockController::new(path.clone());
+    assert_eq!(lock.talk_to(), None);
+    lock.run_command(
+        LockCommand::TalkTo {
+            agent: Some(second.clone()),
+        },
+        None,
+        async { false },
+    )
+    .await
+    .unwrap();
+    assert_eq!(lock.talk_to(), Some(second.clone()));
+
+    let restarted = LockController::new(path);
+    assert_eq!(
+        restarted.talk_to(),
+        Some(second),
+        "chosen assistant must survive LockController restart"
+    );
+}

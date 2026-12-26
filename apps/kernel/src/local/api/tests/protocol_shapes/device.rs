@@ -456,3 +456,31 @@ fn phone_sign_ins_1084_round_trip() {
         );
     }
 }
+
+#[test]
+fn device_1101_lock_talk_to_round_trip() {
+    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1101) };
+    let wire = serde_json::json!({
+        "Device": {
+            "result": {
+                "op": "lock",
+                "lock": {
+                    "pin_configured": false,
+                    "locked": false,
+                    "chariox_locked": false,
+                    "shell_locked": false,
+                    "screen_blanked": false,
+                    "failed_attempts": 0,
+                    "enforced_for_client": true,
+                    "do_not_disturb": false,
+                    "talk_to": {
+                        "session_id": "hidden-asst-2",
+                        "agent_id": "agent-asst-2"
+                    }
+                }
+            }
+        }
+    });
+    let response: LocalDaemonResponse = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(serde_json::to_value(response).unwrap(), wire);
+}

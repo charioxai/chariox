@@ -10,6 +10,7 @@ import type {
   LockScreenCard,
   LockScreenCardKind,
   LockTalk,
+  LockTalkAgent,
 } from "@chariox/kernel-client/lock"
 import { mergeValue } from "../data/merge.js"
 import { defineResource, noParams } from "../data/resource.js"
@@ -87,6 +88,14 @@ function parseTalk(value: unknown): LockTalk | undefined {
   }
 }
 
+function parseTalkAgent(value: unknown): LockTalkAgent | undefined {
+  if (!isRecord(value)) return undefined
+  if (typeof value.session_id !== "string" || typeof value.agent_id !== "string") return undefined
+  const sessionId = value.session_id.trim(), agentId = value.agent_id.trim()
+  if (!sessionId || !agentId) return undefined
+  return { session_id: sessionId, agent_id: agentId }
+}
+
 export function parseDeviceLockState(value: unknown): DeviceLockState | null {
   if (!isRecord(value)) return null
   if (
@@ -122,6 +131,7 @@ export function parseDeviceLockState(value: unknown): DeviceLockState | null {
   const doNotDisturb = value.do_not_disturb
   const notifications = parseLockNotifications(value.notifications)
   const talk = parseTalk(value.talk)
+  const talkTo = parseTalkAgent(value.talk_to)
   return {
     pin_configured: value.pin_configured,
     ...(pinLength !== undefined ? { pin_length: pinLength } : {}),
@@ -138,6 +148,7 @@ export function parseDeviceLockState(value: unknown): DeviceLockState | null {
     ...(value.cards !== undefined && value.cards !== null ? { cards: value.cards } : {}),
     ...(value.sound ? { sound: value.sound } : {}),
     ...(talk ? { talk } : {}),
+    ...(talkTo ? { talk_to: talkTo } : {}),
     ...(typeof value.talk_while_locked === "boolean" ? { talk_while_locked: value.talk_while_locked } : {}),
   }
 }
@@ -205,6 +216,7 @@ export interface KernelDeviceLock {
   lock(): Promise<DeviceLockState>
   unlock(pin: string): Promise<DeviceLockState>
   talk(on: boolean): Promise<DeviceLockState>
+  talkTo(agent: LockTalkAgent | null): Promise<DeviceLockState>
   setTalkWhileLocked(on: boolean): Promise<DeviceLockState>
   setPin(params: { readonly currentPin?: string; readonly newPin: string }): Promise<DeviceLockState>
   clearPin(currentPin: string): Promise<DeviceLockState>
@@ -223,6 +235,7 @@ export function startKernelDeviceLock(send: DeviceLockSender): KernelDeviceLock 
     lock: () => call({ action: "lock" }),
     unlock: pin => call({ action: "unlock", pin }),
     talk: on => call({ action: "talk", on }),
+    talkTo: agent => call(agent ? { action: "talk_to", agent } : { action: "talk_to" }),
     setTalkWhileLocked: on => call({ action: "set_talk_while_locked", on }),
     setPin: ({ currentPin, newPin }) => call({
       action: "set_pin",
@@ -246,4 +259,5 @@ export type {
   LockScreenCard,
   LockScreenCardKind,
   LockTalk,
+  LockTalkAgent,
 }

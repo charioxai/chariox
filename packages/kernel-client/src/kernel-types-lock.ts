@@ -71,6 +71,8 @@ export interface DeviceLockState {
   readonly cards?: readonly LockScreenCard[]
   readonly sound?: LockScreenSound
   readonly talk?: LockTalk
+  /** Which agent this device's own unlocked screen talks to (Home bar, Talk, and power-key double press). */
+  readonly talk_to?: LockTalkAgent
   /** Whether a double press of the power key talks to an agent. Absent: the person was not asked yet. */
   readonly talk_while_locked?: boolean
 }

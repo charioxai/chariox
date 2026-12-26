@@ -192,8 +192,12 @@ impl CommandRouter {
                 if let crate::local::DeviceResult::Lock { lock } = &mut result {
                     lock.enforced_for_client =
                         self.is_device_screen_caller(&command.caller, command.same_computer);
-                    if lock.locked && lock.enforced_for_client {
-                        lock.talk = self.runtime_state.device_services().talk();
+                    if lock.enforced_for_client {
+                        if lock.locked {
+                            lock.talk = self.runtime_state.device_services().talk();
+                        } else {
+                            lock.talk_to = self.runtime_state.device_services().talk_to();
+                        }
                     }
                     if lock.locked && command.is_terminal_caller() {
                         let locked_since_ms =
