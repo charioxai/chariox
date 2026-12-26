@@ -39,14 +39,14 @@ const VolumeSlider = memo(function VolumeSlider({
   }, [value])
 
   const shown = draft ?? value
-  const send = async (next: number) => {
+  const commitVolume = async (next: number) => {
     const result = await onCommit(next)
     if (!result.ok) setDraft(null)
   }
   const commit = (next: number) => {
     dragging.current = false
     setDraft(null)
-    if (next !== value) void send(next)
+    if (next !== value) void commitVolume(next)
   }
 
   return (
@@ -71,7 +71,7 @@ const VolumeSlider = memo(function VolumeSlider({
         onChange={event => {
           const next = Number(event.currentTarget.value)
           setDraft(next)
-          if (!dragging.current) void send(next)
+          if (!dragging.current) void commitVolume(next)
         }}
       />
       {after}

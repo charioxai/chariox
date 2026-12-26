@@ -5,7 +5,7 @@
 // open (24h seen / 7d unseen), Clear per dismissible group + individual Dismiss, and per-App delivery settings.
 import { memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react"
 import type { RoomBrowserPage } from "@chariox/terminal-os-model"
-import { grantAppFiles, navigatorOutline, personInboxResource, takeAppFile, takeAppHostAction, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
+import { navigatorOutline, personInboxResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
 import { useNotificationPreferences } from "../data/use-notification-preferences.js"
 
 import { PersonNoticesContext } from "../data/person-notices.js"
@@ -33,7 +33,8 @@ import { resolveAccessCardCopy } from "../access-card-copy.js"
 import { InteractionCards } from "../interaction-cards.js"
 import type { InteractionActions } from "../interaction-stripes.js"
 import type { OfferNotice } from "../app-offers.js"
-import { keepNotice, offerActions } from "../offer-actions.js"
+import { kernelOfferActions } from "../data/app-offers.js"
+import { keepNotice, type offerActions } from "../offer-actions.js"
 import { OfferNotices } from "../offer-notices.js"
 import { KioskLinkContext } from "../shell-link.js"
 import { machinesStyles } from "../machines/machines-styles.js"
@@ -566,16 +567,10 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     const opened = openInboxTarget(entry, targetHandlers)
     if (opened && !isSavingStopped(entry)) personNotices?.opened(entry)
   }
-  const offers = (entry: InboxEntry) => {
-    const send = (request: Record<string, unknown>) => navigator.requestKernel(entry.kernel.id, request as Parameters<typeof navigator.requestKernel>[1])
-    return offerActions({
-      kioskLink,
-      grant: (operationId, files) => grantAppFiles(send, entry.card.roomId, operationId, files),
-      take: operationId => takeAppHostAction(send, entry.card.roomId, operationId),
-      takeFile: operationId => takeAppFile(send, entry.card.roomId, operationId),
-      keep: notice => setOfferNotices(keepNotice(notice)),
-    })
-  }
+  const offers = (entry: InboxEntry) => kernelOfferActions(navigator, entry.kernel.id, entry.card.roomId, {
+    kioskLink,
+    keep: notice => setOfferNotices(keepNotice(notice)),
+  })
   const nameFolder = (entry: InboxEntry, choiceId: string, path: string) => answerInboxCard(navigator, entry, choiceId, path)
   const cardActionsRef = useRef<NotificationCenterCardActions>({ change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, nameFolder, offers })
   cardActionsRef.current = { change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, nameFolder, offers }

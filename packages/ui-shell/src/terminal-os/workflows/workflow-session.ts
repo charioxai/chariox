@@ -25,8 +25,11 @@ import type { WorkflowKernelBridge, WorkflowKernelBridgeDeps } from "../../termi
 import { WorkflowSessionStore, workflowKernelResponseSession } from "../../terminal/workflow-session-store.js"
 import type { WorkflowKernelLogEntry } from "../../workflow-kernel-log.js"
 import type { RuntimeSessionSummary, RuntimeWorkflowRunSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
-import { isTerminalWorkflowRunStatus } from "../../react/workflows/workflow-model.js"
 import { reportUiError } from "../ui-error.js"
+
+export function isTerminalWorkflowRunStatus(status: string | null | undefined): boolean {
+  return status === "Completed" || status === "Failed" || status === "Stopped" || status === "Cancelled"
+}
 
 /** An edit the kernel refused twice because the workflow kept moving on; the owner decides whether to make it again. */
 export class WorkflowChangedError extends Error {

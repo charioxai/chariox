@@ -8,8 +8,8 @@ import {
   defaultAgentsPanelChoices, personAssistantRows,
   type AgentsPanelChoices, type KernelId, type Navigator, type PersonAgents, type PersonAgentStatus,
 } from "@chariox/terminal-domain"
-import { listAppAgentPermissionsRequest, setAppAgentPermissionRequest } from "@chariox/kernel-client/notifications"
 import { appAgentPermissionsFromReply } from "@chariox/terminal-domain/dist/data/app-agent-permissions-resource.js"
+import { grantAppAgentPermission, readAllowedAppAgentIds } from "../data/use-app-agent-permissions.js"
 import { usePersonAgents } from "../data/use-person-agents.js"
 import { useHeadStyle } from "../head-style.js"
 import { LoadingMark } from "../loading-mark.js"
@@ -92,10 +92,10 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
   const [save, setSave] = useState<SaveState>({ state: "idle" })
   useEffect(() => {
     let live = true
-    navigator.requestKernel(kernelId, listAppAgentPermissionsRequest(installationId)).then(reply => {
-      const kept = appAgentPermissionsFromReply(reply)
-      if (live) setAllowed(new Set(kept?.filter(entry => entry.decision === "always").map(entry => entry.agentId)))
-    }, () => { if (live) setAllowed(new Set()) })
+    readAllowedAppAgentIds(navigator, kernelId, installationId).then(
+      ids => { if (live) setAllowed(ids) },
+      () => { if (live) setAllowed(new Set()) },
+    )
     return () => { live = false }
   }, [navigator, kernelId, installationId])
   const pickedAgent = (row: PersonAgents["rows"][number]): AppPickedAgent => ({ id: row.agent_id, kind: "agent", name: row.name, roomId: row.room_id, roomName: row.room_name, ...machineOf(row) })
@@ -114,7 +114,7 @@ export function AgentPicker({ navigator, kernelId, installationId, appName, phon
     setSave({ state: "saving" })
     try {
       const elsewhere = agent.machineId ? { machineId: agent.machineId, agentLabel: placeOf(agent) } : undefined
-      const reply = await navigator.requestKernel(kernelId, setAppAgentPermissionRequest(installationId, agent.id, "always", elsewhere))
+      const reply = await grantAppAgentPermission(navigator, kernelId, installationId, agent.id, elsewhere)
       if (appAgentPermissionsFromReply(reply)) done(agent)
       else if (elsewhere && refusedFor(reply) === "unauthorized") setSave({ state: "apart", machine: agent.machineName ?? "" })
       else setSave({ state: "failed" })

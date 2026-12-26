@@ -119,5 +119,7 @@ export function useAgentTriggers(navigator: Navigator, agent: AgentRef, banners:
     })
   }, [banners, predictions, allowed])
 
-  return { banners: shownBanners, toggle: toggle.run, remove: remove.run, newKey: newKey.run, allow: allow.run }
+  const ask = (request: Record<string, unknown>) => navigator.requestKernel(agent.kernelId, request)
+
+  return { banners: shownBanners, toggle: toggle.run, remove: remove.run, newKey: newKey.run, allow: allow.run, ask }
 }
