@@ -83,7 +83,46 @@ pub const DEFAULT_WORKFLOW_CODE_SCRIPT_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_WORKFLOW_CODE_SCRIPT_MEMORY_BYTES: u64 = 268_443_456;
 pub const DEFAULT_WORKFLOW_RUN_MAX_TURNS_SAFETY_LIMIT: usize = 128;
 
+/// Per-thread clock override so tests control session and history timestamps instead of racing wall time.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_clock {
+    use std::cell::Cell;
+
+    thread_local! {
+        static NOW_MS: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    pub struct ClockGuard {
+        previous: Option<u64>,
+    }
+
+    impl ClockGuard {
+        pub fn set(&self, now_ms: u64) {
+            NOW_MS.set(Some(now_ms));
+        }
+    }
+
+    impl Drop for ClockGuard {
+        fn drop(&mut self) {
+            NOW_MS.set(self.previous);
+        }
+    }
+
+    pub fn pin(now_ms: u64) -> ClockGuard {
+        let previous = NOW_MS.replace(Some(now_ms));
+        ClockGuard { previous }
+    }
+
+    pub(super) fn current_ms() -> Option<u64> {
+        NOW_MS.get()
+    }
+}
+
 pub fn unix_epoch_ms() -> u64 {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(now_ms) = test_clock::current_ms() {
+        return now_ms;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
