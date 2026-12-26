@@ -8294,3 +8294,151 @@ test("Row 2553: constructed adoptedStyleSheets recover raw source per sheet with
       `dynamically adopted colliding shadow sheet must recover var(--later), got: ${JSON.stringify(sheetsOf("later"))}`);
   },
 ));
+
+test("Row 2520: half-written form text survives real Browser restart without saving passwords, OTPs, or clobbering site drafts", async () => {
+  const root = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row2520-form-"));
+  const apps = await mkdtemp(path.join(process.env.CHARIOX_MDACCESS_DRILL_ROOT, "row2520-apps-"));
+  const formHtml = `<!doctype html><form id="composer">
+    <input id="subject" name="subject" type="text">
+    <textarea id="body" name="body"></textarea>
+    <input id="pwd" name="password" type="password">
+    <input id="otp" name="code" type="text" autocomplete="one-time-code">
+    <input id="siteDraft" name="siteDraft" type="text">
+  </form><script>
+    window.__events = [];
+    const wire = el => {
+      el.addEventListener("input", () => window.__events.push("input:" + el.id + ":" + el.value));
+      el.addEventListener("change", () => window.__events.push("change:" + el.id + ":" + el.value));
+    };
+    for (const id of ["subject", "body", "siteDraft"]) wire(document.getElementById(id));
+    const saved = localStorage.getItem("site_draft");
+    if (saved) document.getElementById("siteDraft").value = saved;
+    setTimeout(() => {
+      const late = document.createElement("textarea");
+      late.id = "lateBody";
+      late.name = "lateBody";
+      wire(late);
+      document.getElementById("composer").append(late);
+    }, 350);
+  </script>`;
+  const server = createServer((req, res) => {
+    res.setHeader("Content-Type", "text/html");
+    if (req.url === "/done") { res.end("<!doctype html><p>submitted</p>"); return; }
+    res.end(formHtml);
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const formUrl = `http://127.0.0.1:${server.address().port}/compose`;
+  const makeHost = () => {
+    const h = new KernelBrowserHost(root, { appStorageRoot: apps, chromium: new HostChromium(root, { appStorageRoot: apps, environment: process.env }) });
+    if (process.platform === "linux") { h.chromium.scale = 1; h.viewport = () => hostViewport(false); }
+    return h;
+  };
+  const evalIn = async (h, tabId, expression) => {
+    const { connection, sessionId } = await h.browser.resolvePageTarget(h.tabs.get(tabId).target_id);
+    const reply = await connection.send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, sessionId);
+    assert(!reply.exceptionDetails, `eval failed: ${reply.exceptionDetails?.exception?.description}`);
+    return reply.result.value;
+  };
+  const waitLoaded = async (h, tabId) => {
+    for (let i = 0; i < 200; i++) {
+      if (await evalIn(h, tabId, "location.pathname === '/compose' && document.readyState === 'complete'").catch(() => false) === true) return;
+      await settle(25);
+    }
+    throw new Error("Row 2520 fixture page did not load");
+  };
+  let host = makeHost();
+  try {
+    // 1. Clean stop/start restart preserves subject + body + async-mounted lateBody, excludes password + OTP, and preserves site localStorage draft.
+    const opened = await host.request({ op: "open", url: formUrl });
+    await waitLoaded(host, opened.tab_id);
+    for (let i = 0; i < 60 && !await evalIn(host, opened.tab_id, "Boolean(document.getElementById('lateBody'))"); i++) await settle(25);
+    await evalIn(host, opened.tab_id, `(() => {
+      document.getElementById("subject").value = "Quarterly plan";
+      document.getElementById("body").value = "Half-written notes\\nline 2";
+      document.getElementById("lateBody").value = "Async composer paragraph";
+      document.getElementById("pwd").value = "super-secret-password";
+      document.getElementById("otp").value = "654321";
+      localStorage.setItem("site_draft", "from-site-storage");
+      document.getElementById("siteDraft").value = "older-value";
+      return true;
+    })()`);
+    await host.stop();
+    const savedText = await readFile(path.join(root, "tabs.json"), "utf8");
+    assert.ok(!savedText.includes("super-secret-password"), "password field must never be written to tabs.json");
+    assert.ok(!savedText.includes("654321"), "one-time-code field must never be written to tabs.json");
+
+    host = makeHost();
+    await host.start();
+    await waitLoaded(host, opened.tab_id);
+    let state;
+    for (let i = 0; i < 80; i++) {
+      state = await evalIn(host, opened.tab_id, `({
+        subject: document.getElementById("subject").value,
+        body: document.getElementById("body").value,
+        lateBody: document.getElementById("lateBody")?.value ?? null,
+        pwd: document.getElementById("pwd").value,
+        otp: document.getElementById("otp").value,
+        siteDraft: document.getElementById("siteDraft").value,
+        events: window.__events,
+      })`);
+      if (state.subject === "Quarterly plan" && state.body === "Half-written notes\nline 2" && state.lateBody === "Async composer paragraph") break;
+      await settle(50);
+    }
+    assert.equal(state.subject, "Quarterly plan");
+    assert.equal(state.body, "Half-written notes\nline 2");
+    assert.equal(state.lateBody, "Async composer paragraph", "async-mounted field restores after immediate fields");
+    assert.equal(state.pwd, "", "password stays empty after restart");
+    assert.equal(state.otp, "", "OTP stays empty after restart");
+    assert.equal(state.siteDraft, "from-site-storage", "site-saved localStorage draft is not overwritten");
+    assert.ok(state.events.includes("input:subject:Quarterly plan") && state.events.includes("change:body:Half-written notes\nline 2") && state.events.includes("input:lateBody:Async composer paragraph"));
+
+    // 2. Sudden Chromium crash (SIGKILL) after debounced post-input checkpoint still restores the latest unsaved text.
+    host.formDraftCheckpointMs = 100;
+    await evalIn(host, opened.tab_id, `(() => { const b = document.getElementById("body"); b.focus(); b.value = "Saved before crash"; return true; })()`);
+    const liveTab = host.tabs.get(opened.tab_id);
+    await host.request({ op: "input", tab_id: opened.tab_id, generation: host.generation, document_id: liveTab.document_id, input: { kind: "key", key: "!" } });
+    for (let i = 0; i < 40; i++) {
+      const disk = await readFile(path.join(root, "tabs.json"), "utf8");
+      if (disk.includes("Saved before crash")) break;
+      await settle(50);
+    }
+    assert.ok((await readFile(path.join(root, "tabs.json"), "utf8")).includes("Saved before crash"), "debounced checkpoint wrote draft before crash");
+    const crashPid = host.chromium.child?.pid;
+    assert.ok(Number.isInteger(crashPid) && crashPid > 0, "real Chromium PID exists");
+    process.kill(crashPid, "SIGKILL");
+    for (let i = 0; i < 80 && host.isBrowserLive(); i++) await settle(50);
+    await host.stop().catch(() => {});
+    host = makeHost();
+    await host.start();
+    await waitLoaded(host, opened.tab_id);
+    let afterCrash = "";
+    for (let i = 0; i < 80; i++) {
+      afterCrash = await evalIn(host, opened.tab_id, `document.getElementById("body").value`);
+      if (afterCrash.includes("Saved before crash")) break;
+      await settle(50);
+    }
+    assert.ok(afterCrash.includes("Saved before crash"), `crash recovery restored draft (got ${JSON.stringify(afterCrash)})`);
+
+    // 3. Once the async field has also mounted and restored, clearing the form and restarting does not resurrect old text.
+    for (let i = 0; i < 80; i++) {
+      const lateVal = await evalIn(host, opened.tab_id, `document.getElementById("lateBody")?.value ?? null`);
+      if (lateVal === "Async composer paragraph" && !host.formDrafts.pendingFor(opened.tab_id)) break;
+      await settle(50);
+    }
+    assert.equal(await evalIn(host, opened.tab_id, `document.getElementById("lateBody")?.value`), "Async composer paragraph");
+    await evalIn(host, opened.tab_id, `document.getElementById("subject").value = ""; document.getElementById("body").value = ""; document.getElementById("lateBody").value = ""; localStorage.removeItem("site_draft"); document.getElementById("siteDraft").value = ""; true`);
+    await host.stop();
+    assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs[0].form_draft, undefined);
+    host = makeHost();
+    await host.start();
+    await waitLoaded(host, opened.tab_id);
+    await settle(300);
+    assert.equal(await evalIn(host, opened.tab_id, `document.getElementById("subject").value + "|" + document.getElementById("body").value`), "|");
+  } finally {
+    await host.stop().catch(() => {});
+    if (host.chromium.browserUser) await rm(host.chromium.browserUser.root, { recursive: true, force: true });
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, { recursive: true, force: true });
+    await rm(apps, { recursive: true, force: true });
+  }
+});

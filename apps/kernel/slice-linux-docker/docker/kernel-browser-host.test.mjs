@@ -8043,3 +8043,153 @@ test("Row 2233: tabGroups.load failure logs its safe cause to CHARIOX-LOG instea
     process.stderr.write = origWrite;
   }
 }));
+
+test("Row 2520: half-written form text survives stop/start and crash recovery while excluding secrets, sign-out sites, and reloads", { timeout: 10000 }, () => using(async ({ host, chromium, connection, handlers }, root) => {
+  const formUrl = "https://notes.example.test/compose?id=4";
+  let liveFields = [
+    { tag: "input", type: "text", id: "subject", name: "subject", formIndex: 0, index: 0, defaultValue: "", value: "Draft heading" },
+    { tag: "textarea", type: "", id: "body", name: "body", formIndex: 0, index: 0, defaultValue: "", value: "Half-written paragraph" },
+  ];
+  const restoredCalls = [];
+  const origSend = connection.send;
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+      if (params.expression.includes("document.querySelectorAll(\"input, textarea\")") && params.expression.includes("return { url: location.href, readyState: document.readyState, fields }")) {
+        return { result: { value: { url: formUrl, readyState: "complete", fields: liveFields } } };
+      }
+      if (params.expression.includes("const DRAFT = ")) {
+        const match = /const DRAFT = (\{.*?\});/s.exec(params.expression);
+        const parsed = match ? JSON.parse(match[1]) : null;
+        restoredCalls.push(parsed);
+        return { result: { value: { status: "applied", restored: parsed?.fields?.length ?? 0, matched: parsed?.fields?.length ?? 0, readyState: "complete" } } };
+      }
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // 1. Clean stop/start captures dirty fields into tabs.json and restores them on restart.
+  const opened = await host.request({ op: "open", url: formUrl });
+  await host.stop();
+  const savedAfterStop = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+  assert.deepEqual(savedAfterStop.tabs[0].form_draft, {
+    url: formUrl,
+    fields: liveFields,
+  });
+  await host.start();
+  for (let i = 0; i < 40 && restoredCalls.length === 0; i++) await new Promise(r => setTimeout(r, 25));
+  assert.equal(restoredCalls.length, 1);
+  assert.deepEqual(restoredCalls[0].fields.map(f => [f.id, f.value]), [
+    ["subject", "Draft heading"],
+    ["body", "Half-written paragraph"],
+  ]);
+
+  // 2. Sudden crash after debounced post-input checkpoint (isBrowserLive() false at stopNow) still restores updated text.
+  host.formDraftCheckpointMs = 40;
+  liveFields = [
+    { tag: "textarea", type: "", id: "body", name: "body", formIndex: 0, index: 0, defaultValue: "", value: "Typed right before crash" },
+  ];
+  host.notePersonInput({ op: "input", tab_id: opened.tab_id, input: { kind: "mirror", action: { kind: "text", text: "!" } } });
+  await new Promise(r => setTimeout(r, 120));
+  const savedBeforeCrash = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+  assert.equal(savedBeforeCrash.tabs[0].form_draft?.fields?.[0]?.value, "Typed right before crash");
+  chromium.child.signalCode = "SIGSEGV";
+  for (const handler of [...handlers]) handler({ method: "Chariox.browserDisconnected", params: { code: "browser_cdp_disconnected" } });
+  await new Promise(r => setTimeout(r, 300));
+  await host.start({ allowStart: false });
+  for (let i = 0; i < 40 && restoredCalls.length < 2; i++) await new Promise(r => setTimeout(r, 25));
+  assert.equal(restoredCalls.length, 2);
+  assert.equal(restoredCalls[1].fields[0].value, "Typed right before crash");
+
+  // 3. Vault protection strips matching values from memory and tabs.json; sign_out_site purges matching site drafts.
+  await host.protect({ values: ["Typed right before crash"], targets: [], unknown: false });
+  await host.save();
+  const savedAfterProtect = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+  assert.equal(savedAfterProtect.tabs[0].form_draft, undefined, "protected Vault value must never remain in tabs.json");
+
+  await host.protect({ values: [], targets: [], unknown: false });
+  liveFields = [{ tag: "textarea", type: "", id: "body", name: "body", formIndex: 0, index: 0, defaultValue: "", value: "Account note" }];
+  assert.equal(await host.snapshotTabFormDraft(host.tabs.get(opened.tab_id)), true);
+  await host.save();
+  assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs[0].form_draft?.fields?.[0]?.value, "Account note");
+  await host.request({ op: "sign_out_site", site: "example.test" });
+  assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs[0].form_draft, undefined, "sign_out_site clears persisted form drafts for that site");
+
+  // 4. host.secret fill excludes that document from form draft capture.
+  const tab = host.tabs.get(opened.tab_id);
+  host.browser.performAction = async () => ({});
+  const filled = await host.handle({
+    id: "fill-secret",
+    method: "host.secret",
+    params: {
+      tab_id: tab.tab_id,
+      generation: host.generation,
+      document_id: tab.document_id,
+      node_ref: "backend:7",
+      observed_by: "terminal:owner",
+      action: { kind: "fill", text: "secret-code", expected_document_url: tab.url },
+    },
+  });
+  assert.equal(filled.ok, true);
+  liveFields = [{ tag: "input", type: "text", id: "code", name: "code", formIndex: 0, index: 0, defaultValue: "", value: "secret-code" }];
+  assert.equal(await host.snapshotTabFormDraft(tab), false);
+  await host.save();
+  assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs[0].form_draft, undefined, "Vault-filled document never persists form drafts");
+
+  // 5. Navigating away or reloading to a new document clears the draft so submitted/reloaded text does not come back.
+  host.secretFilledDocs.delete(tab.tab_id);
+  liveFields = [{ tag: "textarea", type: "", id: "body", name: "body", formIndex: 0, index: 0, defaultValue: "", value: "Before reload" }];
+  assert.equal(await host.snapshotTabFormDraft(tab), true);
+  await host.save();
+  assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs[0].form_draft?.fields?.[0]?.value, "Before reload");
+  host.formDrafts.noteLiveTab(tab.tab_id, formUrl, "reloaded-doc-id");
+  await host.save();
+  assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs[0].form_draft, undefined, "same-URL reload clears old draft");
+}));
+
+test("Row 2520: staggered async form mount keeps unmatched fields pending across passes until all saved fields restore", { timeout: 10000 }, () => using(async ({ host, connection }, root) => {
+  const formUrl = "https://notes.example.test/async-compose";
+  const savedFields = [
+    { tag: "input", type: "text", id: "subject", name: "subject", formIndex: 0, index: 0, defaultValue: "", value: "Immediate subject" },
+    { tag: "textarea", type: "", id: "lateBody", name: "lateBody", formIndex: 0, index: 0, defaultValue: "", value: "Delayed body" },
+  ];
+  const appliedIds = [];
+  let restoreAttempts = 0;
+  const origSend = connection.send;
+  connection.send = async (method, params, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params?.expression === "string") {
+      if (params.expression.includes("return { url: location.href, readyState: document.readyState, fields }")) {
+        return { result: { value: { url: formUrl, readyState: "complete", fields: savedFields } } };
+      }
+      if (params.expression.includes("const DRAFT = ")) {
+        restoreAttempts++;
+        const match = /const DRAFT = (\{.*?\});/s.exec(params.expression);
+        const parsed = match ? JSON.parse(match[1]) : { fields: [] };
+        // Pass 1: only #subject is mounted; #lateBody mounts on pass 3 (after pass 2 sees no_match).
+        const mounted = restoreAttempts >= 3 ? new Set(["subject", "lateBody"]) : new Set(["subject"]);
+        const matchedIndices = [];
+        for (let i = 0; i < parsed.fields.length; i++) {
+          if (mounted.has(parsed.fields[i].id)) {
+            matchedIndices.push(i);
+            appliedIds.push([parsed.fields[i].id, parsed.fields[i].value]);
+          }
+        }
+        const status = matchedIndices.length === parsed.fields.length ? "applied"
+          : matchedIndices.length > 0 ? "partial" : "no_match";
+        return { result: { value: { status, restored: matchedIndices.length, matched: matchedIndices.length, matchedIndices, readyState: "complete" } } };
+      }
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  const opened = await host.request({ op: "open", url: formUrl });
+  await host.stop();
+  assert.equal(JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8")).tabs[0].form_draft.fields.length, 2);
+
+  await host.start();
+  for (let i = 0; i < 60 && appliedIds.length < 2; i++) await new Promise(r => setTimeout(r, 25));
+  assert.deepEqual(appliedIds, [
+    ["subject", "Immediate subject"],
+    ["lateBody", "Delayed body"],
+  ]);
+  assert.equal(host.formDrafts.pendingFor(opened.tab_id), null, "pending queue clears once every staggered field has restored");
+}));
