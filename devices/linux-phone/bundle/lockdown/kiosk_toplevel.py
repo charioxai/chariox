@@ -23,6 +23,8 @@ GLASS_CALL_MARK = "\u2063"
 GLASS_LISTENS_MARK = "\u2064"
 # The page wears a dark look.
 GLASS_DARK_MARK = "\u206a"
+# The lock screen is lit: while the display is off the page draws it black.
+GLASS_LIT_MARK = "\u206b"
 
 _ERROR_SUBSTRINGS = (
     "chrome-error:",
@@ -337,6 +339,13 @@ class ToplevelWatcher:
         """Whether the Chariox page says that its lock screen shows "Listening"."""
         return self._drain() and any(
             h["done"] and GLASS_REPORT_MARK in h["title"] and GLASS_LISTENS_MARK in h["title"]
+            for h in self._handles.values()
+        )
+
+    def page_lit(self):
+        """Whether the Chariox page says that its lock screen is lit, not the black one of a display that is off."""
+        return self._drain() and any(
+            h["done"] and GLASS_REPORT_MARK in h["title"] and GLASS_LIT_MARK in h["title"]
             for h in self._handles.values()
         )
 

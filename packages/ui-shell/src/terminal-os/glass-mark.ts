@@ -6,13 +6,15 @@
 import { createElement, useLayoutEffect, useRef, type ComponentProps } from "react"
 
 export const glassReportMark = "\u2061"
-export const glassMarks = { lock: "\u2062", call: "\u2063", listens: "\u2064" } as const
+/** While the display is off the page draws its lock screen black: `lock` says that nothing of the unlocked screen is left, `lit` that
+ * there is something to see. */
+export const glassMarks = { lock: "\u2062", call: "\u2063", listens: "\u2064", lit: "\u206b" } as const
 export type GlassSurface = keyof typeof glassMarks
 
 /** The page wears a dark look: what the phone draws itself while the page hangs is dark then too. */
 export const glassDarkMark = "\u206a"
 
-const anyMark = /[\u2061-\u2064\u206a]/g
+const anyMark = /[\u2061-\u2064\u206a\u206b]/g
 const drawn: GlassSurface[] = []
 let kiosk: Document | null = null
 
