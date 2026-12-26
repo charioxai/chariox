@@ -163,9 +163,9 @@ fn a_peer_end_heard_before_a_lost_spawn_answer_is_retried_gives_its_creator_one_
 }
 
 /// Review 1869: the kernel that created a peer moves the spawn's subscription to another agent
-/// with a plain follow at a newer generation. That agent's answer is not owed to it.
+/// with a plain follow at a newer generation. The new follow carries that agent's excerpt.
 #[test]
-fn a_spawns_subscription_moved_to_another_agent_carries_no_answer_of_that_agent() {
+fn a_moved_subscription_carries_the_new_agents_excerpt() {
     run_peer_test("peer-follow-creator-moved", || async {
         let (a, b) = two_kernels(
             "peer-follow-creator-moved",
@@ -213,7 +213,10 @@ fn a_spawns_subscription_moved_to_another_agent_carries_no_answer_of_that_agent(
             .collect();
         assert_eq!(to_a.len(), 1, "{owed:?}");
         assert_eq!(to_a[0].target_agent, other);
-        assert_eq!(to_a[0].public_answer, None, "{:?}", to_a[0]);
+        assert_eq!(
+            to_a[0].public_answer.as_ref().unwrap()["excerpt"],
+            SHORT_ANSWER
+        );
         unlink(&[&b]);
     });
 }

@@ -89,7 +89,7 @@ async fn a_peers_finished_turn_reaches_its_follower_as_a_peer_event() {
     assert_eq!(event.payload["event"], "turn_ended", "{event:?}");
     assert!(
         event.payload.get("public_answer").is_none(),
-        "a peer's answer text is not in its event: {event:?}"
+        "this turn has no answer: {event:?}"
     );
 
     let read = team
@@ -106,9 +106,9 @@ async fn a_peers_finished_turn_reaches_its_follower_as_a_peer_event() {
     assert_eq!(read["untrusted"], true);
 }
 
-/// The follower is not told what the peer answered, but where to read the exact turn.
+/// The turn reference remains available even when there was no answer.
 #[tokio::test]
-async fn a_peer_event_points_at_the_exact_turn_without_its_text() {
+async fn a_peer_event_points_at_the_exact_turn_even_without_an_answer() {
     let team = family("peer-event-turn", 2, None, true).await;
     let (follower, peer) = (team.kids[0].child.clone(), team.kids[1].child.clone());
     follow(&team, 0, &peer).await;
@@ -133,7 +133,7 @@ async fn a_peer_event_points_at_the_exact_turn_without_its_text() {
 #[tokio::test]
 async fn a_peer_event_after_a_correction_opens_the_turn_that_ended_the_task() {
     use crate::durable_state::agent_lifecycle::Registration;
-    use crate::history::{HistoryEventKind, HistoryEventRole, HistoryEventTurnContext};
+    use crate::history::{HistoryEventTurnContext, SessionHistoryEntry};
 
     let history_root =
         std::env::temp_dir().join(format!("chariox-peer-turn-{:016x}", rand::random::<u64>()));
@@ -265,25 +265,35 @@ async fn a_peer_event_after_a_correction_opens_the_turn_that_ended_the_task() {
     assert_eq!(task.prompt_id, corrected);
 
     let append = |prompt: &str, text: &str| {
-        team.runtime
-            .owned
-            .operational_history_store
-            .append_operational_event(
-                HistoryEventKind::ProviderOutput,
-                Some(HistoryEventRole::Assistant),
-                Some(text.into()),
-                Default::default(),
-                HistoryEventTurnContext {
-                    session_id: Some(team.room.clone()),
-                    agent_id: Some(peer.clone()),
-                    turn_id: Some(prompt.into()),
-                    prompt_id: Some(prompt.into()),
-                    provider_run_id: Some(first.child_run.clone()),
-                    public_history_owner_user_id: Some(owner.clone()),
-                    ..Default::default()
-                },
-            )
-            .unwrap()
+        // The public answer is selected between transcript prompt boundaries.
+        let mut start = SessionHistoryEntry::user_prompt(&team.room, prompt, &peer, "work");
+        start.merge_key = Some(format!("prompt:{prompt}"));
+        let output = SessionHistoryEntry::provider_output(
+            &team.room,
+            &first.child_run,
+            Some(&peer),
+            crate::terminal::TerminalOutputKind::ProviderOutput,
+            None,
+            text,
+        );
+        for entry in [start, output] {
+            team.runtime
+                .owned
+                .operational_history_store
+                .append_transcript(
+                    &entry,
+                    HistoryEventTurnContext {
+                        session_id: Some(team.room.clone()),
+                        agent_id: Some(peer.clone()),
+                        turn_id: Some(prompt.into()),
+                        prompt_id: Some(prompt.into()),
+                        provider_run_id: Some(first.child_run.clone()),
+                        public_history_owner_user_id: Some(owner.clone()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
     };
     append(&task_id, "the first turn, before the correction");
     append(&corrected, "the corrected turn that ended the task");
@@ -303,6 +313,10 @@ async fn a_peer_event_after_a_correction_opens_the_turn_that_ended_the_task() {
     let events = inbox(&team, &follower);
     let turn = &events[0].payload["turn"];
     assert_eq!(turn["turn_ref"], corrected.as_str(), "{:?}", events[0]);
+    assert_eq!(
+        events[0].payload["public_answer"]["excerpt"],
+        "the corrected turn that ended the task"
+    );
     let read = team
         .runtime
         .dispatch_meta_runtime_tool_call_for_agent(

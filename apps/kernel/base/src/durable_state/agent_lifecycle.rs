@@ -2808,9 +2808,15 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
         {
             // A creator can hear its peer's end through a plain follow before or after its spawn's
             // follow does: its one receipt carries the answer whichever arrived first.
-            let stored = p.payload.get("public_answer").is_some();
-            let answered =
-                e.kind == "peer_event" && stored != e.payload.get("public_answer").is_some();
+            let stored = p.payload.get("public_answer");
+            let incoming = e.payload.get("public_answer");
+            let is_excerpt = |short: Option<&serde_json::Value>,
+                              full: Option<&serde_json::Value>| {
+                short.is_none() || full.and_then(peer_follows::follower_answer).as_ref() == short
+            };
+            let different = e.kind == "peer_event" && stored != incoming;
+            let upgrade = different && is_excerpt(stored, incoming);
+            let answered = upgrade || (different && is_excerpt(incoming, stored));
             let mut left = p.payload.clone();
             let mut right = e.payload.clone();
             if let (Some(left), Some(right)) = (left.as_object_mut(), right.as_object_mut()) {
@@ -2824,7 +2830,7 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
                 }
             }
             if left == right {
-                if answered && !stored {
+                if upgrade {
                     p.payload["public_answer"] = e.payload["public_answer"].clone();
                 }
                 let mut ids = std::collections::BTreeSet::new();

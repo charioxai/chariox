@@ -1061,7 +1061,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndHeardBy {
     Waiter,
-    /// A follower of a peer, which gets what happened and the turn, none of the peer's text.
+    /// A follower gets the turn reference and the public answer excerpt.
     Follower,
     /// The agent that created the peer on another kernel: it hears the end as a parent hears its
     /// child's, with the peer's answer.
@@ -1069,7 +1069,7 @@ pub enum EndHeardBy {
 }
 
 /// The event that tells `task` its source ended. A peer is followed, not waited on: its event
-/// names what happened and the turn it ended, and only its creator gets the peer's own text.
+/// names what happened and includes the public answer when one was recorded.
 pub fn source_end(
     task: &AgentTaskExecution,
     source: &str,
@@ -1080,12 +1080,16 @@ pub fn source_end(
 ) -> InboxEvent {
     if heard_by != EndHeardBy::Waiter {
         let mut payload = serde_json::json!({"task_id":task.task_id,"source_id":source,"occurrence_id":occurrence_id,"success":success,"event":peer_event_name(occurrence_id, success)});
-        if heard_by == EndHeardBy::Creator {
-            if let Some(answer) = public_answer {
-                payload["public_answer"] = answer.clone();
-            }
+        let answer = if heard_by == EndHeardBy::Creator {
+            public_answer.clone()
+        } else {
+            public_answer
+                .as_ref()
+                .and_then(super::peer_follows::follower_answer)
+        };
+        if let Some(answer) = answer {
+            payload["public_answer"] = answer;
         }
-        // The answer text stays with the peer; the turn is named so its history is one read away.
         // A task keeps its id across corrections and continuations, so the turn is the prompt
         // that ended it.
         if let Some(turn) = public_answer
