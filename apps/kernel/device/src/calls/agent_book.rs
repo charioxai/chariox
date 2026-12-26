@@ -1761,8 +1761,26 @@ impl CallService {
                     .finish_speaking(std::time::Duration::from_secs(15))
                     .await;
             }
+            if conversation.ended() == Some(ConversationEnd::PersonTookOver)
+                && self.open_call(call_id).is_some()
+            {
+                return Err(refuse(
+                    "call_person_on_call",
+                    "The person took this call; it is theirs to end.",
+                    false,
+                ));
+            }
+            let tracked = self.begin_hangup(call_id, |call| {
+                if call.handler == CallHandler::Person {
+                    return Err(refuse(
+                        "call_person_on_call",
+                        "The person took this call; it is theirs to end.",
+                        false,
+                    ));
+                }
+                Ok(())
+            })?;
             conversation.end(ConversationEnd::CallEnded);
-            let tracked = self.begin_action(call_id, |_| Ok(()))?;
             let agent_id = conversation.agent_id.clone();
             let mut snapshot = self
                 .end_tracked(

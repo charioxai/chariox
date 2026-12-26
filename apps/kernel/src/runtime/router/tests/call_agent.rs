@@ -1454,6 +1454,87 @@ fn call_agent_out_of_usage_mid_call_says_goodbye_when_nobody_takes_it() {
     });
 }
 
+#[test]
+fn row_2265_failed_call_agent_retries_hang_up_when_call_was_busy() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-2265-busy-hangup");
+    let state = rig.harness.runtime_state();
+    let call_id = call_agent_stops_on_a_usage_limit(&rig);
+    let conversation = state.calls().conversation(&call_id).expect("conversation");
+
+    // Hold the call busy as when the person presses Mute or Speaker in the same second.
+    state
+        .calls()
+        .begin_action(&call_id, |_| Ok(()))
+        .expect("hold busy action");
+
+    rig.answer_card("call_hand_over", "decline");
+    rig.until("the caller hears goodbye", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said.contains("nobody can take your call right now"))
+            && !conversation.is_agent_speaking()
+    });
+    // Ensure the first hang-up attempt hits call_busy before the person's action finishes.
+    std::thread::sleep(Duration::from_millis(120));
+    state.calls().finish_action(&call_id, None);
+
+    rig.until("the call ended after busy retry", || {
+        !rig.open_calls().iter().any(|call| call.call_id == call_id)
+    });
+    assert_eq!(
+        rig.spoken()
+            .iter()
+            .filter(|said| said.contains("nobody can take your call right now"))
+            .count(),
+        1,
+        "goodbye must be spoken once across busy retries"
+    );
+    rig.until("the person reads why", || {
+        rig.notices().iter().any(|(_, body)| {
+            body.as_deref()
+                .is_some_and(|body| body.contains("nobody took the call"))
+        })
+    });
+}
+
+#[test]
+fn row_2265_failed_call_agent_busy_retry_stops_if_person_takes_over() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-2265-busy-takeover");
+    let state = rig.harness.runtime_state();
+    let call_id = call_agent_stops_on_a_usage_limit(&rig);
+    let conversation = state.calls().conversation(&call_id).expect("conversation");
+
+    let tracked = state
+        .calls()
+        .begin_action(&call_id, |_| Ok(()))
+        .expect("hold busy action");
+
+    rig.answer_card("call_hand_over", "decline");
+    rig.until("the caller hears goodbye", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said.contains("nobody can take your call right now"))
+            && !conversation.is_agent_speaking()
+    });
+    std::thread::sleep(Duration::from_millis(120));
+
+    // The in-flight action was the person taking over the call.
+    conversation.end(crate::calls::agent_call::ConversationEnd::PersonTookOver);
+    let mut snapshot = tracked.snapshot;
+    snapshot.handler = CallHandler::Person;
+    state.calls().finish_action(&call_id, Some(snapshot));
+
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == call_id && call.handler == CallHandler::Person),
+        "busy hang-up retry must stop when the person took over the call"
+    );
+}
+
 /// Row 1273: Ready means a model that can answer. When the call agent's account is at its usage limit, Voice says
 /// which account is out and until when, and an incoming call rings the person instead of reaching a silent agent.
 #[test]
