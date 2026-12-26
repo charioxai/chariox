@@ -122,4 +122,37 @@ test('Row 1449: a live region cut from the screen shows a layer of the page once
     for (const style of ['background:linear-gradient(#000,transparent)', 'background:rgba(0,0,0,.5);inset:0 50% 0 0', 'background:rgba(200,0,0,.5)', 'background:rgba(0,0,0,.5);z-index:-1;pointer-events:none', ''])
       assert.equal((await run(layer(style), '', [68, 77, 85], true)).filter, '', style || 'no layer')
   })
+  await t.test('Row 1106: modal backdrop over pointer-events:none video is unblended and stacking-context edge cases fail closed', async () => {
+    const runPeNone = async ({ wrapStyle, modalHtml, frame }) => {
+      const page = await browser.newPage({ viewport: { width: 500, height: 400 }, deviceScaleFactor: 1 })
+      await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><body style="margin:0">${modalHtml}<div id="player" style="position:static;width:320px;height:180px"><div style="position:relative;width:320px;height:180px;pointer-events:none;${wrapStyle}"><video style="position:absolute;inset:0;width:320px;height:180px;pointer-events:none"></video></div></div></body>` }))
+      await page.goto('https://viewer.invalid/')
+      await page.addScriptTag({ content: bundle.outputFiles[0].text })
+      const live = await page.evaluate(async colour => {
+        const video = document.querySelector('video')
+        const surface = await RegionSurface.openMirror2RegionSurface(video, [320, 180], document, () => () => {}, undefined, false)
+        const source = document.createElement('canvas'); source.width = 320; source.height = 180
+        const ctx = source.getContext('2d'); ctx.fillStyle = `rgb(${colour.join(',')})`; ctx.fillRect(0, 0, 320, 180)
+        const writer = surface.sinkFactory?.().getWriter(), writeFrame = writer && (image => { void writer.write(image) })
+        for (let i = 0; i < 12; i += 1) { surface.present(source, { x: 0, y: 0, width: 320, height: 180, scale: 1, layered: true }, { sequence: i + 1, stream: 1, ...(writeFrame ? { writeFrame } : {}) }); await new Promise(done => setTimeout(done, 40)) }
+        return { readyState: video.readyState, filter: getComputedStyle(video).filter.replace('none', '') }
+      }, frame)
+      const shot = (await page.screenshot({ clip: { x: 0, y: 0, width: 320, height: 180 } })).toString('base64')
+      const at = await page.evaluate(async s => { const img = new Image(); img.src = `data:image/png;base64,${s}`; await img.decode(); const c = document.createElement('canvas'); c.width = 1; c.height = 1; const x = c.getContext('2d'); x.drawImage(img, -160, -90); return [...x.getImageData(0, 0, 1, 1).data].slice(0, 3) }, shot)
+      await page.close()
+      return { ...live, at }
+    }
+    // IBM-like rgba(22,22,22,0.5) fixed modal over pointer-events:none video: already composited frame [21,31,61] stays [21,31,61], not double-dimmed to [21,26,41].
+    const fixedModal = '<div style="position:fixed;inset:0;z-index:9999;background:rgba(22,22,22,0.5)"></div>'
+    const got = await runPeNone({ wrapStyle: '', modalHtml: fixedModal, frame: [21, 31, 61] })
+    assert.equal(got.readyState, 4)
+    assert.match(got.filter, /^brightness\(/, 'filter applied for fixed modal over pointer-events:none video')
+    near(got.at, [21, 31, 61], 'fixed modal not double-dimmed')
+    // Explicit stacking context z-index:10000 on wrapper lifts video above z-index:9999 modal -> fail closed (no filter).
+    const lifted = await runPeNone({ wrapStyle: 'z-index:10000', modalHtml: fixedModal, frame: [21, 31, 61] })
+    assert.equal(lifted.filter, '', 'higher z-index wrapper must fail closed')
+    // Earlier DOM position:relative z-index:auto overlay paints behind positioned video -> excluded (no filter).
+    const earlier = await runPeNone({ wrapStyle: '', modalHtml: '<div style="position:relative;height:0"><div style="position:relative;width:320px;height:180px;background:rgba(22,22,22,0.5)"></div></div>', frame: [21, 31, 61] })
+    assert.equal(earlier.filter, '', 'earlier DOM position:relative z-index:auto box must not match')
+  })
 })

@@ -9107,3 +9107,107 @@ test('Row 1106: custom elements with href emit inert href="#" so :host(:not([hre
     obs.dispose();
   }
 });
+
+test('Row 1106: layersOver resolves hit-testable overlays above pointer-events:none videos (ibm.com modal backdrop) while failing closed on stacking contexts', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  class FakeDOMMatrixReadOnly { constructor() { this.is2D = true; this.a = 1; this.b = 0; this.c = 0; this.d = 1; } }
+  const baseStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', position: 'static', zIndex: 'auto',
+    pointerEvents: 'auto', overflowX: 'visible', overflowY: 'visible', transform: 'none', perspective: 'none',
+    filter: 'none', backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none',
+    contain: 'none', willChange: 'auto', contentVisibility: 'visible', mixBlendMode: 'normal',
+    clipPath: 'none', maskImage: 'none', isolation: 'auto',
+    borderTopLeftRadius: '0px', borderBottomRightRadius: '0px',
+    fontFamily: 'sans-serif', backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none',
+  };
+  const runCase = ({ wrapperStyle, modalStyle, modalBefore = false }) => {
+    const styleMap = new Map();
+    const rectMap = new Map();
+    const order = [];
+    const doc = {
+      nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'pe-none-video',
+      baseURI: 'https://www.ibm.com/', location: { href: 'https://www.ibm.com/', hash: '' },
+      styleSheets: [], adoptedStyleSheets: [],
+      fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+      activeElement: null, addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+      visibilityState: 'visible', fullscreenElement: null,
+    };
+    const allNodes = [];
+    const makeNode = (tag, parent, st = {}, rect = [0, 0, 768, 842]) => {
+      const node = {
+        nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+        attributes: [], childNodes: [], children: [],
+        validity: { customError: false }, validationMessage: '',
+        parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null,
+        ownerDocument: doc, isConnected: true, assignedSlot: null, shadowRoot: null, nextElementSibling: null,
+        scrollLeft: 0, scrollTop: 0, scrollWidth: rect[2], scrollHeight: rect[3],
+        clientLeft: 0, clientTop: 0, clientWidth: rect[2], clientHeight: rect[3], offsetWidth: rect[2], offsetHeight: rect[3],
+        getAttribute: () => null, hasAttribute: () => false,
+        getRootNode: () => doc,
+        contains: (other) => { for (let c = other; c; c = c.parentNode) if (c === node) return true; return false; },
+        compareDocumentPosition: (other) => order.indexOf(node) < order.indexOf(other) ? 4 : 2,
+        getBoundingClientRect: () => ({ x: rect[0], y: rect[1], left: rect[0], top: rect[1], width: rect[2], height: rect[3], right: rect[0] + rect[2], bottom: rect[1] + rect[3] }),
+        matches: () => false, querySelectorAll: () => [],
+      };
+      if (parent) {
+        const prev = parent.children[parent.children.length - 1];
+        if (prev) prev.nextElementSibling = node;
+        parent.childNodes.push(node); parent.children.push(node);
+      }
+      styleMap.set(node, { ...baseStyle, ...st });
+      rectMap.set(node, rect);
+      allNodes.push(node);
+      order.push(node);
+      return node;
+    };
+    const html = makeNode('html', null);
+    const body = makeNode('body', html);
+    doc.documentElement = html; doc.body = body; doc.childNodes = [html]; html.parentNode = doc;
+    doc.getElementsByTagName = () => allNodes;
+    let modal = null;
+    if (modalBefore) modal = makeNode('div', body, modalStyle, [0, 0, 768, 842]);
+    const player = makeNode('c4d-video-player', body, { position: 'static', pointerEvents: 'auto' }, [32, 0, 704, 293]);
+    const wrap = makeNode('div', player, { position: 'relative', pointerEvents: 'none', ...wrapperStyle }, [32, 0, 704, 293]);
+    const video = makeNode('video', wrap, { position: 'absolute', pointerEvents: 'none' }, [32, 0, 704, 293]);
+    video.readyState = 4; video.videoWidth = 704; video.videoHeight = 293;
+    if (!modalBefore) modal = makeNode('div', body, modalStyle, [0, 0, 768, 842]);
+    // Pointer-events:none video and wrapper are omitted from elementsFromPoint, just like Chromium.
+    doc.elementsFromPoint = () => [modal, player, body, html];
+    const win = {
+      document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+      DOMMatrixReadOnly: FakeDOMMatrixReadOnly, AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+      ShadowRoot: function ShadowRoot() {}, devicePixelRatio: 1, innerWidth: 768, innerHeight: 842, scrollX: 0, scrollY: 0,
+      getComputedStyle: (el) => styleMap.get(el) ?? baseStyle, addEventListener() {}, removeEventListener() {},
+      setTimeout, clearTimeout, requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
+      performance: { now: () => 0 },
+    };
+    win.window = win; win.top = win; win.parent = win; doc.defaultView = win;
+    vm.runInNewContext(mirror2ObserverExpression(), { ...win, globalThis: win, window: win, document: doc });
+    const obs = win.__charioxMirror2.get('s-pe-none');
+    try {
+      const snap = obs.snapshot();
+      const vidRec = snap.nodes.find(r => r.tag === 'video');
+      return JSON.parse(JSON.stringify(obs.videoLayers(vidRec.id)));
+    } finally {
+      obs.dispose();
+    }
+  };
+  assert.deepEqual(
+    runCase({ wrapperStyle: {}, modalStyle: { position: 'fixed', zIndex: '9999', backgroundColor: 'rgba(22, 22, 22, 0.5)' } }),
+    [[22, 22, 22, 0.5]],
+    'fixed high-z modal backdrop over pointer-events:none video is detected via hit-testable ancestor',
+  );
+  assert.deepEqual(
+    runCase({ wrapperStyle: { zIndex: '10000' }, modalStyle: { position: 'fixed', zIndex: '9999', backgroundColor: 'rgba(22, 22, 22, 0.5)' } }),
+    [],
+    'explicit stacking-context z-index on pointer-events:none wrapper fails closed',
+  );
+  assert.deepEqual(
+    runCase({ wrapperStyle: {}, modalStyle: { position: 'relative', zIndex: 'auto', backgroundColor: 'rgba(22, 22, 22, 0.5)' }, modalBefore: true }),
+    [],
+    'earlier DOM position:relative z-index:auto box paints behind positioned video and is excluded',
+  );
+});

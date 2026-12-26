@@ -3365,9 +3365,39 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
       }
       // The others stand above the video in the hit tests at its middle and near its corners.
-      const over = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95]].map(([x, y]) => {
-        const hits = node.getRootNode().elementsFromPoint(left + (right - left) * x, top + (bottom - top) * y), at = hits.indexOf(node);
-        return at < 0 ? [] : hits.slice(0, at);
+      // When the video (and its player wrappers, e.g. Kaltura on ibm.com) has pointer-events: none, elementsFromPoint omits
+      // the video itself; fall back to the nearest hit-testable ancestor if no intervening node creates a stacking context.
+      let hitTarget = node, peFallback = false, positionedBetween = false;
+      if (styleAt(node).pointerEvents === 'none') {
+        peFallback = true;
+        let cur = node;
+        while (cur?.nodeType === 1 && styleAt(cur).pointerEvents === 'none') {
+          const cs = styleAt(cur);
+          if (cs.position === 'fixed' || cs.position === 'sticky' || (cs.position !== 'static' && cs.zIndex !== 'auto') || cs.isolation === 'isolate' || cs.transform !== 'none' || Number(cs.opacity) < 1 || cs.filter !== 'none' || (cs.backdropFilter && cs.backdropFilter !== 'none') || cs.mixBlendMode !== 'normal' || cs.clipPath !== 'none' || (cs.maskImage && cs.maskImage !== 'none')) {
+            cur = null; break;
+          }
+          if (cs.position !== 'static') positionedBetween = true;
+          cur = cur.parentElement;
+        }
+        hitTarget = cur?.nodeType === 1 && cur.getRootNode() === node.getRootNode() ? cur : null;
+      }
+      const aboveFallback = hit => {
+        if (!peFallback) return true;
+        if (hitTarget.contains(hit)) {
+          const hs = styleAt(hit);
+          if (positionedBetween && hs.position === 'static') return false;
+          return level(hs) > 0 || (level(hs) === 0 && (node.compareDocumentPosition(hit) & 4) !== 0);
+        }
+        if (!positionedBetween) return true;
+        for (let up = hit; up?.nodeType === 1 && !up.contains(hitTarget); up = up.parentElement) {
+          const us = styleAt(up);
+          if (us.position !== 'static' && (level(us) > 0 || (level(us) === 0 && (node.compareDocumentPosition(up) & 4) !== 0))) return true;
+        }
+        return false;
+      };
+      const over = !hitTarget ? [[]] : [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95]].map(([x, y]) => {
+        const hits = node.getRootNode().elementsFromPoint(left + (right - left) * x, top + (bottom - top) * y), at = hits.indexOf(hitTarget);
+        return at < 0 ? [] : hits.slice(0, at).filter(aboveFallback);
       });
       for (const at of over[0].reverse()) if (!found.includes(at) && over.every(hits => hits.includes(at))) found.push(at);
       return found.map(layer).filter(Boolean);
