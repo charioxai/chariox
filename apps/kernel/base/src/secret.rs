@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
@@ -26,6 +29,8 @@ pub use http_boundary::HttpSecretBoundary;
 use http_boundary::{decode_http_response, http_error};
 pub mod private_text;
 mod vault;
+pub use vault::VaultGuardClaim;
+pub use vault::VaultLockReason;
 pub use vault::chariox_encrypted_vault_unlock_snapshot;
 pub use vault::chariox_vault_held_for_another;
 pub use vault::chariox_vault_lock_reason;
@@ -42,13 +47,18 @@ pub use vault::take_chariox_vault_single_use_unlock;
 use vault::vault_store_for_config;
 pub use vault::vault_store_for_config as web_bot_auth_vault_store;
 pub use vault::with_seed_import_vault_writes;
-pub use vault::VaultGuardClaim;
-pub use vault::VaultLockReason;
-#[cfg(unix)]
-pub use vault::{adopt_vault_unlocks, hand_over_vault_unlocks};
+#[cfg(any(test, feature = "test-support"))]
 pub use vault::{
+    CharioxEncryptedCredentialVaultStore, chariox_vault_locked_state,
+    create_chariox_encrypted_vault_for_test, expire_chariox_encrypted_vault_for_test,
+    fail_next_vault_dir_sync_for_test,
+};
+pub use vault::{
+    CharioxVaultUnlockStatus, CredentialVaultStore, SeedVaultImportOutcome,
+    TransferredVaultSnapshot, TransferredVaultSourceBinding, VaultKeySeed, VaultLockCause,
+    VaultLockedState, VaultPasskeyVerifier, VaultUnlockLease,
     change_chariox_encrypted_vault_passphrase, chariox_encrypted_vault_status,
-    chariox_vault_single_use_unlocked, clear_all_chariox_encrypted_vault_unlocks,
+    chariox_vault_single_use_unlocked, clear_chariox_encrypted_vault_unlock,
     clear_vault_unlock_at_start, create_or_reopen_vault_from_key_seed_marked,
     create_vault_from_key_seed, export_transferred_vault_snapshot,
     export_transferred_vault_snapshot_filtered, export_vault_key_seed,
@@ -59,16 +69,10 @@ pub use vault::{
     seed_vault_rollback_deletable, sync_chariox_encrypted_vault, unlock_chariox_encrypted_vault,
     unlock_existing_chariox_encrypted_vault, validate_installed_transferred_vault,
     validate_transferred_vault_snapshot_for_export, vault_owned_by_seed,
-    vault_unlock_at_start_enabled, CharioxVaultUnlockStatus, CredentialVaultStore,
-    SeedVaultImportOutcome, TransferredVaultSnapshot, TransferredVaultSourceBinding, VaultKeySeed,
-    VaultLockCause, VaultLockedState, VaultPasskeyVerifier, VaultUnlockLease,
+    vault_unlock_at_start_enabled,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use vault::{
-    chariox_vault_locked_state, create_chariox_encrypted_vault_for_test,
-    expire_chariox_encrypted_vault_for_test, fail_next_vault_dir_sync_for_test,
-    CharioxEncryptedCredentialVaultStore,
-};
+#[cfg(unix)]
+pub use vault::{adopt_vault_unlocks, hand_over_vault_unlocks};
 pub use vault::{is_vault_companion, normalize_vault_path};
 
 #[cfg(any(test, feature = "test-support"))]
@@ -851,7 +855,7 @@ impl RuntimeSecretService {
                 return Err(secret_error(
                     "credential_policy",
                     "a workspace secret needs a command or file destination".into(),
-                ))
+                ));
             }
         };
         let credential = self.credential(credential_id)?;
@@ -1150,7 +1154,9 @@ impl RuntimeSecretService {
         if !bound_origin_matches || binding.value_kind != crate::config::VaultValueKind::Secret {
             return Err(secret_error(
                 "credential_policy",
-                format!("this sign-in takes a Vault entry bound to the site {origin}; pick or create that one"),
+                format!(
+                    "this sign-in takes a Vault entry bound to the site {origin}; pick or create that one"
+                ),
             ));
         }
         // A person's entry allows Browser use; one `copy_for_use` made for the site allows Http.
