@@ -1,6 +1,6 @@
 import {prepareBrowserImportRequest,approveBrowserImportRequest,cancelBrowserImportRequest,
   claimBrowserImportSourceRequest,authorizeBrowserImportSourceRequest}
-  from '../../packages/kernel-client/src/browser-import-requests.ts';
+  from '../../packages/kernel-client/dist/browser-import-requests.js';
 
 const requests = {
   PrepareBrowserImport:[prepareBrowserImportRequest,'prepared'],
