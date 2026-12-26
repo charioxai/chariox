@@ -15,8 +15,8 @@ use crate::meter::{ConnectionMeter, Direction, CONTROL_SCOPE};
 use crate::outgoing::SendRefused;
 use crate::protocol::{
     canonical_peer_daemon_id, ClientTarget, DaemonRegistration, EncryptedRelayPayload,
-    RelayCallerIdentity, RelayConnectionRole, RelayEnvelope, RelayError, TARGET_BACKPRESSURE_CODE,
-    TARGET_NOT_CONNECTED_CODE,
+    RelayCallerIdentity, RelayConnectionRole, RelayEnvelope, RelayError, REPLY_BACKPRESSURE_CODE,
+    TARGET_BACKPRESSURE_CODE, TARGET_NOT_CONNECTED_CODE,
 };
 use crate::registry::{
     ActiveEventRoute, DaemonKey, PendingClientRequest, PendingDaemonPeerRequest,
@@ -1482,7 +1482,7 @@ pub(super) fn finish_delivery(
                     from_daemon_id: from_daemon_id.to_owned(),
                     encrypted_response: None,
                     error: Some(relay_error(
-                        TARGET_BACKPRESSURE_CODE,
+                        REPLY_BACKPRESSURE_CODE,
                         "the relay queue carrying the peer reply is full",
                         true,
                     )),

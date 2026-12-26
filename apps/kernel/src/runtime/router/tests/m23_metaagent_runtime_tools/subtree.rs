@@ -902,10 +902,11 @@ async fn remote_refusal() {
         !unresolved(&missing_dir),
         "a worker's answered refusal settles the obligation"
     );
-    // The worker dropped off after the request went out, or ran it and no longer keeps its
-    // answer: it may have created the agent.
+    // The worker dropped off after the request went out, or ran it and its reply could not get
+    // back: it may have created the agent.
     for (code, retryable) in [
         ("target_disconnected", true),
+        (chariox_relay::protocol::REPLY_BACKPRESSURE_CODE, true),
         ("peer_answer_no_longer_kept", false),
         ("peer_direct_disconnected", true),
         ("peer_direct_ambiguous_disconnect", false),
