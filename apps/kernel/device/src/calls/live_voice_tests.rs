@@ -4304,3 +4304,117 @@ async fn row2240_caller_hangup_during_outage_ends_reconnect_promptly() {
     );
     assert_eq!(phone.service.live_voice.sessions.active_session_count(), 0);
 }
+
+#[test]
+fn row2240_hold_phrase_matches_call_language() {
+    assert_eq!(
+        super::live_voice::reconnect_hold_phrase("en"),
+        "One moment, please."
+    );
+    assert_eq!(
+        super::live_voice::reconnect_hold_phrase("en-US"),
+        "One moment, please."
+    );
+    assert_eq!(
+        super::live_voice::reconnect_hold_phrase("es"),
+        "Un momento, por favor."
+    );
+    assert_eq!(
+        super::live_voice::reconnect_hold_phrase("de-DE"),
+        "Einen Moment, bitte."
+    );
+    assert_eq!(
+        super::live_voice::reconnect_hold_phrase("fr"),
+        "Un instant, s'il vous plaît."
+    );
+    assert_eq!(
+        super::live_voice::reconnect_hold_phrase("fi"),
+        "Hetki pieni."
+    );
+    assert_eq!(
+        super::live_voice::reconnect_hold_phrase("pt-BR"),
+        "Um momento, por favor."
+    );
+}
+
+#[tokio::test]
+async fn row2240_mid_answer_outage_over_2s_plays_local_hold_phrase_once() {
+    // Connection #1 transcribes the caller's question and drops before answering; connection #2
+    // takes 2.5 s (> 2 s hold cue threshold) so the caller hears "One moment, please." once.
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsAfterTranscript, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(2_500)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2240-hold-phrase-once",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    voice.answers_next("Your flight is at seven.", 120);
+    phone.voice.speech(3);
+    until_line(&phone, &call_id, "Your flight is at seven.").await;
+
+    let hold_count = phone
+        .voice
+        .spoken()
+        .iter()
+        .filter(|line| line.as_str() == "One moment, please.")
+        .count();
+    assert_eq!(
+        hold_count,
+        1,
+        "caller must hear local hold phrase exactly once during a >2 s mid-answer outage: {:?}",
+        phone.voice.spoken()
+    );
+    assert!(conversation.is_live());
+    assert!(!conversation.live_voice_stopped());
+}
+
+#[tokio::test]
+async fn row2240_short_outage_under_2s_plays_no_hold_phrase() {
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsAfterTranscript, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(200)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2240-no-hold-short",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    voice.answers_next("Your flight is at seven.", 120);
+    phone.voice.speech(3);
+    until_line(&phone, &call_id, "Your flight is at seven.").await;
+
+    assert!(
+        phone
+            .voice
+            .spoken()
+            .iter()
+            .all(|line| line.as_str() != "One moment, please."),
+        "brief <2 s reconnect must not play a hold phrase: {:?}",
+        phone.voice.spoken()
+    );
+    assert!(conversation.is_live());
+}

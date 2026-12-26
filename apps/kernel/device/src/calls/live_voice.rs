@@ -52,6 +52,37 @@ const EARLY_WORDS_CHUNK: usize = 5;
 /// How long a new live voice has to start its opening line. A voice that cannot talk (no credit, a refused key, a
 /// service error) fails within it, before the call depends on it.
 const OPENING_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+/// After this much silence while reconnecting mid-answer, play one short local hold phrase offline.
+pub(crate) const RECONNECT_HOLD_CUE_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Offline local voice used to play one short hold phrase when live voice reconnects silently
+/// for more than [`RECONNECT_HOLD_CUE_DELAY`] in the middle of an answer.
+#[derive(Clone)]
+pub struct LocalHoldVoice {
+    pub tts: Arc<dyn crate::voice::engine::TtsEngine>,
+    pub voice_dir: std::path::PathBuf,
+    pub voice: crate::voice::catalog::VoiceSpec,
+}
+
+/// Short, true local hold sentence in the call's language (played at most once per outage).
+pub(super) fn reconnect_hold_phrase(language: &str) -> &'static str {
+    let primary = language
+        .trim()
+        .split(['-', '_'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match primary.as_str() {
+        "es" => "Un momento, por favor.",
+        "de" => "Einen Moment, bitte.",
+        "fr" => "Un instant, s'il vous plaît.",
+        "it" => "Un momento, per favore.",
+        "pt" => "Um momento, por favor.",
+        "fi" => "Hetki pieni.",
+        "nl" => "Een moment, alstublieft.",
+        _ => "One moment, please.",
+    }
+}
 
 /// Default retry backoffs when Live Voice fails transiently on call start.
 pub fn default_start_retry_backoffs() -> Vec<std::time::Duration> {
@@ -606,6 +637,7 @@ pub async fn run_live_voice(
     capture: Box<dyn CallAudioCapture>,
     sink: Arc<dyn CallAudioSink>,
     deadline: tokio::time::Instant,
+    local_hold: LocalHoldVoice,
 ) -> LiveEnd {
     let stop_flag = Arc::new(AtomicBool::new(false));
     let (frame_tx, mut frame_rx) = mpsc::channel(CAPTURE_CHANNEL_CAPACITY);
@@ -1261,6 +1293,18 @@ pub async fn run_live_voice(
             }
         };
         early_frames = std::mem::take(&mut uncommitted_caller_audio);
+        let hold_cue = (was_mid_reply || turn_tracker.awaiting_reply() || early_frames.voiced)
+            .then(|| {
+                let phrase = reconnect_hold_phrase(&local_hold.voice.language);
+                ReconnectHoldCue {
+                    voice: local_hold.clone(),
+                    phrase,
+                    delay: RECONNECT_HOLD_CUE_DELAY,
+                    silence_since: None,
+                    triggered: false,
+                    synth: None,
+                }
+            });
         let mut pump = CallReconnectPump {
             conversation: &conversation,
             frame_rx: &mut frame_rx,
@@ -1278,6 +1322,7 @@ pub async fn run_live_voice(
                 last_downlink_in_hz,
                 tick: &mut tick,
             },
+            hold_cue,
             deadline,
         };
         let params = ReconnectParams {
@@ -1410,13 +1455,68 @@ pub async fn run_live_voice(
     }
 }
 
+struct ReconnectHoldCue {
+    voice: LocalHoldVoice,
+    phrase: &'static str,
+    delay: std::time::Duration,
+    silence_since: Option<Instant>,
+    triggered: bool,
+    synth: Option<tokio::task::JoinHandle<Result<Vec<u8>, DaemonError>>>,
+}
+
+impl Drop for ReconnectHoldCue {
+    fn drop(&mut self) {
+        if let Some(task) = self.synth.take() {
+            task.abort();
+        }
+    }
+}
+
 struct CallReconnectPump<'a> {
     conversation: &'a Arc<AgentConversation>,
     frame_rx: &'a mut mpsc::Receiver<Vec<u8>>,
     early: &'a mut EarlyWords,
     caller_voice: &'a mut BargeInDetector,
     playback: ReconnectPlayback<'a>,
+    hold_cue: Option<ReconnectHoldCue>,
     deadline: tokio::time::Instant,
+}
+
+impl CallReconnectPump<'_> {
+    fn maybe_trigger_hold_cue(&mut self) {
+        let Some(cue) = self.hold_cue.as_mut() else {
+            return;
+        };
+        if cue.triggered {
+            return;
+        }
+        if !self.playback.outbound.is_empty() || self.conversation.is_muted() {
+            cue.silence_since = None;
+            return;
+        }
+        let since = *cue.silence_since.get_or_insert_with(Instant::now);
+        if since.elapsed() < cue.delay {
+            return;
+        }
+        cue.triggered = true;
+        let voice = cue.voice.clone();
+        let phrase = cue.phrase;
+        cue.synth = Some(tokio::task::spawn_blocking(move || {
+            let audio = voice
+                .tts
+                .synthesize(&voice.voice_dir, &voice.voice, phrase)?;
+            let mut pcm = if audio.sample_rate_hz == DEFAULT_CALL_SAMPLE_RATE_HZ {
+                audio.pcm
+            } else {
+                let mut resampler =
+                    Pcm16Resampler::new(audio.sample_rate_hz, DEFAULT_CALL_SAMPLE_RATE_HZ);
+                resampler.process(&audio.pcm)
+            };
+            let mut hpf = TelephonyHighPass::new(DEFAULT_CALL_SAMPLE_RATE_HZ);
+            hpf.process_in_place(&mut pcm);
+            Ok(pcm)
+        }));
+    }
 }
 
 impl ReconnectPump for CallReconnectPump<'_> {
@@ -1434,6 +1534,10 @@ impl ReconnectPump for CallReconnectPump<'_> {
                 if self.is_ended() {
                     return;
                 }
+                let has_synth = self
+                    .hold_cue
+                    .as_ref()
+                    .is_some_and(|cue| cue.synth.is_some());
                 tokio::select! {
                     frame = self.frame_rx.recv() => {
                         let Some(frame) = frame else { return };
@@ -1443,10 +1547,67 @@ impl ReconnectPump for CallReconnectPump<'_> {
                         self.conversation.caller_sound(&frame, voiced);
                         self.early.hear(frame, voiced);
                     }
+                    synth_res = async {
+                        self.hold_cue
+                            .as_mut()
+                            .expect("guarded by has_synth")
+                            .synth
+                            .as_mut()
+                            .expect("guarded by has_synth")
+                            .await
+                    }, if has_synth => {
+                        let (phrase, language) = {
+                            let cue = self.hold_cue.as_mut().expect("guarded by has_synth");
+                            cue.synth = None;
+                            (cue.phrase, cue.voice.voice.language.clone())
+                        };
+                        match synth_res {
+                            Ok(Ok(pcm)) if !pcm.is_empty() && !self.conversation.is_muted() => {
+                                crate::logging::info_with_fields(
+                                    "calls.voice",
+                                    "played local reconnect hold phrase",
+                                    serde_json::json!({
+                                        "call_id": self.conversation.call_id,
+                                        "phrase": phrase,
+                                        "language": language,
+                                        "pcm_bytes": pcm.len(),
+                                    }),
+                                );
+                                self.playback.outbound.extend(pcm);
+                                if !self.playback.pump(self.conversation) {
+                                    return;
+                                }
+                            }
+                            Ok(Ok(_)) => {}
+                            Ok(Err(error)) => {
+                                crate::logging::warn_with_fields(
+                                    "calls.voice",
+                                    "local reconnect hold phrase unavailable",
+                                    serde_json::json!({
+                                        "call_id": self.conversation.call_id,
+                                        "phrase": phrase,
+                                        "error": error.to_string(),
+                                    }),
+                                );
+                            }
+                            Err(error) => {
+                                crate::logging::warn_with_fields(
+                                    "calls.voice",
+                                    "local reconnect hold phrase task failed",
+                                    serde_json::json!({
+                                        "call_id": self.conversation.call_id,
+                                        "phrase": phrase,
+                                        "error": error.to_string(),
+                                    }),
+                                );
+                            }
+                        }
+                    }
                     _ = self.playback.tick.tick() => {
                         if !self.playback.pump(self.conversation) {
                             return;
                         }
+                        self.maybe_trigger_hold_cue();
                     }
                 }
             }

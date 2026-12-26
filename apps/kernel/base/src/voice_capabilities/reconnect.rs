@@ -195,6 +195,11 @@ impl TurnReplyTracker {
         }
     }
 
+    /// True when the user completed a turn and no reply has started/played yet.
+    pub fn awaiting_reply(&self) -> bool {
+        self.awaiting_reply_to_user
+    }
+
     /// Computes what the reconnected session should proactively resume when no new user speech was
     /// buffered during the gap.
     pub fn plan_resume(

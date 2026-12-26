@@ -1336,12 +1336,18 @@ pub fn start_voice(
                     let started = tokio::time::Instant::now();
                     let deadline =
                         started + Duration::from_secs(u64::from(config.max_call_duration_secs));
+                    let local_hold = super::live_voice::LocalHoldVoice {
+                        tts: Arc::clone(&tts),
+                        voice_dir: config.voice_dir.clone(),
+                        voice: config.voice.clone(),
+                    };
                     match runtime.block_on(run_live_voice(
                         conversation.clone(),
                         live,
                         capture,
                         sink.clone(),
                         deadline,
+                        local_hold,
                     )) {
                         LiveEnd::Ended => {
                             conversation.attach_sink(None);
