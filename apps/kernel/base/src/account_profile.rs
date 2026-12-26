@@ -7660,18 +7660,19 @@ mod tests {
     #[test]
     fn row_1273_has_usage_meter_ignores_synthetic_provider_refusal_and_stale_meters() {
         let now = PROVIDER_USAGE_STALE_AFTER_MS * 2;
-        let root =
-            std::env::temp_dir().join(format!("chariox-has-usage-meter-{}", uuid::Uuid::new_v4()));
-        let registry = ProviderAccountProfileRegistry::new(root.clone());
+        let (root, registry) = fixture();
         let created = registry
             .create_managed("owner-1", "claude", "Primary")
             .unwrap();
         let mut profile = registry
-            .set_auth_state(
+            .update_observation(
                 "owner-1",
                 "claude",
                 &created.profile_id,
                 ProviderAccountAuthState::Authenticated,
+                None,
+                None,
+                None,
                 None,
             )
             .unwrap();

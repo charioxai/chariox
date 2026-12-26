@@ -6785,9 +6785,9 @@ fn row_1273_usage_limit_without_named_end_and_no_meter_allows_next_call_to_try()
         },
     });
     assert!(
-        rig.open_calls()
-            .iter()
-            .any(|call| call.call_id == call_2.call_id && call.handler == CallHandler::Agent),
+        rig.open_calls().iter().any(|call| {
+            call.call_id == call_2.call_id && matches!(call.handler, CallHandler::Agent { .. })
+        }),
         "next call must be allowed to try the call agent"
     );
     rig.call(CallCommand::Hangup {
@@ -6905,10 +6905,7 @@ fn row_1273_real_provider_refusal_mark_without_meter_does_not_trap_call_agent() 
 
     // Confirm the real refusal path wrote a synthetic provider.refusal meter.
     let profile_after = registry
-        .list_for_owner(&account_owner)
-        .unwrap()
-        .into_iter()
-        .find(|p| p.profile_id == account.profile_id)
+        .get(&account_owner, "claude", &account.profile_id)
         .unwrap();
     assert!(
         profile_after
