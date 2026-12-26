@@ -26,6 +26,12 @@ export function position(panel: HTMLElement, left: number, top: number, view: Wi
   if (panel.style.top !== nextTop) panel.style.top = nextTop
 }
 
+export type SubmenuPlacement = "right" | "left" | "below" | "above"
+
+export function isStackedPlacement(placement: SubmenuPlacement | null): boolean {
+  return placement === "below" || placement === "above"
+}
+
 /**
  * Places a submenu beside its parent panel when either side fits inside the viewport.
  * On narrow viewports where neither side has room without overlapping the parent menu, stacks the
@@ -37,7 +43,7 @@ export function positionSubmenu(
   targetTop: number,
   view: Window,
   avoid: FlyoutRect = parent,
-) {
+): SubmenuPlacement {
   const panelWidth = panel.offsetWidth
   const panelHeight = panel.style.maxHeight ? Math.max(panel.offsetHeight, panel.scrollHeight) : panel.offsetHeight
   const fitsRight = parent.right + SUBMENU_GAP + panelWidth <= view.innerWidth - MARGIN
@@ -46,13 +52,16 @@ export function positionSubmenu(
   let left: number
   let top: number
   let maxHeight = ""
+  let placement: SubmenuPlacement
 
   if (fitsRight) {
     left = parent.right + SUBMENU_GAP
     top = targetTop
+    placement = "right"
   } else if (fitsLeft) {
     left = parent.left - SUBMENU_GAP - panelWidth
     top = targetTop
+    placement = "left"
   } else {
     left = parent.left
     const belowTop = avoid.bottom + SUBMENU_GAP
@@ -60,16 +69,24 @@ export function positionSubmenu(
     const aboveSpace = Math.max(0, avoid.top - SUBMENU_GAP - MARGIN)
     if (panelHeight <= belowSpace) {
       top = belowTop
+      placement = "below"
     } else if (panelHeight <= aboveSpace) {
       top = avoid.top - SUBMENU_GAP - panelHeight
+      placement = "above"
     } else if (belowSpace >= aboveSpace && belowSpace >= MIN_STACKED_HEIGHT) {
       top = belowTop
       maxHeight = `${Math.floor(belowSpace)}px`
+      placement = "below"
     } else if (aboveSpace >= MIN_STACKED_HEIGHT) {
       top = MARGIN
       maxHeight = `${Math.floor(aboveSpace)}px`
+      placement = "above"
+    } else if (belowSpace >= aboveSpace) {
+      top = belowTop
+      placement = "below"
     } else {
-      top = belowSpace >= aboveSpace ? belowTop : MARGIN
+      top = MARGIN
+      placement = "above"
     }
   }
 
@@ -81,6 +98,7 @@ export function positionSubmenu(
   if (panel.style.maxHeight !== maxHeight) panel.style.maxHeight = maxHeight
   if (panel.style.left !== nextLeft) panel.style.left = nextLeft
   if (panel.style.top !== nextTop) panel.style.top = nextTop
+  return placement
 }
 
 export function moveMenuFocus(event: ReactKeyboardEvent<HTMLElement>) {

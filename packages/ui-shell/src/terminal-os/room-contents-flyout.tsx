@@ -5,7 +5,7 @@ import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 
 warmHeadStyle("project-flyout", projectFlyoutStyles)
 import { useMenuKeys } from "./use-choice-menu.js"
-import { moveMenuFocus, position, positionSubmenu } from "./flyout-position.js"
+import { isStackedPlacement, moveMenuFocus, position, positionSubmenu, type SubmenuPlacement } from "./flyout-position.js"
 import { reportUiError } from "./ui-error.js"
 // The prototype's Room-tile flyout: its contents branches live beside the tile.
 import { KernelStatus } from "./kernel-status.js"
@@ -44,6 +44,8 @@ export const RoomContentsFlyout = memo(function RoomContentsFlyout({ navigator, 
   readonly onConfirmDelete?: (agent: AgentSummary, host: HTMLElement) => void
 }) {
   const layer = useRef<HTMLDivElement | null>(null), primary = useRef<HTMLElement | null>(null), secondary = useRef<HTMLElement | null>(null), tertiary = useRef<HTMLElement | null>(null)
+  const secondaryPlacement = useRef<SubmenuPlacement | null>(null)
+  const tertiaryPlacement = useRef<SubmenuPlacement | null>(null)
   const [branch, setBranch] = useState<{ readonly kind: Branch; readonly anchor: HTMLElement; readonly keyboard?: boolean } | null>(null)
   const [details, setDetails] = useState<{ readonly agent: AgentSummary; readonly anchor: HTMLElement } | null>(null)
   const members = useRoomCollaborators(navigator, kernel.id, entry.room.id, true)
@@ -80,7 +82,9 @@ export const RoomContentsFlyout = memo(function RoomContentsFlyout({ navigator, 
       position(panel, rect.right + 7, rect.top, view)
       if (secondary.current && branch) {
         const parent = panel.getBoundingClientRect(), target = branch.anchor.getBoundingClientRect()
-        positionSubmenu(secondary.current, parent, target.top, view)
+        secondaryPlacement.current = positionSubmenu(secondary.current, parent, target.top, view)
+      } else {
+        secondaryPlacement.current = null
       }
       if (tertiary.current && secondary.current && details) {
         const primaryRect = panel.getBoundingClientRect()
@@ -91,7 +95,9 @@ export const RoomContentsFlyout = memo(function RoomContentsFlyout({ navigator, 
           top: Math.min(primaryRect.top, parent.top),
           bottom: Math.max(primaryRect.bottom, parent.bottom),
         }
-        positionSubmenu(tertiary.current, parent, target.top, view, avoid)
+        tertiaryPlacement.current = positionSubmenu(tertiary.current, parent, target.top, view, avoid)
+      } else {
+        tertiaryPlacement.current = null
       }
     }
     const schedulePlace = () => {
@@ -139,7 +145,7 @@ export const RoomContentsFlyout = memo(function RoomContentsFlyout({ navigator, 
       <section ref={primary} className="session-flyout-panel session-flyout-primary session-flyout-positioned" aria-label={`${entry.room.title} details`} onKeyDown={moveMenuFocus}>
         <div className="session-flyout-details session-preview-metadata"><div className="session-detail-row"><span><KernelStatus connectivity={kernel.connectivity} name={kernel.name} kernelId={kernel.id} />Machine</span><strong>{kernel.name}</strong></div></div>
         <div className="session-flyout-groups" role="menu" aria-label="Session contents">
-          {([{ kind: "agents", icon: "agent", label: "Agents", count: entry.agents.length }, { kind: "workflows", icon: "workflow", label: "Workflows", count: entry.workflows.length }, { kind: "collaborators", icon: "people", label: "Collaborators", count: collaborators.length }] as const).map(group => <ActionControl key={group.kind} action="room.open"><button type="button" className={`session-flyout-node${branch?.kind === group.kind ? " flyout-expanded" : ""}`} data-sidebar-flyout-group={group.kind} role="menuitem" aria-haspopup="true" aria-expanded={branch?.kind === group.kind} onPointerEnter={event => choose(group.kind, event.currentTarget)} onFocus={event => choose(group.kind, event.currentTarget)} onKeyDown={event => { if (event.key === "ArrowRight") { event.preventDefault(); event.stopPropagation(); setBranch({ kind: group.kind, anchor: event.currentTarget, keyboard: true }) } }} onClick={event => choose(group.kind, event.currentTarget)}><Icon name={group.icon} /><span>{group.label}</span><strong>{group.count}</strong><Icon name="chevron" /></button></ActionControl>)}
+          {([{ kind: "agents", icon: "agent", label: "Agents", count: entry.agents.length }, { kind: "workflows", icon: "workflow", label: "Workflows", count: entry.workflows.length }, { kind: "collaborators", icon: "people", label: "Collaborators", count: collaborators.length }] as const).map(group => <ActionControl key={group.kind} action="room.open"><button type="button" className={`session-flyout-node${branch?.kind === group.kind ? " flyout-expanded" : ""}`} data-sidebar-flyout-group={group.kind} role="menuitem" aria-haspopup="true" aria-expanded={branch?.kind === group.kind} onPointerEnter={event => { if (branch && isStackedPlacement(secondaryPlacement.current)) return; choose(group.kind, event.currentTarget) }} onFocus={event => choose(group.kind, event.currentTarget)} onKeyDown={event => { if (event.key === "ArrowRight") { event.preventDefault(); event.stopPropagation(); setBranch({ kind: group.kind, anchor: event.currentTarget, keyboard: true }) } }} onClick={event => choose(group.kind, event.currentTarget)}><Icon name={group.icon} /><span>{group.label}</span><strong>{group.count}</strong><Icon name="chevron" /></button></ActionControl>)}
         </div>
         <div className="session-flyout-actions" aria-label="Room actions">
           <ActionControl action="room.rename"><button type="button" className="session-flyout-action" data-sidebar-flyout-action="rename" disabled={busy} onClick={event => setAction({ kind: "rename", anchor: event.currentTarget })}><Icon name="edit" /><span>Edit name</span></button></ActionControl>
@@ -149,7 +155,7 @@ export const RoomContentsFlyout = memo(function RoomContentsFlyout({ navigator, 
       </section>
       {branch ? <section ref={secondary} className="session-flyout-panel session-flyout-secondary" onKeyDown={event => { if (event.key === "ArrowLeft") { event.preventDefault(); event.stopPropagation(); branch.anchor.focus() } else moveMenuFocus(event) }} aria-label={branch.kind === "agents" ? "Agents" : branch.kind === "workflows" ? "Workflows" : "Collaborators"}><div className="session-flyout-list">
         {branch.kind === "workflows" ? entry.workflows.map(workflow => <ActionControl key={workflow.id} action="workflow.open"><button type="button" className="session-branch-entry" data-sidebar-flyout-workflow={workflow.id} onClick={() => { openWorkflow(workflow.id, workflow.name); close() }}><span className="session-branch-mark">{workflow.name[0] || "?"}</span><strong data-tooltip={workflow.name} data-tooltip-overflow="">{workflow.name}</strong></button></ActionControl>) : null}
-        {branch.kind === "agents" ? orderAgentsByActivity(entry.agents, agent => agent.createdAtMs).map(agent => <ActionControl key={agent.id} action="room.open"><button type="button" className={`session-branch-entry session-agent-entry${details?.agent.id === agent.id ? " flyout-expanded" : ""}`} data-sidebar-flyout-agent={agent.id} aria-haspopup="menu" aria-expanded={details?.agent.id === agent.id} onPointerEnter={event => setDetails({ agent, anchor: event.currentTarget })} onFocus={event => setDetails({ agent, anchor: event.currentTarget })} onKeyDown={event => { if (event.key === "ArrowRight") { event.preventDefault(); event.stopPropagation(); setDetails({ agent, anchor: event.currentTarget }) } }} onClick={() => { openRoom(agent.id); close() }}><span className="session-agent-status"><span className={`agent-dot ${agent.status}`} /></span><strong>{agent.name}</strong><ProviderIcon provider={agent.provider ?? ""} /><Icon name="chevron" /></button></ActionControl>) : null}
+        {branch.kind === "agents" ? orderAgentsByActivity(entry.agents, agent => agent.createdAtMs).map(agent => <ActionControl key={agent.id} action="room.open"><button type="button" className={`session-branch-entry session-agent-entry${details?.agent.id === agent.id ? " flyout-expanded" : ""}`} data-sidebar-flyout-agent={agent.id} aria-haspopup="menu" aria-expanded={details?.agent.id === agent.id} onPointerEnter={event => { if (details && isStackedPlacement(tertiaryPlacement.current)) return; setDetails({ agent, anchor: event.currentTarget }) }} onFocus={event => setDetails({ agent, anchor: event.currentTarget })} onKeyDown={event => { if (event.key === "ArrowRight") { event.preventDefault(); event.stopPropagation(); setDetails({ agent, anchor: event.currentTarget }) } }} onClick={() => { openRoom(agent.id); close() }}><span className="session-agent-status"><span className={`agent-dot ${agent.status}`} /></span><strong>{agent.name}</strong><ProviderIcon provider={agent.provider ?? ""} /><Icon name="chevron" /></button></ActionControl>) : null}
         {branch.kind === "collaborators" ? collaborators.map(name => <div key={name} className="session-branch-entry"><span className="session-branch-mark">{name[0] || "?"}</span><strong>{name}</strong></div>) : null}
       </div></section> : null}
       {details && branch?.kind === "agents" ? <section ref={tertiary} className="session-flyout-panel session-flyout-tertiary" aria-label={`${details.agent.name} details`} onKeyDown={event => { if (event.key === "ArrowLeft") { event.preventDefault(); event.stopPropagation(); details.anchor.focus(); setDetails(null) } else moveMenuFocus(event) }}><RoomAgentDetails key={`${details.agent.kernelId}/${details.agent.roomId}/${details.agent.id}`} navigator={navigator} agent={details.agent} onConfirmDelete={requestConfirmDelete} close={close} roomOpen={[...anchor.ownerDocument.querySelectorAll<HTMLElement>("[data-room-window]")].some(window => window.dataset.roomWindow === entry.room.id)} /></section> : null}
