@@ -496,3 +496,545 @@ async fn row_1409_reach_policy_rejects_human_only_before_unlock_wait() {
         "expected locked-phone refusal, got: {lock_err}"
     );
 }
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_2429_unlocked_spoken_turn_counts_like_typed_and_is_not_held_when_locked_afterwards() {
+    let f = Fixture::with_child_provider("dev-stub");
+    let device = f.runtime.device_services();
+    device
+        .handle(crate::local::DeviceCommand::Lock(
+            crate::local::LockCommand::SetPin {
+                current_pin: None,
+                new_pin: crate::local::DevicePin::new("1234"),
+            },
+        ))
+        .await
+        .unwrap();
+    assert!(device.is_pin_configured());
+    assert!(!device.is_locked());
+
+    // A sentence spoken on an already-unlocked phone (with PIN configured) counts like a typed
+    // turn and must NOT be added to spoken_turns.
+    let unlocked_prompt_id = f
+        .runtime
+        .ask_spoken_for_owner(&f.owner, &f.room, &f.child, "check my notes")
+        .await
+        .unwrap();
+    assert!(
+        !device.spoken_turns().has(&unlocked_prompt_id),
+        "unlocked spoken turn must not enter spoken_turns"
+    );
+
+    // Locking the phone afterwards must NOT hold that turn back.
+    device
+        .handle(crate::local::DeviceCommand::Lock(
+            crate::local::LockCommand::Lock,
+        ))
+        .await
+        .unwrap();
+    assert!(device.is_locked());
+    assert!(
+        !f.runtime.turn_waits_for_unlock(&f.room, &f.child),
+        "locking after an unlocked spoken turn must not hold it"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        f.runtime.hold_until_unlocked(&f.room, &f.child),
+    )
+    .await
+    .expect("unlocked spoken turn must not wait for unlock")
+    .unwrap();
+
+    // By contrast, a turn spoken while locked with a PIN MUST still enter spoken_turns.
+    let locked_prompt_id = f
+        .runtime
+        .ask_spoken_for_owner(&f.owner, &f.room, &f.child, "send an email")
+        .await
+        .unwrap();
+    assert!(
+        device.spoken_turns().has(&locked_prompt_id),
+        "locked spoken turn with PIN must enter spoken_turns"
+    );
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+struct DummyRow2544Invoker;
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+impl crate::voice_capabilities::duplex::AgentToolInvoker for DummyRow2544Invoker {
+    fn invoke_agent<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _agent_id: &'a str,
+        _prompt: &'a str,
+    ) -> crate::voice_capabilities::duplex::BoxFuture<'a, Result<String, crate::error::DaemonError>>
+    {
+        Box::pin(async { Ok("ok".to_owned()) })
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+async fn wait_talk_state(
+    device: &crate::device::DeviceServices,
+    what: &str,
+    timeout: Duration,
+    mut predicate: impl FnMut(Option<crate::local::LockTalk>) -> bool,
+) -> Option<crate::local::LockTalk> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let current = device.talk();
+        if predicate(current.clone()) {
+            return current;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {what}; last talk={current:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_2544_double_press_never_drops_silently_across_read_aloud_live_talk_and_phone_calls() {
+    use crate::calls::modem::ModemBackend as _;
+    use crate::calls::watcher::ModemSignal;
+    use crate::local::{
+        DeviceCommand, DevicePin, LockCommand, VoiceConversationFeedEvent, VoiceConversationTarget,
+    };
+    use crate::voice::conversation::{NewConversation, NewReadAloud};
+
+    let f = Fixture::with_child_provider("dev-stub");
+    let state = f.runtime.clone();
+    let owner = state.kernel_owner_user_id();
+    let device = state.device_services_arc();
+    let target = VoiceConversationTarget {
+        session_id: f.room.clone(),
+        agent_id: f.child.clone(),
+    };
+
+    device
+        .handle(DeviceCommand::Lock(LockCommand::SetTalkWhileLocked {
+            on: true,
+        }))
+        .await
+        .unwrap();
+
+    let state_task = state.clone();
+    let runner = tokio::spawn(async move {
+        state_task.run_press_to_talk().await;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let trigger = || {
+        let device = device.clone();
+        async move {
+            device
+                .handle(DeviceCommand::Lock(LockCommand::Talk { on: true }))
+                .await
+                .unwrap();
+        }
+    };
+    let stop = || {
+        let device = device.clone();
+        async move {
+            device
+                .handle(DeviceCommand::Lock(LockCommand::Talk { on: false }))
+                .await
+                .unwrap();
+        }
+    };
+
+    // --- UNLOCKED (open screen) ---
+    assert!(!device.is_locked());
+
+    // 1. Unlocked + speaker ON (ReadAloud open): listens, sends StopPlayback, keeps ReadAloud open.
+    let read_aloud = state
+        .voice_conversations()
+        .start_read_aloud(NewReadAloud {
+            owner_id: owner.clone(),
+            from_device_screen: true,
+            target: target.clone(),
+            agent_name: "Assistant".to_owned(),
+            voice: state.voice_service(),
+            vault: None,
+            vault_open: None,
+        })
+        .await
+        .unwrap();
+    let mut ra_watch = state
+        .voice_conversations()
+        .watch(&owner, &read_aloud.conversation_id)
+        .unwrap();
+    trigger().await;
+    let shown = wait_talk_state(
+        &device,
+        "unlocked press with speaker ON",
+        Duration::from_secs(2),
+        |t| t.is_some(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(shown.state, LockTalkState::Failed);
+    let saw_stop = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            if matches!(
+                ra_watch.events.recv().await,
+                Ok(VoiceConversationFeedEvent::StopPlayback)
+            ) {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        saw_stop,
+        "double press with ReadAloud open must send StopPlayback"
+    );
+    assert!(
+        state
+            .voice_conversations()
+            .list(&owner)
+            .iter()
+            .any(|v| v.conversation_id == read_aloud.conversation_id),
+        "ReadAloud session must remain open so the speaker setting stays ON"
+    );
+    stop().await;
+    wait_talk_state(
+        &device,
+        "clear after unlocked speaker ON",
+        Duration::from_secs(2),
+        |t| t.is_none(),
+    )
+    .await;
+    drop(ra_watch);
+    state
+        .voice_conversations()
+        .end(&owner, &read_aloud.conversation_id, "done")
+        .await
+        .unwrap();
+
+    // 2. Unlocked + speaker OFF: listens normally.
+    trigger().await;
+    let shown = wait_talk_state(
+        &device,
+        "unlocked press with speaker OFF",
+        Duration::from_secs(2),
+        |t| t.is_some(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(shown.state, LockTalkState::Failed);
+    stop().await;
+    wait_talk_state(
+        &device,
+        "clear after unlocked speaker OFF",
+        Duration::from_secs(2),
+        |t| t.is_none(),
+    )
+    .await;
+
+    // 3. Unlocked + live Talk open: shows "Talk is already open." and clears by itself.
+    let live_talk = state
+        .voice_conversations()
+        .start_step_by_step(
+            NewConversation {
+                owner_id: owner.clone(),
+                from_device_screen: true,
+                target: target.clone(),
+                agent_name: "Assistant".to_owned(),
+                provider_id: String::new(),
+                voice: None,
+                vault: None,
+                invoker: std::sync::Arc::new(DummyRow2544Invoker),
+            },
+            "Live voice is off.".to_owned(),
+            std::sync::Arc::new(crate::calls::LocalCallTranscriber::for_phone_call(
+                state.dictation_service(),
+                &owner,
+            )),
+            state.voice_service(),
+        )
+        .await
+        .unwrap();
+    let _live_watch = state
+        .voice_conversations()
+        .watch(&owner, &live_talk.conversation_id)
+        .unwrap();
+    trigger().await;
+    let notice = wait_talk_state(
+        &device,
+        "unlocked press while live Talk open",
+        Duration::from_secs(2),
+        |t| {
+            t.as_ref()
+                .is_some_and(|talk| talk.state == LockTalkState::Failed)
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        notice.answer.contains("Talk is already open"),
+        "expected 'Talk is already open' notice, got {notice:?}"
+    );
+    wait_talk_state(
+        &device,
+        "auto-clear unlocked Talk-open notice",
+        Duration::from_secs(5),
+        |t| t.is_none(),
+    )
+    .await;
+    drop(_live_watch);
+    state
+        .voice_conversations()
+        .end(&owner, &live_talk.conversation_id, "done")
+        .await
+        .unwrap();
+
+    // 4. Unlocked + during and after a phone call: shows a sign during call, listens after call.
+    let (modem, _) = state.calls().test_parts();
+    let incoming = modem.simulate_incoming_call("0", "+491701234567").unwrap();
+    state.reconcile_calls(ModemSignal::Modems).await;
+    assert!(state.calls().call_open());
+    trigger().await;
+    let call_notice = wait_talk_state(
+        &device,
+        "unlocked press during active call",
+        Duration::from_secs(2),
+        |t| {
+            t.as_ref()
+                .is_some_and(|talk| talk.state == LockTalkState::Failed)
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        call_notice.answer.contains("Finish the call"),
+        "expected call notice instead of silence, got {call_notice:?}"
+    );
+    wait_talk_state(
+        &device,
+        "auto-clear unlocked call notice",
+        Duration::from_secs(5),
+        |t| t.is_none(),
+    )
+    .await;
+    modem.hangup_call("0", &incoming.id).await.unwrap();
+    state.reconcile_calls(ModemSignal::Calls).await;
+    assert!(!state.calls().call_open());
+    trigger().await;
+    let shown = wait_talk_state(
+        &device,
+        "unlocked press after call",
+        Duration::from_secs(2),
+        |t| t.is_some(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(shown.state, LockTalkState::Failed);
+    stop().await;
+    wait_talk_state(
+        &device,
+        "clear after unlocked post-call",
+        Duration::from_secs(2),
+        |t| t.is_none(),
+    )
+    .await;
+
+    // --- LOCKED SCREEN ---
+    device
+        .handle(DeviceCommand::Lock(LockCommand::Lock))
+        .await
+        .unwrap();
+    assert!(device.is_locked());
+
+    // 5. Locked + remote ReadAloud open (from_device_screen=false): listens and sends StopPlayback.
+    let remote_ra = state
+        .voice_conversations()
+        .start_read_aloud(NewReadAloud {
+            owner_id: owner.clone(),
+            from_device_screen: false,
+            target: target.clone(),
+            agent_name: "Assistant".to_owned(),
+            voice: state.voice_service(),
+            vault: None,
+            vault_open: None,
+        })
+        .await
+        .unwrap();
+    let mut remote_ra_watch = state
+        .voice_conversations()
+        .watch(&owner, &remote_ra.conversation_id)
+        .unwrap();
+    trigger().await;
+    let shown = wait_talk_state(
+        &device,
+        "locked press with speaker ON",
+        Duration::from_secs(2),
+        |t| t.is_some(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(shown.state, LockTalkState::Failed);
+    let saw_stop = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            if matches!(
+                remote_ra_watch.events.recv().await,
+                Ok(VoiceConversationFeedEvent::StopPlayback)
+            ) {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        saw_stop,
+        "locked press with ReadAloud open must send StopPlayback"
+    );
+    stop().await;
+    wait_talk_state(
+        &device,
+        "clear after locked speaker ON",
+        Duration::from_secs(2),
+        |t| t.is_none(),
+    )
+    .await;
+    drop(remote_ra_watch);
+    state
+        .voice_conversations()
+        .end(&owner, &remote_ra.conversation_id, "done")
+        .await
+        .unwrap();
+
+    // 6. Locked + speaker OFF: listens normally.
+    trigger().await;
+    let shown = wait_talk_state(
+        &device,
+        "locked press with speaker OFF",
+        Duration::from_secs(2),
+        |t| t.is_some(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(shown.state, LockTalkState::Failed);
+    stop().await;
+    wait_talk_state(
+        &device,
+        "clear after locked speaker OFF",
+        Duration::from_secs(2),
+        |t| t.is_none(),
+    )
+    .await;
+
+    // 7. Locked + live Talk open (from_device_screen=false): shows "Talk is already open."
+    let remote_talk = state
+        .voice_conversations()
+        .start_step_by_step(
+            NewConversation {
+                owner_id: owner.clone(),
+                from_device_screen: false,
+                target: target.clone(),
+                agent_name: "Assistant".to_owned(),
+                provider_id: String::new(),
+                voice: None,
+                vault: None,
+                invoker: std::sync::Arc::new(DummyRow2544Invoker),
+            },
+            "Live voice is off.".to_owned(),
+            std::sync::Arc::new(crate::calls::LocalCallTranscriber::for_phone_call(
+                state.dictation_service(),
+                &owner,
+            )),
+            state.voice_service(),
+        )
+        .await
+        .unwrap();
+    let _remote_talk_watch = state
+        .voice_conversations()
+        .watch(&owner, &remote_talk.conversation_id)
+        .unwrap();
+    trigger().await;
+    let notice = wait_talk_state(
+        &device,
+        "locked press while live Talk open",
+        Duration::from_secs(2),
+        |t| {
+            t.as_ref()
+                .is_some_and(|talk| talk.state == LockTalkState::Failed)
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        notice.answer.contains("Talk is already open"),
+        "expected 'Talk is already open' notice while locked, got {notice:?}"
+    );
+    stop().await;
+    wait_talk_state(
+        &device,
+        "clear locked Talk-open notice on dismiss",
+        Duration::from_secs(2),
+        |t| t.is_none(),
+    )
+    .await;
+    drop(_remote_talk_watch);
+    state
+        .voice_conversations()
+        .end(&owner, &remote_talk.conversation_id, "done")
+        .await
+        .unwrap();
+
+    // 8. Locked + during and after a phone call: shows sign during call, listens after call.
+    let locked_call = modem.simulate_incoming_call("0", "+491709998877").unwrap();
+    state.reconcile_calls(ModemSignal::Calls).await;
+    assert!(state.calls().call_open());
+    trigger().await;
+    let call_notice = wait_talk_state(
+        &device,
+        "locked press during active call",
+        Duration::from_secs(2),
+        |t| {
+            t.as_ref()
+                .is_some_and(|talk| talk.state == LockTalkState::Failed)
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        call_notice.answer.contains("Finish the call"),
+        "expected call notice while locked, got {call_notice:?}"
+    );
+    stop().await;
+    wait_talk_state(
+        &device,
+        "clear locked call notice on dismiss",
+        Duration::from_secs(2),
+        |t| t.is_none(),
+    )
+    .await;
+    modem.hangup_call("0", &locked_call.id).await.unwrap();
+    state.reconcile_calls(ModemSignal::Calls).await;
+    assert!(!state.calls().call_open());
+    trigger().await;
+    let shown = wait_talk_state(
+        &device,
+        "locked press after call",
+        Duration::from_secs(2),
+        |t| t.is_some(),
+    )
+    .await
+    .unwrap();
+    assert_ne!(shown.state, LockTalkState::Failed);
+    stop().await;
+
+    device
+        .handle(DeviceCommand::Lock(LockCommand::Unlock {
+            pin: DevicePin::new(""),
+        }))
+        .await
+        .unwrap();
+    runner.abort();
+}

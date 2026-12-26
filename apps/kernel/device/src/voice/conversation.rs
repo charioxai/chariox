@@ -65,7 +65,56 @@ pub struct VoiceConversations {
     sessions: Arc<DuplexSessionManager>,
     device: Arc<crate::device::DeviceServices>,
     open: Mutex<HashMap<String, Arc<Conversation>>>,
+    read_aloud_pauses: Mutex<HashMap<String, usize>>,
     me: Weak<VoiceConversations>,
+}
+
+/// RAII guard that pauses an owner's open read-aloud stream while press-to-talk or Hey phone runs,
+/// keeping the person's speaker setting on and preventing double-speaking.
+pub struct ReadAloudPause {
+    conversations: Arc<VoiceConversations>,
+    owner_id: String,
+}
+
+impl Drop for ReadAloudPause {
+    fn drop(&mut self) {
+        let resumed = {
+            let mut pauses = self
+                .conversations
+                .read_aloud_pauses
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            match pauses.get_mut(&self.owner_id) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    pauses.remove(&self.owner_id);
+                    true
+                }
+                None => false,
+            }
+        };
+        if resumed {
+            let open = self.conversations.open();
+            for conversation in open.values() {
+                if conversation.owner_id == self.owner_id
+                    && matches!(conversation.engine, Engine::ReadAloud { .. })
+                {
+                    conversation
+                        .shared
+                        .read_aloud_drain_gen
+                        .fetch_add(1, Ordering::SeqCst);
+                    conversation
+                        .shared
+                        .read_aloud_paused
+                        .store(false, Ordering::SeqCst);
+                    conversation.shared.read_aloud_pause_changed.notify_one();
+                }
+            }
+        }
+    }
 }
 
 /// One open conversation.
@@ -118,6 +167,9 @@ pub struct Shared {
     audio_seq: AtomicU64,
     last_pushed_seq: Mutex<Option<u64>>,
     watchers: AtomicUsize,
+    read_aloud_paused: AtomicBool,
+    read_aloud_pause_changed: tokio::sync::Notify,
+    read_aloud_drain_gen: AtomicU64,
 }
 
 impl Shared {
@@ -142,6 +194,9 @@ impl Shared {
             audio_seq: AtomicU64::new(0),
             last_pushed_seq: Mutex::new(None),
             watchers: AtomicUsize::new(0),
+            read_aloud_paused: AtomicBool::new(false),
+            read_aloud_pause_changed: tokio::sync::Notify::new(),
+            read_aloud_drain_gen: AtomicU64::new(0),
         })
     }
 
@@ -195,6 +250,7 @@ impl VoiceConversations {
             sessions,
             device,
             open: Mutex::new(HashMap::new()),
+            read_aloud_pauses: Mutex::new(HashMap::new()),
             me: me.clone(),
         })
     }
@@ -261,6 +317,51 @@ impl VoiceConversations {
             .collect();
         views.sort_by_key(|view| view.started_at_unix_ms);
         views
+    }
+
+    /// True when the owner has an active Talk conversation (`Live` or `StepByStep`), ignoring
+    /// read-aloud-only streams.
+    pub fn has_live_conversation(&self, owner_id: &str) -> bool {
+        self.open().values().any(|conversation| {
+            conversation.owner_id == owner_id
+                && !matches!(conversation.engine, Engine::ReadAloud { .. })
+        })
+    }
+
+    /// Pauses any open read-aloud stream for `owner_id`, halting playback immediately and
+    /// discarding replies emitted until dropped, without ending the stream or changing speaker state.
+    pub fn suspend_read_aloud(self: &Arc<Self>, owner_id: &str) -> ReadAloudPause {
+        let first = {
+            let mut pauses = self
+                .read_aloud_pauses
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            let count = pauses.entry(owner_id.to_owned()).or_insert(0);
+            *count += 1;
+            *count == 1
+        };
+        if first {
+            let open = self.open();
+            for conversation in open.values() {
+                if conversation.owner_id == owner_id
+                    && matches!(conversation.engine, Engine::ReadAloud { .. })
+                {
+                    conversation
+                        .shared
+                        .read_aloud_paused
+                        .store(true, Ordering::SeqCst);
+                    conversation.shared.read_aloud_pause_changed.notify_one();
+                    let _ = conversation
+                        .shared
+                        .feed
+                        .send(VoiceConversationFeedEvent::StopPlayback);
+                }
+            }
+        }
+        ReadAloudPause {
+            conversations: Arc::clone(self),
+            owner_id: owner_id.to_owned(),
+        }
     }
 
     fn owned(
@@ -492,6 +593,17 @@ impl VoiceConversations {
                 service: voice.selected_service().id().to_owned(),
             },
         );
+        if self
+            .read_aloud_pauses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(&owner_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            shared.read_aloud_paused.store(true, Ordering::SeqCst);
+        }
         let replies = voice.replies().listen(&target.session_id, &target.agent_id);
         let task = tokio::spawn(read_aloud(
             self.me.clone(),
@@ -1029,11 +1141,44 @@ async fn read_aloud(
     let mut captions = Captions::default();
     let mut pending = std::collections::VecDeque::new();
     let mut unsaid = false;
+    let mut seen_drain_gen = shared.read_aloud_drain_gen.load(Ordering::SeqCst);
     let reason = loop {
+        if shared.read_aloud_paused.load(Ordering::SeqCst) {
+            unsaid = false;
+            splitter.clear_unsaid();
+            pending.clear();
+            voice.cancel_speak(&owner_id, None);
+            let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
+            captions.close_line();
+            shared.set_state(VoiceConversationState::Listening);
+            while shared.read_aloud_paused.load(Ordering::SeqCst) {
+                tokio::select! {
+                    biased;
+                    () = shared.read_aloud_pause_changed.notified() => {}
+                    piece = replies.recv() => match piece {
+                        Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                }
+            }
+            seen_drain_gen = shared.read_aloud_drain_gen.load(Ordering::SeqCst);
+            while replies.try_recv().is_ok() {}
+            continue;
+        }
+        let drain_gen = shared.read_aloud_drain_gen.load(Ordering::SeqCst);
+        if drain_gen != seen_drain_gen {
+            seen_drain_gen = drain_gen;
+            unsaid = false;
+            splitter.clear_unsaid();
+            pending.clear();
+            while replies.try_recv().is_ok() {}
+        }
         let piece = if let Some(queued) = pending.pop_front() {
             Some(queued)
         } else {
             tokio::select! {
+                biased;
+                () = shared.read_aloud_pause_changed.notified() => continue,
                 piece = replies.recv() => match piece {
                     Ok(piece) => Some(piece),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -1071,6 +1216,10 @@ async fn read_aloud(
         let mut failed = None;
         let mut cancelled = false;
         for sentence in sentences {
+            if shared.read_aloud_paused.load(Ordering::SeqCst) {
+                cancelled = true;
+                break;
+            }
             while let Ok(incoming) = replies.try_recv() {
                 if incoming.signal == ReplySignal::TurnCancelled {
                     cancelled = true;
@@ -1097,6 +1246,13 @@ async fn read_aloud(
             tokio::pin!(say_fut);
             loop {
                 tokio::select! {
+                    biased;
+                    () = shared.read_aloud_pause_changed.notified() => {
+                        if shared.read_aloud_paused.load(Ordering::SeqCst) {
+                            cancelled = true;
+                            break;
+                        }
+                    }
                     result = &mut say_fut => {
                         if let Err(error) = result {
                             failed = Some(error.to_string());

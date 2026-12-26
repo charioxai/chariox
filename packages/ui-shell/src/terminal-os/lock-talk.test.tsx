@@ -99,6 +99,14 @@ test("only a phone that records says Listening, and each failure says what to do
     assert.ok(said.length > 0 && !said.includes("Listening"), `${state}: ${said}`)
     assert.ok(!phone.doc.title.includes(glassMarks.listens), state)
   }
+  for (const notice of ["Talk is already open.", "Finish the call to talk."]) {
+    await phone.hears("failed", "", undefined, notice)
+    assert.equal(phone.text(".device-lock-talk-status"), notice, "locked notice shows only the true line")
+    assert.equal(phone.text("[data-lock-talk-answer]"), "", "notice is not duplicated below the status")
+    assert.doesNotMatch(phone.doc.body.textContent ?? "", /That did not work\./, "must not contradict the notice with 'That did not work.'")
+    assert.equal(phone.doc.querySelector("[data-action='lock-talk-again']"), null, "must not offer 'Talk again' when Talk or a call is already open")
+    assert.equal(phone.doc.querySelector("[data-device-talk-notice]"), null, "lock screen shows the notice inline without duplicating the floating pill")
+  }
 })
 
 test("the level sign follows the voice and rests in silence", async t => {
@@ -284,4 +292,72 @@ test("Lock settings shows compact inline rows, hides record-voice once a print e
   await act(async () => { retry.click() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
   assert.deepEqual(asked.at(-1), { op: "lock", action: "set_hey_phone_while_locked", on: true })
+})
+
+test("row 2429: unlocked phone keeps focused agent over an open App, stays unlocked during talk, and ignores kiosk Power keydown", async t => {
+  const shell = await mount(t, { compact: true, localKernelId: id("k1"), url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32" })
+  const asked: Record<string, unknown>[] = []
+  let lock: Record<string, unknown> = { ...locked, locked: false, chariox_locked: false, talk_while_locked: false }
+  const send = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    const command = (request as { Device?: { command?: Record<string, unknown> } }).Device?.command
+    if (command?.op !== "lock") return send<T>(request)
+    asked.push(command)
+    if (command.action === "talk" && command.on === false) lock = { ...lock, talk: undefined }
+    return { Device: { result: { op: "lock", lock } } } as T
+  }
+  const emitLock = async (next: Record<string, unknown>) => {
+    lock = next
+    await act(async () => {
+      shell.kernel.emit({
+        event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: JSON.stringify(lock),
+        body: { snapshot: { data: { result: { op: "lock", lock } } } },
+      } as never)
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  }
+
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1065 }))
+  await shell.openRoom()
+  await shell.kernel.pushResources()
+  for (let i = 0; i < 40 && !asked.some(c => c.action === "talk_to" && (c.agent as { agent_id?: string } | undefined)?.agent_id); i++) {
+    await emitLock(lock)
+  }
+  const talkToCalls = () => asked.filter(c => c.action === "talk_to")
+  const focusedAgentId = (talkToCalls().at(-1)?.agent as { agent_id?: string } | undefined)?.agent_id
+  assert.ok(focusedAgentId, "focused room agent reported via talk_to")
+
+  // Kiosk page must NOT send lock on Power keydown (kiosk_screen.py + kernel evdev own Power).
+  await act(async () => {
+    shell.doc.dispatchEvent(new shell.doc.defaultView!.KeyboardEvent("keydown", { key: "Power", bubbles: true }))
+  })
+  assert.equal(asked.some(c => c.action === "lock"), false, "kiosk Power keydown must not lock immediately")
+
+  // Switch away from the Room to an App (Settings/Files/Browser): talk_to must NOT be cleared to empty/default Assistant.
+  const talkToCountBeforeApp = talkToCalls().length
+  const dockTarget = shell.doc.querySelector<HTMLElement>("[data-dock-item='browser'], [data-dock-item='files'], [data-dock-item='settings']")
+  assert.ok(dockTarget, "dock app button must exist to switch away from Room")
+  await shell.click("[data-dock-item='browser'], [data-dock-item='files'], [data-dock-item='settings']")
+  await emitLock(lock)
+  assert.equal(
+    talkToCalls().slice(talkToCountBeforeApp).some(c => !(c.agent as { agent_id?: string } | undefined)?.agent_id),
+    false,
+    "switching to an App/Browser must keep the last focused agent instead of resetting to default Assistant",
+  )
+
+  // Kernel pushes unlocked talk states: phone stays unlocked (DeviceLockScreen must not mount,
+  // and no floating UnlockedTalkPanel card is rendered).
+  await emitLock({ ...lock, talk: { state: "listening", agent: "Sol", words: "", levels: [35, 60, 45] } })
+  assert.equal(shell.doc.querySelector("[data-device-lock-screen]"), null, "phone stays unlocked")
+  assert.equal(shell.doc.querySelector("[data-unlocked-talk]"), null, "no floating unlocked talk card")
+  assert.equal(shell.doc.querySelector("[data-device-talk-notice]"), null, "listening does not show a refusal notice")
+
+  // Row 2544: failed talk notices ("Talk is already open.", "Finish the call to talk.") show on the open screen
+  // and clear automatically when the kernel clears lock.talk.
+  for (const notice of ["Talk is already open.", "Finish the call to talk."]) {
+    await emitLock({ ...lock, talk: { state: "failed", words: "", answer: notice } })
+    assert.equal(shell.doc.querySelector("[data-device-talk-notice]")?.textContent, notice)
+    await emitLock({ ...lock, talk: undefined })
+    assert.equal(shell.doc.querySelector("[data-device-talk-notice]"), null)
+  }
 })

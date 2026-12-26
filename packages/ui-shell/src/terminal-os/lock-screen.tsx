@@ -247,6 +247,10 @@ const talkRunsIn = (state: LockTalk["state"] | undefined) =>
 const talkNeedsUnlock = (state: LockTalk["state"]) =>
   state === "no_speech_model" || state === "no_agent" || state === "turned_off" || state === "voice_not_recorded" || state === "waits_for_unlock"
 
+/** Row 2544: kernel-supplied refusal notice (e.g. "Talk is already open.", "Finish the call to talk.") — not a failed attempt. */
+const isTalkNotice = (talk: LockTalk | undefined): boolean =>
+  Boolean(talk && talk.state === "failed" && talk.answer?.trim())
+
 /** Tells the phone, once this is on the glass, that the screen says what it does: it stays lit meanwhile. */
 function ListensMark() {
   useOnGlass("listens")
@@ -266,9 +270,10 @@ function LockTalkPanel({ talk, time, asked, onPhone, onStop }: {
 }) {
   const listening = talk.state === "listening"
   const answers = talk.state === "thinking" || talk.state === "answering"
+  const notice = isTalkNotice(talk) ? talk.answer!.trim() : null
   const text = useRef<HTMLDivElement>(null)
   // What is said now is in view.
-  useLayoutEffect(() => { if (text.current) text.current.scrollTop = talk.answer ? text.current.scrollHeight : 0 }, [talk.answer])
+  useLayoutEffect(() => { if (text.current) text.current.scrollTop = !notice && talk.answer ? text.current.scrollHeight : 0 }, [notice, talk.answer])
   const levels = useMemo(() => talk.levels?.length ? talk.levels.map(level => level / 100) : restingLevels, [talk.levels])
   return (
     <div className="device-lock-talk" data-lock-talk={talk.state}>
@@ -288,13 +293,13 @@ function LockTalkPanel({ talk, time, asked, onPhone, onStop }: {
         {answers ? <IconPlayerStop size={28} stroke={1.8} aria-hidden="true" /> : <IconMicrophone size={28} stroke={1.8} aria-hidden="true" />}
       </button>
       {talk.agent ? <h1 className="device-lock-talk-agent">{talk.agent}</h1> : null}
-      <p className="device-lock-talk-status" role="status">{asked ?? talkStatus(talk.state)}</p>
+      <p className="device-lock-talk-status" role="status">{asked ?? notice ?? talkStatus(talk.state)}</p>
       <div className="device-lock-talk-level" aria-hidden="true">
         {listening ? <DictationWaveform phase="listening" levels={levels} /> : null}
       </div>
-      <div ref={text} className="device-lock-talk-text" data-has-answer={talk.answer ? "true" : undefined}>
+      <div ref={text} className="device-lock-talk-text" data-has-answer={!notice && talk.answer ? "true" : undefined}>
         <p className="device-lock-talk-words" data-lock-talk-words>{talk.words}</p>
-        <p className="device-lock-talk-words" data-lock-talk-answer aria-live="polite">{talk.answer}</p>
+        <p className="device-lock-talk-words" data-lock-talk-answer aria-live="polite">{notice ? "" : talk.answer}</p>
       </div>
       <small className="device-lock-talk-hint">
         {answers ? onPhone ? "Press the power button or tap to stop." : "Tap to stop." : !listening ? null : onPhone ? "Press the power button or tap the microphone to stop." : "Tap the microphone to stop."}
@@ -1093,7 +1098,7 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
                 <IconUrgent size={20} stroke={1.8} aria-hidden="true" />
               </ToolbarButton>
 
-              {talk && (talkRuns || talkNeedsUnlock(talk.state)) ? <span /> : talk && !shellOnlyLock ? (
+              {talk && (talkRuns || talkNeedsUnlock(talk.state) || isTalkNotice(talk)) ? <span /> : talk && !shellOnlyLock ? (
                 <button
                   type="button"
                   className="device-lock-shortcut-pill"

@@ -129,7 +129,8 @@ import { LocalDeviceKernelContext } from "./use-dictation.js"
 import { startTalkEvent, unfoldPromptEvent } from "./use-phone-prompt.js"
 import { dockApp } from "./dock-apps.js"
 import { useTalkWhileLocked } from "./talk-while-locked.js"
-import { useDeviceAutoLock, useEnforcedDeviceLock, useEnforcedScreenBlanked } from "./data/use-lock-enforcement.js"
+import { useDeviceAutoLock, useEnforcedDeviceLock, useEnforcedDeviceTalkNotice, useEnforcedScreenBlanked } from "./data/use-lock-enforcement.js"
+import { DeviceTalkNotice } from "./device-talk-notice.js"
 import { deviceKind, deviceKindKey, usePersonLayout } from "./person-layout.js"
 import { useFullscreen } from "./use-fullscreen.js"
 import { useShellState, type ShellSession } from "./use-shell-state.js"
@@ -921,6 +922,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     focusPrompt()
   }, [compact, agentsPanel, host, focusPrompt])
   const enforcedLock = useEnforcedDeviceLock(navigator, kernelChoicesOutline)
+  const deviceTalkNotice = useEnforcedDeviceTalkNotice(kernelChoicesOutline)
   useDeviceAutoLock(navigator, kernelChoicesOutline, kiosk !== null)
   const screenLocked = Boolean(enforcedLock && !popouts.child)
   const [linkTool, setLinkTool] = useState(false)
@@ -1598,6 +1600,9 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       </Suspense>
     ) : null}
     {screenLocked ? incomingCallSurface : null}
+    {!popouts.child && deviceTalkNotice && (!screenLocked || callOfLock) ? (
+      <DeviceTalkNotice message={deviceTalkNotice} />
+    ) : null}
     </CarryProvider>
     </WindowAppIcons.Provider></DownloadAnnouncementContext.Provider>
     </OpenMachinesRowContext.Provider></NonSmsKernels.Provider></SmsKernels.Provider></StoreAvailable.Provider></OpenMessagesContext.Provider></OpenContactsContext.Provider></OpenPhoneContext.Provider></OpenAssistantContext.Provider></OpenCallAgentRemedyContext.Provider></OpenAccountsContext.Provider></OpenSoftwareUpdateContext.Provider>

@@ -324,6 +324,7 @@ impl KernelRuntimeState {
             self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
             let _ = *talk_stops.borrow_and_update();
             let _ = *presses.borrow_and_update();
+            let _read_aloud_pause = self.voice_conversations().suspend_read_aloud(&owner);
             let stream = PreRollAudio::new(pre_roll, recorder);
             // Re-verify the whole spoken sentence ("Hey phone" + request, up to 5 s) at the
             // stricter MICROPHONE threshold (z >= 3.0) in parallel with STT before sending
