@@ -68,6 +68,7 @@ mod slice_relay_token_bridge;
 pub(in crate::runtime) use slice_relay_token_bridge::ManagedSliceRelayIdentity;
 pub(crate) use slice_relay_token_bridge::ManagedSliceRelayTokenInstallRequest;
 mod archived_rooms;
+mod kernel_request_paging;
 mod provider_discovery;
 mod provider_updates;
 mod status_projection_bridge;
@@ -355,6 +356,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     mod device;
     mod dictation;
+    mod kernel_request_rooms_paging;
     mod messages;
     mod outside_events;
     #[cfg(unix)]
