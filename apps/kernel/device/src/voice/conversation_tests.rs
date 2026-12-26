@@ -368,3 +368,304 @@ async fn row_2505_previous_direct_reply_does_not_suppress_notice_on_next_silent_
     drop(actions_tx);
     let _ = pump.await;
 }
+
+#[tokio::test]
+async fn row_2505_gemini_barge_in_without_speech_stopped_does_not_suppress_next_handover() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{broadcast, oneshot};
+
+    use crate::error::DaemonError;
+    use crate::local::{VoiceConversationEngine, VoiceConversationState, VoiceConversationTarget};
+    use crate::voice_capabilities::duplex::{
+        AgentToolInvoker, BoxFuture, DuplexAction, DuplexMark,
+    };
+
+    struct GatedAgent(std::sync::Mutex<Option<oneshot::Receiver<String>>>);
+    impl AgentToolInvoker for GatedAgent {
+        fn invoke_agent<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _agent_id: &'a str,
+            _prompt: &'a str,
+        ) -> BoxFuture<'a, Result<String, DaemonError>> {
+            let rx = self.0.lock().unwrap().take().unwrap();
+            Box::pin(async move { Ok(rx.await.unwrap()) })
+        }
+    }
+
+    let shared = super::Shared::new(
+        "voice-row2505-gemini-barge",
+        VoiceConversationTarget {
+            session_id: "room-1".into(),
+            agent_id: "agent-1".into(),
+        },
+        "Studio".into(),
+        VoiceConversationEngine::Live {
+            provider_id: "gemini".into(),
+            stand_in: true,
+        },
+    );
+    let (actions_tx, actions_rx) = broadcast::channel(32);
+    let pump = tokio::spawn(super::pump_actions(
+        std::sync::Weak::new(),
+        "voice-row2505-gemini-barge".into(),
+        actions_rx,
+        Arc::clone(&shared),
+    ));
+
+    // Gemini Live emits BargeIn (CallerSpeechStarted + StopPlayback) and never emits SpeechStopped.
+    actions_tx
+        .send(DuplexAction::Mark(DuplexMark::CallerSpeechStarted))
+        .unwrap();
+    actions_tx.send(DuplexAction::StopPlayback).unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Next silent toolCall arrives without CallerSpeechStopped or ResponseStarted.
+    let mut feed = shared.feed.subscribe();
+    let (done_tx, done_rx) = oneshot::channel();
+    let invoker = super::ThinkingInvoker {
+        inner: Arc::new(GatedAgent(std::sync::Mutex::new(Some(done_rx)))),
+        shared: Arc::clone(&shared),
+        local_voice: None,
+    };
+    let task = tokio::spawn(async move {
+        invoker
+            .invoke_agent("room-1", "agent-1", "Check my deploy.")
+            .await
+            .unwrap()
+    });
+
+    let mut saw_thinking = false;
+    let mut saw_notice = false;
+    let mut audio_count = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(550);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, feed.recv()).await {
+            Ok(Ok(VoiceConversationFeedEvent::State {
+                state: VoiceConversationState::Thinking,
+            })) => saw_thinking = true,
+            Ok(Ok(VoiceConversationFeedEvent::Caption { text, .. }))
+                if text == super::HANDOVER_NOTICE =>
+            {
+                saw_notice = true;
+            }
+            Ok(Ok(VoiceConversationFeedEvent::Audio { .. })) => audio_count += 1,
+            Ok(Ok(_)) => {}
+            _ => break,
+        }
+    }
+    assert!(
+        saw_thinking,
+        "must enter Thinking after prior Gemini barge-in"
+    );
+    assert!(
+        saw_notice,
+        "must emit handover notice after prior Gemini barge-in"
+    );
+    assert!(
+        audio_count >= 2,
+        "must emit immediate cue + sound-of-life pulse after prior Gemini barge-in, got {audio_count}"
+    );
+
+    done_tx.send("Deployed.".into()).unwrap();
+    assert_eq!(task.await.unwrap(), "Deployed.");
+    drop(actions_tx);
+    let _ = pump.await;
+}
+
+#[tokio::test]
+async fn row_2505_spoken_tool_call_followed_immediately_by_response_finished_does_not_duplicate_notice(
+) {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::{broadcast, oneshot};
+
+    use crate::error::DaemonError;
+    use crate::local::{VoiceConversationEngine, VoiceConversationTarget};
+    use crate::voice_capabilities::duplex::{
+        AgentToolInvoker, BoxFuture, DuplexAction, DuplexMark,
+    };
+
+    struct GatedAgent(std::sync::Mutex<Option<oneshot::Receiver<String>>>);
+    impl AgentToolInvoker for GatedAgent {
+        fn invoke_agent<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _agent_id: &'a str,
+            _prompt: &'a str,
+        ) -> BoxFuture<'a, Result<String, DaemonError>> {
+            let rx = self.0.lock().unwrap().take().unwrap();
+            Box::pin(async move { Ok(rx.await.unwrap()) })
+        }
+    }
+
+    let shared = super::Shared::new(
+        "voice-row2505-fifo-race",
+        VoiceConversationTarget {
+            session_id: "room-1".into(),
+            agent_id: "agent-1".into(),
+        },
+        "Studio".into(),
+        VoiceConversationEngine::Live {
+            provider_id: "openai".into(),
+            stand_in: true,
+        },
+    );
+    let (actions_tx, actions_rx) = broadcast::channel(32);
+    let pump = tokio::spawn(super::pump_actions(
+        std::sync::Weak::new(),
+        "voice-row2505-fifo-race".into(),
+        actions_rx,
+        Arc::clone(&shared),
+    ));
+
+    // Worst-case race: OpenAI sends PlayAudio -> AgentToolStarted -> ResponseFinished and
+    // pump_actions drains all of them BEFORE the spawned ThinkingInvoker task starts.
+    actions_tx
+        .send(DuplexAction::Mark(DuplexMark::ResponseStarted))
+        .unwrap();
+    actions_tx
+        .send(DuplexAction::PlayAudio {
+            pcm: vec![1, 2, 3, 4],
+            sample_rate_hz: 24_000,
+        })
+        .unwrap();
+    actions_tx
+        .send(DuplexAction::AgentToolStarted {
+            call_id: "call_1".into(),
+        })
+        .unwrap();
+    actions_tx
+        .send(DuplexAction::Mark(DuplexMark::ResponseFinished))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let mut feed = shared.feed.subscribe();
+    let (done_tx, done_rx) = oneshot::channel();
+    let invoker = super::ThinkingInvoker {
+        inner: Arc::new(GatedAgent(std::sync::Mutex::new(Some(done_rx)))),
+        shared: Arc::clone(&shared),
+        local_voice: None,
+    };
+    let task = tokio::spawn(async move {
+        invoker
+            .invoke_agent("room-1", "agent-1", "Check my repo.")
+            .await
+            .unwrap()
+    });
+
+    let mut duplicate_notices = 0usize;
+    let mut pulses = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(520);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, feed.recv()).await {
+            Ok(Ok(VoiceConversationFeedEvent::Caption { text, .. }))
+                if text == super::HANDOVER_NOTICE =>
+            {
+                duplicate_notices += 1;
+            }
+            Ok(Ok(VoiceConversationFeedEvent::Audio { .. })) => pulses += 1,
+            Ok(Ok(_)) => {}
+            _ => break,
+        }
+    }
+    assert_eq!(
+        duplicate_notices, 0,
+        "ResponseFinished right after AgentToolStarted must not duplicate the handover notice"
+    );
+    assert!(
+        pulses >= 1,
+        "periodic sound of life still fires while waiting"
+    );
+
+    done_tx.send("Clean.".into()).unwrap();
+    assert_eq!(task.await.unwrap(), "Clean.");
+    actions_tx
+        .send(DuplexAction::AgentToolCompleted {
+            call_id: "call_1".into(),
+            prompt: "Check my repo.".into(),
+            reply: "Clean.".into(),
+        })
+        .unwrap();
+    drop(actions_tx);
+    let _ = pump.await;
+}
+
+#[tokio::test]
+async fn row_2505_step_by_step_captions_and_handover_notice_never_collide() {
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    use crate::error::DaemonError;
+    use crate::local::{VoiceConversationEngine, VoiceConversationTarget};
+    use crate::voice_capabilities::duplex::{AgentToolInvoker, BoxFuture};
+
+    struct SlowAgent(std::sync::Mutex<Option<oneshot::Receiver<String>>>);
+    impl AgentToolInvoker for SlowAgent {
+        fn invoke_agent<'a>(
+            &'a self,
+            _session_id: &'a str,
+            _agent_id: &'a str,
+            _prompt: &'a str,
+        ) -> BoxFuture<'a, Result<String, DaemonError>> {
+            let rx = self.0.lock().unwrap().take().unwrap();
+            Box::pin(async move { Ok(rx.await.unwrap()) })
+        }
+    }
+
+    let shared = super::Shared::new(
+        "voice-row2505-sbs-lines",
+        VoiceConversationTarget {
+            session_id: "room-1".into(),
+            agent_id: "agent-1".into(),
+        },
+        "Studio".into(),
+        VoiceConversationEngine::StepByStep {
+            reason: "Live voice is off.".into(),
+        },
+    );
+    let mut feed = shared.feed.subscribe();
+    let (done_tx, done_rx) = oneshot::channel();
+    let invoker = super::ThinkingInvoker {
+        inner: Arc::new(SlowAgent(std::sync::Mutex::new(Some(done_rx)))),
+        shared: Arc::clone(&shared),
+        local_voice: None,
+    };
+
+    // Mirrors step_by_step::answer: person caption -> ThinkingInvoker -> agent reply caption.
+    shared.add_caption(VoiceCaptionSpeaker::Person, "Check my schedule.");
+    let task = tokio::spawn(async move {
+        invoker
+            .invoke_agent("room-1", "agent-1", "Check my schedule.")
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    done_tx.send("Nothing scheduled.".into()).unwrap();
+    let reply = task.await.unwrap();
+    shared.add_caption(VoiceCaptionSpeaker::Voice, &reply);
+    shared.close_caption_line();
+
+    let mut seen = Vec::new();
+    while let Ok(event) = feed.try_recv() {
+        if let VoiceConversationFeedEvent::Caption {
+            line,
+            speaker,
+            text,
+        } = event
+        {
+            seen.push((line, speaker, text));
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![
+            (0, VoiceCaptionSpeaker::Person, "Check my schedule.".into()),
+            (1, VoiceCaptionSpeaker::Voice, super::HANDOVER_NOTICE.into()),
+            (2, VoiceCaptionSpeaker::Voice, "Nothing scheduled.".into()),
+        ],
+        "StepByStep person caption, handover notice, and reply must have distinct monotonic lines"
+    );
+}

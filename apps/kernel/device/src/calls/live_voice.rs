@@ -1080,7 +1080,11 @@ pub async fn run_live_voice(
                     dropped_replies += 1;
                     dropped_usage += usage;
                 }
-                Ok(DuplexAction::GuidanceApplied { .. } | DuplexAction::AgentToolCompleted { .. }) => {}
+                Ok(
+                    DuplexAction::GuidanceApplied { .. }
+                    | DuplexAction::AgentToolStarted { .. }
+                    | DuplexAction::AgentToolCompleted { .. },
+                ) => {}
                 Ok(DuplexAction::Closed { reason }) => {
                     break Some(closed(reason.unwrap_or_else(|| SESSION_CLOSED.to_owned())));
                 }

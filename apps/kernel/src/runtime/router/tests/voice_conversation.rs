@@ -167,12 +167,14 @@ struct StandInLog {
     response_requested: bool,
 }
 
-/// A live voice service stand-in on the OpenAI Realtime wire: after the session is set up it asks the agent once,
-/// the way the live model passes the person's request on, and records the answer the kernel sends back.
+/// A live voice service stand-in on the OpenAI Realtime wire: after the session is set up (and any
+/// optional `release` gate opens) it asks the agent once, the way the live model passes the person's
+/// request on, and records the answer the kernel sends back.
 fn spawn_stand_in(
     harness: &LocalRouterTestHarness,
     listener: std::net::TcpListener,
     request: &'static str,
+    release: Option<std::sync::Arc<tokio::sync::Notify>>,
 ) -> std::sync::Arc<std::sync::Mutex<StandInLog>> {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message;
@@ -198,6 +200,9 @@ fn spawn_stand_in(
                             guard.tool_description = event["session"]["tools"][0]["description"]
                                 .as_str()
                                 .map(str::to_owned);
+                        }
+                        if let Some(gate) = release.as_ref() {
+                            gate.notified().await;
                         }
                         let call = serde_json::json!({
                             "type": "response.function_call_arguments.done",
@@ -247,6 +252,10 @@ struct LiveTurn {
 }
 
 fn live_turn(label: &str, request: &'static str) -> LiveTurn {
+    live_turn_with_gate(label, request, false)
+}
+
+fn live_turn_with_gate(label: &str, request: &'static str, watch_before_call: bool) -> LiveTurn {
     let temp = crate::test_temp_dir::TestTempDir::new(label);
     let stand_in = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     // The live engine reads its drill endpoint when the kernel starts; the whole process shares it, so each test that
@@ -269,7 +278,8 @@ fn live_turn(label: &str, request: &'static str) -> LiveTurn {
         )
         .unwrap();
     let (session_id, agent_id) = owners_room(&harness);
-    let heard = spawn_stand_in(&harness, stand_in, request);
+    let release = watch_before_call.then(|| std::sync::Arc::new(tokio::sync::Notify::new()));
+    let heard = spawn_stand_in(&harness, stand_in, request, release.clone());
 
     let VoiceConversationResult::Conversation { conversation } =
         conversation(&harness, None, start(&session_id, &agent_id)).unwrap()
@@ -284,6 +294,9 @@ fn live_turn(label: &str, request: &'static str) -> LiveTurn {
         }
     );
     let device = watched(&harness, &conversation.conversation_id);
+    if let Some(gate) = release {
+        gate.notify_one();
+    }
     // The person's words reach the agent as an ordinary prompt in its pane.
     let provider_run_id = wait_until("the request reaches the agent as a prompt", || {
         harness.with_app(|app| {
@@ -658,7 +671,11 @@ fn locking_device_screen_ends_device_screen_voice_conversation_and_read_aloud_bu
 #[test]
 fn row_2505_slow_silent_handover_sends_direct_instructions_truthful_notice_and_sound_of_life() {
     crate::test_support::isolated_env_test!();
-    let mut turn = live_turn("voice-conversation-row2505", "Check my workspace status.");
+    let mut turn = live_turn_with_gate(
+        "voice-conversation-row2505",
+        "Check my workspace status.",
+        true,
+    );
 
     // 1. session.update instructs Talk to answer directly what it knows and never fabricate.
     let instructions = turn

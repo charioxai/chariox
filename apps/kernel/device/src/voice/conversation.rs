@@ -211,7 +211,7 @@ impl Shared {
         });
     }
 
-    fn add_caption(&self, speaker: VoiceCaptionSpeaker, text: &str) {
+    pub(super) fn add_caption(&self, speaker: VoiceCaptionSpeaker, text: &str) {
         let caption = self
             .captions
             .lock()
@@ -222,7 +222,7 @@ impl Shared {
         }
     }
 
-    fn close_caption_line(&self) {
+    pub(super) fn close_caption_line(&self) {
         self.captions
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -839,9 +839,11 @@ struct ThinkingGuard {
 impl ThinkingGuard {
     fn enter(shared: Arc<Shared>) -> Self {
         shared.thinking_calls.fetch_add(1, Ordering::SeqCst);
-        if !shared.caller_speaking.load(Ordering::SeqCst) {
-            shared.set_state(VoiceConversationState::Thinking);
-        }
+        // A new handover means the voice service already ended the caller's turn; clear any prior
+        // barge-in flag (e.g. Gemini Live never emits SpeechStopped) so only a barge-in during this
+        // handover suppresses its feedback.
+        shared.note_caller_speech_stopped();
+        shared.set_state(VoiceConversationState::Thinking);
         Self { shared }
     }
 }
@@ -901,7 +903,8 @@ async fn handover_wait_feedback(
             shared.close_caption_line();
             let spoke_locally = match &local_voice {
                 Some((voice, owner_id))
-                    if voice.selected_service() == crate::voice::VoiceProvider::Local =>
+                    if shared.speaker.load(Ordering::SeqCst)
+                        && voice.selected_service() == crate::voice::VoiceProvider::Local =>
                 {
                     let tts = say_local_handover_notice(voice, owner_id, &shared);
                     tokio::select! {
@@ -1024,6 +1027,9 @@ async fn pump_actions(
     mut actions: broadcast::Receiver<DuplexAction>,
     shared: Arc<Shared>,
 ) {
+    // FIFO count of dispatched tool calls observed on `actions` so `ResponseFinished` arriving
+    // right after `AgentToolStarted` never clears `spoken_in_turn` before the spawned invoker runs.
+    let mut pending_tools = 0usize;
     let reason = loop {
         let action = match actions.recv().await {
             Ok(action) => action,
@@ -1059,19 +1065,25 @@ async fn pump_actions(
                 shared.note_caller_speech_stopped();
             }
             DuplexAction::Mark(DuplexMark::ResponseStarted) => {
-                shared.caller_speaking.store(false, Ordering::SeqCst);
-                if shared.thinking_calls.load(Ordering::SeqCst) == 0 {
+                shared.note_caller_speech_stopped();
+                if pending_tools == 0 && shared.thinking_calls.load(Ordering::SeqCst) == 0 {
                     shared.spoken_in_turn.store(false, Ordering::SeqCst);
                 }
             }
             DuplexAction::Mark(DuplexMark::ResponseFinished) => {
                 shared.close_caption_line();
-                if shared.thinking_calls.load(Ordering::SeqCst) == 0 {
+                if pending_tools == 0 && shared.thinking_calls.load(Ordering::SeqCst) == 0 {
                     shared.spoken_in_turn.store(false, Ordering::SeqCst);
                 }
             }
+            DuplexAction::AgentToolStarted { .. } => {
+                pending_tools += 1;
+            }
             DuplexAction::AgentToolCompleted { .. } => {
-                shared.spoken_in_turn.store(false, Ordering::SeqCst);
+                pending_tools = pending_tools.saturating_sub(1);
+                if pending_tools == 0 {
+                    shared.spoken_in_turn.store(false, Ordering::SeqCst);
+                }
             }
             DuplexAction::StopPlayback => {
                 shared.note_barge_in();

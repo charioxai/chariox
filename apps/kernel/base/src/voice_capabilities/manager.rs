@@ -1352,6 +1352,9 @@ async fn dispatch_tool_call(
     let room_session_id = room_session_id.to_owned();
     let agent_id = agent_id.to_owned();
     let call_id = call.call_id;
+    let _ = actions_tx.send(DuplexAction::AgentToolStarted {
+        call_id: call_id.clone(),
+    });
     let tool_tx = tool_tx.clone();
     tool_tasks.spawn(async move {
         let output = match invoker
