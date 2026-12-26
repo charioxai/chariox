@@ -44,6 +44,7 @@ import {
 } from "./browser-kernel-events.js"
 import { BrowserKernelRelayResponseHandler } from "./browser-kernel-relay-response-handler.js"
 import { isRecoverableControlRequest, isRecoverableRelayTargetError } from "./recoverable-control-request.js"
+import { isKernelTargetAwayMessage } from "./kernel-target-away.js"
 import { BrowserKernelRelayEventHandler } from "./browser-kernel-relay-event-handler.js"
 import { BrowserKernelControlReplaySupervisor } from "./browser-kernel-control-replay-supervisor.js"
 import { BrowserKernelControlLiveness, controlLivenessProbeTimeoutMs } from "./browser-kernel-control-liveness.js"
@@ -1778,6 +1779,18 @@ export class BrowserKernelClient {
       queueMicrotask(() => {
         for (const listener of this.controlLossListeners) listener()
       })
+    } else if (isKernelTargetAwayMessage(message)) {
+      // Relay closes only subscribed lanes (event/inventory_event) when the target daemon leaves;
+      // control stays open to the relay even though the kernel is gone. Drop control at once so
+      // listeners mark the kernel reconnecting immediately instead of waiting for a liveness timeout.
+      if (this.socketLifecycle.isOpen("control")) {
+        void this.socketLifecycle.close("control")
+        this.handleSocketClosed("control", message, diagnostic)
+      } else {
+        queueMicrotask(() => {
+          for (const listener of this.controlLossListeners) listener()
+        })
+      }
     }
     // display delivery uses control without a session cursor.
     // Wake shared resumption immediately, after retiring the old socket. A
@@ -1839,6 +1852,22 @@ export class BrowserKernelClient {
       || !isRecoverableRelayTargetError(error)
       || !isRecoverableControlRequest(pending)
     ) {
+      if (
+        !this.disposed
+        && pending.lane === "control"
+        && (error.code === "target_not_connected" || error.code === "target_disconnected" || isKernelTargetAwayMessage(error.message))
+      ) {
+        this.socketLifecycle.noteRelayClose(error.message, false)
+        if (this.socketLifecycle.isOpen("control")) {
+          void this.socketLifecycle.close("control")
+          this.handleSocketClosed("control", error.message, {})
+        } else {
+          queueMicrotask(() => {
+            if (this.disposed) return
+            for (const listener of this.controlLossListeners) listener()
+          })
+        }
+      }
       return false
     }
     this.restorePendingRequest(pending)

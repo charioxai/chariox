@@ -346,6 +346,9 @@ export function advanceConnectivity(state: KernelsState, now: number): KernelsSt
       connectivity = { state: "reconnecting", reason: item.link.reason, since: item.failedSince }
     } else if (elapsed >= connectionOfflineMs && item.failedAttempts >= connectionOfflineAttempts && !lostRecently(item, now)) {
       connectivity = item.presence === "offline" ? { state: "offline" } : { state: "unreachable", reason: "The machine has not answered repeated connection attempts." }
+    } else if (!settled && item.link?.state === "reconnecting" && !item.link.transportReady) {
+      // Once the link itself is lost (socket closed or target disconnected), show Reconnecting immediately instead of holding a green dot.
+      connectivity = { state: "reconnecting", reason: item.link.reason, since: item.failedSince }
     } else if (!settled && elapsed >= connectionGraceMs && (item.failedAttempts > 0 || item.link?.state === "reconnecting" || item.connectivity.state === "connected")) {
       connectivity = { state: "reconnecting", reason: "Reconnecting to the machine…", since: item.failedSince }
     }

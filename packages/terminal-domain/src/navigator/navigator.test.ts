@@ -458,7 +458,7 @@ test("a connection lost and regained reads the Rooms again and keeps the old lis
   ready(link)
   await settle()
   link.setStatus({ state: "reconnecting", reason: "lost" })
-  assert.equal(label(navigator, "k1"), "Connected")
+  assert.equal(label(navigator, "k1"), "Reconnecting…")
   assert.equal(roomsOf(navigator.rooms.get(), kernelId("k1")).rooms.length, 1)
   rooms = [{ id: "r1" }, { id: "r2" }]
   ready(link)
