@@ -196,10 +196,24 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
     }
 }
 
-/// A followed agent's turn ended: one outcome per live follower. The follow goes on; only the
-/// loss of the agent or the follower's unfollow ends it. The answer goes only to the kernels
-/// whose agent created this one: every outcome owed to such a kernel carries it, so the first of
-/// them to arrive there records the same end as the creator's own.
+/// A follower gets the bounded, redacted answer and the reference needed to read the
+/// rest. Goal evidence and failure details belong to the creator's receipt.
+pub(super) fn follower_answer(answer: &serde_json::Value) -> Option<serde_json::Value> {
+    let excerpt = answer.get("excerpt")?.as_str()?;
+    if excerpt.is_empty() {
+        return None;
+    }
+    let mut result = serde_json::json!({"excerpt": excerpt});
+    for key in ["agent_id", "prompt_id", "task_id", "missing_chars"] {
+        if let Some(value) = answer.get(key) {
+            result[key] = value.clone();
+        }
+    }
+    Some(result)
+}
+
+/// Deliver the same answer to every subscription on a kernel. The receiving kernel
+/// chooses the creator's full receipt or the follower's excerpt for each recipient.
 pub fn turn_ended(
     tx: &Transaction<'_>,
     room: &str,
@@ -218,8 +232,13 @@ pub fn turn_ended(
         crate::transport::relay_peer_agents::PeerEventKind::TurnFailed
     };
     let creators = creator_kernels(tx, room, agent)?;
+    let excerpt = public_answer.and_then(follower_answer);
     for follower in live_followers(tx, room, agent)? {
-        let answer = public_answer.filter(|_| creators.contains(&follower.kernel));
+        let answer = if creators.contains(&follower.kernel) {
+            public_answer
+        } else {
+            excerpt.as_ref()
+        };
         owe(tx, &follower, occurrence, event, answer, now)?;
     }
     Ok(())
