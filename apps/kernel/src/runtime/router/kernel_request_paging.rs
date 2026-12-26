@@ -865,6 +865,17 @@ mod tests {
 
         // Case 2: multi-Room inventory starting with an oversized Room must keep that first Room
         // fitted and set sessions_next_cursor to point right after it (not skipping later Rooms).
+        let second_agents: Vec<Value> = (0..25)
+            .map(|i| {
+                json!({
+                    "id": format!("second-room-agent-{i:03}"),
+                    "alias": format!("second-agent-alias-{i:03}"),
+                    "provider": "opencode",
+                    "model": "opencode/big-pickle",
+                    "state": "Idle",
+                })
+            })
+            .collect();
         let multi_room = json!({
             "RoomListSnapshot": {
                 "snapshot": {
@@ -876,7 +887,7 @@ mod tests {
                             "project_id": "proj-1",
                             "created_at_ms": 101,
                             "last_activity_at_ms": 800,
-                            "agents": [],
+                            "agents": second_agents,
                         },
                     ],
                     "sessions_total": 2,
