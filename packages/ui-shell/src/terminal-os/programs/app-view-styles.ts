@@ -93,11 +93,10 @@ export const appViewStyles = `
 .terminal-os .app-view-agent-inline-prompt .app-view-agent-prompt-form { padding: 0; border-top: 0; }
 .terminal-os .app-view-agent-prompt-input { flex: 1; min-width: 0; height: calc(var(--density-gap) * 3); padding: 0 var(--density-pad-inline); border: var(--rule); border-radius: var(--button-curve, var(--tooltip-radius)); background: var(--panel); color: var(--ink); }
 .terminal-os .app-view-agent-prompt-input:focus-visible { border-color: var(--pane-focus-border); outline: 0; }
-.terminal-os .app-view-recovery { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: calc(var(--density-pad-block) * 1.5) var(--ap-kind); border-bottom: var(--rule); background: var(--accent-soft); color: var(--ink); }
-.terminal-os .app-view-recovery-text { flex: 1; min-width: 0; }
-.terminal-os .app-connect { flex-wrap: wrap; }
+.terminal-os .app-view-recovery { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: calc(var(--density-pad-block) * 1.5) var(--ap-kind); border-bottom: var(--rule); background: var(--accent-soft); color: var(--ink); }
+.terminal-os .app-view-recovery-text { flex: 1 1 200px; min-width: 0; }
 .terminal-os .app-connect-form { display: flex; flex-direction: column; flex: 1 0 100%; gap: var(--density-gap); }
-.terminal-os .app-view-recovery-actions { display: flex; flex: 0 0 auto; align-items: center; gap: calc(var(--density-pad-block) * 1.5); }
+.terminal-os .app-view-recovery-actions { display: flex; flex: 0 0 auto; flex-wrap: wrap; align-items: center; gap: calc(var(--density-pad-block) * 1.5); }
 .terminal-os .app-dev-mode-panel { position: absolute; right: var(--ap-gap); bottom: var(--density-row); z-index: calc(var(--z-dropdown) + var(--z-overlay) + var(--z-raised)); width: min(calc(var(--room-panel-w) * 2 + var(--density-gap) * 10), calc(100% - var(--ap-gap) * 2)); max-height: min(calc(var(--density-row) * 15 + var(--ap-kind)), calc(100% - var(--ap-gap) * 4)); overflow: auto; display: flex; flex-direction: column; gap: var(--density-gap); padding: var(--ap-kind); border: var(--rule); border-radius: var(--agent-pane-radius); background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow); }
 .terminal-os .app-dev-mode-row { display: flex; align-items: center; justify-content: space-between; gap: calc(var(--density-pad-block) * 1.5); flex-wrap: wrap; }
 .terminal-os .app-dev-mode-group { display: inline-flex; align-items: center; gap: var(--density-pad-block); }
