@@ -491,6 +491,7 @@ test("node CI job runs workspace tests with --no-bail and fails non-zero listing
   assert.match(nodeJob, /node --test scripts\/\*\.test\.mjs scripts\/checks\/\*\.test\.mjs scripts\/drills\/live-drill-record\.test\.mjs/)
   assert.match(nodeJob, /pnpm run test:review-regressions/)
   assert.match(nodeJob, /pnpm run test:slice-provisioner/)
+  assert.match(nodeJob, /pnpm run test:browser-session-import/)
   assert.match(nodeJob, /pnpm -r --no-bail --workspace-concurrency=1 run test/)
 
   const root = await mkdtemp(join(tmpdir(), "pnpm-no-bail-proof-"))

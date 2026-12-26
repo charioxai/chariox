@@ -101,6 +101,7 @@ jobs:
           run_group "root-scripts" node --test scripts/*.test.mjs scripts/checks/*.test.mjs scripts/drills/live-drill-record.test.mjs
           run_group "review-regressions" pnpm run test:review-regressions
           run_group "slice-provisioner" pnpm run test:slice-provisioner
+          run_group "browser-session-import" pnpm run test:browser-session-import
           run_group "workspace-packages" pnpm -r --no-bail --workspace-concurrency=1 run test
           if [ "$rc" -ne 0 ]; then
             echo "Node test failures: $failed" >&2
