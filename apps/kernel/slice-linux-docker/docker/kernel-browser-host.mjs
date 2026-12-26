@@ -1959,9 +1959,9 @@ export class KernelBrowserHost {
     const active = this.tabGroups ? (this.tabGroups.cachedActive?.() ?? await this.tabGroups.active?.().catch(() => null)) : this.activeTarget;
     return typeof active === 'string' && active.length > 0 && active !== tab.target_id;
   }
-  /** Row 665: whether any live viewer (Mirror2 or unparked DisplayStream) is currently watching `tabId`. */
+  /** Row 665: whether any live viewer (visible Mirror2 or unparked DisplayStream) is currently watching `tabId`. */
   isTabWatched(tabId) {
-    for (const stream of this.mirror.streams.values()) if (stream.tab_id === tabId) return true;
+    for (const stream of this.mirror.streams.values()) if (stream.tab_id === tabId && stream.hiddenAt === undefined) return true;
     if (this.audio.hasTab(tabId)) return true;
     const now = Date.now();
     for (const stream of this.displays.values()) if (stream.tab_id === tabId && !stream.parked && stream.expires > now) return true;
@@ -2015,9 +2015,9 @@ export class KernelBrowserHost {
       await hold.pending;
     }
   }
-  // A viewer stream that is not parked watches the owned window. The recording of an App's sound is no viewer.
+  // A viewer stream that is not parked or resting watches the owned window. The recording of an App's sound is no viewer.
   watched() {
-    return this.mirror.streams.size > 0 || this.audio.size > (this.soundListener.on ? 1 : 0) || [...this.displays.values()].some(stream => !stream.parked);
+    return [...this.mirror.streams.values()].some(stream => stream.hiddenAt === undefined) || this.audio.size > (this.soundListener.on ? 1 : 0) || [...this.displays.values()].some(stream => !stream.parked);
   }
   isTabActiveOrProtected(tab, now = Date.now()) {
     if (!tab) return true;
@@ -2039,7 +2039,16 @@ export class KernelBrowserHost {
   noteTabUnwatched(tabId, now = Date.now()) {
     if (!tabId) return;
     const tab = this.tabs.get(tabId);
-    if (!tab || this.isTabActiveOrProtected(tab, now)) return;
+    if (!tab) return;
+    // Row 1484: if a background hold was kept only for a viewer that has now hidden or closed, release it at once
+    // so the background freeze grace starts immediately instead of waiting an extra backgroundIdleMs.
+    if (this.backgroundHolds.has(tab.target_id) && !this.isTabWatched(tabId) && !this.agentBusy.has(tabId)) {
+      const lastAgent = this.agentActivity.get(tabId);
+      if (lastAgent === undefined || now - lastAgent >= this.backgroundIdleMs) {
+        void this.releaseBackground(tab.target_id).catch(() => {});
+      }
+    }
+    if (this.isTabActiveOrProtected(tab, now)) return;
     if (!this.tabUnwatchedAt.has(tabId)) this.tabUnwatchedAt.set(tabId, now);
   }
   async wakeTarget(targetId) {
@@ -2069,6 +2078,20 @@ export class KernelBrowserHost {
     }
     const pausedCount = Number(raw ?? 0);
     return { pausedCount, pausedAudibleCount: pausedCount, audioPlaying: 0 };
+  }
+  async releaseHiddenMirrorsForTab(tabId) {
+    const releases = [];
+    for (const [id, stream] of [...this.mirror.streams]) {
+      if (stream.tab_id === tabId && stream.hiddenAt !== undefined) {
+        if (typeof stream.releaseRender === 'function') {
+          const release = stream.releaseRender;
+          stream.releaseRender = null;
+          releases.push(Promise.resolve().then(() => release()).catch(() => {}));
+        }
+        this.mirror.drop(id);
+      }
+    }
+    if (releases.length) await Promise.allSettled(releases);
   }
   async pauseUnwatchedMedia() {
     if (this.running || !this.browser) return;
@@ -2108,6 +2131,8 @@ export class KernelBrowserHost {
           this.audioPlayingTargets.delete(tab.target_id);
         }
         if (pausedCount > 0 && !keepsAudio && !this.running && !this.isTabActiveOrProtected(tab)) {
+          await this.releaseHiddenMirrorsForTab(tab.tab_id);
+          if (this.running || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
           await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
           const entry = { connection, sessionId, targetId: tab.target_id };
           this.mediaPausedTargets.add(tab.target_id);
@@ -2151,6 +2176,10 @@ export class KernelBrowserHost {
           continue;
         }
         if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
+        // Row 1484: drop resting hidden mirror streams for this tab and await focus-emulation release before freezing,
+        // so Chrome can freeze the hidden RenderWidget and no resting poll wakes or hangs on the frozen tab.
+        await this.releaseHiddenMirrorsForTab(tab.tab_id);
+        if (this.running || tab.target_id === this.activeTarget || this.isTabActiveOrProtected(tab) || this.frozenTargets.has(tab.target_id)) continue;
         await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
         this.frozenTargets.set(tab.target_id, { connection, sessionId, targetId: tab.target_id });
         if (pausedAudibleCount > 0 && tab.audible) {
@@ -2171,6 +2200,8 @@ export class KernelBrowserHost {
     const activeTab = [...this.tabs.values()].find(tab => tab.target_id === target);
     if (activeTab && (this.isTabActiveOrProtected(activeTab) || this.isTabPlayingBackgroundAudio(activeTab))) return;
     const { connection, sessionId } = await this.browser.resolvePageTarget(target);
+    if (activeTab) await this.releaseHiddenMirrorsForTab(activeTab.tab_id);
+    if (this.frozen || this.running || !this.browser || this.activeTarget !== target || this.watched()) return;
     await connection.send('Page.setWebLifecycleState', { state: 'frozen' }, sessionId);
     const entry = { connection, sessionId, targetId: target };
     this.frozen = entry;
@@ -2972,11 +3003,22 @@ export class KernelBrowserHost {
     if (!["play", "pause", "resume", "seek", "volume", "stop"].includes(action)) throw new BrowserActionError("invalid_request", "unknown sound action");
     return this.sound[action](params, signal);
   }
-  // Every request but a parked state read or an unwatched park is a use: it wakes the shown Tab before it runs, and
-  // the linger starts again when the last one ends.
+  // Every request but passive viewer waits, stream teardowns, parked state reads, or unwatched parks is a use:
+  // it wakes the shown Tab before it runs, and the linger starts again when the last one ends.
+  // Row 1484: long-polling viewer waits (`mirror_next`, `audio_next`, display-credit `screenshot`) and stream
+  // teardowns must not hold `this.running` or block `freezeIdleBackground()` / `pauseUnwatchedMedia()`.
   async handle(request, options) {
-    const use = request.method !== 'health' && request.method !== 'host.downloads.wait' && request.method !== 'host.sound' && !(request.method === 'host.browser' && (request.params?.op === 'state_signal'
-      || request.params?.op === 'display_park' && request.params.parked === true));
+    const op = request.method === 'host.browser' ? request.params?.op : null;
+    const passiveBrowserOp = op === 'state_signal'
+      || (op === 'display_park' && request.params?.parked === true)
+      || op === 'mirror_next'
+      || op === 'mirror_close'
+      || op === 'audio_next'
+      || op === 'audio_unsubscribe'
+      || op === 'unsubscribe'
+      || op === 'display_suspend'
+      || (op === 'screenshot' && typeof request.params?.display_subscription_id === 'string');
+    const use = request.method !== 'health' && request.method !== 'host.downloads.wait' && request.method !== 'host.sound' && !passiveBrowserOp;
     if (!use) return this.handleNow(request, options);
     this.running++; this.stalls.begin();
     try { await this.wakeShown(); return await this.handleNow(request, options); }

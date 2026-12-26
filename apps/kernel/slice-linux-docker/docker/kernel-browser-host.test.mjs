@@ -6703,6 +6703,122 @@ test("Row 1484: non-active unwatched background tabs freeze after backgroundFree
   assert.deepEqual(lifecycle, ["frozen", "active"]);
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 50 }));
 
+test("Row 1484: background tab freezes while mirror_next long-poll is in flight on active tab, and hidden resting mirror streams release and freeze cleanly", () => using(async ({ host, sent, connection }) => {
+  const prevMirror = process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+  process.env.CHARIOX_KERNEL_BROWSER_MIRROR = "1";
+  try {
+  const bg = await host.request({ op: "open", url: "https://bg.example/tick" });
+  const fg = await host.request({ op: "open", url: "https://fg.example/active" });
+  const bgTarget = host.tabs.get(bg.tab_id).target_id;
+  const fgTarget = host.tabs.get(fg.tab_id).target_id;
+  host.activeTarget = fgTarget;
+
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params = {}, sessionId) => {
+    if (method === "Runtime.evaluate" && typeof params.expression === "string" && params.expression.includes("querySelectorAll('video')")) {
+      sent.push({ method, params, sessionId });
+      return { result: { value: { paused: 0, pausedAudible: 0, audioPlaying: 0 } } };
+    }
+    return origSend(method, params, sessionId);
+  };
+
+  // Simulate an active viewer on fg with an in-flight mirror_next long-poll through host.handle()
+  // AND a hidden resting mirror stream on bg (with releaseRender + viewer-only backgroundHold).
+  let releasePoll;
+  let markPollStarted;
+  const pollStarted = new Promise(resolve => { markPollStarted = resolve; });
+  const origNext = host.mirror.next.bind(host.mirror);
+  host.mirror.next = async (command, scope, options) => {
+    if (command.subscription_id === "viewer-fg") {
+      markPollStarted();
+      return new Promise(resolve => { releasePoll = () => resolve({ wire: 2, sequence: 1 }); });
+    }
+    return origNext(command, scope, options);
+  };
+  let bgRenderReleased = false;
+  let bgHoldReleased = false;
+  const fgStream = host.mirror.v2.stream({ id: "viewer-fg", scope: "owner", audience: "owner", tab_id: fg.tab_id, expires: Date.now() + 60_000, policy: null, releaseRender: async () => {}, initialDocument: "doc-fg", density: 1 });
+  const bgStream = host.mirror.v2.stream({
+    id: "viewer-bg",
+    scope: "owner",
+    audience: "owner",
+    tab_id: bg.tab_id,
+    expires: Date.now() + 60_000,
+    policy: null,
+    releaseRender: async () => { bgRenderReleased = true; },
+    initialDocument: "doc-bg",
+    density: 1,
+  });
+  host.mirror.streams.set("viewer-fg", fgStream);
+  host.mirror.streams.set("viewer-bg", bgStream);
+  host.backgroundHolds.set(bgTarget, {
+    pending: null,
+    lease: { release: async () => { bgHoldReleased = true; } },
+    tabId: bg.tab_id,
+    usedAt: Date.now(),
+  });
+
+  // Start the real in-flight mirror_next long-poll on fg through host.handle().
+  const pollPromise = host.handle({
+    id: 901,
+    method: "host.browser",
+    params: { op: "mirror_next", subscription_id: "viewer-fg", generation: host.generation, observed_by: "owner" },
+  });
+  await pollStarted;
+  assert.equal(host.running, 0, "mirror_next long-poll must not hold host.running");
+
+  // Viewer hides bg (mirror2.rest -> noteHidden): bg stops counting as watched and drops viewer-only backgroundHold.
+  host.mirror.v2.noteHidden(bgStream);
+  assert.equal(host.isTabWatched(bg.tab_id), false, "hidden resting mirror stream must not count as watched");
+  assert.equal(host.isTabWatched(fg.tab_id), true, "visible mirror stream on fg stays watched");
+  assert.equal(host.backgroundHolds.has(bgTarget), false, "viewer-only backgroundHold released immediately on hide");
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(bgHoldReleased, true, "viewer-only backgroundHold lease released");
+
+  // After backgroundFreezeMs while fg's mirror_next is STILL in flight, bg freezes and releases its resting mirror.
+  await new Promise(resolve => setTimeout(resolve, 65));
+  await host.freezeIdleShown();
+  assert.equal(host.frozenTargets.has(bgTarget), true, "bg freezes even while fg mirror_next is in flight");
+  assert.equal(host.frozenTargets.has(fgTarget), false, "watched fg stays active");
+  assert.equal(bgRenderReleased, true, "resting bg mirror releaseRender awaited before freeze");
+  assert.equal(host.mirror.streams.has("viewer-bg"), false, "resting bg mirror dropped before freeze");
+
+  releasePoll();
+  const pollReply = await pollPromise;
+  assert.equal(pollReply.ok, true);
+  } finally {
+    if (prevMirror === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_MIRROR;
+    else process.env.CHARIOX_KERNEL_BROWSER_MIRROR = prevMirror;
+  }
+}, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundFreezeMs: 45, backgroundIdleMs: 30_000 }));
+
+test("Row 1484: passive viewer teardown and wait ops do not bump host.running or wake a frozen shown tab", () => using(async ({ host, sent }) => {
+  const tab = await host.request({ op: "open", url: "https://idle.example/page" });
+  const targetId = host.tabs.get(tab.tab_id).target_id;
+  host.activeTarget = targetId;
+  host.usedAt = Date.now() - 10_000;
+  await host.freezeIdleShown();
+  assert.ok(host.frozen, "shown tab is frozen");
+  const usedBefore = host.usedAt;
+  const activeCallsBefore = sent.filter(c => c.method === "Page.setWebLifecycleState" && c.params?.state === "active").length;
+
+  // Passive ops must not wake the frozen shown tab or bump usedAt/running.
+  for (const params of [
+    { op: "mirror_close", subscription_id: "missing", generation: host.generation },
+    { op: "unsubscribe", subscription_id: "missing", generation: host.generation },
+    { op: "display_suspend", subscription_id: "missing", generation: host.generation },
+    { op: "audio_unsubscribe", subscription_id: "missing", generation: host.generation },
+    { op: "screenshot", display_subscription_id: "missing", generation: host.generation },
+  ]) {
+    await host.handle({ id: 910, method: "host.browser", params });
+  }
+  assert.equal(host.running, 0);
+  assert.ok(host.frozen, "passive ops must leave frozen shown tab frozen");
+  assert.equal(host.usedAt, usedBefore, "passive ops must not reset usedAt");
+  const activeCallsAfter = sent.filter(c => c.method === "Page.setWebLifecycleState" && c.params?.state === "active").length;
+  assert.equal(activeCallsAfter, activeCallsBefore, "passive ops must not send Page.setWebLifecycleState(active)");
+}, { shownIdleMs: 50, unwatchedMediaPauseMs: 60_000, backgroundFreezeMs: 60_000 }));
+
 test("Row 1566: after Home music (<audio> or audible audio-only tab) plays on past idle freezes while <video> pauses, freezes, and clears audible", () => using(async ({ host, sent, connection }) => {
   const musicTab = await host.request({ op: "open", url: "https://music.example/radio" });
   const videoTab = await host.request({ op: "open", url: "https://video.example/watch" });
