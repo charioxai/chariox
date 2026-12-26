@@ -177,9 +177,12 @@ const STORE_CSS = `
   grid-template-columns: minmax(0, 1fr);
 }
 .store-window[data-compact="true"] .store-card {
+  contain: layout style;
+}
+/* Defer layout only for cards below the initial phone fold so visible cards never jump from the stand-in intrinsic height on frame 1. */
+.store-window[data-compact="true"] .store-card:nth-child(n + 9) {
   content-visibility: auto;
   contain-intrinsic-size: auto calc(var(--px) * 76);
-  contain: layout style;
 }
 .store-card {
   display: grid;
