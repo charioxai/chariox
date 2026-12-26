@@ -212,3 +212,83 @@ fn peer_turn_ended_notifies_peer_followers_without_closing_delegate_obligations(
     // SourceOutcome still settled the parent's delegate obligation normally.
     assert_eq!(f.task().obligations[0].status, "settling");
 }
+
+#[test]
+fn peer_turn_ended_does_not_settle_or_fail_non_peer_recover_source() {
+    let f = Fixture::new();
+    // Record a failed PeerTurnEnded before a non-peer same-room subscription or unbound delegate.
+    f.apply(Operation::PeerTurnEnded {
+        room: "room".into(),
+        agent: "child".into(),
+        occurrence: "task-terminal-turn-failed-1".into(),
+        success: false,
+        public_answer: None,
+        now: 10,
+    });
+    // Non-peer subscribe on "child" must NOT recover the peer_only row.
+    f.apply(Operation::Subscribe {
+        task: "task-1".into(),
+        prompt: "p1".into(),
+        registration: "non-peer-sub".into(),
+        source: "child".into(),
+        source_cursor: 0,
+        peer: false,
+        obligation: None,
+    });
+    assert!(
+        f.store
+            .agent_registration("non-peer-sub")
+            .unwrap()
+            .unwrap()
+            .live,
+        "non-peer subscription must ignore peer_only occurrences"
+    );
+    let non_peer_events: Vec<_> = f
+        .store
+        .agent_inbox("room", "agent", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.source_id == "child")
+        .collect();
+    assert!(
+        non_peer_events.is_empty(),
+        "non-peer subscription must not receive peer_only turn_ended: {non_peer_events:?}"
+    );
+
+    // A later real SourceOutcome for the same occurrence promotes peer_only=0 and fills public_answer,
+    // so non-peer recovery sees it without duplicating cross-kernel peer delivery.
+    f.apply(Operation::SourceOutcome {
+        room: "room".into(),
+        source: "child".into(),
+        occurrence: "task-terminal-turn-failed-1".into(),
+        success: false,
+        public_answer: Some(serde_json::json!("cancelled")),
+        now: 11,
+    });
+    f.apply(Operation::Subscribe {
+        task: "task-1".into(),
+        prompt: "p1".into(),
+        registration: "non-peer-sub-after".into(),
+        source: "child".into(),
+        source_cursor: 0,
+        peer: false,
+        obligation: None,
+    });
+    assert!(
+        !f.store
+            .agent_registration("non-peer-sub-after")
+            .unwrap()
+            .unwrap()
+            .live,
+        "promoted SourceOutcome must be visible to non-peer recovery"
+    );
+    let promoted_events: Vec<_> = f
+        .store
+        .agent_inbox("room", "agent", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.source_id == "child" && e.occurrence_id == "task-terminal-turn-failed-1")
+        .collect();
+    assert_eq!(promoted_events.len(), 1, "{promoted_events:?}");
+    assert_eq!(promoted_events[0].payload["public_answer"], "cancelled");
+}

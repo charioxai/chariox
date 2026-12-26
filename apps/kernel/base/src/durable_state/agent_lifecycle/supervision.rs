@@ -363,19 +363,38 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     return Err(error("public answer excerpt limit"));
                 }
             }
-            let inserted = tx.execute("INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",params![room,source,id,success,public_answer.as_ref().map(encode).transpose()?]).map_err(sql)?;
-            let stored:(bool,Option<String>)=tx.query_row("SELECT success,public_answer FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",params![room,source,id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(sql)?;
+            let encoded_answer = public_answer.as_ref().map(encode).transpose()?;
+            let inserted = tx.execute(
+                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer,peer_only) VALUES(?1,?2,?3,?4,?5,0) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
+                params![room, source, id, success, encoded_answer],
+            ).map_err(sql)?;
+            let stored: (bool, Option<String>, bool) = tx.query_row(
+                "SELECT success,public_answer,peer_only FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",
+                params![room, source, id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).map_err(sql)?;
             if stored.0 != success {
                 return Err(error("conflicting terminal source occurrence"));
             }
+            let stored_answer = if stored.2 {
+                // Promote an earlier PeerTurnEnded row to a full SourceOutcome so non-peer
+                // waiters and recovery see it, preserving any answer already stored.
+                let merged = stored.1.or(encoded_answer);
+                tx.execute(
+                    "UPDATE agent_source_occurrences SET peer_only=0,public_answer=?4 WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",
+                    params![room, source, id, merged],
+                ).map_err(sql)?;
+                merged
+            } else {
+                stored.1
+            };
             if id == format!("task-terminal-{source}") {
                 tx.execute(
                     "UPDATE agent_tasks SET terminal_outcome_recorded=1 WHERE room_id=?1 AND task_id=?2",
                     params![room, source],
                 ).map_err(sql)?;
             }
-            public_answer = stored
-                .1
+            public_answer = stored_answer
                 .map(|v| decode::<serde_json::Value>(&v))
                 .transpose()?;
             let tasks = source_tasks(tx, &room, &source)?;
@@ -573,7 +592,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 }
             }
             let inserted = tx.execute(
-                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
+                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer,peer_only) VALUES(?1,?2,?3,?4,?5,1) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
                 params![room, agent, id, success, public_answer.as_ref().map(encode).transpose()?],
             ).map_err(sql)?;
             let stored: (bool, Option<String>) = tx

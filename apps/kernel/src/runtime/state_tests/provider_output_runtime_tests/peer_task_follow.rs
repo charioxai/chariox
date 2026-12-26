@@ -246,3 +246,117 @@ async fn a_peer_agent_follow_hears_turn_ended_when_agent_has_another_unfinished_
         "an agent follow stays live after reporting a turn end"
     );
 }
+
+#[tokio::test]
+async fn a_peer_agent_follow_hears_turn_failed_once_when_cancelled_with_unsettled_resources() {
+    let (runtime, [coordinator, lane], _worktrees) =
+        two_rooms("peer-follow-cancelled-unsettled").await;
+    let token = runtime
+        .owned
+        .provider_store
+        .get_run(&coordinator.run)
+        .unwrap()
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_owned();
+    runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &token,
+            "chariox.events.subscribe",
+            serde_json::json!({
+                "work_id": coordinator.prompt.id(),
+                "origin_prompt_id": coordinator.prompt.id(),
+                "source_id": lane.agent,
+                "room": lane.room,
+            }),
+        )
+        .await
+        .expect("follow lane agent");
+
+    // Arm an unsettled timer obligation on the lane's task so cancelling it leaves
+    // resources_unsettled == true (publishes_own == false, turn_ended == true).
+    let lane_token = runtime
+        .owned
+        .provider_store
+        .get_run(&lane.run)
+        .unwrap()
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_owned();
+    let timer = runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &lane_token,
+            "chariox.events.timer",
+            serde_json::json!({
+                "work_id": lane.prompt.id(),
+                "origin_prompt_id": lane.prompt.id(),
+                "label": "pending-cancel-timer",
+                "delay_ms": 60_000,
+            }),
+        )
+        .await
+        .expect("arm timer")
+        .payload;
+    let wake_id = timer["wake_id"].as_str().unwrap().to_owned();
+
+    let store = &runtime.owned.durable_state_store;
+    let Outcome::Settled { task, correction } = store
+        .agent_lifecycle(Operation::Settle {
+            room: lane.room.clone(),
+            agent: lane.agent.clone(),
+            prompt: lane.prompt.id().into(),
+            run: lane.run.clone(),
+            has_answer: false,
+            cancelled: true,
+            now: 3,
+        })
+        .unwrap()
+    else {
+        panic!("settled")
+    };
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(&lane.room, &lane.agent, Some(&lane.run))
+        .unwrap();
+    runtime
+        .finish_agent_task_settlement(Some((task.clone(), correction)), &lane.prompt)
+        .await
+        .unwrap();
+
+    let events: Vec<_> = store
+        .agent_inbox(&coordinator.room, &coordinator.agent, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "peer_event")
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].payload["event"], "turn_failed", "{events:?}");
+    assert_eq!(
+        events[0].occurrence_id,
+        format!("task-terminal-{}", task.task_id)
+    );
+
+    // Settling the timer later triggers publish_agent_task_completion with the same
+    // task-terminal-<task_id> occurrence; peer followers must NOT get a duplicate event.
+    store
+        .agent_lifecycle(Operation::SourceOutcome {
+            room: lane.room.clone(),
+            source: wake_id,
+            occurrence: "cancelled".into(),
+            success: false,
+            public_answer: None,
+            now: 4,
+        })
+        .unwrap();
+    runtime
+        .publish_agent_task_completion(&task, None, None)
+        .await
+        .unwrap();
+    let events_after: Vec<_> = store
+        .agent_inbox(&coordinator.room, &coordinator.agent, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "peer_event")
+        .collect();
+    assert_eq!(events_after.len(), 1, "{events_after:?}");
+}

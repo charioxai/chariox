@@ -1917,6 +1917,7 @@ impl KernelRuntimeState {
             && matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
             && (!resources_unsettled || left_work);
         let mut turn_ended = !correction && task.state != ExecutionState::Working;
+        let mut correction_dispatch_failed = false;
         if correction && task.goal.is_some() {
             // The goal goes on in its next prompt. A wait this turn ended is told before that.
             self.publish_other_finished_tasks(&task).await?;
@@ -1967,6 +1968,7 @@ impl KernelRuntimeState {
                     self.owned.durable_state_store.agent_lifecycle(Operation::Block{task:task.task_id.clone(),prompt,reason:format!("Correction delivery failed or uncertain: {safe_error}; reconcile before owner resume")})?;
                     // No continuation follows: the agent's turn ended here.
                     turn_ended = true;
+                    correction_dispatch_failed = true;
                 }
             } else {
                 self.owned.clear_goal_continuation_retries(&task.task_id);
@@ -2040,7 +2042,15 @@ impl KernelRuntimeState {
             // A followed agent's turn that parks in Waiting/Blocked (or ends
             // while unsettled resources keep the task open) still ended its
             // turn; tell peer followers without closing delegate obligations.
-            let success = failure.is_none_or(|outcome| !outcome.is_error());
+            let success = task.state != ExecutionState::Cancelled
+                && !correction_dispatch_failed
+                && failure.is_none_or(|outcome| !outcome.is_error());
+            let occurrence = match task.state {
+                ExecutionState::Done | ExecutionState::Cancelled => {
+                    format!("task-terminal-{}", task.task_id)
+                }
+                _ => format!("task-terminal-turn-{}", task.prompt_id),
+            };
             self.owned
                 .durable_state_store
                 .agent_lifecycle(Operation::PeerTurnEnded {
@@ -2048,10 +2058,9 @@ impl KernelRuntimeState {
                     public_answer: None,
                     room: task.room_id.clone(),
                     agent: task.agent_id.clone(),
-                    occurrence: format!("task-terminal-turn-{}", task.prompt_id),
+                    occurrence,
                     success,
                 })?;
-            self.spawn_peer_agent_outcome_delivery();
         }
         // A turn that leaves armed work is waiting. Ending that wait later must not resurrect
         // its output as a completion; a subsequent turn will record its own unread output.
