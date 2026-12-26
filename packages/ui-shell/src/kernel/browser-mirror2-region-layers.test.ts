@@ -219,7 +219,7 @@ test('row 2226: cover inserted or removed mid-playback updates hole cleanly via 
   assert.equal((styleEl?.textContent ?? '').trim(), '', 'removed cover cleans up hole CSS rule')
 })
 
-test('row 2226: inline !important cover background rolls back hole and falls back cleanly to single-term filter', async t => {
+test('row 2226: inline !important cover rolls back viewer stylesheet without observer re-check loop', async t => {
   const env = setupCoveredVideo({ coverInlineImportant: true })
   t.after(env.cleanup)
   const surface = await openMirror2RegionSurface(env.video, [768, 500], document, () => () => {})
@@ -227,10 +227,50 @@ test('row 2226: inline !important cover background rolls back hole and falls bac
 
   surface.present(env.source, { x: 0, y: 0, width: 768, height: 500, scale: 1, layered: true })
 
+  // syncLayersOver wrote a hole rule into style[data-chariox-region-layers], saw computed bg still opaque,
+  // rolled it back by clearing style.textContent, and fell back cleanly to the single-term video filter.
+  const styleEl = document.documentElement.querySelector<HTMLStyleElement>('style[data-chariox-region-layers]')
+  assert.ok(styleEl, 'rollback path created viewer layer stylesheet')
+  assert.equal((styleEl.textContent ?? '').trim(), '', 'rollback cleared viewer stylesheet text')
   assert.equal(env.cover!.hasAttribute('data-chariox-layer-hole'), false, 'failed stylesheet override must roll back hole attribute')
   assert.equal(env.animations.length, 1, 'falls back to video filter when inline !important blocks stylesheet hole')
   const frames = env.animations[0]!.keyframes as Array<{ filter: string }>
   assert.equal(frames[0]!.filter, 'brightness(2.00000)')
+
+  // Steady playback after MutationObserver delivery of the rollback text mutations must not loop hit-tests.
+  const hitsAfterRollback = env.hitTests()
+  await new Promise(resolve => setTimeout(resolve, 80))
+  surface.present(env.source, { x: 0, y: 0, width: 768, height: 500, scale: 1, layered: true })
+  assert.equal(env.hitTests(), hitsAfterRollback, 'viewer stylesheet rollback must not trigger continuous MutationObserver hit-test loops')
+})
+
+test('row 2226: author data-* attribute toggle on an existing cover invalidates and updates hole cleanly', async t => {
+  const env = setupCoveredVideo({ coverBg: 'rgba(0, 0, 0, 0)' })
+  t.after(env.cleanup)
+  const pageStyle = document.createElement('style')
+  pageStyle.textContent = '[data-state="open"]{background-color:rgba(0,0,0,0.5)}'
+  document.head.append(pageStyle)
+  t.after(() => pageStyle.remove())
+
+  const surface = await openMirror2RegionSurface(env.video, [768, 500], document, () => () => {})
+  t.after(() => surface.close())
+
+  // Start playback with cover transparent: no hole and no filter.
+  env.cover!.style.backgroundColor = ''
+  surface.present(env.source, { x: 0, y: 0, width: 768, height: 500, scale: 1, layered: true })
+  assert.equal(env.cover!.hasAttribute('data-chariox-layer-hole'), false)
+  assert.equal(env.animations.length, 0)
+
+  // Toggle author styling attribute without changing geometry or layered flag.
+  env.cover!.setAttribute('data-state', 'open')
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(env.cover!.hasAttribute('data-chariox-layer-hole'), true, 'data-state="open" must install cover hole without polling')
+  assert.equal(env.animations.length, 0)
+
+  // Close backdrop by toggling attribute back.
+  env.cover!.setAttribute('data-state', 'closed')
+  await new Promise(resolve => setTimeout(resolve, 40))
+  assert.equal(env.cover!.hasAttribute('data-chariox-layer-hole'), false, 'data-state="closed" must remove cover hole')
 })
 
 test('row 2226: second video under a shared cover falls back to filter without clobbering the first video hole', async t => {

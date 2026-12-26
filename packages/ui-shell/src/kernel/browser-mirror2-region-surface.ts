@@ -468,15 +468,18 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     const MO = targetDoc.defaultView?.MutationObserver ?? owner.defaultView?.MutationObserver ?? globalThis.MutationObserver
     if (typeof MO === 'function') {
       try {
+        const isViewerAttr = (name: string | null) =>
+          Boolean(name && (name.startsWith('data-chariox-') || name.startsWith('data-mirror-') || name.startsWith('chariox-')))
         const mo = new MO(records => {
           const relevant = records.some(record => {
-            if (record.type === 'attributes') return !isRegionOverlay(record.target)
+            if (isRegionOverlay(record.target)) return false
+            if (record.type === 'attributes') return !isViewerAttr(record.attributeName)
             return [...record.addedNodes, ...record.removedNodes].some(node => !isRegionOverlay(node))
           })
           if (relevant) scheduleLayersCheck(false)
         })
-        if (targetDoc.documentElement) mo.observe(targetDoc.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] })
-        if (rootNode && rootNode !== targetDoc && rootNode.nodeType === 11) mo.observe(rootNode, { subtree: true, childList: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] })
+        if (targetDoc.documentElement) mo.observe(targetDoc.documentElement, { subtree: true, childList: true, attributes: true })
+        if (rootNode && rootNode !== targetDoc && rootNode.nodeType === 11) mo.observe(rootNode, { subtree: true, childList: true, attributes: true })
         cleanups.push(() => mo.disconnect())
       } catch { /* fake node */ }
     }
