@@ -1608,6 +1608,17 @@ fn row2174_finish_provider_event_submit_classifies_receipt_notice_kind() {
     ))) else {
         panic!()
     };
+    f.apply(Operation::Attempt {
+        room: "room".into(),
+        agent: "parent".into(),
+        sequence: ev_ok.sequence,
+        prompt: "p-ok".into(),
+        target: None,
+        run: Some("run-1".into()),
+        now: 1,
+        work: None,
+        through: 0,
+    });
     f.apply(Operation::BindSubmission {
         room: "room".into(),
         agent: "parent".into(),
@@ -1651,6 +1662,17 @@ fn row2174_finish_provider_event_submit_classifies_receipt_notice_kind() {
     ))) else {
         panic!()
     };
+    f.apply(Operation::Attempt {
+        room: "room".into(),
+        agent: "parent".into(),
+        sequence: ev_conflict.sequence,
+        prompt: "p-conflict".into(),
+        target: Some("running".into()),
+        run: Some("run-1".into()),
+        now: 2,
+        work: None,
+        through: 0,
+    });
     f.apply(Operation::BindSubmission {
         room: "room".into(),
         agent: "parent".into(),
