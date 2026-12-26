@@ -8,6 +8,7 @@ import { browserMirrorViewport } from "./input.js"
 import { registerScreenshotSurface } from "../screenshot/registry.js"
 import { notifyNoteSelectionChanged, registerNoteSurface } from "../notes/registry.js"
 import { watchMirrorActivity } from "./mirror-activity.js"
+import { notifyEmbeddedUserActivity } from "../embedded-user-activity.js"
 import { unlockRemoteBrowserAudio } from "./remote-browser-audio.js"
 import { bindBrowserCanvasInput } from "./canvas-text-input.js"
 import { bindBrowserCanvasWheel } from "./canvas-wheel-input.js"
@@ -306,7 +307,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     setVideoMoving(false)
     runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,shownPage:shownPageOfTab(view.tab.tab_id),displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,hideGraceMs:()=>suspendedRef.current?0:60_000,displayReady,retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onVideoMoving:moving=>{if(active)setVideoMoving(moving)},onContextMenu:request=>{if(active)setContextMenu(request)},inputAllowed:()=>(currentRef.current||!!fixedViewport),
       // Protocol 482 renderers own wheel/selection handling inside the sandbox.
-      onMirror:mirror=>{if(!active)return;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=()=>{if(active)activity.current?.(latest.current)};releaseActivity=watchMirrorActivity(frame,noteActivity);zoom?.attach();mirror.renderer.activity=()=>{runtime.current?.pressed();zoom?.attach();unlockRemoteBrowserAudio();noteActivity()};frame.title="Browser page";lastPlacedViewport="";resize()},
+      onMirror:mirror=>{if(!active)return;frame=mirror.renderer.frame;thumbs.attach(frame);releaseActivity?.();const noteActivity=()=>{if(active){notifyEmbeddedUserActivity(root.ownerDocument);activity.current?.(latest.current)}};releaseActivity=watchMirrorActivity(frame,noteActivity);zoom?.attach();mirror.renderer.activity=()=>{runtime.current?.pressed();zoom?.attach();unlockRemoteBrowserAudio();noteActivity()};frame.title="Browser page";lastPlacedViewport="";resize()},
       // A navigation is page activity: the cached view (os-view-cache-page) never copies a page mid-navigation.
       onNavigation:(phase,document)=>{if(active){setContextMenu(null);if(phase==="committed")zoom?.reset();root.dispatchEvent(new Event("chariox:browser-navigated",{bubbles:true}));onNavigation?.(phase,view,document)}},
       onMode:(value,preview)=>{if(active){const first=!painted,vpKey=viewportKey(),needsResize=first||value!==lastPlacedMode||vpKey!==lastPlacedViewport;paintMode=value;screen.hidden=value!=="video";if(value!==lastPlacedMode||first)thumbs.attach(value==="mirror"?frame:undefined);painted=value==="mirror"||value==="video";if(!suspendedRef.current&&((value==="mirror"&&!runtime.current?.isParked)||value==="video"))suspendedOriginRef.current=null;setMode(value);if(needsResize){lastPlacedMode=value;lastPlacedViewport=vpKey;resize()}onMode(value,view,preview??null);if(first&&painted)onPainted?.(view)

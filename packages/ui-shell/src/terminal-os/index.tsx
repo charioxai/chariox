@@ -1028,6 +1028,21 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   }, [assistantRows, openAssistant])
   const navFrame = shown ? activeDesk(shown).windows.find(candidate => candidate.id === activeDesk(shown).focusedWindowId && !candidate.minimized) : null
   const navTab = navFrame ? (tabsForFrame(navFrame).find(tab => tab.id === (navFrame as { activeTabId?: string }).activeTabId) ?? tabsForFrame(navFrame)[0]) : null
+  const unlockedTalkSurface = useMemo(() => [
+    shown ? activeDesk(shown).id : "",
+    navFrame?.id ?? "",
+    navTab?.id ?? "",
+    navTab && typeof navTab.kind === "string" ? navTab.kind : "",
+    navTab && typeof navTab.activeRoomView === "string" ? navTab.activeRoomView : "",
+    navTab ? String(browserShow(navTab)?.nonce ?? "") : "",
+    navTab ? String(phoneTabRequest(navTab)?.nonce ?? "") : "",
+    overlay ?? "",
+    agentsPanel.open ? "1" : "0",
+    phoneAssistant ? `${phoneAssistant.key}:${phoneAssistant.sequence}:${phoneAssistant.focused ? 1 : 0}` : "",
+    uninstallTarget ? `${uninstallTarget.kernelId}/${uninstallTarget.installationId}` : "",
+    inviteUnavailable ? "1" : "0",
+    windowClose.confirmation !== null ? "1" : "0",
+  ].join("\0"), [shown, navFrame?.id, navTab, overlay, agentsPanel.open, phoneAssistant, uninstallTarget, inviteUnavailable, windowClose.confirmation])
   const bannerInbox = useMemo(() => bannerEntries(inbox, navTab), [inbox, navTab])
   const banners = useNotificationBanners(bannerInbox, inboxLoadedKernels, enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null, storage, noticePrincipal)
   // Row 1135: any pointer, key or input the person uses in the shell. A New assistant that answers after the person did
@@ -1522,6 +1537,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
             navigator={navigator}
             kernelId={unlockedTalk.kernelId}
             talk={unlockedTalk.talk}
+            surfaceKey={unlockedTalkSurface}
           />
         </Suspense>
       ) : null}

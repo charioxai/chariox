@@ -11,6 +11,7 @@ import { useOnGlass } from "./glass-mark.js"
 import { useHeadStyle } from "./head-style.js"
 import { phoneTypeScale } from "./phone-type-styles.js"
 import { reportUiError } from "./ui-error.js"
+import { EMBEDDED_USER_ACTIVITY_EVENT } from "../embedded-user-activity.js"
 
 const talkBars = 36
 const restingLevels: readonly number[] = Array.from({ length: talkBars }, () => 0)
@@ -155,10 +156,12 @@ export const UnlockedTalkPanel = memo(function UnlockedTalkPanel({
   navigator,
   kernelId,
   talk,
+  surfaceKey = "",
 }: {
   readonly navigator: Navigator
   readonly kernelId: KernelId
   readonly talk: LockTalk
+  readonly surfaceKey?: string
 }) {
   // Tell kiosk_screen.py while this unlocked panel is open so a touch Close clears talk state
   // cleanly and the next single Power press locks as expected.
@@ -198,18 +201,76 @@ export const UnlockedTalkPanel = memo(function UnlockedTalkPanel({
   const dismissRef = useRef(onDismiss)
   dismissRef.current = onDismiss
 
-  // Row 2501: once nobody spoke, the next press or any touch opening something else clears "Nothing heard." without swallowing it.
+  // Row 2501: once nobody spoke, opening another window/tab/overlay (including from inside an App,
+  // notification, or deep link) clears "Nothing heard." automatically.
+  const nothingHeardSurfaceRef = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (talk.state !== "nothing_heard") {
+      nothingHeardSurfaceRef.current = undefined
+      return
+    }
+    if (nothingHeardSurfaceRef.current === undefined) {
+      nothingHeardSurfaceRef.current = surfaceKey
+      return
+    }
+    if (!stopping && surfaceKey !== nothingHeardSurfaceRef.current) {
+      nothingHeardSurfaceRef.current = surfaceKey
+      dismissRef.current()
+    }
+  }, [talk.state, surfaceKey, stopping])
+
+  // Row 2501: once nobody spoke, the next press or any touch opening something else — including
+  // touches/keys inside embedded App or Browser iframes — clears "Nothing heard." without swallowing it.
   useEffect(() => {
     if (talk.state !== "nothing_heard" || stopping) return
     const doc = panelRef.current?.ownerDocument ?? document
+    const win = doc.defaultView
     const clear = () => dismissRef.current()
+    const onWindowBlur = () => {
+      if (doc.activeElement?.tagName === "IFRAME") clear()
+    }
+    const extraDocs = new Set<Document>()
+    const seenShadows = new Set<ShadowRoot>()
+    const collect = (scope: ParentNode | null | undefined, depth = 0) => {
+      if (!scope || depth > 64) return
+      for (const el of Array.from(scope.querySelectorAll("*"))) {
+        const shadow = el.shadowRoot
+        if (shadow && !seenShadows.has(shadow)) {
+          seenShadows.add(shadow)
+          collect(shadow, depth + 1)
+        }
+        if (el.localName === "iframe") {
+          try {
+            const innerDoc = (el as HTMLIFrameElement).contentDocument
+            if (!innerDoc || innerDoc === doc || extraDocs.has(innerDoc)) continue
+            extraDocs.add(innerDoc)
+            collect(innerDoc, depth + 1)
+          } catch { /* cross-origin or opaque-origin iframe */ }
+        }
+      }
+    }
+    collect(doc)
     doc.addEventListener("pointerdown", clear, true)
     doc.addEventListener("click", clear, true)
     doc.addEventListener("keydown", clear, true)
+    doc.addEventListener(EMBEDDED_USER_ACTIVITY_EVENT, clear)
+    win?.addEventListener("blur", onWindowBlur)
+    for (const innerDoc of extraDocs) {
+      innerDoc.addEventListener("pointerdown", clear, true)
+      innerDoc.addEventListener("click", clear, true)
+      innerDoc.addEventListener("keydown", clear, true)
+    }
     return () => {
       doc.removeEventListener("pointerdown", clear, true)
       doc.removeEventListener("click", clear, true)
       doc.removeEventListener("keydown", clear, true)
+      doc.removeEventListener(EMBEDDED_USER_ACTIVITY_EVENT, clear)
+      win?.removeEventListener("blur", onWindowBlur)
+      for (const innerDoc of extraDocs) {
+        innerDoc.removeEventListener("pointerdown", clear, true)
+        innerDoc.removeEventListener("click", clear, true)
+        innerDoc.removeEventListener("keydown", clear, true)
+      }
     }
   }, [talk.state, stopping])
 

@@ -1435,6 +1435,21 @@ export function bootstrap() {
     }
   };
 
+  // Row 2501: signal genuine user input inside the opaque App iframe so host chrome
+  // (such as an unlocked "Nothing heard." panel) clears without seeing any event detail.
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function' && typeof parent?.postMessage === 'function') {
+    let lastUserActivityAt = 0;
+    const reportUserActivity = event => {
+      if (!event?.isTrusted) return;
+      const now = Date.now();
+      if (now - lastUserActivityAt < 100) return;
+      lastUserActivityAt = now;
+      try { parent.postMessage({ type: 'chariox.app-view.user-activity' }, '*'); } catch {}
+    };
+    document.addEventListener('pointerdown', reportUserActivity, { capture: true, passive: true });
+    document.addEventListener('keydown', reportUserActivity, true);
+  }
+
   const chariox = Object.freeze({ call, changes, ui, view, onNavigate });
   Object.defineProperty(globalThis, 'chariox', { value: chariox, writable: false, configurable: false });
 }

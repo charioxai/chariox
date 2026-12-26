@@ -6,6 +6,7 @@ import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import { act } from "react"
 import { glassMarks } from "./glass-mark.js"
+import { notifyEmbeddedUserActivity } from "../embedded-user-activity.js"
 import { id, mount } from "./shell-test-support.js"
 
 const locked = {
@@ -363,4 +364,87 @@ test("Row 2501: unlocked Nothing heard. clears on the next press or touch openin
   assert.equal(talkStops(), 2, "touching another control must clear Nothing heard.")
   assert.equal(clickedTarget, true, "clearing Nothing heard. must not swallow the touch that opens something else")
   assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk]")), false, "Nothing heard. disappears immediately")
+})
+
+test("Row 2501: unlocked Nothing heard. clears on embedded iframe interaction, iframe focus, and active window/overlay change", async t => {
+  const shell = await mount(t, { compact: true, localKernelId: id("k1"), url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=28" })
+  const asked: Record<string, unknown>[] = []
+  const lock: Record<string, unknown> = { ...locked, locked: false, chariox_locked: false }
+  const send = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    const command = (request as { Device?: { command?: Record<string, unknown> } }).Device?.command
+    if (command?.op !== "lock") return send<T>(request)
+    asked.push(command)
+    return { Device: { result: { op: "lock", lock } } } as T
+  }
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1094 }))
+  const emitLock = async (next: Record<string, unknown>) => {
+    await act(async () => {
+      shell.kernel.emit({
+        event: "kernel_resource_changed",
+        resource: "device_area",
+        params: { area: "lock" },
+        revision: JSON.stringify(next),
+        body: { snapshot: { data: { result: { op: "lock", lock: next } } } },
+      } as never)
+    })
+  }
+  const talkStops = () => asked.filter(c => c.action === "talk" && c.on === false).length
+  const win = shell.doc.defaultView!
+
+  // 1. Embedded user activity (from an opaque App iframe host or BrowserPageSurface) clears Nothing heard.
+  //    but leaves other states (e.g. answered) visible.
+  await emitLock({ ...lock, talk: { state: "answered", agent: "Sol", words: "Ping?", answer: "Pong." } })
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk='answered']")), true)
+  await act(async () => { notifyEmbeddedUserActivity(shell.doc) })
+  assert.equal(talkStops(), 0, "answered panel must stay visible on embedded iframe activity")
+
+  await emitLock({ ...lock, talk: { state: "nothing_heard", agent: "Sol", words: "" } })
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk='nothing_heard']")), true)
+  await act(async () => { notifyEmbeddedUserActivity(shell.doc) })
+  assert.equal(talkStops(), 1, "embedded App/Browser activity must clear Nothing heard.")
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk]")), false)
+  await emitLock({ ...lock, talk: undefined })
+
+  // 2. Touch/key inside a same-origin embedded iframe document (e.g. Browser mirror) clears Nothing heard.
+  //    even when no DOM event bubbles to the host document.
+  const frame = shell.doc.createElement("iframe")
+  shell.doc.body.append(frame)
+  const innerDoc = frame.contentDocument!
+  assert.equal(Boolean(innerDoc), true, "test iframe must expose contentDocument")
+
+  await emitLock({ ...lock, talk: { state: "nothing_heard", agent: "Sol", words: "" } })
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk='nothing_heard']")), true)
+  await act(async () => {
+    innerDoc.body.dispatchEvent(new innerDoc.defaultView!.Event("pointerdown", { bubbles: true }))
+  })
+  assert.equal(talkStops(), 2, "pointerdown inside same-origin iframe must clear Nothing heard.")
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk]")), false)
+  await emitLock({ ...lock, talk: undefined })
+
+  // 3. Focusing/tapping into an opaque iframe (window blur with document.activeElement === iframe) clears Nothing heard.,
+  //    while an unrelated window blur with body focused does not.
+  await emitLock({ ...lock, talk: { state: "nothing_heard", agent: "Sol", words: "" } })
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk='nothing_heard']")), true)
+  await act(async () => {
+    win.dispatchEvent(new win.Event("blur"))
+  })
+  assert.equal(talkStops(), 2, "window blur without an active iframe must not dismiss Nothing heard.")
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk='nothing_heard']")), true)
+  await act(async () => {
+    frame.focus()
+    win.dispatchEvent(new win.Event("blur"))
+  })
+  assert.equal(talkStops(), 3, "window blur into an iframe must clear Nothing heard.")
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk]")), false)
+  frame.remove()
+  await emitLock({ ...lock, talk: undefined })
+
+  // 4. Opening another shell window programmatically (e.g. from inside an App via AppChromeBridge,
+  //    a notification, or a deep link — with zero host pointer/key events) clears Nothing heard.
+  await emitLock({ ...lock, talk: { state: "nothing_heard", agent: "Sol", words: "" } })
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk='nothing_heard']")), true)
+  await shell.openRoom()
+  assert.equal(talkStops(), 4, "changing the active shell window must clear Nothing heard.")
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk]")), false)
 })
