@@ -21,6 +21,21 @@ use super::brief::{
 };
 use super::PendingAgentContextHandoff;
 
+/// Source events already read and protected for `handoff` can feed the durable
+/// brief fold only when they cover the full history (neither clipped by the
+/// source byte cap nor scoped to a resumed session's post-answer delta) under
+/// the current Room observation policy revision.
+pub(super) fn reusable_source_events_for_brief(
+    handoff: &PendingAgentContextHandoff,
+    source_revision: u64,
+) -> Option<std::sync::Arc<Vec<crate::history::HistoryEvent>>> {
+    handoff.conversation.source_events.clone().filter(|_| {
+        !handoff.conversation.older_history_left_out
+            && handoff.conversation.history_after_sequence().is_none()
+            && handoff.room_revision == Some(source_revision)
+    })
+}
+
 /// How long a dispatch waits for its brief before it falls back, counted from
 /// its first summary call: reading the history is not part of it.
 const BRIEF_DEADLINE: Duration = Duration::from_secs(120);
@@ -228,10 +243,7 @@ impl KernelRuntimeState {
                 .await;
             owned.room_secret_observations.require(session_id, false)?;
             let source_revision = owned.room_secret_observations.revision(session_id)?;
-            let loaded = handoff.conversation.source_events.clone().filter(|_| {
-                !handoff.conversation.older_history_left_out
-                    && handoff.room_revision == Some(source_revision)
-            });
+            let loaded = reusable_source_events_for_brief(handoff, source_revision);
             // Reading, protecting and chunking the unfolded history is blocking
             // work that grows with the history: never on an async worker. The
             // Room barrier stays held through it.
