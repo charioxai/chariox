@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1248: an agent's reply text while it streams, for reading it aloud as it is written. The provider output
 //! fan-out publishes every reply chunk here; with nobody listening, publishing costs one atomic load.
 use std::collections::HashMap;

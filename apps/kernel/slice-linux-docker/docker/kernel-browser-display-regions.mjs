@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: public 519 adapter over the owners' private region leases.
 // No client geometry, native handle, permission path, or separate frame pump.
 import {reserveDisplay,maxDisplays,regionCodecs} from './kernel-browser-display-admission.mjs';

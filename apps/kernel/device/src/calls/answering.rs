@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! An Answer the modem refuses (row 1794). A tap about a second after the first ring can come too early for the modem.
 //! ModemManager then ends its own entry of the call (reason `error`) although the call still rings, and lists the same
 //! call again as a new one. The kernel call stays the same for the person: the answer looks for that new entry for a

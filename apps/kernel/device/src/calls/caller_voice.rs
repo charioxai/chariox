@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1409: a call from the owner's own number whose voice is not the owner's. A number can be faked, so the voice is
 //! a hint that makes the agent more careful. It never gives a right: a recording of the owner sounds like the owner.
 use std::collections::VecDeque;

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Settings & Account Setup Wizard Component
  * Covers: ACC-03..ACC-08, ACC-12, ACC-13, FLD-05..FLD-07, FLD-10,

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The kernel sends a bounded WAV upload to the selected speech service.
 //! Provider error bodies and transport errors are never returned: they can echo credentials.
 use std::borrow::Cow;

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: bounded, caller/document/policy-bound mirroring service.
 import {displayGeometry as geometry,featureOn} from './kernel-browser-geometry.mjs';
 import { losslessRegion } from './kernel-browser-pixels.mjs';

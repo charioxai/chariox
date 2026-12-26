@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1409: the owner spoke to an agent on the locked phone. Which of the agent's steps wait for
 //! the unlock. What an action does comes from [`action_facts`]; here is only what is not a fact
 //! about one action: work set up for later, another screen, and the same acts asked for as a

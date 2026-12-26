@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A call voice for tests: the caller's audio is 20 ms frames the test sends (silence when it sends none), each
 //! finished utterance is transcribed from a script, and the agent's voice is recorded.
 use std::collections::VecDeque;

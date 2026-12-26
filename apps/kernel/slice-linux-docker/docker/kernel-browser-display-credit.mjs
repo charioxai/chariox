@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: one display frame credit over the protected host seam.
 // Credit-mode clients (display_next) and the kernel push pump (protocol 491)
 // share this body; every frame keeps the same document/region/policy fences.

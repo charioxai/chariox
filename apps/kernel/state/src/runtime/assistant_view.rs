@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1134: what every client shows of an assistant, read from the hidden Room of its thread.
 use crate::local::{AssistantActivity, AssistantThread, AssistantView};
 use crate::session::RuntimeSession;

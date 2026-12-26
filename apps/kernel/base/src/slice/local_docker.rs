@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::runtime::bounded_process::BoundedChildExt as _;
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 use std::collections::BTreeSet;

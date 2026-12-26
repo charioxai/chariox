@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1397 live dictation tests: remote OpenAI/ElevenLabs streaming partials over pooled
 //! keep-alive HTTP with LocalAgreement-2 stabilization, shared Voice Vault key lookup,
 //! non-blocking single-flight concurrency, and non-blanking silence handling.

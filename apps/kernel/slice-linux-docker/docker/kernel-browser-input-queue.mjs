@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: a person's input while the page's renderer is busy (a 16 MB parse) cannot pass the
 // renderer-bound fences (document, focus, sensitive-field reads). A fence that timed out before anything was
 // dispatched reached no page, so the input waits here in order and is admitted through the same fences once the

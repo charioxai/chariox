@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import {encryptRelayPayload} from '../../packages/kernel-client/dist/browser-relay-crypto.js';
 import {browserImportConsentMinimumProtocolVersion,browserImportDeliveryMinimumProtocolVersion} from '../../packages/kernel-client/dist/browser-import-requests.js';
 import {decryptBrowserImportResponse} from './relay-response.mjs';

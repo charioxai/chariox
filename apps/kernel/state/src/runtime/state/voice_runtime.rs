@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel voice requests: spoken output, hidden-agent answer synthesis, and capability discovery.
 use super::*;
 use crate::history::HistoryEvent;

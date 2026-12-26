@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-10 / MP-11: supplemental real-process signal regression, no provider acceptance.
 import {writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';

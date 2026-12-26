@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1628 (tracker #388): an Assistant acts for the person.
 //!
 //! Only payments, accepting an external agent, and unlocking the Vault stay with the person:

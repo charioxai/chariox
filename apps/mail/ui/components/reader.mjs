@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Message / Thread Reader Component
  * Covers: RD-01..RD-15.

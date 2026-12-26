@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The phone's address book against an evolution-data-server stand-in served on a private session bus with
 //! EDS's own bus names, object paths, interfaces and method signatures (EDS 3.56, from its
 //! `org.gnome.evolution.dataserver.AddressBook.xml` and `AddressBookFactory.xml`): the source

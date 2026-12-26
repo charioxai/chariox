@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Optional cloud TTS adapters (OpenAI and ElevenLabs).
 //!
 //! Provider error bodies and transport errors are never returned because they

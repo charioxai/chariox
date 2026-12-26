@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Provider-free PTY fixture exercising the production shell and TUI composition.
 import path from "node:path"
 import { pathToFileURL } from "node:url"

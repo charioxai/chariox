@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1409: a double press of the power key makes a phone listen, also while it is locked. The machine records the
 //! sound itself, so that listening does not wait for the page. The sound stays in memory: it is never written to a
 //! file, and it is gone when listening ends.

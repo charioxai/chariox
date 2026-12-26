@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MD-DISPLAY-02/04: exact work cannot block input or commit an overtaken source.
 import test from 'node:test';import assert from 'node:assert/strict';import {NativeRefiner} from './kernel-browser-refiner.mjs';
 import {PixelWorker} from './kernel-browser-pixel-worker.mjs';

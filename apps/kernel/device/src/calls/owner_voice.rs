@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1409: the owner's voice print, off until the owner records one. It is personal data: one private file per
 //! owner in this machine's own state, never copied to another machine, never in an answer, a log or a diagnostic
 //! file, and deleting it removes the file. Speech is only ever held in memory.

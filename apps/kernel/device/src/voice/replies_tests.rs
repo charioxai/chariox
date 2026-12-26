@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::{ReplyListeners, ReplyText, SentenceSplitter};
 
 fn added(merge_key: &str, text: &str) -> ReplyText {

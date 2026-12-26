@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1965's drill, a second call about a second after the first: the call agent's turn runs on a little after its
 //! call, and the second caller's "agent answers" was refused for that. It now waits a moment while the call rings.
 use super::*;

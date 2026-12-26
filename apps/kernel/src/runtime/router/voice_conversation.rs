@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1248: the person's live voice conversations. The conversation attaches to the agent's Room as the person, and
 //! every request the live model passes to the agent is submitted from that attachment through the ordinary dispatch
 //! (same admission, access checks and pane turn as a typed prompt); the answer is read back when the turn settles.

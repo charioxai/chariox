@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1127: fail-first tests for clipped direct VideoFrame + WebCodecs capture
 // (rotated landscape phone 912x513 video clipped in 912x356 viewport, and video scrolled half out of view).
 import test from 'node:test';

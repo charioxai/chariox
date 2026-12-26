@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1248: live voice conversations through the router: who may start one and what an unknown one answers.
 use crate::error::DaemonError;
 use crate::local::test_support::LocalRouterTestHarness;

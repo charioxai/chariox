@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1449: verify attachBrowserDisplay() shares close() teardown across concurrent callers,
 // never leaks or double-releases relay display registrations, wakes next() on close(),
 // and marks display_suspend / display_park as retired-lifecycle expected failures.

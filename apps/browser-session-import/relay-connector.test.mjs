@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import {EventEmitter, once} from 'node:events';
 import {createRequire} from 'node:module';

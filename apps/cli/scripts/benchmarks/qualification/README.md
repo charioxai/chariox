@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # MP-08 / MP-10 / MP-11 — unscored benchmark qualification
 
 Disjoint b218 preparation on G2 `9334141d420f8a32393f206102c5b8b4a1b0b609`.

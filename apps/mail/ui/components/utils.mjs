@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Chariox Mail UI — Pure Utilities & Contracts
  * Zero DOM coupling so every security, chunking, shortcut, search, and Outbox helper

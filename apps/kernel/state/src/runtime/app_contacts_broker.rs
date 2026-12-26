@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The person's contacts for an App that holds `capabilities.contacts: "read"`: a search, one contact, and who has an
 //! address or a number. Nothing here changes a contact, and an App gets no note. A refusal never quotes what the App
 //! asked for, which can be a name or a number.

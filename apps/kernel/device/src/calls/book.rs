@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The kernel's calls: one record per call the modem reports, under a kernel call id. ModemManager is the truth:
 //! [`CallService::reconcile`] reads its calls after every change it signals, so a call answered or ended in the
 //! phone shell shows here too. The person's actions (answer, decline, hang up, place, audio route) act on the modem

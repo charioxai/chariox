@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 2144: OpenCode installs its own package `@opencode-ai/plugin` into every settings folder
 //! whose `package-lock.json` does not list it. The install runs inside the server, which answers
 //! nothing until it has ended (200 s measured). OpenCode has no setting that turns it off, and

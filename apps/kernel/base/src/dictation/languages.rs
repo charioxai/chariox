@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The languages a person's speech is recognized in (rows 1246, 2446): automatic detection by
 //! default when nobody has chosen yet, or the person's own saved list (one forced, several
 //! detected among themselves, or explicit automatic detection).

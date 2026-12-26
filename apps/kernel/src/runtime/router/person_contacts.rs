@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! `PersonContacts`: the person's contacts, read and changed on any machine the person owns.
 use crate::durable_state::person_contacts::ContactChange;
 use crate::error::DaemonError;

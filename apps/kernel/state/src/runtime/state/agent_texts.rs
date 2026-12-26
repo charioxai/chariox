@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1628: whether agents may send texts from this phone. It is the person's switch as for an
 //! App's actions (Allow, Ask, Off), kept in the same table and changed by the same request. Texts
 //! belong to no App, so the switch stands under an id no installation can have.

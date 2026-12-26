@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { IMPLEMENTED_MATRIX_PROVIDER_IDS } from "../drill-validation-gate-preset-data.mjs"
 import { SHARED_DRILL_TEST_PATHS, validationSuiteCoverage } from "../drill-validation-suite.mjs"
 import {

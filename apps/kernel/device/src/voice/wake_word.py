@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Private pipe for the wake word. It listens to the sound it is given, keeps the last two seconds in memory, and
 writes, logs and sends nothing. The kernel owns the microphone: it closes the pipe when a call begins, and this
 program ends with it.

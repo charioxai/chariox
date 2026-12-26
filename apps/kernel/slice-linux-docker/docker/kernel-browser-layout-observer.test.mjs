@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: the page-side layout observer retires the cached layout verdict on every signal
 // that can change the layout viewport, zoom or scale. Page-side triggers run in a real Chrome.
 import test from 'node:test';

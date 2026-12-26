@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Chariox Mail — App View Coordinator (M3)
  * Clean wiring only: connects `window.chariox` (`chariox.call`, `chariox.changes`,

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! PCM streams of a cellular call on a Qualcomm q6 phone (OnePlus 6 sdm845 q6voice).
 //!
 //! [`super::DspCallBridge`] owns the call's audio path: the DSP pseudo-port routes, the in-call switches, the

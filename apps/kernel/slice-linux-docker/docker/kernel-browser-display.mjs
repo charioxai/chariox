@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MD-DISPLAY-02/04: flag-gated codec/repair policy over the protected host seam.
 import {randomUUID} from 'node:crypto';
 import { spawn } from 'node:child_process';

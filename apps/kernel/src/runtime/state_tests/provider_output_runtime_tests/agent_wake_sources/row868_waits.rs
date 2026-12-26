@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 868: the kernel tracks an agent's long work whichever way the agent chose to wait.
 //! Path 2: the agent hands over the PID of a command its shell started; path 3: it declares a
 //! wait the kernel cannot see; path 4: the turn-end net finds a command still below the

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: decode production packets independently; flat source
 // pixels must not acquire dark horizontal seams at internal stripe crops.
 import {execFileSync} from 'node:child_process';

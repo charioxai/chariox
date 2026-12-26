@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Contacts of the store as cards of the phone's address book, and back.
 use super::vcard::{Card, Fields};
 use super::{Cards, Details, Item};

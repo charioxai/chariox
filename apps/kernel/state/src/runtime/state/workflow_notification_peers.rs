@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Notification peer adapter: existing discovery, owner-bound E2EE transport,
 //! bounded picker refresh. No directory, scheduler, or credential ownership.
 use super::workflow_notification_router::{source_available, summaries};

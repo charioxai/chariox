@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MD-2: sessionless host browser protocol (legacy 417; display 419).
 use super::*;
 

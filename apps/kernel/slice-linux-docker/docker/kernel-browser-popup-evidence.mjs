@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-11: bind delayed creations to an admitted source activation.
 // The isolated observer only cancels evidence; it cannot grant input authority.
 const WORLD = 'chariox-popup-activation';

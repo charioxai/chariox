@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1449: verify displayPushCredit and DisplayStream.waitUnparked honor AbortSignal and cancel
 // timers/waiters immediately when refining settles or a source subscription fires synchronously.
 import test from "node:test";

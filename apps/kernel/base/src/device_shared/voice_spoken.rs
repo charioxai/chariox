@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Converts raw Markdown agent replies into concise spoken prose.
 
 /// Default maximum character budget for a spoken reply (~20-30s of speech).

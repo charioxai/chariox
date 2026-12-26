@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // pnpm protocol:conformance: run client_protocol_conformance without leaving a
 // fresh multi-gigabyte Cargo target directory inside every linked git worktree.
 // Reuses CARGO_TARGET_DIR or CHARIOX_SHARED_CARGO_TARGET_DIR when set, else the

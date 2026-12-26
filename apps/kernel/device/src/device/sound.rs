@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Sound through the tools PipeWire's desktop ships: `pw-dump` lists the outputs and inputs,
 //! `wpctl` (WirePlumber) reads and changes volume, mute and the default device, so the phone
 //! shell's volume slider and this one are the same slider.

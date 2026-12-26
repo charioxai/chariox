@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """Private pipe for one warm speaker model: the voice print of a piece of speech. It keeps, writes and logs nothing.
 Request: two little-endian u32 (bytes of float32 audio at 16 kHz; mode: 0 for speech from a call, 1 for speech
 from this machine's own microphone, 2 for enrollment near+far print from microphone speech), then the audio.

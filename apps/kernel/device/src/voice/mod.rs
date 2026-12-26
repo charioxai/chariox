@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel voice: spoken output (text-to-speech) on the kernel the person is connected to.
 //!
 //! Raw agent replies are converted into concise spoken prose in the kernel and

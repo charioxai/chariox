@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MCP 2025 Streamable HTTP catalog delivery. Invalidation hints contain no
 //! identities or tools; each connection compares its own authenticated catalog.
 use std::collections::BTreeSet;

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1248: live voice conversations between a person and one of their agents.
 //!
 //! A conversation runs on the same live session engine as an agent call ([`DuplexSessionManager`]): the live model

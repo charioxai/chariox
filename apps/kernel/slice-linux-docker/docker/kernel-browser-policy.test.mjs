@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-11: kernel-owned managed policies for the kernel's own Chromium.
 import test from "node:test";
 import assert from "node:assert/strict";

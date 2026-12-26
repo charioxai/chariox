@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import contacts from 'chariox:app/contacts@1.2.0';

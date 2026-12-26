@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Resumable, checksum-verified downloads and safe archive extraction for voice models.
 use std::collections::HashMap;
 use std::ffi::OsString;

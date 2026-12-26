@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MD-2/MD-4: focused adapter tests, not native-browser acceptance.
 import test from "node:test";
 import assert from "node:assert/strict";

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MD-N5 / MP-08/MP-10/MP-11: two actual local transport connections, the
 //! production Rust authority and JS host adapter; synthetic CDP, no native acceptance.
 use super::*;

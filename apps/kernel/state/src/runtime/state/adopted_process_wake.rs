@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Commands the kernel did not start but tracks as an agent's wait (rows 554 and 868):
 //!
 //! - the agent hands the kernel the PID of a command it started in its own shell

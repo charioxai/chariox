@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MD-3/MD-4: actual host ledger → controller cancellation, no Chromium dependency.
 use super::*;
 use crate::runtime::kernel_browser_actors::TAB_TAKEN_OVER_REFUSAL;

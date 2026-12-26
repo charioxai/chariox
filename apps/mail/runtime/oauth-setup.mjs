@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Strictly registered runtime card types permitted for Mail account setup and
  * auth guidance (docs/MAIL.md §3.6, docs/runtime-card-types.json).

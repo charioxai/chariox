@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use base64::Engine as _;
 
 use crate::local::test_support::LocalRouterTestHarness;

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The person's contacts between the person's machines. Each machine keeps a full copy and asks the others for what
 //! changed after the last change it has read there; what it read and how far are stored together. A machine tells the
 //! others when its own contacts changed, and asks every other one when it starts, when its connection is back, and

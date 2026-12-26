@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-08 / MP-11: signed mock release, real kernel device/ticket enrollment + relay.
 import assert from "node:assert/strict"
 import test from "node:test"

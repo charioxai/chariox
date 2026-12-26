@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1409: a turn spoken on the locked phone waits for the unlock where it has to, and then goes on by itself.
 use super::agent_reply_tests::Fixture;
 use crate::durable_state::agent_lifecycle::{InboxEvent, Operation, Outcome};

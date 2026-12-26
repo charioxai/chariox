@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # On-Device Voice Identity, Wake Word, and Lock-Screen Voice Trigger (Row 1409)
 
 **Status:** Design note (L22 implementation prerequisite)  

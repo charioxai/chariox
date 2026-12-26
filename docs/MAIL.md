@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # Chariox Mail — Technical Design Note (M0)
 
 Status: M0 design specification (area M, queue rows 856–859).

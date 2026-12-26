@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local prompt completion and queued-prompt advancement.
 //!
 //! This module owns local prompt completion once provider output settlement arrives, plus the

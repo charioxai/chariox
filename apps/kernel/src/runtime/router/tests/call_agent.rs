@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1029 B5 through the kernel's entry points: the person hands a call to a Room agent (a `Call` request or the
 //! ringing card), the agent talks with its `chariox.call.*` tools (its own MCP token), and the person reads the
 //! summary notice, the transcript and the audit row. Cells 3, 9, 10 and 16.

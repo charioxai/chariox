@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1409: listens after a double press of the phone's power key and shows what it hears on the lock screen.
 use std::sync::Arc;
 

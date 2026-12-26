@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The exchange between this machine's contacts and the phone's own address book. The address book is taken over when
 //! the person says so; from then on each side gets the other's changes, one exchange at a time. The person can put the
 //! address book back, and it then stays by itself.

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-10 / MP-11: interrupt while a resource reservation is still pending.
 import {writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';

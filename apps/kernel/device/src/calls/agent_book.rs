@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Agent calls in the call book: an agent answers or places a call under the person's instruction, talks through
 //! the call's voice ([`super::agent_call`]), and ends it with a summary. The person can steer it or take the call.
 

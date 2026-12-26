@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Rows 1667 & 1768: plain Chrome keeps the current page usable while a slow next page loads.
 // Real Chromium + real KernelBrowserHost + real BrowserControllerStdioServer barrier.
 import test from 'node:test';

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1409: the caller's voice on a call from the owner's own number, through the call service and its voice loop.
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};

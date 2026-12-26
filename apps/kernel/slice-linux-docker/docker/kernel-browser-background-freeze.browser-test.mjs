@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1484: an unwatched background Tab behind an actively watched foreground Tab
 // must freeze after backgroundFreezeMs (including when its hidden Mirror2 stream
 // is still within hideGraceMs), stop timers/rAF, and wake cleanly on return.

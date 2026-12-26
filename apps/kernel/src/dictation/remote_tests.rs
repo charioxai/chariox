@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-10 / MP-11: the real service entry point, Vault lookup and HTTP adapter.
 use super::*;
 use crate::app::DaemonAppLifecycleExt as _;

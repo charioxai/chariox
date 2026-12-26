@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Two and three machines of one person, each with its own store. Made-up contacts only.
 use std::sync::atomic::{AtomicUsize, Ordering};
 

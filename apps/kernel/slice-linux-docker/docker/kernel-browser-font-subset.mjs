@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-10 first-visit bytes: a web font travels as the glyphs the page can show, not as the whole face. Decoded, subset
 // and encoded again by HarfBuzz and the WOFF2 codec in wasm (apps/kernel/vendor/font-subset).
 import { createHash } from 'node:crypto';

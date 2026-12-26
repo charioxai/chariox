@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Prompt transcript fan-out to terminal streams and history stores.
 
 use super::*;

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-07 / MP-11: signed synthetic fixtures. Private test signing keys stay in memory.
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
 import { chmod, lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises"

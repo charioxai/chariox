@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel dictation requests; the service owns the model, uploads and transcription.
 use super::*;
 use crate::local::{DictationCommand, DictationResult};

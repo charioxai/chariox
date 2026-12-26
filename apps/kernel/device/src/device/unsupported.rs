@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Device services off Linux. A phone's system controls run on Linux services (NetworkManager,
 //! BlueZ, ModemManager and the others), so on another system every area is absent and says so.
 use crate::error::DaemonError;
