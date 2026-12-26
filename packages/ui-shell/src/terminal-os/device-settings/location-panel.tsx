@@ -24,19 +24,19 @@ export function LocationPanel({ navigator, kernelId, unavailableReason }: {
     <h2 className="settings-window-title" data-owner-view-row>Location</h2>
     {unavailableReason && <p role="status">Location receiver unavailable. {unavailableReason}</p>}
     {!state ? <p role="status">Loading location settings…</p> : <>
-      <label className="status-row settings-kernel">
+      <label className="status-row settings-kernel settings-row-wraps">
         <span className="kernel-choice-name"><span>Location</span>
           <small>Turning this off stops tracking and clears the last run.</small></span>
         <Switch aria-label="Location" checked={state.enabled}
           disabled={device.busy} onChange={() => void device.run(!state.enabled)} />
       </label>
-      <label className="status-row settings-kernel">
+      <label className="status-row settings-kernel settings-row-wraps">
         <span className="kernel-choice-name"><span>Allow agents to use location</span>
           <small>When Location is on, all agents and Assistants can get a fix, start or stop tracking and read the last run. They may share results with their providers.</small></span>
         <Switch aria-label="Allow agents to use location" checked={state.allow_agents}
           disabled={agents.busy} onChange={() => void agents.run(!state.allow_agents)} />
       </label>
-      {state.in_use && <div className="status-row settings-kernel">
+      {state.in_use && <div className="status-row settings-kernel settings-row-wraps">
         <span className="kernel-choice-name" role="status">Location in use · {state.actor}
           <small>{state.tracking ? `Tracking every ${state.interval_s} s` : "Getting a fix…"}</small></span>
         <ActionButton kind="secondary" disabled={stop.busy} onClick={() => void stop.run()}>Stop</ActionButton>
