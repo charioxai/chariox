@@ -1075,7 +1075,26 @@ impl KernelRuntimeState {
                 "prompt_replayed": false,
             }),
         );
-        self.record_leased_event_receipt(dispatch, None, "rejected");
+        if let Err(error) = self
+            .settle_interrupted_inbox_delivery_after_restart_with_reason(
+                &dispatch.session_id,
+                &dispatch.agent_id,
+                &dispatch.prompt_id,
+                Some(&outcome.reason),
+            )
+            .await
+        {
+            crate::logging::warn_with_fields(
+                "daemon.agent_lifecycle",
+                "interrupted leased prompt inbox delivery retained for sweep reconciliation",
+                serde_json::json!({
+                    "session_id": dispatch.session_id,
+                    "agent_id": dispatch.agent_id,
+                    "prompt_id": dispatch.prompt_id,
+                    "error": crate::secret_redaction::redact_secrets(&error.to_string()),
+                }),
+            );
+        }
         self.owned
             .update_metaagent_event_prompt_delivery_for_prompt(
                 &dispatch.prompt_id,

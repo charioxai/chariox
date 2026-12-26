@@ -177,7 +177,7 @@ impl KernelRuntimeState {
             if !answered {
                 let mut pause = std::time::Duration::from_secs(1);
                 while let Err(error) = state
-                    .end_unconfirmed_leased_inbox_steer(&room, &agent, &steer_id)
+                    .end_unconfirmed_leased_inbox_steer(&room, &agent, &steer_id, None)
                     .await
                 {
                     crate::logging::warn_with_fields(
@@ -229,9 +229,12 @@ impl KernelRuntimeState {
         room: &str,
         agent: &str,
         steer_id: &str,
+        detail: Option<&str>,
     ) -> Result<(), DaemonError> {
-        self.settle_interrupted_inbox_delivery_after_restart(room, agent, steer_id)
-            .await?;
+        self.settle_interrupted_inbox_delivery_after_restart_with_reason(
+            room, agent, steer_id, detail,
+        )
+        .await?;
         self.schedule_agent_lifecycle_sweep();
         Ok(())
     }
@@ -275,7 +278,7 @@ impl KernelRuntimeState {
                 "the lease that took an uncertain inbox steer is gone; nobody can say whether it arrived",
                 serde_json::json!({"session_id": room, "agent_id": agent, "steer_id": steer_id, "sequence": event.sequence}),
             );
-            self.end_unconfirmed_leased_inbox_steer(room, agent, steer_id)
+            self.end_unconfirmed_leased_inbox_steer(room, agent, steer_id, None)
                 .await?;
             return Ok(LeasedInboxSteerReconciliation::Settled);
         };
@@ -327,7 +330,11 @@ impl KernelRuntimeState {
             crate::transport::relay_peer::LeasedPromptReceiptPhase::AdmissionRejected(
                 crate::transport::relay_peer::LeasedPromptRejection::Interrupted,
             ) => {
-                self.end_unconfirmed_leased_inbox_steer(room, agent, steer_id)
+                let reason = format!(
+                    "Worker kernel {} restarted while starting this turn, so it may have partly run.",
+                    binding.worker_kernel_id
+                );
+                self.end_unconfirmed_leased_inbox_steer(room, agent, steer_id, Some(&reason))
                     .await?;
                 return Ok(LeasedInboxSteerReconciliation::Settled);
             }

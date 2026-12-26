@@ -761,6 +761,19 @@ impl KernelRuntimeState {
         agent_id: &str,
         prompt_id: &str,
     ) -> Result<(), DaemonError> {
+        self.settle_interrupted_inbox_delivery_after_restart_with_reason(
+            session_id, agent_id, prompt_id, None,
+        )
+        .await
+    }
+
+    pub async fn settle_interrupted_inbox_delivery_after_restart_with_reason(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+        detail: Option<&str>,
+    ) -> Result<(), DaemonError> {
         let store = &self.owned.durable_state_store;
         let rows = store.agent_events_for_prompt(session_id, agent_id, prompt_id)?;
         let Some(lead) = rows
@@ -788,6 +801,7 @@ impl KernelRuntimeState {
                 room: session_id.to_string(),
                 agent: agent_id.to_string(),
                 sequence: lead.sequence,
+                detail: detail.map(str::to_owned),
                 now: crate::session::unix_epoch_ms(),
             },
         )?;
