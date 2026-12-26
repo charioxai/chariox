@@ -40,7 +40,10 @@ impl KernelRuntimeState {
         };
         Some(match request {
             LocalDaemonRequest::InspectAppView(request) => {
-                if request.session_id.is_empty() && !command.is_terminal_caller() {
+                if request.session_id.is_empty()
+                    && !command.is_terminal_caller()
+                    && self.assistant_caller(command).is_none()
+                {
                     return Some(Err(DaemonError::UserDomainRefused {
                         reason: crate::error::UserDomainRefusalReason::NotGranted,
                     }));

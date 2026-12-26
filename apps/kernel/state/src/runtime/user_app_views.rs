@@ -13,6 +13,17 @@ use tokio::time::Instant;
 /// closed or crashed tab never gets to close its view.
 pub const CLIENT_LEASE: Duration = Duration::from_secs(60);
 
+/// A view an assistant opens has no rendering client sending `chariox.lease`
+/// heartbeats between turns; keep it alive across multi-minute gaps while
+/// still reaping abandoned handles automatically.
+pub const ASSISTANT_LEASE: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Clone, Copy)]
+struct ViewLease {
+    deadline: Instant,
+    duration: Duration,
+}
+
 #[derive(Default)]
 struct ToolReadClassification {
     /// Verified `idempotentTools` that belong to a group that only reads.
@@ -25,8 +36,8 @@ struct ToolReadClassification {
 struct Registry {
     views: BTreeMap<String, (AppViewBinding, UserAppView)>,
     cursors: HashMap<String, u64>,
-    /// View id to the instant its client lease lapses.
-    leases: HashMap<String, Instant>,
+    /// View id to its active lease deadline and renewal duration.
+    leases: HashMap<String, ViewLease>,
     /// The tools of the signed groups that only read, keyed by `(owner, installation, generation)`.
     tool_reads: HashMap<(String, String, u64), Arc<ToolReadClassification>>,
     stopped: bool,
@@ -154,15 +165,28 @@ impl UserAppViews {
 
     /// Starts the client lease of a view the client renders itself.
     pub fn lease(&self, owner: &str, id: &str, now: Instant) -> bool {
+        self.lease_for(owner, id, now, CLIENT_LEASE)
+    }
+
+    /// Starts a lease of `duration` for a view (e.g. `CLIENT_LEASE` for a
+    /// client tab, `ASSISTANT_LEASE` for a headless assistant handle).
+    pub fn lease_for(&self, owner: &str, id: &str, now: Instant, duration: Duration) -> bool {
         let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         if registry.views.get(id).is_none_or(|(b, _)| b.owner != owner) {
             return false;
         }
-        registry.leases.insert(id.into(), now + CLIENT_LEASE);
+        registry.leases.insert(
+            id.into(),
+            ViewLease {
+                deadline: now + duration,
+                duration,
+            },
+        );
         true
     }
 
-    /// Extends a leased view for its owner; a view without a lease keeps none.
+    /// Extends a leased view for its owner by its own lease duration; a view
+    /// without a lease keeps none.
     pub fn renew(&self, owner: &str, id: &str, now: Instant) -> bool {
         let mut registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         if registry.views.get(id).is_none_or(|(b, _)| b.owner != owner) {
@@ -171,17 +195,26 @@ impl UserAppViews {
         registry
             .leases
             .get_mut(id)
-            .map(|deadline| *deadline = now + CLIENT_LEASE)
+            .map(|lease| lease.deadline = now + lease.duration)
             .is_some()
     }
 
-    /// When the view's client lease lapses; `None` once the view is gone or unleased.
+    /// When the view's lease lapses; `None` once the view is gone or unleased.
     pub fn lease_deadline(&self, id: &str) -> Option<Instant> {
         let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
         registry
             .views
             .contains_key(id)
-            .then(|| registry.leases.get(id).copied())?
+            .then(|| registry.leases.get(id).map(|lease| lease.deadline))?
+    }
+
+    /// Duration of the view's active lease, if leased.
+    pub fn lease_duration(&self, id: &str) -> Option<Duration> {
+        let registry = self.registry.lock().unwrap_or_else(|e| e.into_inner());
+        registry
+            .views
+            .contains_key(id)
+            .then(|| registry.leases.get(id).map(|lease| lease.duration))?
     }
 
     pub fn get(&self, owner: &str, id: &str) -> Option<(AppViewBinding, UserAppView)> {
@@ -383,9 +416,29 @@ mod tests {
         );
         assert!(views.close("alice", &view.view_id));
         assert_eq!(views.lease_deadline(&view.view_id), None);
+        assert_eq!(views.lease_duration(&view.view_id), None);
         assert!(
             !views.renew("alice", &view.view_id, later),
             "a closed view cannot be renewed"
+        );
+    }
+
+    #[test]
+    fn an_assistant_leased_view_keeps_and_renews_its_longer_duration() {
+        let views = UserAppViews::default();
+        let start = Instant::now();
+        let view = views.open("alice", binding("alice"), "a").unwrap();
+        assert!(views.lease_for("alice", &view.view_id, start, ASSISTANT_LEASE));
+        assert_eq!(views.lease_duration(&view.view_id), Some(ASSISTANT_LEASE));
+        assert_eq!(
+            views.lease_deadline(&view.view_id),
+            Some(start + ASSISTANT_LEASE)
+        );
+        let later = start + CLIENT_LEASE * 2;
+        assert!(views.renew("alice", &view.view_id, later));
+        assert_eq!(
+            views.lease_deadline(&view.view_id),
+            Some(later + ASSISTANT_LEASE)
         );
     }
 

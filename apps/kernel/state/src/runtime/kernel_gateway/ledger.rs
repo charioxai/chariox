@@ -363,6 +363,7 @@ pub fn is_repeatable(request: &crate::local::LocalDaemonRequest) -> bool {
     [
         "List",
         "Get",
+        "InspectAppView",
         "Search",
         "Stat",
         "Heartbeat",

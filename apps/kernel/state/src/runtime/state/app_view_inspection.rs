@@ -57,6 +57,7 @@ impl KernelRuntimeState {
                 "The App view changed during inspection; retry /app actions",
             ));
         }
+        views.renew(owner, view_id, tokio::time::Instant::now());
         let catalog = ViewCatalog::from_native_release(
             &facts.declared,
             &facts.groups,

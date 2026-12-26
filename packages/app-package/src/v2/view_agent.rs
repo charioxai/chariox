@@ -64,9 +64,13 @@ pub fn check_input(action: &UiActionDeclaration, input: &Value) -> Result<(), Vi
         let first = errors
             .next()
             .map_or_else(String::new, |error| error.to_string());
+        let expected = serde_json::to_string(&action.input_schema).unwrap_or_default();
         return Err(refuse(
             "invalid_input",
-            format!("the input does not fit action {:?}: {first}", action.name),
+            format!(
+                "the input does not fit action {:?}: {first}; expected inputSchema: {expected}",
+                action.name
+            ),
         ));
     }
     Ok(())
@@ -173,6 +177,12 @@ mod tests {
             let error = check_input(&add, &bad).unwrap_err();
             assert_eq!(error.code, "invalid_input", "{bad}");
             assert!(error.message.contains("add_todo"), "{}", error.message);
+            assert!(
+                error.message.contains("expected inputSchema:")
+                    && error.message.contains("\"required\":[\"text\"]"),
+                "{}",
+                error.message
+            );
         }
     }
 
