@@ -1,5 +1,7 @@
-//! Descriptor-relative developer file I/O. Never follows a path component or
-//! accepts special/hard-linked files. No package entry is extracted here.
+//! Descriptor-relative developer file I/O. Resolves ancestor symlinks of
+//! caller-named roots once, then never follows the named target or any
+//! descendant, and rejects special/hard-linked files. No package entry is
+//! extracted here.
 
 use std::{
     ffi::{CStr, CString, OsStr},
@@ -28,6 +30,14 @@ fn invalid_path() -> PackageError {
 
 fn open_error() -> PackageError {
     if matches!(errno(), libc::ELOOP | libc::ENOTDIR) {
+        invalid_path()
+    } else {
+        io_error()
+    }
+}
+
+fn canonicalize_error(error: std::io::Error) -> PackageError {
+    if matches!(error.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
         invalid_path()
     } else {
         io_error()
@@ -73,6 +83,28 @@ impl Directory {
         Ok(())
     }
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        for component in path.components() {
+            match component {
+                Component::RootDir | Component::CurDir | Component::Normal(_) => {}
+                _ => return Err(invalid_path()),
+            }
+        }
+        let Some(leaf) = path.file_name() else {
+            return Self::open_strict(path);
+        };
+        let ancestor = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        // Resolve ancestor symlinks (such as macOS `/var -> /private/var`) once,
+        // then walk the canonical ancestor and the named leaf with O_NOFOLLOW so
+        // symlinked bundles, key directories, and bundle entries stay refused.
+        let real_ancestor = std::fs::canonicalize(ancestor).map_err(canonicalize_error)?;
+        let directory = Self::open_strict(&real_ancestor)?;
+        directory.child(&name(leaf)?)
+    }
+
+    fn open_strict(path: &Path) -> Result<Self> {
         let start = if path.is_absolute() { c"/" } else { c"." };
         let fd = unsafe {
             libc::open(

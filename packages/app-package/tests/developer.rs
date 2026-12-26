@@ -737,3 +737,171 @@ fn cli_packs_and_validates_an_events_accounts_v2_app() {
     )
     .expect("validate must use the same v2 verifier as install");
 }
+
+#[test]
+fn row_2323_symlinked_temp_ancestor_works_while_links_inside_bundle_stay_refused() {
+    let fixture = Fixture::new();
+    // Simulate macOS `mktemp -d` under `/var -> /private/var`: the temporary root is a real
+    // directory reached through a symlinked ancestor component.
+    let real_parent = fixture.path("private-var");
+    let link_parent = fixture.path("var-link");
+    let real_tmp = real_parent.join("tmp.work");
+    let via_link = link_parent.join("tmp.work");
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&real_parent)
+        .unwrap();
+    fs::DirBuilder::new().mode(0o700).create(&real_tmp).unwrap();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(real_tmp.join("keys"))
+        .unwrap();
+    fs::create_dir_all(real_tmp.join("bundle/runtime")).unwrap();
+    fs::create_dir_all(real_tmp.join("bundle/ui")).unwrap();
+    fs::write(
+        real_tmp.join("bundle/runtime/main.js"),
+        "export default 1;\n",
+    )
+    .unwrap();
+    fs::write(
+        real_tmp.join("bundle/ui/index.html"),
+        "<!doctype html><title>T</title>",
+    )
+    .unwrap();
+    symlink(&real_parent, &link_parent).unwrap();
+
+    // 1. Keygen, manifest, pack, validate, inspect, and create all work under the linked ancestor.
+    let key_path = via_link.join("keys/private");
+    let pub_path = via_link.join("publisher.json");
+    let manifest_path = via_link.join("app.json");
+    let bundle_path = via_link.join("bundle");
+    let out_path = via_link.join("app.cxapp");
+    let scaffold_path = via_link.join("scaffold-app");
+
+    let keygen_out = developer::run_cli(
+        &[
+            "keygen",
+            "--publisher-id",
+            "com.example",
+            "--publisher-name",
+            "Mac Developer",
+            "--key-out",
+            key_path.to_str().unwrap(),
+            "--trust-out",
+            pub_path.to_str().unwrap(),
+        ]
+        .map(str::to_owned),
+    )
+    .expect("keygen through symlinked ancestor must succeed");
+    assert_eq!(keygen_out["trustStatus"], "enrollment-material-only");
+
+    developer::run_cli(
+        &[
+            "create",
+            scaffold_path.to_str().unwrap(),
+            "--app-id",
+            "com.example.mac-scaffold",
+            "--publisher",
+            pub_path.to_str().unwrap(),
+            "--kernel-protocol",
+            "619",
+        ]
+        .map(str::to_owned),
+    )
+    .expect("create through symlinked ancestor must succeed");
+
+    let publisher = developer::read_publisher(&pub_path, &Limits::default()).unwrap();
+    let manifest = developer::generate_manifest(
+        ManifestOptions::new(
+            "com.example.mac-temp".into(),
+            "0.1.0".into(),
+            publisher.publisher.clone(),
+            619,
+        ),
+        &Limits::default(),
+    )
+    .unwrap();
+    developer::write_manifest(&manifest_path, &manifest, &Limits::default()).unwrap();
+
+    let packed = developer::run_cli(
+        &[
+            "pack",
+            "--bundle",
+            bundle_path.to_str().unwrap(),
+            "--manifest",
+            manifest_path.to_str().unwrap(),
+            "--key",
+            key_path.to_str().unwrap(),
+            "--output",
+            out_path.to_str().unwrap(),
+            "--kernel-protocol",
+            "619",
+        ]
+        .map(str::to_owned),
+    )
+    .expect("pack through symlinked ancestor must succeed");
+    assert_eq!(packed["status"], "packed-locally");
+
+    let validated = developer::run_cli(
+        &[
+            "validate",
+            out_path.to_str().unwrap(),
+            "--trust",
+            pub_path.to_str().unwrap(),
+            "--kernel-protocol",
+            "619",
+        ]
+        .map(str::to_owned),
+    )
+    .expect("validate through symlinked ancestor must succeed");
+    assert_eq!(validated["packageDigest"], packed["packageDigest"]);
+
+    let inspected = developer::run_cli(&["inspect", out_path.to_str().unwrap()].map(str::to_owned))
+        .expect("inspect through symlinked ancestor must succeed");
+    assert_eq!(inspected["packageDigest"], packed["packageDigest"]);
+
+    // 2. Output inside bundle via real path while bundle uses linked ancestor stays refused.
+    assert_eq!(
+        developer::pack_directory(
+            &bundle_path,
+            &manifest,
+            &key_path,
+            &real_tmp.join("bundle/inside.cxapp"),
+            619,
+            &Limits::default(),
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidPath
+    );
+
+    // 3. Parent traversal (`..`) through symlinked ancestor stays refused.
+    assert_eq!(
+        developer::read_bundle(&via_link.join("../tmp.work/bundle"), &Limits::default(),)
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidPath
+    );
+
+    // 4. Symlinks INSIDE the bundle stay refused even when root has a symlinked ancestor.
+    fs::write(real_tmp.join("outside.txt"), "secret").unwrap();
+    symlink(
+        real_tmp.join("outside.txt"),
+        real_tmp.join("bundle/escape.txt"),
+    )
+    .unwrap();
+    assert_eq!(
+        developer::pack_directory(
+            &bundle_path,
+            &manifest,
+            &key_path,
+            &via_link.join("refused.cxapp"),
+            619,
+            &Limits::default(),
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::InvalidPath
+    );
+    assert!(!via_link.join("refused.cxapp").exists());
+}
