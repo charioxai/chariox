@@ -8730,4 +8730,3 @@ test("Row 2372 v4: mirror_hide arriving before show_tab releases a stale viewer 
   assert.equal(host.frozenTargets.has(vidEntry.target_id), true, "background video tab must freeze immediately");
   assert.ok(frozenSessions.includes(`session-${vidEntry.target_id}`));
 }, { shownIdleMs: 60_000, unwatchedMediaPauseMs: 20, backgroundIdleMs: 60_000, backgroundFreezeMs: 60_000 }));
-
