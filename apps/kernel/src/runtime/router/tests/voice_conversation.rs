@@ -165,11 +165,13 @@ fn an_ended_or_unknown_conversation_answers_clearly() {
 #[derive(Default)]
 struct StandInLog {
     tool_output: Option<String>,
-    response_requested: bool,
+    guidance: Option<String>,
+    response_creates: usize,
 }
 
 /// A live voice service stand-in on the OpenAI Realtime wire: after the session is set up it asks the agent once,
-/// the way the live model passes the person's request on, and records the answer the kernel sends back.
+/// the way the live model passes the person's request on, finishes the immediate ack response, and records the
+/// background answer guidance the kernel sends back.
 fn spawn_stand_in(
     harness: &LocalRouterTestHarness,
     listener: std::net::TcpListener,
@@ -208,7 +210,28 @@ fn spawn_stand_in(
                         seen.lock().unwrap().tool_output =
                             event["item"]["output"].as_str().map(str::to_owned);
                     }
-                    Some("response.create") => seen.lock().unwrap().response_requested = true,
+                    Some("conversation.item.create") if event["item"]["role"] == "system" => {
+                        seen.lock().unwrap().guidance = event["item"]["content"][0]["text"]
+                            .as_str()
+                            .map(str::to_owned);
+                    }
+                    Some("response.create") => {
+                        let count = {
+                            let mut guard = seen.lock().unwrap();
+                            guard.response_creates += 1;
+                            guard.response_creates
+                        };
+                        if count == 1 {
+                            // Finish the immediate handover acknowledgement so the background
+                            // agent answer can be delivered once ready.
+                            for ack_frame in [
+                                serde_json::json!({ "type": "response.created" }),
+                                serde_json::json!({ "type": "response.done" }),
+                            ] {
+                                let _ = ws.send(Message::Text(ack_frame.to_string().into())).await;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -314,9 +337,15 @@ impl LiveTurn {
         });
     }
 
-    fn voice_hears(&self) -> String {
-        wait_until("the agent's answer reaches the live voice", || {
+    fn voice_hears_ack(&self) -> String {
+        wait_until("the immediate handover ack reaches the live voice", || {
             self.heard.lock().unwrap().tool_output.clone()
+        })
+    }
+
+    fn voice_hears_answer(&self) -> String {
+        wait_until("the agent's answer reaches the live voice", || {
+            self.heard.lock().unwrap().guidance.clone()
         })
     }
 }
@@ -325,6 +354,11 @@ impl LiveTurn {
 fn the_live_voice_passes_the_persons_request_to_the_agent_as_a_pane_turn_and_hears_its_answer() {
     crate::test_support::isolated_env_test!();
     let turn = live_turn("voice-conversation-turn", "Move the deploy to Thursday.");
+    assert!(
+        turn.voice_hears_ack()
+            .contains("The answer is NOT back yet."),
+        "live voice must get an immediate non-blocking handover ack"
+    );
     turn.agent_writes("Done: the deploy is on Thursday now.");
     turn.harness
         .dispatch(LocalDaemonRequest::FocusAgent(
@@ -346,10 +380,15 @@ fn the_live_voice_passes_the_persons_request_to_the_agent_as_a_pane_turn_and_hea
         panic!("the agent's turn completes");
     };
 
-    // The agent's answer goes back to the live voice, which then answers the person.
-    assert_eq!(turn.voice_hears(), "Done: the deploy is on Thursday now.");
+    // The agent's answer goes back to the live voice via background guidance, which then answers the person.
+    let heard = turn.voice_hears_answer();
+    assert!(
+        heard.contains("Move the deploy to Thursday.")
+            && heard.contains("Done: the deploy is on Thursday now."),
+        "unexpected background answer guidance: {heard}"
+    );
     wait_until("the live voice is asked to answer", || {
-        turn.heard.lock().unwrap().response_requested.then_some(())
+        (turn.heard.lock().unwrap().response_creates >= 2).then_some(())
     });
     conversation_ended(&turn.harness, &turn.conversation_id);
 }
@@ -358,6 +397,11 @@ fn the_live_voice_passes_the_persons_request_to_the_agent_as_a_pane_turn_and_hea
 fn a_turn_that_stops_early_tells_the_voice_what_the_agent_last_wrote() {
     crate::test_support::isolated_env_test!();
     let turn = live_turn("voice-conversation-stopped", "Summarize the release notes.");
+    assert!(
+        turn.voice_hears_ack()
+            .contains("The answer is NOT back yet."),
+        "live voice must get an immediate non-blocking handover ack"
+    );
     turn.agent_writes("You've hit your usage limit until 21:00.");
     let LocalDaemonResponse::SessionAttached { attachment } = turn
         .harness
@@ -384,9 +428,13 @@ fn a_turn_that_stops_early_tells_the_voice_what_the_agent_last_wrote() {
         ))
         .unwrap();
 
-    assert_eq!(
-        turn.voice_hears(),
-        "The agent stopped before answering: You've hit your usage limit until 21:00."
+    let heard = turn.voice_hears_answer();
+    assert!(
+        heard.contains("Summarize the release notes.")
+            && heard.contains(
+                "The agent stopped before answering: You've hit your usage limit until 21:00."
+            ),
+        "unexpected early-stop guidance: {heard}"
     );
     conversation_ended(&turn.harness, &turn.conversation_id);
 }
@@ -1623,5 +1671,196 @@ fn talk_history_after_restart_keeps_each_answer_once() {
         count_text_in_outline(&turns, direct_answer),
         1,
         "after restart, direct voice answer must still appear exactly once: {turns:?}"
+    );
+}
+
+#[test]
+fn talk_rt_join_sound_end_failure_and_interrupted_before_heard_keep_each_answer_once() {
+    use base64::Engine as _;
+    use std::time::Duration;
+    crate::test_support::isolated_env_test!();
+    let talk = ScriptedTalkHarness::start("talk-rt-join");
+    let chunk_100ms_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0x10u8; 4_800]);
+    let send_8x_voice_burst = |text: &str| {
+        let first_audio = std::time::Instant::now();
+        talk.send_openai(serde_json::json!({ "type": "response.created" }));
+        for _ in 0..8 {
+            talk.send_openai(serde_json::json!({
+                "type": "response.output_audio.delta",
+                "delta": chunk_100ms_b64,
+            }));
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        talk.send_openai(serde_json::json!({
+            "type": "response.output_audio_transcript.delta",
+            "delta": text,
+        }));
+        talk.send_openai(serde_json::json!({
+            "type": "response.output_audio_transcript.done",
+            "transcript": text,
+        }));
+        talk.send_openai(serde_json::json!({ "type": "response.done" }));
+        first_audio
+    };
+
+    // 1) Slow agent answer that waits until 800 ms 8x-speed sound finishes stands ONCE in history.
+    let since1 = talk.client_frame_count();
+    let handover1 = "I asked the agent to check staging.";
+    talk.send_openai(serde_json::json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "Check staging deploy.",
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call_join_1",
+        "name": "ask_chariox_agent",
+        "arguments": serde_json::json!({ "prompt": "Check staging deploy." }).to_string(),
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.done" }));
+    let run_id1 = talk.wait_active_prompt("Check staging deploy.");
+    talk.wait_client_frame_since(since1, "ack1 tool output", |f| {
+        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+    });
+    talk.wait_client_frame_since(since1, "ack1 response.create", |f| {
+        f["type"] == "response.create"
+    });
+    let first_audio1 = send_8x_voice_burst(handover1);
+    let after_ack1 = talk.client_frame_count();
+    let answer1 = "Staging deploy succeeded cleanly.";
+    talk.agent_writes(&run_id1, answer1);
+    talk.agent_completes();
+    std::thread::sleep(Duration::from_millis(250));
+    {
+        let frames = talk.client_frames.lock().unwrap();
+        assert!(
+            !frames[after_ack1..]
+                .iter()
+                .any(|f| f["item"]["role"] == "system" && f.to_string().contains(answer1)),
+            "agent answer must wait until 800 ms sound ends (elapsed {:?})",
+            first_audio1.elapsed()
+        );
+    }
+    talk.wait_guidance_and_speak_request(after_ack1, "answer1 guidance after sound", answer1);
+    assert!(
+        first_audio1.elapsed() >= Duration::from_millis(740),
+        "answer1 delivered before sound ended: {:?}",
+        first_audio1.elapsed()
+    );
+    talk.send_voice_reply(&[answer1], answer1);
+
+    // 2) Agent failure spoken by the voice stands ONCE in conversation history too.
+    let since2 = talk.client_frame_count();
+    talk.send_openai(serde_json::json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "Run broken task.",
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call_join_2",
+        "name": "ask_chariox_agent",
+        "arguments": serde_json::json!({ "prompt": "Run broken task." }).to_string(),
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.done" }));
+    let _run_id2 = talk.wait_active_prompt("Run broken task.");
+    talk.wait_client_frame_since(since2, "ack2 tool output", |f| {
+        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+    });
+    talk.wait_client_frame_since(since2, "ack2 response.create", |f| {
+        f["type"] == "response.create"
+    });
+    talk.send_voice_reply(
+        &["Asked the agent to run the task."],
+        "Asked the agent to run the task.",
+    );
+    let after_ack2 = talk.client_frame_count();
+    talk.agent_cancels_without_answer();
+    talk.wait_guidance_and_speak_request(
+        after_ack2,
+        "failure guidance sent",
+        "stopped without an answer",
+    );
+    let spoken_failure = "The agent could not finish that task.";
+    talk.send_voice_reply(&[spoken_failure], spoken_failure);
+
+    // 3) Answer interrupted BEFORE it was heard (both mid-sound AND after guidance before PlayAudio)
+    //    is delivered again after the person's turn and NOT written twice in pane history.
+    let since3 = talk.client_frame_count();
+    talk.send_openai(serde_json::json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "Check invoice status.",
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.created" }));
+    talk.send_openai(serde_json::json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call_join_3",
+        "name": "ask_chariox_agent",
+        "arguments": serde_json::json!({ "prompt": "Check invoice status." }).to_string(),
+    }));
+    talk.send_openai(serde_json::json!({ "type": "response.done" }));
+    let run_id3 = talk.wait_active_prompt("Check invoice status.");
+    talk.wait_client_frame_since(since3, "ack3 tool output", |f| {
+        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+    });
+    talk.wait_client_frame_since(since3, "ack3 response.create", |f| {
+        f["type"] == "response.create"
+    });
+    talk.send_voice_reply(
+        &["Checking invoice status now."],
+        "Checking invoice status now.",
+    );
+    let after_ack3 = talk.client_frame_count();
+    let answer3 = "Invoice seven is paid in full.";
+    talk.agent_writes(&run_id3, answer3);
+    talk.agent_completes();
+    talk.wait_guidance_and_speak_request(after_ack3, "first delivery of answer3", answer3);
+
+    // Person interrupts BEFORE any PlayAudio of answer3 is heard!
+    let before_requeue = talk.client_frame_count();
+    talk.send_openai(serde_json::json!({ "type": "input_audio_buffer.speech_started" }));
+    std::thread::sleep(Duration::from_millis(60));
+    let direct_mid = "Six.";
+    talk.send_openai(serde_json::json!({ "type": "input_audio_buffer.speech_stopped" }));
+    talk.send_openai(serde_json::json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "What is three plus three?",
+    }));
+    talk.send_voice_reply(&[direct_mid], direct_mid);
+
+    // After the person's turn finishes sounding, answer3 MUST be delivered again!
+    talk.wait_guidance_and_speak_request(before_requeue, "redelivery of unheard answer3", answer3);
+    talk.send_voice_reply(&[answer3], answer3);
+
+    // Trailing direct exchange synchronizes history mirror before ending.
+    talk.send_direct_exchange("All done?", &["All done."], "All done.");
+    talk.wait_for_text_in_outline("All done.");
+    talk.end();
+
+    let turns = talk.outline_turns();
+    assert_eq!(
+        count_text_in_outline(&turns, handover1),
+        1,
+        "handover sentence must stand once: {turns:?}"
+    );
+    assert_eq!(
+        count_text_in_outline(&turns, answer1),
+        1,
+        "sound-end-waited agent answer must stand once (not doubled): {turns:?}"
+    );
+    assert_eq!(
+        count_text_in_outline(&turns, spoken_failure),
+        1,
+        "spoken agent failure reason must stand once: {turns:?}"
+    );
+    assert_eq!(
+        count_text_in_outline(&turns, direct_mid),
+        1,
+        "interrupting direct answer must stand once: {turns:?}"
+    );
+    assert_eq!(
+        count_text_in_outline(&turns, answer3),
+        1,
+        "redelivered unheard agent answer must stand once (not written twice): {turns:?}"
     );
 }

@@ -2104,3 +2104,486 @@ async fn step_by_step_speaks_real_agent_reply_not_live_background_ack() {
         .await
         .unwrap();
 }
+
+/// Sends `total_ms` of 24 kHz PCM16 audio in 100 ms chunks at 8x real-time speed followed by `response.done`.
+async fn send_8x_audio_burst(send: &broadcast::Sender<Value>, total_ms: usize) -> Instant {
+    let chunk_100ms_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0x10u8; 4_800]);
+    let chunks = total_ms / 100;
+    let first_audio = Instant::now();
+    let _ = send.send(json!({ "type": "response.created" }));
+    for _ in 0..chunks {
+        let _ = send.send(json!({
+            "type": "response.output_audio.delta",
+            "delta": chunk_100ms_b64,
+        }));
+        tokio::time::sleep(Duration::from_millis(12)).await;
+    }
+    let _ = send.send(json!({ "type": "response.done" }));
+    first_audio
+}
+
+#[tokio::test]
+async fn talk_playout_8x_burst_holds_background_answer_until_sound_ends() {
+    let dir = TestTempDir::new("conv-playout-8x-burst");
+    let standin = ManualStandInRealtime::start().await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        reply: "Deploy succeeded on staging.".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Claude".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let _watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("session.update", || {
+        !standin.received_type("session.update").is_empty()
+    })
+    .await;
+
+    let _ = standin.send.send(json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call-playout-1",
+        "name": "ask_chariox_agent",
+        "arguments": "{\"prompt\":\"Check staging deploy\"}"
+    }));
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    until("ack response.create", || {
+        standin.received_type("response.create").len() == 1
+    })
+    .await;
+
+    // 800 ms of speech delivered in ~96 ms (8x real-time) + response.done.
+    let first_audio = send_8x_audio_burst(&standin.send, 800).await;
+    release.notify_one();
+
+    // Well after response.done (~400 ms), audio is still sounding -> answer MUST still be held.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !standin
+            .received_type("conversation.item.create")
+            .iter()
+            .any(|v| v.to_string().contains("Deploy succeeded on staging.")),
+        "background answer must wait until the 800 ms audio finishes sounding (elapsed {:?})",
+        first_audio.elapsed()
+    );
+
+    // After the 800 ms audio finishes sounding, the answer MUST be delivered cleanly.
+    until("background answer delivered after sound ends", || {
+        standin
+            .received_type("conversation.item.create")
+            .iter()
+            .any(|v| {
+                let s = v.to_string();
+                s.contains("Check staging deploy") && s.contains("Deploy succeeded on staging.")
+            })
+            && standin.received_type("response.create").len() >= 2
+    })
+    .await;
+    let delivered_at = first_audio.elapsed();
+    assert!(
+        delivered_at >= Duration::from_millis(760),
+        "background answer started before 800 ms sound ended: {delivered_at:?}"
+    );
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn talk_playout_interrupt_during_sound_keeps_background_answer_for_after_persons_turn() {
+    let dir = TestTempDir::new("conv-playout-interrupt");
+    let standin = ManualStandInRealtime::start().await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        reply: "Quarterly report is ready.".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Claude".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let _watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("session.update", || {
+        !standin.received_type("session.update").is_empty()
+    })
+    .await;
+
+    let _ = standin.send.send(json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call-playout-2",
+        "name": "ask_chariox_agent",
+        "arguments": "{\"prompt\":\"Check quarterly report\"}"
+    }));
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    until("ack response.create", || {
+        standin.received_type("response.create").len() == 1
+    })
+    .await;
+
+    // 800 ms burst finishes on the wire in ~96 ms; agent finishes right after while sound still plays.
+    let _ = send_8x_audio_burst(&standin.send, 800).await;
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Person interrupts mid-sound!
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_started" }));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // Answer MUST NOT have been sent before or during the person's interruption (otherwise StopPlayback would lose it).
+    assert!(
+        !standin
+            .received_type("conversation.item.create")
+            .iter()
+            .any(|v| v.to_string().contains("Quarterly report is ready.")),
+        "background answer must stay held through barge-in during sound so it is never lost"
+    );
+
+    // Person finishes their turn and gets a brief direct reply; then the held agent answer MUST be delivered.
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
+    let short_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0x10u8; 480]);
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "response.output_audio.delta", "delta": short_b64 }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+
+    until("held agent answer delivered after person's turn", || {
+        standin
+            .received_type("conversation.item.create")
+            .iter()
+            .any(|v| {
+                let s = v.to_string();
+                s.contains("Check quarterly report") && s.contains("Quarterly report is ready.")
+            })
+            && standin.received_type("response.create").len() >= 2
+    })
+    .await;
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn talk_playout_keeps_speaking_state_until_sound_ends() {
+    let dir = TestTempDir::new("conv-playout-speaking-state");
+    let standin = ManualStandInRealtime::start().await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        reply: "ok".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Claude".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let _watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("session.update", || {
+        !standin.received_type("session.update").is_empty()
+    })
+    .await;
+
+    let first_audio = send_8x_audio_burst(&standin.send, 800).await;
+
+    // 300 ms after response.done (~400 ms total), sound still has ~440 ms left -> state MUST stay Speaking.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mid_state = conversations
+        .list("owner-1")
+        .into_iter()
+        .find(|v| v.conversation_id == view.conversation_id)
+        .map(|v| v.state);
+    assert_eq!(
+        mid_state,
+        Some(VoiceConversationState::Speaking),
+        "conversation must stay Speaking until the 800 ms audio finishes sounding (elapsed {:?})",
+        first_audio.elapsed()
+    );
+
+    // Once the 800 ms audio finishes sounding, state MUST transition to Listening.
+    until("Listening after sound ends", || {
+        conversations
+            .list("owner-1")
+            .into_iter()
+            .find(|v| v.conversation_id == view.conversation_id)
+            .is_some_and(|v| v.state == VoiceConversationState::Listening)
+    })
+    .await;
+    assert!(
+        first_audio.elapsed() >= Duration::from_millis(760),
+        "Listening arrived before sound finished: {:?}",
+        first_audio.elapsed()
+    );
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn talk_playout_speaker_off_delivers_background_answer_without_waiting() {
+    let dir = TestTempDir::new("conv-playout-speaker-off");
+    let standin = ManualStandInRealtime::start().await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        reply: "All migrations applied.".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Claude".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let _watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("session.update", || {
+        !standin.received_type("session.update").is_empty()
+    })
+    .await;
+
+    // Turn speaker OFF: nothing sounds, so the playout clock must NOT run.
+    conversations
+        .set_speaker("owner-1", &view.conversation_id, false)
+        .unwrap();
+
+    let _ = standin.send.send(json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call-muted-1",
+        "name": "ask_chariox_agent",
+        "arguments": "{\"prompt\":\"Check DB migrations\"}"
+    }));
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    until("ack response.create", || {
+        standin.received_type("response.create").len() == 1
+    })
+    .await;
+
+    let _ = send_8x_audio_burst(&standin.send, 800).await;
+    let done_at = Instant::now();
+    release.notify_one();
+
+    until(
+        "muted speaker delivers answer without waiting for 800 ms playout",
+        || {
+            standin
+                .received_type("conversation.item.create")
+                .iter()
+                .any(|v| {
+                    let s = v.to_string();
+                    s.contains("Check DB migrations") && s.contains("All migrations applied.")
+                })
+                && standin.received_type("response.create").len() >= 2
+        },
+    )
+    .await;
+    assert!(
+        done_at.elapsed() < Duration::from_millis(350),
+        "speaker-off must hand over answer without waiting for audio duration: {:?}",
+        done_at.elapsed()
+    );
+
+    // Turning speaker on, bursting 800 ms, then muting mid-sound must clear the clock immediately.
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    conversations
+        .set_speaker("owner-1", &view.conversation_id, true)
+        .unwrap();
+    let _ = send_8x_audio_burst(&standin.send, 800).await;
+    let mute_at = Instant::now();
+    conversations
+        .set_speaker("owner-1", &view.conversation_id, false)
+        .unwrap();
+    until(
+        "muting mid-sound clears playout clock and returns to Listening at once",
+        || {
+            conversations
+                .list("owner-1")
+                .into_iter()
+                .find(|v| v.conversation_id == view.conversation_id)
+                .is_some_and(|v| v.state == VoiceConversationState::Listening)
+        },
+    )
+    .await;
+    assert!(
+        mute_at.elapsed() < Duration::from_millis(300),
+        "muting speaker mid-sound must clear playout clock immediately: {:?}",
+        mute_at.elapsed()
+    );
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn talk_playout_end_during_sound_returns_at_once() {
+    let dir = TestTempDir::new("conv-playout-end-now");
+    let standin = ManualStandInRealtime::start().await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        reply: "ok".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Claude".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let _watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("session.update", || {
+        !standin.received_type("session.update").is_empty()
+    })
+    .await;
+
+    // Start 1,200 ms of speech at 8x speed (~144 ms on wire, >1,000 ms still sounding).
+    let _ = send_8x_audio_burst(&standin.send, 1_200).await;
+    let end_started = Instant::now();
+    conversations
+        .end("owner-1", &view.conversation_id, "person ended")
+        .await
+        .unwrap();
+    assert!(
+        end_started.elapsed() < Duration::from_millis(300),
+        "End during sound must return at once without waiting for playout clock: {:?}",
+        end_started.elapsed()
+    );
+    assert!(conversations.list("owner-1").is_empty());
+}

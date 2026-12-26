@@ -50,6 +50,8 @@ pub const UNWATCHED_GRACE: Duration = Duration::from_millis(400);
 /// Quiet beat after `CallerSpeechStopped` before delivering a queued background agent answer
 /// when no automatic voice reply starts for the person's utterance.
 const POST_SPEECH_ANSWER_QUIET: Duration = Duration::from_millis(350);
+/// Matches `JITTER_LEAD_SECS = 0.04` in `browser-live-audio.ts` when an empty playout queue starts.
+const PLAYOUT_JITTER_LEAD: Duration = Duration::from_millis(40);
 const MAX_REQUEST_LABEL_CHARS: usize = 160;
 
 /// Talk-specific `ask_chariox_agent` tool description (separate from Calls so Calls stay untouched).
@@ -220,6 +222,7 @@ pub(super) struct Shared {
     pub(super) feed: broadcast::Sender<VoiceConversationFeedEvent>,
     history_mirror: broadcast::Sender<VoiceConversationFeedEvent>,
     speaker: AtomicBool,
+    speaker_changed: Notify,
     audio_seq: AtomicU64,
     last_pushed_seq: Mutex<Option<u64>>,
     watchers: AtomicUsize,
@@ -252,6 +255,7 @@ impl Shared {
             feed: broadcast::channel(FEED_BUFFER).0,
             history_mirror: broadcast::channel(FEED_BUFFER).0,
             speaker: AtomicBool::new(true),
+            speaker_changed: Notify::new(),
             audio_seq: AtomicU64::new(0),
             last_pushed_seq: Mutex::new(None),
             watchers: AtomicUsize::new(0),
@@ -785,6 +789,7 @@ impl VoiceConversations {
     ) -> Result<VoiceConversationView, DaemonError> {
         let conversation = self.owned(owner_id, conversation_id)?;
         conversation.shared.speaker.store(speaker, Ordering::SeqCst);
+        conversation.shared.speaker_changed.notify_one();
         if !speaker {
             let _ = conversation
                 .shared
@@ -1152,6 +1157,28 @@ fn voice_reply_busy(shared: &Shared, turn_tracker: &TurnReplyTracker) -> bool {
     turn_tracker.response_active() || shared.ack_response_pending.load(Ordering::SeqCst)
 }
 
+fn advance_playout_clock(
+    playout_ends_at: &mut Option<tokio::time::Instant>,
+    pcm_bytes: usize,
+    sample_rate_hz: u32,
+) {
+    let samples = pcm_bytes / 2;
+    if samples == 0 || sample_rate_hz == 0 {
+        return;
+    }
+    let duration = Duration::from_secs_f64(samples as f64 / f64::from(sample_rate_hz));
+    let now = tokio::time::Instant::now();
+    let start = playout_ends_at
+        .filter(|&end| end > now)
+        .unwrap_or(now + PLAYOUT_JITTER_LEAD);
+    *playout_ends_at = Some(start + duration);
+}
+
+fn voice_still_sounding(shared: &Shared, playout_ends_at: Option<tokio::time::Instant>) -> bool {
+    shared.speaker.load(Ordering::SeqCst)
+        && playout_ends_at.is_some_and(|end| end > tokio::time::Instant::now())
+}
+
 async fn deliver_one_pending_agent_answer(
     plan: &LiveConversationPlan,
     session_id: &str,
@@ -1201,7 +1228,6 @@ async fn run_live_conversation(
     let mut turn_tracker = TurnReplyTracker::default();
     let mut pending_resume: Option<ResumePrompt> = None;
     let mut policy = ReconnectPolicy::new(TurnEnd::Certain);
-    let mut readback = AgentReadbackState::Mirror;
     let mut in_flight_agent_answer: Option<PendingAgentAnswer> = None;
 
     let end_reason: Option<String> = 'session: loop {
@@ -1209,7 +1235,7 @@ async fn run_live_conversation(
         let mut session_healthy = false;
         let session_id = current.summary.session_id.clone();
         let input_rate_hz = current.summary.input_sample_rate_hz;
-        readback = AgentReadbackState::Mirror;
+        let mut readback = AgentReadbackState::Mirror;
         if let Some(unheard) = in_flight_agent_answer.take() {
             shared.requeue_pending_agent_answer(unheard);
         }
@@ -1286,6 +1312,8 @@ async fn run_live_conversation(
         } else {
             let mut person_speaking = false;
             let mut deferred_answer_flush: Option<tokio::time::Instant> = None;
+            let mut playout_ends_at: Option<tokio::time::Instant> = None;
+            let mut playout_finish_deadline: Option<tokio::time::Instant> = None;
             loop {
                 if shared.closed.load(Ordering::SeqCst) || *stop_rx.borrow() {
                     break None;
@@ -1318,8 +1346,33 @@ async fn run_live_conversation(
                             }
                         }
                     }
+                    () = shared.speaker_changed.notified() => {
+                        playout_ends_at = None;
+                        playout_finish_deadline = None;
+                        if !voice_reply_busy(&shared, &turn_tracker) {
+                            if shared.view().state == VoiceConversationState::Speaking {
+                                shared.set_state(VoiceConversationState::Listening);
+                            }
+                            if !person_speaking && deferred_answer_flush.is_none() {
+                                if let Err(reason) = deliver_one_pending_agent_answer(
+                                    &plan,
+                                    &session_id,
+                                    &shared,
+                                    &mut turn_tracker,
+                                    &mut pending_resume,
+                                    &mut readback,
+                                    &mut in_flight_agent_answer,
+                                )
+                                .await
+                                {
+                                    break Some(reason);
+                                }
+                            }
+                        }
+                    }
                     () = shared.agent_answer_ready.notified() => {
                         if !voice_reply_busy(&shared, &turn_tracker)
+                            && !voice_still_sounding(&shared, playout_ends_at)
                             && !person_speaking
                             && deferred_answer_flush.is_none()
                         {
@@ -1338,9 +1391,36 @@ async fn run_live_conversation(
                             }
                         }
                     }
+                    () = sleep_until_optional(playout_finish_deadline), if playout_finish_deadline.is_some() => {
+                        playout_ends_at = None;
+                        playout_finish_deadline = None;
+                        if !voice_reply_busy(&shared, &turn_tracker) {
+                            if shared.view().state == VoiceConversationState::Speaking {
+                                shared.set_state(VoiceConversationState::Listening);
+                            }
+                            if !person_speaking && deferred_answer_flush.is_none() {
+                                if let Err(reason) = deliver_one_pending_agent_answer(
+                                    &plan,
+                                    &session_id,
+                                    &shared,
+                                    &mut turn_tracker,
+                                    &mut pending_resume,
+                                    &mut readback,
+                                    &mut in_flight_agent_answer,
+                                )
+                                .await
+                                {
+                                    break Some(reason);
+                                }
+                            }
+                        }
+                    }
                     () = sleep_until_optional(deferred_answer_flush), if deferred_answer_flush.is_some() => {
                         deferred_answer_flush = None;
-                        if !voice_reply_busy(&shared, &turn_tracker) && !person_speaking {
+                        if !voice_reply_busy(&shared, &turn_tracker)
+                            && !voice_still_sounding(&shared, playout_ends_at)
+                            && !person_speaking
+                        {
                             if let Err(reason) = deliver_one_pending_agent_answer(
                                 &plan,
                                 &session_id,
@@ -1374,6 +1454,11 @@ async fn run_live_conversation(
                                 turn_tracker.on_audio_played(false);
                                 shared.set_state(VoiceConversationState::Speaking);
                                 if shared.speaker.load(Ordering::SeqCst) {
+                                    advance_playout_clock(
+                                        &mut playout_ends_at,
+                                        pcm.len(),
+                                        sample_rate_hz,
+                                    );
                                     let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
                                     let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
                                         seq,
@@ -1423,6 +1508,8 @@ async fn run_live_conversation(
                             }
                             DuplexAction::StopPlayback => {
                                 shared.ack_response_pending.store(false, Ordering::SeqCst);
+                                playout_ends_at = None;
+                                playout_finish_deadline = None;
                                 if let Some(unheard) = in_flight_agent_answer.take() {
                                     shared.requeue_pending_agent_answer(unheard);
                                 }
@@ -1447,7 +1534,9 @@ async fn run_live_conversation(
                                 }
                                 DuplexMark::CallerSpeechStopped => {
                                     person_speaking = false;
-                                    if !voice_reply_busy(&shared, &turn_tracker) {
+                                    if !voice_reply_busy(&shared, &turn_tracker)
+                                        && !voice_still_sounding(&shared, playout_ends_at)
+                                    {
                                         deferred_answer_flush = Some(
                                             tokio::time::Instant::now() + POST_SPEECH_ANSWER_QUIET,
                                         );
@@ -1455,6 +1544,7 @@ async fn run_live_conversation(
                                 }
                                 DuplexMark::ResponseStarted => {
                                     shared.ack_response_pending.store(false, Ordering::SeqCst);
+                                    playout_finish_deadline = None;
                                     person_speaking = false;
                                     deferred_answer_flush = None;
                                     readback.on_response_started();
@@ -1467,22 +1557,28 @@ async fn run_live_conversation(
                                     readback.on_response_finished();
                                     captions.close_line();
                                     turn_tracker.on_response_finished(false);
-                                    if shared.view().state == VoiceConversationState::Speaking {
-                                        shared.set_state(VoiceConversationState::Listening);
-                                    }
-                                    if !person_speaking && deferred_answer_flush.is_none() {
-                                        if let Err(reason) = deliver_one_pending_agent_answer(
-                                            &plan,
-                                            &session_id,
-                                            &shared,
-                                            &mut turn_tracker,
-                                            &mut pending_resume,
-                                            &mut readback,
-                                            &mut in_flight_agent_answer,
-                                        )
-                                        .await
-                                        {
-                                            break Some(reason);
+                                    if voice_still_sounding(&shared, playout_ends_at) {
+                                        playout_finish_deadline = playout_ends_at;
+                                    } else {
+                                        playout_ends_at = None;
+                                        playout_finish_deadline = None;
+                                        if shared.view().state == VoiceConversationState::Speaking {
+                                            shared.set_state(VoiceConversationState::Listening);
+                                        }
+                                        if !person_speaking && deferred_answer_flush.is_none() {
+                                            if let Err(reason) = deliver_one_pending_agent_answer(
+                                                &plan,
+                                                &session_id,
+                                                &shared,
+                                                &mut turn_tracker,
+                                                &mut pending_resume,
+                                                &mut readback,
+                                                &mut in_flight_agent_answer,
+                                            )
+                                            .await
+                                            {
+                                                break Some(reason);
+                                            }
                                         }
                                     }
                                 }
@@ -1750,16 +1846,6 @@ async fn read_aloud(
 }
 
 /// Synthesizes one sentence with the person's speech output service and sends its audio down the feed.
-pub(super) async fn say(
-    voice: &Arc<crate::voice::VoiceService>,
-    owner_id: &str,
-    sentence: &str,
-    vault: Option<UserCredentialVaultConfig>,
-    shared: &Shared,
-) -> Result<(), DaemonError> {
-    say_with_mode(voice, owner_id, sentence, false, vault, shared).await
-}
-
 pub(super) async fn say_raw(
     voice: &Arc<crate::voice::VoiceService>,
     owner_id: &str,
@@ -1767,18 +1853,7 @@ pub(super) async fn say_raw(
     vault: Option<UserCredentialVaultConfig>,
     shared: &Shared,
 ) -> Result<(), DaemonError> {
-    say_with_mode(voice, owner_id, sentence, true, vault, shared).await
-}
-
-async fn say_with_mode(
-    voice: &Arc<crate::voice::VoiceService>,
-    owner_id: &str,
-    sentence: &str,
-    raw: bool,
-    vault: Option<UserCredentialVaultConfig>,
-    shared: &Shared,
-) -> Result<(), DaemonError> {
-    let utterance = voice.speak_text(owner_id, sentence, raw, vault).await?;
+    let utterance = voice.speak_text(owner_id, sentence, true, vault).await?;
     shared.set_state(VoiceConversationState::Speaking);
     let mut offset = 0;
     loop {
