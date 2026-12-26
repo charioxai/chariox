@@ -355,7 +355,10 @@ impl CommandRouter {
         };
         let command = meta_kernel_command(Some(&provider_run), &metaagent, &request);
         let app_grant = match &request {
-            LocalDaemonRequest::GrantAgentExtension(grant) if grant.kind == ExtensionKind::App => {
+            LocalDaemonRequest::GrantAgentExtension(grant)
+                if grant.kind == ExtensionKind::App
+                    && !self.runtime_state.owned.is_assistant_agent(&metaagent) =>
+            {
                 Some(grant.clone())
             }
             _ => None,
