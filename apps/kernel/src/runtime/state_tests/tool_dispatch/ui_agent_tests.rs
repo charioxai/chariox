@@ -2557,3 +2557,169 @@ fn a_room_agent_cannot_open_a_page_in_the_persons_browser() {
         assert!(screen.events.try_recv().is_err());
     });
 }
+
+#[test]
+fn row_2574_full_ui_catalog_stays_under_mcp_limit_and_supports_filtering_and_paging() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        let client = owners_client("relay-client-full");
+        let surfaces = world.router.runtime_state().ui_surfaces().clone();
+        let _stream = surfaces
+            .open_stream("sub-full", &client, "key-sub-full")
+            .unwrap();
+        let all_actions = catalogue().to_vec();
+        assert!(
+            serde_json::to_vec(&json!({"actions": all_actions}))
+                .unwrap()
+                .len()
+                > 64 * 1024,
+            "regression precondition: full catalogue with schemas exceeds 64 KiB"
+        );
+        surfaces
+            .register(
+                &client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-full".into(),
+                    name: "Mac · Chrome".into(),
+                    kind: UiSurfaceKind::Desktop,
+                    registrations: all_actions.clone(),
+                    state: json!({"focused_at_ms": 1}),
+                    resume_surface_id: None,
+                },
+            )
+            .unwrap();
+        world.person_prompts("relay-client-full").await;
+
+        let call_mcp = |arguments: Value| async {
+            let (ok, payload) = world.tool("chariox.ui_catalog", arguments).await;
+            assert!(ok, "{payload}");
+            let (content, _) = crate::transport::mcp_server::runtime_tool_content_for_test(payload);
+            let text = content[0]["text"].as_str().unwrap().to_owned();
+            assert!(
+                text.len() < 64 * 1024
+                    && !text.contains("Result exceeded the 64 KiB MCP text limit"),
+                "MCP truncated ui_catalog response ({} bytes): {}",
+                text.len(),
+                &text[..text.len().min(300)]
+            );
+            (serde_json::from_str::<Value>(&text).unwrap(), text.len())
+        };
+
+        // 1. Default unfiltered call stays well under 64 KiB and returns compact signatures for every action.
+        let (default_page, default_bytes) = call_mcp(json!({})).await;
+        assert!(default_bytes < 52 * 1024, "default bytes={default_bytes}");
+        assert_eq!(default_page["total"], all_actions.len());
+        assert_eq!(default_page["returned"], all_actions.len());
+        assert!(default_page["next_cursor"].is_null());
+        assert_eq!(default_page["include_schemas"], false);
+        let compact_open = default_page["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "app.open_installed")
+            .expect("app.open_installed present in compact catalog");
+        assert_eq!(compact_open["params"]["app*"], "string");
+        assert_eq!(compact_open["params"]["machine"], "string");
+
+        // 2. Exact action filter returns full inputSchema.
+        let (by_action, _) = call_mcp(json!({"action": "app.open_installed"})).await;
+        assert_eq!(by_action["total"], 1);
+        assert_eq!(by_action["include_schemas"], true);
+        assert_eq!(by_action["actions"][0]["name"], "app.open_installed");
+        assert_eq!(
+            by_action["actions"][0]["inputSchema"]["required"],
+            json!(["app"])
+        );
+        assert_eq!(
+            by_action["actions"][0]["inputSchema"]["properties"]["app"]["type"],
+            "string"
+        );
+
+        // 3. Prefix filter (with or without trailing dot) returns matching family with full schemas.
+        for prefix in ["app", "app."] {
+            let (by_prefix, _) = call_mcp(json!({"prefix": prefix})).await;
+            let names: Vec<&str> = by_prefix["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|a| a["name"].as_str())
+                .collect();
+            assert_eq!(names, vec!["app.open", "app.open_installed"]);
+            assert_eq!(by_prefix["include_schemas"], true);
+            assert!(by_prefix["actions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["inputSchema"].is_object()));
+        }
+
+        // 4. Case-insensitive query matches name and description with full schemas.
+        let (by_query, _) = call_mcp(json!({"query": "INSTALLED"})).await;
+        assert_eq!(by_query["include_schemas"], true);
+        assert!(by_query["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|a| a["name"] == "app.open_installed"));
+
+        // 5. Requesting full schemas across the entire catalog paginates cleanly under 64 KiB.
+        let mut cursor = 0usize;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut pages = 0usize;
+        loop {
+            let args = if cursor == 0 {
+                json!({"include_schemas": true})
+            } else {
+                json!({"include_schemas": true, "cursor": cursor})
+            };
+            let (page, bytes) = call_mcp(args).await;
+            pages += 1;
+            assert!(bytes < 52 * 1024, "schema page {pages} bytes={bytes}");
+            assert_eq!(page["include_schemas"], true);
+            let rows = page["actions"].as_array().unwrap();
+            assert!(!rows.is_empty());
+            for row in rows {
+                assert!(row["inputSchema"].is_object(), "{row}");
+                seen.insert(row["name"].as_str().unwrap().to_owned());
+            }
+            match page["next_cursor"].as_u64() {
+                Some(next) => cursor = next as usize,
+                None => break,
+            }
+        }
+        assert!(pages >= 2, "full schemas should span multiple pages");
+        assert_eq!(seen.len(), all_actions.len());
+
+        // 6. Limit + cursor pagination and invalid limit=0 refusal.
+        let (p1, _) = call_mcp(json!({"prefix": "room", "limit": 5})).await;
+        assert_eq!(p1["returned"], 5);
+        assert_eq!(p1["next_cursor"], 5);
+        let (p2, _) = call_mcp(json!({"prefix": "room", "limit": 5, "cursor": 5})).await;
+        assert_eq!(p2["returned"], 5);
+        assert_ne!(p1["actions"][0]["name"], p2["actions"][0]["name"]);
+
+        let (ok_zero, err_zero) = world.tool("chariox.ui_catalog", json!({"limit": 0})).await;
+        assert!(!ok_zero);
+        assert_eq!(err_zero["code"], "invalid_arguments");
+    });
+}
+
+#[test]
+fn row_2574_small_ui_catalog_includes_full_schemas_by_default() {
+    run_in_large_stack(async {
+        let world = world();
+        let (_screen, _) = world.surface("sub-small", "relay-client-small", "Mac · Chrome");
+        world.person_prompts("relay-client-small").await;
+
+        let (ok, payload) = world.tool("chariox.ui_catalog", json!({})).await;
+        assert!(ok, "{payload}");
+        assert_eq!(payload["total"], 2);
+        assert_eq!(payload["include_schemas"], true);
+        assert!(payload["next_cursor"].is_null());
+        assert!(payload["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["inputSchema"].is_object()));
+    });
+}
