@@ -291,10 +291,19 @@ impl KernelRuntimeState {
 pub fn for_a_stranger(response: LocalDaemonResponse) -> Result<LocalDaemonResponse, DaemonError> {
     match response {
         LocalDaemonResponse::AgentTriggerVisitorOpened { .. }
-        | LocalDaemonResponse::AgentTriggerTranscript { .. }
         | LocalDaemonResponse::AgentTriggerReplyRead { .. }
-        | LocalDaemonResponse::AgentTriggerInvoked { .. }
-        | LocalDaemonResponse::WorkspaceFileContent { .. } => Ok(response),
+        | LocalDaemonResponse::AgentTriggerInvoked { .. } => Ok(response),
+        LocalDaemonResponse::AgentTriggerTranscript { mut page } => {
+            // A public visitor must never receive the owner's local HTTP address key.
+            page.ingress_id.clear();
+            Ok(LocalDaemonResponse::AgentTriggerTranscript { page })
+        }
+        LocalDaemonResponse::WorkspaceFileContent { mut content } => {
+            // Do not expose the owner's local workspace/worktree paths to a public visitor.
+            content.workspace_id.clear();
+            content.worktree_id.clear();
+            Ok(LocalDaemonResponse::WorkspaceFileContent { content })
+        }
         _ => Err(http_error("this request has no answer for a visitor")),
     }
 }

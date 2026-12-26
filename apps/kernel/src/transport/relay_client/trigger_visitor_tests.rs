@@ -521,3 +521,298 @@ async fn only_the_owner_or_their_agent_opens_an_address_while_room_collaborator_
         false
     );
 }
+
+/// Review #4674 P1: a public visitor's transcript (with or without a visitor token, and via resend)
+/// must never carry the trigger's secret local HTTP ingress key (`page.ingress_id`).
+#[tokio::test]
+async fn visitor_transcript_and_resend_never_leak_owner_ingress_id() {
+    let address = Address::open(true);
+    let secret_ingress_id = address
+        .router
+        .runtime_state()
+        .owned
+        .session_snapshot(&address.session)
+        .unwrap()
+        .agent_triggers()[0]
+        .ingress_id()
+        .to_string();
+    assert!(
+        !secret_ingress_id.is_empty(),
+        "trigger must have a non-empty owner ingress_id"
+    );
+
+    // 1. Read transcript without a visitor token.
+    let anonymous_page = address
+        .send(address.ticket(), address.page())
+        .await
+        .unwrap();
+    assert_eq!(
+        anonymous_page["AgentTriggerTranscript"]["page"]["ingress_id"].as_str(),
+        Some(""),
+        "anonymous visitor transcript must clear ingress_id: {anonymous_page}"
+    );
+    assert!(
+        !anonymous_page.to_string().contains(&secret_ingress_id),
+        "anonymous visitor relay reply must not contain owner ingress_id"
+    );
+
+    // 2. Open visitor, read transcript with visitor token, and resend an unconfirmed delivery.
+    let opened = address
+        .send(address.ticket(), address.first_visit())
+        .await
+        .unwrap();
+    let visitor = opened["AgentTriggerVisitorOpened"]["visitor"]
+        .as_str()
+        .expect("visitor token")
+        .to_string();
+    let visitor_page = address
+        .send(
+            address.ticket(),
+            serde_json::json!({ "request": { "ReadAgentTriggerTranscript": {
+                "session_id": address.session,
+                "trigger_id": address.trigger,
+                "visitor": visitor,
+            } } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        visitor_page["AgentTriggerTranscript"]["page"]["ingress_id"].as_str(),
+        Some(""),
+        "named visitor transcript must clear ingress_id: {visitor_page}"
+    );
+    assert!(
+        !visitor_page.to_string().contains(&secret_ingress_id),
+        "named visitor relay reply must not contain owner ingress_id"
+    );
+
+    // Seed an unconfirmed delivery owned by this visitor, then resend it over the relay.
+    let prompt_id = "prompt-unconfirmed-resend".to_string();
+    let runtime = address.router.runtime_state();
+    let visitor_id = runtime
+        .owned
+        .known_trigger_visitor(&address.session, &address.trigger, Some(&visitor))
+        .unwrap()
+        .expect("known visitor");
+    runtime
+        .owned
+        .durable_state_store
+        .record_trigger_visitor_request(crate::durable_state::trigger_visitors::NewVisitorRequest {
+            session_id: &address.session,
+            trigger_id: &address.trigger,
+            visitor_id: &visitor_id,
+            prompt_id: &prompt_id,
+            input: &serde_json::json!({ "prompt": "hello" }),
+            sent_at_ms: 1_000,
+            sender: crate::durable_state::trigger_visitors::VisitorSender::Public,
+        })
+        .unwrap();
+    let session = runtime.owned.session_snapshot(&address.session).unwrap();
+    let agent_id = session.agent_triggers()[0].agent_id().to_string();
+    runtime
+        .owned
+        .session_store
+        .write()
+        .settle_steered_firing(
+            &address.session,
+            Some(&address.trigger),
+            crate::session::unix_epoch_ms(),
+            Some(crate::session::TriggerDelivery::not_confirmed(
+                &prompt_id,
+                &address.trigger,
+                &agent_id,
+                crate::session::PromptOrigin::Http,
+                "hello",
+                crate::session::AgentTriggerBusyPolicy::Queue,
+                crate::session::unix_epoch_ms(),
+            )),
+        )
+        .unwrap();
+    let resent_page = address
+        .send(
+            address.ticket(),
+            serde_json::json!({ "request": { "ResendTriggerDelivery": {
+                "session_id": address.session,
+                "prompt_id": prompt_id,
+                "visitor": visitor,
+            } } }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resent_page["AgentTriggerTranscript"]["page"]["ingress_id"].as_str(),
+        Some(""),
+        "resend transcript must clear ingress_id: {resent_page}"
+    );
+    assert!(
+        !resent_page.to_string().contains(&secret_ingress_id),
+        "resend relay reply must not contain owner ingress_id"
+    );
+}
+
+/// Review #4674 P2: a supported visitor picture larger than the 1 MiB default relay reply ceiling
+/// (up to the 8 MiB picture limit) must travel cleanly over the encrypted visitor relay path.
+#[tokio::test]
+async fn visitor_picture_above_one_mib_travels_over_relay() {
+    use base64::Engine as _;
+
+    let worktree = crate::test_support::TestWorktree::new("visitor_big_picture");
+    let mut config = crate::DaemonConfig::for_tests();
+    config.relay_url = None;
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        realm_id: REALM.into(),
+        user_id: "local".into(),
+        relay_url: "wss://relay.example.test".into(),
+        ..Default::default()
+    });
+    let mut app = crate::DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let trigger = {
+        let mut sessions = app.sessions_mut();
+        let trigger = sessions
+            .create_agent_http_trigger(
+                session.id(),
+                agent.id(),
+                "local",
+                std::num::NonZeroU16::new(32151).unwrap(),
+                crate::session::AgentHttpOptions::from_request(Default::default()).unwrap(),
+                crate::session::AgentTriggerBusyPolicy::Queue,
+                None,
+            )
+            .unwrap()
+            .id()
+            .to_string();
+        sessions
+            .open_agent_trigger_to_everybody(session.id(), &trigger, true, None)
+            .unwrap();
+        trigger
+    };
+    let address = Address {
+        session: session.id().to_string(),
+        router: Arc::new(CommandRouter::with_interactive_capacity(
+            Arc::new(tokio::sync::Mutex::new(app)),
+            8,
+        )),
+        trigger,
+        key: relay_crypto::generate_private_key_base64(),
+    };
+
+    // Write a 1.1 MiB PNG (> 1 MiB MAX_REPLY_BYTES, ~1.47 MiB base64 JSON, well under 8 MiB limit).
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(1_100_000, 0x5a);
+    std::fs::write(worktree.path().join("big.png"), &png).unwrap();
+
+    let opened = address
+        .send(address.ticket(), address.first_visit())
+        .await
+        .unwrap();
+    let visitor = opened["AgentTriggerVisitorOpened"]["visitor"]
+        .as_str()
+        .expect("visitor token")
+        .to_string();
+    let runtime = address.router.runtime_state();
+    let visitor_id = runtime
+        .owned
+        .known_trigger_visitor(&address.session, &address.trigger, Some(&visitor))
+        .unwrap()
+        .expect("known visitor");
+    let prompt_id = "prompt-big-picture";
+    runtime
+        .owned
+        .durable_state_store
+        .record_trigger_visitor_request(crate::durable_state::trigger_visitors::NewVisitorRequest {
+            session_id: &address.session,
+            trigger_id: &address.trigger,
+            visitor_id: &visitor_id,
+            prompt_id,
+            input: &serde_json::json!({ "prompt": "show big chart" }),
+            sent_at_ms: 2_000,
+            sender: crate::durable_state::trigger_visitors::VisitorSender::Public,
+        })
+        .unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Begin {
+            owner: "local".into(),
+            room: address.session.clone(),
+            agent: agent.id().into(),
+            prompt: prompt_id.into(),
+            run: Some("run-big-picture".into()),
+            now: 2_050,
+        })
+        .unwrap();
+    let entry = crate::history::SessionHistoryEntry::provider_output(
+        &address.session,
+        "run-big-picture",
+        Some(agent.id()),
+        crate::terminal::TerminalOutputKind::ProviderOutput,
+        Some("answer-big-picture".into()),
+        "Here it is: ![chart](./big.png)",
+    );
+    runtime
+        .owned
+        .operational_history_store
+        .append_transcript(
+            &entry,
+            crate::history::HistoryEventTurnContext {
+                session_id: Some(address.session.clone()),
+                agent_id: Some(agent.id().into()),
+                prompt_id: Some(prompt_id.into()),
+                provider_run_id: Some("run-big-picture".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    runtime
+        .owned
+        .durable_state_store
+        .agent_lifecycle(crate::durable_state::agent_lifecycle::Operation::Settle {
+            room: address.session.clone(),
+            agent: agent.id().into(),
+            prompt: prompt_id.into(),
+            run: "run-big-picture".into(),
+            has_answer: true,
+            cancelled: false,
+            now: 2_100,
+        })
+        .unwrap();
+
+    let reply = address
+        .send(
+            address.ticket(),
+            serde_json::json!({ "request": { "ReadAgentTriggerPicture": {
+                "session_id": address.session,
+                "trigger_id": address.trigger,
+                "visitor": visitor,
+                "prompt_id": prompt_id,
+                "image": 0,
+            } } }),
+        )
+        .await
+        .expect("supported >1 MiB visitor picture must pass the relay reply ceiling");
+    let serialized = reply.to_string();
+    assert!(
+        serialized.len() > super::super::daemon_requests::MAX_REPLY_BYTES,
+        "test must exercise a reply above the 1 MiB default ceiling: {} bytes",
+        serialized.len()
+    );
+    let content = &reply["WorkspaceFileContent"]["content"];
+    assert_eq!(
+        content["workspace_id"].as_str(),
+        Some(""),
+        "visitor picture reply must not expose owner workspace_id"
+    );
+    assert_eq!(
+        content["worktree_id"].as_str(),
+        Some(""),
+        "visitor picture reply must not expose owner worktree_id"
+    );
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(content["content_base64"].as_str().expect("base64 body"))
+        .expect("valid base64");
+    assert_eq!(decoded.len(), png.len());
+    assert_eq!(decoded, png);
+}

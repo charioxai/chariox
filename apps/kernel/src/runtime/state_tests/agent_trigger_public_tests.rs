@@ -406,6 +406,11 @@ async fn sending_again_answers_with_the_visitors_page_and_only_at_their_own_addr
     let LocalDaemonResponse::AgentTriggerTranscript { page } = answer else {
         panic!("a stranger was answered with {answer:?}")
     };
+    assert!(
+        page.ingress_id.is_empty(),
+        "resend transcript must never disclose the owner's local ingress key: {}",
+        page.ingress_id
+    );
     // Their page lists the message twice, and offers to send neither again.
     let [first, second] = &page.turns[..] else {
         panic!("{:?}", page.turns)
