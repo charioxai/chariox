@@ -38,6 +38,8 @@ export async function packageChromeExtension(output,typescript,{extensionPublicK
     await writeFile(path.join(importTarget,file),source.replaceAll(
       '../../packages/kernel-client/src/browser-import-requests.ts',
       '../../packages/kernel-client/src/browser-import-requests.js').replaceAll(
+      '../../packages/kernel-client/dist/browser-import-requests.js',
+      '../../packages/kernel-client/src/browser-import-requests.js').replaceAll(
       '../../packages/kernel-client/src/browser-relay-crypto.ts',
       '../../packages/kernel-client/src/browser-relay-crypto.js'));
   }

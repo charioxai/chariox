@@ -1,5 +1,5 @@
 import {approveBrowserImportRequest,cancelBrowserImportRequest}
-  from '../../packages/kernel-client/src/browser-import-requests.ts';
+  from '../../packages/kernel-client/dist/browser-import-requests.js';
 import {snapshotImportRequest} from './relay-request-metadata.mjs';
 import {prepareChromeCookieBatch} from './chrome-cookie-batch.mjs';
 import {sourceCall} from './chrome-cookie-reader.mjs';
