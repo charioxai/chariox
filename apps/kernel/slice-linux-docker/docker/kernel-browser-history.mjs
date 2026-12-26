@@ -207,6 +207,14 @@ export class TabHistoryRegistry {
     return { entries: kept, currentIndex, currentRaw, shouldReset, syntheticOnly: false };
   }
 
+  savedNavigationState(tabId) {
+    const entry = this.tabs.get(tabId);
+    return {
+      can_go_back: Boolean(entry && entry.back.length > 0),
+      can_go_forward: Boolean(entry && entry.forward.length > 0),
+    };
+  }
+
   observe(tabId, rawHistory, { connection, sessionId, deferred = false } = {}) {
     if (deferred) return { can_go_back: false, can_go_forward: false, changed: false };
     const entry = this.entryFor(tabId);

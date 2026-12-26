@@ -243,7 +243,7 @@ export class BrowserCdpClient {
     } catch { return false; }
   }
 
-  async reconcile(rawViewport, { browserBarVisible, visibleTargetId } = {}) {
+  async reconcile(rawViewport, { browserBarVisible, visibleTargetId, deferredTargetIds } = {}) {
     const viewport = canonicalViewport(rawViewport);
     this.canonical = viewport;
     // A changed or failed viewport is never an observational preflight.
@@ -299,12 +299,12 @@ export class BrowserCdpClient {
       }
       const inspected = (await Promise.all(pages.map(async (target) => {
         try {
-          const page = await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId});
+          const page = await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds});
           this.wedgedTargets.delete(target.targetId);
           return page;
         } catch (error) {
           if (this.rendererRecovery.crashed.has(target.targetId)) {
-            return this.inspectPage(connection, target, metricsFor(target), {visibleTargetId});
+            return this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds});
           }
           // Row 548: one Tab whose page answers a CDP command with an error (a popup mid-redirect, a page Chrome gave up on)
           // costs that Tab its fresh metadata, never the state of every other Tab: 376 reads in a row failed on one popup.
@@ -319,10 +319,10 @@ export class BrowserCdpClient {
             return null;
           }
           try {
-            return await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId});
+            return await this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds});
           } catch (again) {
             if (this.rendererRecovery.crashed.has(target.targetId)) {
-              return this.inspectPage(connection, target, metricsFor(target), {visibleTargetId});
+              return this.inspectPage(connection, target, metricsFor(target), {visibleTargetId, deferredTargetIds});
             }
             // Gone twice: it is closing. The next reconcile sees it if not.
             if (!targetGone(again)) throw again;
@@ -998,7 +998,7 @@ export class BrowserCdpClient {
       title: typeof target.title === "string" ? target.title : "", focused: false };
   }
 
-  async inspectPage(connection, target, metrics, {visibleTargetId} = {}) {
+  async inspectPage(connection, target, metrics, {visibleTargetId, deferredTargetIds} = {}) {
     if (this.rendererRecovery.crashed.has(target.targetId)) {
       // Browser-owned target metadata survives renderer death. Keep its last
       // document binding so inventory and close never wait on the dead page.
@@ -1006,6 +1006,20 @@ export class BrowserCdpClient {
         ...(typeof target.openerId === "string" ? { opener_target_id: target.openerId } : {}),
         document_id: this.documentIdsByTarget.get(target.targetId),
         url: typeof target.url === "string" ? target.url : "",
+        title: typeof target.title === "string" ? target.title : "", focused: false };
+    }
+    if (deferredTargetIds?.has(target.targetId)
+      && target.targetId !== visibleTargetId
+      && (!target.url || target.url === "about:blank")
+      && !this.sessionsByTarget.has(target.targetId)) {
+      // Row 2372: keep unloaded deferred restore targets unattached so cold start and state polls
+      // never initialize V8/Blink/metrics on background tabs that have not been opened yet.
+      const documentId = this.documentIdsByTarget.get(target.targetId) || `deferred:${target.targetId}`;
+      this.documentIdsByTarget.set(target.targetId, documentId);
+      return { target_id: target.targetId,
+        ...(typeof target.openerId === "string" ? { opener_target_id: target.openerId } : {}),
+        document_id: documentId,
+        url: typeof target.url === "string" && target.url ? target.url : "about:blank",
         title: typeof target.title === "string" ? target.title : "", focused: false };
     }
     const sessionId = await this.ensureTargetSession(connection, target.targetId);
