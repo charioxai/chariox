@@ -3,7 +3,12 @@ use futures_util::FutureExt;
 
 #[test]
 fn room_environment_friendly_alias_real_relay_denies_before_contact_and_moves_canonically() {
-    run_test(real_relay_denies_before_contact_and_moves_canonically);
+    run_test(|| real_relay_denies_before_contact_and_moves_canonically("slice:desktop"));
+}
+
+#[test]
+fn row_2417_gateway_label_moves_to_the_same_guarded_worker() {
+    run_test(|| real_relay_denies_before_contact_and_moves_canonically("ns3042610 (9AFB)"));
 }
 
 async fn worker_counts(fixture: &LiveWorker) -> (usize, usize) {
@@ -12,7 +17,7 @@ async fn worker_counts(fixture: &LiveWorker) -> (usize, usize) {
     (worker.execution_lease_count(), worker.leased_agent_count())
 }
 
-async fn real_relay_denies_before_contact_and_moves_canonically() {
+async fn real_relay_denies_before_contact_and_moves_canonically(machine_ref: &str) {
     let mut fixture = LiveWorker::start_configured_with_home_vault_and_worker_id(
         false,
         false,
@@ -25,7 +30,7 @@ async fn real_relay_denies_before_contact_and_moves_canonically() {
         false,
     )
     .await;
-    let result = std::panic::AssertUnwindSafe(check_alias_execution(&fixture))
+    let result = std::panic::AssertUnwindSafe(check_alias_execution(&fixture, machine_ref))
         .catch_unwind()
         .await;
     fixture
@@ -48,7 +53,7 @@ async fn real_relay_denies_before_contact_and_moves_canonically() {
     }
 }
 
-async fn check_alias_execution(fixture: &LiveWorker) {
+async fn check_alias_execution(fixture: &LiveWorker, machine_ref: &str) {
     dispatch_bind_room(&fixture.home, bind(&fixture.rooms[0], "desktop"))
         .await
         .unwrap();
@@ -60,6 +65,38 @@ async fn check_alias_execution(fixture: &LiveWorker) {
         record.worker_kernel_ref
     );
     assert_eq!(worker_counts(fixture).await, (0, 0));
+    // Give the worker a Cloud directory label distinct from its raw machine name.
+    if machine_ref != "slice:desktop" {
+        let config = &fixture._worker_state.config;
+        let worker = chariox_relay::protocol::RelayKernelPresence {
+            kernel_id: config.daemon_id.clone(),
+            machine_id: config.host_machine_id.clone(),
+            machine_alias: Some("ns3042610".into()),
+            kernel_alias: Some(machine_ref.into()),
+            relay_alias: None,
+            available_providers: vec!["managed-dev-stub".into()],
+            provider_accounts: Vec::new(),
+            capabilities: vec!["kernel_gateway_v1".into()],
+            accepting_remote_leases: true,
+            leased_agent_count: 0,
+            local_session_count: 0,
+            public_key: config.relay_public_key.clone(),
+            local_protocol: None,
+            kernel_started_at_ms: None,
+        };
+        let projection = &fixture.home.remote_relay_inventory_projection;
+        projection.update(Default::default(), vec![worker]);
+        projection.pin_fresh_for_tests();
+        assert_eq!(
+            fixture
+                .home
+                .kernel_gateway()
+                .resolve_kernel(machine_ref)
+                .await
+                .unwrap(),
+            record.worker_kernel_ref
+        );
+    }
     for busy in [false, true] {
         let operation = busy.then(|| slices.try_begin_operation("desktop", "state.save").unwrap());
         let room = &fixture.rooms[if busy { 0 } else { 1 }];
@@ -71,7 +108,7 @@ async fn check_alias_execution(fixture: &LiveWorker) {
             json!({"SpawnAgent":{"session_id":room,"provider":"managed-dev-stub","kernel_ref":"slice:desktop"}}),
             json!({"SpawnAgents":{"session_id":room,"agents":[{"provider":"managed-dev-stub","kernel_ref":"slice:desktop"}]}}),
             json!({"CreateSession":{"workspace_id":"unprepared","worktree_id":"unprepared","kernel_ref":"slice:desktop"}}),
-            json!({"MoveAgentToRemote":{"session_id":room,"agent_ref":agent_id,"machine_ref":"slice:desktop"}}),
+            json!({"MoveAgentToRemote":{"session_id":room,"agent_ref":agent_id,"machine_ref":machine_ref}}),
         ] {
             let error = timeout(
                 Duration::from_secs(5),
@@ -124,7 +161,7 @@ async fn check_alias_execution(fixture: &LiveWorker) {
         dispatch_json(
             &fixture.home,
             json!({"MoveAgentToRemote":{
-                "session_id":fixture.rooms[0], "agent_ref":agent_id, "machine_ref":"slice:desktop"
+                "session_id":fixture.rooms[0], "agent_ref":agent_id, "machine_ref":machine_ref
             }}),
         ),
     )
@@ -144,7 +181,7 @@ async fn check_alias_execution(fixture: &LiveWorker) {
     eprintln!(
         "ALIAS_CANONICAL_MOVE_RECEIPT {}",
         json!({
-            "requestedAlias":"slice:desktop", "workerKernelId":remote["worker_kernel_id"],
+            "requestedAlias":machine_ref, "workerKernelId":remote["worker_kernel_id"],
             "workerMachineId":remote["worker_machine_id"], "sliceId":record.id,
             "agentId":agent_id, "attachedToAdmittedSlice":true,
         })

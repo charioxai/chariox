@@ -7684,6 +7684,10 @@ their shapes; local protocol 639 binds the integrated contract.
 
 ### MP-08 / MP-09 / MP-10 / MP-11: kernel-owned deferred Move (639)
 
+`MoveAgentToRemote.machine_ref` accepts a kernel label from the gateway's live machine list.
+The kernel resolves the label before checking Room placement and keeps that kernel ID if the
+Move waits. Duplicate labels require a kernel ID. A machine ID still selects a worker on that machine.
+
 A `MoveAgentToRemote` / `MoveAgentToLocal` request made while the agent's turn
 runs is acknowledged at once. The reply is the ordinary `AgentMovedToRemote` /
 `AgentMovedToLocal` whose agent carries `agent_move: {"state":
