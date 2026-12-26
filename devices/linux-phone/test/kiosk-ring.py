@@ -87,8 +87,10 @@ const run = {
     document.body.style.background = "#234"
     document.body.innerHTML = `<img alt="" width="1" height="1" elementtiming="${id}" src="${point}">`
     await shown(id)
-    document.title = "Chariox\u2061\u2062"
+    document.title = "Chariox\u2061\u2062\u206b"
   },
+  // As a page draws its lock screen while the display is off.
+  black: async () => { document.body.style.background = "#000"; document.body.innerHTML = ""; document.title = "Chariox\u2061\u2062" },
   call: async () => {
     const id = "call-" + ++calls
     document.body.style.background = "#00a"
@@ -281,6 +283,31 @@ def call_a_page_that_hangs(phone, guard, presses):
     kernel_says({"calls": []})
 
 
+def the_clock_after_a_call_on_a_black_page(phone, guard):
+    """The page hangs with the black lock screen of a dark display: the clock stays from the end of the call until the page is lit."""
+    open_phone()
+    lock_phone()
+    page("black")
+    wait_for("the page is black", lambda: seen["done"] == step["id"])
+    time.sleep(0.5)
+    phone.change(CALL, "State", RINGING)
+    kernel_says({"calls": [KNOWN_CALL]})
+    check("the call shows the own picture", colours(2)[-1] == OWN_PICTURE)
+    phone.change(CALL, "State", ENDED)
+    kernel_says({"calls": []})
+    shows = colours(3)
+    check(f"after the call it stays, now with the clock: {shows}", shows == [OWN_PICTURE])
+    guard.send_signal(signal.SIGUSR1)
+    wait_for("the Power key makes it dark", dark)
+    time.sleep(0.5)
+    guard.send_signal(signal.SIGUSR1)
+    shows = colours(3)
+    check(f"and brings the clock back: {shows}", set(shows) <= {(0, 0, 0), OWN_PICTURE} and shows[-1] == OWN_PICTURE)
+    page("lock")
+    shows = colours(3)
+    check(f"the page's lock screen takes over without black: {shows}", shows == [OWN_PICTURE, LOCK_SCREEN])
+
+
 def wake_before_the_lock_screen_is_drawn(guard):
     """A page that is still loading at the lock draws its lock screen only when the phone is awake again, under the own picture."""
     for told_late in (False, True):
@@ -351,6 +378,7 @@ def main():
         title = sorted(call(phone, False) for _ in range(ROUNDS))
         print(f"drawn to told, ms: {[round(1000 * t) for t in told]}; by the title alone: {[round(1000 * t) for t in title]}", file=LOG)
         call_a_page_that_hangs(phone, guard, presses)
+        the_clock_after_a_call_on_a_black_page(phone, guard)
         wake_before_the_lock_screen_is_drawn(guard)
         chromium = wake_while_the_page_starts(guard, start_page, chromium)
         check("the ring starts after the drawing and does not wait for the window title", 0 < told[0] and told[ROUNDS // 2] < TITLE_SECS)
