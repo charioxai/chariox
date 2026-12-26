@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use zeroize::{ZeroizeOnDrop, Zeroizing};
 
 use super::agent_loop::CallFuture;
-use super::caller_voice::{CallerVoiceCheck, VoiceMatch};
+use super::caller_voice::{CallerVoiceCheck, VoiceCheckDetailed, VoiceCheckMetrics, VoiceMatch};
 use super::refuse;
 use crate::error::DaemonError;
 use crate::phone_cores::SpeechCores;
@@ -468,14 +468,29 @@ impl CallerVoiceCheck for OwnerCheck {
     }
 
     fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+        let fut = self.compare_detailed(speech);
+        Box::pin(async move { Ok(fut.await?.verdict) })
+    }
+
+    fn compare_detailed(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceCheckDetailed> {
         let (voice, owner) = (Arc::clone(&self.voice), self.owner.clone());
         let mode = self.mode;
         let microphone = mode.is_microphone();
         Box::pin(async move {
             let checked = Arc::clone(&voice);
             let result = tokio::task::spawn_blocking(move || {
+                let lines = mode.lines();
                 if !checked.has_print(&owner) {
-                    return Ok(VoiceMatch::NotSure);
+                    return Ok(VoiceCheckDetailed {
+                        verdict: VoiceMatch::NotSure,
+                        metrics: Some(VoiceCheckMetrics {
+                            cosine: None,
+                            score: None,
+                            fits_from: lines.fits_from,
+                            another_below: lines.another_below,
+                            spoken_ms: 0,
+                        }),
+                    });
                 }
                 let speech = Zeroizing::new(speech);
                 let said = if microphone {
@@ -483,15 +498,47 @@ impl CallerVoiceCheck for OwnerCheck {
                 } else {
                     samples(&speech)
                 };
+                let spoken_ms = (said.len() as u64).saturating_mul(1000) / (SAMPLE_RATE as u64);
                 if microphone && said.len() < SHORTEST {
-                    return Ok(VoiceMatch::NotSure);
+                    return Ok(VoiceCheckDetailed {
+                        verdict: VoiceMatch::NotSure,
+                        metrics: Some(VoiceCheckMetrics {
+                            cosine: None,
+                            score: None,
+                            fits_from: lines.fits_from,
+                            another_below: lines.another_below,
+                            spoken_ms,
+                        }),
+                    });
                 }
                 let heard = checked.vector(&said[..said.len().min(LONGEST)], microphone)?;
-                let lines = mode.lines();
                 // Read only now: a print deleted meanwhile decides nothing any more.
-                Ok(checked.load(&owner).map_or(VoiceMatch::NotSure, |print| {
-                    compare(&print.call, &heard, lines)
-                }))
+                Ok(match checked.load(&owner) {
+                    None => VoiceCheckDetailed {
+                        verdict: VoiceMatch::NotSure,
+                        metrics: Some(VoiceCheckMetrics {
+                            cosine: None,
+                            score: None,
+                            fits_from: lines.fits_from,
+                            another_below: lines.another_below,
+                            spoken_ms,
+                        }),
+                    },
+                    Some(print) => {
+                        let (verdict, cosine, score) =
+                            compare_with_scores(&print.call, &heard, lines);
+                        VoiceCheckDetailed {
+                            verdict,
+                            metrics: Some(VoiceCheckMetrics {
+                                cosine: Some(cosine),
+                                score: Some(score),
+                                fits_from: lines.fits_from,
+                                another_below: lines.another_below,
+                                spoken_ms,
+                            }),
+                        }
+                    }
+                })
             })
             .await
             .map_err(|error| refuse("owner_voice_check_failed", error.to_string(), true))?;
@@ -501,16 +548,21 @@ impl CallerVoiceCheck for OwnerCheck {
     }
 }
 
-fn compare(print: &[f32], heard: &[f32], lines: &Lines) -> VoiceMatch {
+fn compare_with_scores(print: &[f32], heard: &[f32], lines: &Lines) -> (VoiceMatch, f32, f32) {
     let similarity: f32 = print.iter().zip(heard).map(|(a, b)| a * b).sum();
     let above_others = (similarity - lines.others_mean) / lines.others_spread;
-    if above_others >= lines.fits_from {
+    let verdict = if above_others >= lines.fits_from {
         VoiceMatch::Fits
     } else if above_others < lines.another_below {
         VoiceMatch::AnotherVoice
     } else {
         VoiceMatch::NotSure
-    }
+    };
+    (verdict, similarity, above_others)
+}
+
+fn compare(print: &[f32], heard: &[f32], lines: &Lines) -> VoiceMatch {
+    compare_with_scores(print, heard, lines).0
 }
 
 /// The direction the pieces have in common, of length 1.
@@ -777,5 +829,32 @@ mod row_1409_wake_word_lines_tests {
         voice.record("owner-31s", &speech(31, false)).unwrap();
         assert_eq!(model.loaded.load(Ordering::SeqCst) - before, 6);
         assert!(voice.has_print("owner-31s"));
+    }
+
+    #[tokio::test]
+    async fn row_2593_compare_detailed_reports_numeric_score_thresholds_and_spoken_ms() {
+        use super::super::owner_voice_fixture::{put_model, speech, test_service};
+        let state = tempfile::tempdir().unwrap();
+        put_model(state.path());
+        let (voice, _model) = test_service(state.path());
+        voice.record("owner", &speech(21, false)).unwrap();
+
+        let check = voice.check_for_wake_word("owner").expect("wake check");
+        let owner_res = check.compare_detailed(speech(2, false)).await.unwrap();
+        assert_eq!(owner_res.verdict, VoiceMatch::Fits);
+        let owner_m = owner_res.metrics.expect("metrics present on Fits");
+        assert!(owner_m.cosine.unwrap() > 0.9);
+        assert!(owner_m.score.unwrap() > WAKE_WORD.fits_from);
+        assert_eq!(owner_m.fits_from, WAKE_WORD.fits_from);
+        assert_eq!(owner_m.another_below, WAKE_WORD.another_below);
+        assert!(owner_m.spoken_ms >= 1_500);
+
+        let stranger_res = check.compare_detailed(speech(2, true)).await.unwrap();
+        assert_eq!(stranger_res.verdict, VoiceMatch::AnotherVoice);
+        let stranger_m = stranger_res.metrics.expect("metrics present on rejection");
+        assert!(stranger_m.cosine.unwrap().abs() < 0.05);
+        assert!(stranger_m.score.unwrap() < WAKE_WORD.another_below);
+        assert_eq!(stranger_m.fits_from, WAKE_WORD.fits_from);
+        assert_eq!(stranger_m.another_below, WAKE_WORD.another_below);
     }
 }

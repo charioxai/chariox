@@ -253,6 +253,7 @@ impl KernelRuntimeState {
             };
             let worker_factory = ProcessKwsWorkerFactory::new(model_paths);
             let status_device = Arc::clone(&device);
+            let lock_device = Arc::clone(&device);
 
             // Consume any state updates emitted during setup/download before entering wake wait.
             let _ = *hey_phone.borrow_and_update();
@@ -297,6 +298,7 @@ impl KernelRuntimeState {
                     &worker_factory,
                     voice,
                     WakeTimings::default(),
+                    move || lock_device.is_locked(),
                     move |status| status_device.set_hey_phone_status(status),
                 ) => woke,
             };
@@ -305,21 +307,12 @@ impl KernelRuntimeState {
                 recorder,
                 trigger_pcm,
                 pre_roll,
-                wake_to_verified_ms,
-                used_follow_up,
+                wake_to_verified_ms: _,
+                used_follow_up: _,
             } = outcome
             else {
                 continue;
             };
-
-            crate::logging::info_with_fields(
-                "voice.wake_word",
-                "owner voice verified after wake word",
-                serde_json::json!({
-                    "wake_to_verified_ms": wake_to_verified_ms,
-                    "used_follow_up": used_follow_up,
-                }),
-            );
 
             self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
             let _ = *talk_stops.borrow_and_update();

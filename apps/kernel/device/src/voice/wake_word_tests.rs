@@ -10,12 +10,19 @@ use std::sync::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 struct ScriptedVoice {
-    answers: Mutex<VecDeque<VoiceMatch>>,
+    answers: Mutex<VecDeque<VoiceCheckDetailed>>,
     seen_lengths: Mutex<Vec<usize>>,
 }
 
 impl ScriptedVoice {
     fn new(answers: impl IntoIterator<Item = VoiceMatch>) -> Arc<Self> {
+        Self::with_detailed(answers.into_iter().map(|verdict| VoiceCheckDetailed {
+            verdict,
+            metrics: None,
+        }))
+    }
+
+    fn with_detailed(answers: impl IntoIterator<Item = VoiceCheckDetailed>) -> Arc<Self> {
         Arc::new(Self {
             answers: Mutex::new(answers.into_iter().collect()),
             seen_lengths: Mutex::new(Vec::new()),
@@ -29,13 +36,21 @@ impl ScriptedVoice {
 
 impl CallerVoiceCheck for ScriptedVoice {
     fn compare(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceMatch> {
+        let fut = self.compare_detailed(speech);
+        Box::pin(async move { Ok(fut.await?.verdict) })
+    }
+
+    fn compare_detailed(&self, speech: Vec<u8>) -> CallFuture<'static, VoiceCheckDetailed> {
         self.seen_lengths.lock().unwrap().push(speech.len());
         let answer = self
             .answers
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or(VoiceMatch::AnotherVoice);
+            .unwrap_or(VoiceCheckDetailed {
+                verdict: VoiceMatch::AnotherVoice,
+                metrics: None,
+            });
         Box::pin(async move { Ok(answer) })
     }
 }
@@ -168,12 +183,24 @@ fn fast_timings() -> WakeTimings {
     }
 }
 
-fn make_heard_frame(pcm: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(8 + pcm.len());
+fn make_heard_frame_with_meta(
+    variant_id: u16,
+    token_count: u16,
+    word_ms: u32,
+    pcm: &[u8],
+) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(HEARD_HEADER_BYTES + pcm.len());
     frame.extend_from_slice(&HEARD_FRAME);
+    frame.extend_from_slice(&variant_id.to_le_bytes());
+    frame.extend_from_slice(&token_count.to_le_bytes());
+    frame.extend_from_slice(&word_ms.to_le_bytes());
     frame.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
     frame.extend_from_slice(pcm);
     frame
+}
+
+fn make_heard_frame(pcm: &[u8]) -> Vec<u8> {
+    make_heard_frame_with_meta(1, 5, 420, pcm)
 }
 
 #[tokio::test]
@@ -183,12 +210,26 @@ async fn row_1409_kws_framing_accepts_ready_and_heard_and_rejects_oversized() {
     read_ready_frame(&mut reader).await.unwrap();
 
     let payload = vec![0x11, 0x22, 0x33, 0x44];
-    writer.write_all(&make_heard_frame(&payload)).await.unwrap();
-    assert_eq!(read_heard_frame(&mut reader).await.unwrap(), Some(payload));
+    writer
+        .write_all(&make_heard_frame_with_meta(4, 5, 380, &payload))
+        .await
+        .unwrap();
+    assert_eq!(
+        read_heard_frame(&mut reader).await.unwrap(),
+        Some(HeardTrigger {
+            variant_id: 4,
+            token_count: 5,
+            word_ms: 380,
+            pcm: payload,
+        })
+    );
 
     // Reject oversized frame (> MAX_TRIGGER_PCM_BYTES).
     let mut bad = Vec::new();
     bad.extend_from_slice(&HEARD_FRAME);
+    bad.extend_from_slice(&1u16.to_le_bytes());
+    bad.extend_from_slice(&5u16.to_le_bytes());
+    bad.extend_from_slice(&400u32.to_le_bytes());
     bad.extend_from_slice(&((MAX_TRIGGER_PCM_BYTES as u32) + 2).to_le_bytes());
     writer.write_all(&bad).await.unwrap();
     let err = read_heard_frame(&mut reader).await.unwrap_err();
@@ -245,6 +286,7 @@ async fn row_1409_pinned_mic_disappearing_never_falls_back_to_builtin_mic() {
             factory_task.as_ref(),
             voice_task,
             fast_timings(),
+            || true,
             move |status| {
                 statuses_clone.lock().unwrap().push(status);
             },
@@ -330,7 +372,7 @@ async fn row_1409_impostor_rejected_and_not_sure_verifies_follow_up_in_memory_pr
         Duration::from_millis(200),
     )
     .await;
-    assert_eq!(outcome, VoiceGateOutcome::Rejected);
+    assert!(matches!(outcome, VoiceGateOutcome::Rejected { .. }));
     assert_eq!(impostor.seen_lengths(), vec![640]);
 
     // 2. Short wake word (`NotSure`) gathers follow-up speech strictly in memory, passes on
@@ -356,6 +398,7 @@ async fn row_1409_impostor_rejected_and_not_sure_verifies_follow_up_in_memory_pr
         trigger_pcm,
         pre_roll,
         used_follow_up,
+        ..
     } = outcome
     else {
         panic!("expected Accepted after follow-up check");
@@ -681,6 +724,7 @@ async fn row_1409_partial_heard_frame_survives_select_cancellation_by_recorder()
             factory_task.as_ref(),
             voice_task,
             fast_timings(),
+            || true,
             |_| {},
         )
         .await
@@ -877,4 +921,239 @@ fn row_1409_cumulative_progress_and_concurrent_download_serialization() {
         1,
         "concurrent callers must serialize and reuse the verified file instead of racing on .part"
     );
+}
+
+#[tokio::test]
+async fn row_2593_wait_for_wake_logs_numeric_scores_for_rejected_and_accepted_wakes() {
+    let capture = crate::logging::capture::start();
+    let monitor = Arc::new(ScriptedSourceMonitor::new("virtual-mic", &["virtual-mic"]));
+    let factory = Arc::new(ScriptedWorkerFactory::new());
+    let voice = ScriptedVoice::with_detailed([
+        VoiceCheckDetailed {
+            verdict: VoiceMatch::AnotherVoice,
+            metrics: Some(VoiceCheckMetrics {
+                cosine: Some(0.1123),
+                score: Some(-0.43),
+                fits_from: 2.8,
+                another_below: 1.0,
+                spoken_ms: 820,
+            }),
+        },
+        VoiceCheckDetailed {
+            verdict: VoiceMatch::Fits,
+            metrics: Some(VoiceCheckMetrics {
+                cosine: Some(0.6412),
+                score: Some(4.03),
+                fits_from: 2.8,
+                another_below: 1.0,
+                spoken_ms: 960,
+            }),
+        },
+    ]);
+
+    let (mut rec_tx, rec_rx) = tokio::io::duplex(8192);
+    let (_w_in_tx, w_in_rx) = tokio::io::duplex(4096);
+    let (mut w_out_tx, w_out_rx) = tokio::io::duplex(8192);
+    let _w_in_rx = w_in_rx;
+    let w_closed = Arc::new(AtomicBool::new(false));
+    monitor.push_recorder(rec_rx);
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(_w_in_tx),
+        stdout: w_out_rx,
+        stdin_closed: Arc::clone(&w_closed),
+    });
+
+    let mut pinned = None;
+    let monitor_for_task = Arc::clone(&monitor);
+    let factory_for_task = Arc::clone(&factory);
+    let voice_for_task: Arc<dyn CallerVoiceCheck> = voice.clone();
+    let wake_task = tokio::spawn(async move {
+        wait_for_wake(
+            &mut pinned,
+            monitor_for_task.as_ref(),
+            factory_for_task.as_ref(),
+            voice_for_task,
+            fast_timings(),
+            || true,
+            |_| {},
+        )
+        .await
+    });
+
+    w_out_tx.write_all(&READY_FRAME).await.unwrap();
+    // 1. Rejected wake trigger (AnotherVoice)
+    let rej_pcm: Vec<u8> = (0..640)
+        .flat_map(|i| (if i % 2 == 0 { 1200i16 } else { -1200i16 }).to_le_bytes())
+        .collect();
+    w_out_tx
+        .write_all(&make_heard_frame_with_meta(3, 5, 360, &rej_pcm))
+        .await
+        .unwrap();
+    // 2. Accepted wake trigger (Fits)
+    let acc_pcm: Vec<u8> = (0..640)
+        .flat_map(|i| (if i % 2 == 0 { 2400i16 } else { -2400i16 }).to_le_bytes())
+        .collect();
+    w_out_tx
+        .write_all(&make_heard_frame_with_meta(1, 5, 440, &acc_pcm))
+        .await
+        .unwrap();
+    rec_tx.write_all(&[0u8; 320]).await.unwrap();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), wake_task)
+        .await
+        .expect("wake_task completes")
+        .unwrap();
+    assert!(matches!(outcome, WakeOutcome::Woke { .. }));
+
+    let records = capture.records();
+    let rejected_line = records
+        .iter()
+        .find(|line| {
+            line.contains("voice.wake_word owner voice rejected after wake word")
+                && line.contains("\"kws_variant\":3")
+        })
+        .expect("expected a voice.wake_word log line on rejected wake");
+    let accepted_line = records
+        .iter()
+        .find(|line| {
+            line.contains("voice.wake_word owner voice verified after wake word")
+                && line.contains("\"kws_variant\":1")
+        })
+        .expect("expected a voice.wake_word log line on accepted wake");
+
+    for (label, line, expected_outcome, expected_variant, expected_word_ms, expected_score) in [
+        (
+            "rejected",
+            rejected_line,
+            "\"outcome\":\"rejected\"",
+            "\"kws_variant\":3",
+            "\"word_ms\":360",
+            "\"voice_score\":-0.43",
+        ),
+        (
+            "accepted",
+            accepted_line,
+            "\"outcome\":\"accepted\"",
+            "\"kws_variant\":1",
+            "\"word_ms\":440",
+            "\"voice_score\":4.03",
+        ),
+    ] {
+        for needle in [
+            expected_outcome,
+            expected_variant,
+            expected_word_ms,
+            expected_score,
+            "\"kws_score\":1.5",
+            "\"kws_threshold\":0.15",
+            "\"voice_fits_from\":2.8",
+            "\"voice_another_below\":1.0",
+            "\"trigger_dbfs\":",
+            "\"trigger_ms\":40",
+            "\"locked\":true",
+        ] {
+            assert!(
+                line.contains(needle),
+                "{label} wake log missing {needle}: {line}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn row_2593_follow_up_and_unlocked_state_logged_accurately() {
+    let capture = crate::logging::capture::start();
+    let monitor = Arc::new(ScriptedSourceMonitor::new("virtual-mic", &["virtual-mic"]));
+    let factory = Arc::new(ScriptedWorkerFactory::new());
+    let voice = ScriptedVoice::with_detailed([
+        VoiceCheckDetailed {
+            verdict: VoiceMatch::NotSure,
+            metrics: Some(VoiceCheckMetrics {
+                cosine: Some(0.3911),
+                score: Some(1.92),
+                fits_from: 2.8,
+                another_below: 1.0,
+                spoken_ms: 520,
+            }),
+        },
+        VoiceCheckDetailed {
+            verdict: VoiceMatch::Fits,
+            metrics: Some(VoiceCheckMetrics {
+                cosine: Some(0.5812),
+                score: Some(3.52),
+                fits_from: 2.8,
+                another_below: 1.0,
+                spoken_ms: 1_040,
+            }),
+        },
+    ]);
+
+    let (mut rec_tx, rec_rx) = tokio::io::duplex(8192);
+    let (w_in_tx, _w_in_rx) = tokio::io::duplex(4096);
+    let (mut w_out_tx, w_out_rx) = tokio::io::duplex(8192);
+    let w_closed = Arc::new(AtomicBool::new(false));
+    monitor.push_recorder(rec_rx);
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w_in_tx),
+        stdout: w_out_rx,
+        stdin_closed: Arc::clone(&w_closed),
+    });
+
+    let mut pinned = None;
+    let monitor_for_task = Arc::clone(&monitor);
+    let factory_for_task = Arc::clone(&factory);
+    let voice_for_task: Arc<dyn CallerVoiceCheck> = voice.clone();
+    let wake_task = tokio::spawn(async move {
+        wait_for_wake(
+            &mut pinned,
+            monitor_for_task.as_ref(),
+            factory_for_task.as_ref(),
+            voice_for_task,
+            fast_timings(),
+            || false,
+            |_| {},
+        )
+        .await
+    });
+
+    w_out_tx.write_all(&READY_FRAME).await.unwrap();
+    let pcm = vec![0x20u8; 640];
+    w_out_tx
+        .write_all(&make_heard_frame_with_meta(2, 5, 410, &pcm))
+        .await
+        .unwrap();
+    rec_tx.write_all(&[0x30u8; 1_280]).await.unwrap();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), wake_task)
+        .await
+        .expect("wake_task completes")
+        .unwrap();
+    assert!(matches!(
+        outcome,
+        WakeOutcome::Woke {
+            used_follow_up: true,
+            ..
+        }
+    ));
+
+    let records = capture.records();
+    let line = records
+        .iter()
+        .find(|l| l.contains("voice.wake_word") && l.contains("\"kws_variant\":2"))
+        .expect("expected pass-2 follow-up wake log line");
+    for needle in [
+        "\"outcome\":\"accepted\"",
+        "\"locked\":false",
+        "\"used_follow_up\":true",
+        "\"voice_score\":1.92",
+        "\"voice_pass2_score\":3.52",
+        "\"spoken_ms\":520",
+        "\"pass2_spoken_ms\":1040",
+        "\"word_ms\":410",
+    ] {
+        assert!(
+            line.contains(needle),
+            "follow-up log missing {needle}: {line}"
+        );
+    }
 }
