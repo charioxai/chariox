@@ -5507,22 +5507,22 @@ fn take_registration(
 ) -> StoredProviderAccountProfile {
     let removed = document.profiles.remove(index);
     if removed.public.is_default {
-        let next = document
+        let next_index = document
             .profiles
-            .iter_mut()
-            .find(|profile| {
+            .iter()
+            .position(|profile| {
                 profile.public.owner_user_id == owner_user_id
                     && profile.public.provider == provider
                     && profile.public.auth_state == ProviderAccountAuthState::Authenticated
             })
             .or_else(|| {
-                document.profiles.iter_mut().find(|profile| {
+                document.profiles.iter().position(|profile| {
                     profile.public.owner_user_id == owner_user_id
                         && profile.public.provider == provider
                 })
             });
-        if let Some(next) = next {
-            next.public.is_default = true;
+        if let Some(next_index) = next_index {
+            document.profiles[next_index].public.is_default = true;
         }
     }
     removed
