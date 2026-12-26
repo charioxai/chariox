@@ -47,6 +47,7 @@ const startRefusals:readonly (readonly [string,string])[]=[
  ['browser confinement could not prepare its private account directory','browser_ownership_not_permitted'],
  ['Linux denied browser confinement','browser_confinement_denied'],
  ['Linux does not permit an ordinary user the private area of the browser','browser_user_namespace_denied'],
+ ['Linux permits no user namespaces on this machine','browser_user_namespaces_disabled'],
  ['the browser namespace probe did not complete successfully','browser_confinement_check_failed'],
  ['the browser namespace launcher is unavailable','browser_launcher_missing'],
 ]
@@ -75,7 +76,7 @@ export function browserFailureReason(error:unknown):string {
  // Row 2089: the machine says before the start what keeps its browser from starting.
  const refused=/\bfailed with kernel_browser_failed: (?:MP-08: )?(.+)$/.exec(clean)?.[1]??''
  for(const [start,reason] of startRefusals)if(refused.startsWith(start))return reason
- const fence=/\bfailed with (?:kernel_browser_failed: )?(browser_(?:unavailable|action_cancelled|navigation_invalid|navigation_failed|tab_close_failed|target_not_found|tab_limit|action_timeout|wait_timeout|executable_missing|executable_permission_denied|launch_failed|root_user_unsupported|sandbox_unavailable|namespace_permission_denied|display_unavailable|profile_in_use)|stale_document_reference):/.exec(clean)?.[1]
+ const fence=/\bfailed with (?:kernel_browser_failed: )?(browser_(?:unavailable|action_cancelled|navigation_invalid|navigation_failed|tab_close_failed|target_not_found|tab_limit|action_timeout|wait_timeout|executable_missing|executable_permission_denied|launch_failed|root_user_unsupported|sandbox_unavailable|namespace_permission_denied|user_namespaces_disabled|display_unavailable|profile_in_use)|stale_document_reference):/.exec(clean)?.[1]
  if(fence)return fence
  if(/could not locate a trusted Node\.js executable|\bCHARIOX_NODE_BIN\b/i.test(clean))return 'browser_runtime_node_missing'
  if(/browser controller script.*not found|\bCHARIOX_BROWSER_CONTROLLER_SCRIPT\b/i.test(clean))return 'browser_controller_missing'
