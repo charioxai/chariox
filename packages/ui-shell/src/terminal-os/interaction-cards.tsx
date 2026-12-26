@@ -9,7 +9,7 @@ import { memo, useEffect, useMemo, useRef, useState, type ComponentProps, type R
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import { reportUiError } from "./ui-error.js"
-import { copyWording, customReplyProblem, isBlockedWorkDecision, isStoppedWork, sudoCardContent, vaultUnlockDurationKey, type RoomInteraction, type RoomInteractionChoice, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
+import { copyWording, customReplyProblem, isBlockedWorkDecision, isStoppedWork, sanitizeExternalFileName, sudoCardContent, vaultUnlockDurationKey, type RoomInteraction, type RoomInteractionChoice, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
 import { appInstallNoticeSummary, appInstallSummary } from "@chariox/terminal-domain/passkeys/app-install"
 import { resolveAccessCardCopy, splitAccessRequester } from "./access-card-copy.js"
 import { formatRecentTimestamp } from "./recent-timestamp.js"
@@ -184,12 +184,17 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
     setPending(interaction.id)
     try {
       if (files.length > MAX_APP_FILES) throw new Error(`Choose at most ${MAX_APP_FILES} files.`)
-      const large = files.find(file => file.size > MAX_APP_FILE_BYTES)
-      if (large) throw new Error(`${large.name} is larger than ${MAX_APP_FILE_BYTES / 1024} KB. Choose smaller files.`)
+      const safeNames = files.map(file => {
+        const safeName = sanitizeExternalFileName(file.name)
+        if (!safeName) throw new Error("One of the selected files has an invalid name.")
+        return safeName
+      })
+      const largeIndex = files.findIndex(file => file.size > MAX_APP_FILE_BYTES)
+      if (largeIndex >= 0) throw new Error(`${safeNames[largeIndex]} is larger than ${MAX_APP_FILE_BYTES / 1024} KB. Choose smaller files.`)
       const total = files.reduce((sum, file) => sum + file.size, 0)
       if (total > MAX_APP_TOTAL_BYTES) throw new Error(`These files are ${Math.ceil(total / 1024)} KB together. Choose files that add up to at most ${MAX_APP_TOTAL_BYTES / 1024} KB.`)
       const read = await readPromptFiles(files)
-      await actions.grantFiles!(interaction, files.map((file, at) => ({ name: file.name, contentsBase64: read[at]!.contents_base64! })))
+      await actions.grantFiles!(interaction, files.map((_, at) => ({ name: safeNames[at]!, contentsBase64: read[at]!.contents_base64! })))
     } catch (error) {
       reportUiError("interaction.grantFiles", error)
       setProblem({ id: interaction.id, text: refusal(error) })
