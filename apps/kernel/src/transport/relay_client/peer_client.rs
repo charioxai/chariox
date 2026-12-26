@@ -312,18 +312,11 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
     let cleanup_resource =
         cleanup_request_resource(&request).map(|(code, id)| (code, id.to_string()));
     let expected_public_key = target_public_key.to_string();
-    // Relay-bound control messages must traverse the relay socket (never peer_direct)
-    // so the relay attaches fresh key-bound caller_identity and cold-start install does
-    // not dial a premature K2K link on the worker's unbound bootstrap token.
-    let relay_only = matches!(
+    let is_peer_direct_signaling = matches!(
         request,
-        RelayPeerRequest::PeerDirectConnect { .. }
-            | RelayPeerRequest::PeerDirectRenew { .. }
-            | RelayPeerRequest::InstallManagedSliceRelayToken { .. }
-            | RelayPeerRequest::ConfirmManagedSliceRelayToken { .. }
-            | RelayPeerRequest::RefreshManagedSliceRelayToken { .. }
+        RelayPeerRequest::PeerDirectConnect { .. } | RelayPeerRequest::PeerDirectRenew { .. }
     );
-    if !relay_only {
+    if !is_peer_direct_signaling {
         let direct = Arc::clone(&state.read().await.peer_direct);
         direct
             .start_paired_link(config, state, &expected_kernel_id, target_public_key)
@@ -357,7 +350,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
         )?;
         guard.next_peer_request_id += 1;
         let request_id = format!("daemon-peer-{}", guard.next_peer_request_id);
-        let sent_direct = !relay_only
+        let sent_direct = !is_peer_direct_signaling
             && guard.peer_direct.try_send_peer_request(
                 &expected_kernel_id,
                 &expected_public_key,
@@ -415,7 +408,7 @@ pub(super) async fn enqueue_peer_request_to_known_kernel_via_relay_authorized(
     let may_run_again = super::peer_replay::may_run_again(&request);
     if !sent_direct {
         let outgoing_tx = outgoing_tx.expect("relay sender checked at enqueue");
-        if !relay_only && router_opt.is_some() {
+        if !is_peer_direct_signaling && router_opt.is_some() {
             peer_direct.ensure_direct_channel_background(
                 router_opt,
                 config.clone(),

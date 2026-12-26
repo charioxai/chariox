@@ -16,19 +16,12 @@ pub(super) struct ManagedSliceActivationConfirmation {
 }
 
 impl ManagedSliceActivationConfirmation {
-    pub(super) async fn resume_pending(
+    pub(super) fn resume_pending(
         &mut self,
         router: &Arc<CommandRouter>,
         state: &Arc<RwLock<RelayClientState>>,
     ) {
         if self.task.as_ref().is_some_and(|task| !task.is_finished()) {
-            return;
-        }
-        if !state
-            .read()
-            .await
-            .has_pending_managed_slice_activation_confirmation()
-        {
             return;
         }
         self.task = Some(spawn_managed_slice_activation_confirmation(
