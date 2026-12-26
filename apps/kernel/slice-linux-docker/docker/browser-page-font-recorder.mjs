@@ -53,8 +53,14 @@ export function installScriptFontRecorder(bindingName) {
   // alongside script-made faces and ship them together as @property rules in the document's adopted sheet.
   const properties = [];
   const MAX_PROPERTIES = 512;
+  // Row 2553: Chrome's CSSOM serializes a var() shorthand partially overridden by a later longhand
+  // (e.g. background: var(--bgImg); background-size: cover) as empty longhands. Record the authored
+  // source of constructed stylesheets affected by that loss so Mirror2 can substitute it cleanly.
+  const lossySheets = new Map();
+  const MAX_LOSSY_SHEETS = 128, MAX_LOSSY_TEXT = 256 * 1024;
+  const lossyPattern = /[;{]\s*(?!--)[a-z][a-z-]*:\s*;/;
 
-  // The current list after each change of the set or property registry, once per task.
+  // The current list after each change of the set, property registry, or lossy constructed sheets, once per task.
   let queued = false;
   const report = () => {
     if (queued) return; queued = true;
@@ -65,7 +71,10 @@ export function installScriptFontRecorder(bindingName) {
         const source = sources.get(face); if (!source) return;
         faces[faces.length] = ({ ...source, family: face.family, style: face.style, weight: face.weight, stretch: face.stretch, unicodeRange: face.unicodeRange, variant: face.variant, featureSettings: face.featureSettings, variationSettings: face.variationSettings, display: face.display, ascentOverride: face.ascentOverride, descentOverride: face.descentOverride, lineGapOverride: face.lineGapOverride, sizeAdjust: face.sizeAdjust });
       }]);
-      try { binding(stringify(properties.length ? { faces, properties } : faces)); } catch {}
+      const payload = properties.length || lossySheets.size
+        ? { faces, ...(properties.length ? { properties } : {}), ...(lossySheets.size ? { lossySheets: [...lossySheets.entries()] } : {}) }
+        : faces;
+      try { binding(stringify(payload)); } catch {}
     });
   };
   // A face already in the set can change its descriptors later with no set operation (#1617 review): a set on a script-made
@@ -109,5 +118,49 @@ export function installScriptFontRecorder(bindingName) {
     Object.defineProperty(wrappedRegisterProperty, 'length', { value: nativeRegisterProperty.length, configurable: true });
     nativeSource.set(wrappedRegisterProperty, 'function registerProperty() { [native code] }');
     define(cssObj, 'registerProperty', descriptor => { descriptor.value = wrappedRegisterProperty; });
+  }
+  const sheetProto = globalThis.CSSStyleSheet?.prototype;
+  if (sheetProto) {
+    const recordLossySheet = (sheet, raw) => {
+      if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_LOSSY_TEXT || !raw.includes('var(') || lossyPattern.test(raw)) return;
+      const rules = sheet?.cssRules;
+      if (!rules) return;
+      let serialized = '';
+      for (let i = 0; i < rules.length; i++) serialized += rules[i].cssText + '\n';
+      if (!lossyPattern.test(serialized) || lossySheets.get(serialized) === raw) return;
+      if (lossySheets.size >= MAX_LOSSY_SHEETS && !lossySheets.has(serialized)) return;
+      lossySheets.set(serialized, raw);
+      report();
+    };
+    const nativeReplaceSync = sheetProto.replaceSync;
+    if (typeof nativeReplaceSync === 'function') {
+      const wrappedReplaceSync = asMethod('replaceSync', function (...args) {
+        const result = Reflect.apply(nativeReplaceSync, this, args);
+        try {
+          const raw = typeof args[0] === 'string' ? args[0] : args[0] != null ? toStringValue(args[0]) : '';
+          recordLossySheet(this, raw);
+        } catch {}
+        return result;
+      });
+      Object.defineProperty(wrappedReplaceSync, 'length', { value: nativeReplaceSync.length, configurable: true });
+      nativeSource.set(wrappedReplaceSync, 'function replaceSync() { [native code] }');
+      define(sheetProto, 'replaceSync', descriptor => { descriptor.value = wrappedReplaceSync; });
+    }
+    const nativeReplace = sheetProto.replace;
+    if (typeof nativeReplace === 'function') {
+      const wrappedReplace = asMethod('replace', function (...args) {
+        const promise = Reflect.apply(nativeReplace, this, args);
+        try {
+          const raw = typeof args[0] === 'string' ? args[0] : args[0] != null ? toStringValue(args[0]) : '';
+          if (typeof promise?.then === 'function' && raw.includes('var(')) {
+            promise.then(sheet => { try { recordLossySheet(sheet ?? this, raw); } catch {} }, () => {});
+          }
+        } catch {}
+        return promise;
+      });
+      Object.defineProperty(wrappedReplace, 'length', { value: nativeReplace.length, configurable: true });
+      nativeSource.set(wrappedReplace, 'function replace() { [native code] }');
+      define(sheetProto, 'replace', descriptor => { descriptor.value = wrappedReplace; });
+    }
   }
 }

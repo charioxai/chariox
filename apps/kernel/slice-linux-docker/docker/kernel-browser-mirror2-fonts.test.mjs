@@ -216,14 +216,93 @@ test('nativeAbsentFonts scans nested open Shadow DOM, ignores errored @font-face
  assert.equal(installed.has('loadedface'),false,'loaded @font-face family must not be probed or shadowed');
 });
 
-test('nativeAbsentFonts does not report an installed font that has no Latin letters',()=>{
- // Its letters come from the next font of the stack, so only the height of the text tells that it is there.
- const height={'"noto sans myanmar"':[79,38],monospace:[53,19],serif:[57,14]};
- const context={font:'',measureText(){
-  const stack=this.font.replace('64px ','').split(', '),first=stack.find(name=>height[name]);
-  return {width:stack.at(-1)==='monospace'?100:110,fontBoundingBoxAscent:height[first][0],fontBoundingBoxDescent:height[first][1]};
- }};
- const root={fonts:new Set(),defaultView:{getComputedStyle:()=>({fontFamily:'Padauk, "Noto Sans Myanmar", sans-serif'})},
-  getElementsByTagName:()=>[{localName:'span'}],createElement:()=>({getContext:()=>context})};
- assert.deepEqual(nativeAbsentFonts(root,new Map()),['padauk']);
-});
+ test('nativeAbsentFonts does not report an installed font that has no Latin letters',()=>{
+  // Its letters come from the next font of the stack, so only the height of the text tells that it is there.
+  const height={'"noto sans myanmar"':[79,38],monospace:[53,19],serif:[57,14]};
+  const context={font:'',measureText(){
+   const stack=this.font.replace('64px ','').split(', '),first=stack.find(name=>height[name]);
+   return {width:stack.at(-1)==='monospace'?100:110,fontBoundingBoxAscent:height[first][0],fontBoundingBoxDescent:height[first][1]};
+  }};
+  const root={fonts:new Set(),defaultView:{getComputedStyle:()=>({fontFamily:'Padauk, "Noto Sans Myanmar", sans-serif'})},
+   getElementsByTagName:()=>[{localName:'span'}],createElement:()=>({getContext:()=>context})};
+  assert.deepEqual(nativeAbsentFonts(root,new Map()),['padauk']);
+ });
+
+ test('Row 2553: installScriptFontRecorder records lossy replaceSync and replace sheets while preserving native shapes and errors',async()=>{
+  const reports=[];
+  class FakeSheet{
+   constructor(){this.cssRules=[];}
+   replaceSync(text){
+    if(text==='@import url(x);') throw new Error('NotAllowedError');
+    this.cssRules=text.includes('var(--bg)')
+     ? [{cssText:'.card { background-image: ; background-size: cover; }'}]
+     : [{cssText:text}];
+   }
+   replace(text){
+    return Promise.resolve().then(()=>{this.replaceSync(text);return this;});
+   }
+  }
+  const sandbox={
+   [scriptFontsBinding]:payload=>reports.push(JSON.parse(payload)),
+   FontFace:class FakeFontFace{},
+   CSSStyleSheet:FakeSheet,
+   document:{fonts:new Set(),baseURI:'https://www.bing.com/'},
+   btoa:s=>Buffer.from(s,'binary').toString('base64'),
+   queueMicrotask:fn=>Promise.resolve().then(fn),
+  };
+  const ctx=vm.createContext(sandbox);
+  vm.runInContext(`(${installScriptFontRecorder})(${JSON.stringify(scriptFontsBinding)})`,ctx);
+  assert.equal(vm.runInContext('CSSStyleSheet.prototype.replaceSync.name',ctx),'replaceSync');
+  assert.equal(vm.runInContext('CSSStyleSheet.prototype.replaceSync.length',ctx),1);
+  assert.equal(vm.runInContext('Function.prototype.toString.call(CSSStyleSheet.prototype.replaceSync)',ctx),'function replaceSync() { [native code] }');
+  assert.equal(vm.runInContext('CSSStyleSheet.prototype.replace.name',ctx),'replace');
+  assert.equal(vm.runInContext('CSSStyleSheet.prototype.replace.length',ctx),1);
+  assert.equal(vm.runInContext('Function.prototype.toString.call(CSSStyleSheet.prototype.replace)',ctx),'function replace() { [native code] }');
+  // Non-lossy and non-var() sheets do not emit reports; errors propagate natively.
+  vm.runInContext('const plain=new CSSStyleSheet(); plain.replaceSync(".a{color:red}");',ctx);
+  assert.throws(()=>vm.runInContext('new CSSStyleSheet().replaceSync("@import url(x);")',ctx),/NotAllowedError/);
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(reports.length,0);
+  // Lossy replaceSync records [lossyCssomText, rawSource].
+  vm.runInContext('const s1=new CSSStyleSheet(); s1.replaceSync(".card{background:var(--bg);background-size:cover}");',ctx);
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(reports.length,1);
+  assert.deepEqual(reports[0].lossySheets,[['.card { background-image: ; background-size: cover; }\n','.card{background:var(--bg);background-size:cover}']]);
+  // Async replace() resolves to the sheet and records its lossy source too.
+  await vm.runInContext('const s2=new CSSStyleSheet(); s2.replace(".c2{background:var(--bg);background-clip:padding-box}").then(r=>{if(r!==s2)throw new Error("wrong return")})',ctx);
+  await new Promise(r=>setTimeout(r,20));
+  assert.equal(reports.length,2);
+  assert.equal(reports[1].lossySheets[0][1],'.c2{background:var(--bg);background-clip:padding-box}');
+ });
+
+ test('Row 2553: BrowserPageFonts stores bounded lossySheets per main-frame context and clears on navigation',()=>{
+  const store=new BrowserPageFonts({targetsBySession:new Map([['s1','t1']])});
+  store.observe({sessionId:'s1',method:'Runtime.executionContextCreated',params:{context:{id:9,auxData:{isDefault:true,frameId:'t1'}}}});
+  store.observe({
+   sessionId:'s1',
+   method:'Runtime.bindingCalled',
+   params:{
+    name:scriptFontsBinding,
+    executionContextId:9,
+    payload:JSON.stringify({faces:[],lossySheets:[['.card { background-image: ; }\n','.card{background:var(--bg);background-size:cover}'],['', 'ignored'],[123,'bad']]})
+   }
+  });
+  const first=store.of('t1');
+  assert.ok(first && first.serial>0);
+  assert.deepEqual(first.lossySheets,[['.card { background-image: ; }\n','.card{background:var(--bg);background-size:cover}']]);
+  // Unchanged payload does not bump serial
+  store.observe({
+   sessionId:'s1',
+   method:'Runtime.bindingCalled',
+   params:{
+    name:scriptFontsBinding,
+    executionContextId:9,
+    payload:JSON.stringify({faces:[],lossySheets:[['.card { background-image: ; }\n','.card{background:var(--bg);background-size:cover}']]})
+   }
+  });
+  assert.equal(store.of('t1')?.serial,first.serial);
+  // Navigation clears lossySheets and bumps serial
+  store.observe({sessionId:'s1',method:'Runtime.executionContextDestroyed',params:{executionContextId:9}});
+  assert.deepEqual(store.of('t1')?.lossySheets,[]);
+  assert.ok((store.of('t1')?.serial ?? 0) > first.serial);
+ });

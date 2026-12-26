@@ -539,6 +539,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
   // F5: the @font-face rules of the faces the page made by script (browser-page-fonts.mjs), set by the kernel with the serial
   // of that state; every instance adds them to the top document as its last adopted sheet.
   let scriptFonts = { serial: 0, css: '' };
+  const constructedSources = new Map();
   globalThis.__charioxMirror2 = Object.freeze({
     get: id => {
       let instance = instances.get(id);
@@ -550,9 +551,17 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     drop: id => { instances.get(id)?.dispose(); instances.delete(id); return true; },
     // CDP CSS events (kernel-browser-mirror2-css.mjs): a changed sheet's owner node, 'adopted' or 'imports'.
     sheetChanged: owner => { for (const instance of instances.values()) instance.sheetChanged(owner); return true; },
-    scriptFonts: (serial, css) => {
+    scriptFonts: (serial, css, lossySheets = []) => {
       if (serial <= scriptFonts.serial) return true;
       scriptFonts = { serial, css };
+      constructedSources.clear();
+      if (Array.isArray(lossySheets)) {
+        for (const pair of lossySheets) {
+          if (Array.isArray(pair) && typeof pair[0] === 'string' && typeof pair[1] === 'string') {
+            constructedSources.set(pair[0], pair[1]);
+          }
+        }
+      }
       for (const instance of instances.values()) instance.sheetChanged('adopted');
       return true;
     },
@@ -1802,6 +1811,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (table.length) payload.sheet_table = table;
       return payload;
     };
+    const adoptedSource = (sheet, base) => {
+      const text = sheetText(sheet, base);
+      return LOSSY.test(text) ? (constructedSources.get(text) ?? text) : text;
+    };
     const adopted = root => {
       const sheets = [];
       for (const sheet of root.adoptedStyleSheets ?? []) {
@@ -1812,7 +1825,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           const sheetKey = `${doc === document ? '0' : idOf(doc)}\0${base}\0${media}`;
           let cssOut = adoptedPass?.bySheet.get(sheet)?.get(sheetKey), shared = true;
           if (cssOut === undefined) {
-            const text = sheetText(sheet, base);
+            const text = adoptedSource(sheet, base);
             adoptedTexts.set(sheet, text);
             const rawKey = `${sheetKey}\0${text}`;
             cssOut = adoptedPass?.byRaw.get(rawKey);
@@ -1838,7 +1851,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const adoptedEdited = () => {
       const edited = new Map(), out = new Set();
       for (const [id, root] of roots) for (const sheet of root.adoptedStyleSheets ?? []) {
-        if (!edited.has(sheet)) { let text = adoptedTexts.get(sheet); try { text = sheetText(sheet, root.baseURI ?? document.baseURI); } catch {} edited.set(sheet, text !== adoptedTexts.get(sheet)); }
+        if (!edited.has(sheet)) { let text = adoptedTexts.get(sheet); try { text = adoptedSource(sheet, root.baseURI ?? document.baseURI); } catch {} edited.set(sheet, text !== adoptedTexts.get(sheet)); }
         if (edited.get(sheet)) out.add(id);
       }
       return out;

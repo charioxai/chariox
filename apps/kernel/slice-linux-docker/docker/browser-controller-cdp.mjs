@@ -630,8 +630,9 @@ export class BrowserCdpClient {
       this.frameSessions.start(connection, sessionId),
       ...(this.pagePermissions ? [this.pagePermissions.install(connection, sessionId)] : []),
       ...(this.passwordCapture ? [this.passwordCapture.install(connection, sessionId)] : []),
-      this.pageFonts.install(connection, sessionId),
     ];
+    const pageFontsInstall = this.pageFonts.install(connection, sessionId);
+    setupCalls.push(pageFontsInstall);
     // Queue focus-emulation hold synchronously before Page.navigate without awaiting it in setupCalls,
     // so a busy renderer never stalls createTab while normal opens acquire the lease before navigation swaps.
     if (preholdFocus && this.inputCapture) {
@@ -639,11 +640,13 @@ export class BrowserCdpClient {
       held.catch(() => {});
       preholdFocus.promise = held;
     }
-    // CDP commands on a single session execute in FIFO order: pipelining Page.navigate right after
-    // viewport, scrollbar, observer, and focus-emulation setup starts the network fetch without waiting an extra RTT.
+    // CDP commands on a single session execute in FIFO order, except Runtime.addBinding runs in the
+    // renderer while Page.navigate swaps renderers in the browser process; settle pageFontsInstall
+    // first so the new document never commits without the binding.
     let navigatePromise = null;
     if (typeof navigateUrl === "string" && navigateUrl && navigateUrl !== "about:blank") {
       this.deferredOpenOptionsByTarget.delete(targetId);
+      await pageFontsInstall.catch(() => {});
       if (awaitNavigation) {
         navigatePromise = connection.send("Page.navigate", { url: navigateUrl }, sessionId);
       } else {

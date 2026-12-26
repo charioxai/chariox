@@ -7964,3 +7964,57 @@ test("Row 1835: after a load that comes to nothing the page that stays stands wh
   assert.ok((await to(700)).ms < 1500); assert.ok(await stands(700));
   assert.equal(host.busyInputs.parked("adapter"), 0); assert.equal((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "a" }))).outcome, "taken"); assert.equal(await evaluate("document.querySelector('#f').value"), "a");
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 3000 } }));
+
+test("Row 2553: constructed adoptedStyleSheets recover raw source when Chrome CSSOM drops var() shorthands", () => mirrored(
+  `<div id="weather"></div><div id="later"></div><script>
+    const weather = document.getElementById("weather");
+    const sr = weather.attachShadow({ mode: "open" });
+    sr.innerHTML = '<div class="card" style="--bgImg: linear-gradient(rgb(12, 34, 56), rgb(20, 40, 80))">10 C</div>';
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(".card { background: var(--bgImg); background-size: cover; }");
+    sr.adoptedStyleSheets = [sheet];
+    window.__weatherSheet = sheet;
+  </script>`,
+  async ({ next, evaluate }) => {
+    const sheetsByDigest = new Map();
+    const resolveSheet = item => typeof item === "string" ? item : item?.ref ? (sheetsByDigest.get(item.ref) ?? "") : "";
+    const collectAdopted = packet => {
+      for (const [digest, text] of Object.entries(packet.sheets ?? {})) sheetsByDigest.set(digest, text);
+      const out = [];
+      for (const row of packet.nodes ?? []) {
+        const extra = row[4];
+        if (Array.isArray(extra?.adopted)) out.push(...extra.adopted.map(resolveSheet));
+      }
+      for (const op of packet.ops ?? []) {
+        if (op.op === "adopted" && Array.isArray(op.sheets)) out.push(...op.sheets.map(resolveSheet));
+        if (op.op === "children") for (const row of op.nodes ?? []) {
+          const extra = row[4];
+          if (Array.isArray(extra?.adopted)) out.push(...extra.adopted.map(resolveSheet));
+        }
+      }
+      return out;
+    };
+    const seen = [];
+    seen.push(...collectAdopted(await next(0, true)));
+    for (let i = 0; i < 12 && !seen.some(css => css.includes("var(--bgImg)")); i++) {
+      seen.push(...collectAdopted(await next(300)));
+    }
+    assert.ok(seen.some(css => css.includes("var(--bgImg)") && !/background-image:\s*;/.test(css)),
+      `initial shadow adoptedStyleSheet must recover var(--bgImg) shorthand, got: ${JSON.stringify(seen)}`);
+
+    await evaluate(`(() => {
+      const later = document.getElementById("later");
+      const sr2 = later.attachShadow({ mode: "open" });
+      sr2.innerHTML = '<div class="grad">grad</div>';
+      const s2 = new CSSStyleSheet();
+      s2.replaceSync(".grad { background: linear-gradient(var(--a), var(--b)); background-clip: padding-box; }");
+      sr2.adoptedStyleSheets = [s2];
+    })()`);
+    const dynamicSeen = [];
+    for (let i = 0; i < 12 && !dynamicSeen.some(css => css.includes("var(--a)")); i++) {
+      dynamicSeen.push(...collectAdopted(await next(300)));
+    }
+    assert.ok(dynamicSeen.some(css => css.includes("var(--a)") && css.includes("var(--b)") && !/background-image:\s*;/.test(css)),
+      `dynamically adopted shadow sheet must recover var(--a)/var(--b) shorthand, got: ${JSON.stringify(dynamicSeen)}`);
+  },
+));
