@@ -52,6 +52,13 @@ import { emptyAppFooter, type AppFooterActionEvent, type AppFooterState } from "
 import { AppViewFooter } from "./app-view-footer-view.js"
 import { formatRecoveryExport, type AppViewHandoffPhase, type AppViewRecoveryState } from "./app-view-handoff.js"
 import { startAppViewSession, type AppViewFailure, type AppViewSession } from "./app-view-session.js"
+import {
+  clearAppViewStandby,
+  hasAppViewStandbyHint,
+  scheduleAppViewStandby,
+  takeAppViewStandby,
+  type AppViewStandbySpec,
+} from "./app-view-standby.js"
 import { openAppLink } from "./app-view-link.js"
 import { createAppFileSaver } from "./app-view-save-file.js"
 import { saveBlob } from "./files/save-blob.js"
@@ -183,6 +190,15 @@ export const AppViewWindow = memo(function AppViewWindow({
   }, [phone])
   const screenLocked = useScreenLocked()
   const screenBlanked = useScreenBlanked()
+  const screenHiddenRef = useRef(screenLocked || screenBlanked)
+  screenHiddenRef.current = screenLocked || screenBlanked
+  const lastStandbySpecRef = useRef<AppViewStandbySpec | null>(null)
+  const stagedStandbySpecRef = useRef<AppViewStandbySpec | null>(null)
+  useEffect(() => {
+    if (screenLocked || screenBlanked) {
+      clearAppViewStandby(surface.current?.ownerDocument ?? null)
+    }
+  }, [screenLocked, screenBlanked])
   const foreground = useRef(false)
   const viewVisible = !screenLocked && !screenBlanked && deskActive && !tab?.minimized && (!phone || focused)
   const viewVisibleRef = useRef(viewVisible)
@@ -445,6 +461,9 @@ export const AppViewWindow = memo(function AppViewWindow({
     }
 
     lastNavNonce.current = null
+    lastStandbySpecRef.current = null
+    stagedStandbySpecRef.current = null
+    const ownerDoc = slot0Ref.current?.ownerDocument ?? surface.current?.ownerDocument ?? null
     const slotContainer = (slot: 0 | 1) => (slot === 0 ? slot0Ref.current! : slot1Ref.current!)
     let preloadedHost: PreloadedAppHost | null = null
     const disposePreloadedHost = () => {
@@ -452,9 +471,16 @@ export const AppViewWindow = memo(function AppViewWindow({
       preloadedHost.dispose()
       preloadedHost = null
     }
-    // Start loading the static trusted host iframe in parallel with kernel view open/delivery;
-    // untrusted Apps or failed/cancelled opens dispose it cleanly without retaining anything after close.
-    if (slot0Ref.current) {
+    // Start loading the static trusted host iframe in parallel with kernel view open/delivery unless
+    // a matching dormant shell (including current theme) is already loaded in standby for moveBefore adoption.
+    const hintTheme = lookRef.current && slot0Ref.current
+      ? appViewThemeOf(
+          lookRef.current.current(),
+          slot0Ref.current.closest<HTMLElement>(".shell") ?? slot0Ref.current.closest<HTMLElement>(".terminal-os"),
+          { builtIn: true },
+        )
+      : undefined
+    if (slot0Ref.current && !(ownerDoc && hasAppViewStandbyHint(ownerDoc, kernelId, installationId, hintTheme))) {
       try {
         preloadedHost = preloadAppHost(slot0Ref.current, trustedHostUrl)
       } catch {
@@ -504,13 +530,41 @@ export const AppViewWindow = memo(function AppViewWindow({
           }
           return pending
         }
-        const reusableHost = !isStaged && targetSlot === 0 ? preloadedHost : null
+        const targetNode = slotContainer(targetSlot)
+        const dormantStandby = !isStaged && isBuiltIn && view.packageDigest && view.generation
+          ? takeAppViewStandby(targetNode.ownerDocument, {
+            kernelId,
+            installationId,
+            packageDigest: view.packageDigest,
+            generation: view.generation,
+            trust: view.trust,
+            allowedOrigins: view.tier.allowedOrigins,
+            theme: initialTheme,
+          })
+          : null
+        const standbySpec: AppViewStandbySpec | null = isBuiltIn && view.packageDigest && view.generation
+          ? {
+            hostUrl: trustedHostUrl,
+            kernelId,
+            installationId,
+            packageDigest: view.packageDigest,
+            generation: view.generation,
+            bundle: view.bundle,
+            trust: view.trust,
+            allowedOrigins: view.tier.allowedOrigins,
+            theme: initialTheme,
+          }
+          : null
+        if (isStaged) stagedStandbySpecRef.current = standbySpec
+        else lastStandbySpecRef.current = standbySpec
+        const reusableHost = !isStaged && !dormantStandby && targetSlot === 0 ? preloadedHost : null
         if (!isStaged) {
           if (reusableHost) preloadedHost = null
           else disposePreloadedHost()
         }
-        const mountedHandle = mountAppView(slotContainer(targetSlot), {
+        const mountedHandle = mountAppView(targetNode, {
           ...(isBuiltIn ? { hostUrl: trustedHostUrl, allowedOrigins: view.tier.allowedOrigins } : { hostUrl }),
+          ...(dormantStandby ? { dormant: dormantStandby } : {}),
           ...(reusableHost ? { preloadedHost: reusableHost } : {}),
           bundle: view.bundle,
           trust: view.trust,
@@ -585,6 +639,8 @@ export const AppViewWindow = memo(function AppViewWindow({
       },
       onFailed: reason => {
         disposePreloadedHost()
+        lastStandbySpecRef.current = null
+        stagedStandbySpecRef.current = null
         clearContentTimers()
         bootCallInFlightRef.current = null
         setContentReady(false)
@@ -594,6 +650,8 @@ export const AppViewWindow = memo(function AppViewWindow({
       },
       onRefused: guidance => {
         disposePreloadedHost()
+        lastStandbySpecRef.current = null
+        stagedStandbySpecRef.current = null
         clearContentTimers()
         bootCallInFlightRef.current = null
         setContentReady(false)
@@ -607,6 +665,11 @@ export const AppViewWindow = memo(function AppViewWindow({
         setFenced(nextFenced)
       },
       onRecovery: nextRecovery => {
+        if (nextRecovery) {
+          disposePreloadedHost()
+          lastStandbySpecRef.current = null
+          stagedStandbySpecRef.current = null
+        }
         setRecovery(nextRecovery)
         setCopiedDraft(false)
       },
@@ -641,6 +704,8 @@ export const AppViewWindow = memo(function AppViewWindow({
           closeAgentPick()
           stagedBridgeRef.current = null
           activeBridgeRef.current = promoted
+          lastStandbySpecRef.current = stagedStandbySpecRef.current
+          stagedStandbySpecRef.current = null
           setActiveViewId(promoted.viewId ?? null)
           setFooter(promoted.footer)
           setAgentPane(current => {
@@ -653,6 +718,10 @@ export const AppViewWindow = memo(function AppViewWindow({
     })
     sessionRef.current = session
     return () => {
+      const standbySpec = wasReadyRef.current ? lastStandbySpecRef.current : null
+      const doc = ownerDoc ?? surface.current?.ownerDocument ?? null
+      lastStandbySpecRef.current = null
+      stagedStandbySpecRef.current = null
       disposePreloadedHost()
       clearContentTimers()
       bootCallInFlightRef.current = null
@@ -662,6 +731,9 @@ export const AppViewWindow = memo(function AppViewWindow({
       activeBridgeRef.current = null
       sessionRef.current = null
       void session.close()
+      if (standbySpec && doc && !screenHiddenRef.current && doc.visibilityState !== "hidden") {
+        scheduleAppViewStandby(doc, standbySpec)
+      }
     }
   }, [navigator, kernelId, installationId, windowId, storage])
 
@@ -713,6 +785,11 @@ export const AppViewWindow = memo(function AppViewWindow({
           publicChanged = serialized !== lastSerializedPublic
           if (publicChanged) lastSerializedPublic = serialized
         }
+      }
+      if (builtInChanged && builtInTheme) {
+        clearAppViewStandby(surface.current?.ownerDocument ?? null)
+        if (lastStandbySpecRef.current) lastStandbySpecRef.current = { ...lastStandbySpecRef.current, theme: builtInTheme }
+        if (stagedStandbySpecRef.current) stagedStandbySpecRef.current = { ...stagedStandbySpecRef.current, theme: builtInTheme }
       }
       for (const [handle, isBuiltIn] of mountedHandlesRef.current) {
         if (isBuiltIn && builtInChanged && builtInTheme) {

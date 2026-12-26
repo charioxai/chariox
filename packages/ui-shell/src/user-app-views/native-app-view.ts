@@ -255,6 +255,7 @@ export interface AppViewPrepareReadyAck {
 export interface NativeAppView {
   readonly viewId: string
   readonly generation: string
+  readonly packageDigest?: string
   readonly bundle: unknown
   readonly trust: unknown
   /** The kernel's tier for this App: where it may open and which origins its window may reach. */
@@ -719,6 +720,7 @@ export async function openNativeAppView(
   return {
     viewId,
     generation,
+    packageDigest: delivery.descriptor.package_digest,
     bundle: delivery.bundle,
     trust: delivery.trust,
     tier: delivery.tier,

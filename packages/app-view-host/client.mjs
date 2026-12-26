@@ -27,6 +27,180 @@ import {
 } from './call-bridge.mjs';
 
 const PRELOADED_HOST = Symbol('preloadedAppHost');
+const ADOPT_DORMANT = Symbol('adoptDormantAppView');
+
+/**
+ * Prepares a verified static host iframe + empty `srcdoc` document (CSS + bootstrap only, zero App JS executed,
+ * zero backend port wired) inside a hidden container so a subsequent reopen can adopt it via `moveBefore` without reload.
+ */
+export function prepareDormantAppView(container, { hostUrl, bundle, trust, allowedOrigins, theme, timeoutMs = 10000 }) {
+  const isBuiltIn = Array.isArray(allowedOrigins);
+  const initialTheme = theme !== undefined && theme !== null
+    ? filterThemePayload(normalizeThemePayload(theme), { builtIn: isBuiltIn })
+    : null;
+  const view = container.ownerDocument.defaultView;
+  const url = new URL(hostUrl, view.location.href);
+  if (url.origin !== view.location.origin || url.search || url.hash) throw new Error('App host must be a same-origin static document');
+  const host = container.ownerDocument.createElement('iframe');
+  host.title = 'App host';
+  host.src = url.href;
+  host.style.cssText = 'display:block;width:100%;height:100%;border:0;background:transparent';
+  if (initialTheme && isBuiltIn) host.style.colorScheme = initialTheme.base;
+
+  const setupChannel = new MessageChannel();
+  let disposed = false;
+  let consumed = false;
+  let failed = false;
+  let attachSent = false;
+  let pendingActivate = null;
+  let settleReady = () => {};
+
+  const stopSetupListeners = () => {
+    view.removeEventListener('message', onReady);
+    try { setupChannel.port1.removeEventListener('message', onSetupMessage); } catch {}
+    try { setupChannel.port1.close(); } catch {}
+  };
+
+  const dispose = () => {
+    if (disposed || consumed) return;
+    disposed = true;
+    clearTimeout(timer);
+    stopSetupListeners();
+    try { setupChannel.port2.close(); } catch {}
+    if (pendingActivate) {
+      try { pendingActivate.port2.close(); } catch {}
+      pendingActivate = null;
+    }
+    host.remove();
+  };
+
+  const onSetupMessage = event => {
+    if (disposed || consumed) return;
+    if (event.data?.type === 'chariox.app-host.dormant-ready') {
+      clearTimeout(timer);
+      settleReady();
+    } else if (event.data?.type === 'chariox.app-host.failed') {
+      failed = true;
+      const reason = new Error(event.data.reason || 'App host dormant preparation failed');
+      dispose();
+      settleReady(reason);
+    }
+  };
+
+  const sendDormantAttach = () => {
+    if (attachSent || disposed) return;
+    attachSent = true;
+    view.removeEventListener('message', onReady);
+    try {
+      host.contentWindow.postMessage({
+        type: 'chariox.app-host.attach',
+        dormant: true,
+        bundle,
+        trust,
+        ...(allowedOrigins ? { allowedOrigins } : {}),
+        ...(initialTheme ? { theme: initialTheme } : {}),
+      }, url.origin, [setupChannel.port2]);
+      if (pendingActivate) {
+        const queued = pendingActivate;
+        pendingActivate = null;
+        host.contentWindow.postMessage({
+          type: 'chariox.app-host.activate',
+          ...(queued.theme ? { theme: queued.theme } : {}),
+        }, url.origin, [queued.port2]);
+      }
+    } catch (error) {
+      failed = true;
+      if (pendingActivate) {
+        try { pendingActivate.onError(error instanceof Error ? error : new Error('App host activate failed')); } catch {}
+        pendingActivate = null;
+      }
+      dispose();
+      settleReady(error instanceof Error ? error : new Error('App host dormant attach failed'));
+    }
+  };
+
+  const onReady = event => {
+    if (disposed || event.source !== host.contentWindow || event.origin !== url.origin || event.data?.type !== 'chariox.app-host.ready') return;
+    sendDormantAttach();
+  };
+
+  let timer = null;
+  const ready = new Promise((resolve, reject) => {
+    let settled = false;
+    settleReady = error => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve();
+    };
+    timer = setTimeout(() => {
+      if (!consumed) {
+        failed = true;
+        dispose();
+        settleReady(new Error('App host dormant preparation timed out'));
+      }
+    }, timeoutMs);
+    setupChannel.port1.addEventListener('message', onSetupMessage);
+    setupChannel.port1.start?.();
+    view.addEventListener('message', onReady);
+    container.append(host);
+  });
+  // Suppress unhandled rejection when callers only probe `isUsable()` or evict before ready.
+  ready.catch(() => {});
+
+  const isUsable = () => !disposed && !consumed && !failed && host.isConnected && Boolean(host.contentWindow);
+
+  return {
+    ready,
+    isUsable,
+    dispose,
+    [ADOPT_DORMANT]: (targetContainer, targetHref) => {
+      if (!isUsable() || targetHref !== url.href || typeof targetContainer.moveBefore !== 'function' || host.ownerDocument !== targetContainer.ownerDocument) {
+        dispose();
+        return null;
+      }
+      consumed = true;
+      clearTimeout(timer);
+      try { setupChannel.port1.removeEventListener('message', onSetupMessage); } catch {}
+      try { setupChannel.port1.close(); } catch {}
+      try {
+        targetContainer.moveBefore(host, null);
+      } catch {
+        disposed = true;
+        view.removeEventListener('message', onReady);
+        try { setupChannel.port2.close(); } catch {}
+        host.remove();
+        return null;
+      }
+      settleReady();
+      return {
+        host,
+        activate(port2, nextTheme, onError) {
+          if (attachSent) {
+            try {
+              host.contentWindow.postMessage({
+                type: 'chariox.app-host.activate',
+                ...(nextTheme ? { theme: nextTheme } : {}),
+              }, url.origin, [port2]);
+            } catch (error) {
+              onError(error instanceof Error ? error : new Error('App host activate failed'));
+            }
+          } else {
+            pendingActivate = { port2, theme: nextTheme, onError };
+          }
+        },
+        cancelPending() {
+          view.removeEventListener('message', onReady);
+          if (pendingActivate) {
+            try { pendingActivate.port2.close(); } catch {}
+            pendingActivate = null;
+          }
+        },
+      };
+    },
+  };
+}
 
 /** Starts loading the static same-origin host iframe inside `container` while kernel open/delivery runs in parallel. */
 export function preloadAppHost(container, hostUrl) {
@@ -70,7 +244,7 @@ export function preloadAppHost(container, hostUrl) {
 // Shared by Web and Desktop hosts. The verified frontend bytes attach to the static host;
 // `call(method, input, options?)` is the client's own authority over the App's backend, served to the page over a private port.
 // `allowedOrigins` comes from the kernel's trusted tier and needs the trusted host; an untrusted App passes none.
-export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins, theme, call, timeoutMs = 10000, confirmLeave = null, onContentReady = null, preloadedHost = null }) {
+export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins, theme, call, timeoutMs = 10000, confirmLeave = null, onContentReady = null, preloadedHost = null, dormant = null }) {
   if (typeof call !== 'function') throw new Error('An App view needs the call that serves its backend');
   const isBuiltIn = Array.isArray(allowedOrigins);
   // The latest theme travels with every attach, so a reloaded host starts in the current theme, not the first one.
@@ -81,12 +255,16 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
   const view = container.ownerDocument.defaultView;
   const url = new URL(hostUrl, view.location.href);
   if (url.origin !== view.location.origin || url.search || url.hash) throw new Error('App host must be a same-origin static document');
-  const reused = preloadedHost && typeof preloadedHost[PRELOADED_HOST] === 'function'
+  const adoptedDormant = dormant && typeof dormant[ADOPT_DORMANT] === 'function'
+    ? dormant[ADOPT_DORMANT](container, url.href)
+    : null;
+  if (!adoptedDormant && dormant && typeof dormant.dispose === 'function') dormant.dispose();
+  const reused = !adoptedDormant && preloadedHost && typeof preloadedHost[PRELOADED_HOST] === 'function'
     ? preloadedHost[PRELOADED_HOST](container, url.href)
     : null;
   if (!reused && preloadedHost && typeof preloadedHost.dispose === 'function') preloadedHost.dispose();
-  const host = reused ? reused.host : container.ownerDocument.createElement('iframe');
-  if (!reused) {
+  const host = adoptedDormant ? adoptedDormant.host : (reused ? reused.host : container.ownerDocument.createElement('iframe'));
+  if (!adoptedDormant && !reused) {
     host.title = 'App host'; host.src = url.href;
     host.style.cssText = 'display:block;width:100%;height:100%;border:0;background:transparent';
   }
@@ -353,6 +531,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
   const onHostWindowMessage = event => {
     if (closed || event.source !== host.contentWindow || event.origin !== url.origin || event.data?.type !== 'chariox.app-host.ready') return;
     if (!mounted) {
+      if (adoptedDormant) return;
       host.contentWindow.postMessage(attachMessage(), url.origin, [channel.port2]);
       return;
     }
@@ -387,6 +566,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
       clearTimeout(timer);
       if (error) {
         closed = true;
+        adoptedDormant?.cancelPending();
         view.removeEventListener('message', onHostWindowMessage);
         removeUnloadListeners();
         rejectPending(error);
@@ -405,7 +585,9 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
     view.addEventListener('message', onHostWindowMessage);
     stopServing = serveCalls(channel.port1, call);
     channel.port1.addEventListener('message', onPortMessage);
-    if (reused) {
+    if (adoptedDormant) {
+      adoptedDormant.activate(channel.port2, currentTheme, err => finish(err));
+    } else if (reused) {
       if (reused.hostReady) {
         try {
           host.contentWindow.postMessage(attachMessage(), url.origin, [channel.port2]);
@@ -420,6 +602,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
 
   const teardown = () => {
     closed = true;
+    adoptedDormant?.cancelPending();
     pendingRecoveryDraft = null;
     view.removeEventListener('message', onHostWindowMessage);
     removeUnloadListeners();
