@@ -235,7 +235,6 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
   const clearProgramRefusal = (surface: Surface) => {
     surface.refused = false
     refusedPrograms.delete(surface.kernelId)
-    deps.onMismatchCleared?.(surface.kernelId)
   }
 
   const register = (surface: Surface, resumeSurfaceId?: string | null) => {

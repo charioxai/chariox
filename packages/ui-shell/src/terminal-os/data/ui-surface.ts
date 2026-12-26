@@ -76,10 +76,12 @@ function clearMismatchReloadKeys(view: Window, kernelId: KernelId): void {
   }
 }
 
+const activeCallSelector = "dialog.call-layer, [data-phone-incall], [data-call-state], [data-person-call-banner], [data-person-call-dock-layer], [data-incoming-call-banners]"
+
 /** Reloads at most once per (kernel, protocol) when no call or typed draft would be interrupted. */
 function tryAutoReloadOnce(view: Window, host: HTMLElement, reloadKey: string, reloadPage: () => void): boolean {
   const doc = host.ownerDocument
-  if (doc.querySelector("[data-call-screen], [data-phone-call-active], [data-active-call]")) return false
+  if (doc.querySelector(activeCallSelector)) return false
   const active = doc.activeElement as HTMLElement | null
   if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.isContentEditable)) {
     const value = "value" in active ? String((active as HTMLInputElement).value ?? "") : (active.textContent ?? "")

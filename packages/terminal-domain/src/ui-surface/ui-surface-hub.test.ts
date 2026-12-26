@@ -824,13 +824,23 @@ test("row 2335: ui_surface transport_resumed tagged device_unlocked still re-reg
   hub.close()
 })
 
-test("row 2572: ui_action_mismatch notifies onMismatch once without retrying and clears when registration later succeeds", async () => {
+test("row 2572: ui_action_mismatch notifies onMismatch once without retrying and clears only after registration succeeds (never on reconnect)", async () => {
   let rejectMismatch = true
+  let linkStatus: import("../platform/kernel-link.js").KernelLinkStatus = { state: "ready", protocol: uiSurfaceMinimumProtocolVersion }
+  const statusListeners = new Set<(status: import("../platform/kernel-link.js").KernelLinkStatus) => void>()
   const mismatch = fakeLink(request => (
     "RegisterUiSurface" in request && rejectMismatch
       ? { code: "local_transport_error", message: "relay transport failed with ui_action_mismatch: app.open; reload the page (retryable=false)" }
       : null
   ))
+  Object.assign(mismatch.link, {
+    status: () => linkStatus,
+    onStatus(listener: (status: import("../platform/kernel-link.js").KernelLinkStatus) => void) {
+      statusListeners.add(listener)
+      return () => { statusListeners.delete(listener) }
+    },
+    close: async () => {},
+  })
   const seen: { kernelId: KernelId; protocol: number | null; code: string; message: string }[] = []
   const cleared: KernelId[] = []
   const hub = createUiSurfaceHub({
@@ -857,13 +867,24 @@ test("row 2572: ui_action_mismatch notifies onMismatch once without retrying and
   const release2 = hub.retain(kernelId, uiSurfaceMinimumProtocolVersion)
   await settle(); await settle()
   assert.equal(seen.length, 1, "onMismatch fires once per refused program")
+
+  // Link drop/reconnect while mismatch persists retries registration but must NOT fire onMismatchCleared
+  // (clearing the durable reload guard before registration succeeds would cause reconnect reload loops).
+  linkStatus = { state: "reconnecting", reason: "relay drop" }
+  for (const listener of [...statusListeners]) listener(linkStatus)
+  linkStatus = { state: "ready", protocol: uiSurfaceMinimumProtocolVersion }
+  for (const listener of [...statusListeners]) listener(linkStatus)
+  await settle(); await settle()
+  mismatch.push({ event: "transport_reconnect_completed" })
+  await settle(); await settle()
+  assert.equal(cleared.length, 0, "disconnect/reconnect while mismatch persists must never report recovery")
   release2()
 
-  // Protocol upgrade clears refusal and notifies onMismatchCleared upon registration.
+  // Protocol upgrade + successful registration finally reports onMismatchCleared.
   rejectMismatch = false
   const release3 = hub.retain(kernelId, uiSurfaceMinimumProtocolVersion + 1)
   await settle(); await settle()
-  assert.ok(cleared.includes(kernelId), "successful registration notifies onMismatchCleared")
+  assert.deepEqual(cleared, [kernelId], "successful registration notifies onMismatchCleared")
   release3()
   hub.close()
 

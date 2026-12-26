@@ -178,12 +178,23 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
 
   let rejectMismatch = true
   let reloads = 0
+  const eventListeners = new Set<(event: import("@chariox/terminal-domain").KernelEventRecord) => void>()
+  const statusListeners = new Set<(status: import("@chariox/terminal-domain").KernelLinkStatus) => void>()
+  let linkStatus: import("@chariox/terminal-domain").KernelLinkStatus = { state: "ready", protocol: uiSurfaceMinimumProtocolVersion }
   const navigator = {
     roomNotice: createStore<string | null>(null),
     openViewLink(): KernelLink {
       return {
         openUiSurface: async () => "sub-1",
-        onEvent: () => () => {},
+        status: () => linkStatus,
+        onStatus: (listener: (status: import("@chariox/terminal-domain").KernelLinkStatus) => void) => {
+          statusListeners.add(listener)
+          return () => { statusListeners.delete(listener) }
+        },
+        onEvent: (listener: (event: import("@chariox/terminal-domain").KernelEventRecord) => void) => {
+          eventListeners.add(listener)
+          return () => { eventListeners.delete(listener) }
+        },
         send: async (req: Record<string, unknown>) => {
           if ("RegisterUiSurface" in req) {
             if (rejectMismatch) {
@@ -232,18 +243,37 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
   await act(async () => { reloadBtn.click() })
   assert.equal(reloads, 1, "clicking Reload triggers onReloadPage")
 
-  // Unmount to simulate a fresh page load with no draft.
+  // 2) Active calls (full-screen CallScreen/PhoneInCall AND compact desktop call dock/banner) suppress auto-reload even with empty prompt.
+  for (const [label, html] of [
+    ["full-screen CallScreen + PhoneInCall", `<dialog class="call-layer" open><div data-phone-incall="call-1" data-call-state="active"></div></dialog>`],
+    ["compact desktop call dock", `<div data-person-call-dock-layer popover="manual"><div data-person-call-banner="call-2" data-call-banner-mode="compact"></div></div>`],
+  ] as const) {
+    await act(async () => { root.render(null) })
+    await settle()
+    promptInput.value = ""
+    reloads = 0
+    const callFixture = dom.window.document.createElement("div")
+    callFixture.innerHTML = html
+    dom.window.document.body.appendChild(callFixture)
+    await renderOnce()
+    assert.equal(reloads, 0, `${label} must suppress automatic reload`)
+    assert.equal(dom.window.sessionStorage.getItem(guardKey), null, `${label} must not consume the idle reload guard`)
+    assert.ok(dom.window.document.querySelector(".toast button[data-action='shell.reload']"), `${label} must still show the Reload notice`)
+    callFixture.remove()
+  }
+
+  // Unmount to simulate a fresh page load with no draft or call.
   await act(async () => { root.render(null) })
   await settle()
   promptInput.value = ""
   reloads = 0
 
-  // 2) Fresh idle tab: auto-reloads ONCE and records sessionStorage guard.
+  // 3) Fresh idle tab: auto-reloads ONCE and records sessionStorage guard.
   await renderOnce()
   assert.equal(reloads, 1, "idle stale page auto-reloads once")
   assert.equal(dom.window.sessionStorage.getItem(guardKey), "1")
 
-  // 3) Simulated reload where server still serves old bundle: must NOT reload-loop; shows persistent Reload notice.
+  // 4) Simulated reload where server still serves old bundle: must NOT reload-loop; shows persistent Reload notice.
   await act(async () => { root.render(null) })
   await settle()
   await renderOnce()
@@ -253,7 +283,19 @@ test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), re
   assert.match(fallbackToast.textContent ?? "", /reload/i)
   assert.ok(fallbackToast.querySelector("button[data-action='shell.reload']"))
 
-  // 4) After page/kernel match (protocol upgrade + successful RegisterUiSurface), notice and guard clear.
+  // 5) Relay disconnect/reconnect while the same mismatch persists must keep the reload guard and never reload again.
+  await act(async () => {
+    linkStatus = { state: "reconnecting", reason: "relay blip" }
+    for (const listener of [...statusListeners]) listener(linkStatus)
+    linkStatus = { state: "ready", protocol: uiSurfaceMinimumProtocolVersion }
+    for (const listener of [...statusListeners]) listener(linkStatus)
+    for (const listener of [...eventListeners]) listener({ event: "transport_reconnect_completed" } as never)
+  })
+  await settle()
+  assert.equal(reloads, 1, "reconnect while mismatch persists must NOT clear guard or auto-reload again")
+  assert.equal(dom.window.sessionStorage.getItem(guardKey), "1", "reload guard stays set until registration succeeds")
+
+  // 6) After page/kernel match (protocol upgrade + successful RegisterUiSurface), notice and guard clear.
   rejectMismatch = false
   await renderOnce(uiSurfaceMinimumProtocolVersion + 1)
   assert.equal(dom.window.document.querySelector(".toast"), null, "notice clears once surface registers")
