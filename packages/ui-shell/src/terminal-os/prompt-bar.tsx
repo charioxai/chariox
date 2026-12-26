@@ -94,9 +94,9 @@ import { isDictationLive, useDictation, type VoicePlaybackBridge } from "./use-d
 import { useProviderRegistry } from "./use-provider-registry.js"
 import { useAgentUsage } from "./use-usage-reference.js"
 
-import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
+import { useDeferredChunk } from "./deferred-chunk.js"
+import { phonePromptLayoutChunk } from "./phone-bar-chunk.js"
 
-const phonePromptLayoutChunk = deferredChunk("phone-prompt-layout", () => import("./phone-prompt-layout.js"))
 const PhonePromptLayoutSlot = memo(function PhonePromptLayoutSlot(props: import("./phone-prompt-layout.js").PhonePromptLayoutProps) {
   const state = useDeferredChunk(phonePromptLayoutChunk)
   if (state === "loading" || state === "failed") return null
