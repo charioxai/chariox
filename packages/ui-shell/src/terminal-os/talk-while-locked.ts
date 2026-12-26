@@ -16,13 +16,13 @@ export const talkWhileLockedReadyUse = "Press the power button twice and speak. 
 /** How "Hey phone" works in Settings. */
 export const heyPhoneWhileLockedUse = "Say \"Hey phone\", then what you want. It listens only on this phone and answers only your voice. Pauses during calls."
 
-/** Tells the phone which agent is open on its screen, and returns whether the person still has to be asked. */
+/** Tells the phone which agent is open on its screen. */
 export function useTalkWhileLocked(
   navigator: Navigator,
   outline: readonly OutlineKernel[],
   phone: KernelId | null,
   agent: { readonly kernelId: KernelId; readonly sessionId: string; readonly agentId: string } | null,
-): boolean {
+): void {
   const kernel = phone ? outline.find(entry => entry.id === phone) : undefined
   const able = kernel !== undefined && kernelTalksWhileLocked(kernel)
   const lock = useOptionalResource(deviceLockResource, able ? phone : null, undefined)
@@ -41,5 +41,4 @@ export function useTalkWhileLocked(
   }, [navigator, phone, unlocked, told, now, sessionId, agentId])
   // A machine that started again no longer knows it.
   useEffect(() => { if (!able) setTold(null) }, [able])
-  return unlocked && state.talk_while_locked === undefined
 }
