@@ -347,6 +347,7 @@ pub struct KernelRuntimeState {
     /// (local token or relay client), not from a granted or launched agent.
     pub terminal_caller: bool,
     pub interaction_answerer: Option<crate::runtime::command::KernelCaller>,
+    pub forwarded_answering_assistant: Option<String>,
     pub relay_peer_authority: Option<crate::runtime::relay_peer_authority::RelayPeerAuthority>,
     pub forwarded_peer_binding: Option<forwarded_peer_authority::ForwardedPeerBinding>,
     pub gateway_requester: Option<gateway_requester::GatewayRequester>,
@@ -1521,6 +1522,7 @@ impl KernelRuntimeState {
             room_request_origin: None,
             terminal_caller: false,
             interaction_answerer: None,
+            forwarded_answering_assistant: None,
             relay_peer_authority: None,
             forwarded_peer_binding: None,
             gateway_requester: None,

@@ -17,6 +17,25 @@ fn denied(message: &str) -> DaemonError {
 }
 
 impl CommandRouter {
+    pub(crate) fn assistant_frontend_request(
+        &self,
+        command: &KernelCommand,
+        request: &LocalDaemonRequest,
+    ) -> bool {
+        use LocalDaemonRequest as R;
+        (crate::runtime::state::assistant_app_view_request(request)
+            || crate::runtime::state::kernel_access::policy::is_messages_set_rules(request)
+            || matches!(
+                request,
+                R::Notes(_)
+                    | R::Dictation(_)
+                    | R::Voice(_)
+                    | R::VoiceConversation(_)
+                    | R::AnswerUserDomainInteraction(_)
+            ))
+            && self.runtime_state.is_owner_assistant(command)
+    }
+
     pub(super) fn authorize_external_request(
         &self,
         command: &KernelCommand,
@@ -30,11 +49,8 @@ impl CommandRouter {
             && !(matches!(request, LocalDaemonRequest::AnswerUserDomainInteraction(_))
                 && command.caller.connection_class == Some(KernelConnectionClass::ExternalAgent))
             && is_human_frontend_request(request)
-            && !(crate::runtime::state::assistant_app_view_request(request)
-                && self.runtime_state.assistant_caller(command).is_some())
-            // Rows 1142–1143: only the owner's own agent (`dispatch_as_owner_agent`) changes the
-            // person's non-secret voice settings; every other caller stays refused, and audio,
-            // transcription, speech and App bindings stay person-only.
+            && !self.assistant_frontend_request(command, request)
+            // Ordinary owner agents can change only non-secret voice settings.
             && !(voice_settings_open_to_agents(request) && self.is_owner_agent_reach(command))
         {
             return Err(DaemonError::UserDomainRefused {
@@ -563,7 +579,9 @@ impl CommandRouter {
             }
             LocalDaemonRequest::ListOwnerInteractions(_) => {
                 LocalDaemonResponse::OwnerInteractionsListed {
-                    interactions: self.runtime_state.list_owner_interactions(&owner),
+                    interactions: self
+                        .runtime_state
+                        .list_owner_interactions_for(&owner, command),
                 }
             }
             LocalDaemonRequest::RevokeKernelAccessGrant(request) => {

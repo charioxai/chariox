@@ -180,6 +180,14 @@ impl KernelRuntimeState {
                 .messages_request(&user, command, SmsSenderKind::Person, None, None)
                 .await;
         }
+        if let MessagesCommand::SetRules { rules } = &command {
+            if self.is_owner_assistant(caller) {
+                self.check_agent_text_rules(&user, rules, true)?;
+                return self
+                    .messages_request(&user, command, SmsSenderKind::Agent, None, None)
+                    .await;
+            }
+        }
         if let Some(grant_id) = caller.external_grant_id() {
             return self
                 .messages_for_grant(&user, &grant_id, &caller.command_id, command)
@@ -356,18 +364,7 @@ impl KernelRuntimeState {
                     .await;
             }
             MessagesCommand::SetRules { rules } => {
-                let service = self.messages_service();
-                let next = crate::messages::validate_rules(rules.clone())?;
-                let granted =
-                    crate::messages::new_standing_sends(&service.get_rules(owner)?, &next);
-                if !granted.is_empty() {
-                    let who = granted.join(", ");
-                    return Err(crate::messages::refuse(
-                        "messages_standing_send_person_only",
-                        format!("Only the person can let agents text {who} without confirming each text. Ask the person to set auto_reply for {who} in Messages rules; until then chariox.messages.send shows them each text on a Send/Cancel card."),
-                        false,
-                    ));
-                }
+                self.check_agent_text_rules(owner, rules, self.is_assistant_for_owner(agent))?;
             }
             // The person taps a text they see; an agent names one, so a wrong id must not
             // read as "deleted".
@@ -387,6 +384,34 @@ impl KernelRuntimeState {
         }
         self.messages_request(owner, command, SmsSenderKind::Agent, agent_id, session_id)
             .await
+    }
+
+    fn check_agent_text_rules(
+        &self,
+        owner: &str,
+        rules: &crate::local::MessagesRules,
+        assistant: bool,
+    ) -> Result<(), DaemonError> {
+        let next = crate::messages::validate_rules(rules.clone())?;
+        let current = self.messages_service().get_rules(owner)?;
+        let mut granted = crate::messages::new_standing_sends(&current, &next);
+        if assistant {
+            // A contact exception overrides the paid-number check at send time.
+            // A general rule still leaves that check in place.
+            granted.retain(|peer| {
+                next.contact_rules.iter().any(|rule| rule.peer == *peer)
+                    && crate::messages::paid::costs_extra(peer)
+            });
+        }
+        if granted.is_empty() {
+            return Ok(());
+        }
+        let who = granted.join(", ");
+        Err(crate::messages::refuse(
+            "messages_standing_send_person_only",
+            format!("Only the person can let agents text {who} without confirming each text. Ask the person to set auto_reply for {who} in Messages rules; until then chariox.messages.send shows them each text on a Send/Cancel card."),
+            false,
+        ))
     }
 
     async fn messages_request(

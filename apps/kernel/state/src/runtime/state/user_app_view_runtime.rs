@@ -44,8 +44,9 @@ impl KernelRuntimeState {
         // This is a human frontend channel, never an agent/host escalation; an external agent
         // only answers the person's cards outside any Room, under its grant's checks.
         let for_person = matches!(request, LocalDaemonRequest::AnswerUserDomainInteraction(_))
-            && command.caller.connection_class
-                == Some(crate::local::KernelConnectionClass::ExternalAgent);
+            && (command.caller.connection_class
+                == Some(crate::local::KernelConnectionClass::ExternalAgent)
+                || self.is_owner_assistant(command));
         if !command.is_terminal_caller()
             && !for_person
             && !(assistant_app_view_request(request) && self.assistant_caller(command).is_some())
@@ -1313,11 +1314,7 @@ impl KernelRuntimeState {
         crate::runtime::state::reach::ReachCaller,
         crate::agent::AgentInstance,
     )> {
-        let reach = self.reach_for_id(&command.reach_caller_id()?)?;
-        let agent = self.owned.agent_store.get_agent(&reach.agent_id).ok()?;
-        self.owned
-            .is_assistant_agent(&agent)
-            .then_some((reach, agent))
+        self.owner_assistant(&command.reach_caller_id()?)
     }
 
     /// Names the Assistant that originated `command`, or `None` when the person acted directly.

@@ -144,6 +144,7 @@ impl KernelRuntimeState {
     ) -> Self {
         let mut state = self.clone();
         state.interaction_answerer = Some(caller.clone());
+        state.forwarded_answering_assistant = None;
         state
     }
 

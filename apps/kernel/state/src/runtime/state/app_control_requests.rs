@@ -386,7 +386,8 @@ impl KernelRuntimeState {
             request,
             LocalDaemonRequest::ListAppAgentRules(_) | LocalDaemonRequest::SetAppAgentRule(_)
         ) {
-            let by_agent = super::device_runtime::is_agent_caller(command);
+            let by_agent = super::device_runtime::is_agent_caller(command)
+                && !self.is_owner_assistant(command);
             let owner_agent_asked = self.owner_agent_asked_by_person(command);
             return Some(
                 self.app_agent_rule_request(

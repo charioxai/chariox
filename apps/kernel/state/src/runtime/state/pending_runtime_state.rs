@@ -2,6 +2,32 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock, Weak};
 
 use tokio::sync::oneshot;
+
+/// Only a different agent's provider permission can be delegated to an Assistant.
+/// A paired kernel's Assistant is never the local agent that raised the permission.
+#[derive(Default)]
+pub(crate) enum CardDelegate {
+    #[default]
+    Ordinary,
+    LocalAssistant(String),
+    RemoteAssistant,
+}
+
+impl CardDelegate {
+    fn can_decide_permission(&self, interaction: &crate::session::RuntimeInteraction) -> bool {
+        let Some(agent) = interaction.agent_id() else {
+            return false;
+        };
+        match self {
+            Self::Ordinary => return false,
+            Self::LocalAssistant(id) if agent == id => return false,
+            _ => {}
+        }
+        interaction.native_origin().is_some()
+            && super::sudo::operation::is_native_permission(interaction)
+    }
+}
+
 pub mod pollers;
 pub use pollers::PendingPoller;
 use pollers::PendingPollers;
@@ -170,6 +196,14 @@ impl PendingInteraction {
         &self,
         interaction: &crate::session::RuntimeInteraction,
     ) -> Option<&'static str> {
+        self.person_only_for(interaction, &CardDelegate::Ordinary)
+    }
+
+    pub(crate) fn person_only_for(
+        &self,
+        interaction: &crate::session::RuntimeInteraction,
+        delegate: &CardDelegate,
+    ) -> Option<&'static str> {
         use crate::session::{RuntimeInteractionChoice, RuntimeInteractionInputKind};
         let operation = interaction.kernel_operation_id().unwrap_or_default();
         if self.terminal_credential_owner.is_some()
@@ -213,6 +247,7 @@ impl PendingInteraction {
         } else if super::messages_runtime::is_sms_send_preview_decision(interaction) {
             Some("it confirms sending a text message")
         } else if interaction.level() == crate::session::RuntimeInteractionLevel::Critical
+            && !delegate.can_decide_permission(interaction)
             && !super::provider_stall::is_provider_stall_decision(interaction)
             && !(interaction.kind() == crate::session::RuntimeInteractionKind::Choice
                 && interaction.agent_id().is_some()
