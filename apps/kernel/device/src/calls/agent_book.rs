@@ -575,7 +575,7 @@ impl CallService {
         });
         conversation.set_muted(tracked.snapshot.audio.muted);
         if let (Some(check), CallParty::Owner) = (parts.voice_check.take(), &context.party) {
-            conversation.watch_caller_voice(check, context.owner_label());
+            conversation.watch_caller_voice(check, context.owner_name.as_deref());
         }
         start_voice(
             Arc::clone(conversation),
