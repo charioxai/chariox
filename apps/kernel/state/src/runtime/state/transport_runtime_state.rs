@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 const MAINTENANCE_STALL_THRESHOLD: Duration = Duration::from_secs(1);
@@ -560,9 +562,16 @@ impl KernelRuntimeState {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    pub fn cloud_account_sign_in(
+        &self,
+    ) -> &std::sync::Arc<super::cloud_account_sign_in::CloudAccountSignInState> {
+        &self.owned.cloud_account_sign_in
+    }
+
     pub async fn shutdown_cleanup(&self) -> Result<(), DaemonError> {
         // First, before any waiter's card is withdrawn: what ends under them is the stop.
         self.mark_shutting_down();
+        self.owned.cloud_account_sign_in.shutdown();
         // Before the browser host stops, which clears it.
         #[cfg(unix)]
         {

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Runtime MCP tool dispatch.
 //!
 //! Provider tool calls enter here and are routed to workspace live sync handlers or other runtime-owned
@@ -108,6 +110,7 @@ pub fn extra_runtime_tool_specs_for_test() -> Vec<crate::transport::runtime_tool
     #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     specs.extend(app::app_builtin_tool_specs_for_test());
     specs.push(sudo_tool_spec());
+    specs.push(crate::transport::runtime_tools::cloud_account::spec());
     specs.push(super::vault_generate::vault_generate_spec());
     specs.extend(super::visual::visual_tool_specs());
     specs.extend(super::environment_tools::environment_tool_specs());
@@ -335,6 +338,7 @@ impl KernelRuntimeState {
         {
             specs.push(sudo_tool_spec());
             specs.push(crate::transport::runtime_tools::wifi::spec());
+            specs.push(crate::transport::runtime_tools::cloud_account::spec());
             specs.push(super::vault_generate::vault_generate_spec());
             specs.extend(ui_agent::specs());
             specs.extend(super::visual::visual_tool_specs());

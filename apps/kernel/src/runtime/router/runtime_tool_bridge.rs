@@ -182,6 +182,11 @@ impl CommandRouter {
                 })?;
                 return self.dispatch_action_card(run, arguments).await;
             }
+            if crate::transport::runtime_tools::cloud_account::is_tool_name(tool_name) {
+                return self
+                    .dispatch_cloud_account_tool(auth_token, arguments)
+                    .await;
+            }
             // Validate before leased forwarding. The home kernel still checks the live reach.
             let (tool_name, arguments) = match tool_name {
                 crate::transport::runtime_tools::wifi::NAME
