@@ -13,7 +13,11 @@ export const RoomCollaborators = memo(function RoomCollaborators({ navigator, ke
   const offerInvite = canInvite && inviteAvailable
   return <div className="room-view-list room-collaborators">
     {offerInvite ? <div className="room-collaborators-actions"><ActionControl action="room.invite"><ActionButton kind="secondary" data-action="invite-collaborator" aria-haspopup="dialog" aria-expanded={inviting} onClick={() => setInviting(true)}>Invite</ActionButton></ActionControl></div> : null}
-    {names?.map((name, index) => <div key={index} className="status-row"><span className="mini-avatar">{name[0]}</span><span>{name}</span></div>)}
+    {names === null
+      ? <p className="room-collaborators-empty" role="status" data-collaborators-loading>Loading collaborators…</p>
+      : names.length === 0
+        ? <p className="room-collaborators-empty" data-collaborators-empty>No collaborators yet.</p>
+        : names.map((name, index) => <div key={index} className="status-row"><span className="mini-avatar">{name[0]}</span><span>{name}</span></div>)}
     {inviting && offerInvite ? <RoomInvite navigator={navigator} kernelId={kernelId} roomId={roomId} title={title} close={() => setInviting(false)} /> : null}
   </div>
 })
