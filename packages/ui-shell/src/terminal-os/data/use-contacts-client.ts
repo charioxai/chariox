@@ -3,7 +3,7 @@
 // Shared data-layer hook for the person's contacts (rows 1014, 1145, 1482): opens a view link on the selected kernel, watches the
 // `person_contacts` kernel resource (zero polling), keeps the contacts strictly in memory inside `contactsListResource` so Contacts,
 // Phone and Messages share one list, and runs every change, import and export outside views.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   contactsNeedUpdate,
   createKernelContactsClient,
@@ -32,21 +32,25 @@ function listUnavailableText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+export function pickConnectedContactsKernelId(
+  initial: KernelId | null,
+  kernels: readonly OutlineKernel[],
+): KernelId | null {
+  const preferred = initial ? kernels.find(k => k.id === initial) : undefined
+  const target = preferred ?? kernels.find(k => k.connectivity.state === "connected") ?? kernels[0] ?? null
+  return target && target.connectivity.state === "connected" ? target.id : null
+}
+
 export function useContactsClient(
   navigator: Pick<Navigator, "openViewLink"> | undefined,
   initial: KernelId | null,
   kernels: readonly OutlineKernel[],
   injected?: KernelContactsClient,
 ): KernelContactsClient | null {
-  const target = useMemo(() => {
-    const preferred = initial ? kernels.find(k => k.id === initial) : undefined
-    return preferred ?? kernels.find(k => k.connectivity.state === "connected") ?? kernels[0] ?? null
-  }, [initial, kernels])
-
-  const connectedId = target && target.connectivity.state === "connected" ? target.id : null
+  const connectedId = useMemo(() => pickConnectedContactsKernelId(initial, kernels), [initial, kernels])
   const [managed, setManaged] = useState<KernelContactsClient | null>(null)
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (injected || !navigator?.openViewLink || !connectedId) {
       setManaged(null)
       return
@@ -93,30 +97,54 @@ export function useContactsData(
   kernels: readonly OutlineKernel[],
   injected?: KernelContactsClient,
 ): ContactsDataState {
+  const connectedId = useMemo(() => pickConnectedContactsKernelId(initial, kernels), [initial, kernels])
   const connected = useContactsClient(navigator, initial, kernels, injected)
   const store = useOptionalDataStore()
-  const kernelId = connected?.kernelId ?? initial
+  const kernelId = connected?.kernelId ?? connectedId ?? initial
   const outdated = kernels.some(kernel => kernel.id === kernelId && contactsNeedUpdate(kernel))
   const client = outdated ? null : connected
+  const watchKernelId = outdated ? null : (client?.kernelId ?? connectedId)
   const remembered = useOptionalResource(contactsListResource, kernelId, undefined)
+  const rememberedFeed = useOptionalResource(contactsFeedResource, kernelId, undefined)
+  const hasRemembered = remembered.state === "data"
+  const rememberedFeedData = rememberedFeed.state === "data" ? rememberedFeed.data : null
+  const rememberedFeedRef = useRef(rememberedFeedData)
+  rememberedFeedRef.current = rememberedFeedData
 
-  const [localContacts, setLocalContacts] = useState<readonly Contact[]>([])
-  const [reads, setReads] = useState(0)
-  const [loading, setLoading] = useState(false)
-  const [failure, setFailure] = useState<string | null>(null)
-  const [book, setBook] = useState<ContactBookState | null>(null)
-  const contacts = remembered.state === "data" ? remembered.data : localContacts
+  const [localContacts, setLocalContacts] = useState<{ readonly kernelId: KernelId | null; readonly contacts: readonly Contact[] } | null>(null)
+  const [readsState, setReadsState] = useState<{ readonly kernelId: KernelId | null; readonly count: number }>({ kernelId: null, count: 0 })
+  const [fetching, setFetching] = useState(false)
+  const [failureState, setFailureState] = useState<{ readonly kernelId: KernelId | null; readonly message: string } | null>(null)
+  const [localBook, setLocalBook] = useState<{ readonly kernelId: KernelId; readonly book: ContactBookState } | null>(null)
+  const contacts = hasRemembered
+    ? remembered.data
+    : (localContacts?.kernelId === kernelId ? localContacts.contacts : [])
   const contactsRef = useRef<readonly Contact[]>(contacts)
   contactsRef.current = contacts
+  const reads = readsState.kernelId === kernelId ? readsState.count : 0
+  const failure = failureState?.kernelId === kernelId ? failureState.message : null
+  const book = (localBook && localBook.kernelId === kernelId ? localBook.book : null) ?? rememberedFeedData?.book ?? null
 
   const photos = useMemo(() => client && contactPhotos(sha256 => client.photo(sha256)), [client])
   useEffect(() => () => photos?.release(), [photos])
 
   const publish = useCallback((next: readonly Contact[]) => {
     contactsRef.current = next
-    setLocalContacts(next)
+    setLocalContacts({ kernelId: kernelId ?? null, contacts: next })
     if (store && kernelId) store.put(contactsListResource, kernelId, undefined, next)
   }, [store, kernelId])
+
+  const publishBook = useCallback((targetKernelId: KernelId, next: ContactBookState) => {
+    setLocalBook({ kernelId: targetKernelId, book: next })
+    if (store) {
+      const prev = rememberedFeedRef.current
+      store.put(contactsFeedResource, targetKernelId, undefined, {
+        sequence: prev?.sequence ?? 0,
+        photos: prev?.photos ?? 0,
+        book: next,
+      })
+    }
+  }, [store])
 
   const startRead = useReadsAfterUnlock(client)
 
@@ -131,7 +159,7 @@ export function useContactsData(
     // The unlock asks again only once this read is over, or it would count as a part of it.
     const keptForUnlock = startRead("contacts", () => { void done.then(refresh) })
     const read = async () => {
-      setLoading(true)
+      setFetching(true)
       try {
         do {
           if (reading.current?.client === client) reading.current.again = false
@@ -145,18 +173,18 @@ export function useContactsData(
           }
           if (reading.current?.client !== client) return
           publish([...collected.values()])
-          setReads(count => count + 1)
-          setFailure(null)
+          setReadsState(prev => ({ kernelId: client.kernelId, count: prev.kernelId === client.kernelId ? prev.count + 1 : 1 }))
+          setFailureState(prev => prev?.kernelId === client.kernelId ? null : prev)
         } while (reading.current?.client === client && reading.current.again)
       } catch (err) {
         if (reading.current?.client !== client || keptForUnlock(err)) return
         // Keep last-known in-memory contacts on transient failures (UI rule 6).
-        if (contactsRef.current.length === 0) setFailure(listUnavailableText(err))
+        if (contactsRef.current.length === 0) setFailureState({ kernelId: client.kernelId, message: listUnavailableText(err) })
         else reportBackgroundReadError("contacts.list", err)
       } finally {
         if (reading.current?.client === client) {
           reading.current = null
-          setLoading(false)
+          setFetching(false)
         }
       }
     }
@@ -171,24 +199,28 @@ export function useContactsData(
     void refresh()
     return () => {
       reading.current = null
-      setLoading(false)
+      setFetching(false)
     }
   }, [refresh])
 
+  const refreshRef = useRef(refresh)
+  refreshRef.current = refresh
+  const photosRef = useRef(photos)
+  photosRef.current = photos
+
   // Every change, whoever made it (an agent, another machine, the phone's own apps), moves the kernel's `person_contacts` resource.
   useEffect(() => {
-    setBook(null)
-    if (!client || typeof navigator?.watchKernelResource !== "function") return
+    if (!watchKernelId || typeof navigator?.watchKernelResource !== "function") return
     let seen: number | null = null, photosSeen: number | null = null
-    return navigator.watchKernelResource(client.kernelId, contactsFeedResource, undefined, {}, next => {
-      if (store) store.put(contactsFeedResource, client.kernelId, undefined, next)
-      setBook(next.book)
-      if (seen !== null && next.sequence !== seen) void refresh()
+    return navigator.watchKernelResource(watchKernelId, contactsFeedResource, undefined, {}, next => {
+      if (store) store.put(contactsFeedResource, watchKernelId, undefined, next)
+      setLocalBook({ kernelId: watchKernelId, book: next.book })
+      if (seen !== null && next.sequence !== seen) void refreshRef.current()
       seen = next.sequence
-      if (next.photos !== photosSeen) photos?.readAgain()
+      if (next.photos !== photosSeen) photosRef.current?.readAgain()
       photosSeen = next.photos
     })
-  }, [client, navigator, store, refresh, photos])
+  }, [watchKernelId, navigator, store])
 
   const actions = useMemo(() => {
     const machine = (purpose: string): KernelContactsClient => {
@@ -200,7 +232,7 @@ export function useContactsData(
         .filter(item => item.id !== contact.id)
         .map(item => contact.is_me && item.is_me ? { ...item, is_me: false } : item)
       publish([...others, contact])
-      setFailure(null)
+      setFailureState(null)
       return contact
     }
     return {
@@ -227,16 +259,24 @@ export function useContactsData(
       },
       exportVcard: async (ids?: readonly string[]) => machine("export contacts").exportVcard(ids),
       takeBookOver: async () => {
-        setBook(await machine("take in its address book").takeBookOver())
+        const active = machine("take in its address book")
+        publishBook(active.kernelId, await active.takeBookOver())
         await refresh()
       },
-      putBookBack: async () => setBook(await machine("put its address book back").putBookBack()),
+      putBookBack: async () => {
+        const active = machine("put its address book back")
+        publishBook(active.kernelId, await active.putBookBack())
+      },
       answerBookGone: async (deleted: boolean) => {
-        setBook(await machine("save your answer").answerBookGone(deleted))
+        const active = machine("save your answer")
+        publishBook(active.kernelId, await active.answerBookGone(deleted))
         await refresh()
       },
     }
-  }, [client, publish, refresh])
+  }, [client, publish, publishBook, refresh])
+
+  const awaitingFirstRead = !outdated && !hasRemembered && reads === 0 && !failure && Boolean(client || (connectedId && navigator?.openViewLink))
+  const loading = !hasRemembered && (fetching || awaitingFirstRead)
 
   return {
     client,

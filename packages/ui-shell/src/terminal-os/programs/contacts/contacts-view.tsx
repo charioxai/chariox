@@ -599,7 +599,7 @@ const ContactsScreens = memo(function ContactsScreens({
 
       <div className="contacts-list-wrap">
         <div ref={scrollRef} className="contacts-scroll" data-contacts-scroll>
-          {!isSearching ? (
+          {!isSearching && !(data.loading && data.contacts.length === 0) ? (
             <button
               type="button"
               className="contacts-mycard-btn"
