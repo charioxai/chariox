@@ -8690,15 +8690,37 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
     ]),
     frameSlots: new Map(), movedAt: 0, inputAt: 0,
   };
-  const fp1 = await flightMirror.materialize({ ref: 'obs', sessionId: 'S', frame: { id: 'F', loaderId: 'D' } }, flightStream, null, 5, false);
+  const flightWorld = { ref: 'obs', sessionId: 'S', frame: { id: 'F', loaderId: 'D' } };
+  const fp1 = await flightMirror.materialize(flightWorld, flightStream, null, 5, false);
   assert.deepEqual(fp1, [], 'in-flight viewport font waits without launching duplicate cached() fetch');
   assert.equal(cachedCalls, 0, 'in-flight resource must never call Network.loadNetworkResource');
   assert.equal(flightStream.viewportFontsPending, true, 'waiting viewport font must keep viewportFontsPending true');
   assert.equal(flightMirror.canExpandViewportFonts({ ...flightStream, acked: 2 }), false, 'must not expand while viewport font is still waiting');
+  // Retry on the same loadedCount while r1 is still in flight must NOT bypass r1 to ship off-screen r2 or clear viewportFontsPending.
+  const fp1Retry = await flightMirror.materialize(flightWorld, flightStream, null, 5, false);
+  assert.deepEqual(fp1Retry, [], 'subsequent materialize with unchanged loadedCount must not ship off-screen r2 ahead of in-flight viewport font r1');
+  assert.equal(flightStream.viewportFontsPending, true, 'viewportFontsPending stays true across retry while r1 is in flight');
+  // Even if r2 is already sent (no other font due), an in-flight r1 still keeps activeFontKeys consulted and viewportFontsPending true.
+  flightStream.resources.get('r2').sent = true;
+  const fp1Only = await flightMirror.materialize(flightWorld, flightStream, null, 5, false);
+  assert.deepEqual(fp1Only, [], 'sole remaining in-flight viewport font stays pending');
+  assert.equal(flightStream.viewportFontsPending, true, 'sole in-flight viewport font must not clear viewportFontsPending');
+  flightStream.resources.get('r2').sent = false;
   loading = false; loadedInBodies = true;
-  const fp2 = await flightMirror.materialize({ ref: 'obs', sessionId: 'S', frame: { id: 'F', loaderId: 'D' } }, flightStream, null, 5, false);
+  const fp2 = await flightMirror.materialize(flightWorld, flightStream, null, 5, false);
   assert.deepEqual(fp2.map(r => r.key), ['r1'], 'once responseBodies.hasLoaded becomes true, waiting font delivers immediately even with unchanged loadedCount');
   assert.equal(flightStream.viewportFontsPending, false);
+  // An unfetched @font-face fallback URL (waiting, not in flight) must NOT stall expansion after primary woff2 ships.
+  flightStream.resources.set('r1fb', { key: 'r1fb', kind: 'font', url: 'https://example.test/r1-fallback.woff', state: 'waiting', triedAt: 5, sent: false, tries: 0 });
+  flightMirror.evaluate = async (_, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r1fb', 'r2'], viewport: ['r1', 'r1fb'] };
+    if (expr.includes('.loadedCount()')) return 5;
+    if (expr.includes('.loaded()')) return [];
+    return null;
+  };
+  flightStream.viewportFontsPending = true;
+  await flightMirror.materialize(flightWorld, flightStream, null, 5, false);
+  assert.equal(flightStream.viewportFontsPending, false, 'unfetched fallback src URL (not in flight) must not stall viewport font expansion');
   flightMirror.fontSubsets.close();
 
   // Reviewer P2: expandViewportFonts in the long-poll loop honors holdContinuation (drain(true)) and breaks

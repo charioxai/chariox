@@ -1897,7 +1897,14 @@ export class Mirror2 {
       const unhashed = entry.url.includes('#') ? entry.url.slice(0, entry.url.indexOf('#')) : entry.url;
       return bodies.hasLoaded(world, entry.url) || (unhashed !== entry.url && bodies.hasLoaded(world, unhashed));
     };
+    const isLoadingInBodies = entry => {
+      const world = worlds.get(entry.slot ?? 0);
+      if (!world || !bodies?.isLoading || !entry.url) return false;
+      const unhashed = entry.url.includes('#') ? entry.url.slice(0, entry.url.indexOf('#')) : entry.url;
+      return bodies.isLoading(world, entry.url) || (unhashed !== entry.url && bodies.isLoading(world, unhashed));
+    };
     const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && (entry.triedAt !== counts || isLoadedInBodies(entry));
+    const isPendingFont = entry => isDue(entry) || (entry.state === 'waiting' && isLoadingInBodies(entry));
     if (!kind || kind === 'font') {
       for (const [slot, world] of worlds) {
         const fontKeys = new Set();
@@ -1905,7 +1912,7 @@ export class Mirror2 {
         for (const entry of stream.resources.values()) {
           if ((entry.slot ?? 0) !== slot || entry.kind !== 'font') continue;
           fontKeys.add(entry.key);
-          if (isDue(entry)) hasDueFont = true;
+          if (isPendingFont(entry)) hasDueFont = true;
         }
         if (!hasDueFont) continue;
         const reply = await this.evaluate(world, `${world.ref}.activeFontKeys()`).catch(() => null);
@@ -1955,17 +1962,18 @@ export class Mirror2 {
     const hasPendingViewportFonts = () => hasViewportFonts && [...worlds.keys()].some(slot => {
       const active = activeFontsBySlot.get(slot), viewport = viewportFontsBySlot.get(slot);
       return [...stream.resources.values()].some(entry =>
-        (entry.slot ?? 0) === slot && entry.kind === 'font' && !entry.jumbo && !entry.sent && entry.state !== 'failed' &&
+        (entry.slot ?? 0) === slot && entry.kind === 'font' && !entry.jumbo && isPendingFont(entry) &&
         Boolean(viewport ? viewport.has(entry.key) : (!active || active.has(entry.key)))
       );
     });
+    const pendingViewport = hasPendingViewportFonts();
     const hasDueViewportFonts = hasViewportFonts && [...worlds.keys()].some(slot => dueFor(slot, 'viewport-font').length > 0);
-    if ((!hasViewportFonts || !hasPendingViewportFonts()) && stream.viewportFirst && !stream.viewportFontsExpanded && (stream.resetAt ?? 0) > 0) {
+    if ((!hasViewportFonts || !pendingViewport) && stream.viewportFirst && !stream.viewportFontsExpanded && (stream.resetAt ?? 0) > 0) {
       stream.viewportFontsPending = false;
       stream.viewportFontSeq = Math.max(stream.viewportFontSeq ?? 0, stream.resetAt);
     }
     if (viewportOnlyFonts && !hasDueViewportFonts) return out;
-    const activePasses = hasDueViewportFonts && stream.viewportFirst
+    const activePasses = (hasDueViewportFonts || pendingViewport) && stream.viewportFirst
       ? ['viewport-font']
       : shownOnly
         ? (kind === 'font' ? passes.slice(0, hasViewportFonts ? 2 : 1) : passes.slice(0, hasViewportFonts ? 3 : 2))
