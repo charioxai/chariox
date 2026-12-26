@@ -224,3 +224,182 @@ test("Row 1248: browser live audio prefers AudioWorklet capture when available a
     ;(globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = prevWorkletNode
   }
 })
+
+test("Talk downlink plays 3x/4x/10x burst audio and 30 s answers strictly back-to-back without foldback, restarts only on empty queue, and halts every queued node on stop()", () => {
+  const prevAudioContext = (globalThis as { AudioContext?: unknown }).AudioContext
+
+  interface ScheduledNode {
+    readonly start: number
+    readonly end: number
+    stopped: boolean
+    disconnected: boolean
+    onended: (() => void) | null
+  }
+  const contexts: FakePlayContext[] = []
+
+  class FakePlayContext {
+    sampleRate = 48_000
+    state = "running"
+    currentTime = 0
+    closed = false
+    destination = { kind: "destination" }
+    readonly nodes: ScheduledNode[] = []
+    constructor() { contexts.push(this) }
+    resume() { return Promise.resolve() }
+    close() { this.closed = true; this.state = "closed"; return Promise.resolve() }
+    createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+    createBuffer(_ch: number, len: number, sr: number) {
+      return { duration: len / sr, copyToChannel() {} }
+    }
+    createBufferSource() {
+      const ctx = this
+      const rec: ScheduledNode = { start: -1, end: -1, stopped: false, disconnected: false, onended: null }
+      const node = {
+        buffer: null as { duration: number } | null,
+        get onended() { return rec.onended },
+        set onended(fn: (() => void) | null) { rec.onended = fn },
+        connect() {},
+        disconnect() { rec.disconnected = true },
+        start(when = 0) {
+          ;(rec as { start: number }).start = when
+          ;(rec as { end: number }).end = when + (node.buffer?.duration ?? 0)
+          ctx.nodes.push(rec)
+        },
+        stop() { rec.stopped = true },
+      }
+      return node
+    }
+  }
+
+  ;(globalThis as { AudioContext?: unknown }).AudioContext = FakePlayContext
+  try {
+    const driver = createBrowserLiveAudioDriver()
+
+    // 1. 1x, 2x, 3x, 4x, 8x, and 10x bursts (2.5 s each), phone2's 260-char (~15 s) answer at 4x,
+    //    and a 30 s long answer at 10x: strictly sequential, zero overlap, full length preserved.
+    for (const [speed, totalSec] of [[1, 2.5], [2, 2.5], [3, 2.5], [4, 2.5], [8, 2.5], [10, 2.5], [4, 15], [10, 30]] as const) {
+      const downlink = driver.startDownlink(24_000)
+      const ctx = contexts.at(-1)!
+      const chunkSamples = 2_400 // 100 ms @ 24 kHz
+      const chunks = Math.round(totalSec / 0.1)
+      for (let i = 0; i < chunks; i++) {
+        ctx.currentTime = (i * 0.1) / speed
+        // Retire already-finished nodes as real WebAudio fires onended.
+        for (const n of ctx.nodes) {
+          if (!n.disconnected && n.end <= ctx.currentTime) n.onended?.()
+        }
+        downlink.playFrame(new Float32Array(chunkSamples).fill(0.4), 24_000)
+      }
+      assert.equal(ctx.nodes.length, chunks, `speed=${speed}x total=${totalSec}s scheduled all chunks`)
+      for (let i = 1; i < ctx.nodes.length; i++) {
+        assert.ok(
+          ctx.nodes[i]!.start >= ctx.nodes[i - 1]!.end - 1e-6,
+          `speed=${speed}x total=${totalSec}s chunk ${i} overlapped previous: start=${ctx.nodes[i]!.start} prevEnd=${ctx.nodes[i - 1]!.end}`,
+        )
+      }
+      const span = ctx.nodes.at(-1)!.end - ctx.nodes[0]!.start
+      assert.ok(Math.abs(span - totalSec) < 1e-3, `speed=${speed}x total=${totalSec}s full span=${span}`)
+      // Mid-queue stop() immediately halts every still-queued node and closes the context.
+      downlink.stop()
+      assert.equal(ctx.closed, true)
+      const stillQueued = ctx.nodes.filter(n => n.end > ctx.currentTime)
+      if (speed > 1) {
+        assert.ok(stillQueued.length > 0, "expected still-queued nodes at stop time")
+      }
+      assert.ok(stillQueued.every(n => n.stopped && n.disconnected), "stop() must halt and disconnect every queued source node")
+      // No late frame plays after stop().
+      const countAfterStop = ctx.nodes.length
+      downlink.playFrame(new Float32Array(chunkSamples).fill(0.4), 24_000)
+      assert.equal(ctx.nodes.length, countAfterStop)
+    }
+
+    // 1b. 0.5 s audio-clock stall mid-burst (e.g. sound-server hiccup) still schedules sequentially with zero foldback.
+    {
+      const downlink = driver.startDownlink(24_000)
+      const ctx = contexts.at(-1)!
+      for (let i = 0; i < 20; i++) {
+        const wall = i * 0.025
+        // Freeze ctx.currentTime for 0.5 s after 0.1 s
+        ctx.currentTime = wall < 0.1 ? wall : wall < 0.6 ? 0.1 : wall - 0.5
+        downlink.playFrame(new Float32Array(2_400).fill(0.4), 24_000)
+      }
+      for (let i = 1; i < ctx.nodes.length; i++) {
+        assert.ok(ctx.nodes[i]!.start >= ctx.nodes[i - 1]!.end - 1e-6, "0.5 s clock stall must never fold back")
+      }
+      assert.ok(Math.abs((ctx.nodes.at(-1)!.end - ctx.nodes[0]!.start) - 2.0) < 1e-3)
+      downlink.stop()
+    }
+
+    // 2. Second answer right after the first (while still queued -> back-to-back; after queue drains -> restarts clock anew).
+    const downlink = driver.startDownlink(24_000)
+    const ctx = contexts.at(-1)!
+    for (let i = 0; i < 6; i++) {
+      ctx.currentTime = i * 0.025
+      downlink.playFrame(new Float32Array(2_400).fill(0.3), 24_000)
+    }
+    const firstEnd = ctx.nodes.at(-1)!.end
+    // Second answer starts while first still has audio queued -> appends seamlessly right at firstEnd.
+    ctx.currentTime = 0.2
+    downlink.playFrame(new Float32Array(2_400).fill(0.3), 24_000)
+    assert.ok(Math.abs(ctx.nodes.at(-1)!.start - firstEnd) < 1e-6, "back-to-back answer appends to queued tail")
+    // After queue fully drains, empty queue starts the clock anew at currentTime + 0.04 s.
+    ctx.currentTime = ctx.nodes.at(-1)!.end + 1.5
+    downlink.playFrame(new Float32Array(2_400).fill(0.3), 24_000)
+    assert.ok(Math.abs(ctx.nodes.at(-1)!.start - (ctx.currentTime + 0.04)) < 1e-6, "empty queue restarts clock with 40 ms jitter lead")
+    downlink.stop()
+  } finally {
+    ;(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioContext
+  }
+})
+
+test("Remote call downlink bounds latency with maxQueueSecs by skipping excess frames without overlapping voices", () => {
+  const prevAudioContext = (globalThis as { AudioContext?: unknown }).AudioContext
+  const starts: { start: number; end: number }[] = []
+  let fakeNow = 0
+
+  class FakeCallContext {
+    sampleRate = 48_000
+    state = "running"
+    get currentTime() { return fakeNow }
+    destination = { kind: "destination" }
+    resume() { return Promise.resolve() }
+    close() { this.state = "closed"; return Promise.resolve() }
+    createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+    createBuffer(_ch: number, len: number, sr: number) { return { duration: len / sr, copyToChannel() {} } }
+    createBufferSource() {
+      const node = {
+        buffer: null as { duration: number } | null,
+        onended: null as (() => void) | null,
+        connect() {},
+        disconnect() {},
+        stop() {},
+        start(when = 0) { starts.push({ start: when, end: when + (node.buffer?.duration ?? 0) }) },
+      }
+      return node
+    }
+  }
+
+  ;(globalThis as { AudioContext?: unknown }).AudioContext = FakeCallContext
+  try {
+    const driver = createBrowserLiveAudioDriver()
+    const downlink = driver.startDownlink(16_000, { maxQueueSecs: 0.25 })
+    // Network stall dumps 20 x 40 ms (800 ms) of cellular frames at t=0.
+    for (let i = 0; i < 20; i++) {
+      downlink.playFrame(new Float32Array(640).fill(0.25), 16_000)
+    }
+    assert.ok(starts.length < 20, "excess stale call frames must be skipped so delay stays bounded")
+    assert.ok(starts.at(-1)!.end - fakeNow <= 0.35, `queued call lag must stay bounded (got ${starts.at(-1)!.end - fakeNow}s)`)
+    for (let i = 1; i < starts.length; i++) {
+      assert.ok(starts[i]!.start >= starts[i - 1]!.end - 1e-6, "bounded call downlink must never overlap frames")
+    }
+    // Once playout catches up, live frames resume smoothly.
+    fakeNow = starts.at(-1)!.end + 0.05
+    const beforeResume = starts.length
+    downlink.playFrame(new Float32Array(640).fill(0.25), 16_000)
+    assert.equal(starts.length, beforeResume + 1)
+    assert.ok(Math.abs(starts.at(-1)!.start - (fakeNow + 0.04)) < 1e-6)
+    downlink.stop()
+  } finally {
+    ;(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioContext
+  }
+})

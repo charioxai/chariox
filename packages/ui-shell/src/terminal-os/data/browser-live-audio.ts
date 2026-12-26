@@ -51,9 +51,18 @@ export function recordLiveVoiceStopPlayback(): void {
   }
 }
 
+export interface LiveDownlinkOptions {
+  /**
+   * Optional cap on queued playout backlog in seconds (used by live 1x remote calls).
+   * When omitted (e.g. burst-delivered Talk speech), every frame plays strictly back-to-back.
+   * When set, excess incoming frames beyond the cap are skipped so latency stays bounded without overlapping voices.
+   */
+  readonly maxQueueSecs?: number
+}
+
 /** Injectable browser audio adapter so Node unit tests exercise the exact framing and teardown lifecycle. */
 export interface LiveAudioDriver {
-  startDownlink(sampleRateHz: number): {
+  startDownlink(sampleRateHz: number, options?: LiveDownlinkOptions): {
     playFrame(samples: Float32Array, sampleRateHz: number): void
     /** Clears queued playback immediately without closing the hardware AudioContext so AEC stays delay-locked. */
     flush?(): void
@@ -63,7 +72,6 @@ export interface LiveAudioDriver {
 }
 
 const JITTER_LEAD_SECS = 0.04
-const MAX_PLAYOUT_DRIFT_SECS = 0.25
 /** Far-end frame RMS above this threshold marks downlink playback active so uplink never boosts remaining echo. */
 const DOWNLINK_ACTIVE_RMS_DB = -48
 /** Covers hardware output buffer + room reverberation tail after audible downlink playback ends. */
@@ -109,7 +117,7 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
   }
 
   return {
-    startDownlink(_defaultSampleRateHz) {
+    startDownlink(_defaultSampleRateHz, options) {
       const AudioCtx = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
         ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
       if (!AudioCtx) {
@@ -122,13 +130,15 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
       bus.gain.value = 1
       bus.connect(ctx.destination)
       const activeSources = new Set<AudioBufferSourceNode>()
+      const maxQueueSecs = options?.maxQueueSecs
       let nextStart = 0
       let closed = false
 
       const clearScheduledSources = () => {
         try { bus.gain.value = 0 } catch { /* ignore */ }
         for (const src of activeSources) {
-          try { src.stop() } catch { /* already ended */ }
+          src.onended = null
+          try { src.stop(0) } catch { /* already ended */ }
           try { src.disconnect() } catch { /* already disconnected */ }
         }
         activeSources.clear()
@@ -139,16 +149,24 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
         playFrame(samples, sampleRateHz) {
           if (closed || samples.length === 0) return
           if (ctx.state === "suspended") void ctx.resume().catch(() => {})
+          const now = ctx.currentTime
+          if (maxQueueSecs !== undefined && nextStart > now && nextStart - now > maxQueueSecs) {
+            return
+          }
           const buffer = ctx.createBuffer(1, samples.length, sampleRateHz)
           buffer.copyToChannel(samples as Float32Array<ArrayBuffer>, 0)
           const source = ctx.createBufferSource()
           source.buffer = buffer
           source.connect(bus)
-          activeSources.add(source)
-          source.onended = () => { activeSources.delete(source) }
-          const now = ctx.currentTime
-          if (nextStart < now || nextStart - now > MAX_PLAYOUT_DRIFT_SECS) {
+          // Only an empty queue starts the clock anew; burst frames always play strictly back-to-back.
+          if (nextStart <= now) {
             nextStart = now + JITTER_LEAD_SECS
+          }
+          activeSources.add(source)
+          source.onended = () => {
+            source.onended = null
+            activeSources.delete(source)
+            try { source.disconnect() } catch { /* already disconnected */ }
           }
           source.start(nextStart)
           nextStart += buffer.duration
@@ -168,6 +186,7 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
         stop() {
           if (closed) return
           closed = true
+          nextStart = 0
           clearScheduledSources()
           trimDownlinkTail()
           void ctx.close().catch(() => {})
