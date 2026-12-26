@@ -939,3 +939,182 @@ async fn a_kernel_that_stops_does_not_tell_its_relay_link_lost() {
     drop((follower, router, kernel));
     cleanup(f);
 }
+
+#[test]
+fn row_2078_follower_clears_presence_on_cloud_sign_out_without_false_link_loss_or_online_on_re_sign_in(
+) {
+    crate::test_support::isolated_env_test!();
+    let _env_guard = crate::env_lock::lock();
+    let home = crate::test_support::TestTempDir::new("row2078-follower-home");
+    std::env::set_var("CHARIOX_HOME", home.path());
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut f = Fixture::new();
+        let router = router(&mut f);
+        let kernel = router.runtime_state();
+        let profile = crate::config::PersistedCloudRelayProfile {
+            api_url: "http://127.0.0.1:1".into(),
+            relay_url: "wss://relay.example.test".into(),
+            account_id: "account-2078-f".into(),
+            user_id: "person-2078-f".into(),
+            realm_id: "realm-2078-f".into(),
+            machine_id: Some(kernel.owned.config_projection.snapshot().host_machine_id),
+            kernel_id: Some(kernel.owned.config_projection.snapshot().daemon_id),
+            kernel_credential: Some("synthetic-grant-2078-f".into()),
+            ..Default::default()
+        };
+        kernel
+            .configure_relay_with_cloud_profile(
+                Some("wss://relay.example.test".into()),
+                Some("synthetic-token-2078-f".into()),
+                Some(profile.clone()),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let grant = kernel.insert_access_grant_for_test(&f.session);
+        let dispatch_owner = |req: serde_json::Value| {
+            let router = router.clone();
+            let grant = grant.clone();
+            async move {
+                let request: LocalDaemonRequest = serde_json::from_value(req).unwrap();
+                let mut command = crate::runtime::command::KernelCommand::from_local_request(
+                    format!("outside-row2078-{:016x}", rand::random::<u64>()),
+                    None,
+                    None,
+                    &request,
+                );
+                command.caller.caller_id = grant;
+                command.caller.connection_class =
+                    Some(crate::local::KernelConnectionClass::ExternalAgent);
+                command.caller.user_id = Some("person-2078-f".into());
+                router.dispatch(command, request).await
+            }
+        };
+        let LocalDaemonResponse::NotificationSources { sources } =
+            dispatch_owner(serde_json::json!({"ListNotificationSources":{}}))
+                .await
+                .unwrap()
+        else {
+            panic!("expected notification sources");
+        };
+        let source_id = sources
+            .into_iter()
+            .find(|s| s.kind == NotificationSourceKind::KernelPresence)
+            .expect("owner must have Kernel presence source")
+            .source_id;
+        dispatch_owner(serde_json::json!({"SubscribeEvents":{"targets":[],"sources":[source_id]}}))
+            .await
+            .unwrap();
+
+        let follower = kernel.follow_kernel_presence(router.relay_connection_changes().await);
+        let projection = kernel.owned.notification_inventory_projection.clone();
+
+        let before = writes(&kernel);
+        set_relay_link(&kernel, true).await;
+        until(|| writes(&kernel) > before).await;
+        let before = writes(&kernel);
+        projection.relay_link_up();
+        projection.update(
+            Default::default(),
+            vec![listed_kernel("kernel-b", "studio")],
+        );
+        until(|| writes(&kernel) > before).await;
+        assert!(
+            kernel
+                .owned
+                .durable_state_store
+                .kernel_presence_ledger()
+                .unwrap()
+                .is_some_and(|raw| raw.contains("studio")),
+            "ledger must hold studio before sign-out"
+        );
+
+        // Sign out while the live follower runs, then disconnect the old Cloud relay socket.
+        kernel
+            .configure_relay_with_cloud_profile(None, None, None, true)
+            .await
+            .unwrap();
+        set_relay_link(&kernel, false).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            kernel
+                .owned
+                .durable_state_store
+                .kernel_presence_ledger()
+                .unwrap(),
+            None,
+            "sign-out must leave workflow_notification_kernel_presence empty with no false link-loss row"
+        );
+
+        // Same person signs in again and reconnects: studio joins silently (zero false 'online' or
+        // 'relay_link_restored' events), and a subsequent real offline transition still fires.
+        kernel
+            .configure_relay_with_cloud_profile(
+                Some("wss://relay.example.test".into()),
+                Some("synthetic-token-2078-f2".into()),
+                Some(profile),
+                true,
+            )
+            .await
+            .unwrap();
+        set_relay_link(&kernel, true).await;
+        projection.relay_link_up();
+        let before = writes(&kernel);
+        projection.update(
+            Default::default(),
+            vec![listed_kernel("kernel-b", "studio")],
+        );
+        until(|| writes(&kernel) > before).await;
+        projection.update(Default::default(), Vec::new());
+
+        let events = until_events(&router, &dispatch_owner, 1).await;
+        assert_eq!(told(&events), [("offline", "studio")]);
+        drop((follower, router, kernel));
+        cleanup(f);
+    });
+}
+
+async fn until_events<F, Fut>(
+    router: &crate::runtime::router::CommandRouter,
+    dispatch_owner: &F,
+    wanted: usize,
+) -> Vec<(String, serde_json::Value)>
+where
+    F: Fn(serde_json::Value) -> Fut,
+    Fut: std::future::Future<Output = Result<LocalDaemonResponse, DaemonError>>,
+{
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            router.runtime_state().owned.route_workflow_notifications();
+            let LocalDaemonResponse::EventsListed { events, .. } =
+                dispatch_owner(serde_json::json!({"ListEvents":{"since":0}}))
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected EventsListed");
+            };
+            if events.len() >= wanted {
+                return events
+                    .into_iter()
+                    .map(|event| match event.value {
+                        OutsideEventValue::Notification { output, .. } => {
+                            let message: serde_json::Value =
+                                serde_json::from_str(output.message()).unwrap();
+                            (message["event"].as_str().unwrap().to_owned(), message)
+                        }
+                        other => panic!("expected a notification, got {other:?}"),
+                    })
+                    .collect();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("expected events in time")
+}

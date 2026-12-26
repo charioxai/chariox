@@ -1432,3 +1432,296 @@ fn row_1575_logout_clears_cloud_directory_machines_and_relay_token_while_keeping
     // Row 1128 invariant preserved: local Room stays usable after sign-out.
     assert!(rooms_of_this_computer(&harness).contains(&room));
 }
+
+#[test]
+fn row_2078_sign_out_clears_workflow_notification_kernel_presence_and_re_sign_in_emits_no_false_online(
+) {
+    crate::test_support::isolated_env_test!();
+    let _guard = crate::env_lock::lock();
+    let temp = crate::test_support::TestTempDir::new("row2078-signout-presence");
+    std::env::set_var("CHARIOX_HOME", temp.path());
+    let mut config = DaemonConfig::for_tests();
+    config.daemon_id = "kernel-row2078".into();
+    config.host_machine_id = "machine-row2078".into();
+    config.user_config.state.path = Some(temp.path().join("a/state.db").to_string_lossy().into());
+
+    let profile = crate::config::PersistedCloudRelayProfile {
+        api_url: "http://127.0.0.1:1".into(),
+        relay_url: "wss://relay.example.test".into(),
+        account_id: "account-2078".into(),
+        user_id: "person-2078".into(),
+        realm_id: "realm-2078".into(),
+        machine_id: Some("machine-row2078".into()),
+        kernel_id: Some("kernel-row2078".into()),
+        kernel_credential: Some("synthetic-grant-2078".into()),
+        ..Default::default()
+    };
+    let list = |kernels: Vec<(&str, &str, &str)>, at_ms: u64| {
+        crate::runtime::kernel_presence::KernelPresenceSeen::List {
+            kernels: kernels
+                .into_iter()
+                .map(|(kernel_id, machine_id, name)| {
+                    crate::runtime::kernel_presence::ListedKernel {
+                        kernel_id: kernel_id.into(),
+                        machine_id: machine_id.into(),
+                        name: Some(name.into()),
+                        started_at_ms: None,
+                    }
+                })
+                .collect(),
+            at_ms,
+            over_own_link: true,
+        }
+    };
+
+    let harness = LocalRouterTestHarness::with_config(config.clone());
+    harness
+        .block_on(harness.runtime_state().configure_relay_with_cloud_profile(
+            Some("wss://relay.example.test".into()),
+            Some("synthetic-token-2078".into()),
+            Some(profile.clone()),
+            false,
+        ))
+        .unwrap();
+
+    let dispatch_as_grant =
+        |harness: &LocalRouterTestHarness, grant: &str, request: LocalDaemonRequest| {
+            let caller = crate::runtime::command::KernelCaller {
+                caller_id: grant.into(),
+                user_id: Some("person-2078".into()),
+                connection_class: Some(crate::local::KernelConnectionClass::ExternalAgent),
+                ..Default::default()
+            };
+            harness.dispatch_with_caller(request, caller)
+        };
+
+    // Subscribe the signed-in owner to the Kernel presence source before recording presence.
+    let room = new_room(&harness, "row2078-room");
+    let grant = harness.runtime_state().insert_access_grant_for_test(&room);
+    let list_sources: LocalDaemonRequest =
+        serde_json::from_value(serde_json::json!({"ListNotificationSources": {}})).unwrap();
+    let LocalDaemonResponse::NotificationSources { sources } =
+        dispatch_as_grant(&harness, &grant, list_sources).unwrap()
+    else {
+        panic!("expected NotificationSources response");
+    };
+    let source = sources
+        .into_iter()
+        .find(|s| s.kind == crate::local::NotificationSourceKind::KernelPresence)
+        .expect("signed-in owner must have Kernel presence source");
+    dispatch_as_grant(
+        &harness,
+        &grant,
+        LocalDaemonRequest::SubscribeEvents(crate::local::SubscribeEventsRequest {
+            targets: Vec::new(),
+            sources: vec![source.source_id.clone()],
+            like: None,
+        }),
+    )
+    .unwrap();
+
+    let now = crate::session::unix_epoch_ms();
+    // Record two of the account's other machines; drop work-mac offline so the ledger holds both
+    // an online machine and an offline machine.
+    harness
+        .runtime_state()
+        .owned
+        .record_kernel_presence(&list(
+            vec![
+                ("kernel-studio", "machine-studio", "Alice Studio"),
+                ("kernel-work", "machine-work", "Alice Work Mac"),
+            ],
+            now + 10,
+        ))
+        .unwrap();
+    harness
+        .runtime_state()
+        .owned
+        .record_kernel_presence(&list(
+            vec![("kernel-studio", "machine-studio", "Alice Studio")],
+            now + 20,
+        ))
+        .unwrap();
+    harness.runtime_state().owned.route_workflow_notifications();
+
+    let before_logout = harness
+        .runtime_state()
+        .durable_state_store()
+        .kernel_presence_ledger()
+        .unwrap()
+        .expect("kernel presence ledger must be populated before sign-out");
+    assert!(before_logout.contains("Alice Studio"));
+    assert!(before_logout.contains("Alice Work Mac"));
+
+    // Queue a stale live list in the projection feed right before sign-out; retirement must drop it.
+    let projection = harness
+        .runtime_state()
+        .owned
+        .notification_inventory_projection
+        .clone();
+    projection.kernel_presence_feed().report([list(
+        vec![("kernel-studio", "machine-studio", "Alice Studio")],
+        now + 25,
+    )]);
+
+    harness
+        .dispatch_from_this_computer(LocalDaemonRequest::LogoutCloudRelay(
+            LogoutCloudRelayRequest {
+                revoke_client: false,
+                revoke_machine: false,
+            },
+        ))
+        .unwrap();
+
+    // Row 2078: after sign-out, workflow_notification_kernel_presence no longer holds the account's
+    // other machines, and any queued pre-sign-out machine list was dropped from the feed.
+    assert_eq!(
+        harness
+            .runtime_state()
+            .durable_state_store()
+            .kernel_presence_ledger()
+            .unwrap(),
+        None,
+        "sign-out must clear workflow_notification_kernel_presence"
+    );
+    assert!(
+        projection.kernel_presence_feed().take().is_empty(),
+        "sign-out must drop queued pre-retirement machine lists from the presence feed"
+    );
+
+    // Same person signs in again: the first live list holding both machines (including the one
+    // previously offline before sign-out) must join silently with no false 'came online' notice.
+    harness
+        .block_on(harness.runtime_state().configure_relay_with_cloud_profile(
+            Some("wss://relay.example.test".into()),
+            Some("synthetic-token-2078-2".into()),
+            Some(profile),
+            false,
+        ))
+        .unwrap();
+    harness
+        .runtime_state()
+        .owned
+        .record_kernel_presence(&list(
+            vec![
+                ("kernel-studio", "machine-studio", "Alice Studio"),
+                ("kernel-work", "machine-work", "Alice Work Mac"),
+            ],
+            now + 40,
+        ))
+        .unwrap();
+    harness.runtime_state().owned.route_workflow_notifications();
+
+    let events = match dispatch_as_grant(
+        &harness,
+        &grant,
+        LocalDaemonRequest::WaitEvents(crate::local::WaitEventsRequest {
+            since: Some(0),
+            timeout_ms: 0,
+            limit: 64,
+        }),
+    )
+    .unwrap()
+    {
+        LocalDaemonResponse::EventsListed { events, .. } => events,
+        other => panic!("expected EventsListed response, got {other:?}"),
+    };
+    let summaries: Vec<&str> = events.iter().map(|e| e.summary.as_str()).collect();
+    assert_eq!(
+        summaries,
+        vec!["Alice Work Mac went offline"],
+        "re-signing in after sign-out must not emit false 'came online' notices: {summaries:?}"
+    );
+    let after_cursor = events.last().map_or(0, |e| e.cursor);
+
+    // Real transitions after re-sign-in still fire normally.
+    harness
+        .runtime_state()
+        .owned
+        .record_kernel_presence(&list(
+            vec![("kernel-work", "machine-work", "Alice Work Mac")],
+            now + 50,
+        ))
+        .unwrap();
+    harness.runtime_state().owned.route_workflow_notifications();
+    let next_events = match dispatch_as_grant(
+        &harness,
+        &grant,
+        LocalDaemonRequest::WaitEvents(crate::local::WaitEventsRequest {
+            since: Some(after_cursor),
+            timeout_ms: 0,
+            limit: 64,
+        }),
+    )
+    .unwrap()
+    {
+        LocalDaemonResponse::EventsListed { events, .. } => events,
+        other => panic!("expected EventsListed response, got {other:?}"),
+    };
+    assert_eq!(
+        next_events
+            .iter()
+            .map(|e| e.summary.as_str())
+            .collect::<Vec<_>>(),
+        vec!["Alice Studio went offline"]
+    );
+
+    // Crash-recovery on startup: if a leftover Cloud-owner ledger is present while signed out,
+    // starting DaemonApp prunes it; a local-owner ledger for a private relay is kept.
+    harness
+        .dispatch_from_this_computer(LocalDaemonRequest::LogoutCloudRelay(
+            LogoutCloudRelayRequest {
+                revoke_client: false,
+                revoke_machine: false,
+            },
+        ))
+        .unwrap();
+    let db_path = temp.path().join("a/state.db");
+    drop(harness);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let stale = r#"{"owner":"person-2078","kernels":{"kernel-studio":{"machine_id":"machine-studio","name":"Alice Studio","started_at_ms":null,"last_seen_ms":1,"online":true}},"link_lost_at_ms":null,"degraded_since_ms":null,"settling":false}"#;
+        conn.execute(
+            "INSERT INTO workflow_notification_kernel_presence VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET ledger_json=excluded.ledger_json",
+            [stale],
+        )
+        .unwrap();
+    }
+    let restarted = LocalRouterTestHarness::with_config(config.clone());
+    assert_eq!(
+        restarted
+            .runtime_state()
+            .durable_state_store()
+            .kernel_presence_ledger()
+            .unwrap(),
+        None,
+        "startup while signed out must clear a leftover Cloud-owner kernel presence ledger"
+    );
+    drop(restarted);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let local_ledger = format!(
+            r#"{{"owner":"{}","kernels":{{"kernel-priv":{{"machine_id":"machine-priv","name":"Private Lab","started_at_ms":null,"last_seen_ms":1,"online":true}}}},"link_lost_at_ms":null,"degraded_since_ms":null,"settling":false}}"#,
+            crate::session::DEFAULT_LOCAL_USER_ID
+        );
+        conn.execute(
+            "INSERT INTO workflow_notification_kernel_presence VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET ledger_json=excluded.ledger_json",
+            [local_ledger],
+        )
+        .unwrap();
+    }
+    let restarted_local = LocalRouterTestHarness::with_config(config);
+    assert!(
+        restarted_local
+            .runtime_state()
+            .durable_state_store()
+            .kernel_presence_ledger()
+            .unwrap()
+            .is_some_and(|raw| raw.contains("Private Lab")),
+        "startup while signed out must keep a local-owner private-relay kernel presence ledger"
+    );
+}

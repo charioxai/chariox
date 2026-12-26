@@ -95,6 +95,14 @@ impl KernelRuntimeOwnedState {
     /// occurrence; what is told is kept current all the same (one row, written only when it
     /// changes), so a follow that begins later starts from the present.
     pub fn record_kernel_presence(&self, seen: &KernelPresenceSeen) -> Result<(), DaemonError> {
+        self.record_kernel_presence_with_fence(seen, None)
+    }
+
+    fn record_kernel_presence_with_fence(
+        &self,
+        seen: &KernelPresenceSeen,
+        fence: Option<(u64, std::sync::Arc<std::sync::atomic::AtomicU64>)>,
+    ) -> Result<(), DaemonError> {
         let source_ids = self
             .kernel_presence_sources()?
             .into_iter()
@@ -107,6 +115,7 @@ impl KernelRuntimeOwnedState {
                 owner: self.config_projection.local_owner_user_id(),
                 seen: seen.clone(),
                 source_ids,
+                fence,
             })?;
         Ok(())
     }
@@ -193,40 +202,87 @@ impl KernelRuntimeState {
                 .owned
                 .notification_inventory_projection
                 .kernel_presence_feed();
+            let generation_counter = feed.generation_counter();
+            let mut feed_generation = feed.generation();
             // A process that just started is not degraded: a kernel that was told degraded and
             // then started again has recovered.
             let started_at_ms = crate::session::unix_epoch_ms();
-            let mut seen = vec![KernelPresenceSeen::Degraded {
-                degraded: false,
-                since_ms: started_at_ms,
-                at_ms: started_at_ms,
-            }];
+            let mut seen = vec![(
+                feed_generation,
+                KernelPresenceSeen::Degraded {
+                    degraded: false,
+                    since_ms: started_at_ms,
+                    at_ms: started_at_ms,
+                },
+            )];
             // The link as it was last compared. A link that was never up in this process lost
             // nothing: before its first connection a kernel that just started is not told to
             // have lost its link.
             let mut link = None;
+            let mut awaiting_disconnect_after_retire = false;
             loop {
                 let connected = *relay_connection.borrow_and_update();
+                let current_generation = feed.generation();
+                if current_generation != feed_generation {
+                    feed_generation = current_generation;
+                    // Row 2078: a Cloud directory was retired; drop any pre-retirement machine
+                    // presence and treat the intentional sign-out disconnect as a fresh link state.
+                    seen.retain(|(entry_gen, item)| {
+                        *entry_gen == current_generation
+                            || matches!(item, KernelPresenceSeen::Degraded { .. })
+                    });
+                    link = None;
+                    awaiting_disconnect_after_retire = connected
+                        && runtime
+                            .owned
+                            .config_projection
+                            .snapshot()
+                            .relay_url
+                            .is_none();
+                }
+                if awaiting_disconnect_after_retire
+                    && (!connected
+                        || runtime
+                            .owned
+                            .config_projection
+                            .snapshot()
+                            .relay_url
+                            .is_some())
+                {
+                    awaiting_disconnect_after_retire = false;
+                }
                 // A kernel that stops or reloads drops its link on the way out (the stop is
                 // marked before the connector is told to close): that is no loss to tell.
                 let stopping = !connected && crate::shutdown::in_progress();
-                if link != Some(connected) && (connected || link.is_some()) && !stopping {
+                if !awaiting_disconnect_after_retire
+                    && link != Some(connected)
+                    && (connected || link.is_some())
+                    && !stopping
+                {
                     link = Some(connected);
-                    seen.push(KernelPresenceSeen::RelayLink {
-                        connected,
-                        at_ms: crate::session::unix_epoch_ms(),
-                    });
+                    seen.push((
+                        current_generation,
+                        KernelPresenceSeen::RelayLink {
+                            connected,
+                            at_ms: crate::session::unix_epoch_ms(),
+                        },
+                    ));
                 }
-                seen.extend(feed.take());
+                seen.extend(feed.take_tagged());
                 // In order. What could not be recorded stays, ahead of what comes next, and is
                 // recorded at the next change: nothing that was seen is lost to a failed write.
                 let recorded = seen
                     .iter()
-                    .take_while(|next| match runtime.owned.record_kernel_presence(next) {
-                        Ok(()) => true,
-                        Err(error) => {
-                            tracing::warn!(%error, ?next, "kernel presence not recorded yet");
-                            false
+                    .take_while(|(entry_gen, next)| {
+                        match runtime.owned.record_kernel_presence_with_fence(
+                            next,
+                            Some((*entry_gen, generation_counter.clone())),
+                        ) {
+                            Ok(()) => true,
+                            Err(error) => {
+                                tracing::warn!(%error, ?next, "kernel presence not recorded yet");
+                                false
+                            }
                         }
                     })
                     .count();
