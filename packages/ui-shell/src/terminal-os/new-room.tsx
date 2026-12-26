@@ -11,7 +11,7 @@ import { useStillLoading } from "./loading-patience.js"
 import { reportUiError } from "./ui-error.js"
 import { KernelStatus, useKernelRoster } from "./kernel-status.js"
 import { createPortal } from "react-dom"
-import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { memo, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
 import { createWorktreeValue, defaultAgentName, defaultKernel, existingWorktreeValue, formatServiceTierLabel, kernelEntrySupportsServiceTier, providerCatalogBackendOptions, kernelConnectivity, connectivityLabel, listedKernelIds, shownKernelIds, readNewRoomPicks, type LaunchWorktrees, launchOf, resolveNewRoom, type Collaborator, type CollaborationLevel, type ClientStorage, type KernelId, type Navigator, type NewRoomOptions, type NewRoomPicks, type NewRoomSlice, type NewRoomRow, type NewRoomRowKey } from "@chariox/terminal-domain"
 
 import { ActionControl } from "./action-control.js"
@@ -179,6 +179,8 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
     ? setupActions?.busy === true
     : kernel === "" || connectivity?.state !== "connected" || (differentWorkspace && trees === null) || !form.create.ready
       || (workspaceNeedsCheck && (directoryStatus?.kernel !== kernel || directoryStatus.path !== workspacePath))
+  const unreadyId = useId()
+  const unreadyReason = !pendingMachine && launch.catalog !== null && !loading && kernel !== "" && connectivity?.state === "connected" && !form.create.ready ? form.create.reason : null
   const create = () => {
     if (waiting) return
     if (pendingMachine && setupActions?.beginMachineRoom) {
@@ -319,7 +321,8 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
         {setupActions?.refusal ? <p className="machine-setup-error" role="alert">{setupActions.refusal.message}</p> : pendingMachine && setupActions?.busy ? <p className="machine-setup-error" role="alert">Another new machine is already starting. Wait for it or cancel it first.</p> : null}
         {!pendingMachine && launch.catalog !== null && launch.refreshing ? <p className="new-room-status" data-new-room-status="refreshing">Refreshing…</p> : null}
         {!pendingMachine && launch.catalog === null && !loading && kernel !== "" && !needsProvider ? <p className="new-room-status" data-new-room-status="cold-retry"><span>Providers not ready yet.</span><button type="button" className="new-room-retry" data-new-room-retry onClick={retryCatalog}>Retry</button></p> : null}
-        <button type="submit" className="create-room-button" disabled={waiting}><Icon name="plus" /><span>Create Room</span></button>
+        {unreadyReason ? <p id={unreadyId} className="new-room-status" role="status" data-new-room-status="unready"><span>{unreadyReason}</span>{form.createAction === "accounts" ? <ActionControl action="settings.open"><button type="button" className="new-room-retry" data-new-room-accounts onClick={setupAccounts}>Accounts</button></ActionControl> : null}</p> : null}
+        <button type="submit" className="create-room-button" disabled={waiting} aria-describedby={unreadyReason ? unreadyId : undefined}><Icon name="plus" /><span>Create Room</span></button>
       </form>
     </Overlay>
     {leavingMachine && setupActions?.leaveUnfinished ? <KeepMachineQuestion note={setupActions.keepQuestion} name={leavingMachine} onDelete={() => setupActions.leaveUnfinished!("delete").then(left => { setLeavingMachine(null); const next = pendingCreate; setPendingCreate(null); if (left) { if (next) next(); else close() } })} onKeep={() => void setupActions.leaveUnfinished!("keep").then(left => { setLeavingMachine(null); const next = pendingCreate; setPendingCreate(null); if (left) { if (next) next(); else close() } })} onClose={() => { setLeavingMachine(null); setPendingCreate(null) }} /> : null}
