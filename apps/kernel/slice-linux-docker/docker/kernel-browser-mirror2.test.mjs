@@ -9332,3 +9332,114 @@ test('batched provisional replacements apply both full bodies even when the seco
   assert.equal(stream.resources.get('r1').provisional, false);
   assert.equal(stream.resources.get('r2').provisional, false);
 });
+
+test('initial reset waits once for pending @import sub-sheets and delivers imported CSS in the first packet', async () => {
+  const policy = { id: 'p1' };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const stream = {
+    id: 's', tab_id: 't', scope: 'viewer', issued: 0, resetAt: 1, acked: 0, document_id: 'D1', policy,
+    viewportFirst: true, header: {}, resources: new Map(), attrSequence: new Map(),
+    clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '',
+  };
+  const decode = p => p.encoding === 'deflate' ? JSON.parse(inflateRawSync(Buffer.from(p.packet_base64, 'base64'), { finishFlush: zlib.Z_SYNC_FLUSH }).toString('utf8')) : p;
+  let snapCalls = 0, waitCalls = 0, prefetchCalls = 0;
+  const host = {
+    generation: 1, pageSize: () => ({ width: 768, height: 842 }), scales: new Map([['t', 1]]),
+    protection: policy,
+    browser: {
+      connection: {
+        isOpen: () => true,
+        send: async (method, params) => {
+          if (method === 'Runtime.evaluate') {
+            const expr = params.expression;
+            if (expr.includes('.snapshot(')) {
+              snapCalls++;
+              const loaded = snapCalls > 1;
+              const snap = {
+                root: 'n1', copy: snapCalls,
+                nodes: [
+                  { id: 'n1', parent: null, kind: 'document' },
+                  { id: 'n2', parent: 'n1', kind: 'element', tag: 'html', attrs: {} },
+                  { id: 'n3', parent: 'n2', kind: 'element', tag: 'style', attrs: {}, css: loaded ? '.hidecss{display:none}' : '.outer{color:red}' },
+                ],
+                ops: [], resources: [], sheets: [],
+                title: 'Debian', snapshot_complete: false,
+                snapshot_viewport_complete: loaded,
+                ...(loaded ? {} : { pending_imports: true }),
+                font_failures: [], scroll: [0, 0], focused: null, focus_visible: false,
+                selection: null, fragment: null, revision: snapCalls, opaque: false,
+                closed_candidates: false, full_pending: 0, media_playing: false,
+              };
+              return { result: { value: JSON.stringify(snap) } };
+            }
+            if (expr.includes('.waitPendingImports(')) {
+              waitCalls++;
+              return { result: { value: true } };
+            }
+            if (expr.includes('.opaqueBoxes()')) return { result: { value: [] } };
+          }
+          return { result: { value: null } };
+        },
+      },
+      documentIdsByTarget: new Map([['T', 'D1']]),
+      sessionsByTarget: new Map([['T', 'S1']]),
+      appTabs: { flushDrafts: async () => false },
+    },
+    mirrorTarget: async () => tab,
+    timing: Object.assign(() => {}, { event() {} }),
+  };
+  const mirror = new Mirror2({ host, require: () => stream, streams: new Map([['s', stream]]) });
+  const world = { connection: host.browser.connection, sessionId: 'S1', frame: { loaderId: 'D1', url: tab.url }, ref: 'obs' };
+  mirror.world = async () => world;
+  mirror.syncScriptFonts = async () => {};
+  mirror.protectTargets = async () => {};
+  mirror.askWheelBackground = () => {};
+  mirror.prefetchSheets = w => { prefetchCalls++; w.sheetReads = new Map(); };
+  mirror.sheetOps = async () => [];
+  mirror.frames = {
+    attach: async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] }),
+    project: (_s, p) => p,
+    hasPendingSheets: () => false,
+  };
+
+  const packet = decode(await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: 0 }, 'viewer', undefined, Date.now() + 5000));
+  assert.equal(waitCalls, 1, 'must wait once for pending @import sub-sheets');
+  assert.equal(snapCalls, 2, 'must re-snapshot after @import sub-sheets settle');
+  assert.equal(prefetchCalls, 2, 'must refresh sheet prefetch after @import sub-sheets load');
+  assert.equal(packet.snapshot_viewport_complete, true, 'first packet delivered to viewer is viewport-complete');
+  assert.equal('pending_imports' in packet, false, 'internal pending_imports flag must not leak onto wire packet');
+  assert.ok(JSON.stringify(packet.nodes).includes('.hidecss{display:none}'), 'first packet must contain imported CSS');
+
+  // Subsequent resync on the same document_id must NOT wait a second time.
+  stream.resetAt = stream.issued + 1;
+  snapCalls = 0;
+  await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: packet.sequence }, 'viewer', undefined, Date.now() + 5000);
+  assert.equal(waitCalls, 1, 'must wait at most once per document_id');
+
+  // Timeout fallback (waitPendingImports returns false) still re-snapshots.
+  stream.waitedPendingImportsFor = null;
+  stream.resetAt = stream.issued + 1;
+  snapCalls = 0;
+  let timeoutWaitCalls = 0;
+  const origEval = host.browser.connection.send;
+  host.browser.connection.send = async (method, params) => {
+    if (method === 'Runtime.evaluate' && String(params?.expression ?? '').includes('.waitPendingImports(')) {
+      timeoutWaitCalls++;
+      return { result: { value: false } };
+    }
+    return origEval(method, params);
+  };
+  const timeoutPacket = decode(await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: packet.sequence }, 'viewer', undefined, Date.now() + 5000));
+  assert.equal(timeoutWaitCalls, 1, 'waitPendingImports ran on fresh document reset');
+  assert.equal(snapCalls, 2, 'timeout fallback must still re-snapshot instead of shipping a stale pre-wait snapshot');
+  assert.equal(timeoutPacket.snapshot_viewport_complete, true, 're-snapshot after timeout reports fresh viewport completion');
+
+  // Flush command bypasses waitPendingImports.
+  stream.waitedPendingImportsFor = null;
+  stream.resetAt = stream.issued + 1;
+  snapCalls = 0;
+  await mirror.packet(stream, { subscription_id: 's', generation: 1, after_sequence: timeoutPacket.sequence, flush: true }, 'viewer', undefined, Date.now() + 5000);
+  assert.equal(timeoutWaitCalls, 1, 'flush must bypass waitPendingImports');
+  assert.equal(snapCalls, 1, 'flush must not re-snapshot');
+});
+
