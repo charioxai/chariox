@@ -13,9 +13,26 @@ pub async fn app_lease_on_demand(
     installation: &str,
 ) -> Result<crate::runtime::app_worker::AppWorkerLease, DaemonError> {
     OnDemandApps { control, store }
-        .lease(owner, installation)
+        .lease(owner, installation, false)
         .await
 }
+
+/// On-demand activation initiated by a person opening or using the App's window.
+/// Unlike background/agent calls, pressing an App that previously failed clears its
+/// failure backoff/quarantine and attempts a fresh start, and surfaces the specific
+/// reason if starting fails again. Manual stops (`desired_running == false`) and
+/// revoked publishers remain refused.
+pub async fn app_lease_on_demand_for_person(
+    control: &AppControlService,
+    store: &DurableKernelStateStore,
+    owner: &str,
+    installation: &str,
+) -> Result<crate::runtime::app_worker::AppWorkerLease, DaemonError> {
+    OnDemandApps { control, store }
+        .lease(owner, installation, true)
+        .await
+}
+
 pub async fn evict_idle_app(
     control: &AppControlService,
     store: &DurableKernelStateStore,
@@ -23,17 +40,65 @@ pub async fn evict_idle_app(
     installation: &str,
 ) -> bool {
     OnDemandApps { control, store }
-        .evict_idle_app(owner, installation)
+        .evict_idle_app(owner, installation, false)
         .await
 }
 struct OnDemandApps<'a> {
     control: &'a AppControlService,
     store: &'a DurableKernelStateStore,
 }
-fn unavailable() -> DaemonError {
+fn unavailable_with_message(message: impl Into<String>) -> DaemonError {
     DaemonError::LocalTransport {
         operation: "app.tools",
-        message: "App operation is not currently available to this agent".into(),
+        message: message.into(),
+    }
+}
+fn unavailable() -> DaemonError {
+    unavailable_with_message("The App is not running")
+}
+fn memory_pressure_unavailable() -> DaemonError {
+    unavailable_with_message(
+        "Not enough free memory to start the App right now. Close another App or try again.",
+    )
+}
+fn user_stopped_unavailable() -> DaemonError {
+    unavailable_with_message("The App is stopped. Start it in Settings to use it.")
+}
+fn authority_unavailable() -> DaemonError {
+    unavailable_with_message(
+        "This App cannot run because its installation is inactive or its publisher is not trusted.",
+    )
+}
+fn format_app_start_failure(failure: Option<&str>, deferred: bool) -> String {
+    let detail = failure.map(str::trim).filter(|value| !value.is_empty());
+    match detail {
+        Some("app_worker_exited") => {
+            if deferred {
+                "The App stopped unexpectedly and is waiting a moment before restarting. Try again."
+                    .into()
+            } else {
+                "The App failed to start because its process exited unexpectedly.".into()
+            }
+        }
+        Some("app_worker_memory_limit") => "The App ran out of memory while starting.".into(),
+        Some("app_lifecycle_authority") => {
+            "This App cannot run because its publisher is not trusted.".into()
+        }
+        Some(reason) if reason.contains("memory") => {
+            format!("The App ran out of memory while starting ({reason}).")
+        }
+        Some(reason) if reason.contains("timeout") || reason.contains("deadline") => {
+            "The App took too long to start. Try again.".into()
+        }
+        Some(reason) if reason.contains("node") || reason.contains("runtime") => {
+            "The App runtime on this machine could not start this App.".into()
+        }
+        Some(reason) => format!("The App failed to start ({reason})."),
+        None if deferred => {
+            "The App stopped unexpectedly and is waiting a moment before restarting. Try again."
+                .into()
+        }
+        None => "The App failed to start. Try again.".into(),
     }
 }
 
@@ -43,19 +108,40 @@ const ON_DEMAND_START: Duration = Duration::from_secs(180);
 const EVICTION_RETRY: Duration = Duration::from_secs(1);
 
 impl OnDemandApps<'_> {
-    /// Dormant Apps and workers that should run after recovery start on demand.
-    /// Pending starts wait for publication; user stops and failures stay refused.
+    /// Dormant Apps, enabled workers, and failed workers whose backoff elapsed (or
+    /// any enabled failed worker when explicitly opened by the person) start on demand.
+    /// Pending starts wait for publication; user stops and revoked publishers stay refused.
     async fn lease(
         &self,
         owner: &str,
         installation: &str,
+        explicit_person: bool,
     ) -> Result<crate::runtime::app_worker::AppWorkerLease, DaemonError> {
+        use crate::durable_state::app_worker_lifecycle::{StartGate, WorkerPhase};
+        use crate::runtime::app_lifecycle::{LifecycleError, StartDisposition};
+
         let control = self.control;
         if let Some(lease) = control.active_app_lease(owner, installation) {
             return Ok(lease);
         }
         let deadline = tokio::time::Instant::now() + ON_DEMAND_START;
-        if !control.is_app_dormant(owner, installation) {
+        let mut restart_failed_explicitly = false;
+        if control.is_app_dormant(owner, installation) {
+            // Even when a dormant catalog is still cached (for example after a background wake
+            // tried to start the paused App and crashed into backoff), an explicit person open or
+            // press checks the durable status so it restarts immediately instead of waiting.
+            if explicit_person {
+                if let Some(current) = self.app_worker_status(owner, installation).await {
+                    if !current.desired_running {
+                        control.forget_app_dormant(owner, installation);
+                        return Err(user_stopped_unavailable());
+                    }
+                    if current.phase == WorkerPhase::Failed {
+                        restart_failed_explicitly = true;
+                    }
+                }
+            }
+        } else {
             if let Some(lease) = control
                 .wait_for_app_lease(owner, installation, deadline)
                 .await
@@ -63,11 +149,35 @@ impl OnDemandApps<'_> {
                 return Ok(lease);
             }
             let status = self.app_worker_status(owner, installation).await;
-            if !starts_on_demand(status.as_ref()) {
+            let now_ms = crate::session::unix_epoch_ms();
+            if let Some(ref current) = status {
+                if !current.desired_running {
+                    return Err(user_stopped_unavailable());
+                }
+                if current.phase == WorkerPhase::Failed {
+                    if explicit_person {
+                        restart_failed_explicitly = true;
+                    } else if !starts_on_demand(Some(current), now_ms) {
+                        return Err(unavailable_with_message(format_app_start_failure(
+                            current.failure.as_deref(),
+                            !current.is_quarantined(),
+                        )));
+                    }
+                }
+            } else if !explicit_person {
                 return Err(unavailable());
+            } else {
+                match self.app_start_gate(owner, installation).await {
+                    Some(StartGate::Allowed) => {}
+                    Some(StartGate::UserStopped) => return Err(user_stopped_unavailable()),
+                    Some(StartGate::Refused) | None => return Err(authority_unavailable()),
+                    Some(StartGate::RestartDeferred | StartGate::Quarantined) => {
+                        restart_failed_explicitly = true;
+                    }
+                }
             }
         }
-        let mut started = false;
+        let mut started_attempt: Option<String> = None;
         let mut next_eviction = tokio::time::Instant::now();
         let mut eviction_queued = false;
         loop {
@@ -75,43 +185,118 @@ impl OnDemandApps<'_> {
                 return Ok(lease);
             }
             if tokio::time::Instant::now() >= deadline {
-                return Err(unavailable());
+                return Err(unavailable_with_message(
+                    "The App took too long to start. Try again.",
+                ));
             }
-            if !started {
+            if started_attempt.is_none() {
                 let lifecycle = control.lifecycle().clone();
+                let store = self.store.clone();
                 let (start_owner, start_installation) = (owner.to_owned(), installation.to_owned());
                 let handle = tokio::runtime::Handle::current();
-                match tokio::task::spawn_blocking(move || {
-                    lifecycle.start_on_demand_blocking(&start_owner, &start_installation, handle)
+                let start_result = tokio::task::spawn_blocking(move || {
+                    if restart_failed_explicitly {
+                        match store
+                            .app_worker_start_gate(&start_owner, &start_installation)
+                            .map_err(|_| LifecycleError::Storage)?
+                        {
+                            StartGate::UserStopped => Err(LifecycleError::Stopped),
+                            StartGate::Refused => Err(LifecycleError::Authority),
+                            StartGate::Allowed
+                            | StartGate::RestartDeferred
+                            | StartGate::Quarantined => lifecycle.start_active_blocking(
+                                &start_owner,
+                                &start_installation,
+                                handle,
+                            ),
+                        }
+                    } else {
+                        lifecycle.start_on_demand_blocking(
+                            &start_owner,
+                            &start_installation,
+                            handle,
+                        )
+                    }
                 })
                 .await
-                .map_err(|_| unavailable())?
-                {
-                    Ok(_) => started = true,
+                .map_err(|_| unavailable())?;
+                match start_result {
+                    Ok(
+                        StartDisposition::Starting { attempt }
+                        | StartDisposition::Existing { attempt },
+                    ) => {
+                        started_attempt = Some(attempt);
+                    }
                     // Transient contention (a concurrent start, preparation or
                     // admission) clears by itself: retry without evicting.
-                    Err(crate::runtime::app_lifecycle::LifecycleError::Busy) => {}
-                    // Real memory pressure: pause one LRU background (or non-foreground visible)
-                    // App, wait for it to drain, then retry starting once memory frees up.
-                    Err(crate::runtime::app_lifecycle::LifecycleError::LiveLimit) => {
+                    Err(LifecycleError::Busy) => {}
+                    // Real memory pressure: pause one LRU background (or non-foreground visible,
+                    // or previous foreground visible when a new foreground App is opening) App,
+                    // wait for it to drain, then retry starting once memory frees up.
+                    Err(LifecycleError::LiveLimit) => {
                         if tokio::time::Instant::now() >= next_eviction {
                             next_eviction = tokio::time::Instant::now() + EVICTION_RETRY;
-                            let queued = self.evict_idle_app(owner, installation).await;
+                            let queued = self
+                                .evict_idle_app(owner, installation, explicit_person)
+                                .await;
                             let draining = control.lifecycle().has_pending_idle_stop();
                             if !queued && !eviction_queued && !draining {
-                                return Err(unavailable());
+                                return Err(memory_pressure_unavailable());
                             }
                             eviction_queued = queued || draining;
                         }
                     }
-                    Err(_) => {
+                    Err(LifecycleError::Stopped) => {
                         control.forget_app_dormant(owner, installation);
-                        return Err(unavailable());
+                        return Err(user_stopped_unavailable());
+                    }
+                    Err(LifecycleError::Authority) => {
+                        control.forget_app_dormant(owner, installation);
+                        return Err(authority_unavailable());
+                    }
+                    Err(LifecycleError::RestartDeferred) => {
+                        let status = self.app_worker_status(owner, installation).await;
+                        return Err(unavailable_with_message(format_app_start_failure(
+                            status.as_ref().and_then(|s| s.failure.as_deref()),
+                            true,
+                        )));
+                    }
+                    Err(LifecycleError::Quarantined) => {
+                        let status = self.app_worker_status(owner, installation).await;
+                        return Err(unavailable_with_message(format_app_start_failure(
+                            status.as_ref().and_then(|s| s.failure.as_deref()),
+                            false,
+                        )));
+                    }
+                    Err(other) => {
+                        control.forget_app_dormant(owner, installation);
+                        return Err(unavailable_with_message(format_app_start_failure(
+                            Some(&other.to_string()),
+                            false,
+                        )));
                     }
                 }
-            } else if self.app_start_failed(owner, installation).await {
-                control.forget_app_dormant(owner, installation);
-                return Err(unavailable());
+            } else if !control.lifecycle().has_pending_owner(owner, installation) {
+                if let Some(lease) = control.active_app_lease(owner, installation) {
+                    return Ok(lease);
+                }
+                if let Some(status) = self.app_worker_status(owner, installation).await {
+                    if !status.desired_running {
+                        control.forget_app_dormant(owner, installation);
+                        return Err(user_stopped_unavailable());
+                    }
+                    if status.phase == WorkerPhase::Failed
+                        && started_attempt
+                            .as_deref()
+                            .is_none_or(|attempt| status.attempt == attempt)
+                    {
+                        control.forget_app_dormant(owner, installation);
+                        return Err(unavailable_with_message(format_app_start_failure(
+                            status.failure.as_deref(),
+                            false,
+                        )));
+                    }
+                }
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -123,9 +308,16 @@ impl OnDemandApps<'_> {
     ///    if used more recently than a visible App);
     /// 2. Only when no hidden Apps remain, Apps visible somewhere, LRU first;
     /// 3. The App in front (most recently used visible App for its owner) and
-    ///    `target`: NEVER paused.
-    async fn evict_idle_app(&self, owner: &str, installation: &str) -> bool {
+    ///    `target` are NEVER paused during background pressure sweeps; when
+    ///    `target` itself is opening in front for its owner, `target` supersedes
+    ///    that owner's previous foreground App so opening a new App can free a slot.
+    async fn evict_idle_app(&self, owner: &str, installation: &str, explicit_person: bool) -> bool {
         let control = self.control.clone();
+        // Only an explicit person open or press may supersede that owner's prior foreground App;
+        // background polls (`view_changes`, `view_state`) and wakes never take the foreground
+        // just because the target's window happens to be open.
+        let target_takes_foreground =
+            explicit_person && !owner.is_empty() && !installation.is_empty();
         let mut leases = all_active_app_leases(&control);
         let candidates: Vec<_> = leases
             .iter()
@@ -162,6 +354,7 @@ impl OnDemandApps<'_> {
             eviction_victim(
                 &candidates,
                 (&target.0, &target.1),
+                target_takes_foreground,
                 |owner, installation| store.has_deliverable_app_events(owner, installation),
             )
             .map(|idx| (idx, !candidates[idx].has_visible_view))
@@ -178,6 +371,7 @@ impl OnDemandApps<'_> {
         let catalog = lease.catalog().clone();
         drop(lease);
         let control_for_stop = control.clone();
+        let target_owner = owner.to_owned();
         tokio::task::spawn_blocking(move || {
             let installation = catalog.installation_id().to_owned();
             lifecycle.request_idle_stop_blocking(&victim_owner, catalog, || {
@@ -191,6 +385,9 @@ impl OnDemandApps<'_> {
                 if was_hidden {
                     // Do not suspend a Tier-1 pick if the user just opened its window.
                     !control_for_stop.has_visible_app_view(&victim_owner, &installation)
+                } else if target_takes_foreground && victim_owner == target_owner {
+                    // Explicit person open/press of `target` supersedes this owner's prior foreground App.
+                    true
                 } else {
                     // Never suspend the App if it moved to the foreground while racing.
                     !is_foreground_visible(&control_for_stop, &victim_owner, &installation)
@@ -203,12 +400,17 @@ impl OnDemandApps<'_> {
         .unwrap_or(false)
     }
 
-    async fn app_start_failed(&self, owner: &str, installation: &str) -> bool {
-        self.app_worker_status(owner, installation)
+    async fn app_start_gate(
+        &self,
+        owner: &str,
+        installation: &str,
+    ) -> Option<crate::durable_state::app_worker_lifecycle::StartGate> {
+        let store = self.store.clone();
+        let (owner, installation) = (owner.to_owned(), installation.to_owned());
+        tokio::task::spawn_blocking(move || store.app_worker_start_gate(&owner, &installation))
             .await
-            .is_some_and(|status| {
-                status.phase == crate::durable_state::app_worker_lifecycle::WorkerPhase::Failed
-            })
+            .ok()
+            .and_then(Result::ok)
     }
     async fn app_worker_status(
         &self,
@@ -309,16 +511,23 @@ struct EvictionCandidate<'a> {
 ///    used more recently than a visible App);
 /// 2. Only when no hidden Apps remain, Apps visible somewhere, LRU first;
 /// 3. The App in front (highest `last_used_seq` among visible Apps for its
-///    owner) and `target` are NEVER chosen.
+///    owner) and `target` are NEVER chosen during background pressure sweeps;
+///    when `target_takes_foreground` is true, `target` is taking the foreground
+///    for `target.0`, so `target.0`'s previous foreground App may be paused to
+///    make room for it.
 fn eviction_victim(
     candidates: &[EvictionCandidate<'_>],
     target: (&str, &str),
+    target_takes_foreground: bool,
     busy: impl Fn(&str, &str) -> bool,
 ) -> Option<usize> {
     // Identify each owner's foreground visible App (most recently used visible App).
     let mut foreground_by_owner: HashMap<&str, (u64, &str)> = HashMap::new();
     for candidate in candidates {
         if !candidate.has_visible_view {
+            continue;
+        }
+        if target_takes_foreground && candidate.owner == target.0 {
             continue;
         }
         let key = (candidate.last_used_seq, candidate.installation);
@@ -381,11 +590,14 @@ mod tests {
             candidate("alice", "older-hidden", 60, false),
         ];
         // Among hidden Apps, LRU (seq 60) goes before newer hidden (seq 90).
-        assert_eq!(eviction_victim(&mixed, ("alice", "opening"), idle), Some(3));
+        assert_eq!(
+            eviction_victim(&mixed, ("alice", "opening"), false, idle),
+            Some(3)
+        );
         // When older-hidden is busy, recent-hidden (seq 90) STILL goes before old-visible (seq 5)!
         let busy_older = |_: &str, inst: &str| inst == "older-hidden";
         assert_eq!(
-            eviction_victim(&mixed, ("alice", "opening"), busy_older),
+            eviction_victim(&mixed, ("alice", "opening"), false, busy_older),
             Some(2)
         );
         // Tier 2: once NO hidden Apps remain, oldest non-foreground visible App goes first.
@@ -395,21 +607,35 @@ mod tests {
             candidate("alice", "in-front", 30, true),
         ];
         assert_eq!(
-            eviction_victim(&all_visible, ("alice", "opening"), idle),
+            eviction_victim(&all_visible, ("alice", "opening"), false, idle),
             Some(0)
         );
-        // Tier 3: the App in front (highest seq among visible Apps) is NEVER paused.
+        // Tier 3: the App in front (highest seq among visible Apps) is NEVER paused during
+        // background pressure sweeps (`target_takes_foreground = false`).
         let only_front = [candidate("alice", "in-front", 30, true)];
+        assert_eq!(eviction_victim(&only_front, ("", ""), false, idle), None);
         assert_eq!(
-            eviction_victim(&only_front, ("alice", "opening"), idle),
+            eviction_victim(&only_front, ("alice", "opening"), false, idle),
+            None
+        );
+        // Row 2225: when a NEW visible App opens in front for the same owner, it supersedes the
+        // owner's previous foreground App (e.g. Mail pauses to Dormant so Calendar can start),
+        // while another owner's sole foreground App stays protected.
+        assert_eq!(
+            eviction_victim(&only_front, ("alice", "calendar"), true, idle),
+            Some(0)
+        );
+        let other_owner_front = [candidate("bob", "in-front", 30, true)];
+        assert_eq!(
+            eviction_victim(&other_owner_front, ("alice", "calendar"), true, idle),
             None
         );
         // Target itself is never chosen.
         assert_eq!(
-            eviction_victim(&mixed[2..], ("alice", "older-hidden"), idle),
+            eviction_victim(&mixed[2..], ("alice", "older-hidden"), true, idle),
             Some(0)
         );
-        assert_eq!(eviction_victim(&[], ("x", "y"), idle), None);
+        assert_eq!(eviction_victim(&[], ("x", "y"), false, idle), None);
     }
 
     #[test]
@@ -461,7 +687,7 @@ mod tests {
                 delivering: false,
             })
             .collect();
-        let victim = eviction_victim(&candidates, ("alice", "opening"), |_, _| false);
+        let victim = eviction_victim(&candidates, ("alice", "opening"), false, |_, _| false);
         assert_eq!(
             victim.map(|idx| candidates[idx].installation),
             Some("app-17"),
@@ -470,46 +696,79 @@ mod tests {
     }
 }
 
-/// A worker that should be running but has none starts on demand; a user
-/// stop (not desired) or a failed worker (restart backoff, quarantine) never.
+/// Background/agent on-demand activation starts an enabled worker (including a
+/// failed worker once its restart backoff has elapsed, up to quarantine); user
+/// stops (`desired_running == false`) never start on demand.
 fn starts_on_demand(
     status: Option<&crate::durable_state::app_worker_lifecycle::WorkerStatus>,
+    now_ms: u64,
 ) -> bool {
+    use crate::durable_state::app_worker_lifecycle::{restart_allowed, WorkerPhase};
     status.is_some_and(|status| {
-        status.desired_running
-            && status.phase != crate::durable_state::app_worker_lifecycle::WorkerPhase::Failed
+        if !status.desired_running {
+            return false;
+        }
+        match status.phase {
+            WorkerPhase::Failed => restart_allowed(status, now_ms),
+            _ => true,
+        }
     })
 }
 
 #[cfg(test)]
 mod on_demand_tests {
-    use super::starts_on_demand;
+    use super::{format_app_start_failure, starts_on_demand};
     use crate::durable_state::app_worker_lifecycle::{WorkerPhase, WorkerStatus};
 
-    fn status(phase: WorkerPhase, desired_running: bool) -> WorkerStatus {
+    fn status(phase: WorkerPhase, desired_running: bool, failures: u32) -> WorkerStatus {
         WorkerStatus {
             generation: 1,
             attempt: "attempt".into(),
             phase,
             desired_running,
             dormant: false,
-            failure: None,
-            updated_ms: 1,
-            failures: 0,
+            failure: (phase == WorkerPhase::Failed).then(|| "app_worker_exited".into()),
+            updated_ms: 10_000,
+            failures,
         }
     }
 
     #[test]
-    fn a_worker_that_should_run_starts_on_demand_but_a_user_stop_or_failure_never_does() {
+    fn failed_workers_restart_on_demand_after_backoff_until_quarantine_but_user_stops_never_do() {
+        let now_before_backoff = 10_500;
+        let now_after_backoff = 11_000;
         // Stopped by a kernel restart (or never started by recovery): start it.
-        assert!(starts_on_demand(Some(&status(WorkerPhase::Stopped, true))));
+        assert!(starts_on_demand(
+            Some(&status(WorkerPhase::Stopped, true, 0)),
+            now_before_backoff
+        ));
         // A start that never completed, after the caller waited for it.
-        assert!(starts_on_demand(Some(&status(WorkerPhase::Starting, true))));
-        assert!(!starts_on_demand(Some(&status(
-            WorkerPhase::Stopped,
-            false
-        ))));
-        assert!(!starts_on_demand(Some(&status(WorkerPhase::Failed, true))));
-        assert!(!starts_on_demand(None));
+        assert!(starts_on_demand(
+            Some(&status(WorkerPhase::Starting, true, 0)),
+            now_before_backoff
+        ));
+        assert!(!starts_on_demand(
+            Some(&status(WorkerPhase::Stopped, false, 0)),
+            now_after_backoff
+        ));
+        // Background on-demand respects backoff and quarantine.
+        assert!(!starts_on_demand(
+            Some(&status(WorkerPhase::Failed, true, 1)),
+            now_before_backoff
+        ));
+        assert!(starts_on_demand(
+            Some(&status(WorkerPhase::Failed, true, 1)),
+            now_after_backoff
+        ));
+        assert!(!starts_on_demand(
+            Some(&status(WorkerPhase::Failed, true, 4)),
+            u64::MAX / 2
+        ));
+        assert!(!starts_on_demand(None, now_after_backoff));
+        assert!(format_app_start_failure(Some("app_worker_exited"), false)
+            .contains("exited unexpectedly"));
+        assert!(
+            format_app_start_failure(Some("app_worker_memory_limit"), false).contains("memory")
+        );
     }
 }
