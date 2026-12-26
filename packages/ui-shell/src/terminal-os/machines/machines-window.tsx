@@ -120,7 +120,7 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
         {rows.length === 0 && offline.length === 0 && <div className="placeholder-view"><strong>No machines</strong></div>}
       </div>
       {relayRefusal && <p className="machines-no-remote" role="status" data-machines-no-remote><strong>This device has no remote connection.</strong> {relayRefusal}</p>}
-      <RemovedKernels navigator={navigator} notify={notify} />
+      <RemovedKernels navigator={navigator} notify={notify} active={active} containerRef={viewRef} />
     </div>
   )
 })

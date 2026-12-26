@@ -3,7 +3,7 @@
 // The shell's actions an agent may run (UI plan part C, C0). Each one is the function the person's button calls: the dock tile's opener,
 // the panel's pin, a window's minimize. Names, inputs and effects are the kernel's `shell-ui-actions.json`; the kernel checked the input
 // against its schema before the call arrives, so a handler reads it as declared.
-import { desktopAppsResource, noAgentsPanelFilters, visitorPermissions, ownerViewResource, placeKey, roomAppsResource, type AgentRef, type AgentsPanelChoices, type AppWindowMode, type CollaborationLevel, type DesktopApp, type ExtensionKind, type Navigator, type AgentsPanelGroup, type KernelId, type OffloadPolicy, type OutlineKernel, type OutlineProject, type OutlineRoom, type OwnerViewStatus, type RoomApp, type RoomChange, type UsageLimitAction } from "@chariox/terminal-domain"
+import { desktopAppsResource, noAgentsPanelFilters, visitorPermissions, ownerViewResource, placeKey, roomAppsResource, type AgentRef, type AgentsPanelChoices, type AppWindowMode, type CollaborationLevel, type DesktopApp, type ExtensionKind, type Navigator, type AgentsPanelGroup, type KernelId, type OffloadPolicy, type OutlineKernel, type OutlineProject, type OutlineRoom, type OwnerViewStatus, type PendingKernelRemoval, type RoomApp, type RoomChange, type UsageLimitAction } from "@chariox/terminal-domain"
 // Imported from its own module, not the package index: only the UI surface's chunks load the hub.
 import { UiActionFailure } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
 import { archivedRoomsResource, restoreArchivedRoom, type ArchivedRoom } from "@chariox/terminal-domain/dist/room/archived-rooms.js"
@@ -109,13 +109,15 @@ export interface ShellUiContext {
   /** A Room's archive, rename or delete, as its menu does; a delete leaves at once with Undo. */
   readonly changeRoom: (kernel: OutlineKernel, room: OutlineRoom, change: RoomChange) => Promise<{ readonly changed: true } | { readonly changed: false; readonly reason: string }>
   /** A machine's archived Rooms as Settings > Archived Rooms reads them, Restore, owner view, Undo delete and pending agent deletes. */
-  readonly navigator: Pick<Navigator, "watchKernelResource" | "requestKernel" | "undoRoomDelete" | "pendingRoomDeletes"> & Partial<Pick<Navigator, "dictation" | "forgetKernel" | "forgetMachine" | "undoKernelRemoval">> & {
+  readonly navigator: Pick<Navigator, "watchKernelResource" | "requestKernel" | "undoRoomDelete" | "pendingRoomDeletes"> & Partial<Pick<Navigator, "dictation" | "forgetKernel" | "forgetMachine" | "listPendingKernelRemovals" | "undoKernelRemoval">> & {
     readonly prompts: Pick<Navigator["prompts"], "pendingDeletes" | "undoDelete"> & Partial<Pick<Navigator["prompts"], "hideAgent" | "deleteAgentWithUndo" | "inviteLink" | "sendQueued" | "cancelQueued" | "updateQueued" | "setAgentParent">>
     readonly workflows?: Partial<Pick<Navigator["workflows"], "setResponsible">> & {
       readonly retryRun?: (room: AgentRef, workflowId: string, endpointId: string, prompt: string | null) => Promise<void>
       readonly settleRun?: (room: AgentRef, runId: string) => Promise<void>
     }
   }
+  /** Reads the shell's cached 24-hour removed-machines list when `navigator.listPendingKernelRemovals` is not provided. */
+  readonly readPendingKernelRemovals?: () => readonly PendingKernelRemoval[] | null
   /** One of an agent's settings, as its settings menu sets it; a value the menu does not offer is refused with the choices. */
   readonly agentSetting: (agent: { readonly kernelId: KernelId; readonly sessionId: string; readonly agentId: string }, field: AgentSettingField, value: string) => Promise<AgentSettingResult>
   readonly overlays: { desks(): void; shortcuts(query?: string): void; apps?(query?: string): void }

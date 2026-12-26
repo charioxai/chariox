@@ -73,7 +73,7 @@ export const phoneServiceStyles = `
   .terminal-os .shell .settings-shell .settings-account-top-agent-detail { margin-left: 0; text-align: left; }
   .terminal-os .shell .view-tab { height: auto; min-height: var(--touch-target); }
   .terminal-os .shell .machines-view { padding: 0 var(--density-gap) var(--phone-prompt-reserve,4rem); }
-  .terminal-os .shell .machines-view :is(.window-action,.room-setup-row,.center-row-open,.window-tab,.nav-row,.machines-removed-row button) { min-height: var(--touch-target); }
+  .terminal-os .shell .machines-view :is(.window-action,.room-setup-row,.center-row-open,.window-tab,.nav-row) { min-height: var(--touch-target); }
   .terminal-os .shell .machines-view .window-action { min-width: var(--touch-target); }
   .terminal-os .phone-machine-detail dl > div { display: flex; justify-content: space-between; padding: var(--density-radius) 0; border-bottom: var(--rule); }
   .terminal-os .phone-machine-detail :is(.nav-row,.window-action), .terminal-os .phone-workflow-picker .nav-row { min-height: var(--touch-target); }
