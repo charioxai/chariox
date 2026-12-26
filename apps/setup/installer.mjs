@@ -175,14 +175,14 @@ async function cliLink(home, root, id, remove = false) {
   }
 }
 export async function installLocal(options) {
-  const { home = process.env.HOME, version, publicKeyHex, releaseBase = "https://github.com/charioxai/chariox/releases/download", apiUrl, storeUrl, installId = "local", port = 55139, action = "install", ticket, userId, extractorSource, openBrowser = async () => {}, notice = message => process.stdout.write(`${message}\n`), serviceManager, browser = { files: options.browserFiles, platform: targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1]) }, hostPreparation = () => prepareHost({ notice, browser }), hostWithdrawal = () => withdrawHost(home, { notice, browser }), kernelCommand } = options
+  const { home = process.env.HOME, version, publicKeyHex, releaseBase = "https://github.com/charioxai/chariox/releases/download", apiUrl, storeUrl, installId = "local", port: requestedPort, action = "install", ticket, userId, extractorSource, openBrowser = async () => {}, notice = message => process.stdout.write(`${message}\n`), serviceManager, browser = { files: options.browserFiles, platform: targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1]) }, hostPreparation = () => prepareHost({ notice, browser }), hostWithdrawal = () => withdrawHost(home, { notice, browser }), kernelCommand } = options
   if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(version ?? "")) fail("a pinned release version is required")
   const platform = targetPlatform(options.platform?.split("-")[0], options.platform?.split("-")[1])
 
   if (!apiUrl) fail("a control plane URL is required (build Setup with one or pass --api-url)")
   publicUrl(apiUrl)
   const normalizedStoreUrl = storeUrl ? publicUrl(storeUrl) : null
-  validateRequest({ action, installId, port, releaseDigest: `sha256:${"a".repeat(64)}` })
+  validateRequest({ action, installId, port: requestedPort ?? 55139, releaseDigest: `sha256:${"a".repeat(64)}` })
   if (!home || !home.startsWith("/") || home === "/" || await realpath(home) !== home) fail("user HOME must be canonical and absolute")
   // Linux services run in the user's systemd manager: prove it exists before creating or downloading anything.
   // An injected service manager is a test seam and brings its own answer.
@@ -202,11 +202,22 @@ export async function installLocal(options) {
       const path = join(bin, link), old = await lstat(path).catch(e => e.code === "ENOENT" ? null : Promise.reject(e))
       if (old && (!old.isSymbolicLink() || await readlink(path) !== `${root}/current/bin/${name}`)) fail("CLI path belongs to another install")
     }
-    let digest
+    let digest, port = requestedPort ?? 55139
     if (["remove", "repair", "start"].includes(action)) {
       const marker = JSON.parse(await regular(join(root, "install.json")))
       digest = marker.releaseDigest
-    } else digest = await prepareRelease({ stage, version, platform, releaseBase, publicKeyHex })
+      if (requestedPort === undefined) port = marker.port
+    } else {
+      if (action === "upgrade" && requestedPort === undefined) {
+        try {
+          const marker = JSON.parse(await regular(join(root, "install.json")))
+          port = marker.port
+        } catch (error) {
+          if (error?.code !== "ENOENT") throw error
+        }
+      }
+      digest = await prepareRelease({ stage, version, platform, releaseBase, publicKeyHex })
+    }
     const request = { action: action === "start" ? "repair" : action, installId, port, releaseDigest: digest }
     const adapter = bundleAdapter({ version, platform, extractorSource })
     const deps = { home, stage, releaseAdapter: adapter, ...(platform.startsWith("darwin") ? { serviceDefinition: launchdDefinition(installId), serviceManager: serviceManager ?? launchdManager(home, installId) } : serviceManager ? { serviceManager } : {}), hostPreparation, ...(kernelCommand ? { kernelCommand } : {}), ...(options.control ? { control: options.control } : {}) }

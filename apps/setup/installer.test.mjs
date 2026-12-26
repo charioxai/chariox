@@ -695,3 +695,24 @@ test("row 2300: a removal that was cut off still clears the kernel's MemoryMin",
   assert.equal((await installLocal({ ...h.options, action: "remove", serviceManager })).status, "removed")
   assert.deepEqual(await readdir(h.control), [])
 })
+test("row 2494: install with custom --port can be repaired, upgraded and removed without repeating --port", async t => {
+  const h = await harness(t)
+  const nextDir = join(h.dir, "next"); await mkdir(nextDir)
+  const next = await setupFixture(nextDir, { version: "0.4.0", keys: h.f.keys }); await h.serve(next)
+  const customPort = await availablePortPair(new Set([55139, 55140]))
+  const withCustomPort = { ...h.options, port: customPort, kernelCommand: async () => ({ connected: true }) }
+  assert.equal((await installLocal(withCustomPort)).status, "installed")
+
+  const { port: _omitted, ...withoutPort } = withCustomPort
+  assert.equal((await installLocal({ ...withoutPort, action: "repair" })).status, "installed")
+  assert.equal((await installLocal({ ...withoutPort, version: next.version, action: "upgrade" })).status, "upgraded")
+  const upgradedMarker = JSON.parse(await readFile(join(h.root, "install.json"), "utf8"))
+  assert.equal(upgradedMarker.port, customPort)
+
+  await assert.rejects(
+    installLocal({ ...withoutPort, port: 55139, action: "remove" }),
+    /kernel state belongs to another installation/,
+    "an explicit wrong --port must still be refused",
+  )
+  assert.equal((await installLocal({ ...withoutPort, action: "remove" })).status, "removed")
+})
