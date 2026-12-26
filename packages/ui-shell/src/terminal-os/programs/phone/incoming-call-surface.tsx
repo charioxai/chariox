@@ -1278,13 +1278,21 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                     queuedRemoteHangupsRef.current.set(entry.key, { callId, run: runRemoteHangupDirect })
                     void (async () => {
                       try {
-                        await whenKernelReady(kernelsStore, kernelId)
-                        if (unmountedRef.current) return
                         const statusReq: KernelRequest = { Call: { command: { op: "status" } } }
-                        const response = await requestKernel(kernelId, statusReq)
-                        if (unmountedRef.current || !response || typeof response !== "object" || !("Call" in response)) return
-                        const fresh = phoneStatusResource.sanitize((response as { readonly Call: unknown }).Call)
-                        if (!fresh) return
+                        let fresh: ReturnType<typeof phoneStatusResource.sanitize> = undefined
+                        for (let attempt = 0; attempt < 4; attempt++) {
+                          await whenKernelReady(kernelsStore, kernelId)
+                          if (unmountedRef.current) return
+                          try {
+                            const response = await requestKernel(kernelId, statusReq)
+                            if (unmountedRef.current || !response || typeof response !== "object" || !("Call" in response)) return
+                            fresh = phoneStatusResource.sanitize((response as { readonly Call: unknown }).Call)
+                            break
+                          } catch {
+                            if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 250))
+                          }
+                        }
+                        if (!fresh || unmountedRef.current) return
                         const stillOpen = fresh.open_calls.some(c => c.call_id === callId && c.state !== "ended")
                         if (!stillOpen) return
                         await runRemoteHangupDirect()

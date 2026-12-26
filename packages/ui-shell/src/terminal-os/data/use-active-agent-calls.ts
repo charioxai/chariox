@@ -406,17 +406,27 @@ export function useActiveAgentCalls(
       }
       if (hasQueued) {
         const statusReq: KernelRequest = { Call: { command: { op: "status" } } }
-        void navigator.requestKernel(kernelId, statusReq).then(response => {
-          if (!active || !response || typeof response !== "object" || !("Call" in response)) return
-          try {
-            const fresh = phoneStatusResource.sanitize((response as { readonly Call: unknown }).Call)
-            if (fresh) flushQueuedHangupRef.current(kernelId, fresh)
-          } catch {
-            // Wait for the live `calls` feed snapshot if the status reply was unreadable.
+        void (async () => {
+          for (let attempt = 0; attempt < 4 && active; attempt++) {
+            let stillQueued = false
+            for (const queued of queuedHangupsRef.current.values()) {
+              if (queued.kernelId === kernelId) { stillQueued = true; break }
+            }
+            if (!stillQueued) return
+            try {
+              const response = await navigator.requestKernel(kernelId, statusReq)
+              if (!active || !response || typeof response !== "object" || !("Call" in response)) return
+              const fresh = phoneStatusResource.sanitize((response as { readonly Call: unknown }).Call)
+              if (fresh) {
+                flushQueuedHangupRef.current(kernelId, fresh)
+                return
+              }
+              return
+            } catch {
+              if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 250))
+            }
           }
-        }).catch(() => {
-          // Leave queued hang-ups intact until the live `calls` feed delivers fresh status.
-        })
+        })()
       }
       return stop
     })

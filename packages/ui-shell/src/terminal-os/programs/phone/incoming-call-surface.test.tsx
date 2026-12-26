@@ -3223,6 +3223,7 @@ test("Row 2259: remote call banner offline-queued Hang up waits for fresh Call.s
 
   let serverOpenCalls: Array<Record<string, unknown>> = []
   const hangupsSent: unknown[] = []
+  let failFirstStatusOnce = false
   let resolveStatusRpc: (() => void) | null = null
   let holdStatusRpc = false
   const nav = {
@@ -3232,6 +3233,10 @@ test("Row 2259: remote call banner offline-queued Hang up waits for fresh Call.s
       const op = (req as { Call?: { command?: { op?: string } } })?.Call?.command?.op
       if (op === "status") {
         if (holdStatusRpc) await new Promise<void>(resolve => { resolveStatusRpc = resolve })
+        if (failFirstStatusOnce) {
+          failFirstStatusOnce = false
+          throw new TypeError("Failed to fetch")
+        }
         return {
           Call: {
             result: {
@@ -3322,9 +3327,11 @@ test("Row 2259: remote call banner offline-queued Hang up waits for fresh Call.s
   assert.equal(hangupsSent.length, 0, "must not fire on stale pre-disconnect banner state before fresh Call.status")
 
   holdStatusRpc = false
+  failFirstStatusOnce = true
   await act(async () => { resolveStatusRpc?.() })
+  await new Promise(resolve => setTimeout(resolve, 350))
   await settle()
-  assert.equal(hangupsSent.length, 1, "direct callHangupRequest sent once after fresh Call.status confirmed call-r1 is still active (even with audio_owner=phone)")
+  assert.equal(hangupsSent.length, 1, "direct callHangupRequest sent once after retrying transient reconnect Failed to fetch and confirming call-r1 is still active")
   assert.deepEqual(hangupsSent[0], { Call: { command: { op: "hangup", call_id: "call-r1" } } })
 
   // Case 2: Remote call-r2 ended while offline and call-r3 opened -> reconnect drops queued hangup with 0 hangup RPCs.
