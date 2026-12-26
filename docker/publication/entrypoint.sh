@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 set -euo pipefail
 umask 077
 
@@ -18,6 +20,7 @@ readonly CHARIOX_GATEWAY_AUTH_FILE="$CHARIOX_GATEWAY_CAPABILITY_DIR/kernel-local
 readonly CHARIOX_GATEWAY_AUDIT_FILE="$CHARIOX_GATEWAY_CAPABILITY_DIR/publication-audit-url"
 readonly CHARIOX_GATEWAY_CALLER_CLAIMS_FILE="$CHARIOX_GATEWAY_CAPABILITY_DIR/publication-caller-claims.json"
 readonly CHARIOX_GATEWAY_RUNTIME_STATE_DIR="$CHARIOX_GATEWAY_HOME/.local/share/chariox/publication-runtime"
+readonly CHARIOX_KERNEL_CGROUP_DIR=/sys/fs/cgroup/chariox-kernel
 
 mkdir -p \
   "$CHARIOX_CONFIG_DIR" \
@@ -65,6 +68,47 @@ prepare_publication_control_state() {
       fs.fchmodSync(fd, 0o700)
     } finally { fs.closeSync(fd) }
   ' "$CHARIOX_PUBLICATION_CONTROL_STATE_DIR" "$(id -u chariox)" "$(id -g chariox)"
+}
+
+ensure_container_machine_id() {
+  if [[ -n "${CHARIOX_PUBLICATION_CONTROL_STATE_DIR+x}" ]]; then
+    return
+  fi
+  if [[ -n "${CHARIOX_MACHINE_ID:-}" ]]; then
+    return
+  fi
+  local os_path
+  for os_path in /etc/machine-id /var/lib/dbus/machine-id; do
+    if [[ -r "$os_path" ]] && [[ -n "$(tr -d '[:space:]' < "$os_path")" ]]; then
+      return
+    fi
+  done
+  local state_file="$CHARIOX_DATA_DIR/machine-id"
+  if [[ ! -s "$state_file" ]]; then
+    local generated
+    generated="machine-$(node -e 'process.stdout.write(require("node:crypto").randomBytes(16).toString("hex"))')"
+    printf '%s\n' "$generated" > "$state_file"
+    chmod 600 "$state_file"
+  fi
+  CHARIOX_MACHINE_ID="$(tr -d '[:space:]' < "$state_file")"
+  export CHARIOX_MACHINE_ID
+}
+
+prepare_kernel_cgroup_delegation() {
+  if [[ "$(id -u)" -ne 0 ]]; then
+    return
+  fi
+  if [[ ! -f /sys/fs/cgroup/cgroup.procs || ! -w /sys/fs/cgroup ]]; then
+    return
+  fi
+  mkdir -p "$CHARIOX_KERNEL_CGROUP_DIR"
+  chown chariox:chariox "$CHARIOX_KERNEL_CGROUP_DIR"
+  local control
+  for control in cgroup.procs cgroup.subtree_control cgroup.threads; do
+    if [[ -e "$CHARIOX_KERNEL_CGROUP_DIR/$control" ]]; then
+      chown chariox:chariox "$CHARIOX_KERNEL_CGROUP_DIR/$control"
+    fi
+  done
 }
 
 prepare_capability_directories() {
@@ -316,6 +360,9 @@ launch_kernel_as_chariox() {
   export CHARIOX_KERNEL_LOCAL_AUTH_TOKEN_FILE="$kernel_local_auth_file"
   cd "$CHARIOX_WORKSPACE_DIR"
   if [[ "$(id -u)" -eq 0 ]]; then
+    if [[ -w "$CHARIOX_KERNEL_CGROUP_DIR/cgroup.procs" ]]; then
+      printf '0\n' > "$CHARIOX_KERNEL_CGROUP_DIR/cgroup.procs"
+    fi
     exec /usr/sbin/runuser -u chariox --preserve-environment -- chariox-kernel "$@"
   fi
   if [[ "$(id -u)" -ne 1001 ]]; then
@@ -519,6 +566,8 @@ should_import_credential_binding_to_home() {
 }
 
 prepare_publication_control_state
+ensure_container_machine_id
+prepare_kernel_cgroup_delegation
 validate_credential_destination
 import_provider_credentials
 materialize_credential_bindings

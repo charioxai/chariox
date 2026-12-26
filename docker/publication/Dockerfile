@@ -101,6 +101,7 @@ RUN printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archiv
   && apt-get -o Acquire::Check-Valid-Until=false update \
   && apt-get install -y --no-install-recommends \
     bash \
+    bubblewrap \
     ca-certificates \
     libdbus-1-3 \
     procps \
@@ -108,7 +109,9 @@ RUN printf '%s\n' 'deb [check-valid-until=no] https://snapshot.debian.org/archiv
   && rm -rf /var/lib/apt/lists/*
 
 COPY scripts/check-process-sampler.mjs /usr/local/lib/chariox/check-process-sampler.mjs
-RUN node /usr/local/lib/chariox/check-process-sampler.mjs
+RUN node /usr/local/lib/chariox/check-process-sampler.mjs \
+  && bwrap --version \
+  && setpriv --version
 
 COPY --from=js-toolchain /opt/chariox-toolchain /opt/chariox-toolchain
 ENV PATH=/opt/chariox-toolchain/node_modules/.bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin

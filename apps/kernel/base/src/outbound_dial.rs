@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Outbound connections to dual-stack hosts.
 //!
 //! A host can publish AAAA and A records while its IPv6 path silently drops
@@ -9,7 +12,7 @@
 use std::{
     collections::HashMap,
     io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::Mutex,
     time::{Duration, Instant},
 };
@@ -119,7 +122,9 @@ fn remember_address_of_response(
     request: ureq::Request,
     next: ureq::MiddlewareNext,
 ) -> Result<ureq::Response, ureq::Error> {
-    let netloc = request_netloc(request.url());
+    let url = request.url().to_string();
+    let proxied = configured_proxy_for_url(&url).ok().flatten().is_some();
+    let netloc = (!proxied).then(|| request_netloc(&url)).flatten();
     let result = next.handle(request);
     let connected = match &result {
         Ok(response) | Err(ureq::Error::Status(_, response)) => Some(response.remote_addr()),
@@ -189,6 +194,113 @@ pub fn resolve_addresses(netloc: &str) -> io::Result<Vec<SocketAddr>> {
 /// The agent builder for every kernel HTTP call to a remote host.
 pub fn agent_builder() -> ureq::AgentBuilder {
     agent_builder_with_resolver(dns::system().clone())
+}
+
+/// The agent builder for a specific remote URL, honoring `HTTPS_PROXY`,
+/// `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY` while keeping loopback direct.
+pub fn agent_builder_for_url(url: &str) -> ureq::AgentBuilder {
+    let mut builder = agent_builder();
+    if let Ok(Some(proxy)) = configured_proxy_for_url(url) {
+        builder = builder.proxy(proxy);
+    }
+    builder
+}
+
+/// Resolves the configured HTTP/HTTPS proxy for `url`, respecting `NO_PROXY`
+/// and keeping loopback targets direct.
+pub fn configured_proxy_for_url(url: &str) -> Result<Option<ureq::Proxy>, String> {
+    let parsed = url::Url::parse(url).map_err(|error| format!("failed to parse URL: {error}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| "URL does not contain a host".to_string())?;
+    let host = normalized_proxy_host(host);
+    let port = parsed.port_or_known_default();
+    if is_loopback_host(host) || no_proxy_matches(host, port) {
+        return Ok(None);
+    }
+
+    let proxy_env_names: &[&str] = match parsed.scheme() {
+        "https" => &[
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+            "HTTP_PROXY",
+            "http_proxy",
+        ],
+        "http" => &["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"],
+        _ => return Ok(None),
+    };
+    for name in proxy_env_names {
+        let Ok(value) = std::env::var(name) else {
+            continue;
+        };
+        if value.trim().is_empty() {
+            continue;
+        }
+        let proxy = ureq::Proxy::new(&value)
+            .map_err(|error| format!("HTTP proxy configured by {name} is invalid: {error}"))?;
+        return Ok(Some(proxy));
+    }
+    Ok(None)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+fn normalized_proxy_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host)
+        .trim_end_matches('.')
+}
+
+fn no_proxy_matches(host: &str, port: Option<u16>) -> bool {
+    let no_proxy = std::env::var("NO_PROXY")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| std::env::var("no_proxy").ok());
+    let Some(no_proxy) = no_proxy else {
+        return false;
+    };
+    no_proxy.split(',').any(|entry| {
+        let entry = entry.trim();
+        if entry == "*" {
+            return true;
+        }
+        let (entry_host, entry_port) = split_no_proxy_entry(entry);
+        if entry_host.is_empty() || entry_port.is_some_and(|entry_port| Some(entry_port) != port) {
+            return false;
+        }
+        let entry_host = normalized_proxy_host(entry_host.trim_start_matches('.'));
+        host.eq_ignore_ascii_case(entry_host)
+            || host
+                .to_ascii_lowercase()
+                .ends_with(&format!(".{}", entry_host.to_ascii_lowercase()))
+    })
+}
+
+fn split_no_proxy_entry(entry: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = entry.strip_prefix('[') {
+        if let Some((host, suffix)) = rest.split_once(']') {
+            return (
+                host,
+                suffix.strip_prefix(':').and_then(|port| port.parse().ok()),
+            );
+        }
+    }
+    if entry.matches(':').count() == 1 {
+        if let Some((host, port)) = entry.rsplit_once(':') {
+            if let Ok(port) = port.parse() {
+                return (host, Some(port));
+            }
+        }
+    }
+    (entry, None)
 }
 
 /// A default-configured agent for calls that set no other options.

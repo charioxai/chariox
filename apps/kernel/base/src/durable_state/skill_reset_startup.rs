@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-10 / MP-11: owning startup admission, before session restoration or runtime admission.
 use super::skill_reset::{self, RetiredSkillRoot, RetiredSkillRootKind};
 use crate::{config::DaemonConfig, error::DaemonError};
@@ -16,6 +19,31 @@ fn absolute(path: &Path) -> Result<PathBuf, DaemonError> {
     }
     Ok(path.to_path_buf())
 }
+fn is_publication_package_isolation_root(isolation: &Path) -> bool {
+    let Some(package) =
+        std::env::var_os("CHARIOX_PUBLICATION_PACKAGE").filter(|value| !value.is_empty())
+    else {
+        return false;
+    };
+    let package = PathBuf::from(package);
+    if !package.is_absolute() {
+        return false;
+    }
+    if isolation == package || isolation.starts_with(&package) {
+        return true;
+    }
+    match (
+        std::fs::canonicalize(isolation),
+        std::fs::canonicalize(&package),
+    ) {
+        (Ok(resolved_isolation), Ok(resolved_package)) => {
+            resolved_isolation == resolved_package
+                || resolved_isolation.starts_with(&resolved_package)
+        }
+        _ => false,
+    }
+}
+
 fn roots(
     config: &DaemonConfig,
     home: &Path,
@@ -50,19 +78,21 @@ fn roots(
         std::env::var_os("CHARIOX_CAPABILITY_ISOLATION_ROOT").filter(|value| !value.is_empty())
     {
         let isolation = absolute(&PathBuf::from(isolation))?;
-        let isolation = match std::fs::canonicalize(&isolation) {
-            Ok(path) => path,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => isolation,
-            Err(_) => return Err(failure()),
-        };
-        legacy.push(RetiredSkillRoot {
-            path: isolation.join("user/skills"),
-            kind: RetiredSkillRootKind::Installed,
-        });
-        legacy.push(RetiredSkillRoot {
-            path: isolation.join("state/skill-materializations"),
-            kind: RetiredSkillRootKind::Materialized,
-        });
+        if !is_publication_package_isolation_root(&isolation) {
+            let isolation = match std::fs::canonicalize(&isolation) {
+                Ok(path) => path,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => isolation,
+                Err(_) => return Err(failure()),
+            };
+            legacy.push(RetiredSkillRoot {
+                path: isolation.join("user/skills"),
+                kind: RetiredSkillRootKind::Installed,
+            });
+            legacy.push(RetiredSkillRoot {
+                path: isolation.join("state/skill-materializations"),
+                kind: RetiredSkillRootKind::Materialized,
+            });
+        }
     }
     let mut seen = BTreeSet::new();
     legacy.retain(|root| {

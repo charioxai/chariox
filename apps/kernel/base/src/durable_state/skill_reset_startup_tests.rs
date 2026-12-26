@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08 / MP-10 / MP-11: actual owned-store startup, files and journal.
 use super::*;
 use crate::durable_state::DurableKernelStateStore;
@@ -217,5 +220,72 @@ fn skills_v2_publication_startup_allows_an_unmaterialized_private_context_root()
     assert!(
         !private.exists(),
         "a missing read-side context root must not be reserved"
+    );
+}
+
+#[test]
+fn skills_v2_publication_startup_skips_read_only_publication_capability_root() {
+    let _env = crate::env_lock::lock();
+    let f = Fixture::new();
+    let package = f.0.join("publication");
+    let capability_root = package.join("runtime-capabilities");
+    let skill_dir = capability_root.join("user/skills/deploy-helper");
+    fs::create_dir_all(&skill_dir).unwrap();
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: deploy-helper\ndescription: Deployed skill\n---\nDeployed.\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&skill_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        fs::set_permissions(
+            capability_root.join("user/skills"),
+            fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        fs::set_permissions(
+            capability_root.join("user"),
+            fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        fs::set_permissions(&capability_root, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let old_package = std::env::var_os("CHARIOX_PUBLICATION_PACKAGE");
+    let old_isolation = std::env::var_os("CHARIOX_CAPABILITY_ISOLATION_ROOT");
+    std::env::set_var("CHARIOX_PUBLICATION_PACKAGE", &package);
+    std::env::set_var("CHARIOX_CAPABILITY_ISOLATION_ROOT", &capability_root);
+    let result = {
+        let config = f.config("publication-ro-cap");
+        DurableKernelStateStore::open_kernel_owned(&config)
+    };
+    match old_package {
+        Some(value) => std::env::set_var("CHARIOX_PUBLICATION_PACKAGE", value),
+        None => std::env::remove_var("CHARIOX_PUBLICATION_PACKAGE"),
+    }
+    match old_isolation {
+        Some(value) => std::env::set_var("CHARIOX_CAPABILITY_ISOLATION_ROOT", value),
+        None => std::env::remove_var("CHARIOX_CAPABILITY_ISOLATION_ROOT"),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&capability_root, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(
+            capability_root.join("user"),
+            fs::Permissions::from_mode(0o755),
+        );
+        let _ = fs::set_permissions(
+            capability_root.join("user/skills"),
+            fs::Permissions::from_mode(0o755),
+        );
+        let _ = fs::set_permissions(&skill_dir, fs::Permissions::from_mode(0o755));
+    }
+    let store = result.expect("publication startup must not fail on read-only package skills");
+    assert!(store.skills_v2_reset_complete().unwrap());
+    assert!(
+        skill_dir.join("SKILL.md").is_file(),
+        "read-only publication package skill must remain intact"
     );
 }
