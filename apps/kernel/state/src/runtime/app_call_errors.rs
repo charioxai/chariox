@@ -26,7 +26,7 @@ const UPDATING_IN_FLIGHT: (&str, &str) = (
 /// The App's installed release uses an older App contract than this kernel.
 const NEEDS_UPDATE: (&str, &str) = (
     "APP_UPDATE_REQUIRED",
-    "This App needs an update for this version of Chariox. Ask the person to update it from the Store before using it.",
+    "This App needs an update for this version of Chariox. Update it from the Store, then try again.",
 );
 
 pub fn tool_call_error(error: &AppToolsError) -> (String, String) {

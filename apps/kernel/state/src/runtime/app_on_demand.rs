@@ -41,7 +41,7 @@ fn app_needs_update_error() -> DaemonError {
     DaemonError::RelayTransport {
         operation: "app.tools",
         code: "app_update_required".into(),
-        message: "This App needs an update for this version of Chariox. Ask the person to update it from the Store before using it.".into(),
+        message: "This App needs an update for this version of Chariox. Update it from the Store, then try again.".into(),
         retryable: false,
     }
 }

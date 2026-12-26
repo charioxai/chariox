@@ -1522,8 +1522,10 @@ fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents()
                     assert_eq!(views[0]["unavailable"]["code"], "APP_UPDATE_REQUIRED");
                     let catalog_msg = views[0]["unavailable"]["message"].as_str().unwrap_or("");
                     assert!(
-                        catalog_msg.contains("needs an update"),
-                        "expected plain update message in catalog, got: {catalog_msg}"
+                        catalog_msg.contains("needs an update")
+                            && catalog_msg.contains("Update it from the Store")
+                            && !catalog_msg.contains("Ask the person"),
+                        "expected actionable non-barrier update message in catalog, got: {catalog_msg}"
                     );
 
                     let state_reply = router
@@ -1538,10 +1540,13 @@ fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents()
                         .expect("app_view_state must return a structured error");
                     assert!(!state_reply.ok);
                     assert_eq!(state_reply.payload["code"], "APP_UPDATE_REQUIRED");
-                    assert!(state_reply.payload["message"]
-                        .as_str()
-                        .unwrap_or("")
-                        .contains("needs an update"));
+                    let state_msg = state_reply.payload["message"].as_str().unwrap_or("");
+                    assert!(
+                        state_msg.contains("needs an update")
+                            && state_msg.contains("Update it from the Store")
+                            && !state_msg.contains("Ask the person"),
+                        "expected actionable non-barrier update message in state, got: {state_msg}"
+                    );
 
                     let mut tool_hash = Sha256::new();
                     tool_hash.update(b"chariox.app-tool-name.v1\0");
@@ -1569,7 +1574,9 @@ fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents()
                         .expect_err("direct bound App tool must fail with APP_UPDATE_REQUIRED");
                     assert!(
                         direct_err.to_string().contains("APP_UPDATE_REQUIRED")
-                            && direct_err.to_string().contains("needs an update"),
+                            && direct_err.to_string().contains("needs an update")
+                            && direct_err.to_string().contains("Update it from the Store")
+                            && !direct_err.to_string().contains("Ask the person"),
                         "unexpected direct App tool error: {direct_err}"
                     );
 
@@ -1582,7 +1589,12 @@ fn row_2350_outdated_contract_app_reports_update_required_for_views_and_agents()
                     match lease_err {
                         DaemonError::RelayTransport { code, message, .. } => {
                             assert_eq!(code, "app_update_required");
-                            assert!(message.contains("needs an update"));
+                            assert!(
+                                message.contains("needs an update")
+                                    && message.contains("Update it from the Store")
+                                    && !message.contains("Ask the person"),
+                                "unexpected lease error message: {message}"
+                            );
                         }
                         other => panic!("expected RelayTransport app_update_required, got {other:?}"),
                     }
