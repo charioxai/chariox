@@ -376,7 +376,8 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             if stored.0 != success {
                 return Err(error("conflicting terminal source occurrence"));
             }
-            let stored_answer = if stored.2 {
+            let promoted_peer_only = stored.2;
+            let stored_answer = if promoted_peer_only {
                 // Promote an earlier PeerTurnEnded row to a full SourceOutcome so non-peer
                 // waiters and recovery see it, preserving any answer already stored.
                 let merged = stored.1.or(encoded_answer);
@@ -424,8 +425,10 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     });
                 if (t.state == ExecutionState::Done || outlived_card)
                     && !held.as_ref().is_ok_and(|held| {
-                        held.iter()
-                            .any(|reg| reg.peer && reg.live && reg.source_id == source)
+                        !promoted_peer_only
+                            && held
+                                .iter()
+                                .any(|reg| reg.peer && reg.live && reg.source_id == source)
                     })
                 {
                     if let Ok(held) = held {
@@ -490,6 +493,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 for mut reg in registrations {
                     if reg.source_id == source
                         && reg.live
+                        && !(promoted_peer_only && reg.peer)
                         && !(success && super::delegation::unbound(&t, &reg))
                     {
                         peers_ended |= reg.peer;

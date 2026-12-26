@@ -2809,8 +2809,10 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
             // A creator can hear its peer's end through a plain follow before or after its spawn's
             // follow does: its one receipt carries the answer whichever arrived first.
             let stored = p.payload.get("public_answer").is_some();
-            let answered =
-                e.kind == "peer_event" && stored != e.payload.get("public_answer").is_some();
+            let stored_turn = p.payload.get("turn").is_some();
+            let answered = e.kind == "peer_event"
+                && (stored != e.payload.get("public_answer").is_some()
+                    || stored_turn != e.payload.get("turn").is_some());
             let mut left = p.payload.clone();
             let mut right = e.payload.clone();
             if let (Some(left), Some(right)) = (left.as_object_mut(), right.as_object_mut()) {
@@ -2821,11 +2823,16 @@ fn event(tx: &Transaction<'_>, mut e: InboxEvent) -> Result<InboxEvent, DaemonEr
                 if answered {
                     left.remove("public_answer");
                     right.remove("public_answer");
+                    left.remove("turn");
+                    right.remove("turn");
                 }
             }
             if left == right {
-                if answered && !stored {
+                if answered && !stored && e.payload.get("public_answer").is_some() {
                     p.payload["public_answer"] = e.payload["public_answer"].clone();
+                }
+                if answered && !stored_turn && e.payload.get("turn").is_some() {
+                    p.payload["turn"] = e.payload["turn"].clone();
                 }
                 let mut ids = std::collections::BTreeSet::new();
                 for value in [&p.payload, &e.payload] {

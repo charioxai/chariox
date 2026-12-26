@@ -336,8 +336,9 @@ async fn a_peer_agent_follow_hears_turn_failed_once_when_cancelled_with_unsettle
         format!("task-terminal-{}", task.task_id)
     );
 
-    // Settling the timer later triggers publish_agent_task_completion with the same
-    // task-terminal-<task_id> occurrence; peer followers must NOT get a duplicate event.
+    // Settling the timer later triggers publish_agent_task_completion with a populated answer
+    // under the same task-terminal-<task_id> occurrence; promotion must succeed without
+    // occurrence conflict and peer followers must NOT get a duplicate event.
     store
         .agent_lifecycle(Operation::SourceOutcome {
             room: lane.room.clone(),
@@ -348,10 +349,19 @@ async fn a_peer_agent_follow_hears_turn_failed_once_when_cancelled_with_unsettle
             now: 4,
         })
         .unwrap();
-    runtime
-        .publish_agent_task_completion(&task, None, None)
-        .await
-        .unwrap();
+    let answer = serde_json::json!({
+        "agent_id": lane.agent,
+        "task_id": task.task_id,
+        "prompt_id": task.prompt_id,
+        "outcome": "cancelled",
+    });
+    assert!(
+        runtime
+            .publish_agent_task_completion(&task, None, Some(answer))
+            .await
+            .unwrap(),
+        "promoting a peer_only occurrence with a populated answer must publish cleanly"
+    );
     let events_after: Vec<_> = store
         .agent_inbox(&coordinator.room, &coordinator.agent, 0)
         .unwrap()

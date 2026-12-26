@@ -2045,17 +2045,17 @@ impl KernelRuntimeState {
             let success = task.state != ExecutionState::Cancelled
                 && !correction_dispatch_failed
                 && failure.is_none_or(|outcome| !outcome.is_error());
-            let occurrence = match task.state {
-                ExecutionState::Done | ExecutionState::Cancelled => {
-                    format!("task-terminal-{}", task.task_id)
-                }
-                _ => format!("task-terminal-turn-{}", task.prompt_id),
+            let terminal = matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled);
+            let occurrence = if terminal {
+                format!("task-terminal-{}", task.task_id)
+            } else {
+                format!("task-terminal-turn-{}", task.prompt_id)
             };
             self.owned
                 .durable_state_store
                 .agent_lifecycle(Operation::PeerTurnEnded {
                     now: crate::session::unix_epoch_ms(),
-                    public_answer: None,
+                    public_answer: if terminal { public_answer } else { None },
                     room: task.room_id.clone(),
                     agent: task.agent_id.clone(),
                     occurrence,

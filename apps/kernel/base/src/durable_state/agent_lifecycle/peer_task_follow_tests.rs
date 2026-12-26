@@ -301,3 +301,98 @@ fn peer_turn_ended_does_not_settle_or_fail_non_peer_recover_source() {
     assert_eq!(promoted_events.len(), 1, "{promoted_events:?}");
     assert_eq!(promoted_events[0].payload["public_answer"], "cancelled");
 }
+
+#[test]
+fn promoting_peer_only_with_answer_does_not_conflict_or_notify_late_same_kernel_peer() {
+    let f = Fixture::new();
+    f.begin("p");
+    f.register();
+    f.subscribe();
+    // Existing same-kernel peer follower subscribed before PeerTurnEnded.
+    f.apply(Operation::Begin {
+        owner: "owner".into(),
+        room: "other-room".into(),
+        agent: "watcher".into(),
+        prompt: "w".into(),
+        run: None,
+        now: 1,
+    });
+    f.apply(Operation::Subscribe {
+        task: "w".into(),
+        prompt: "w".into(),
+        registration: Registration {
+            id: "follow-child-early".into(),
+            task_id: "w".into(),
+            source_id: "child".into(),
+            obligation_id: None,
+            source_cursor: 0,
+            live: true,
+            peer: true,
+        },
+    });
+    // PeerTurnEnded fires with public_answer = None first.
+    f.apply(Operation::PeerTurnEnded {
+        room: "room".into(),
+        agent: "child".into(),
+        occurrence: "task-terminal-t1".into(),
+        success: false,
+        public_answer: None,
+        now: 10,
+    });
+    // Late same-kernel peer subscribes AFTER PeerTurnEnded (expecting only future turns).
+    f.apply(Operation::Begin {
+        owner: "owner".into(),
+        room: "late-room".into(),
+        agent: "late-watcher".into(),
+        prompt: "lw".into(),
+        run: None,
+        now: 11,
+    });
+    f.apply(Operation::Subscribe {
+        task: "lw".into(),
+        prompt: "lw".into(),
+        registration: Registration {
+            id: "follow-child-late".into(),
+            task_id: "lw".into(),
+            source_id: "child".into(),
+            obligation_id: None,
+            source_cursor: 100,
+            live: true,
+            peer: true,
+        },
+    });
+    // Later SourceOutcome promotes peer_only=0 with a populated answer carrying agent_id/prompt_id.
+    f.apply(Operation::SourceOutcome {
+        room: "room".into(),
+        source: "child".into(),
+        occurrence: "task-terminal-t1".into(),
+        success: false,
+        public_answer: Some(serde_json::json!({
+            "agent_id": "child",
+            "prompt_id": "t1",
+            "outcome": "failed",
+        })),
+        now: 12,
+    });
+    // Non-peer delegate obligation settled normally, early peer still has 1 event, late peer has 0.
+    assert_eq!(f.task().obligations[0].status, "failed");
+    let early: Vec<_> = f
+        .store
+        .agent_inbox("other-room", "watcher", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "peer_event")
+        .collect();
+    assert_eq!(early.len(), 1, "{early:?}");
+    let late: Vec<_> = f
+        .store
+        .agent_inbox("late-room", "late-watcher", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "peer_event")
+        .collect();
+    assert!(
+        late.is_empty(),
+        "late peer must not get prior promoted turn: {late:?}"
+    );
+}
