@@ -345,7 +345,7 @@ fn run_command_bounded_drains_large_stdout_without_pipe_deadlock() {
 }
 
 #[test]
-fn camera_approval_card_copy_is_registered_on_card_action() {
+fn camera_approval_card_copy_is_removed() {
     for key in [
         "camera_access_title",
         "camera_access_message",
@@ -362,9 +362,10 @@ fn camera_approval_card_copy_is_registered_on_card_action() {
         "camera_access_action_undo_delete",
         "camera_access_action_status",
     ] {
-        let value = crate::session::runtime_card_copy("card_action", key)
-            .unwrap_or_else(|| panic!("missing registered card_action copy key: {key}"));
-        assert!(!value.trim().is_empty(), "empty copy for {key}");
+        assert!(
+            crate::session::runtime_card_copy("card_action", key).is_none(),
+            "camera_access card copy key should be removed: {key}"
+        );
     }
 }
 

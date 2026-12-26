@@ -217,7 +217,7 @@ impl KernelRuntimeState {
     }
 
     /// The agent of this kernel whose turn sent the command, with its usual rights or with elevated ones.
-    fn agent_behind(&self, command: &KernelCommand) -> Option<String> {
+    pub(super) fn agent_behind(&self, command: &KernelCommand) -> Option<String> {
         if command.is_sudo_command() {
             let run_id = command.provider_run_id.as_deref()?;
             // An agent on another machine: its run is not among the runs of this kernel.

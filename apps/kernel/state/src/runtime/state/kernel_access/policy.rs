@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 impl KernelRuntimeState {
@@ -228,12 +230,12 @@ impl KernelRuntimeState {
             .is_kernel_owner(&daemon_id, user_id)
     }
 
-    /// The identity a request leaves this kernel under. A text or a camera call from an owner's
-    /// agent inside a live /sudo window carries that window, so the other kernel knows the person
-    /// approved it (row 1336, row 1769). Everything else keeps the caller's own.
+    /// The identity a request leaves this kernel under. A text from an owner's agent inside a
+    /// live /sudo window carries that window, so the other kernel knows the person approved it
+    /// (row 1336). Everything else keeps the caller's own.
     pub fn forwarding_grant_id(&self, id: &str, request: &LocalDaemonRequest) -> String {
         id.strip_prefix(super::reach::REACH_PREFIX)
-            .filter(|_| is_sms_send(request) || is_camera_request(request))
+            .filter(|_| is_sms_send(request))
             .and_then(|run| self.sudo_for_run(run).ok())
             .map_or_else(|| id.to_owned(), |window| window.entry_id)
     }

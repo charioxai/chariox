@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # Phone and machine settings
 
 Use this when the person asks you to change a setting on the machine a kernel runs on: Wi-Fi,
@@ -51,7 +53,7 @@ person which service is missing and do not retry. Off Linux every area is absent
 | `sound` | PipeWire, with its tools `pw-dump` and `wpctl` | `op: "sound"` |
 | `display` | the kernel backlight, through logind | `op: "display"` |
 | `power` | UPower | `op: "power"`: read the battery, turn battery saving on or off |
-| `camera` | PipeWire / libcamera (and flash LEDs) | `op: "camera"` or `camera` room command (`chariox.commands.docs`) |
+| `camera` | PipeWire / libcamera (and flash LEDs) | `op: "camera"` or `camera` room command (`chariox.commands.docs`); Allow/Off switch — if off, tell the person in one sentence, and turn it on with `camera set_access '{"allow":true}'` only after they say yes in this conversation |
 | `airplane` | NetworkManager and BlueZ | `op: "airplane"` |
 | `notifications` | Chariox | `op: "notifications"` |
 | `lock` | Chariox PIN & shell lock | `op: "lock"` (`status` and `lock` only for agents) |

@@ -76,8 +76,6 @@ pub enum DeviceCommand {
     SignIns(SignInsCommand),
 }
 
-/// How long the person has to answer the card of an agent's camera call.
-pub const CAMERA_CARD_WAIT: Duration = Duration::from_secs(120);
 /// Capturing a photo or short video may wait for sensor warm-up, countdown timer, and encoding.
 pub const CAMERA_CAPTURE_WAIT: Duration = Duration::from_secs(45);
 
@@ -169,14 +167,10 @@ impl DeviceCommand {
                 BLUETOOTH_LINK_WAIT + BLUETOOTH_PAIR_ANSWER_WAIT
             }
             Self::Bluetooth(BluetoothCommand::Connect { .. }) => BLUETOOTH_LINK_WAIT,
-            // Looking at what cameras and files there are asks nobody; everything else may ask.
-            Self::Camera(
-                CameraCommand::Status {} | CameraCommand::List {} | CameraCommand::Gallery { .. },
-            ) => Duration::ZERO,
             Self::Camera(
                 CameraCommand::CapturePhoto { .. } | CameraCommand::CaptureVideo { .. },
-            ) => CAMERA_CARD_WAIT + CAMERA_CAPTURE_WAIT,
-            Self::Camera(_) => CAMERA_CARD_WAIT,
+            ) => CAMERA_CAPTURE_WAIT,
+            Self::Camera(_) => Duration::ZERO,
             Self::Location(LocationCommand::Current {} | LocationCommand::Start { .. }) => {
                 Duration::from_secs(240)
             }
