@@ -691,23 +691,11 @@ async fn non_card_surfaces() {
         )
         .await
         .unwrap();
-    let generic_pane_id = "xroom-generic-pane-status";
-    let generic_pane_status = RuntimeInteraction::for_kernel_operation(
-        generic_pane_id,
-        generic_pane_id,
-        "Other pane status",
-        "Informational pane status.",
-        vec![RuntimeInteractionChoice::new(
-            "dismiss", "Dismiss", "dismiss", None,
-        )],
-    )
-    .without_timeout()
-    .with_related_agent_id(world.ids["q"].clone());
+    let generic_pane_status = card("xroom-generic-pane-status", &world.ids["a"], false);
     let _generic_pane_rx = state
-        .create_kernel_operation_interaction(
+        .create_runtime_interaction(
             crate::runtime::state::InteractionSurface::PaneStatus,
-            &world.other_room,
-            &owner,
+            &world.room,
             generic_pane_status,
         )
         .await
