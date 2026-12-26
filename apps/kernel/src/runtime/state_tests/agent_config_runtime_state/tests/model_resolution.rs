@@ -1140,6 +1140,10 @@ async fn row_2399_cold_create_session_refuses_explicit_unknown_model_after_disco
 async fn row_2399_launch_provider_run_refuses_unknown_model_before_accepting_launch() {
     crate::test_support::isolated_env_test!();
     let worktree = crate::test_support::TestWorktree::new("row-2399-launch-provider-run");
+    let _opencode_bin = EnvVarGuard::set(
+        "CHARIOX_OPENCODE_BIN",
+        worktree.path().join("no-such-opencode"),
+    );
     let config = crate::config::DaemonConfig::for_tests()
         .with_session_history_root(worktree.path().join("history"));
     let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
@@ -1152,11 +1156,11 @@ async fn row_2399_launch_provider_run_refuses_unknown_model_before_accepting_lau
         .provider_account_profile_registry()
         .create_managed(owner, "opencode", "Opencode2399")
         .unwrap();
-    seed_account_catalog(&app, owner, "opencode", &profile.profile_id).await;
 
     let crate::local::LocalDaemonResponse::SessionCreated {
         session,
         agent: Some(agent),
+        ..
     } = dispatch_local_command(
         &router,
         crate::local::LocalDaemonRequest::CreateSession(
@@ -1173,6 +1177,11 @@ async fn row_2399_launch_provider_run_refuses_unknown_model_before_accepting_lau
     else {
         panic!("expected SessionCreated");
     };
+    let projection = app.lock().await.provider_catalog_projection_store();
+    let key = account_catalog_key(owner, "opencode", &profile.profile_id);
+    wait_for_background_refresh_to_end(&projection, &key).await;
+    // Seed after CreateSession so providers.* persistence does not invalidate the cached catalog.
+    seed_account_catalog(&app, owner, "opencode", &profile.profile_id).await;
 
     let refused = dispatch_local_command(
         &router,
@@ -1237,6 +1246,7 @@ async fn row_2399_unstarted_agent_with_unknown_model_is_refused_before_prompt() 
     let crate::local::LocalDaemonResponse::SessionCreated {
         session,
         agent: Some(agent),
+        ..
     } = dispatch_local_command(
         &router,
         crate::local::LocalDaemonRequest::CreateSession(
