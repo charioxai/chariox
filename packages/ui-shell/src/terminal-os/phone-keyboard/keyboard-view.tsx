@@ -619,7 +619,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
       view.queueMicrotask(() => {
         const cur = doc.activeElement
         if (cur && (rootRef.current?.contains(cur) || isEligibleCharioxField(cur) || getBrowserKeyboardTarget(cur) || ownsMirrorFrame(cur))) return
-        if (getCurrentMirrorKeyboardTarget()) return
+        if (activeTargetRef.current?.kind === "browser" && getCurrentMirrorKeyboardTarget()) return
         activeTargetRef.current = null
         setActiveTarget(null)
         closeKeyboard(false)
@@ -649,6 +649,15 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
 
     const unsubscribeMirrorFocus = subscribeBrowserKeyboardFocus(mirrorTarget => {
       if (mirrorTarget) {
+        const current = activeTargetRef.current
+        if (current?.kind === "browser" && current.target.element === mirrorTarget.element) {
+          if (current.target !== mirrorTarget) {
+            const next: ActiveTarget = { kind: "browser", target: mirrorTarget }
+            activeTargetRef.current = next
+            setActiveTarget(next)
+          }
+          return
+        }
         const next: ActiveTarget = { kind: "browser", target: mirrorTarget }
         if (!hardwareHiddenRef.current) openForTarget(next)
         else {
@@ -675,7 +684,9 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     })
     const unsubscribeMirrorTap = subscribeBrowserKeyboardTap(tapTarget => {
       hardwareHiddenRef.current = false
-      if (tapTarget && !visibleRef.current) {
+      if (!tapTarget) return
+      const current = activeTargetRef.current
+      if (!visibleRef.current || current?.kind !== "browser" || current.target.element !== tapTarget.element) {
         openForTarget({ kind: "browser", target: tapTarget })
       }
     })

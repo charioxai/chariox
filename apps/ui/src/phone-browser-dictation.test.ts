@@ -636,8 +636,41 @@ test("Row 2430: phone dictation works on real Browser page fields (plain, iframe
   }, null, { timeout: 10000 })
   assert.equal((await readRealNode("empty")).value, "cats and dogs", "spellcheck=false field spaces dictated words and refocusing the same element stays valid")
   await page.evaluate(() => {
-    (globalThis as unknown as { __pushMirrorDelta: (ops: unknown[], extra?: Record<string, unknown>) => void }).__pushMirrorDelta([{ op: "attr", id: "n7", name: "spellcheck", value: null }])
+    (globalThis as unknown as { __pushMirrorDelta: (ops: unknown[], extra?: Record<string, unknown>) => void }).__pushMirrorDelta([{ op: "attr", id: "n7", name: "spellcheck", value: null }], { focused: "n7" })
   })
+
+  // 5d. P2 review check: dictate into #empty, let parent focus fall to body while listening, press Stop,
+  // tap Prompt bar (keyboard opens for Prompt bar), then tap the SAME #empty field again -> keyboard MUST switch
+  // back to #empty so the next typed key goes into #empty, NOT the Prompt bar!
+  const promptBefore5d = await promptInput.inputValue()
+  await mirrorFrame.locator("#empty").evaluate(el => { const i = el as HTMLInputElement; i.focus(); i.setSelectionRange(i.value.length, i.value.length) })
+  await focusRealNode("empty", 13, 13)
+  await page.locator("[data-phone-keyboard]:not([hidden])").waitFor({ timeout: 10000 })
+  await page.evaluate(() => { (globalThis as unknown as { __setNextDictationWords: (w: string) => void }).__setNextDictationWords("again") })
+  await tapElement(page, searchMicKey)
+  await page.locator("[data-dictation-inline='listening']").waitFor({ timeout: 10000 })
+  await page.locator("[data-phone-keyboard][hidden]").waitFor({ state: "attached", timeout: 10000 })
+  // Tap empty part of the Chariox screen so parent focus falls to body while listening.
+  await page.touchscreen.tap(195, 16)
+  await page.waitForTimeout(40)
+  await tapElement(page, page.locator("[data-action='field-dictation-stop']"))
+  await page.waitForFunction(() => {
+    const iframe = document.querySelector<HTMLIFrameElement>(".kernel-browser-page iframe[data-mirror-visible]")
+    return iframe?.contentDocument?.querySelector<HTMLInputElement>("#empty")?.value === "cats and dogs again"
+  }, null, { timeout: 10000 })
+  // Now tap Prompt bar -> keyboard targets Prompt bar.
+  await tapElement(page, promptInput)
+  await page.locator("[data-phone-keyboard]:not([hidden])").waitFor({ timeout: 10000 })
+  assert.equal(await page.locator("[data-phone-keyboard]").getAttribute("data-kbd-target"), "field", "Keyboard switches to Prompt bar")
+  // Now tap the SAME #empty page field again -> keyboard must switch back from Prompt bar to #empty!
+  await tapElement(page, mirrorFrame.locator("#empty"))
+  await page.waitForFunction(() => document.querySelector("[data-phone-keyboard]")?.getAttribute("data-kbd-target") === "browser", null, { timeout: 10000 })
+  await tapElement(page, page.locator('[data-key-value="x"]'))
+  await page.waitForFunction(() => {
+    const iframe = document.querySelector<HTMLIFrameElement>(".kernel-browser-page iframe[data-mirror-visible]")
+    return (iframe?.contentDocument?.querySelector<HTMLInputElement>("#empty")?.value ?? "").includes("x")
+  }, null, { timeout: 10000 })
+  assert.equal(await promptInput.inputValue(), promptBefore5d, "Typing after returning from Prompt bar to same Browser field must NOT go into Prompt bar")
 
   await page.evaluate(() => { (globalThis as unknown as { __mountPasswordProbe: () => void }).__mountPasswordProbe() })
   await page.locator("[data-phone-keyboard]:not([hidden])").waitFor({ timeout: 10000 })

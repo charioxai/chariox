@@ -495,6 +495,7 @@ export class BrowserMirror2Renderer {
     this.suppressMirrorSystemKeyboard(el)
     if (this.phoneKeyboardTarget?.element === el) {
       this.syncMirrorPhoneKeyboardContext(el)
+      if (!this.applying) notifyBrowserKeyboardFocus(this.phoneKeyboardTarget)
       return
     }
     const target: BrowserKeyboardTarget = {
@@ -566,14 +567,29 @@ export class BrowserMirror2Renderer {
               if (sel && sel.rangeCount > 0) {
                 const range = sel.getRangeAt(0)
                 if (el.contains(range.startContainer) && el.contains(range.endContainer)) {
+                  const blockOf = (node: Node): HTMLElement => {
+                    let cur: Node | null = node.nodeType === 1 ? node : node.parentNode
+                    while (cur && cur !== el) {
+                      if (cur.nodeType === 1 && /^(?:p|div|li|h[1-6]|blockquote|pre|tr|td|th|dt|dd|section|article|header|footer)$/.test((cur as Element).localName)) {
+                        return cur as HTMLElement
+                      }
+                      cur = cur.parentNode
+                    }
+                    return el
+                  }
+                  const startBlock = blockOf(range.startContainer)
+                  const endBlock = blockOf(range.endContainer)
                   const prefix = el.ownerDocument.createRange()
-                  prefix.selectNodeContents(el)
+                  prefix.selectNodeContents(startBlock)
                   prefix.setEnd(range.startContainer, range.startOffset)
-                  rawCaret = prefix.toString().length
-                  const endPrefix = el.ownerDocument.createRange()
-                  endPrefix.selectNodeContents(el)
-                  endPrefix.setEnd(range.endContainer, range.endOffset)
-                  rawSelectionEnd = Math.max(rawCaret, endPrefix.toString().length)
+                  const before = prefix.toString()
+                  const suffix = el.ownerDocument.createRange()
+                  suffix.selectNodeContents(endBlock)
+                  suffix.setStart(range.endContainer, range.endOffset)
+                  const after = suffix.toString()
+                  rawValue = `${before}${after}`
+                  rawCaret = before.length
+                  rawSelectionEnd = before.length
                 }
               }
             } catch {
@@ -1634,7 +1650,10 @@ export class BrowserMirror2Renderer {
     this.focusElement(id)
   }
   private focusElement(id: string | null): void {
-    const outside = this.frame.ownerDocument.activeElement, elsewhere = !!outside && outside !== this.frame && outside !== this.frame.ownerDocument.body
+    const parentDoc = this.frame.ownerDocument
+    const outside = parentDoc?.activeElement
+    const promptDictating = typeof parentDoc?.querySelector === 'function' && Boolean(parentDoc.querySelector('[data-prompt-bar][data-dictating="true"]'))
+    const elsewhere = promptDictating || (!!outside && outside !== this.frame && outside !== parentDoc?.body)
     const focused = id && !elsewhere ? this.dom.get(id) as HTMLElement | undefined : undefined, active = this.active() as HTMLElement | null
     this.focusSent = id
     // The copy draws a focus ring only where the page does: a script focus() alone would draw one after a mouse press.
