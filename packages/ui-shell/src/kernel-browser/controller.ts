@@ -1411,7 +1411,15 @@ export class KernelBrowserController {
     } catch (error) {
       if (current()) {
         this.addressUnanswered = op === "navigate" && (isTypingLinkFailure(error) || (error as { code?: unknown } | null)?.code === "local_transport_error")
-        this.failAction(this.failureMessage(error, "The browser action failed. Try again, or close and reopen Browser."))
+        const why = browserCannotStart(browserFailureReason(error))
+        if (why) {
+          this.restarting = false
+          this.restartReason = null
+          this.cannotStart = why
+          this.failAction(why)
+        } else {
+          this.failAction(this.failureMessage(error, "The browser action failed. Try again, or close and reopen Browser."))
+        }
       }
     } finally {
       // Whoever set busy clears it, even when a newer view superseded this action.

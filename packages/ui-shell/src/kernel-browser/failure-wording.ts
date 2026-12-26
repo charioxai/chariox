@@ -47,8 +47,16 @@ const causes: ReadonlyMap<string, string> = new Map([
   ["browser_root_user_unsupported", "the machine's browser cannot run as the root user, so the machine must run as a normal user"],
   ["browser_launch_failed", "the browser could not start on this machine"],
   ["browser_executable_missing", "no browser is installed on this machine"],
-  ["browser_runtime_node_missing", "the browser runtime (Node.js) is missing on this machine"],
-  ["browser_controller_missing", "the browser component is not installed on this machine"],
+  ["browser_runtime_node_missing", "the browser runtime (Node.js) is missing on this machine. Run Chariox Setup's repair on this machine"],
+  ["browser_controller_missing", "the browser component is not installed on this machine. Run Chariox Setup's repair on this machine"],
+  ["desktop_prerequisite_xvfb_unavailable", "the display program Xvfb is missing on this machine. Run Chariox Setup's repair on this machine"],
+  ["desktop_prerequisite_bwrap_unavailable", "the sandbox program bwrap (Bubblewrap) is missing on this machine. Run Chariox Setup's repair on this machine"],
+  ["desktop_prerequisite_dbus_daemon_unavailable", "the desktop bus program dbus-daemon is missing on this machine. Run Chariox Setup's repair on this machine"],
+  ["desktop_prerequisite_openbox_unavailable", "the window manager openbox is missing on this machine. Run Chariox Setup's repair on this machine"],
+  ["desktop_prerequisite_setxkbmap_unavailable", "the keyboard layout program setxkbmap is missing on this machine. Run Chariox Setup's repair on this machine"],
+  ["desktop_executable_unavailable", "a desktop program the browser needs is missing on this machine. Run Chariox Setup's repair on this machine"],
+  ["native_keyboard_pillow_missing", "the Python Pillow library is missing on this machine. Run Chariox Setup's repair on this machine"],
+  ["native_keyboard_xlib_missing", "the Python Xlib library is missing on this machine. Run Chariox Setup's repair on this machine"],
   ["browser_pivot_root_missing", "the program pivot_root is missing on this machine. Install the package that has it: util-linux, on Ubuntu 26.04 util-linux-extra"],
   ["browser_executable_unavailable", "no browser was found on this machine. Install Chromium or Chrome"],
   ["browser_account_unavailable", "this machine has no usable account for its browser. Check that the programs useradd and getent are installed and that chariox-browser is a locked system account"],
@@ -92,6 +100,46 @@ const causes: ReadonlyMap<string, string> = new Map([
   ["browser_resize_window_lease_retired", "the browser window changed while resizing"],
 ])
 
+// Row 2089 / Row 2480: reasons that stay until someone changes the machine.
+const cannotStartReasons: ReadonlySet<string> = new Set([
+  "browser_pivot_root_missing",
+  "browser_account_unavailable",
+  "browser_confinement_nested",
+  "browser_mount_not_permitted",
+  "browser_ownership_not_permitted",
+  "browser_confinement_denied",
+  "browser_user_namespace_denied",
+  "browser_policy_mount_denied",
+  "browser_confinement_check_failed",
+  "browser_launcher_missing",
+  "browser_executable_unavailable",
+  "browser_executable_missing",
+  "browser_executable_permission_denied",
+  "browser_runtime_node_missing",
+  "browser_controller_missing",
+  "browser_sandbox_unavailable",
+  "browser_namespace_permission_denied",
+  "browser_root_user_unsupported",
+  "desktop_prerequisite_bwrap_unavailable",
+  "desktop_prerequisite_xvfb_unavailable",
+  "desktop_prerequisite_dbus_daemon_unavailable",
+  "desktop_prerequisite_openbox_unavailable",
+  "desktop_prerequisite_setxkbmap_unavailable",
+  "desktop_executable_unavailable",
+  "native_keyboard_pillow_missing",
+  "native_keyboard_xlib_missing",
+])
+const hostTokenPattern = /\b((?:browser|desktop_prerequisite|desktop_executable|native_keyboard)_[a-z0-9_]+)\b/g
+function hostTokens(reason: string): string[] {
+  const tokens: string[] = []
+  if (causes.has(reason)) tokens.push(reason)
+  for (const match of reason.matchAll(hostTokenPattern)) {
+    const token = match[1]!
+    if (!tokens.includes(token)) tokens.push(token)
+  }
+  return tokens
+}
+
 function knownCause(reason: string): string | null {
   const known = causes.get(reason) ?? browserExitPhrase(reason)
   if (known) return known
@@ -105,16 +153,23 @@ function knownCause(reason: string): string | null {
   if (/^MP-\d+: (?:stale or foreign mirror|foreign mirror packet|mirror lost base)/.test(reason) || /^(?:stale or foreign mirror|foreign mirror packet|mirror lost base)$/.test(reason)) return "the page changed under the view"
   if (/^MP-\d+: /.test(reason)) return "the page could not be shown safely"
   if (/^Browser (?:display|input|mirror) /.test(reason)) return "the browser display was closed"
-  // A host failure reaches the viewer as "Error <token> <file>:<line>:<column>".
-  const host = /\b(browser_[a-z0-9_]+)\b/.exec(reason)?.[1]
-  return host ? (causes.get(host) ?? browserExitPhrase(host)) : null
+  // A host failure reaches the viewer as "Error <token> <file>:<line>:<column>". Prefer a specific lasting start refusal over a generic wrapper code.
+  const tokens = hostTokens(reason)
+  const lasting = tokens.find(token => cannotStartReasons.has(token))
+  if (lasting) return causes.get(lasting) ?? null
+  for (const token of tokens) {
+    const phrase = causes.get(token) ?? browserExitPhrase(token)
+    if (phrase) return phrase
+  }
+  return null
 }
 
 // Reasons that stay until someone changes the machine: the first open says them at once instead of waiting for a browser that cannot come.
-export const browserCannotStart = (reason: string): string | null =>
-  /\bbrowser_(?:pivot_root_missing|account_unavailable|confinement_nested|mount_not_permitted|ownership_not_permitted|confinement_denied|user_namespace_denied|policy_mount_denied|confinement_check_failed|launcher_missing|executable_unavailable|executable_missing|executable_permission_denied|sandbox_unavailable|namespace_permission_denied|root_user_unsupported)\b/.test(reason)
-    ? `The browser cannot start because ${knownCause(reason)}.`
-    : null
+export const browserCannotStart = (reason: string): string | null => {
+  const lasting = hostTokens(reason).find(token => cannotStartReasons.has(token))
+  const why = lasting ? causes.get(lasting) : null
+  return why ? `The browser cannot start because ${why}.` : null
+}
 
 const cause = (reason: string): string => knownCause(reason) ?? "of an unexpected problem"
 

@@ -123,6 +123,16 @@ test("row 2089: every reason that stays until someone changes the machine is sai
     ["MP-08: the browser namespace launcher is unavailable. Install util-linux or repair the Chariox host installation, then retry", /program unshare is missing/],
     ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error browser_executable_unavailable kernel-browser-process.mjs:41:9)", /no browser was found on this machine\. Install Chromium or Chrome\.$/],
     ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error browser_sandbox_unavailable kernel-browser-process.mjs:381:27)", /sandbox is not available/],
+    // Row 2480: missing owned-desktop prerequisites and runtime helpers name the missing program and Setup repair.
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error desktop_prerequisite_xvfb_unavailable linux-owned-desktop.mjs:246:29)", /Xvfb is missing on this machine\. Run Chariox Setup's repair on this machine\.$/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error desktop_prerequisite_bwrap_unavailable linux-owned-desktop.mjs:246:29)", /bwrap \(Bubblewrap\) is missing on this machine\. Run Chariox Setup's repair on this machine\.$/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error desktop_prerequisite_dbus_daemon_unavailable linux-owned-desktop.mjs:246:29)", /dbus-daemon is missing on this machine\. Run Chariox Setup's repair on this machine\.$/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error desktop_prerequisite_openbox_unavailable linux-owned-desktop.mjs:246:29)", /openbox is missing on this machine\. Run Chariox Setup's repair on this machine\.$/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error desktop_prerequisite_setxkbmap_unavailable linux-owned-desktop.mjs:246:29)", /setxkbmap is missing on this machine\. Run Chariox Setup's repair on this machine\.$/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error desktop_executable_unavailable linux-owned-desktop.mjs:210:19)", /desktop program the browser needs is missing on this machine\. Run Chariox Setup's repair on this machine\.$/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error native_keyboard_pillow_missing native-keyboard-channel.mjs:44:15)", /Python Pillow library is missing on this machine\. Run Chariox Setup's repair on this machine\.$/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error native_keyboard_xlib_missing native-keyboard-channel.mjs:44:15)", /Python Xlib library is missing on this machine\. Run Chariox Setup's repair on this machine\.$/],
+    ["MD-2: host browser operation failed; refresh state or check host browser readiness (Error browser_launch_failed desktop_prerequisite_xvfb_unavailable linux-owned-desktop.mjs:246:29)", /Xvfb is missing on this machine\. Run Chariox Setup's repair on this machine\.$/],
   ]
   for (const [message, said] of cases) {
     const { controller } = machine(failure(`kernel_browser_failed: ${message}`))
@@ -132,4 +142,18 @@ test("row 2089: every reason that stays until someone changes the machine is sai
     assert.match(controller.cannotStart ?? "", /^The browser cannot start because .+\.$/)
     assert.doesNotMatch(controller.cannotStart ?? "", /MP-|MD-|kernel|browser_/)
   }
+})
+
+test("row 2480: direct open failure from missing desktop prerequisite sets cannotStart instead of generic action failure", async () => {
+  const missingXvfb = failure("kernel_browser_failed: MD-2: host browser operation failed; refresh state or check host browser readiness (Error desktop_prerequisite_xvfb_unavailable linux-owned-desktop.mjs:246:29)")
+  const client: UserAppKernelClient = { localDaemonProtocolVersion: 454, async send<T>(request: any) {
+    if (request.KernelBrowser.command.op === "open") throw missingXvfb
+    return { KernelBrowser: { result: { generation: 1, tabs: [] } } } as T
+  } }
+  const controller = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/kernel" })
+  await controller.refreshWindowAccess(true)
+  await controller.openHome()
+  assert.match(controller.cannotStart ?? "", /Xvfb is missing on this machine\. Run Chariox Setup's repair on this machine\.$/)
+  assert.equal(controller.error, controller.cannotStart)
+  assert.doesNotMatch(controller.error ?? "", /browser action failed|could not start on this machine/)
 })
