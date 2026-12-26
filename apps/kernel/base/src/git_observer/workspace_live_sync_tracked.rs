@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -227,7 +229,11 @@ fn path_changes_from_status(
         } else {
             (None, unquote_path(raw_path))
         };
+        // Skip trailing-slash folder entries (e.g., an untracked nested git repository, which
+        // git still reports as `?? subrepo/` even under `--untracked-files=all`): a folder is
+        // never a file change.
         if path.is_empty()
+            || path.ends_with('/')
             || excluded_path(&path, &ignore_patterns)
             || previous_path
                 .as_deref()

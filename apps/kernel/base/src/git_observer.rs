@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::runtime::bounded_process::BoundedCommandExt as _;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -720,8 +722,11 @@ pub fn capture_turn_snapshot(context: GitTurnContext) -> Option<GitTurnSnapshot>
 fn capture_turn_snapshot_blocking(context: GitTurnContext) -> Option<GitTurnSnapshot> {
     let repo_root = git_output(&context.worktree_path, &["rev-parse", "--show-toplevel"])?;
     let repo_root = normalize_path(repo_root.trim());
-    let status_output =
-        git_output(&context.worktree_path, &["status", "--porcelain=v1"]).unwrap_or_default();
+    let status_output = git_output(
+        &context.worktree_path,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    )
+    .unwrap_or_default();
     let status_fingerprint = status_output
         .lines()
         .map(str::trim_end)
