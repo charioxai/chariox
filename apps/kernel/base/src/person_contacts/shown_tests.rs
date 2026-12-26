@@ -597,4 +597,52 @@ fn row_2463_2483_2484_twenty_invented_names_accents_misheard_spelled_and_sibling
         ["Stefan Weber", "Stephan Weber"]
     );
     assert!(book.matching("Ann").is_empty());
+
+    // Review Finding #3: accent-folded prefix queries find accented contacts without dropping them.
+    for (prefix, expected) in [
+        ("Alv", "Álvaro Muñoz"),
+        ("Ozg", "Özgür Demir"),
+        ("Sor", "Søren Lindqvist"),
+        ("Luk", "Łukasz Kowalski"),
+        ("Bjo", "Björn Sjöberg"),
+        ("Ste", "Štěpán Novák"),
+        ("Gune", "Güneş Aydın"),
+        ("Ine", "Ines\u{0301} Duarte"),
+    ] {
+        let hits = names(&book.matching(prefix));
+        assert!(
+            hits.iter().any(|n| n == expected),
+            "accent-folded prefix {prefix:?} must include {expected:?}, got {hits:?}"
+        );
+    }
+
+    // Review Finding #2: unsaved query sharing 3+ initials never hijacks a saved contact.
+    let initial_book = ShownContacts::new(
+        &[
+            contact("1", "J. R. R. Tolkien", "+441000001"),
+            contact("2", "A. B. C. Plumbing", "+441000002"),
+            contact("3", "Ann Smith", "+441000003"),
+            contact("4", "Annette Brown", "+441000004"),
+        ],
+        1,
+    );
+    assert!(
+        initial_book.matching("J. R. R. Martin").is_empty(),
+        "unsaved J. R. R. Martin must not match J. R. R. Tolkien"
+    );
+    assert!(
+        initial_book.matching("A. B. C. Bakery").is_empty(),
+        "unsaved A. B. C. Bakery must not match A. B. C. Plumbing"
+    );
+    assert_eq!(
+        names(&initial_book.matching("J. R. R. Tolkien")),
+        ["J. R. R. Tolkien"]
+    );
+
+    // Review Finding #4: dangling "double" before a trailing word marks the spelling unfinished.
+    let parsed = super::name_match::extract_spelled_query("A double N double work").unwrap();
+    assert!(
+        parsed.unfinished,
+        "dangling double before label must set unfinished=true"
+    );
 }

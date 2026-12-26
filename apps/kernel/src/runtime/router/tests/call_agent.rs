@@ -5546,9 +5546,9 @@ fn a_contact_saved_changed_and_deleted_in_contacts_counts_at_the_moment_of_the_c
     }
 }
 
-/// Row 2463: call.place never dials a merely similar name on its own; it returns near contacts
-/// best-first with "heard as" so the agent retries with the exact name when one fits and asks
-/// the person when two or more are near. "Ann" never reaches "Hannah".
+/// Row 2463 (plus absorbed Row 2483 & Row 2484): when one contact and one number fit, call.place
+/// dials at once with no confirmation card; it asks only when two or more fit or nobody does.
+/// Unsaved initials, unfinished spellings, and "Ann" -> "Hannah" never auto-dial.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[test]
 fn row_2463_call_place_returns_near_names_without_auto_dialling_and_blocks_ann_to_hannah() {
@@ -5655,6 +5655,30 @@ fn row_2463_call_place_returns_near_names_without_auto_dialling_and_blocks_ann_t
         }],
         ..Default::default()
     });
+    create(crate::local::ContactDetails {
+        name: "Anna Casa".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+34600100051".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "Anna Garcia".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+34600100052".into(),
+            label: Some(crate::local::ContactPhoneLabel::Home),
+        }],
+        ..Default::default()
+    });
+    create(crate::local::ContactDetails {
+        name: "J. R. R. Tolkien".into(),
+        phones: vec![crate::local::ContactPhone {
+            number: "+44100000053".into(),
+            label: Some(crate::local::ContactPhoneLabel::Mobile),
+        }],
+        ..Default::default()
+    });
 
     // When 1 contact has 2 numbers, "Tuka" asks which number (never guesses).
     let err = place("Tuka").unwrap_err();
@@ -5715,10 +5739,30 @@ fn row_2463_call_place_returns_near_names_without_auto_dialling_and_blocks_ann_t
     assert!(err.contains("Ask the person"), "{err}");
     assert!(rig.open_calls().is_empty());
 
-    // Unfinished cut-off spelling never auto-dials.
+    // Unfinished cut-off spelling (including dangling multiplier before non-letter word) never auto-dials.
     let err = place("V double E double").unwrap_err();
     assert!(err.contains("Nothing was dialled"), "{err}");
     assert!(rig.open_calls().is_empty());
+
+    let err = place("V double E double work").unwrap_err();
+    assert!(err.contains("Nothing was dialled"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    // Unsaved initialled name does not match a different person via initial glue, while saved one dials.
+    let err = place("J. R. R. Martin").unwrap_err();
+    assert!(!err.contains("Tolkien"), "{err}");
+    assert!(rig.open_calls().is_empty());
+
+    let dialled = place("J. R. R. Tolkien").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+44100000053");
+    end();
+
+    // Surname matching a phone label ("Casa") resolves to Anna Casa, not Anna Garcia's Home number.
+    let dialled = place("Ana Casa").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+34600100051");
+    end();
 
     // Unknown short name never reaches Hannah.
     let err = place("Ann").unwrap_err();

@@ -127,18 +127,24 @@ fn numbers_named(people: &[Person], said: &str) -> Vec<NamedNumber> {
         return found;
     }
     // Separate phone label / last-digit qualifiers from spoken name words, preserving any
-    // word that literally appears in a contact's name or organization (e.g. "Home Depot").
-    let in_any_name = |word: &String| {
+    // word that appears in the name or organization of a contact already matched in `found`
+    // (e.g. "Home Depot") without letting unrelated contacts disable sibling protection.
+    let in_found_name = |word: &String| {
         people.iter().any(|p| {
-            words(&p.details.name).contains(word)
-                || words(p.details.organization.as_deref().unwrap_or_default()).contains(word)
+            let matched = found.iter().any(|item| {
+                item.exact_name() == p.details.name.as_str()
+                    || p.details.organization.as_deref() == Some(item.exact_name())
+            });
+            matched
+                && (words(&p.details.name).contains(word)
+                    || words(p.details.organization.as_deref().unwrap_or_default()).contains(word))
         })
     };
     let mut name_words: Vec<String> = Vec::new();
     let mut wanted_label: Option<&'static str> = None;
     let mut wanted_digits: Option<String> = None;
     for word in &said {
-        if !in_any_name(word) {
+        if !in_found_name(word) {
             if let Some(label) = phone_label_from_word(word) {
                 wanted_label = Some(label);
                 continue;
@@ -215,12 +221,26 @@ pub fn numbers_called(contacts: &ShownContacts, said: &str) -> Vec<NamedNumber> 
                     wanted_digits = Some(word.clone());
                 }
             }
+            let trailing_name_words: Vec<String> = spelled
+                .trailing_words
+                .iter()
+                .filter(|word| {
+                    word.as_str() != "ending"
+                        && phone_label_from_word(word).is_none()
+                        && !((3..=4).contains(&word.len())
+                            && word.bytes().all(|b| b.is_ascii_digit()))
+                })
+                .cloned()
+                .collect();
             let exact_people: Vec<&Person> = contacts
                 .people()
                 .iter()
                 .filter(|person| {
                     chariox_kernel_base::person_contacts::name_match::person_spelled_exact(
                         person, &spelled,
+                    ) && chariox_kernel_base::person_contacts::name_match::person_matches_trailing_words(
+                        person,
+                        &trailing_name_words,
                     ) && phones(person).any(|phone| !digits_of(&phone.number).is_empty())
                 })
                 .collect();
@@ -267,10 +287,25 @@ pub fn near_numbers_called(contacts: &ShownContacts, said: &str) -> Vec<NamedNum
                 wanted_digits = Some(word.clone());
             }
         }
+        let trailing_name_words: Vec<String> = spelled
+            .trailing_words
+            .iter()
+            .filter(|word| {
+                word.as_str() != "ending"
+                    && phone_label_from_word(word).is_none()
+                    && !((3..=4).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .cloned()
+            .collect();
         let scored: Vec<_> = contacts
             .people()
             .iter()
-            .filter(|person| phones(person).any(|phone| !digits_of(&phone.number).is_empty()))
+            .filter(|person| {
+                chariox_kernel_base::person_contacts::name_match::person_matches_trailing_words(
+                    person,
+                    &trailing_name_words,
+                ) && phones(person).any(|phone| !digits_of(&phone.number).is_empty())
+            })
             .filter_map(|person| {
                 let matched =
                     chariox_kernel_base::person_contacts::name_match::person_spelled_near(
@@ -285,7 +320,10 @@ pub fn near_numbers_called(contacts: &ShownContacts, said: &str) -> Vec<NamedNum
             chariox_kernel_base::person_contacts::name_match::spelled_prefix_stem(&spelled)
         {
             for person in contacts.people() {
-                if phones(person).any(|phone| !digits_of(&phone.number).is_empty())
+                if chariox_kernel_base::person_contacts::name_match::person_matches_trailing_words(
+                    person,
+                    &trailing_name_words,
+                ) && phones(person).any(|phone| !digits_of(&phone.number).is_empty())
                     && chariox_kernel_base::person_contacts::name_match::person_word_starts_with(
                         person, &prefix,
                     )
@@ -312,67 +350,91 @@ pub fn near_numbers_called(contacts: &ShownContacts, said: &str) -> Vec<NamedNum
             return found;
         }
     }
-    let split_query = |input: &str| -> (Vec<String>, Option<&'static str>, Option<String>) {
-        let mut words_out = Vec::new();
-        let mut label_out = None;
-        let mut digits_out = None;
-        for word in chariox_kernel_base::person_contacts::name_match::folded_words(input) {
-            if word == "ending" {
-                continue;
+    let split_query =
+        |input: &str, strip_labels: bool| -> (Vec<String>, Option<&'static str>, Option<String>) {
+            let mut words_out = Vec::new();
+            let mut label_out = None;
+            let mut digits_out = None;
+            for word in chariox_kernel_base::person_contacts::name_match::folded_words(input) {
+                if word == "ending" {
+                    continue;
+                }
+                if strip_labels {
+                    if let Some(label) = phone_label_from_word(&word) {
+                        label_out = Some(label);
+                        continue;
+                    }
+                }
+                if (3..=4).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_digit()) {
+                    digits_out = Some(word);
+                    continue;
+                }
+                words_out.push(word);
             }
-            if let Some(label) = phone_label_from_word(&word) {
-                label_out = Some(label);
-                continue;
-            }
-            if (3..=4).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_digit()) {
-                digits_out = Some(word);
-                continue;
-            }
-            words_out.push(word);
+            (words_out, label_out, digits_out)
+        };
+    let score_near = |name_words: &[String], other_words: &[String]| -> Vec<&Person> {
+        if name_words.is_empty() && other_words.is_empty() {
+            return Vec::new();
         }
-        (words_out, label_out, digits_out)
+        let scored: Vec<_> = contacts
+            .people()
+            .iter()
+            .filter(|person| phones(person).any(|phone| !digits_of(&phone.number).is_empty()))
+            .filter_map(|person| {
+                let m_raw = if name_words.is_empty() {
+                    None
+                } else {
+                    chariox_kernel_base::person_contacts::name_match::person_near_match(
+                        person, name_words,
+                    )
+                };
+                let m_other = if other_words.is_empty() || other_words == name_words {
+                    None
+                } else {
+                    chariox_kernel_base::person_contacts::name_match::person_near_match(
+                        person,
+                        other_words,
+                    )
+                };
+                let matched = match (m_raw, m_other) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }?;
+                Some((matched, person.details.name.to_lowercase(), person))
+            })
+            .collect();
+        chariox_kernel_base::person_contacts::name_match::keep_best_tier(scored, 5)
     };
-    let (name_words, wanted_label, wanted_digits) = split_query(said);
+
     let normalized = other_name(said);
-    let (other_words, _, _) = if normalized.is_empty() {
+    // Try keeping potential label words ("casa", "home", "work", etc.) in the name first so
+    // contacts like "Anna Casa" or "Home Depot" are never hijacked as phone labels. Only fall
+    // back to label stripping when no contact matches the full wording.
+    let (full_words, _, full_digits) = split_query(said, false);
+    let (full_other, _, _) = if normalized.is_empty() {
         (Vec::new(), None, None)
     } else {
-        split_query(&normalized)
+        split_query(&normalized, false)
     };
-    if name_words.is_empty() && other_words.is_empty() {
-        return Vec::new();
-    }
-    let scored: Vec<_> = contacts
-        .people()
-        .iter()
-        .filter(|person| phones(person).any(|phone| !digits_of(&phone.number).is_empty()))
-        .filter_map(|person| {
-            let m_raw = if name_words.is_empty() {
-                None
-            } else {
-                chariox_kernel_base::person_contacts::name_match::person_near_match(
-                    person,
-                    &name_words,
-                )
-            };
-            let m_other = if other_words.is_empty() || other_words == name_words {
-                None
-            } else {
-                chariox_kernel_base::person_contacts::name_match::person_near_match(
-                    person,
-                    &other_words,
-                )
-            };
-            let matched = match (m_raw, m_other) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            }?;
-            Some((matched, person.details.name.to_lowercase(), person))
-        })
-        .collect();
-    let best_people = chariox_kernel_base::person_contacts::name_match::keep_best_tier(scored, 5);
+    let full_people = score_near(&full_words, &full_other);
+    let (best_people, wanted_label, wanted_digits) = if !full_people.is_empty() {
+        (full_people, None, full_digits)
+    } else {
+        let (name_words, wanted_label, wanted_digits) = split_query(said, true);
+        let (other_words, _, _) = if normalized.is_empty() {
+            (Vec::new(), None, None)
+        } else {
+            split_query(&normalized, true)
+        };
+        (
+            score_near(&name_words, &other_words),
+            wanted_label,
+            wanted_digits,
+        )
+    };
     let mut found = Vec::new();
     for person in best_people {
         found.extend(numbers_of(&[person], |_, phone| {
@@ -1615,6 +1677,143 @@ mod tests {
                 .map(NamedNumber::exact_name)
                 .collect::<Vec<_>>(),
             ["Rika Koskinen"]
+        );
+    }
+
+    #[test]
+    fn review_73aaad61_initials_dangling_double_unrelated_label_and_name_containing_label() {
+        let mobile = ContactPhoneLabel::Mobile;
+        let home = ContactPhoneLabel::Home;
+        let work = ContactPhoneLabel::Work;
+        let contacts = ShownContacts::of_test_contacts(vec![
+            contact(
+                "1",
+                "J. R. R. Tolkien",
+                &[("+441000001", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "2",
+                "A. B. C. Plumbing",
+                &[("+441000002", work)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "3",
+                "Ann Smith",
+                &[("+441000003", work)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "4",
+                "Annette Brown",
+                &[("+441000004", work)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "5",
+                "Klara Lindholm",
+                &[("+4670100005", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "6",
+                "Clara Lind",
+                &[("+4670100006", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "7",
+                "T-Mobile Support",
+                &[("+1800555007", work)],
+                Some("T-Mobile"),
+                false,
+                false,
+            ),
+            contact(
+                "8",
+                "Anna Casa",
+                &[("+3460000008", mobile)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "9",
+                "Anna Garcia",
+                &[("+3460000009", home)],
+                None,
+                false,
+                false,
+            ),
+            contact(
+                "10",
+                "Home Depot",
+                &[("+1800555010", work)],
+                Some("Home Depot"),
+                false,
+                false,
+            ),
+        ]);
+
+        // Finding #2: unsaved queries sharing 3+ initials never auto-dial a different contact.
+        assert!(numbers_called(&contacts, "J. R. R. Martin").is_empty());
+        assert!(numbers_called(&contacts, "A. B. C. Bakery").is_empty());
+        // Saved initial contacts remain directly callable.
+        assert_eq!(
+            numbers_called(&contacts, "J. R. R. Tolkien")
+                .iter()
+                .map(NamedNumber::exact_name)
+                .collect::<Vec<_>>(),
+            ["J. R. R. Tolkien"]
+        );
+
+        // Finding #4: dangling "double" before a phone label stays unfinished and never auto-dials Ann Smith.
+        assert!(numbers_called(&contacts, "A double N double work").is_empty());
+        let dangling = near_numbers_called(&contacts, "A double N double work");
+        assert!(
+            dangling.iter().any(|n| n.exact_name() == "Ann Smith")
+                && dangling.iter().any(|n| n.exact_name() == "Annette Brown"),
+            "dangling double before label must ask between Ann Smith and Annette Brown: {dangling:?}"
+        );
+
+        // Finding #5: unrelated contact containing "Mobile" does not disable Row 2484 sibling protection.
+        let klara_mobile: Vec<_> = numbers_called(&contacts, "Klara mobile")
+            .into_iter()
+            .map(|n| n.exact_name().to_owned())
+            .collect();
+        assert!(
+            klara_mobile.iter().any(|n| n == "Klara Lindholm")
+                && klara_mobile.iter().any(|n| n == "Clara Lind"),
+            "Klara mobile must surface both same-sound siblings even when T-Mobile exists: {klara_mobile:?}"
+        );
+
+        // Finding #6: label words that belong to a contact's name/org ("Casa", "Home") are not stripped.
+        assert_eq!(
+            near_numbers_called(&contacts, "Ana Casa")
+                .iter()
+                .map(NamedNumber::exact_name)
+                .collect::<Vec<_>>(),
+            ["Anna Casa"]
+        );
+        assert_eq!(
+            near_numbers_called(&contacts, "Home Depo")
+                .iter()
+                .map(NamedNumber::exact_name)
+                .collect::<Vec<_>>(),
+            ["Home Depot"]
         );
     }
 }

@@ -270,7 +270,13 @@ impl ShownContacts {
                 let spelled_exact: Vec<&'a Person> = self
                     .people
                     .iter()
-                    .filter(|person| super::name_match::person_spelled_exact(person, &spelled))
+                    .filter(|person| {
+                        super::name_match::person_spelled_exact(person, &spelled)
+                            && super::name_match::person_matches_trailing_words(
+                                person,
+                                &spelled.trailing_words,
+                            )
+                    })
                     .collect();
                 if !spelled_exact.is_empty() {
                     return spelled_exact;
@@ -279,6 +285,12 @@ impl ShownContacts {
             let scored: Vec<_> = self
                 .people
                 .iter()
+                .filter(|person| {
+                    super::name_match::person_matches_trailing_words(
+                        person,
+                        &spelled.trailing_words,
+                    )
+                })
                 .filter_map(|person| {
                     let matched = super::name_match::person_spelled_near(person, &spelled)?;
                     Some((matched, person.details.name.to_lowercase(), person))
@@ -288,6 +300,10 @@ impl ShownContacts {
             if let Some(prefix) = super::name_match::spelled_prefix_stem(&spelled) {
                 for person in &self.people {
                     if super::name_match::person_word_starts_with(person, &prefix)
+                        && super::name_match::person_matches_trailing_words(
+                            person,
+                            &spelled.trailing_words,
+                        )
                         && !spelled_near
                             .iter()
                             .any(|existing| existing.ids == person.ids)

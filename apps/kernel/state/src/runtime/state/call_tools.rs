@@ -550,7 +550,8 @@ impl KernelRuntimeState {
     }
 
     /// The numbers saved under a name, else under a nickname or what a note calls the person, such as "my brother".
-    /// When no exact contact fits, also returns near contacts by sound and spelling (never dialled automatically).
+    /// When no exact contact fits, also returns near contacts by sound and spelling (single unambiguous spoken
+    /// matches dial at once; unfinished/non-exact spelled rows and multiple candidates ask the person).
     /// While the phone's address book is not loaded, only a contact here whose whole name was said is sure to be the
     /// one: for anybody else this waits a short while and then refuses.
     async fn saved_numbers_for(

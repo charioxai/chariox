@@ -450,24 +450,15 @@ pub fn keep_best_tier<T>(mut scored: Vec<(NearMatch, String, T)>, limit: usize) 
         .collect()
 }
 
-/// Whether `query` matches `value` at a word boundary (every query word is a prefix of a word in `value`),
-/// so typing `"han"` finds `"Hannah"` while `"ann"` does not match inside `"Hannah"`.
+/// Whether `query` matches `value` at a word boundary (every accent-folded query word is a prefix
+/// of an accent-folded word in `value`), so typing `"han"` finds `"Hannah"` and `"Alv"` finds
+/// `"Álvaro"`, while `"ann"` does not match inside `"Hannah"`.
 pub fn matches_word_prefixes(value: &str, query: &str) -> bool {
-    let q_words: Vec<String> = query
-        .to_lowercase()
-        .split(|ch: char| !ch.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let q_words = folded_words(query);
     if q_words.is_empty() {
         return false;
     }
-    let v_words: Vec<String> = value
-        .to_lowercase()
-        .split(|ch: char| !ch.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_owned)
-        .collect();
+    let v_words = folded_words(value);
     q_words
         .iter()
         .all(|qw| v_words.iter().any(|vw| vw.starts_with(qw)))
@@ -594,6 +585,8 @@ pub struct SpelledQuery {
     pub alternates: Vec<String>,
     /// Non-spelled words from the rest of the query (e.g. `"mobile"`, `"work"`).
     pub other_words: Vec<String>,
+    /// Non-spelled words appearing strictly after the spelled span (e.g. `"martin"` in `"J. R. R. Martin"`).
+    pub trailing_words: Vec<String>,
 }
 
 /// Extracts a spelled letter row from a query when the person spelled a name aloud
@@ -714,6 +707,16 @@ pub fn extract_spelled_query(query: &str) -> Option<SpelledQuery> {
                         i += 2;
                         continue;
                     }
+                } else {
+                    // Dangling "double"/"triple" before a non-letter word (e.g. "A double N double work"):
+                    // treat as cut-off unfinished spelling so shorter contacts never auto-dial.
+                    if !letters.is_empty() {
+                        unfinished = true;
+                        has_explicit_marker = true;
+                        token_steps += 1;
+                        i += 1;
+                    }
+                    break;
                 }
             }
             // Handle "<L> as in <word>" / "<L> for <word>" / "<L> like <word>".
@@ -882,6 +885,7 @@ pub fn extract_spelled_query(query: &str) -> Option<SpelledQuery> {
         .filter(|(idx, _)| *idx < span_start || *idx >= span_end)
         .map(|(_, w)| w.clone())
         .collect();
+    let trailing_words = folded_tokens.iter().skip(span_end).cloned().collect();
 
     Some(SpelledQuery {
         primary,
@@ -889,6 +893,7 @@ pub fn extract_spelled_query(query: &str) -> Option<SpelledQuery> {
         unfinished,
         alternates,
         other_words,
+        trailing_words,
     })
 }
 
@@ -913,8 +918,9 @@ pub fn spelled_prefix_stem(query: &SpelledQuery) -> Option<String> {
     (chars.len() >= 3).then(|| chars.into_iter().collect())
 }
 
-/// Single folded words and consecutive multi-word concatenations (`"veikko"`, `"halonen"`,
-/// `"veikkohalonen"`) paired with the word count covered by each span.
+/// Single folded words and consecutive multi-word concatenations of real (2+ char) words
+/// (`"veikko"`, `"halonen"`, `"veikkohalonen"`) paired with the word count covered by each span.
+/// Single-letter initials (`"J. R. R."`, `"A. B. C."`) are never concatenated into a spelled span.
 fn phrase_spelled_candidates(phrase: &str) -> Vec<(String, usize)> {
     let words = folded_words(phrase);
     let mut out = Vec::with_capacity(words.len() * 2);
@@ -922,13 +928,38 @@ fn phrase_spelled_candidates(phrase: &str) -> Vec<(String, usize)> {
         out.push((w.clone(), 1));
     }
     for start in 0..words.len() {
+        if words[start].chars().count() < 2 {
+            continue;
+        }
         let mut joined = words[start].clone();
         for (offset, next) in words[start + 1..].iter().enumerate() {
+            if next.chars().count() < 2 {
+                break;
+            }
             joined.push_str(next);
             out.push((joined.clone(), offset + 2));
         }
     }
     out
+}
+
+/// Whether every trailing non-qualifier word after a spelled span fits `person`'s name, organization, or aliases.
+pub fn person_matches_trailing_words(person: &Person, trailing: &[String]) -> bool {
+    if trailing.is_empty() {
+        return true;
+    }
+    let mut target_words = folded_words(&person.details.name);
+    if let Some(org) = person.details.organization.as_deref() {
+        target_words.extend(folded_words(org));
+    }
+    for item in &person.details.items {
+        if let Item::Alias(alias) = item {
+            target_words.extend(folded_words(alias));
+        }
+    }
+    trailing
+        .iter()
+        .all(|word| target_words.iter().any(|tw| tw == word))
 }
 
 /// Whether any word or consecutive multi-word span in `person`'s primary name or aliases begins with `prefix`.
