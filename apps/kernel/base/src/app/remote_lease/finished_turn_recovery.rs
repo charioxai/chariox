@@ -1197,4 +1197,64 @@ mod tests {
             Some("home-prompt-chain-abc")
         );
     }
+
+    #[test]
+    fn detached_successor_launch_retains_provider_run_for_post_restart_rebind() {
+        let config = worker_config();
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let (leased, run_a_id, backing_prompt_id) =
+            setup_leased_turn(&mut app, "home-prompt-relaunch");
+
+        // Launch a successor run via `start_detached_provider_launch` + `finish_detached_provider_launch`
+        // (the detached/relaunch path) without calling `retain_leased_provider_run` manually.
+        let started = app
+            .start_detached_provider_launch(
+                crate::provider::LaunchProviderRequest::new(
+                    &leased.backing_session_id,
+                    "managed-dev-stub",
+                    "managed-dev-stub",
+                    "default",
+                    "default",
+                )
+                .with_agent_id(&leased.backing_agent_id),
+                false,
+            )
+            .expect("start detached successor launch");
+        let successor = app
+            .finish_detached_provider_launch(&started, Ok(None))
+            .expect("finish detached successor launch");
+        let run_b_id = successor.id().to_string();
+        assert_ne!(run_b_id, run_a_id);
+
+        finish_turn_in_history(
+            &app,
+            &leased,
+            &run_b_id,
+            &backing_prompt_id,
+            "Answer after detached relaunch",
+        );
+
+        let mut restarted = ordinary_restart(app, &config);
+        let drained = RemoteLeaseRuntime::new(&mut restarted)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_a_id, true, true, 0)
+            .expect("drain after restart via original run A must succeed")
+            .expect("projection returned with retained successor provider_run");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            provider_run_id,
+            provider_run,
+            output_chunks,
+            completions,
+            ..
+        } = drained.event;
+        assert_eq!(provider_run_id, run_b_id);
+        let attached = provider_run.expect("home successor rebind requires retained provider_run");
+        assert_eq!(attached.id(), run_b_id);
+        assert_eq!(attached.state(), crate::provider::ProviderRunState::Ended);
+        let text: String = output_chunks
+            .into_iter()
+            .map(|c| String::from_utf8_lossy(&c.bytes).into_owned())
+            .collect();
+        assert_eq!(text, "Answer after detached relaunch");
+        assert_eq!(completions.len(), 1);
+    }
 }

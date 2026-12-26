@@ -452,6 +452,15 @@ impl DaemonApp {
             }
             crate::app::KernelSessionReadService::new(self).session_snapshot(run.session_id())?;
         }
+        self.retain_leased_provider_run_if_leased(&run);
+        self.update_provider_run_projection(run.clone());
+        Ok(run)
+    }
+
+    /// Durably retains the launched/relaunched provider run identity when it belongs to a
+    /// leased agent so post-restart recovery can still attach `provider_run` for successor
+    /// rebinding (`PLAIN=0` profile/effort relaunches) and full `A -> B -> C` chain draining.
+    pub fn retain_leased_provider_run_if_leased(&mut self, run: &RuntimeProviderRun) {
         if let Some((leased_agent_id, execution_lease_id)) = self
             .leased_agents
             .values()
@@ -462,7 +471,7 @@ impl DaemonApp {
             .map(|leased| (leased.id.clone(), leased.lease_id.clone()))
         {
             if let Err(error) = crate::app::RemoteLeaseRuntime::new(self)
-                .retain_leased_provider_run(&leased_agent_id, &execution_lease_id, &run)
+                .retain_leased_provider_run(&leased_agent_id, &execution_lease_id, run)
             {
                 crate::logging::warn_with_fields(
                     "daemon.app",
@@ -475,8 +484,6 @@ impl DaemonApp {
                 );
             }
         }
-        self.update_provider_run_projection(run.clone());
-        Ok(run)
     }
 
     pub fn launch_provider(
@@ -699,6 +706,7 @@ impl DaemonApp {
                     &run,
                 )?;
             }
+            self.retain_leased_provider_run_if_leased(&run);
             self.update_provider_run_projection(run.clone());
             Ok(run)
         });
