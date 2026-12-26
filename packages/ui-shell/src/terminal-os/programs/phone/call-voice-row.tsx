@@ -3,10 +3,9 @@
 // Which voice the person's agent has on calls: a live voice model, or speech to text, the agent and the machine's own voice.
 import { memo, useEffect, useMemo, useRef, useState } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
-import { callHistoryRequest, readPhoneHistoryResponse } from "@chariox/terminal-domain/phone"
 import { runtimeCardCopy } from "@chariox/kernel-client/runtime-card-copy"
 import { ChoiceRow } from "../../choice-row.js"
-import { readLiveVoice, saveLiveVoice, type LiveVoiceChoice, type LiveVoiceStatus } from "../../data/live-voice.js"
+import { readLastLiveVoiceFailure, readLiveVoice, saveLiveVoice, type LiveVoiceChoice, type LiveVoiceStatus } from "../../data/live-voice.js"
 import { useOptimisticAction } from "../../data/use-action.js"
 import { useSpeechStatus } from "../../data/use-speech-status.js"
 import { reportUiError } from "../../ui-error.js"
@@ -23,13 +22,8 @@ function useLastLiveFailure(navigator: Pick<Navigator, "requestKernel">, kernelI
   const [failure, setFailure] = useState<string | null>(null)
   useEffect(() => {
     let current = true
-    void navigator.requestKernel(kernelId, callHistoryRequest(20)).then(response => {
-      const last = readPhoneHistoryResponse(response)
-        .filter(call => call.handler.kind === "agent" && call.answered_at_ms !== undefined)
-        .reduce<{ readonly started_at_ms: number; readonly voice_fallback?: string } | null>((newest, call) => newest && newest.started_at_ms >= call.started_at_ms ? newest : call, null)
-      // Other words say what was missing before the call (a key, the open Vault); the row knows that for now.
-      const reason = last?.voice_fallback
-      if (current) setFailure(reason?.startsWith("Live voice ") ? reason : null)
+    void readLastLiveVoiceFailure(navigator, kernelId).then(reason => {
+      if (current) setFailure(reason)
     }).catch((error: unknown) => { if (current) reportUiError("call.history", error) })
     return () => { current = false }
   }, [navigator, kernelId, openCalls])
