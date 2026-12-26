@@ -8577,6 +8577,8 @@ test('v7 review r2 P2-2: reprioritize() skips non-element root document walk aft
     if (sawViewportComplete && d.ops.length === 0) break;
   }
   assert.equal(sawViewportComplete, true, 'root document walk completes cleanly without throwing in reprioritize()');
+});
+
 test('Row 2271: Mirror2.tiles skips opaqueBoxes during TILE_REFRESH_MS and when all visible tiles have active region displays', async () => {
   const mirror = new Mirror2({ host: { pageSize, scales: new Map() } });
   const calls = [];
