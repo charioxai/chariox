@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # Phone and machine settings
 
 Use this when the person asks you to change a setting on the machine a kernel runs on: Wi-Fi,
@@ -105,10 +107,11 @@ SSID. A successful answer means the machine joined. To remove the network profil
 - `pair`, `connect`, `disconnect` and `forget` each take the device's `address` as `status` shows
   it, for example `{"op": "bluetooth", "action": "pair", "address": "AA:BB:CC:DD:EE:FF"}`.
 
-Before `pair`, ask the person to put the device in pairing mode. When the device asks for a code,
-the phone's screen shows the prompt: the person confirms or types the code there. `pair` and
-`connect` answer when the device has answered, which can take more than a minute while the person
-confirms.
+Before `pair`, ask the person to put the device in pairing mode. Devices that need no code pair
+directly with no confirmation card. When the device itself asks for a code, the phone's screen
+shows the prompt so the person can confirm or type it there, or you can answer it directly when the
+person gave you the code. `pair` and `connect` answer when the device has answered, which can take
+more than a minute while a code is confirmed.
 
 ## Mobile data and SIM (`op: "mobile"`)
 

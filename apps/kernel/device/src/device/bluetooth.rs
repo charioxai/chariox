@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Bluetooth through BlueZ, the service the phone shell's own Bluetooth panel uses: the same
 //! switch, the same scan and the same paired devices.
 use super::signals::{Place, Watched};
@@ -835,7 +837,11 @@ impl Agent {
     }
 
     async fn request_authorization(&self, device: OwnedObjectPath) -> Result<(), AgentRefusal> {
-        self.ask(&device, PairingAsk::Pair).await.map(drop)
+        if device == self.device {
+            Ok(())
+        } else {
+            Err(rejected())
+        }
     }
 
     /// Only the default agent is asked for services; this one never is.

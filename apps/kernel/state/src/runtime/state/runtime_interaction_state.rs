@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use tokio::sync::oneshot;
 
 use super::*;
@@ -663,7 +665,12 @@ impl KernelRuntimeState {
                 .map(|agent| AgentDecisionAnswer::ForPerson { agent }),
         );
         // A card outside any Room has no Room to tell; its record names the agent.
-        if let (Some(agent), Some(card), false) = (&agent, &card, session_id.is_empty()) {
+        if let (Some(agent), Some(card), false) = (
+            &agent,
+            &card,
+            session_id.is_empty()
+                || session_id == crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE,
+        ) {
             self.record_delegated_answer(session_id, agent, card, choice_id);
         }
         if outcome != crate::local::InteractionOutcome::Dismissed {
