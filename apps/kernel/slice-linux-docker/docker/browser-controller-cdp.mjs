@@ -607,6 +607,7 @@ export class BrowserCdpClient {
         }, () => {});
       }
     }
+    let scrollbarsCall = null;
     const setupCalls = [
       ...(this.focusWorldSource ? [connection.send("Page.addScriptToEvaluateOnNewDocument", {
         source: this.focusWorldSource, worldName: FOCUS_WORLD, runImmediately: runObserverImmediately,
@@ -626,12 +627,15 @@ export class BrowserCdpClient {
       // launch feature does nothing in headless Chrome and leaves a page's own scrollbar skin its room. A slice's canonical
       // display shows the Chrome window itself, so its pages keep the scrollbars a person there scrolls with; hidden
       // scrollbars also keep a later session's native content measurement at the emulated size.
-      ...(this.applyCanonicalDisplay ? [] : [connection.send("Emulation.setScrollbarsHidden", { hidden: true }, sessionId)]),
+      ...(this.applyCanonicalDisplay ? [] : [(scrollbarsCall = connection.send("Emulation.setScrollbarsHidden", { hidden: true }, sessionId))]),
       this.frameSessions.start(connection, sessionId),
       ...(this.pagePermissions ? [this.pagePermissions.install(connection, sessionId)] : []),
       ...(this.passwordCapture ? [this.passwordCapture.install(connection, sessionId)] : []),
       this.pageFonts.install(connection, sessionId),
     ];
+    // Attach settlement handlers immediately so an earlier setup command rejecting while
+    // scrollbarsCall is still pending never becomes an unhandled rejection.
+    const setupResults = Promise.allSettled(setupCalls);
     // Queue focus-emulation hold synchronously before Page.navigate without awaiting it in setupCalls,
     // so a busy renderer never stalls createTab while normal opens acquire the lease before navigation swaps.
     if (preholdFocus && this.inputCapture) {
@@ -639,18 +643,22 @@ export class BrowserCdpClient {
       held.catch(() => {});
       preholdFocus.promise = held;
     }
-    // CDP commands on a single session execute in FIFO order: pipelining Page.navigate right after
-    // viewport, scrollbar, observer, and focus-emulation setup starts the network fetch without waiting an extra RTT.
+    // Row 2408: Emulation.setScrollbarsHidden runs in the renderer while Page.navigate runs in the browser process.
+    // Wait for the renderer to apply hidden scrollbars before sending Page.navigate so a fast cross-process commit
+    // cannot lay out a ::-webkit-scrollbar page with a stale gutter.
     let navigatePromise = null;
     if (typeof navigateUrl === "string" && navigateUrl && navigateUrl !== "about:blank") {
-      this.deferredOpenOptionsByTarget.delete(targetId);
-      if (awaitNavigation) {
-        navigatePromise = connection.send("Page.navigate", { url: navigateUrl }, sessionId);
-      } else {
-        connection.send("Page.navigate", { url: navigateUrl }, sessionId).catch(() => {});
+      const scrollbarsOk = scrollbarsCall ? await scrollbarsCall.then(() => true, () => false) : true;
+      if (scrollbarsOk && this.connection === connection && this.sessionsByTarget.get(targetId) === sessionId) {
+        this.deferredOpenOptionsByTarget.delete(targetId);
+        if (awaitNavigation) {
+          navigatePromise = connection.send("Page.navigate", { url: navigateUrl }, sessionId);
+        } else {
+          connection.send("Page.navigate", { url: navigateUrl }, sessionId).catch(() => {});
+        }
       }
     }
-    const results = await Promise.allSettled(setupCalls);
+    const results = await setupResults;
     const failed = results.find((result) => result.status === "rejected");
     if (failed) {
       if (navigatePromise) navigatePromise.catch(() => {});
