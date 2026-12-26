@@ -321,36 +321,43 @@ impl KernelRuntimeState {
                 .unwrap_or(true);
             // Interrupt admission is not physical settlement. The exact
             // finisher retains every owned native turn until cleanup completes.
-            let mut reported_cleanup_failure = false;
-            let mut reported_slow_cleanup = false;
-            let cleanup_started = std::time::Instant::now();
-            loop {
-                match state
-                    .finish_owned_prompt_abort(&dispatch, replace_run)
-                    .await
-                {
-                    Ok(()) => break,
-                    Err(error) => {
-                        // A stop or reap still in progress retries quietly and, once slow, says
-                        // so once; a real failure is reported once, whenever it comes.
-                        if !crate::pty::cleanup_retained_for_retry(&error) {
-                            if !reported_cleanup_failure {
-                                state.record_prompt_abort_failure(&dispatch, &error);
-                                reported_cleanup_failure = true;
-                            }
-                        } else if !reported_slow_cleanup
-                            && cleanup_started.elapsed() >= CLEANUP_PENDING_NOTICE_AFTER
-                        {
-                            state.record_prompt_abort_slow_cleanup(&dispatch, &error);
-                            reported_slow_cleanup = true;
+            state
+                .finish_owned_prompt_abort_with_retry(&dispatch, replace_run)
+                .await;
+        });
+    }
+
+    pub(crate) async fn finish_owned_prompt_abort_with_retry(
+        &self,
+        dispatch: &crate::app::KernelPromptAbortDispatch,
+        replace_run: bool,
+    ) {
+        let mut reported_cleanup_failure = false;
+        let mut reported_slow_cleanup = false;
+        let cleanup_started = std::time::Instant::now();
+        loop {
+            match self.finish_owned_prompt_abort(dispatch, replace_run).await {
+                Ok(()) => break,
+                Err(error) => {
+                    // A stop or reap still in progress retries quietly and, once slow, says
+                    // so once; a real failure is reported once, whenever it comes.
+                    if !crate::pty::cleanup_retained_for_retry(&error) {
+                        if !reported_cleanup_failure {
+                            self.record_prompt_abort_failure(dispatch, &error);
+                            reported_cleanup_failure = true;
                         }
-                        // A pending reap retains the turn and its workspace claim.
-                        // Yield between attempts without repeating the same notice.
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    } else if !reported_slow_cleanup
+                        && cleanup_started.elapsed() >= CLEANUP_PENDING_NOTICE_AFTER
+                    {
+                        self.record_prompt_abort_slow_cleanup(dispatch, &error);
+                        reported_slow_cleanup = true;
                     }
+                    // A pending reap retains the turn and its workspace claim.
+                    // Yield between attempts without repeating the same notice.
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
-        });
+        }
     }
     fn record_prompt_abort_slow_cleanup(
         &self,

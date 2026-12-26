@@ -2801,3 +2801,211 @@ fn assert_cancelled_tool_history(runtime: &KernelRuntimeState, session_id: &str)
         "{rows:?}"
     );
 }
+
+#[tokio::test]
+async fn row2111_completed_prompt_abort_retry_does_not_report_cleanup_failure() {
+    use crate::durable_state::agent_lifecycle::Operation;
+
+    const SLOW: &str = "Stopping the provider is taking longer than usual";
+    const FAILED: &str = "Provider cancellation cleanup failed";
+
+    async fn setup_completed_abort_case(
+        tag: &str,
+    ) -> (
+        crate::test_support::TestWorktree,
+        Arc<Mutex<DaemonApp>>,
+        InertPtyCleanup,
+        KernelRuntimeState,
+        String,
+        String,
+        crate::pty::PtyRetirementHold,
+        crate::app::KernelPromptAbortDispatch,
+    ) {
+        let worktree = crate::test_support::TestWorktree::new(tag);
+        let mut app = DaemonApp::bootstrap(crate::DaemonConfig::for_tests()).unwrap();
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .unwrap();
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "stop-client",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        let run_id = format!("provider-run-{tag}");
+        let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+            &run_id,
+            session.id().into(),
+            Some(agent.id().into()),
+            "claude".into(),
+        );
+        run.mark_running();
+        spawn_inert_pty_for_run(&mut app, run.id());
+        let hold = app.pty_mut().hold_retirement_for_test(run.id()).unwrap();
+        app.providers_mut().insert_run_for_test(run.clone());
+        let prompt = crate::session::PromptQueueItem::new(
+            format!("prompt-{tag}"),
+            attachment.id(),
+            agent.id(),
+            "stop while process exits",
+            crate::session::PromptStatus::Queued,
+        );
+        app.prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+            .unwrap();
+        let app = Arc::new(Mutex::new(app));
+        let cleanup = InertPtyCleanup {
+            app: app.clone(),
+            provider_run_id: run.id().into(),
+        };
+        let runtime = owned_runtime_state(&app).await;
+        runtime.owned.note_prompt_started(run.id());
+        let cancellation = runtime
+            .owned
+            .cancel_local_prompt(session.id(), agent.id(), attachment.id())
+            .unwrap()
+            .unwrap();
+        let dispatch = cancellation.dispatch.unwrap();
+        runtime
+            .owned
+            .durable_state_store
+            .agent_lifecycle(Operation::Begin {
+                owner: session.owner_user_id().into(),
+                room: session.id().into(),
+                agent: agent.id().into(),
+                prompt: dispatch.prompt_id.clone(),
+                run: Some(run.id().into()),
+                now: crate::session::unix_epoch_ms(),
+            })
+            .unwrap();
+        (
+            worktree,
+            app,
+            cleanup,
+            runtime,
+            session.id().to_string(),
+            agent.id().to_string(),
+            hold,
+            dispatch,
+        )
+    }
+
+    let notice_count = |runtime: &KernelRuntimeState, session_id: &str, text: &str| {
+        runtime
+            .owned
+            .operational_history_store
+            .query_events(crate::history::HistoryEventQuery {
+                session_id: Some(session_id.into()),
+                kind: Some("notice".into()),
+                text: Some(text.into()),
+                ..Default::default()
+            })
+            .unwrap()
+            .len()
+    };
+
+    // Case 1: transient retained-for-retry (< 2s) settles quietly with no failure or slow notice.
+    {
+        let (_worktree, _app, _cleanup, runtime, session_id, agent_id, hold, dispatch) =
+            setup_completed_abort_case("row2111-transient").await;
+        runtime.spawn_workflow_prompt_dispatches(crate::runtime::state::WorkflowPromptDispatches {
+            completed_prompt_aborts: vec![dispatch],
+            ..Default::default()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while hold.attempts() < 3 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("completed_prompt_aborts loop should retry while cleanup is retained");
+        assert_eq!(
+            notice_count(&runtime, &session_id, FAILED),
+            0,
+            "retained-for-retry cleanup must not report a cleanup failure"
+        );
+        assert_eq!(
+            notice_count(&runtime, &session_id, SLOW),
+            0,
+            "fast retry must not report slow cleanup before the slow threshold"
+        );
+        hold.release();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while runtime
+                .owned
+                .session_snapshot(&session_id)
+                .unwrap()
+                .active_prompt_for_agent(&agent_id)
+                .is_some()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("prompt must settle once process cleanup finishes");
+        assert_eq!(notice_count(&runtime, &session_id, FAILED), 0);
+        assert_eq!(notice_count(&runtime, &session_id, SLOW), 0);
+    }
+
+    // Case 2: slow retained-for-retry (>= 2s) reports slow once, never failure; a real
+    // non-retryable failure is still reported once and settles cleanly once cleared.
+    {
+        let (_worktree, _app, _cleanup, runtime, session_id, agent_id, hold, dispatch) =
+            setup_completed_abort_case("row2111-slow-and-fail").await;
+        runtime.spawn_workflow_prompt_dispatches(crate::runtime::state::WorkflowPromptDispatches {
+            completed_prompt_aborts: vec![dispatch],
+            ..Default::default()
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            while notice_count(&runtime, &session_id, SLOW) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("slow retained-for-retry cleanup must emit the slow notice once");
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+        assert_eq!(
+            notice_count(&runtime, &session_id, SLOW),
+            1,
+            "slow cleanup notice must not repeat on subsequent retries"
+        );
+        assert_eq!(
+            notice_count(&runtime, &session_id, FAILED),
+            0,
+            "slow retained-for-retry cleanup must not report a failure"
+        );
+
+        hold.fail(true);
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while notice_count(&runtime, &session_id, FAILED) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("non-retryable cleanup error must still report a cleanup failure");
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        assert_eq!(
+            notice_count(&runtime, &session_id, FAILED),
+            1,
+            "non-retryable cleanup failure must be reported once"
+        );
+
+        hold.fail(false);
+        hold.release();
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            while runtime
+                .owned
+                .session_snapshot(&session_id)
+                .unwrap()
+                .active_prompt_for_agent(&agent_id)
+                .is_some()
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("prompt must settle once failure clears and cleanup completes");
+        assert_eq!(notice_count(&runtime, &session_id, SLOW), 1);
+        assert_eq!(notice_count(&runtime, &session_id, FAILED), 1);
+    }
+}

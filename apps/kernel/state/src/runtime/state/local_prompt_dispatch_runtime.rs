@@ -1801,21 +1801,11 @@ impl KernelRuntimeState {
         for dispatch in dispatches.completed_prompt_aborts {
             let state = self.clone();
             tokio::spawn(async move {
-                let mut reported_cleanup_failure = false;
-                loop {
-                    match state.finish_owned_prompt_abort(&dispatch, false).await {
-                        Ok(()) => break,
-                        Err(error) => {
-                            if !reported_cleanup_failure {
-                                state.record_prompt_abort_failure(&dispatch, &error);
-                                reported_cleanup_failure = true;
-                            }
-                            // The acknowledgement does not release a still-owned
-                            // process or a received batch awaiting publication.
-                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        }
-                    }
-                }
+                // The acknowledgement does not release a still-owned
+                // process or a received batch awaiting publication.
+                state
+                    .finish_owned_prompt_abort_with_retry(&dispatch, false)
+                    .await;
             });
         }
         for (session_id, agent_id) in dispatches.project_queue_promotions {
