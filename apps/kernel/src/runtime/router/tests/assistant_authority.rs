@@ -1413,3 +1413,241 @@ fn assistant_focuses_and_cycles_agents_while_sitter_guest_and_external_stay_refu
 }
 
 mod parity;
+
+#[test]
+fn row_2400_assistant_attach_keeps_full_terminal_while_other_agents_stay_automation_only() {
+    std::thread::Builder::new()
+        .name("assistant-attach-full-terminal".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant-attach-full");
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (_assistant, assistant_token, sitter_token) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    let (room_id, sitter_agent_id) = {
+                        let app = app.lock().await;
+                        let room_id = app
+                            .sessions()
+                            .list_sessions()
+                            .into_iter()
+                            .find(|session| session.assistant().is_none())
+                            .expect("sitter room")
+                            .id()
+                            .to_string();
+                        let sitter_agent_id = app
+                            .agents()
+                            .get_session_agents(&room_id)
+                            .into_iter()
+                            .next()
+                            .expect("sitter agent")
+                            .id()
+                            .to_string();
+                        (room_id, sitter_agent_id)
+                    };
+
+                    // 1. Assistant requesting FullTerminal gets FullTerminal (not AutomationOnly).
+                    let attached = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "AttachToSession": {
+                                "session_id": room_id,
+                                "client_id": "assistant-full-terminal",
+                                "capability_level": "FullTerminal",
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant must attach to the owner's Room");
+                    assert_eq!(
+                        attached["SessionAttached"]["attachment"]["capability_level"],
+                        "FullTerminal",
+                        "Row 2400: Assistant AttachToSession(FullTerminal) must stay FullTerminal"
+                    );
+                    let assistant_attachment_id = attached["SessionAttached"]["attachment"]["id"]
+                        .as_str()
+                        .expect("assistant attachment id")
+                        .to_string();
+
+                    // InteractiveStructured is preserved for an Assistant as well.
+                    let structured = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "AttachToSession": {
+                                "session_id": room_id,
+                                "client_id": "assistant-structured",
+                                "capability_level": "InteractiveStructured",
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant must attach with InteractiveStructured");
+                    assert_eq!(
+                        structured["SessionAttached"]["attachment"]["capability_level"],
+                        "InteractiveStructured",
+                        "Assistant AttachToSession(InteractiveStructured) must stay InteractiveStructured"
+                    );
+
+                    // 2. Assistant can use its FullTerminal attachment for terminal-capability
+                    //    operations (ReadDirectoryTree) and SubmitPrompt even with room_agent_tools on.
+                    let tree = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "ReadDirectoryTree": {
+                                "session_id": room_id,
+                                "attachment_id": assistant_attachment_id,
+                                "path": null,
+                                "max_depth": 1,
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant FullTerminal attachment must pass capability_context");
+                    assert!(
+                        tree.get("DirectoryTreeRead").is_some(),
+                        "expected DirectoryTreeRead response, got {tree}"
+                    );
+
+                    let prompt_res = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "SubmitPrompt": {
+                                "session_id": room_id,
+                                "attachment_id": assistant_attachment_id,
+                                "target_agent_id": sitter_agent_id,
+                                "prompt": "check status",
+                                "attachments": [],
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant must be allowed to SubmitPrompt using its FullTerminal attachment");
+                    assert!(
+                        prompt_res.get("PromptSubmitted").is_some(),
+                        "expected PromptSubmitted response, got {prompt_res}"
+                    );
+
+                    // 3. Ordinary Room agent stays downgraded to AutomationOnly and cannot borrow
+                    //    a FullTerminal attachment for SubmitPrompt (SB-01 preserved).
+                    let sitter_attached = kernel_request(
+                        &router,
+                        &sitter_token,
+                        serde_json::json!({
+                            "AttachToSession": {
+                                "session_id": room_id,
+                                "client_id": "sitter-wants-full",
+                                "capability_level": "FullTerminal",
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("sitter attach should still succeed as AutomationOnly");
+                    assert_eq!(
+                        sitter_attached["SessionAttached"]["attachment"]["capability_level"],
+                        "AutomationOnly",
+                        "ordinary Room agent must stay downgraded to AutomationOnly"
+                    );
+                    let sitter_borrow_err = kernel_request(
+                        &router,
+                        &sitter_token,
+                        serde_json::json!({
+                            "SubmitPrompt": {
+                                "session_id": room_id,
+                                "attachment_id": assistant_attachment_id,
+                                "target_agent_id": sitter_agent_id,
+                                "prompt": "borrow full terminal",
+                                "attachments": [],
+                            }
+                        }),
+                    )
+                    .await
+                    .expect_err("ordinary Room agent must not borrow a FullTerminal attachment");
+                    assert!(
+                        sitter_borrow_err.contains("automated prompts require an automated attachment"),
+                        "unexpected sitter refusal: {sitter_borrow_err}"
+                    );
+
+                    // 4. External agent stays downgraded to AutomationOnly and cannot borrow a
+                    //    FullTerminal attachment for SubmitPrompt.
+                    let external_grant = router
+                        .runtime_state()
+                        .insert_access_grant_for_test(&room_id);
+                    let ext_attach_req = LocalDaemonRequest::AttachToSession(
+                        AttachToSessionRequest {
+                            session_id: room_id.clone(),
+                            client_id: "external-wants-full".to_string(),
+                            capability_level: ClientCapabilityLevel::FullTerminal,
+                        },
+                    );
+                    let mut ext_attach_cmd = KernelCommand::from_local_request(
+                        "ext-attach-2400",
+                        None,
+                        None,
+                        &ext_attach_req,
+                    );
+                    ext_attach_cmd.caller.caller_id = external_grant.clone();
+                    ext_attach_cmd.caller.connection_class =
+                        Some(crate::local::KernelConnectionClass::ExternalAgent);
+                    ext_attach_cmd.caller.user_id =
+                        Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+                    let LocalDaemonResponse::SessionAttached {
+                        attachment: ext_attachment,
+                    } = router
+                        .dispatch(ext_attach_cmd, ext_attach_req)
+                        .await
+                        .expect("external agent attach should succeed as AutomationOnly")
+                    else {
+                        panic!("expected SessionAttached for external agent");
+                    };
+                    assert_eq!(
+                        ext_attachment.capability_level(),
+                        ClientCapabilityLevel::AutomationOnly,
+                        "external agent must stay downgraded to AutomationOnly"
+                    );
+                    let ext_prompt_req = LocalDaemonRequest::SubmitPrompt(SubmitPromptRequest {
+                        session_id: room_id.clone(),
+                        attachment_id: assistant_attachment_id.clone(),
+                        target_agent_id: Some(sitter_agent_id.clone()),
+                        prompt: "external borrow full terminal".to_string(),
+                        attachments: vec![],
+                    });
+                    let mut ext_prompt_cmd = KernelCommand::from_local_request(
+                        "ext-prompt-2400",
+                        None,
+                        None,
+                        &ext_prompt_req,
+                    );
+                    ext_prompt_cmd.caller.caller_id = external_grant;
+                    ext_prompt_cmd.caller.connection_class =
+                        Some(crate::local::KernelConnectionClass::ExternalAgent);
+                    ext_prompt_cmd.caller.user_id =
+                        Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+                    let ext_borrow_err = router
+                        .dispatch(ext_prompt_cmd, ext_prompt_req)
+                        .await
+                        .expect_err("external agent must not borrow a FullTerminal attachment");
+                    assert!(
+                        ext_borrow_err
+                            .to_string()
+                            .contains("automated prompts require an automated attachment"),
+                        "unexpected external-agent refusal: {ext_borrow_err}"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
