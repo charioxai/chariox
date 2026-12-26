@@ -7853,3 +7853,153 @@ test("row 2532: agent foreground open/navigate grants one-document userGesture p
   assert.equal(manualPlayCalls, 0);
   assert.deepEqual(outcome, { resumed: 2, unmuted: 1 });
 }, { realCdp: true }));
+
+test("Row 2016: slow-disk Extensions.loadUnpacked timeout at startup keeps tabGroups recoverable for headed setLayout, display, and resize", () => using(async ({ host, chromium, connection, pages }) => {
+  const { TAB_GROUPS_EXTENSION_ID, TAB_GROUPS_REVISION_CHECK } = await import("./kernel-browser-tab-groups.mjs");
+  chromium.desktop = { binding: () => ({ display: ":99" }), isLive: () => true };
+  chromium.display = ":99";
+  chromium.scale = 1;
+  chromium.browserPid = 4242;
+  host.nativeComputer = { primeKeyboard: async () => {}, close: async () => {} };
+  let loadAttempts = 0;
+  let workerReady = false;
+  const keepalives = [];
+  const origSend = connection.send;
+  connection.send = async (method, params, session, options) => {
+    if (method === "Extensions.loadUnpacked") {
+      loadAttempts++;
+      if (loadAttempts === 1) {
+        throw Object.assign(new Error("browser CDP method Extensions.loadUnpacked timed out after 12000ms"), { code: "browser_cdp_timeout" });
+      }
+      workerReady = true;
+      return { id: TAB_GROUPS_EXTENSION_ID };
+    }
+    if (method === "Extensions.uninstall") return {};
+    if (method === "Target.getTargets") {
+      const base = await origSend(method, params, session, options);
+      if (workerReady) {
+        base.targetInfos.push({ type: "service_worker", targetId: "sw-r2016", url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js` });
+      }
+      return base;
+    }
+    if (method === "Target.attachToTarget" && params?.targetId === "sw-r2016") return { sessionId: "session-sw-r2016" };
+    if (session === "session-sw-r2016" && method === "Runtime.evaluate") {
+      if (params?.expression === TAB_GROUPS_REVISION_CHECK) return { result: { value: true } };
+      if (params?.expression?.startsWith("charioxTabs.keepalive(")) {
+        keepalives.push(params.expression);
+        return { result: { value: true } };
+      }
+      if (params?.expression?.startsWith("charioxTabs.viewport(")) {
+        const targetId = [...pages.keys()].find(id => id !== host.keepaliveTarget) ?? null;
+        return { result: { value: targetId ? { target_id: targetId, width: 1280, height: 800 } : null } };
+      }
+      if (params?.expression?.startsWith("charioxTabs.tabWindow(")) {
+        const targetId = [...pages.keys()].find(id => id !== host.keepaliveTarget) ?? null;
+        return { result: { value: targetId ? { target_id: targetId, width: 1280, height: 800, window_id: 1, active: true } : null } };
+      }
+      if (params?.expression?.startsWith("charioxTabs.active(")) {
+        const targetId = [...pages.keys()].find(id => id !== host.keepaliveTarget) ?? null;
+        return { result: { value: targetId } };
+      }
+      return { result: { value: true } };
+    }
+    return origSend(method, params, session, options);
+  };
+
+  // Startup open succeeds even though initial Extensions.loadUnpacked timed out on a slow disk.
+  const opened = await host.request({ op: "open", url: "https://example.test/video" });
+  assert.ok(opened.tab_id);
+  assert.ok(host.tabGroups, "timed-out startup load must not permanently discard host.tabGroups");
+
+  // Once Chrome finishes loading the extension (or reloads on retry), setLayout must succeed instead of
+  // refusing every mirror/display/resize attempt with user_domain_stale_reference forever.
+  const tab = host.tabs.get(opened.tab_id);
+  await host.setLayout(tab, "sub-1", { width: 1000, height: 700 });
+  assert.deepEqual(host.pageSize(opened.tab_id), { width: 1000, height: 700 });
+  assert.ok(keepalives.some(expr => expr.includes(JSON.stringify(host.keepaliveTarget))),
+    "keepalive target must be replayed once the deferred tabGroups session connects");
+}));
+
+test("Row 2016: setLayout converts transient tabGroups unavailability into retryable user_domain_stale_reference", () => using(async ({ host, chromium }) => {
+  const opened = await host.request({ op: "open", url: "https://example.test/video" });
+  const tab = host.tabs.get(opened.tab_id);
+  chromium.desktop = { binding: () => ({ display: ":99" }), isLive: () => true };
+  host.browser.nativeViewport = async () => { throw new Error("MP-11: kernel tab-groups extension unavailable"); };
+  await assert.rejects(
+    host.setLayout(tab, "sub-1", { width: 1000, height: 700 }),
+    error => error?.code === "user_domain_stale_reference",
+    "transient tabGroups recovery must surface retryable stale_reference, not an unrecoverable host failure",
+  );
+}));
+
+test("Row 2016: failed startNow after deferred tabGroups timeout closes the deferred helper without leaking listeners", () => using(async ({ host, connection, handlers }) => {
+  const origSend = connection.send;
+  connection.send = async (method, params, session, options) => {
+    if (method === "Extensions.loadUnpacked") {
+      throw Object.assign(new Error("browser CDP method Extensions.loadUnpacked timed out after 12000ms"), { code: "browser_cdp_timeout" });
+    }
+    if (method === "Runtime.evaluate" && params?.expression?.includes("'popup")) {
+      return { result: { value: false } };
+    }
+    return origSend(method, params, session, options);
+  };
+  await assert.rejects(host.request({ op: "open", url: "about:blank" }), /keepalive window unavailable/);
+  assert.equal(host.tabGroups, null);
+  assert.equal(handlers.size, 0, "failed startup must release all CDP listeners including deferred tabGroups");
+}));
+
+test("Row 2016: slow-disk keepalive worker startup unavailability defers tabGroups instead of failing startNow", () => using(async ({ host, chromium, connection, pages }) => {
+  const { TAB_GROUPS_EXTENSION_ID, TAB_GROUPS_REVISION_CHECK } = await import("./kernel-browser-tab-groups.mjs");
+  chromium.desktop = { binding: () => ({ display: ":99" }), isLive: () => true };
+  chromium.display = ":99";
+  chromium.scale = 1;
+  chromium.browserPid = 4242;
+  host.nativeComputer = { primeKeyboard: async () => {}, close: async () => {} };
+  let workerReady = false;
+  let loadCalls = 0;
+  const origSend = connection.send;
+  connection.send = async (method, params, session, options) => {
+    if (method === "Extensions.loadUnpacked") {
+      loadCalls++;
+      // Succeed on initial load and on post-startup reload; worker only comes up once startup completes.
+      if (loadCalls >= 3) workerReady = true;
+      return { id: TAB_GROUPS_EXTENSION_ID };
+    }
+    if (method === "Extensions.uninstall") return {};
+    if (method === "Target.getTargets") {
+      const base = await origSend(method, params, session, options);
+      if (workerReady) {
+        base.targetInfos.push({ type: "service_worker", targetId: "sw-keepalive", url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js` });
+      }
+      return base;
+    }
+    if (method === "Target.attachToTarget" && params?.targetId === "sw-keepalive") return { sessionId: "session-sw-keepalive" };
+    if (session === "session-sw-keepalive" && method === "Runtime.evaluate") {
+      if (params?.expression === TAB_GROUPS_REVISION_CHECK) return { result: { value: true } };
+      if (params?.expression?.startsWith("charioxTabs.viewport(")) {
+        const targetId = [...pages.keys()].find(id => id !== host.keepaliveTarget) ?? null;
+        return { result: { value: targetId ? { target_id: targetId, width: 1280, height: 800 } : null } };
+      }
+      return { result: { value: true } };
+    }
+    return origSend(method, params, session, options);
+  };
+
+  // Speed up worker polling inside this unit test by injecting a fast worker() once created.
+  const origKeepalive = (await import("./kernel-browser-tab-groups.mjs")).ChromeTabGroups.prototype.worker;
+  (await import("./kernel-browser-tab-groups.mjs")).ChromeTabGroups.prototype.worker = async function () {
+    const res = await this.connection.send("Target.getTargets");
+    return res.targetInfos.find(t => t.type === "service_worker" && t.url.startsWith(`chrome-extension://${TAB_GROUPS_EXTENSION_ID}/`)) ?? null;
+  };
+  try {
+    const opened = await host.request({ op: "open", url: "https://example.test/slow-worker" });
+    assert.ok(opened.tab_id);
+    assert.ok(host.tabGroups, "slow keepalive worker must keep host.tabGroups recoverable");
+    workerReady = true;
+    const tab = host.tabs.get(opened.tab_id);
+    await host.setLayout(tab, "sub-1", { width: 960, height: 640 });
+    assert.deepEqual(host.pageSize(opened.tab_id), { width: 960, height: 640 });
+  } finally {
+    (await import("./kernel-browser-tab-groups.mjs")).ChromeTabGroups.prototype.worker = origKeepalive;
+  }
+}));

@@ -12,6 +12,7 @@ import { setTimeout as delay } from "node:timers/promises";
 // The id is derived from this public key (no private key exists for it).
 const key = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwYnjYNb6F8Ak7OPn0a85KRhnnRvl5QsdWIl3tFtHPubMMulPEXLM8cmUT8vgE3lmHYkwpPAowsy9nSQJIvGg72eSsOQDqcieYRlY6mrrHOQq8SGfdYN5R/a5iEzOivE4q9GaM/dIQ11NYMs2X45oL172k2rvsZ0QqbC/oEMhWAwFrHidbB3yx/O7txxTz6Ds0/o97sSGHGvdsM1dtLN0nvOJkYbX6PFEADq3wP/eQzfiPsda6rH4whZejgrFDyuOXMv7dfjHFLWseuVG7XCPMB0vBBULhhLrDoTezQAteqBOmsAuRTAhws60ucpF8J1b3vvu/HcZBCwygdTmV/5o3QIDAQAB";
 export const TAB_GROUPS_EXTENSION_ID = "ecideajikgeiboaphimcgeahicjgcfea";
+export const TAB_GROUPS_LOAD_TIMEOUT_MS = 12_000;
 export const TAB_AUDIO_BINDING = "__charioxBrowserAudio";
 export const TAB_AUDIO_OFFSCREEN_PATH = "/offscreen.html";
 const manifest = { manifest_version: 3, name: "Chariox tab groups", version: "1", key, permissions: ["tabs", "tabGroups", "debugger", "favicon", "tabCapture", "offscreen"], background: { service_worker: "sw.js" } };
@@ -587,7 +588,7 @@ const colorOf = label => colors[[...label].reduce((sum, c) => (sum * 31 + c.code
 
 export class ChromeTabGroups {
   constructor(connection, onChange, onAudioEvent = null) {
-    this.connection = connection; this.session = null; this.signature = "[]"; this.syncEpoch = 0; this.agentOpeners = new Map();
+    this.connection = connection; this.session = null; this.everAttached = false; this.signature = "[]"; this.syncEpoch = 0; this.agentOpeners = new Map();
     this.closeAbort = new AbortController();
     this.onAudioEvent = onAudioEvent;
     this.audioOff = typeof onAudioEvent === "function" && typeof connection.subscribe === "function"
@@ -600,8 +601,10 @@ export class ChromeTabGroups {
       : null;
     this.nativeState=new NativeTabState(connection,()=>{this.session=null;},onChange);
   }
-  async load(directory) {
-    const { id } = await this.connection.send("Extensions.loadUnpacked", { path: directory });
+  async load(directory, { timeoutMs = TAB_GROUPS_LOAD_TIMEOUT_MS } = {}) {
+    // Row 2016: cold Chromium on a slow disk can take >5s to unpack and register the
+    // component extension; pass a startup-sized CDP timeout instead of the 5s pipe default.
+    const { id } = await this.connection.send("Extensions.loadUnpacked", { path: directory }, undefined, { timeoutMs });
     if (id !== TAB_GROUPS_EXTENSION_ID) throw new Error("MP-11: unexpected kernel tab-groups extension id");
     this.directory = directory;
   }
@@ -622,12 +625,14 @@ export class ChromeTabGroups {
     if(this.session)return this.session;
     return this.connecting??=(async()=>{
       // Removal/disablement never revives a cached native owner snapshot.
-      let worker=await this.worker(10);
+      // Row 2016: on a cold slow-disk launch wait longer before concluding the worker is missing
+      // so we do not needlessly uninstall and reload an extension whose service worker is still starting.
+      let worker=await this.worker(this.directory&&!this.everAttached?30:10);
       if(this.nativeState.closed)throw Error('MP-11: native state observer closed');
       if(!worker&&this.directory){
         await this.connection.send("Extensions.uninstall",{id:TAB_GROUPS_EXTENSION_ID}).catch(()=>{});
         if(this.nativeState.closed)throw Error('MP-11: native state observer closed');
-        await this.load(this.directory);this.signature="[]";worker=await this.worker(40);
+        await this.load(this.directory);this.signature="[]";worker=await this.worker(60);
       }
       if(this.nativeState.closed)throw Error('MP-11: native state observer closed');
       if(!worker)throw Error("MP-11: kernel tab-groups extension unavailable");
@@ -646,7 +651,7 @@ export class ChromeTabGroups {
         if(result?.value===true){
           if(this.keepaliveTarget)await this.connection.send("Runtime.evaluate",{expression:`charioxTabs.keepalive(${JSON.stringify(this.keepaliveTarget)})`,awaitPromise:true},sessionId);
           if(this.nativeState.closed)throw Error('MP-11: native state observer closed');
-          this.session=sessionId;return sessionId;
+          this.session=sessionId;this.everAttached=true;return sessionId;
         }
         this.nativeState.detach();this.signature="[]";
         if(attempt)throw Error("MP-11: kernel tab-groups extension unavailable");

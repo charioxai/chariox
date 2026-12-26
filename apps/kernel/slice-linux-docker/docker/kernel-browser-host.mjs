@@ -534,23 +534,52 @@ export class KernelBrowserHost {
     this.watchedWindows.clear();
     this.chromeWindows.retire('browser_generation');
     // Publish the new generation before any restoration, so old references never revive.
+    let deferredTabGroups = null;
     try {
       const connection = await this.browser.ensureConnection();
       await this.lockdown(connection);
       await this.downloads.start(connection, this.browser);
       // MP-08/MP-11: agent Tabs are grouped under the agent's name in the native strip.
-      // Attribution UI only: a browser without the component extension still works.
+      // Headed Linux displays, mirrors and resizes also depend on its native viewport/window reads.
       this.tabGroups = new ChromeTabGroups(connection, () => this.stateSignal.notify(), event => this.audio.onCaptureEvent(event));
       this.browser.nativeViewport = target => this.tabGroups?.viewport(target) ?? null;
       // The Tab the native window shows now (fresh read): a hidden Tab's screenshot needs no presentation restore.
       this.browser.nativeActiveTarget = () => this.tabGroups?.active?.() ?? null;
-      try { await this.tabGroups.load(await writeTabGroupsExtension(this.chromium.filesRoot ?? this.root)); } catch { this.tabGroups?.close?.();this.tabGroups = null; this.timing('tab_groups_unavailable', timestamp()); }
+      let tabGroupsDir = null;
+      try {
+        tabGroupsDir = await writeTabGroupsExtension(this.chromium.filesRoot ?? this.root);
+        await this.tabGroups.load(tabGroupsDir);
+      } catch (error) {
+        if (error?.code === 'browser_cdp_timeout' && tabGroupsDir && connection.isOpen?.() !== false) {
+          // Row 2016: on a very slow disk Extensions.loadUnpacked can time out during cold startup.
+          // Defer instead of discarding tabGroups permanently so startup finishes inside the host budget
+          // and the first live viewer read (or background warm-up) attaches/reloads the extension.
+          this.tabGroups.directory = tabGroupsDir;
+          deferredTabGroups = this.tabGroups;
+          this.tabGroups = null;
+          this.timing('tab_groups_load_deferred', timestamp());
+        } else {
+          this.tabGroups?.close?.(); this.tabGroups = null; this.timing('tab_groups_unavailable', timestamp());
+        }
+      }
       const { targetInfos = [] } = await connection.send("Target.getTargets");
       // Headed Chromium exits when its last page closes. Keep one internal blank
       // target so startup and closing the last user tab never stop the browser.
       const pages = targetInfos.filter(target => target.type === "page");
       this.keepaliveTarget = await this.openKeepalive(connection, pages);
-      await this.tabGroups?.keepalive(this.keepaliveTarget);
+      if (this.tabGroups) {
+        try {
+          await this.tabGroups.keepalive(this.keepaliveTarget);
+        } catch (error) {
+          if ((error?.code === 'browser_cdp_timeout' || error?.message === 'MP-11: kernel tab-groups extension unavailable') && this.tabGroups.directory && connection.isOpen?.() !== false) {
+            deferredTabGroups = this.tabGroups;
+            this.tabGroups = null;
+            this.timing('tab_groups_load_deferred', timestamp());
+          } else {
+            throw error;
+          }
+        }
+      }
       for (const target of (await connection.send("Target.getTargets")).targetInfos.filter(target => target.type === "page")) {
         if (target.targetId !== this.keepaliveTarget) {
           await connection.send("Target.closeTarget", { targetId: target.targetId });
@@ -616,8 +645,23 @@ export class KernelBrowserHost {
       await this.rebindWindows();
       await this.restoreWindowLayout(saved.window_layout, signal);
       this.recovery.watch(connection);
+      if (deferredTabGroups) {
+        deferredTabGroups.keepaliveTarget = this.keepaliveTarget;
+        this.tabGroups = deferredTabGroups;
+        const pendingGroups = deferredTabGroups;
+        deferredTabGroups = null;
+        void pendingGroups.ensureSession().then(() => {
+          if (this.tabGroups !== pendingGroups) return;
+          if (this.savedGroups?.length) void this.applyTabGroups().catch(() => {});
+          void this.rebindWindows().catch(() => {});
+        }, () => {});
+      }
       this.stateSignal.notify();
-    } catch (error) { await this.stopNow({ recovering: true, preserveDesktop }); throw error; }
+    } catch (error) {
+      deferredTabGroups?.close?.();
+      await this.stopNow({ recovering: true, preserveDesktop });
+      throw error;
+    }
   }
   nativeWindowInventoryAvailable() {
     return Boolean(process.env.CHARIOX_BROWSER_DISPLAY_NATIVE_WORKER);
@@ -916,7 +960,14 @@ export class KernelBrowserHost {
   async setLayout(tab, subscriptionId, layout, prefetchedNative) {
     if(subscriptionId!=='resize'&&this.layouts.get(tab.tab_id)?.subscriptionId==='resize')return;
     if(this.chromium.desktop) {
-      const native=await (prefetchedNative ?? this.browser.nativeViewport?.(tab.target_id));
+      let native;
+      try { native=await (prefetchedNative ?? this.browser.nativeViewport?.(tab.target_id)); }
+      catch (error) {
+        if (isTransientTabGroupsError(error, { stale: this.tabs.get(tab.tab_id)?.target_id !== tab.target_id, connection: this.browser?.connection })) {
+          throw new UserDomainRefusal('stale_reference');
+        }
+        throw error;
+      }
       if(native?.target_id!==tab.target_id||![native?.width,native?.height].every(n=>Number.isSafeInteger(n)&&n>=2))throw new UserDomainRefusal('stale_reference');
       // The shared desktop includes Chrome's band and window decorations.
       // Emulation beyond its real page produces uncapturable canvas margins.
