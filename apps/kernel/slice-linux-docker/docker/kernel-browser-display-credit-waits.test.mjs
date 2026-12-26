@@ -311,3 +311,160 @@ test("resting non-native display delivers exact still once without re-running fr
     await stream.close();
   }
 });
+function makeRestingProducerFixture({ exact = true, repair = null, refinerActive = null, pushedAt = 0, nowMs = 5_000 } = {}) {
+  let clock = nowMs;
+  const waits = [];
+  let wakeFn = null;
+  const stream = {
+    tab_id: "tab-1",
+    parked: false,
+    silent: false,
+    codec: "avc1.420033",
+    exact,
+    repair,
+    pushedAt,
+    producer: {
+      waitReady(ms, signal) {
+        waits.push(ms);
+        return new Promise((resolve) => {
+          const done = () => {
+            signal?.removeEventListener("abort", done);
+            wakeFn = null;
+            resolve();
+          };
+          wakeFn = () => { done(); };
+          signal?.addEventListener("abort", done, { once: true });
+          // Simulate virtual clock advancing by ms when nothing wakes early.
+          setImmediate(() => {
+            if (!wakeFn) return;
+            clock += ms;
+            done();
+          });
+        });
+      },
+    },
+    refiner: { quietNativeMs: 50, active: refinerActive },
+    regionSource: {
+      tab: { tab_id: "tab-1", target_id: "t1", document_id: "doc-1" },
+      changedAt: 0,
+      valid: () => true,
+      sample: () => null,
+      closed: false,
+      allowed: () => true,
+      policy: { unknown: false, values: [], targets: [] },
+    },
+    regionLease: { isAlive: () => true },
+    regionWindow: { isCurrent: () => true },
+    resetForDelivery() {},
+    acceptsCredit: () => true,
+  };
+  const host = {
+    generation: 1,
+    protection: stream.regionSource.policy,
+    compositors: new Map(),
+    inputEpochs: new Map(),
+    inputChangedAt: new Map(),
+    compositorFor: async () => stream.regionSource,
+    timing: () => {},
+  };
+  return { stream, host, waits, now: () => clock, wakeEarly: () => wakeFn?.() };
+}
+
+test("resting settled displayPushCredit uses extended idle budget (750 ms) instead of 10 Hz (100 ms)", async () => {
+  const { stream, host, waits, now } = makeRestingProducerFixture({ exact: true, pushedAt: 1_000, nowMs: 5_000 });
+  const reply = await displayPushCredit(
+    host,
+    stream,
+    { generation: 1, after_sequence: 1, push: { reset: false } },
+    undefined,
+    { now },
+  );
+  assert.equal(reply.frame_sent, false);
+  assert.equal(waits.length, 1);
+  assert.equal(waits[0], 750, "resting settled display must wait 750 ms instead of polling at 100 ms");
+});
+
+test("active, non-exact, recently pushed, refining, repairing, or reset displayPushCredit keeps 100 ms budget", async () => {
+  for (const [label, opts, cmd] of [
+    ["recently pushed (500 ms ago)", { exact: true, pushedAt: 4_500, nowMs: 5_000 }, { reset: false }],
+    ["not exact", { exact: false, pushedAt: 1_000, nowMs: 5_000 }, { reset: false }],
+    ["repair pending", { exact: true, repair: [{}], pushedAt: 1_000, nowMs: 5_000 }, { reset: false }],
+    ["refining active", { exact: true, refinerActive: new Promise(() => {}), pushedAt: 1_000, nowMs: 5_000 }, { reset: false }],
+    ["push reset", { exact: true, pushedAt: 1_000, nowMs: 5_000 }, { reset: true }],
+  ]) {
+    const { stream, host, waits, now } = makeRestingProducerFixture(opts);
+    await displayPushCredit(host, stream, { generation: 1, after_sequence: 1, push: cmd }, undefined, { now });
+    assert.equal(waits[0], 100, `${label} must keep 100 ms budget`);
+  }
+});
+
+test("resting settled displayPushCredit still wakes immediately when producer delivers a frame", async () => {
+  let wakeProducer = null;
+  let ready = false;
+  const stream = {
+    tab_id: "tab-1",
+    parked: false,
+    silent: false,
+    codec: "avc1.420033",
+    exact: true,
+    repair: null,
+    pushedAt: 0,
+    producer: {
+      waitReady(ms, signal) {
+        return new Promise((resolve) => {
+          const timer = setTimeout(resolve, ms);
+          wakeProducer = () => { clearTimeout(timer); resolve(); };
+          signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+        });
+      },
+    },
+    refiner: { quietNativeMs: 50, active: null },
+    regionSource: {
+      tab: { tab_id: "tab-1", target_id: "t1", document_id: "doc-1" },
+      changedAt: 0,
+      valid: () => true,
+      sample: () => null,
+      closed: false,
+      allowed: () => true,
+      policy: { unknown: false, values: [], targets: [] },
+    },
+    regionLease: { isAlive: () => true },
+    regionWindow: { isCurrent: () => true },
+    resetForDelivery() {},
+    acceptsCredit: () => true,
+  };
+  const host = {
+    generation: 1,
+    protection: stream.regionSource.policy,
+    compositors: new Map(),
+    inputEpochs: new Map(),
+    inputChangedAt: new Map(),
+    compositorFor: async () => stream.regionSource,
+    timing: () => {},
+  };
+  const ac = new AbortController();
+  const t0 = performance.now();
+  const pending = displayPushCredit(host, stream, { generation: 1, after_sequence: 1, push: { reset: false } }, ac.signal);
+  setTimeout(() => { ready = true; ac.abort(); wakeProducer?.(); }, 15);
+  await pending;
+  assert.equal(ready, true);
+  assert.ok(performance.now() - t0 < 200, "extended idle wait must still wake immediately on event/abort");
+});
+
+test("parked silent displayPushCredit uses extended idle budget (750 ms) when no explicit budget is passed", async () => {
+  const waits = [];
+  const stream = {
+    parked: true,
+    silent: true,
+    standbyDue: () => false,
+    waitUnparked(ms) { waits.push(ms); return Promise.resolve(); },
+    resetForDelivery() {},
+  };
+  const reply = await displayPushCredit(
+    { generation: 1 },
+    stream,
+    { generation: 1, after_sequence: 0, push: { reset: false } },
+  );
+  assert.equal(reply.frame_sent, false);
+  assert.deepEqual(waits, [750]);
+});

@@ -620,7 +620,8 @@ export class DisplayStream {
     } else this.invalidate(true,'park');
     this.regionSource?.park?.(this.silent);
     if (this.parked && !watch && this.keepsChain) this.requestStandby(STANDBY_CATCH_UP, STANDBY_DELAY_MS);
-    if (!this.silent) {
+    if (this.silent) this.producer?.wakeReady?.();
+    else {
       if (this.tabDisplay) this.keyAt = performance.now();
       for (const wake of this.unparkWaiters ?? []) wake(); this.unparkWaiters = null;
     }
