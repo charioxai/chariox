@@ -22,7 +22,7 @@ import { reportUiError } from "./ui-error.js"
 import type { InboxSnapshot } from "./use-notification-banners.js"
 import { isAppOwnRequest } from "./app-requests.js"
 import { useStore } from "./use-store.js"
-import { getTalkAudioStatus, subscribeActiveTalkAudio } from "./talk-audio-state.js"
+import { isActiveTalkAudio, subscribeActiveTalkAudio } from "./talk-audio-state.js"
 
 /** Where a tapped banner leads: the shell's own openers. */
 export interface BannerTargets {
@@ -250,24 +250,22 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
   const held = holding ? queued.filter(item => !isUrgentBanner(item)) : []
   const entry = queued.find(item => !held.includes(item))
   const subscribeTalkAudio = useCallback((listener: () => void) => subscribeActiveTalkAudio(listener, storage), [storage])
-  const readTalkAudio = useCallback(() => getTalkAudioStatus(storage), [storage])
-  const talkAudio = useSyncExternalStore(subscribeTalkAudio, readTalkAudio, readTalkAudio)
-  const talkSilent = talkAudio === "active"
-  const talkPending = talkAudio === "pending"
+  const readTalkSilent = useCallback(() => isActiveTalkAudio(storage), [storage])
+  const talkSilent = useSyncExternalStore(subscribeTalkAudio, readTalkSilent, readTalkSilent)
   const quiet = !entry || isQuietEntry(entry, { doNotDisturb, quietKernels })
-  const audible = Boolean(entry && !hidden && !quiet && !talkSilent && !talkPending && shouldPlayNotificationSound(entry, preferences, { doNotDisturb, quietKernels }))
+  const audible = Boolean(entry && !hidden && !quiet && !talkSilent && shouldPlayNotificationSound(entry, preferences, { doNotDisturb, quietKernels }))
   const soundedArrivals = useRef<Set<string>>(new Set())
   useEffect(() => {
-    if (hidden || talkPending) return
+    if (hidden) return
     let sounds = false
     for (const item of [...held, entry]) {
       if (!item || isQuietEntry(item, { doNotDisturb, quietKernels }) || hasSeenBannerArrival(item, soundedArrivals.current)) continue
-      // Also one that arrives during Talk: it shows silently and does not chime later.
+      // Also one that arrives during Talk (or an unresolved cross-window Talk claim): it shows silently and does not chime later.
       recordBannerArrival(item, soundedArrivals.current)
       if (!talkSilent && shouldPlayNotificationSound(item, preferences, { doNotDisturb, quietKernels })) sounds = true
     }
     if (sounds) playNotificationChime()
-  }, [hidden, holding, queue, entries, entry, doNotDisturb, quietKernels, preferences, talkSilent, talkPending])
+  }, [hidden, holding, queue, entries, entry, doNotDisturb, quietKernels, preferences, talkSilent])
   // After the sound above. A request leaves the queue only when its card stands: one whose card does not load still gets its banner.
   const waits = held.filter(item => !card || !isInCard(card, item)), newest = newestBanner(waits)
   const done = held.filter(item => waits.includes(item) ? item !== newest : card?.open)

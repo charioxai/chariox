@@ -6,7 +6,7 @@
 import type { ClientStorage, ClientStorageKey } from "@chariox/terminal-domain"
 
 const CHANNEL_NAME = "chariox:active-talk-audio"
-const VERIFY_HANDSHAKE_MS = 50
+const STALE_CLAIM_CLEANUP_MS = 50
 
 export const activeTalkAudioStorageKey: ClientStorageKey<readonly string[]> = {
   name: "chariox:active-talk-audio",
@@ -22,8 +22,6 @@ export const activeTalkAudioStorageKey: ClientStorageKey<readonly string[]> = {
     return JSON.stringify(value)
   },
 }
-
-export type TalkAudioStatus = "active" | "pending" | "idle"
 
 type ChannelMessage =
   | { readonly kind: "talk-audio"; readonly tabId: string; readonly active: boolean }
@@ -43,6 +41,7 @@ let unloadBound = false
 let retainers = 0
 let handshakePending = false
 let unverifiedStoredPeers = new Set<string>()
+let prunedStoredPeers = new Set<string>()
 let handshakeTimer: ReturnType<typeof setTimeout> | null = null
 
 function notify(): void {
@@ -77,9 +76,9 @@ function readOtherStoredPeers(storage?: ClientStorage): string[] {
   return readStoredTabs(storage).filter(id => id !== tabId)
 }
 
-function setOwnStoredClaim(active: boolean, storage?: ClientStorage): void {
-  const current = readStoredTabs(storage).filter(id => id !== tabId)
-  if (active) current.push(tabId)
+function setStoredPeerClaim(peerId: string, active: boolean, storage?: ClientStorage): void {
+  const current = readStoredTabs(storage).filter(id => id !== peerId)
+  if (active) current.push(peerId)
   writeStoredTabs(current, storage)
 }
 
@@ -87,6 +86,7 @@ function pruneUnverifiedStoredPeers(): void {
   if (unverifiedStoredPeers.size === 0) return
   const stale = unverifiedStoredPeers
   unverifiedStoredPeers = new Set()
+  for (const id of stale) prunedStoredPeers.add(id)
   const remaining = readStoredTabs().filter(id => !stale.has(id))
   writeStoredTabs(remaining)
 }
@@ -101,7 +101,7 @@ function post(message: ChannelMessage): void {
 
 const onPageUnload = () => {
   if (claims.size > 0) {
-    setOwnStoredClaim(false)
+    setStoredPeerClaim(tabId, false)
     post({ kind: "talk-audio", tabId, active: false })
   }
 }
@@ -126,16 +126,21 @@ function openChannel(storage?: ClientStorage): void {
         return
       }
       if (data.kind !== "talk-audio") return
-      const before = getTalkAudioStatus()
+      const before = isActiveTalkAudio(storage)
       unverifiedStoredPeers.delete(data.tabId)
       if (data.active) {
         remoteActiveTabs.add(data.tabId)
+        if (prunedStoredPeers.delete(data.tabId)) {
+          // A slow peer confirmed after stale-claim cleanup; restore its stored claim for future reloads.
+          setStoredPeerClaim(data.tabId, true)
+        }
         handshakePending = false
         clearHandshakeTimer()
       } else {
+        prunedStoredPeers.delete(data.tabId)
         remoteActiveTabs.delete(data.tabId)
       }
-      if (getTalkAudioStatus() !== before) notify()
+      if (isActiveTalkAudio() !== before) notify()
     }
     channel = ch
     if (!unloadBound && typeof window !== "undefined" && typeof window.addEventListener === "function") {
@@ -145,18 +150,20 @@ function openChannel(storage?: ClientStorage): void {
     }
     if (storedPeers.length > 0) {
       unverifiedStoredPeers = new Set(storedPeers)
+      prunedStoredPeers = new Set()
       handshakePending = true
       clearHandshakeTimer()
       handshakeTimer = setTimeout(() => {
         handshakeTimer = null
-        const before = getTalkAudioStatus()
+        const before = isActiveTalkAudio()
         handshakePending = false
         pruneUnverifiedStoredPeers()
-        if (getTalkAudioStatus() !== before) notify()
-      }, VERIFY_HANDSHAKE_MS)
+        if (isActiveTalkAudio() !== before) notify()
+      }, STALE_CLAIM_CLEANUP_MS)
       ;(handshakeTimer as { unref?: () => void }).unref?.()
     } else {
       unverifiedStoredPeers = new Set()
+      prunedStoredPeers = new Set()
       handshakePending = false
     }
     post({ kind: "talk-audio-query", tabId })
@@ -164,6 +171,7 @@ function openChannel(storage?: ClientStorage): void {
     channel = null
     handshakePending = false
     unverifiedStoredPeers = new Set()
+    prunedStoredPeers = new Set()
   }
 }
 
@@ -172,6 +180,7 @@ function maybeCloseChannel(): void {
   clearHandshakeTimer()
   handshakePending = false
   unverifiedStoredPeers = new Set()
+  prunedStoredPeers = new Set()
   if (channel) {
     try { channel.close() } catch { /* ignore */ }
     channel = null
@@ -202,19 +211,19 @@ export function retainActiveTalkAudioChannel(storage?: ClientStorage): () => voi
 export function claimActiveTalkAudio(storage?: ClientStorage): () => void {
   const token = Symbol("talk-audio")
   const wasLocal = claims.size > 0
-  const before = getTalkAudioStatus(storage)
+  const before = isActiveTalkAudio(storage)
   openChannel(storage)
   claims.add(token)
   if (!wasLocal) {
-    setOwnStoredClaim(true, storage)
+    setStoredPeerClaim(tabId, true, storage)
     post({ kind: "talk-audio", tabId, active: true })
   }
-  if (getTalkAudioStatus(storage) !== before) notify()
+  if (isActiveTalkAudio(storage) !== before) notify()
   return () => {
     if (!claims.delete(token)) return
     const stillLocal = claims.size > 0
     if (!stillLocal) {
-      setOwnStoredClaim(false, storage)
+      setStoredPeerClaim(tabId, false, storage)
       post({ kind: "talk-audio", tabId, active: false })
     }
     if (!isActiveTalkAudio()) notify()
@@ -222,22 +231,16 @@ export function claimActiveTalkAudio(storage?: ClientStorage): () => void {
   }
 }
 
-export function isActiveTalkAudio(): boolean {
-  return claims.size > 0 || remoteActiveTabs.size > 0
-}
-
 /**
- * Current cross-window Talk audio status:
- * - `"active"`: this tab or a confirmed popped-out peer on the same origin is running Talk audio.
- * - `"pending"`: another tab recorded an active Talk claim in shared storage and the brief BroadcastChannel
- *   verification handshake is in flight; callers hold chimes until confirmed or pruned.
- * - `"idle"`: no active Talk audio locally or in another tab.
+ * True whenever notification chimes must stay silent: active local Talk audio, confirmed remote
+ * Talk audio in a popped-out window, or an unresolved stored peer claim during startup verification.
+ * Stale-claim cleanup only clears future arrivals; banners that arrived during uncertainty stay silent.
  */
-export function getTalkAudioStatus(storage?: ClientStorage): TalkAudioStatus {
-  if (claims.size > 0 || remoteActiveTabs.size > 0) return "active"
-  if (handshakePending) return "pending"
-  if (!channel && readOtherStoredPeers(storage).length > 0) return "pending"
-  return "idle"
+export function isActiveTalkAudio(storage?: ClientStorage): boolean {
+  if (claims.size > 0 || remoteActiveTabs.size > 0) return true
+  if (handshakePending) return true
+  if (!channel && readOtherStoredPeers(storage).length > 0) return true
+  return false
 }
 
 export function subscribeActiveTalkAudio(listener: () => void, storage?: ClientStorage): () => void {

@@ -228,7 +228,7 @@ test("Talk in a popped-out window silences notification chimes in the main windo
   assert.equal(chimes.count(), 2, "new notice after pop-out Talk chimes")
 })
 
-test("First banner on startup/cold banner load does not chime while an already-speaking pop-out replies asynchronously", async t => {
+test("First banner on startup/cold banner load does not chime even when an already-speaking pop-out replies AFTER the cleanup timeout", async t => {
   const { createElement } = await import("react")
   const { createRoot } = await import("react-dom/client")
   const { NotificationBanners } = await import("./notification-banner.js")
@@ -251,10 +251,11 @@ test("First banner on startup/cold banner load does not chime while an already-s
       if (!peers) return
       for (const peer of [...peers]) {
         if (peer === this || peer.closed) continue
+        // 45 ms per leg (90 ms round-trip) deliberately exceeds the 50 ms stale-claim cleanup window.
         const timer = setTimeout(() => {
           timers.delete(timer)
           if (!peer.closed) peer.onmessage?.({ data } as MessageEvent)
-        }, 15)
+        }, 45)
         timers.add(timer)
       }
     }
@@ -358,17 +359,19 @@ test("First banner on startup/cold banner load does not chime while an already-s
       storage,
     }))
   })
-  await settle(90)
+  // Wait past BOTH the 50 ms cleanup window and the 90 ms delayed peer reply: zero chimes at any point.
+  await settle(150)
   const b1 = host.querySelector<HTMLElement>("[data-notification-banner]")
   assert.ok(b1, "first banner shows visibly on startup")
-  assert.equal(b1.dataset.bannerSound, "muted", "first banner during already-active pop-out Talk stays muted")
-  assert.equal(chimes.count(), 0, "first banner must not chime before async pop-out handshake completes")
+  assert.equal(b1.dataset.bannerSound, "muted", "first banner stays muted even when peer reply arrives after cleanup timeout")
+  assert.equal(chimes.count(), 0, "first banner must never chime when active reply arrives after cleanup timeout")
+  assert.equal(raw.get("chariox:active-talk-audio"), JSON.stringify(["popout-already-talking"]), "slow peer's stored claim is restored upon confirmation")
 
   // Pop-out finishes Talk: first banner does not chime retroactively, next notice chimes normally.
   popoutTalking = false
   raw.set("chariox:active-talk-audio", "[]")
   await act(async () => { popoutChannel.postMessage({ kind: "talk-audio", tabId: "popout-already-talking", active: false }) })
-  await settle(60)
+  await settle(80)
   assert.equal(chimes.count(), 0, "ending pop-out Talk does not retroactively chime the first banner")
 
   await act(async () => { host.querySelector<HTMLElement>("[data-action='close-notification-banner']")?.click() })
@@ -391,7 +394,7 @@ test("First banner on startup/cold banner load does not chime while an already-s
   assert.equal(chimes.count(), 1, "subsequent notice after pop-out Talk ends plays one chime")
 })
 
-test("Stale Talk claim from a crashed pop-out is pruned after handshake timeout so first banner still chimes", async t => {
+test("Stale Talk claim from a crashed pop-out keeps the uncertain startup banner silent, prunes storage, and lets subsequent banners chime", async t => {
   const { createElement } = await import("react")
   const { createRoot } = await import("react-dom/client")
   const { NotificationBanners } = await import("./notification-banner.js")
@@ -402,8 +405,8 @@ test("Stale Talk claim from a crashed pop-out is pruned after handshake timeout 
   const kernelId = "k1" as import("@chariox/terminal-domain").KernelId
   const loaded = new Set<import("@chariox/terminal-domain").KernelId>([kernelId])
   const quiet = new Set<import("@chariox/terminal-domain").KernelId>()
-  const entry: import("./data/use-person-inbox.js").InboxEntry = {
-    key: "k1:notice:cold-idle",
+  const makeIdleEntry = (id: string, title: string): import("./data/use-person-inbox.js").InboxEntry => ({
+    key: `k1:notice:${id}`,
     kernel: { id: kernelId, name: "Machine", availability: { listed: true }, connectivity: { state: "connected" }, projects: [] } as never,
     reconnecting: false,
     roomTitle: null,
@@ -411,17 +414,17 @@ test("Stale Talk claim from a crashed pop-out is pruned after handshake timeout 
     muted: false,
     card: {
       kind: "notice",
-      cardId: "notice:cold-idle",
+      cardId: `notice:${id}`,
       roomId: "",
       snoozedUntilMs: null,
       origin: { kind: "chariox", label: "Chariox", appId: null, appName: null, agentId: null, agentName: null, roomTitle: null, itemTarget: null },
       delivery: "banner_and_sound",
       notice: {
         cardType: "notify_person_notice_origin_agent",
-        agentId: "agent:cold-idle",
+        agentId: `agent:${id}`,
         agentName: "Agent",
-        title: "Cold Idle Notice",
-        body: "Body for Cold Idle Notice",
+        title,
+        body: `Body for ${title}`,
         link: null,
         origin: "kernel",
         priority: "high",
@@ -432,7 +435,8 @@ test("Stale Talk claim from a crashed pop-out is pruned after handshake timeout 
         action: null,
       },
     },
-  }
+  })
+  const firstEntry = makeIdleEntry("cold-uncertain", "Cold Uncertain Notice")
   const host = document.createElement("div")
   document.body.append(host)
   const root = createRoot(host)
@@ -441,7 +445,7 @@ test("Stale Talk claim from a crashed pop-out is pruned after handshake timeout 
     host.remove()
   })
   const emptySnap = { entries: [], loadedKernels: loaded, doNotDisturb: false, quietKernels: quiet }
-  const firstSnap = { entries: [entry], loadedKernels: loaded, doNotDisturb: false, quietKernels: quiet }
+  const firstSnap = { entries: [firstEntry], loadedKernels: loaded, doNotDisturb: false, quietKernels: quiet }
   const targets = {
     openMessages: () => {},
     openPhone: () => {},
@@ -458,7 +462,7 @@ test("Stale Talk claim from a crashed pop-out is pruned after handshake timeout 
   await act(async () => {
     root.render(createElement(NotificationBanners, {
       waiting: [emptySnap, firstSnap],
-      entries: [entry],
+      entries: [firstEntry],
       loadedKernels: loaded,
       doNotDisturb: false,
       quietKernels: quiet,
@@ -469,11 +473,31 @@ test("Stale Talk claim from a crashed pop-out is pruned after handshake timeout 
     }))
   })
   await settle(90)
-  const banner = host.querySelector<HTMLElement>("[data-notification-banner]")
-  assert.ok(banner, "banner renders visibly")
-  assert.equal(banner.dataset.bannerSound, "on", "banner becomes audible once handshake settles with no active Talk")
-  assert.equal(chimes.count(), 1, "banner chimes once after handshake settles")
+  assert.equal(chimes.count(), 0, "banner arriving during unresolved stored claim never chimes retroactively when cleanup runs")
   assert.equal(raw.get("chariox:active-talk-audio"), "[]", "stale crashed-tab entry is pruned from storage")
+
+  // After stale-claim cleanup, a brand-new notice chimes normally.
+  await act(async () => { host.querySelector<HTMLElement>("[data-action='close-notification-banner']")?.click() })
+  await settle(20)
+  const nextEntry = makeIdleEntry("after-prune", "After Stale Prune")
+  await act(async () => {
+    root.render(createElement(NotificationBanners, {
+      waiting: [emptySnap, firstSnap],
+      entries: [firstEntry, nextEntry],
+      loadedKernels: loaded,
+      doNotDisturb: false,
+      quietKernels: quiet,
+      hidden: false,
+      compact: false,
+      targets,
+      storage,
+    }))
+  })
+  await settle(30)
+  const nextBanner = host.querySelector<HTMLElement>("[data-notification-banner]")
+  assert.ok(nextBanner, "subsequent banner renders visibly")
+  assert.equal(nextBanner.dataset.bannerSound, "on", "subsequent banner after stale-claim cleanup is audible")
+  assert.equal(chimes.count(), 1, "subsequent banner after stale-claim cleanup chimes once")
 })
 
 test("Read-aloud silences notification chimes only while speaking, not while speaker stays idle", async t => {
