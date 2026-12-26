@@ -534,7 +534,8 @@ async fn visitor_transcript_and_resend_never_leak_owner_ingress_id() {
         .session_snapshot(&address.session)
         .unwrap()
         .agent_triggers()[0]
-        .ingress_id()
+        .address_key()
+        .expect("http trigger must have an address_key")
         .to_string();
     assert!(
         !secret_ingress_id.is_empty(),
@@ -594,21 +595,27 @@ async fn visitor_transcript_and_resend_never_leak_owner_ingress_id() {
         .known_trigger_visitor(&address.session, &address.trigger, Some(&visitor))
         .unwrap()
         .expect("known visitor");
+    let session = runtime.owned.session_snapshot(&address.session).unwrap();
+    let agent_id = session.agent_triggers()[0].agent_id().to_string();
+    let sender = crate::durable_state::trigger_visitors::VisitorSender {
+        visitor: visitor_id,
+        from_page: true,
+    };
     runtime
         .owned
         .durable_state_store
-        .record_trigger_visitor_request(crate::durable_state::trigger_visitors::NewVisitorRequest {
-            session_id: &address.session,
-            trigger_id: &address.trigger,
-            visitor_id: &visitor_id,
-            prompt_id: &prompt_id,
-            input: &serde_json::json!({ "prompt": "hello" }),
-            sent_at_ms: 1_000,
-            sender: crate::durable_state::trigger_visitors::VisitorSender::Public,
-        })
+        .record_visitor_request(
+            &address.session,
+            &address.trigger,
+            &sender,
+            crate::durable_state::trigger_visitors::NewVisitorRequest {
+                prompt_id: &prompt_id,
+                input: &serde_json::json!({ "prompt": "hello" }),
+                sent_at_ms: 1_000,
+                agent_id: &agent_id,
+            },
+        )
         .unwrap();
-    let session = runtime.owned.session_snapshot(&address.session).unwrap();
-    let agent_id = session.agent_triggers()[0].agent_id().to_string();
     runtime
         .owned
         .session_store
@@ -719,18 +726,24 @@ async fn visitor_picture_above_one_mib_travels_over_relay() {
         .unwrap()
         .expect("known visitor");
     let prompt_id = "prompt-big-picture";
+    let sender = crate::durable_state::trigger_visitors::VisitorSender {
+        visitor: visitor_id,
+        from_page: true,
+    };
     runtime
         .owned
         .durable_state_store
-        .record_trigger_visitor_request(crate::durable_state::trigger_visitors::NewVisitorRequest {
-            session_id: &address.session,
-            trigger_id: &address.trigger,
-            visitor_id: &visitor_id,
-            prompt_id,
-            input: &serde_json::json!({ "prompt": "show big chart" }),
-            sent_at_ms: 2_000,
-            sender: crate::durable_state::trigger_visitors::VisitorSender::Public,
-        })
+        .record_visitor_request(
+            &address.session,
+            &address.trigger,
+            &sender,
+            crate::durable_state::trigger_visitors::NewVisitorRequest {
+                prompt_id,
+                input: &serde_json::json!({ "prompt": "show big chart" }),
+                sent_at_ms: 2_000,
+                agent_id: agent.id(),
+            },
+        )
         .unwrap();
     runtime
         .owned
