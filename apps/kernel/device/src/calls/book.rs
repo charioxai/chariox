@@ -1448,6 +1448,17 @@ impl CallService {
     /// Dials a number for the person. An agent never calls an emergency number; other agent calls come with the
     /// agent binding.
     pub async fn place(&self, number: &str, actor: CallActor) -> Result<CallSnapshot, DaemonError> {
+        self.place_with_source(number, super::dial_country::DialSource::Direct, actor)
+            .await
+    }
+
+    /// Dials a number for the person, qualifying saved contacts without a country code when abroad.
+    pub async fn place_with_source(
+        &self,
+        number: &str,
+        source: super::dial_country::DialSource,
+        actor: CallActor,
+    ) -> Result<CallSnapshot, DaemonError> {
         let number = normalize_dial_number(number)
             .map_err(|error| refuse("call_invalid_number", format!("{error}."), false))?;
         let modem_id = self
@@ -1456,7 +1467,7 @@ impl CallService {
             .as_ref()
             .map(|modem| modem.id.clone())
             .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
-        let (call, dialled_number) = self.dial(&modem_id, &number).await?;
+        let (call, dialled_number) = self.dial(&modem_id, &number, source).await?;
         let now_ms = crate::session::unix_epoch_ms();
         let (snapshot, _) =
             self.reserve_outgoing_tracked(&modem_id, &call, &dialled_number, now_ms, false, |s| {

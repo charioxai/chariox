@@ -1,20 +1,37 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Home-country qualification for national numbers dialled while roaming on a foreign network.
+//! Home-country qualification for saved contacts without a country code when dialling abroad.
 //!
 //! When a contact is saved without a country code (for example `040 555 0101` on a Finnish SIM
 //! or `600 555 019` on a Spanish SIM), dialling it verbatim works on the home network but fails
 //! abroad. On a foreign network, this module resolves the home country strictly from what the
 //! phone/SIM itself knows (SIM home MCC from `operator-code`/`imsi`, else an unambiguous `+`
-//! calling code in the modem's own numbers) and never from the visited foreign network. When
-//! nothing reliable identifies the home country, the number is dialled as saved.
+//! calling code in the modem's own numbers) and never from the visited foreign network.
+//!
+//! Only numbers matching a contact saved without a country code are qualified (`DialSource::SavedContactWithoutCountryCode`).
+//! Numbers typed on the keypad, tapped on a page, or handed directly to the agent without a matching
+//! saved contact (`DialSource::Direct`) are always dialled as given, so a traveller dialling a local
+//! restaurant abroad reaches it directly. When nothing reliable identifies the home country, the
+//! number is also dialled as saved.
 
-use super::emergency::is_emergency_number;
+use crate::person_contacts::{Item, ShownContacts};
+
+use super::emergency::{is_emergency_number, normalize_dial_number};
 use super::modem::ModemInfo;
 
 /// Shortest number eligible for home-country qualification.
 /// Shorter strings (3–6 digits) are emergency, carrier, or service short codes and stay untouched.
 const MIN_NATIONAL_QUALIFY_LEN: usize = 7;
+
+/// Whether the dialled number belongs to a saved contact without a country code or was entered directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DialSource {
+    /// Typed on the keypad, tapped on a page, or given directly with no matching saved contact — dial verbatim.
+    #[default]
+    Direct,
+    /// Matches a phone number stored on a saved contact without a country code — qualify abroad using the SIM's home country.
+    SavedContactWithoutCountryCode,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrunkRule {
@@ -63,81 +80,80 @@ const fn rule(
     }
 }
 
-/// Looks up a country dialling rule by 3-digit ITU E.212 mobile country code (MCC).
-pub fn country_for_mcc(mcc: &str) -> Option<CountryDialRule> {
+/// Maps a 3-digit ITU E.212 mobile country code (MCC) to its ITU-T E.164 country calling code.
+/// Dialling rules live in [`country_for_calling_code`] so MCC and calling-code lookups share one table.
+pub fn calling_code_for_mcc(mcc: &str) -> Option<&'static str> {
     match mcc {
         // Europe
-        "202" => Some(rule("30", CLOSED_NO_ZERO, 10, 10)), // Greece
-        "204" => Some(rule("31", DROP_ZERO, 9, 9)),        // Netherlands
-        "206" => Some(rule("32", DROP_ZERO, 8, 9)),        // Belgium
-        "208" => Some(rule("33", DROP_ZERO, 9, 9)),        // France
-        "214" => Some(rule("34", CLOSED_NO_ZERO, 9, 9)),   // Spain
-        "216" => Some(rule("36", TrunkRule::DropPrefix("06"), 8, 9)), // Hungary (trunk 06)
-        "219" => Some(rule("385", DROP_ZERO, 8, 9)),       // Croatia
-        "222" => Some(rule("39", CLOSED_ALLOW_ZERO, 6, 11)), // Italy (keeps leading 0 on landlines)
-        "226" => Some(rule("40", DROP_ZERO, 9, 9)),        // Romania
-        "228" => Some(rule("41", DROP_ZERO, 9, 9)),        // Switzerland
-        "230" => Some(rule("420", CLOSED_NO_ZERO, 9, 9)),  // Czechia
-        "231" => Some(rule("421", DROP_ZERO, 9, 9)),       // Slovakia
-        "232" => Some(rule("43", DROP_ZERO, 7, 13)),       // Austria
-        "234" | "235" => Some(rule("44", DROP_ZERO, 9, 10)), // United Kingdom
-        "238" => Some(rule("45", CLOSED_NO_ZERO, 8, 8)),   // Denmark
-        "240" => Some(rule("46", DROP_ZERO, 7, 10)),       // Sweden
-        "242" => Some(rule("47", CLOSED_NO_ZERO, 8, 8)),   // Norway
-        "244" => Some(rule("358", DROP_ZERO, 6, 11)),      // Finland
-        "246" => Some(rule("370", DROP_ZERO, 8, 8)),       // Lithuania
-        "247" => Some(rule("371", CLOSED_NO_ZERO, 8, 8)),  // Latvia
-        "248" => Some(rule("372", CLOSED_NO_ZERO, 7, 8)),  // Estonia
-        "250" => Some(rule("7", TrunkRule::OptionalLeadingEight, 10, 10)), // Russia
-        "255" => Some(rule("380", DROP_ZERO, 9, 9)),       // Ukraine
-        "260" => Some(rule("48", CLOSED_NO_ZERO, 9, 9)),   // Poland
-        "262" => Some(rule("49", DROP_ZERO, 7, 12)),       // Germany
-        "268" => Some(rule("351", CLOSED_NO_ZERO, 9, 9)),  // Portugal
-        "270" => Some(rule("352", CLOSED_NO_ZERO, 6, 11)), // Luxembourg
-        "272" => Some(rule("353", DROP_ZERO, 7, 10)),      // Ireland
-        "274" => Some(rule("354", CLOSED_NO_ZERO, 7, 7)),  // Iceland
-        "278" => Some(rule("356", CLOSED_NO_ZERO, 8, 8)),  // Malta
-        "280" => Some(rule("357", CLOSED_NO_ZERO, 8, 8)),  // Cyprus
-        "284" => Some(rule("359", DROP_ZERO, 8, 9)),       // Bulgaria
-        "286" => Some(rule("90", DROP_ZERO_OPT, 10, 10)),  // Turkey
-        "293" => Some(rule("386", DROP_ZERO, 8, 8)),       // Slovenia
+        "202" => Some("30"),         // Greece
+        "204" => Some("31"),         // Netherlands
+        "206" => Some("32"),         // Belgium
+        "208" => Some("33"),         // France
+        "214" => Some("34"),         // Spain
+        "216" => Some("36"),         // Hungary
+        "219" => Some("385"),        // Croatia
+        "222" => Some("39"),         // Italy
+        "226" => Some("40"),         // Romania
+        "228" => Some("41"),         // Switzerland
+        "230" => Some("420"),        // Czechia
+        "231" => Some("421"),        // Slovakia
+        "232" => Some("43"),         // Austria
+        "234" | "235" => Some("44"), // United Kingdom
+        "238" => Some("45"),         // Denmark
+        "240" => Some("46"),         // Sweden
+        "242" => Some("47"),         // Norway
+        "244" => Some("358"),        // Finland
+        "246" => Some("370"),        // Lithuania
+        "247" => Some("371"),        // Latvia
+        "248" => Some("372"),        // Estonia
+        "250" => Some("7"),          // Russia
+        "255" => Some("380"),        // Ukraine
+        "260" => Some("48"),         // Poland
+        "262" => Some("49"),         // Germany
+        "268" => Some("351"),        // Portugal
+        "270" => Some("352"),        // Luxembourg
+        "272" => Some("353"),        // Ireland
+        "274" => Some("354"),        // Iceland
+        "278" => Some("356"),        // Malta
+        "280" => Some("357"),        // Cyprus
+        "284" => Some("359"),        // Bulgaria
+        "286" => Some("90"),         // Turkey
+        "293" => Some("386"),        // Slovenia
 
         // Americas
-        "302" | "310" | "311" | "312" | "313" | "314" | "315" | "316" => {
-            Some(rule("1", TrunkRule::OptionalLeadingOne, 10, 10)) // Canada / United States (NANP)
-        }
-        "334" => Some(rule("52", CLOSED_NO_ZERO, 10, 10)), // Mexico
-        "716" => Some(rule("51", DROP_ZERO_OPT, 9, 9)),    // Peru
-        "722" => Some(rule("54", DROP_ZERO_OPT, 10, 10)),  // Argentina
-        "724" => Some(rule("55", DROP_ZERO_OPT, 10, 11)),  // Brazil
-        "730" => Some(rule("56", CLOSED_NO_ZERO, 9, 9)),   // Chile
-        "732" => Some(rule("57", CLOSED_NO_ZERO, 10, 10)), // Colombia
+        "302" | "310" | "311" | "312" | "313" | "314" | "315" | "316" => Some("1"), // Canada / US (NANP)
+        "334" => Some("52"),                                                        // Mexico
+        "716" => Some("51"),                                                        // Peru
+        "722" => Some("54"),                                                        // Argentina
+        "724" => Some("55"),                                                        // Brazil
+        "730" => Some("56"),                                                        // Chile
+        "732" => Some("57"),                                                        // Colombia
 
         // Asia-Pacific, Middle East, Africa
-        "401" => Some(rule("7", TrunkRule::OptionalLeadingEight, 10, 10)), // Kazakhstan
-        "404" | "405" | "406" => Some(rule("91", DROP_ZERO_OPT, 10, 10)),  // India
-        "420" => Some(rule("966", DROP_ZERO, 8, 9)),                       // Saudi Arabia
-        "424" | "430" | "431" => Some(rule("971", DROP_ZERO, 8, 9)),       // UAE
-        "425" => Some(rule("972", DROP_ZERO, 8, 9)),                       // Israel
-        "440" | "441" => Some(rule("81", DROP_ZERO, 9, 10)),               // Japan
-        "450" => Some(rule("82", DROP_ZERO, 8, 10)),                       // South Korea
-        "452" => Some(rule("84", DROP_ZERO, 9, 10)),                       // Vietnam
-        "454" => Some(rule("852", CLOSED_NO_ZERO, 8, 8)),                  // Hong Kong
-        "460" | "461" => Some(rule("86", DROP_ZERO_OPT, 10, 11)),          // China
-        "466" => Some(rule("886", DROP_ZERO, 8, 9)),                       // Taiwan
-        "502" => Some(rule("60", DROP_ZERO, 8, 10)),                       // Malaysia
-        "505" => Some(rule("61", DROP_ZERO, 9, 9)),                        // Australia
-        "510" => Some(rule("62", DROP_ZERO, 8, 12)),                       // Indonesia
-        "515" => Some(rule("63", DROP_ZERO, 9, 10)),                       // Philippines
-        "520" => Some(rule("66", DROP_ZERO, 8, 9)),                        // Thailand
-        "525" => Some(rule("65", CLOSED_NO_ZERO, 8, 8)),                   // Singapore
-        "530" => Some(rule("64", DROP_ZERO, 8, 10)),                       // New Zealand
-        "655" => Some(rule("27", DROP_ZERO, 9, 9)),                        // South Africa
+        "401" => Some("7"),                   // Kazakhstan
+        "404" | "405" | "406" => Some("91"),  // India
+        "420" => Some("966"),                 // Saudi Arabia
+        "424" | "430" | "431" => Some("971"), // UAE
+        "425" => Some("972"),                 // Israel
+        "440" | "441" => Some("81"),          // Japan
+        "450" => Some("82"),                  // South Korea
+        "452" => Some("84"),                  // Vietnam
+        "454" => Some("852"),                 // Hong Kong
+        "460" | "461" => Some("86"),          // China
+        "466" => Some("886"),                 // Taiwan
+        "502" => Some("60"),                  // Malaysia
+        "505" => Some("61"),                  // Australia
+        "510" => Some("62"),                  // Indonesia
+        "515" => Some("63"),                  // Philippines
+        "520" => Some("66"),                  // Thailand
+        "525" => Some("65"),                  // Singapore
+        "530" => Some("64"),                  // New Zealand
+        "655" => Some("27"),                  // South Africa
         _ => None,
     }
 }
 
-/// Looks up a country dialling rule by ITU-T E.164 country calling code (without leading `+`).
+/// Single authoritative table of country dialling rules keyed by E.164 calling code (without leading `+`).
 pub fn country_for_calling_code(code: &str) -> Option<CountryDialRule> {
     match code {
         "1" => Some(rule("1", TrunkRule::OptionalLeadingOne, 10, 10)),
@@ -149,7 +165,7 @@ pub fn country_for_calling_code(code: &str) -> Option<CountryDialRule> {
         "33" => Some(rule("33", DROP_ZERO, 9, 9)),
         "34" => Some(rule("34", CLOSED_NO_ZERO, 9, 9)),
         "36" => Some(rule("36", TrunkRule::DropPrefix("06"), 8, 9)),
-        "39" => Some(rule("39", CLOSED_ALLOW_ZERO, 6, 11)),
+        "39" => Some(rule("39", CLOSED_ALLOW_ZERO, 6, 11)), // Italy keeps leading 0 on landlines
         "40" => Some(rule("40", DROP_ZERO, 9, 9)),
         "41" => Some(rule("41", DROP_ZERO, 9, 9)),
         "43" => Some(rule("43", DROP_ZERO, 7, 13)),
@@ -201,6 +217,11 @@ pub fn country_for_calling_code(code: &str) -> Option<CountryDialRule> {
         "972" => Some(rule("972", DROP_ZERO, 8, 9)),
         _ => None,
     }
+}
+
+/// Looks up a country dialling rule by 3-digit ITU E.212 mobile country code (MCC).
+pub fn country_for_mcc(mcc: &str) -> Option<CountryDialRule> {
+    calling_code_for_mcc(mcc).and_then(country_for_calling_code)
 }
 
 /// Extracts a validated 3-digit MCC from a PLMN operator code (`"24405"`), IMSI (`"24405..."`), or bare MCC (`"244"`).
@@ -261,7 +282,7 @@ pub fn country_from_own_numbers(own_numbers: &[String]) -> Option<CountryDialRul
 }
 
 /// Whether `normalized_number` is a candidate national number that might need home-country
-/// qualification when dialling on a foreign network.
+/// qualification when dialling a saved contact on a foreign network.
 pub fn needs_abroad_qualification(normalized_number: &str) -> bool {
     if normalized_number.len() < MIN_NATIONAL_QUALIFY_LEN {
         return false;
@@ -273,6 +294,33 @@ pub fn needs_abroad_qualification(normalized_number: &str) -> bool {
         return false;
     }
     !is_emergency_number(normalized_number, &[])
+}
+
+/// Whether any saved contact stores this exact national number WITHOUT a country code
+/// (neither `+...` nor `00...`).
+///
+/// Checking exact normalized non-international contact phones (rather than loose suffix matching)
+/// ensures a contact saved WITH a foreign country code (e.g. `+49 30 5550188`) never causes a
+/// locally typed `030 5550188` in Berlin to be rewritten with the SIM's home country code.
+pub fn has_contact_saved_without_country_code(
+    contacts: &ShownContacts,
+    normalized_number: &str,
+) -> bool {
+    if !needs_abroad_qualification(normalized_number) {
+        return false;
+    }
+    contacts.people().iter().any(|person| {
+        person.details.items.iter().any(|item| match item {
+            Item::Phone(phone) => normalize_dial_number(&phone.number)
+                .ok()
+                .is_some_and(|saved| {
+                    !saved.starts_with('+')
+                        && !saved.starts_with("00")
+                        && saved == normalized_number
+                }),
+            _ => false,
+        })
+    })
 }
 
 /// Formats a normalized plain-digit national number into `+<cc><nsn>` for `home`, or returns `None`
@@ -363,10 +411,12 @@ fn format_with_home_country(digits: &str, home: CountryDialRule) -> Option<Strin
     }
 }
 
-/// Qualifies `normalized_number` with the phone/SIM's home country code when the modem is on a
-/// foreign network (roaming or registered on a network whose MCC differs from the home country).
+/// Qualifies `normalized_number` with the phone/SIM's home country code when:
+/// - `source` is [`DialSource::SavedContactWithoutCountryCode`], AND
+/// - the modem is on a foreign network (roaming or registered on a network whose MCC differs from the home country).
 ///
 /// Returns `normalized_number` unchanged when:
+/// - `source` is [`DialSource::Direct`] (typed on keypad, tapped on a page, or handed directly with no saved contact);
 /// - the number is already international (`+...` or `00...`), an emergency number, a service code
 ///   (`*`/`#`), or a short code (< 7 digits);
 /// - the phone is on its home network (not roaming and visited network matches home country);
@@ -375,10 +425,13 @@ fn format_with_home_country(digits: &str, home: CountryDialRule) -> Option<Strin
 /// - the digits do not fit the home country's numbering plan.
 pub fn qualify_for_dial(
     normalized_number: &str,
+    source: DialSource,
     modem: &ModemInfo,
     sim_home_mcc: Option<&str>,
 ) -> String {
-    if !needs_abroad_qualification(normalized_number) {
+    if source != DialSource::SavedContactWithoutCountryCode
+        || !needs_abroad_qualification(normalized_number)
+    {
         return normalized_number.to_owned();
     }
 
@@ -413,6 +466,10 @@ pub fn qualify_for_dial(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local::{ContactDetails, ContactPhone, ContactPhoneLabel};
+
+    const SAVED: DialSource = DialSource::SavedContactWithoutCountryCode;
+    const DIRECT: DialSource = DialSource::Direct;
 
     fn modem_with(
         own_numbers: &[&str],
@@ -436,69 +493,113 @@ mod tests {
     }
 
     #[test]
+    fn direct_numbers_typed_abroad_are_never_rewritten() {
+        // Finnish SIM in Berlin typing a local restaurant number: stays 0305550123, never +358305550123.
+        let fi_in_de = modem_with(&[], Some("24405"), Some("26201"), Some("roaming"));
+        assert_eq!(
+            qualify_for_dial("0305550123", DIRECT, &fi_in_de, None),
+            "0305550123"
+        );
+
+        // German SIM in Helsinki typing a local Finnish number: stays 0405550199, never +49405550199.
+        let de_in_fi = modem_with(
+            &["+491705550100"],
+            Some("26201"),
+            Some("24405"),
+            Some("roaming"),
+        );
+        assert_eq!(
+            qualify_for_dial("0405550199", DIRECT, &de_in_fi, None),
+            "0405550199"
+        );
+    }
+
+    #[test]
+    fn contact_lookup_matches_only_numbers_saved_without_country_code() {
+        let contacts = ShownContacts::of_test_contacts(vec![
+            (
+                "1",
+                ContactDetails {
+                    name: "Aino Niemi".into(),
+                    phones: vec![ContactPhone {
+                        number: "040 555 0101".into(),
+                        label: Some(ContactPhoneLabel::Mobile),
+                    }],
+                    ..Default::default()
+                },
+            ),
+            (
+                "2",
+                ContactDetails {
+                    name: "Berlin Friend".into(),
+                    phones: vec![ContactPhone {
+                        number: "+49 30 5550188".into(),
+                        label: Some(ContactPhoneLabel::Mobile),
+                    }],
+                    ..Default::default()
+                },
+            ),
+        ]);
+        assert!(has_contact_saved_without_country_code(
+            &contacts,
+            "0405550101"
+        ));
+        assert!(!has_contact_saved_without_country_code(
+            &contacts,
+            "0305550123"
+        ));
+        // Contact saved WITH +49 must not make a typed local 0305550188 qualify with the SIM's home country.
+        assert!(!has_contact_saved_without_country_code(
+            &contacts,
+            "0305550188"
+        ));
+    }
+
+    #[test]
     fn finnish_sim_roaming_in_germany_drops_trunk_zero_and_adds_358() {
         let modem = modem_with(&[], Some("24405"), Some("26201"), Some("roaming"));
         assert_eq!(
-            qualify_for_dial("0405550101", &modem, None),
+            qualify_for_dial("0405550101", SAVED, &modem, None),
             "+358405550101"
         );
-        assert_eq!(qualify_for_dial("09555010", &modem, None), "+3589555010");
+        assert_eq!(
+            qualify_for_dial("09555010", SAVED, &modem, None),
+            "+3589555010"
+        );
         // Already international, 00-prefixed, service code, short code, and emergency stay untouched.
         assert_eq!(
-            qualify_for_dial("+491705550102", &modem, None),
+            qualify_for_dial("+491705550102", SAVED, &modem, None),
             "+491705550102"
         );
         assert_eq!(
-            qualify_for_dial("0034600555019", &modem, None),
+            qualify_for_dial("0034600555019", SAVED, &modem, None),
             "0034600555019"
         );
-        assert_eq!(qualify_for_dial("*100#", &modem, None), "*100#");
-        assert_eq!(qualify_for_dial("1004", &modem, None), "1004");
-        assert_eq!(qualify_for_dial("112", &modem, None), "112");
+        assert_eq!(qualify_for_dial("*100#", SAVED, &modem, None), "*100#");
+        assert_eq!(qualify_for_dial("1004", SAVED, &modem, None), "1004");
+        assert_eq!(qualify_for_dial("112", SAVED, &modem, None), "112");
         // Foreign local number without leading 0 is not mangled into +358.
-        assert_eq!(qualify_for_dial("600555019", &modem, None), "600555019");
-    }
-
-    #[test]
-    fn unlisted_sim_mcc_dials_as_saved_even_if_own_numbers_has_another_country() {
-        let modem = modem_with(
-            &["+34600555010"],
-            Some("54201"),
-            Some("26201"),
-            Some("roaming"),
-        );
-        assert_eq!(qualify_for_dial("600555019", &modem, None), "600555019");
-    }
-
-    #[test]
-    fn hungary_strips_06_trunk_prefix_and_extract_mcc_handles_multibyte_utf8() {
-        let hu_sim = modem_with(&[], Some("21630"), Some("26201"), Some("roaming"));
-        assert_eq!(qualify_for_dial("0612345678", &hu_sim, None), "+3612345678");
         assert_eq!(
-            qualify_for_dial("06301234567", &hu_sim, None),
-            "+36301234567"
+            qualify_for_dial("600555019", SAVED, &modem, None),
+            "600555019"
         );
-        // Single leading 0 without 06 is not a Hungarian trunk number -> dial as saved.
-        assert_eq!(qualify_for_dial("012345678", &hu_sim, None), "012345678");
-
-        let hu_own = modem_with(&["+36301234567"], None, Some("26201"), Some("roaming"));
-        assert_eq!(qualify_for_dial("0612345678", &hu_own, None), "+3612345678");
-
-        // Multi-byte UTF-8 string crossing byte index 3 must never panic.
-        assert_eq!(extract_mcc("äöü"), None);
-        assert_eq!(extract_mcc("€1234"), None);
-        assert_eq!(extract_mcc("24405"), Some("244"));
     }
 
     #[test]
     fn spanish_own_number_roaming_in_uk_uses_home_34_and_never_foreign_44() {
         let modem = modem_with(&["+34600555010"], None, Some("23410"), Some("roaming"));
-        assert_eq!(qualify_for_dial("600555019", &modem, None), "+34600555019");
+        assert_eq!(
+            qualify_for_dial("600555019", SAVED, &modem, None),
+            "+34600555019"
+        );
         // Leading 0 is not a Spanish national number (for example a foreign local number): left as saved.
-        assert_eq!(qualify_for_dial("07700900123", &modem, None), "07700900123");
+        assert_eq!(
+            qualify_for_dial("07700900123", SAVED, &modem, None),
+            "07700900123"
+        );
         // Already prefixed with 34 without `+`: adds `+`, never `+3434...`.
         assert_eq!(
-            qualify_for_dial("34600555019", &modem, None),
+            qualify_for_dial("34600555019", SAVED, &modem, None),
             "+34600555019"
         );
     }
@@ -507,11 +608,11 @@ mod tests {
     fn italian_sim_roaming_in_france_keeps_leading_zero_on_landlines() {
         let modem = modem_with(&[], Some("222"), Some("20801"), Some("roaming"));
         assert_eq!(
-            qualify_for_dial("0255501234", &modem, None),
+            qualify_for_dial("0255501234", SAVED, &modem, None),
             "+390255501234"
         );
         assert_eq!(
-            qualify_for_dial("3335550123", &modem, None),
+            qualify_for_dial("3335550123", SAVED, &modem, None),
             "+393335550123"
         );
     }
@@ -524,21 +625,30 @@ mod tests {
             Some("26201"),
             Some("roaming"),
         );
-        assert_eq!(qualify_for_dial("4155550199", &modem, None), "+14155550199");
         assert_eq!(
-            qualify_for_dial("14155550199", &modem, None),
+            qualify_for_dial("4155550199", SAVED, &modem, None),
+            "+14155550199"
+        );
+        assert_eq!(
+            qualify_for_dial("14155550199", SAVED, &modem, None),
             "+14155550199"
         );
         // 7-digit local number has no area code -> cannot form valid E.164 -> dial as saved.
-        assert_eq!(qualify_for_dial("5550199", &modem, None), "5550199");
+        assert_eq!(qualify_for_dial("5550199", SAVED, &modem, None), "5550199");
         // Leading 0 is not valid NANP -> dial as saved.
-        assert_eq!(qualify_for_dial("0600100009", &modem, None), "0600100009");
+        assert_eq!(
+            qualify_for_dial("0600100009", SAVED, &modem, None),
+            "0600100009"
+        );
     }
 
     #[test]
     fn unknown_or_conflicting_home_country_while_roaming_dials_as_saved() {
         let unknown = modem_with(&[], None, Some("26201"), Some("roaming"));
-        assert_eq!(qualify_for_dial("600555019", &unknown, None), "600555019");
+        assert_eq!(
+            qualify_for_dial("600555019", SAVED, &unknown, None),
+            "600555019"
+        );
 
         let conflicting = modem_with(
             &["+34600555010", "+447700900123"],
@@ -547,7 +657,7 @@ mod tests {
             Some("roaming"),
         );
         assert_eq!(
-            qualify_for_dial("600555019", &conflicting, None),
+            qualify_for_dial("600555019", SAVED, &conflicting, None),
             "600555019"
         );
     }
@@ -555,32 +665,97 @@ mod tests {
     #[test]
     fn home_network_dials_national_number_as_saved() {
         let home_es = modem_with(&["+34600555010"], Some("214"), Some("21407"), Some("home"));
-        assert_eq!(qualify_for_dial("600555019", &home_es, None), "600555019");
+        assert_eq!(
+            qualify_for_dial("600555019", SAVED, &home_es, None),
+            "600555019"
+        );
 
         // Multi-MCC same country (UK 234 vs 235, US 310 vs 311) on home registration is not abroad.
         let home_uk = modem_with(&["+447700900123"], Some("234"), Some("23501"), Some("home"));
         assert_eq!(
-            qualify_for_dial("07700900456", &home_uk, None),
+            qualify_for_dial("07700900456", SAVED, &home_uk, None),
             "07700900456"
         );
 
         let home_us = modem_with(&["+14155550100"], Some("310"), Some("311480"), Some("home"));
-        assert_eq!(qualify_for_dial("4155550199", &home_us, None), "4155550199");
+        assert_eq!(
+            qualify_for_dial("4155550199", SAVED, &home_us, None),
+            "4155550199"
+        );
     }
 
     #[test]
     fn foreign_operator_code_detects_abroad_even_without_roaming_flag() {
         let modem = modem_with(&[], Some("244"), Some("26201"), None);
         assert_eq!(
-            qualify_for_dial("0405550101", &modem, None),
+            qualify_for_dial("0405550101", SAVED, &modem, None),
             "+358405550101"
         );
 
         // Unlisted foreign MCC (e.g. 999) still differs from home MCC 244.
         let unlisted = modem_with(&[], Some("244"), Some("99901"), None);
         assert_eq!(
-            qualify_for_dial("0405550101", &unlisted, None),
+            qualify_for_dial("0405550101", SAVED, &unlisted, None),
             "+358405550101"
         );
+    }
+
+    #[test]
+    fn unlisted_sim_mcc_dials_as_saved_even_if_own_numbers_has_another_country() {
+        let modem = modem_with(
+            &["+34600555010"],
+            Some("54201"),
+            Some("26201"),
+            Some("roaming"),
+        );
+        assert_eq!(
+            qualify_for_dial("600555019", SAVED, &modem, None),
+            "600555019"
+        );
+    }
+
+    #[test]
+    fn hungary_strips_06_trunk_prefix_and_extract_mcc_handles_multibyte_utf8() {
+        let hu_sim = modem_with(&[], Some("21630"), Some("26201"), Some("roaming"));
+        assert_eq!(
+            qualify_for_dial("0612345678", SAVED, &hu_sim, None),
+            "+3612345678"
+        );
+        assert_eq!(
+            qualify_for_dial("06301234567", SAVED, &hu_sim, None),
+            "+36301234567"
+        );
+        // Single leading 0 without 06 is not a Hungarian trunk number -> dial as saved.
+        assert_eq!(
+            qualify_for_dial("012345678", SAVED, &hu_sim, None),
+            "012345678"
+        );
+
+        let hu_own = modem_with(&["+36301234567"], None, Some("26201"), Some("roaming"));
+        assert_eq!(
+            qualify_for_dial("0612345678", SAVED, &hu_own, None),
+            "+3612345678"
+        );
+
+        // Multi-byte UTF-8 string crossing byte index 3 must never panic.
+        assert_eq!(extract_mcc("äöü"), None);
+        assert_eq!(extract_mcc("€1234"), None);
+        assert_eq!(extract_mcc("24405"), Some("244"));
+    }
+
+    #[test]
+    fn every_known_mcc_resolves_through_the_single_calling_code_table() {
+        for mcc in [
+            "202", "204", "206", "208", "214", "216", "219", "222", "226", "228", "230", "231",
+            "232", "234", "235", "238", "240", "242", "244", "246", "247", "248", "250", "255",
+            "260", "262", "268", "270", "272", "274", "278", "280", "284", "286", "293", "302",
+            "310", "334", "401", "404", "420", "424", "425", "440", "450", "452", "454", "460",
+            "466", "502", "505", "510", "515", "520", "525", "530", "655", "716", "722", "724",
+            "730", "732",
+        ] {
+            let cc = calling_code_for_mcc(mcc).expect(mcc);
+            let rule = country_for_mcc(mcc).expect(mcc);
+            assert_eq!(rule.calling_code, cc, "mcc {mcc}");
+        }
     }
 }
