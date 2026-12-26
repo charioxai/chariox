@@ -439,7 +439,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   const applyLayers = (layered: boolean | undefined) => {
     if (closed || video.readyState < 2) return
     layersAt = performance.now()
-    const next = layered ? withoutLayersFilter(originalVideo!) : null
+    const next = layered ? withoutLayersFilter(originalVideo!, owner) : null
     if (next) putLayersFilter(originalVideo!, driver, next)
     else dropLayersFilter(originalVideo!)
   }
