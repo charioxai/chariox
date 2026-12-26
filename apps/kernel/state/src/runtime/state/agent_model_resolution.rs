@@ -432,23 +432,6 @@ impl KernelRuntimeState {
         if requested_model.is_empty() || requested_model == "default" {
             return Ok(());
         }
-        if !explicit_model_requested {
-            if let Some(agent_id) = request.agent_id.as_deref() {
-                let has_prior_run = self
-                    .owned
-                    .provider_store
-                    .get_run_for_agent(&request.session_id, agent_id)
-                    .is_some()
-                    || self
-                        .owned
-                        .provider_store
-                        .get_latest_run_for_agent(&request.session_id, agent_id)
-                        .is_some();
-                if has_prior_run {
-                    return Ok(());
-                }
-            }
-        }
         let registry = self.provider_account_profile_registry();
         let account_owner = match request.provider_account_owner_user_id.clone() {
             Some(owner) => owner,
@@ -464,6 +447,30 @@ impl KernelRuntimeState {
         else {
             return Ok(());
         };
+        if let Some(agent_id) = request.agent_id.as_deref() {
+            let runs = self.owned.provider_store.list_runs();
+            let agent_runs = || {
+                runs.iter().filter(|run| {
+                    run.session_id() == request.session_id
+                        && run.agent_instance_id() == Some(agent_id)
+                })
+            };
+            // Preserve an unchanged model the agent already ran (including reopening a native
+            // pane whose model was later withdrawn from the account catalog); genuinely new
+            // models, providers, or accounts still validate against the account catalog.
+            let preserves_existing_run = if !explicit_model_requested {
+                agent_runs().next().is_some()
+            } else {
+                agent_runs().any(|run| {
+                    crate::provider::canonical_provider_family(run.provider()) == Some(family)
+                        && run.account_profile() == profile.profile_id
+                        && run.model() == requested_model
+                })
+            };
+            if preserves_existing_run {
+                return Ok(());
+            }
+        }
         if let Some(choice) = self
             .validate_explicit_model_if_catalog_available(
                 &request.owner_user_id,
