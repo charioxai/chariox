@@ -81,7 +81,7 @@ function geometry(binding: Mirror2RegionBinding | undefined, entry: Entry, tab: 
 
 export class Mirror2RegionConsumer {
   private entries = new Map<Mirror2RegionSlot, Entry>()
-  private backoff = new Map<string, { until: number; delay: number; at: number; stale?: boolean; fastStale?: boolean; sequence?: number; signature?: string }>()
+  private backoff = new Map<string, { until: number; delay: number; at: number; stale?: boolean; fastStale?: boolean; sequence?: number; signature?: string; refusals?: number }>()
   private retiring = new Set<Promise<void>>()
   private lastSlots: readonly Mirror2RegionSlot[] = []
   private retryTimer?: ReturnType<typeof setTimeout>
@@ -99,6 +99,30 @@ export class Mirror2RegionConsumer {
   private slotSignature(slot: Mirror2RegionSlot): string {
     const size = Array.isArray(slot.size) ? `${slot.size[0]}x${slot.size[1]}` : ''
     return `${slot.mirror_subscription_id}:${size}:${slot.device_scale_factor}`
+  }
+  private wakeDocumentBackoff(documentId: string, exceptKey?: string): void {
+    const now = performance.now()
+    let woke = false
+    for (const [key, wait] of this.backoff) {
+      if (key === exceptKey || !key.startsWith(`${documentId}:`)) continue
+      if ((wait.refusals ?? 0) < 3) continue
+      const until = Math.min(wait.until, now + 60)
+      if (until < wait.until) {
+        wait.until = until
+        wait.delay = 60
+        wait.fastStale = true
+        wait.refusals = 0
+        woke = true
+      }
+    }
+    if (woke) {
+      for (const entry of this.entries.values()) {
+        if (!entry.retired || entry.slot.document_id !== documentId) continue
+        const wait = this.backoff.get(this.backoffKey(entry.slot))
+        if (wait && entry.retryAt > wait.until) entry.retryAt = wait.until
+      }
+      this.scheduleRetry()
+    }
   }
   private clearRetry(): void {
     if (this.retryTimer !== undefined) { clearTimeout(this.retryTimer); this.retryTimer = undefined }
@@ -156,11 +180,17 @@ export class Mirror2RegionConsumer {
       const previous = this.entries.get(slot)
       if (previous && !previous.retired) continue
       const wait = this.backoff.get(this.backoffKey(slot))
-      if (wait && wait.stale && !wait.fastStale && (slot.sequence > (wait.sequence ?? -1) || this.slotSignature(slot) !== wait.signature)) {
-        const until = Math.min(wait.until, wait.at + 60)
+      const signature = this.slotSignature(slot)
+      const signatureChanged = Boolean(wait && signature !== wait.signature)
+      if (wait && (signatureChanged || (wait.stale && !wait.fastStale && (wait.refusals ?? 0) < 2 && slot.sequence > (wait.sequence ?? -1)))) {
+        const until = Math.min(wait.until, (signatureChanged ? now : wait.at) + 60)
         wait.until = until
         wait.delay = 60
         wait.fastStale = true
+        if (signatureChanged) {
+          wait.refusals = 0
+          wait.signature = signature
+        }
         if (previous && previous.retired && previous.retryAt > until) previous.retryAt = until
       }
       if (previous && now < previous.retryAt) { continue }
@@ -201,8 +231,11 @@ export class Mirror2RegionConsumer {
       attaching = true
       entry.display = await this.attach({ ...this.tab, device_scale_factor: slot.device_scale_factor, target }, entry.surface.canvas, (binding,presentation) => {
         if (!this.current(entry)) return
+        const firstPresent = !entry.presented
         entry.presented = true
-        this.backoff.delete(this.backoffKey(slot))
+        const key = this.backoffKey(slot)
+        this.backoff.delete(key)
+        if (firstPresent) this.wakeDocumentBackoff(slot.document_id, key)
         entry.geometry = geometry(binding ?? entry.display?.region, entry, this.tab)
         entry.surface!.present(entry.surface!.canvas, entry.geometry,presentation)
         if (slot.video) this.motion.frame(slot, entry.geometry)
@@ -234,17 +267,24 @@ export class Mirror2RegionConsumer {
         const key = this.backoffKey(slot), prev = this.backoff.get(key)
         const stale = isStaleDisplayReference(error)
         const signature = this.slotSignature(slot)
+        const sameSignature = prev?.signature === signature
         const latest = this.lastSlots.find(s => this.backoffKey(s) === key)
-        const latestMoved = Boolean(latest && (latest !== slot || latest.sequence > entry.sequence || this.slotSignature(latest) !== signature))
+        const latestSignatureMoved = Boolean(latest && (latest !== slot || this.slotSignature(latest) !== signature))
+        const latestSeqMoved = Boolean(latest && latest.sequence > entry.sequence)
         const liveRetired = !attaching && (stale || isPushPumpStopped(error))
-        const fastStale = liveRetired || (stale && (latestMoved || prev?.fastStale === true))
+        const refusals = liveRetired || entry.presented ? 0 : (sameSignature ? (prev?.refusals ?? 0) + 1 : 1)
+        const fastStale = liveRetired || (stale && (latestSignatureMoved || (refusals <= 2 && (latestSeqMoved || prev?.fastStale === true))))
         const delay = fastStale
-          ? (prev ? Math.min(prev.delay * 2, 1000) : 60)
-          : entry.presented && !prev ? 250 : (prev ? Math.min(prev.delay * 2, 8000) : 1000)
+          ? (prev && sameSignature ? Math.min(prev.delay * 2, 1000) : 60)
+          : entry.presented && !prev ? 250
+            : refusals >= 3
+              ? (prev && sameSignature ? Math.min(Math.max(prev.delay, 500) * 2, 30_000) : 1000)
+              : (prev ? Math.min(prev.delay * 2, 8000) : 1000)
         const now = performance.now()
         const until = now + delay
-        this.backoff.set(key, { until, delay, at: now, stale: stale || liveRetired, fastStale, sequence: entry.sequence, signature })
+        this.backoff.set(key, { until, delay, at: now, stale: stale || liveRetired, fastStale, sequence: entry.sequence, signature, refusals })
         if (this.backoff.size > 128) this.backoff.delete(this.backoff.keys().next().value!)
+        if (liveRetired) this.wakeDocumentBackoff(slot.document_id, key)
         if (current) { entry.retryAt = until; shouldRetry = !this.displayless }
       }
       entry.retired = true
