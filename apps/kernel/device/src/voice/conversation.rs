@@ -28,6 +28,9 @@ use crate::voice_capabilities::{
 };
 
 const FEED_BUFFER: usize = 512;
+/// Quiet beat after a reply finishes before asking OpenAI Realtime to answer a real user turn
+/// spoken during that reply, cancelled if the provider auto-starts the next response.
+const POST_REPLY_USER_TURN_QUIET: Duration = Duration::from_millis(350);
 /// A conversation nobody watches ends after this long, so a closed tab never leaves a paid live session open.
 pub fn unwatched_grace() -> Duration {
     #[cfg(any(test, feature = "test-support"))]
@@ -41,7 +44,7 @@ pub fn unwatched_grace() -> Duration {
 pub fn conversation_instructions(agent_name: &str) -> String {
     format!(
         "You are the voice of {agent_name}, the person's Chariox agent, in a live spoken conversation with the \
-         person you work for. Keep replies short and natural and stop when the person talks. You do not do the work \
+         person you work for. Keep replies short and natural. You do not do the work \
          yourself: whenever the person asks for anything, or asks about files, code, commands, tools, plans or \
          facts, say in a few words that you are on it and call ask_chariox_agent with their request in their own \
          words. Then tell them the answer briefly. Never read code, diffs, logs or long lists aloud: summarize them."
@@ -304,6 +307,7 @@ impl VoiceConversations {
                     shared: Arc::clone(&shared),
                 }),
                 turn_end: TurnEnd::Certain,
+                interrupt_response: false,
             })
             .await?;
         if started.summary.endpoint_overridden {
@@ -318,6 +322,8 @@ impl VoiceConversations {
                 .await;
             return Err(self.device_locked_error());
         }
+        let owner_for_pump = new.owner_id.clone();
+        let session_id_for_pump = started.summary.session_id.clone();
         let conversation = Arc::new(Conversation {
             owner_id: new.owner_id,
             from_device_screen: new.from_device_screen,
@@ -329,11 +335,16 @@ impl VoiceConversations {
             shared: Arc::clone(&shared),
         });
         self.keep(conversation_id.clone(), Arc::clone(&conversation));
-        tokio::spawn(pump_actions(
+        tokio::spawn(pump_actions_with_session(
             self.me.clone(),
             conversation_id,
             started.actions,
             shared,
+            Some((
+                Arc::clone(&self.sessions),
+                owner_for_pump,
+                session_id_for_pump,
+            )),
         ));
         let view = conversation.shared.view().clone();
         Ok(view)
@@ -747,64 +758,158 @@ impl AgentToolInvoker for ThinkingInvoker {
     }
 }
 
+async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn pump_actions(
+    conversations: Weak<VoiceConversations>,
+    conversation_id: String,
+    actions: broadcast::Receiver<DuplexAction>,
+    shared: Arc<Shared>,
+) {
+    pump_actions_with_session(conversations, conversation_id, actions, shared, None).await;
+}
+
+async fn pump_actions_with_session(
     conversations: Weak<VoiceConversations>,
     conversation_id: String,
     mut actions: broadcast::Receiver<DuplexAction>,
     shared: Arc<Shared>,
+    session: Option<(Arc<DuplexSessionManager>, String, String)>,
 ) {
     let mut captions = Captions::default();
+    let mut response_active = false;
+    let mut person_speaking = false;
+    let mut user_speech_during_reply = false;
+    let mut unanswered_user_turn = false;
+    let mut deferred_user_reply: Option<tokio::time::Instant> = None;
     let reason = loop {
-        let action = match actions.recv().await {
-            Ok(action) => action,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => {
-                break "The voice service closed the conversation.".to_owned()
-            }
-        };
-        match action {
-            DuplexAction::PlayAudio {
-                pcm,
-                sample_rate_hz,
-            } => {
-                if shared.view().state != VoiceConversationState::Thinking {
-                    shared.set_state(VoiceConversationState::Speaking);
-                }
-                if shared.speaker.load(Ordering::SeqCst) {
-                    let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
-                    let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
-                        seq,
-                        sample_rate_hz,
-                        pcm_base64: base64::engine::general_purpose::STANDARD.encode(pcm),
-                    });
+        tokio::select! {
+            () = sleep_until_optional(deferred_user_reply), if deferred_user_reply.is_some() => {
+                deferred_user_reply = None;
+                if unanswered_user_turn && !person_speaking && !response_active {
+                    unanswered_user_turn = false;
+                    user_speech_during_reply = false;
+                    if let Some((ref sessions, ref owner_id, ref session_id)) = session {
+                        let _ = sessions.request_response(owner_id, session_id).await;
+                    }
                 }
             }
-            DuplexAction::Transcript { role, text } => {
-                let speaker = if role == "user" {
-                    VoiceCaptionSpeaker::Person
-                } else {
-                    VoiceCaptionSpeaker::Voice
+            action = actions.recv() => {
+                let action = match action {
+                    Ok(action) => action,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        break "The voice service closed the conversation.".to_owned()
+                    }
                 };
-                if let Some(caption) = captions.add(speaker, &text) {
-                    let _ = shared.feed.send(caption);
+                match action {
+                    DuplexAction::PlayAudio {
+                        pcm,
+                        sample_rate_hz,
+                    } => {
+                        response_active = true;
+                        if shared.view().state != VoiceConversationState::Thinking {
+                            shared.set_state(VoiceConversationState::Speaking);
+                        }
+                        if shared.speaker.load(Ordering::SeqCst) {
+                            let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
+                            let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
+                                seq,
+                                sample_rate_hz,
+                                pcm_base64: base64::engine::general_purpose::STANDARD.encode(pcm),
+                            });
+                        }
+                    }
+                    DuplexAction::Transcript { role, text } => {
+                        let is_user = role == "user";
+                        let speaker = if is_user {
+                            VoiceCaptionSpeaker::Person
+                        } else {
+                            VoiceCaptionSpeaker::Voice
+                        };
+                        if let Some(caption) = captions.add(speaker, &text) {
+                            let _ = shared.feed.send(caption);
+                        }
+                        if is_user {
+                            let has_words = text.trim().chars().any(char::is_alphanumeric);
+                            if has_words && (response_active || user_speech_during_reply) {
+                                unanswered_user_turn = true;
+                                if !response_active && !person_speaking {
+                                    deferred_user_reply = Some(
+                                        tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET,
+                                    );
+                                }
+                            } else if !has_words && !unanswered_user_turn {
+                                user_speech_during_reply = false;
+                            }
+                        }
+                    }
+                    DuplexAction::StopPlayback => {
+                        response_active = false;
+                        captions.close_line();
+                        let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
+                        shared.set_state(VoiceConversationState::Listening);
+                    }
+                    DuplexAction::Mark(mark) => match mark {
+                        DuplexMark::CallerSpeechStarted => {
+                            person_speaking = true;
+                            deferred_user_reply = None;
+                            if response_active {
+                                user_speech_during_reply = true;
+                            }
+                        }
+                        DuplexMark::CallerSpeechStopped => {
+                            person_speaking = false;
+                            if response_active {
+                                user_speech_during_reply = true;
+                            } else if unanswered_user_turn {
+                                deferred_user_reply = Some(
+                                    tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET,
+                                );
+                            }
+                        }
+                        DuplexMark::CallerWordless => {
+                            if !unanswered_user_turn {
+                                user_speech_during_reply = false;
+                            }
+                        }
+                        DuplexMark::ResponseStarted => {
+                            response_active = true;
+                            person_speaking = false;
+                            deferred_user_reply = None;
+                            unanswered_user_turn = false;
+                            user_speech_during_reply = false;
+                        }
+                        DuplexMark::ResponseFinished => {
+                            response_active = false;
+                            captions.close_line();
+                            if shared.view().state == VoiceConversationState::Speaking {
+                                shared.set_state(VoiceConversationState::Listening);
+                            }
+                            if unanswered_user_turn
+                                && !person_speaking
+                                && deferred_user_reply.is_none()
+                            {
+                                deferred_user_reply = Some(
+                                    tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET,
+                                );
+                            }
+                        }
+                        DuplexMark::CallerWords => {}
+                    },
+                    DuplexAction::Closed { reason } => {
+                        break reason.unwrap_or_else(|| {
+                            "The voice service closed the conversation.".to_owned()
+                        });
+                    }
+                    _ => {}
                 }
             }
-            DuplexAction::StopPlayback => {
-                captions.close_line();
-                let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
-                shared.set_state(VoiceConversationState::Listening);
-            }
-            DuplexAction::Mark(DuplexMark::ResponseFinished) => {
-                captions.close_line();
-                if shared.view().state == VoiceConversationState::Speaking {
-                    shared.set_state(VoiceConversationState::Listening);
-                }
-            }
-            DuplexAction::Closed { reason } => {
-                break reason
-                    .unwrap_or_else(|| "The voice service closed the conversation.".to_owned());
-            }
-            _ => {}
         }
     };
     let Some(conversations) = conversations.upgrade() else {

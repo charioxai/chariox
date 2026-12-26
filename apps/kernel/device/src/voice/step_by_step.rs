@@ -1,7 +1,8 @@
 //! Row 1248: a voice conversation without a live voice model (no live key saved, or live voice off). It runs on the
 //! same parts as a cascade call: the energy endpointer finds where the person stopped talking, the call recognizer
 //! (the person's language) turns it into words, the agent answers that as the person's prompt in its pane, and the
-//! person's speech output service says the answer. Talking over the answer stops it.
+//! person's speech output service says the answer. Noise or voices never interrupt an active
+//! spoken answer; utterances heard while answering queue and are answered afterwards.
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -10,13 +11,15 @@ use super::conversation::{Captions, Shared};
 use crate::calls::CallTranscriber;
 use crate::config::UserCredentialVaultConfig;
 use crate::dictation::streaming::{BargeInDetector, BargeInEvent};
-use crate::local::{VoiceCaptionSpeaker, VoiceConversationFeedEvent, VoiceConversationState};
+use crate::local::{VoiceCaptionSpeaker, VoiceConversationState};
 use crate::voice_capabilities::duplex::AgentToolInvoker;
 
 /// Microphone frames waiting for the endpointer; a client that sends faster than this drops frames, never memory.
 pub const FRAME_BACKLOG: usize = 256;
 /// Speech before the endpointer's onset that still belongs to the utterance (its minimum speech frames).
 const PRE_ROLL_BYTES: usize = 16_000 * 2 / 5;
+/// Utterances queued while the agent finishes speaking the previous answer.
+const UTTERANCE_BACKLOG: usize = 8;
 
 pub struct StepByStep {
     pub transcriber: Arc<dyn CallTranscriber>,
@@ -38,30 +41,26 @@ pub async fn run(
     let mut vad = BargeInDetector::new();
     let mut heard: Vec<u8> = Vec::new();
     let mut speaking = false;
-    let mut turn: Option<Answering> = None;
     let captions = Arc::new(std::sync::Mutex::new(Captions::default()));
+    let (utterance_tx, mut utterance_rx) = mpsc::channel::<Vec<u8>>(UTTERANCE_BACKLOG);
+    let worker_parts = Arc::clone(&parts);
+    let worker_shared = Arc::clone(&shared);
+    let worker_captions = Arc::clone(&captions);
+    let _worker = Answering(tokio::spawn(async move {
+        while let Some(utterance) = utterance_rx.recv().await {
+            answer(&worker_parts, &worker_shared, &worker_captions, utterance).await;
+        }
+    }));
     while let Some(frame) = frames.recv().await {
         for event in vad.feed_pcm_events(&frame) {
             match event {
                 BargeInEvent::SpeechOnset => {
                     speaking = true;
-                    // The person talks over the answer: stop saying it.
-                    if turn.take().is_some() {
-                        let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
-                        shared.set_state(VoiceConversationState::Listening);
-                    }
                 }
                 BargeInEvent::SpeechEnded => {
                     speaking = false;
                     let utterance = std::mem::take(&mut heard);
-                    let (parts, shared, captions) = (
-                        Arc::clone(&parts),
-                        Arc::clone(&shared),
-                        Arc::clone(&captions),
-                    );
-                    turn = Some(Answering(tokio::spawn(async move {
-                        answer(&parts, &shared, &captions, utterance).await;
-                    })));
+                    let _ = utterance_tx.try_send(utterance);
                 }
                 BargeInEvent::Silent | BargeInEvent::Speaking => {}
             }
