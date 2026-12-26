@@ -10,7 +10,7 @@ import { mountAppView, type AppViewTheme, type MountedAppView } from "@chariox/a
 import { formatAppViewUpdateNeededMessage, type AppViewLoadProgress } from "../../user-app-views/native-app-view.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { appViewThemeOf } from "../theme-paint.js"
-import { getCachedBuiltInAppFontFaces, loadBuiltInAppFontFaces } from "./app-view-fonts.js"
+import { createBuiltInAppThemeDeliverer, loadBuiltInAppFontFaces } from "./app-view-fonts.js"
 import type { AppNavigationRequest } from "../app-deep-links.js"
 import { useAction } from "../data/use-action.js"
 import type { RemoteDevPackPayload } from "../data/use-app-dev-mode.js"
@@ -190,6 +190,7 @@ export const AppViewWindow = memo(function AppViewWindow({
   viewVisibleRef.current = viewVisible
   const slot0Ref = useRef<HTMLDivElement>(null)
   const mountedHandlesRef = useRef<Map<MountedAppView, boolean>>(new Map())
+  const builtInThemeDelivererRef = useRef(createBuiltInAppThemeDeliverer())
   const lookRef = useRef(look)
   lookRef.current = look
   const slot1Ref = useRef<HTMLDivElement>(null)
@@ -477,10 +478,8 @@ export const AppViewWindow = memo(function AppViewWindow({
         const baseInitialTheme: AppViewTheme = activeLook
           ? appViewThemeOf(activeLook, shellHost, { builtIn: isBuiltIn })
           : { base: viewWindow?.document.documentElement.dataset.theme === "dark" ? "dark" : "light", tokens: {} }
-        const cachedFontFaces = isBuiltIn ? getCachedBuiltInAppFontFaces(baseInitialTheme.tokens) : []
-        const initialTheme: AppViewTheme = cachedFontFaces.length > 0
-          ? { ...baseInitialTheme, fontFaces: cachedFontFaces }
-          : baseInitialTheme
+        const initialBuiltIn = isBuiltIn ? builtInThemeDelivererRef.current.prepareInitial(baseInitialTheme) : null
+        const initialTheme: AppViewTheme = initialBuiltIn ? initialBuiltIn.initialTheme : baseInitialTheme
         const trackedCall: typeof view.call = (method, input, callOptions) => {
           const pending = view.call(method, input, callOptions)
           if (
@@ -511,14 +510,14 @@ export const AppViewWindow = memo(function AppViewWindow({
           },
         })
         mountedHandlesRef.current.set(mountedHandle, isBuiltIn)
-        if (isBuiltIn && cachedFontFaces.length === 0) {
-          void loadBuiltInAppFontFaces(baseInitialTheme.tokens, viewWindow).then(faces => {
-            if (faces.length === 0 || !mountedHandlesRef.current.has(mountedHandle)) return
-            const latestLook = lookRef.current?.current()
-            const latestShell = surface.current?.closest<HTMLElement>(".shell") ?? surface.current?.closest<HTMLElement>(".terminal-os")
-            const latestTheme = latestLook ? appViewThemeOf(latestLook, latestShell, { builtIn: true }) : baseInitialTheme
-            void mountedHandle.setTheme({ ...latestTheme, fontFaces: faces }).catch(() => undefined)
-          })
+        if (initialBuiltIn && !initialBuiltIn.complete) {
+          void builtInThemeDelivererRef.current.completeInitial(
+            initialBuiltIn.seq,
+            baseInitialTheme,
+            mountedHandle,
+            () => mountedHandlesRef.current.has(mountedHandle),
+            viewWindow,
+          )
         }
         mountBridge.bridge.attachMount(mountedHandle)
         if (!viewVisibleRef.current) void mountedHandle.setVisible(false).catch(() => undefined)
@@ -708,21 +707,21 @@ export const AppViewWindow = memo(function AppViewWindow({
           if (publicChanged) lastSerializedPublic = serialized
         }
       }
+      const builtInHandles: MountedAppView[] = []
       for (const [handle, isBuiltIn] of mountedHandlesRef.current) {
-        if (isBuiltIn && builtInChanged && builtInTheme) {
-          const cachedFaces = getCachedBuiltInAppFontFaces(builtInTheme.tokens)
-          const nextBuiltInTheme = cachedFaces.length > 0 ? { ...builtInTheme, fontFaces: cachedFaces } : builtInTheme
-          void handle.setTheme(nextBuiltInTheme).catch(() => undefined)
-          if (cachedFaces.length === 0) {
-            const targetTheme = builtInTheme
-            void loadBuiltInAppFontFaces(targetTheme.tokens, viewWindow).then(faces => {
-              if (faces.length === 0 || !mountedHandlesRef.current.has(handle)) return
-              void handle.setTheme({ ...targetTheme, fontFaces: faces }).catch(() => undefined)
-            })
-          }
-        } else if (!isBuiltIn && publicChanged && publicTheme) {
+        if (isBuiltIn) {
+          builtInHandles.push(handle)
+        } else if (publicChanged && publicTheme) {
           void handle.setTheme(publicTheme).catch(() => undefined)
         }
+      }
+      if (builtInChanged && builtInTheme && builtInHandles.length > 0) {
+        void builtInThemeDelivererRef.current.deliverUpdate(
+          builtInTheme,
+          builtInHandles,
+          sink => mountedHandlesRef.current.has(sink as MountedAppView),
+          viewWindow,
+        )
       }
     }
     const schedulePush = (overrideLook?: ReturnType<LookHost["current"]>) => {

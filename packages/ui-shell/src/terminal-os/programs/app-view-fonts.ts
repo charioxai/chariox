@@ -25,15 +25,23 @@ function wantedShellFontSpecs(tokens?: Readonly<Record<string, string>>): readon
   return shellFontFaceSpecs.filter(spec => combined.includes(spec.family.toLowerCase()))
 }
 
-/** Returns already-cached data-URL font faces synchronously for zero-delay initial App mount. */
-export function getCachedBuiltInAppFontFaces(tokens?: Readonly<Record<string, string>>): readonly AppViewFontFace[] {
+/** Returns already-cached data-URL font faces synchronously plus whether all requested bundled faces were cached. */
+export function getCachedBuiltInAppFontFacesState(tokens?: Readonly<Record<string, string>>): {
+  readonly faces: readonly AppViewFontFace[]
+  readonly complete: boolean
+} {
   const specs = wantedShellFontSpecs(tokens)
   const out: AppViewFontFace[] = []
   for (const spec of specs) {
     const hit = resolvedFaces.get(spec.file)
     if (hit) out.push(hit)
   }
-  return out
+  return { faces: out, complete: out.length === specs.length }
+}
+
+/** Returns already-cached data-URL font faces synchronously for zero-delay initial App mount. */
+export function getCachedBuiltInAppFontFaces(tokens?: Readonly<Record<string, string>>): readonly AppViewFontFace[] {
+  return getCachedBuiltInAppFontFacesState(tokens).faces
 }
 
 async function fetchOneFace(
@@ -87,4 +95,58 @@ export async function loadBuiltInAppFontFaces(
 export function resetBuiltInAppFontCacheForTest(): void {
   resolvedFaces.clear()
   inflightFaces.clear()
+}
+
+export interface BuiltInAppThemeSink {
+  setTheme(theme: import("@chariox/app-view-host/client.mjs").AppViewTheme): Promise<void>
+}
+
+/**
+ * Coordinates built-in App theme delivery with async shell font loading:
+ * - Always fetches any uncached requested faces (even on partial cache hits).
+ * - Discards stale deferred font completions whenever a newer theme update supersedes them.
+ */
+export function createBuiltInAppThemeDeliverer() {
+  let latestSeq = 0
+  return {
+    prepareInitial(theme: import("@chariox/app-view-host/client.mjs").AppViewTheme) {
+      const seq = ++latestSeq
+      const { faces, complete } = getCachedBuiltInAppFontFacesState(theme.tokens)
+      const initialTheme = faces.length > 0 ? { ...theme, fontFaces: faces } : theme
+      return { seq, initialTheme, complete }
+    },
+    completeInitial(
+      seq: number,
+      baseTheme: import("@chariox/app-view-host/client.mjs").AppViewTheme,
+      sink: BuiltInAppThemeSink,
+      isActive: () => boolean,
+      viewWindow?: (Window & typeof globalThis) | null,
+    ): Promise<void> {
+      return loadBuiltInAppFontFaces(baseTheme.tokens, viewWindow).then(faces => {
+        if (faces.length === 0 || seq !== latestSeq || !isActive()) return
+        void sink.setTheme({ ...baseTheme, fontFaces: faces }).catch(() => undefined)
+      })
+    },
+    deliverUpdate(
+      theme: import("@chariox/app-view-host/client.mjs").AppViewTheme,
+      sinks: readonly BuiltInAppThemeSink[],
+      isSinkActive: (sink: BuiltInAppThemeSink) => boolean,
+      viewWindow?: (Window & typeof globalThis) | null,
+    ): Promise<void> | null {
+      const seq = ++latestSeq
+      const { faces: cachedFaces, complete } = getCachedBuiltInAppFontFacesState(theme.tokens)
+      const immediate = cachedFaces.length > 0 ? { ...theme, fontFaces: cachedFaces } : theme
+      for (const sink of sinks) {
+        void sink.setTheme(immediate).catch(() => undefined)
+      }
+      if (complete) return null
+      return loadBuiltInAppFontFaces(theme.tokens, viewWindow).then(faces => {
+        if (faces.length === 0 || seq !== latestSeq) return
+        const completed = { ...theme, fontFaces: faces }
+        for (const sink of sinks) {
+          if (isSinkActive(sink)) void sink.setTheme(completed).catch(() => undefined)
+        }
+      })
+    },
+  }
 }
