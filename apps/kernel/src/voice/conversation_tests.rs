@@ -901,6 +901,107 @@ async fn read_aloud_speaks_one_sentence_immediately_on_turn_complete_without_qui
 }
 
 #[tokio::test]
+async fn row_2544_read_aloud_pause_stops_playback_suppresses_double_speak_and_resumes_after() {
+    let dir = TestTempDir::new("conv-read-aloud-pause");
+    let (_tmp, voice, engine) = test_voice_service(Duration::ZERO);
+    let sessions = DuplexSessionManager::with_test_config(Arc::new(TestKeys), None, 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::new(sessions, device);
+
+    let view = conversations
+        .start_read_aloud(super::NewReadAloud {
+            owner_id: "owner-1".into(),
+            from_device_screen: true,
+            target: VoiceConversationTarget {
+                session_id: "sess-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Assistant".into(),
+            voice: voice.clone(),
+            vault: None,
+            vault_open: None,
+        })
+        .await
+        .unwrap();
+    let mut watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+
+    // Read-aloud alone must not count as a live conversation.
+    assert!(
+        !conversations.has_live_conversation("owner-1"),
+        "ReadAloud alone must not block double-press as a live conversation"
+    );
+
+    // Pausing read-aloud during press-to-talk halts playback immediately and keeps the session open.
+    let pause = conversations.suspend_read_aloud("owner-1");
+    let saw_stop = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            if matches!(
+                watch.events.recv().await,
+                Ok(VoiceConversationFeedEvent::StopPlayback)
+            ) {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        saw_stop,
+        "suspend_read_aloud must emit StopPlayback immediately"
+    );
+    assert_eq!(
+        conversations.list("owner-1").len(),
+        1,
+        "pausing must keep the ReadAloud session alive so speaker setting stays ON"
+    );
+
+    // A reply emitted during press-to-talk must NOT be spoken by read-aloud (no double speaking).
+    voice.replies().publish(
+        "sess-1",
+        "agent-1",
+        Some("press-turn"),
+        b"Spoken by press to talk only.",
+        false,
+    );
+    voice.replies().publish_turn_complete("sess-1", "agent-1");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        engine.spoken.lock().unwrap().is_empty(),
+        "paused read-aloud must not speak replies emitted during press-to-talk"
+    );
+
+    // Once press-to-talk finishes, read-aloud resumes and speaks the next typed reply cleanly.
+    drop(pause);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        engine.spoken.lock().unwrap().is_empty(),
+        "resuming read-aloud must not replay suppressed press-to-talk turns"
+    );
+
+    voice.replies().publish(
+        "sess-1",
+        "agent-1",
+        Some("typed-turn"),
+        b"Read aloud resumes cleanly.",
+        false,
+    );
+    voice.replies().publish_turn_complete("sess-1", "agent-1");
+    until("resumed read-aloud speaks next typed reply", || {
+        *engine.spoken.lock().unwrap() == vec!["Read aloud resumes cleanly."]
+    })
+    .await;
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn read_aloud_multi_sentence_speaks_each_once_with_no_loss_or_duplicate() {
     let (_tmp, voice, engine) = test_voice_service(Duration::ZERO);
     let replies = voice.replies().listen("sess-1", "agent-1");

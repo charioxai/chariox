@@ -380,6 +380,7 @@ impl KernelRuntimeState {
 
             self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
             let _ = *talk_stops.borrow_and_update();
+            let _read_aloud_pause = self.voice_conversations().suspend_read_aloud(&owner);
             let stream = PreRollAudio::new(pre_roll, recorder);
             let hey_phone_turned_off_dict = async {
                 loop {
