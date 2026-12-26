@@ -2685,11 +2685,11 @@ fn reopen_before_active_then_active_rearms_in_call_playback_and_record_and_verif
 
     // 1. Outgoing agent call starts while dialling (speaker OFF).
     let _handle = bridge.start_bridge("1", CallAudioUse::KernelVoice).unwrap();
-    let log_after_start = phone.log("amixer.log").len();
+    let log_after_start = phone.log("cset.log").len();
 
     // 2. Speaker pressed ON before active: reopens voice stream and re-arms all in-call switches.
     bridge.set_audio_route("1", false, true).unwrap();
-    let reopen_writes = phone.log("amixer.log")[log_after_start..].to_vec();
+    let reopen_writes = phone.log("cset.log")[log_after_start..].to_vec();
     for switch in IN_CALL_SWITCHES {
         let off_pos = reopen_writes
             .iter()
@@ -2703,9 +2703,9 @@ fn reopen_before_active_then_active_rearms_in_call_playback_and_record_and_verif
     }
 
     // 3. Call becomes active: on_call_active cycles all in-call switches off->on again and verifies readback.
-    let log_before_active = phone.log("amixer.log").len();
+    let log_before_active = phone.log("cset.log").len();
     bridge.on_call_active("1").unwrap();
-    let active_writes = phone.log("amixer.log")[log_before_active..].to_vec();
+    let active_writes = phone.log("cset.log")[log_before_active..].to_vec();
     for switch in IN_CALL_SWITCHES {
         let off_pos = active_writes
             .iter()
@@ -2749,7 +2749,7 @@ fn silent_uplink_for_300ms_logs_warning_with_position_and_does_not_auto_rearm_or
         phone.bin("pactl"),
     ));
     let _handle = bridge.start_bridge("1", CallAudioUse::KernelVoice).unwrap();
-    let log_before = phone.log("amixer.log").len();
+    let log_before = phone.log("cset.log").len();
 
     let inner = Arc::new(BufferCallAudioSink::new());
     let route_bridge = Arc::clone(&bridge);
@@ -2801,7 +2801,7 @@ fn silent_uplink_for_300ms_logs_warning_with_position_and_does_not_auto_rearm_or
 
     // Log-only: no mixer writes (neither playback nor downlink record disturbed).
     assert_eq!(
-        phone.log("amixer.log").len(),
+        phone.log("cset.log").len(),
         log_before,
         "log-only silent-uplink check must not mutate mixer switches"
     );
@@ -2842,7 +2842,7 @@ fn on_call_active_rearms_before_first_reply_frame_without_cutting_first_word() {
     // BEFORE the first reply frame is written to the sink.
     bridge.set_audio_route("1", false, true).unwrap();
     bridge.on_call_active("1").unwrap();
-    let mixer_writes_at_active = phone.log("amixer.log").len();
+    let mixer_writes_at_active = phone.log("cset.log").len();
 
     let inner = Arc::new(BufferCallAudioSink::new());
     let sink = UplinkProofSink::new(
@@ -2865,7 +2865,7 @@ fn on_call_active_rearms_before_first_reply_frame_without_cutting_first_word() {
     sink.write_16khz_pcm(&first_word).unwrap();
     let records = logs.records();
     // Zero mixer toggles happened while the first word played, and the exact first PCM frame reached the sink.
-    assert_eq!(phone.log("amixer.log").len(), mixer_writes_at_active);
+    assert_eq!(phone.log("cset.log").len(), mixer_writes_at_active);
     assert_eq!(inner.chunks(), vec![first_word]);
     assert!(
         records
