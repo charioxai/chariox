@@ -53,9 +53,11 @@ export interface AppChromeBridgeCallbacks {
   readonly onSetFooter: (footer: AppFooterState) => void
   readonly onSetAgentPane: (config: AppAgentPaneConfig) => void
   readonly onDictation?: (action: AppDictationAction) => void | Promise<void>
-  /** A Chariox-signed App's link, opened at once; any other App's link stays an offer the machine asks about. */
+  /** A link opened on a person's click in any App view; unsolicited calls fail with an error and no card. */
   readonly onOpenLink?: (input: unknown) => Promise<unknown>
-  /** A file the person saves from a Chariox-signed App; any other App offers it through the machine. */
+  /** Text copied on a person's click in any App view; unsolicited calls fail with an error and no card. */
+  readonly onClipboardWrite?: (input: unknown) => Promise<unknown>
+  /** A file the person saves on click from an App view; unsolicited calls fail with an error and no card. */
   readonly onSaveFile?: (input: unknown) => unknown
   /** Lets the person choose one of their agents, or asks about the one the App knows; null when they closed it. */
   readonly onPickAgent?: (known?: AppKnownAgent) => Promise<AppPickedAgent | null>
@@ -206,6 +208,7 @@ export function createAppChromeBridge(callbacks: AppChromeBridgeCallbacks): AppC
       return { ok: true }
     }
     if (method === "host.open_link" && callbacks.onOpenLink) return callbacks.onOpenLink(input)
+    if (method === "host.clipboard_write" && callbacks.onClipboardWrite) return callbacks.onClipboardWrite(input)
     if (method === "host.save_file" && callbacks.onSaveFile) return callbacks.onSaveFile(input)
     if (method === "chariox.ui.pickAgent") {
       if (!callbacks.onPickAgent) {

@@ -52,6 +52,7 @@ import { emptyAppFooter, type AppFooterActionEvent, type AppFooterState } from "
 import { AppViewFooter } from "./app-view-footer-view.js"
 import { formatRecoveryExport, type AppViewHandoffPhase, type AppViewRecoveryState } from "./app-view-handoff.js"
 import { startAppViewSession, type AppViewFailure, type AppViewSession } from "./app-view-session.js"
+import { writeAppClipboard } from "./app-view-clipboard.js"
 import { openAppLink } from "./app-view-link.js"
 import { createAppFileSaver } from "./app-view-save-file.js"
 import { saveBlob } from "./files/save-blob.js"
@@ -411,12 +412,13 @@ export const AppViewWindow = memo(function AppViewWindow({
           slotBridge.agentPaneHint = hint
           if (isActive()) setAgentPane(current => applyAppAgentPaneHint(current, paneForSurface(hint)))
         },
+        onOpenLink: (input: unknown) => openAppLink(input, slotContainer(0).ownerDocument, kioskLinkRef.current),
+        onClipboardWrite: (input: unknown) => writeAppClipboard(input, slotContainer(0).ownerDocument),
+        onSaveFile: createAppFileSaver(slotContainer(0).ownerDocument, saveBlob),
         ...(trusted ? {
           onDictation: (action: AppDictationAction) => {
             if (isActive()) dictationActionRef.current(action)
           },
-          onOpenLink: (input: unknown) => openAppLink(input, slotContainer(0).ownerDocument, kioskLinkRef.current),
-          onSaveFile: createAppFileSaver(slotContainer(0).ownerDocument, saveBlob),
           onPickAgent: known => isActive() ? pickAgent(known) : Promise.resolve(null),
         } : {}),
         onPrepareReady: input => {

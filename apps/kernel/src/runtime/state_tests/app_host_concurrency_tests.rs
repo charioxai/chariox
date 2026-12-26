@@ -55,6 +55,25 @@ fn mp11_app_host_offer_does_not_lock_out_an_earlier_tool_or_revocation() {
 async fn host_offer_concurrency() {
     use crate::runtime::{app_host_broker::AppHostBroker, app_view_authority::AppViewAuthority};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = std::env::temp_dir().join("chariox-host-concurrency-bin");
+        let _ = std::fs::create_dir_all(&bin_dir);
+        let opener = bin_dir.join(if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        });
+        std::fs::write(&opener, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&opener, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let current_path = std::env::var_os("PATH").unwrap_or_default();
+        let mut new_path = std::ffi::OsString::from(bin_dir.as_os_str());
+        new_path.push(":");
+        new_path.push(&current_path);
+        std::env::set_var("PATH", new_path);
+        std::env::set_var("DISPLAY", ":0");
+    }
     let ViewFixture {
         state,
         agent,
@@ -139,8 +158,23 @@ async fn host_offer_concurrency() {
         .fixture_observe_checks(Arc::new(move || {
             let _ = offering.send(());
         }));
+    let host_caller = CallerContext {
+        actor: Actor::Agent(agent.id().into()),
+        room_id: None,
+        operation_id: "host-concurrency-open-link-1".into(),
+        task_id: None,
+        turn_id: None,
+    };
     let host = tokio::spawn(async move {
-        broker.request_view("host.open_link", serde_json::json!({"url":"https://en.wikipedia.org/wiki/Rust_(programming_language)"}), authority, host_budget).await
+        broker
+            .request_view(
+                "host.open_link",
+                serde_json::json!({"url":"https://en.wikipedia.org/wiki/Rust_(programming_language)"}),
+                &host_caller,
+                authority,
+                host_budget,
+            )
+            .await
     });
     offered.recv_timeout(Duration::from_secs(5)).unwrap();
     eprintln!("MP-08/MP-10/MP-11: granted host action admitted; releasing ordinary tool");
@@ -153,12 +187,12 @@ async fn host_offer_concurrency() {
             .durable_state_store
             .accept_app_tool_reply(reply)
             .unwrap();
-        assert_eq!(host.await.unwrap().unwrap()["state"], "pending");
+        assert_eq!(host.await.unwrap().unwrap()["state"], "accepted");
         state.owned.kernel_browser_host.revoke_agent(agent.id());
         assert!(tracked.operation_budget().check().is_err());
 
-        // A second offer waits on a real external SQLite writer. Revoking and
-        // regranting before release must neither block nor revive its old epoch.
+        // Revoking and regranting an agent before a second host action must
+        // refuse the old epoch without persisting any approval card.
         grant(&state, &agent, &view);
         let mut queued = state.app_control().views().track_call(&view, &view, None);
         let epoch = state
@@ -173,48 +207,44 @@ async fn host_offer_concurrency() {
             Some(epoch),
             None,
         );
-        let connection =
-            rusqlite::Connection::open(state.owned.durable_state_store.path()).unwrap();
-        connection.execute_batch("BEGIN IMMEDIATE").unwrap();
-        let (entered, waiting) = std::sync::mpsc::channel();
-        let checks = AtomicUsize::new(0);
-        let budget = queued
-            .operation_budget()
-            .fixture_observe_checks(Arc::new(move || {
-                if checks.fetch_add(1, Ordering::SeqCst) == 1 {
-                    entered.send(()).unwrap();
-                }
-            }));
+        state.owned.kernel_browser_host.revoke_agent(agent.id());
+        grant(&state, &agent, &view);
         let broker = AppHostBroker::new(
             state.owned.durable_state_store.clone(),
             "alice".into(),
             lease.catalog().clone(),
             state.app_control().admission(),
         );
-        let pending = tokio::spawn(async move {
+        let second_caller = CallerContext {
+            actor: Actor::Agent(agent.id().into()),
+            room_id: None,
+            operation_id: "host-concurrency-open-link-2".into(),
+            task_id: None,
+            turn_id: None,
+        };
+        let budget = queued.operation_budget();
+        assert_eq!(
             broker
                 .request_view(
                     "host.open_link",
                     serde_json::json!({"url":"https://github.com/charioxai/chariox"}),
+                    &second_caller,
                     authority,
                     budget,
                 )
                 .await
-        });
-        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
-        state.owned.kernel_browser_host.revoke_agent(agent.id());
-        grant(&state, &agent, &view);
-        connection.execute_batch("ROLLBACK").unwrap();
-        assert_eq!(
-            pending.await.unwrap().unwrap_err().code,
+                .unwrap_err()
+                .code,
             "AGENT_APP_NOT_GRANTED"
         );
+        let connection =
+            rusqlite::Connection::open(state.owned.durable_state_store.path()).unwrap();
         assert_eq!(
             connection
                 .query_row("SELECT count(*) FROM app_host_actions", [], |row| row
                     .get::<_, i64>(0))
                 .unwrap(),
-            1
+            0
         );
     })
     .await;

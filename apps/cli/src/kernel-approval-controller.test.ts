@@ -232,29 +232,11 @@ test("an open panel takes every paste, so none reaches the prompt", () => {
   assert.deepEqual(events, ["prevent", "stop"])
 })
 
-test("no-ID host acceptance is bound to the offer displayed before dismissal", () => {
+test("unregistered app_clipboard_write interactions do not open in the approval panel", () => {
   const h = harness()
-  const host = (operation: string): RuntimeInteraction => ({ ...approvalFixture, id: `app_host_${operation}`, kernel_operation_id: `host_action:${operation}`, card_type: "app_clipboard_write", choices: [{ id: "decline", label: "Decline", reply: "deny" }] })
-  const a = host("0123456789abcdef0123456789abcdef")
-  const b = host("fedcba9876543210fedcba9876543210")
-  h.setSession(session("session-1", [a]))
-  assert.equal(h.controller.lastViewedAppHostOperationId(), undefined)
-  h.controller.show()
-  h.controller.close()
-  assert.equal(h.controller.lastViewedAppHostOperationId(), "0123456789abcdef0123456789abcdef")
-  h.setSession(session("session-1", [{ ...a, message: "changed payload" }]))
-  assert.equal(h.controller.lastViewedAppHostOperationId(), undefined)
-  h.setSession(session("session-1", [a]))
-  // A expires while the human types; the queued B is projected, panel closed.
-  h.setSession(session("session-1", [b]))
-  assert.equal(h.controller.lastViewedAppHostOperationId(), undefined)
-  assert.equal(h.controller.isOpen(), false)
-  h.controller.show()
-  h.controller.close()
-  assert.equal(h.controller.lastViewedAppHostOperationId(), "fedcba9876543210fedcba9876543210")
-  h.setSession(session("other", [b]))
-  assert.equal(h.controller.lastViewedAppHostOperationId(), undefined)
-  h.setSession(session("session-1", [b]))
+  const host: RuntimeInteraction = { ...approvalFixture, id: "app_host_0123456789abcdef0123456789abcdef", kernel_operation_id: "host_action:0123456789abcdef0123456789abcdef", card_type: "app_clipboard_write", choices: [{ id: "decline", label: "Decline", reply: "deny" }] }
+  h.setSession(session("session-1", [host]))
+  assert.equal(h.controller.view().count, 0)
   assert.equal(h.controller.lastViewedAppHostOperationId(), undefined)
 })
 
@@ -321,25 +303,4 @@ test("detached copy consent uses the same approval panel without a session mutat
   assert.deepEqual(answers, [["copy", "deny"]])
   assert.equal(controller.view().count, 0)
   controller.dispose()
-})
-
-test("Accept on an App host offer sends the dedicated accept, never a reply; Decline stays a reply", async () => {
-  const accepted: string[][] = []
-  const offer: RuntimeInteraction = { ...approvalFixture, id: "app_host_op1", kernel_operation_id: "host_action:op1", card_type: "app_clipboard_write", choices: [{ id: "accept_host_action", label: "Accept", reply: "accept_host_action" }, { id: "decline", label: "Decline", reply: "deny" }] }
-  let current = session("session-1", [offer])
-  const replies: unknown[][] = []
-  const controller = createKernelApprovalController({
-    respondHandoff: async () => { throw new Error("unexpected hand-off") }, notify() {},
-    getSession: () => current, connected: () => true, onView() {}, onOpen() {}, onClose() {}, scroll() {},
-    respond: async (...args) => { replies.push(args); return current },
-    acceptHostOffer: async (sessionId, operationId) => { accepted.push([sessionId, operationId]) },
-    applySession: (value) => { current = value }, showPasskeyPrompt: () => true,
-  })
-  controller.sync()
-  controller.handleKey(key("f8"))
-  await controller.choose("app_host_op1", "accept_host_action")
-  assert.deepEqual(accepted, [["session-1", "op1"]])
-  assert.deepEqual(replies, [], "Accept is not a reply")
-  await controller.choose("app_host_op1", "decline")
-  assert.deepEqual(replies, [["session-1", "app_host_op1", "decline"]])
 })

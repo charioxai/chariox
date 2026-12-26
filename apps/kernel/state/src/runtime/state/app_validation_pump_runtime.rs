@@ -42,8 +42,6 @@ impl KernelRuntimeState {
             loop {
                 runtime.app_validation_pass(now_ms).await;
                 runtime.app_file_pick_pass(now_ms).await;
-                runtime.app_file_export_pass(now_ms).await;
-                runtime.app_host_action_pass(now_ms).await;
                 runtime.app_folder_request_pass().await;
                 // A request made while this pass ran gets a pass of its own.
                 match pass.finish(crate::session::unix_epoch_ms()) {
