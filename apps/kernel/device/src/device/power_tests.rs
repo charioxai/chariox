@@ -203,6 +203,22 @@ async fn a_machine_without_a_battery_has_no_battery_saving() {
     })
     .await;
 
+    let DeviceResult::Areas { areas } =
+        desktop.services.handle(DeviceCommand::Areas).await.unwrap()
+    else {
+        panic!("expected device areas");
+    };
+    let power_area = areas
+        .into_iter()
+        .find(|entry| entry.area == crate::local::DeviceArea::Power)
+        .expect("power area entry");
+    assert_eq!(
+        power_area.availability,
+        crate::local::DeviceAvailability::Absent {
+            reason: "This machine has no battery, which is normal for a desktop or a server. It runs on external power.".into(),
+        }
+    );
+
     let (refused, _) = code(desktop.set_battery_saving(true).await.unwrap_err());
 
     assert_eq!(refused, "power_no_battery");
