@@ -452,3 +452,65 @@ test("row 2465: phone New tab focuses portaled address bar immediately when shee
   assert.equal(address.value, "https")
   assert.equal(dom.window.document.activeElement === address, true)
 })
+
+test("row 2465: tapping the phone address field on a loaded URL selects the full URL after compact display expands", async t => {
+  const { dom, onCleanup } = setupDom(t)
+  Object.defineProperty(dom.window, "innerWidth", { configurable: true, value: 390 })
+  dom.window.matchMedia = ((query: string) => ({
+    matches: query.includes("max-width"),
+    media: query,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent() { return false },
+    onchange: null,
+  })) as unknown as typeof window.matchMedia
+  const prevMatchMedia = Object.getOwnPropertyDescriptor(globalThis, "matchMedia")
+  Object.defineProperty(globalThis, "matchMedia", { configurable: true, writable: true, value: dom.window.matchMedia })
+  onCleanup(() => {
+    if (prevMatchMedia) Object.defineProperty(globalThis, "matchMedia", prevMatchMedia)
+    else delete (globalThis as Record<string, unknown>).matchMedia
+  })
+
+  const loadedTab = { ...tab1, url: "https://example.com/news" }
+  const client: UserAppKernelClient = {
+    localDaemonProtocolVersion: 454,
+    async send<T>() {
+      return { KernelBrowser: { result: { generation: 1, active_tab_id: loadedTab.tab_id, tabs: [loadedTab] } } } as T
+    },
+  }
+  const controller = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/kernel" })
+  onCleanup(() => controller.dispose())
+  await controller.refreshWindowAccess(true)
+
+  const { createRoot } = await import("react-dom/client")
+  const KernelBrowserModal = await loadModal()
+  const shell = dom.window.document.body.appendChild(dom.window.document.createElement("div"))
+  shell.className = "terminal-os"
+  const inner = shell.appendChild(dom.window.document.createElement("div"))
+  inner.className = "shell"
+  const container = inner.appendChild(dom.window.document.createElement("div"))
+  const root = createRoot(container)
+  onCleanup(async () => { await act(async () => { root.unmount() }) })
+
+  await act(async () => { root.render(<KernelBrowserModal controller={controller} open embedded />) })
+  const address = dom.window.document.querySelector<HTMLInputElement>("input.kernel-browser-omnibox")!
+  assert.equal(address.value, "example.com", "shows compact host before focus")
+
+  let selectedValue: string | null = null
+  const origSelect = address.select.bind(address)
+  address.select = () => {
+    selectedValue = address.value
+    origSelect()
+  }
+
+  await act(async () => {
+    address.focus()
+    await Promise.resolve()
+  })
+  assert.equal(address.value, "https://example.com/news", "expands to full URL on focus")
+  assert.equal(selectedValue, "https://example.com/news", "selects the full URL so typing replaces it")
+  assert.equal(address.selectionStart, 0)
+  assert.equal(address.selectionEnd, "https://example.com/news".length)
+})
