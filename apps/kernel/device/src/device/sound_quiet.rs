@@ -34,7 +34,13 @@ struct StreamNode {
     app_name: Option<String>,
     app_id: Option<String>,
     stream_monitor: bool,
+    stream_capture_sink: bool,
     pid: Option<u32>,
+}
+
+fn prop_is_true(value: &serde_json::Value) -> bool {
+    matches!(value, serde_json::Value::Bool(true))
+        || value.as_str().is_some_and(|s| s == "true" || s == "1")
 }
 
 impl StreamNode {
@@ -47,6 +53,7 @@ impl StreamNode {
         self.media_class.as_deref() == Some("Stream/Input/Audio")
             && self.state.as_deref() == Some("running")
             && !self.stream_monitor
+            && !self.stream_capture_sink
             && !self.is_browser_tagged()
     }
 
@@ -117,9 +124,10 @@ impl StreamGraph {
                 entry.app_id = Some(app_id.to_owned());
             }
             if let Some(mon) = props.get("stream.monitor") {
-                entry.stream_monitor = matches!(mon, serde_json::Value::Bool(true))
-                    || mon.as_str() == Some("true")
-                    || mon.as_str() == Some("1");
+                entry.stream_monitor = prop_is_true(mon);
+            }
+            if let Some(cap_sink) = props.get("stream.capture.sink") {
+                entry.stream_capture_sink = prop_is_true(cap_sink);
             }
             if let Some(pid) = props.get("application.process.id").and_then(|v| {
                 v.as_u64()
