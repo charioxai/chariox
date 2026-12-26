@@ -158,6 +158,11 @@ test("a held click presses the same button on its own page only, never on anothe
     notePageFrame(frame, "old")
     assert.equal(replayHeldClick(frame, captureHeldClick(host, press, 100)!, 150), true)
     assert.equal(next.clicks(), 1)
+    // Row 1840: a reload or re-open of the exact same URL (or BFCache preview -> live copy) delivers the held click to the matching control.
+    notePageSite("old-reload", "https://a.example/one")
+    notePageFrame(frame, "old-reload")
+    assert.equal(replayHeldClick(frame, captureHeldClick(host, press, 100)!, 150), true)
+    assert.equal(next.clicks(), 2)
     next.dom.window.close()
   } finally {
     hostDom.window.close()

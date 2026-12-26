@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { pageOfFrame } from '../kernel/mirror-input-page.js'
+import { pageOfFrame, samePageUrl } from '../kernel/mirror-input-page.js'
 
 // while a navigation holds the previous page on screen it is inert (its node ids die with
 // its document), so a click on it reaches nothing. Keep that click as a fingerprint of what the user aimed at
@@ -133,7 +133,7 @@ export function liveFrame(layers: HTMLElement): HTMLIFrameElement | undefined {
 // True when the click reached an element of the new document that matches what the user aimed at.
 export function replayHeldClick(frame: HTMLIFrameElement | undefined, held: HeldClick, now: number): boolean {
   const doc = frame?.contentDocument, view = doc?.defaultView
-  if (!doc || !view || now - held.at > (held.point ? WINDOW_CLICK_MAX_AGE_MS : MAX_AGE_MS) || !held.page || held.page !== pageOfFrame(frame)) return false
+  if (!doc || !view || now - held.at > (held.point ? WINDOW_CLICK_MAX_AGE_MS : MAX_AGE_MS) || !samePageUrl(held.page, pageOfFrame(frame))) return false
   if (held.point) {
     const aimed = captureClickOn(frame, { button: 0, clientX: held.x, clientY: held.y, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false } as MouseEvent, now)
     return !!aimed && replayHeldClick(frame, aimed, now)
