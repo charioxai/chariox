@@ -143,7 +143,7 @@ impl KernelRuntimeState {
                     return Ok(failed(AppRequestErrorCode::NotFound));
                 };
                 let (current, frontend) =
-                    match self.user_app_frontend(owner, &binding.installation).await {
+                    match self.user_app_frontend(owner, &binding.installation).await? {
                         Ok(view) => view,
                         Err(code) => return Ok(failed(code)),
                     };
@@ -577,7 +577,7 @@ impl KernelRuntimeState {
     ) -> Result<Result<(UserAppView, AppFrontendBundle), AppRequestErrorCode>, DaemonError> {
         let instances = self.app_control().user_views();
         let (binding, frontend, view) = loop {
-            let (binding, frontend) = match self.user_app_frontend(owner, installation).await {
+            let (binding, frontend) = match self.user_app_frontend(owner, installation).await? {
                 Ok(view) => view,
                 Err(code) => return Ok(Err(code)),
             };
@@ -983,29 +983,45 @@ impl KernelRuntimeState {
         &self,
         owner: &str,
         installation: &str,
-    ) -> Result<(AppViewBinding, AppFrontendBundle), AppRequestErrorCode> {
+    ) -> Result<Result<(AppViewBinding, AppFrontendBundle), AppRequestErrorCode>, DaemonError> {
         if installation.is_empty() || installation.len() > 128 {
-            return Err(AppRequestErrorCode::InvalidRequest);
+            return Ok(Err(AppRequestErrorCode::InvalidRequest));
         }
-        let _permit = self.app_control().try_admit()?;
+        let _permit = match self.app_control().try_admit() {
+            Ok(permit) => permit,
+            Err(code) => return Ok(Err(code)),
+        };
         let store = self.owned.durable_state_store.clone();
         let (view_owner, view_installation) = (owner.to_owned(), installation.to_owned());
-        let assets = tokio::task::spawn_blocking(move || {
+        let assets = match tokio::task::spawn_blocking(move || {
             store.app_view_release_without_files(&view_owner, &view_installation)
         })
         .await
-        .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
-        .map_err(|error| {
-            use crate::durable_state::app_view_assets::AppViewAssetsError;
-            match error {
-                AppViewAssetsError::NotFound | AppViewAssetsError::Inactive { .. } => {
-                    AppRequestErrorCode::NotFound
-                }
-                AppViewAssetsError::NoView => AppRequestErrorCode::InvalidRequest,
-                AppViewAssetsError::TooLarge => AppRequestErrorCode::LimitExceeded,
-                _ => AppRequestErrorCode::StorageUnavailable,
+        {
+            Ok(Ok(assets)) => assets,
+            Ok(Err(crate::durable_state::app_view_assets::AppViewAssetsError::Release(
+                crate::durable_state::app_active_release::ActiveReleaseError::IncompatibleContract,
+            ))) => {
+                return Err(DaemonError::RelayTransport {
+                    operation: "user_app_view.open",
+                    code: "app_update_required".into(),
+                    message: "This App needs an update to open on this version of Chariox. Update it from the Store.".into(),
+                    retryable: false,
+                });
             }
-        })?;
+            Ok(Err(error)) => {
+                use crate::durable_state::app_view_assets::AppViewAssetsError;
+                return Ok(Err(match error {
+                    AppViewAssetsError::NotFound | AppViewAssetsError::Inactive { .. } => {
+                        AppRequestErrorCode::NotFound
+                    }
+                    AppViewAssetsError::NoView => AppRequestErrorCode::InvalidRequest,
+                    AppViewAssetsError::TooLarge => AppRequestErrorCode::LimitExceeded,
+                    _ => AppRequestErrorCode::StorageUnavailable,
+                }));
+            }
+            Err(_) => return Ok(Err(AppRequestErrorCode::StorageUnavailable)),
+        };
         let binding = AppViewBinding {
             owner: owner.into(),
             installation: installation.into(),
@@ -1027,10 +1043,10 @@ impl KernelRuntimeState {
                 read_only,
             );
         let (entry, assets) = view_assets(assets);
-        Ok((binding, AppFrontendBundle { entry, assets,
+        Ok(Ok((binding, AppFrontendBundle { entry, assets,
             content_security_policy: "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'none'; sandbox allow-scripts allow-same-origin allow-forms".into(),
             iframe_sandbox: "allow-scripts allow-same-origin allow-forms".into(),
-        }))
+        })))
     }
 }
 

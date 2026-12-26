@@ -23,6 +23,11 @@ const UPDATING_IN_FLIGHT: (&str, &str) = (
     "APP_UPDATING",
     "The App is updating and stopped before it answered; it may have acted, so check before trying again",
 );
+/// The App's installed release uses an older App contract than this kernel.
+const NEEDS_UPDATE: (&str, &str) = (
+    "APP_UPDATE_REQUIRED",
+    "This App needs an update for this version of Chariox. Update it from the Store, then try again.",
+);
 
 pub fn tool_call_error(error: &AppToolsError) -> (String, String) {
     match error {
@@ -47,6 +52,11 @@ pub fn busy_error(error: &AppWorkerError) -> (String, String) {
 /// The App has no running worker because an approved update is replacing it.
 pub fn updating() -> (String, String) {
     owned(UPDATING)
+}
+
+/// The App's installed release uses an older App contract and must be updated.
+pub fn needs_update() -> (String, String) {
+    owned(NEEDS_UPDATE)
 }
 
 /// The input breaks the tool's declared input schema; the App never ran.

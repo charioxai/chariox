@@ -133,7 +133,8 @@ impl AppHarnessBroker {
                     error("NOT_FOUND", "App release is not active", false)
                 }
                 crate::durable_state::app_active_release::ActiveReleaseError::Untrusted
-                | crate::durable_state::app_active_release::ActiveReleaseError::Invalid => error(
+                | crate::durable_state::app_active_release::ActiveReleaseError::Invalid
+                | crate::durable_state::app_active_release::ActiveReleaseError::IncompatibleContract => error(
                     "CAPABILITY_REQUIRED",
                     "App release capabilities are not trusted",
                     false,

@@ -37,6 +37,15 @@ fn unavailable() -> DaemonError {
     }
 }
 
+fn app_needs_update_error() -> DaemonError {
+    DaemonError::RelayTransport {
+        operation: "app.tools",
+        code: "app_update_required".into(),
+        message: "This App needs an update for this version of Chariox. Update it from the Store, then try again.".into(),
+        retryable: false,
+    }
+}
+
 // Covers a queued victim suspend/drain plus preparation, startup and both
 // 30 s reactivation callbacks. Each callback still has its own shorter cap.
 const ON_DEMAND_START: Duration = Duration::from_secs(180);
@@ -64,6 +73,12 @@ impl OnDemandApps<'_> {
             }
             let status = self.app_worker_status(owner, installation).await;
             if !starts_on_demand(status.as_ref()) {
+                if self
+                    .app_needs_update(owner, installation, status.as_ref())
+                    .await
+                {
+                    return Err(app_needs_update_error());
+                }
                 return Err(unavailable());
             }
         }
@@ -104,6 +119,10 @@ impl OnDemandApps<'_> {
                             eviction_queued = queued || draining;
                         }
                     }
+                    Err(crate::runtime::app_lifecycle::LifecycleError::IncompatibleContract) => {
+                        control.forget_app_dormant(owner, installation);
+                        return Err(app_needs_update_error());
+                    }
                     Err(_) => {
                         control.forget_app_dormant(owner, installation);
                         return Err(unavailable());
@@ -111,6 +130,9 @@ impl OnDemandApps<'_> {
                 }
             } else if self.app_start_failed(owner, installation).await {
                 control.forget_app_dormant(owner, installation);
+                if self.app_needs_update(owner, installation, None).await {
+                    return Err(app_needs_update_error());
+                }
                 return Err(unavailable());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -222,6 +244,24 @@ impl OnDemandApps<'_> {
             .ok()
             .and_then(Result::ok)
             .flatten()
+    }
+
+    async fn app_needs_update(
+        &self,
+        owner: &str,
+        installation: &str,
+        status: Option<&crate::durable_state::app_worker_lifecycle::WorkerStatus>,
+    ) -> bool {
+        if status.is_some_and(|s| {
+            s.failure.as_deref() == Some("app_install_package_incompatible_contract")
+        }) {
+            return true;
+        }
+        let store = self.store.clone();
+        let (owner, installation) = (owner.to_owned(), installation.to_owned());
+        tokio::task::spawn_blocking(move || store.active_app_needs_update(&owner, &installation))
+            .await
+            .unwrap_or(false)
     }
 }
 

@@ -220,3 +220,110 @@ fn active_release_metadata_cache_verifies_once_and_invalidates_on_upgrade_trust_
     );
     assert_eq!(store.active_release_cache.cached_entry_count(), 0);
 }
+
+#[test]
+fn active_release_reports_incompatible_contract_for_old_app_contract() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = crate::test_temp_dir::TestTempDir::new("active-release-old-contract");
+    let db_path = scratch.path().join("kernel.sqlite");
+    let store = DurableKernelStateStore::open_owned(db_path.clone()).unwrap();
+    crate::durable_state::app_state::fixture_staged_inbox_installation(&store, "alice");
+
+    // Replace the staged archive with a valid signature from the same trusted
+    // publisher carrying App contract 2 (an installation kept across a kernel update).
+    let key = ed25519_dalek::SigningKey::from_bytes(&[71; 32]);
+    let mut manifest: chariox_app_package::v2::ManifestV2 = serde_json::from_value(serde_json::json!({
+        "schema": chariox_app_package::v2::APP_SCHEMA_V2,
+        "appId": "com.example.old.contract",
+        "version": "1.0.0",
+        "publisher": { "id": "com.example", "keyId": "state-key", "name": "Example" },
+        "appContractVersion": 2,
+        "resourcePolicy": "chariox.app.resources.v1",
+        "brokerContract": "1.0.0",
+        "requiredFeatures": ["node-v8"],
+        "runtime": { "engine": "node", "entry": "runtime/index.mjs" },
+        "build": { "language": "javascript", "toolchain": "node-lts@22", "sdkVersion": "0.1.0" },
+        "ui": { "entry": "ui/index.html" },
+        "capabilities": {}
+    }))
+    .unwrap();
+    manifest.required_features = manifest.derive_features();
+    let files = std::collections::BTreeMap::from([
+        (
+            "runtime/index.mjs".into(),
+            b"export default { register() {} };\n".to_vec(),
+        ),
+        (
+            "ui/index.html".into(),
+            b"<!doctype html><p>old</p>".to_vec(),
+        ),
+    ]);
+    let old_contract_bytes = chariox_app_package::v2::pack(
+        &manifest,
+        &files,
+        &key,
+        &[],
+        &chariox_app_package::Limits::default(),
+    )
+    .unwrap();
+
+    let old_digest = store
+        .active_app_release("alice", "installed")
+        .unwrap()
+        .binding()
+        .package_digest()
+        .to_owned();
+    let new_hex = format!("{:x}", Sha256::digest(&old_contract_bytes));
+    let new_digest = format!("sha256:{new_hex}");
+    let releases_root = scratch.path().join(format!(
+        "app-releases-{:x}",
+        Sha256::digest(db_path.file_name().unwrap().as_encoded_bytes())
+    ));
+    let dir = releases_root.join(&new_hex);
+    let archive_path = dir.join("envelope.cxapp");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(&archive_path, &old_contract_bytes).unwrap();
+    std::fs::set_permissions(&archive_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "UPDATE app_installations SET active_json = replace(active_json, ?1, ?2) WHERE installation_id = 'installed'",
+        rusqlite::params![&old_digest, &new_digest],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE app_installation_updates SET record_json = replace(record_json, ?1, ?2) WHERE installation_id = 'installed'",
+        rusqlite::params![&old_digest, &new_digest],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE app_installation_stage_trust SET package_digest = ?1 WHERE installation_id = 'installed'",
+        rusqlite::params![&new_digest],
+    )
+    .unwrap();
+    drop(conn);
+
+    let release = store.active_app_release("alice", "installed").unwrap();
+    assert_eq!(
+        release.verify().err(),
+        Some(ActiveReleaseError::IncompatibleContract)
+    );
+    assert!(store.active_app_needs_update("alice", "installed"));
+    assert_eq!(
+        store.active_app_event_catalog("alice", "installed").err(),
+        Some(ActiveReleaseError::IncompatibleContract)
+    );
+    assert_eq!(
+        store
+            .app_view_release_without_files("alice", "installed")
+            .err(),
+        Some(
+            crate::durable_state::app_view_assets::AppViewAssetsError::Release(
+                ActiveReleaseError::IncompatibleContract
+            )
+        )
+    );
+}

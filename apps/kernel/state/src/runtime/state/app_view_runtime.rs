@@ -126,6 +126,11 @@ impl KernelRuntimeState {
             {
                 return Err(not_admitted(coded(app_call_errors::updating())));
             }
+            Err(DaemonError::RelayTransport { code, message, .. })
+                if code == "app_update_required" =>
+            {
+                return Err(not_admitted(view_error("APP_UPDATE_REQUIRED", &message)));
+            }
             Err(_) => return Err(unavailable(ViewCallErrorDisposition::NotAdmitted)),
         };
         if tracked.is_cancelled() {

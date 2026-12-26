@@ -418,9 +418,9 @@ impl KernelRuntimeState {
                 .active_app_connection_capabilities(&owner, &inst)
                 .map_err(|err| match err {
                     ActiveReleaseError::NotActive => AppRequestErrorCode::NotFound,
-                    ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid => {
-                        AppRequestErrorCode::Conflict
-                    }
+                    ActiveReleaseError::Untrusted
+                    | ActiveReleaseError::Invalid
+                    | ActiveReleaseError::IncompatibleContract => AppRequestErrorCode::Conflict,
                     ActiveReleaseError::Unavailable | ActiveReleaseError::Storage => {
                         AppRequestErrorCode::StorageUnavailable
                     }
