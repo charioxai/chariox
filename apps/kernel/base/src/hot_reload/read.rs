@@ -459,9 +459,10 @@ pub fn salvage_document(body: &[u8]) -> Vec<Unreadable> {
             ));
         }
     }
-    // Credentials and Vault unlock descriptors were inherited without FD_CLOEXEC;
-    // closing them keeps a refused document from leaking secrets to future children.
-    for key in ["credentials_fd", "vault_fd"] {
+    // Credentials, Vault unlock, and local UI session descriptors were inherited
+    // without FD_CLOEXEC; closing them keeps a refused document from leaking
+    // secrets to future children.
+    for key in ["credentials_fd", "vault_fd", "local_ui_sessions_fd"] {
         if let Some(fd) = number(&document, &[key]) {
             unreadable.push(Unreadable::from_salvaged(
                 key,
@@ -826,10 +827,12 @@ mod tests {
     fn a_document_refused_as_a_whole_closes_credentials_and_vault_fds_and_ends_released_jobs() {
         let credentials_fd = open_pipe_read_end();
         let vault_fd = open_pipe_read_end();
+        let local_ui_sessions_fd = open_pipe_read_end();
         let listener_fd = open_pipe_read_end();
         let _fds = [
             CleanupFd(credentials_fd),
             CleanupFd(vault_fd),
+            CleanupFd(local_ui_sessions_fd),
             CleanupFd(listener_fd),
         ];
         let mut released = command_that_waits();
@@ -842,6 +845,7 @@ mod tests {
             "format": 999_999,
             "credentials_fd": credentials_fd,
             "vault_fd": vault_fd,
+            "local_ui_sessions_fd": local_ui_sessions_fd,
             "listeners": { "local": listener_fd },
             "released_jobs": [{
                 "unit": "released-unit",
@@ -863,6 +867,10 @@ mod tests {
         assert!(
             !fd_open(vault_fd),
             "vault_fd stayed open after whole-document fallback"
+        );
+        assert!(
+            !fd_open(local_ui_sessions_fd),
+            "local_ui_sessions_fd stayed open after whole-document fallback"
         );
         assert!(
             fd_open(listener_fd),

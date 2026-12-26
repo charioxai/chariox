@@ -71,10 +71,11 @@ const JoinDialog = memo(function JoinDialog({ joining, state }: { readonly joini
   const apps = appsToChoose(state.view)
   const nameOf = (account: string) => account === current?.account ? current.email ?? "This account" : others.find(line => line.account === account)?.email ?? `Account ${others.findIndex(line => line.account === account) + 1}`
   const close = () => joining.close()
+  const finished = Boolean(state.result || state.disconnected)
   return (
     <Overlay label="Bring accounts together" className="app-popup settings-account-popup" layer="app-popup-layer" dismissible={!state.joining} onClose={close}>
       <div className="app-popup-body" data-account-join>
-        {state.result ? <p role="status">{resultText(state)}</p> : <>
+        {state.result ? <p role="status">{resultText(state)}</p> : state.disconnected ? <p role="alert" data-account-join-disconnected>{state.disconnected}</p> : <>
           <p>Choose only accounts that are yours. Chariox restarts once.</p>
           <ul className="settings-account-join-list">
             {current ? <JoinLine key={current.account} joining={joining} state={state} line={current} name={current.email ?? "This account"} own /> : null}
@@ -87,8 +88,8 @@ const JoinDialog = memo(function JoinDialog({ joining, state }: { readonly joini
           {state.joining ? <div className="settings-account-waiting" role="status"><span className="agent-dot working" aria-hidden="true" /><div className="settings-account-waiting-text"><p>Bringing everything together…</p><small className="settings-account-hint">Chariox restarts once. This page continues by itself.</small></div></div> : null}
         </>}
         <footer className="dialog-actions">
-          <button type="button" className="button-secondary" data-autofocus data-action="close-account-join" disabled={state.joining} onClick={close}>{state.result ? "Close" : "Cancel"}</button>
-          {state.result ? null : <button type="button" className="button-inverted" data-action="join-accounts" disabled={state.joining || !isApproved(current) || approved.length === 0 || !isDecided(state)} onClick={() => { void joining.join() }}>Bring together</button>}
+          <button type="button" className="button-secondary" data-autofocus data-action="close-account-join" disabled={state.joining} onClick={close}>{finished ? "Close" : "Cancel"}</button>
+          {finished ? null : <button type="button" className="button-inverted" data-action="join-accounts" disabled={state.joining || !isApproved(current) || approved.length === 0 || !isDecided(state)} onClick={() => { void joining.join() }}>Bring together</button>}
         </footer>
       </div>
     </Overlay>
