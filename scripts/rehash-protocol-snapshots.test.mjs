@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -8,7 +10,7 @@ import { test } from 'node:test'
 import { makeRepo } from './lib/check-fixture.mjs'
 import { closing } from './lib/rust-scan.mjs'
 import { rustCode } from './lib/rust-production-source.mjs'
-import { fileTestFilters, hashModules, isEntryPoint, mismatches, modulePath, protocolExpectation, replaceLiteral } from './rehash-protocol-snapshots.mjs'
+import { failedTests, fileTestFilters, hashModules, isEntryPoint, mismatches, modulePath, protocolExpectation, replaceLiteral } from './rehash-protocol-snapshots.mjs'
 
 const a = 'a'.repeat(64)
 const b = 'b'.repeat(64)
@@ -401,4 +403,161 @@ for (const scenario of ['module-alias', 'module-alias-wrong-owner']) test(`the a
     assert.match(result.stderr, /failed test does not belong to this protocol fixture/)
     assert.deepEqual(f.snapshot(), before)
   }
+})
+
+// Row 2510: multi-crate fixture whose mock cargo enforces real cargo-test fail-fast semantics unless --no-fail-fast is passed.
+function multiCrateFixture(t, { baseUnrelatedFailure = false, sameNameCollision = false } = {}) {
+  const bBase = '1'.repeat(64), aBase = '2'.repeat(64)
+  const bState = '3'.repeat(64), aState = '4'.repeat(64)
+  const bKernel = '5'.repeat(64), aKernel = '6'.repeat(64)
+  const baseFile = 'apps/kernel/base/src/local/mod.rs'
+  const stateFile = 'apps/kernel/state/src/runtime/pin_state.rs'
+  const kernelFile = 'apps/kernel/src/local/api/tests/protocol_shapes/row2510.rs'
+  const makePinTest = (fnName, pin) =>
+    `#[test]\nfn ${fnName}() {\n let wire = serde_json::json!({"local": LOCAL_DAEMON_PROTOCOL_VERSION});\n assert_eq!(format!("{:x}", Sha256::digest(serde_json::to_vec(&wire).unwrap())), "${pin}");\n}\n`
+  const sources = {
+    'apps/kernel/base/Cargo.toml': '[package]\nname = "chariox-kernel-base"\nversion = "0.1.0"\n',
+    'apps/kernel/state/Cargo.toml': '[package]\nname = "chariox-kernel-state"\nversion = "0.1.0"\n',
+    'apps/kernel/base/src/local/api/types.rs': 'pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 8;\n',
+    'apps/kernel/base/src/transport/relay_peer.rs': 'pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 3;\n',
+    'fixtures/protocol-hash-pins.json': '{"local":7,"relayPeer":3}\n',
+    [baseFile]: makePinTest('base_protocol_hash', bBase),
+    [stateFile]: makePinTest('state_protocol_hash', bState),
+    [kernelFile]: makePinTest(sameNameCollision ? 'base_protocol_hash' : 'kernel_protocol_hash', bKernel),
+  }
+  const here = dirname(new URL(import.meta.url).pathname.replaceAll('%20', ' '))
+  for (const path of ['scripts/rehash-protocol-snapshots.mjs', 'scripts/lib/protocol-hash-pins.mjs', 'scripts/lib/protocol-versions.mjs', 'scripts/lib/rust-production-source.mjs', 'scripts/lib/rust-scan.mjs']) {
+    sources[path] = readFileSync(join(here, '..', path), 'utf8')
+  }
+  const r = makeRepo(sources)
+  t.after(() => r.dispose())
+  mkdirSync(join(r.root, 'run-evidence'))
+  const bin = join(r.root, 'bin')
+  mkdirSync(bin)
+  const spec = {
+    baseFile, stateFile, kernelFile,
+    bBase, aBase, bState, aState, bKernel, aKernel,
+    baseUnrelatedFailure, sameNameCollision,
+  }
+  writeFileSync(join(bin, 'cargo'), `#!${process.execPath}
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+fs.appendFileSync('run-evidence/cargo-calls.jsonl', JSON.stringify(args) + '\\n');
+const spec = ${JSON.stringify(spec)};
+const noFailFast = args.includes('--no-fail-fast');
+const pkgs = [];
+for (let i = 0; i < args.length; i++) if (args[i] === '-p' && args[i + 1]) pkgs.push(args[i + 1]);
+let anyFailed = false;
+const nl = '\\n';
+const emitCrate = (crateName, tests) => {
+  if (!tests.length) {
+    process.stdout.write('running 1 test' + nl + '.' + nl + 'test result: ok. 1 passed; 0 failed;' + nl);
+    return false;
+  }
+  let out = 'running ' + tests.length + ' tests' + nl + 'failures:' + nl + nl;
+  for (const t of tests) {
+    out += '---- ' + t.name + ' stdout ----' + nl;
+    out += '    indented::stdout::noise' + nl;
+    if (t.left && t.right) {
+      out += "thread '" + t.name + "' (1) panicked at " + t.file + ':3:2:' + nl;
+      out += '  left: "' + t.left + '"' + nl + ' right: "' + t.right + '"' + nl;
+    } else {
+      out += "thread '" + t.name + "' panicked at unrelated assertion" + nl;
+    }
+    out += nl;
+  }
+  out += 'failures:' + nl + tests.map(t => '    ' + t.name).join(nl) + nl + nl;
+  out += 'test result: FAILED. 0 passed; ' + tests.length + ' failed;' + nl;
+  process.stdout.write(out);
+  process.stderr.write('error: test failed, to rerun pass \`-p ' + crateName + ' --lib\`' + nl);
+  return true;
+};
+for (const pkg of pkgs) {
+  const fails = [];
+  if (pkg === 'chariox-kernel-base') {
+    if (fs.readFileSync(spec.baseFile, 'utf8').includes('"' + spec.bBase + '"')) {
+      fails.push({ file: spec.baseFile, name: 'local::base_protocol_hash', left: spec.aBase, right: spec.bBase });
+    }
+    if (spec.baseUnrelatedFailure) {
+      fails.push({ name: 'local::unrelated_base_failure' });
+    }
+  } else if (pkg === 'chariox-kernel-state') {
+    if (fs.readFileSync(spec.stateFile, 'utf8').includes('"' + spec.bState + '"')) {
+      fails.push({ file: spec.stateFile, name: 'runtime::pin_state::state_protocol_hash', left: spec.aState, right: spec.bState });
+    }
+  } else if (pkg === 'chariox-kernel') {
+    if (spec.sameNameCollision) {
+      fails.push({ name: 'local::base_protocol_hash' });
+    } else if (fs.readFileSync(spec.kernelFile, 'utf8').includes('"' + spec.bKernel + '"')) {
+      fails.push({ file: spec.kernelFile, name: 'local::api::tests::protocol_shapes::row2510::kernel_protocol_hash', left: spec.aKernel, right: spec.bKernel });
+    }
+  }
+  if (emitCrate(pkg, fails)) {
+    anyFailed = true;
+    if (!noFailFast) break;
+  }
+}
+process.exit(anyFailed ? 101 : 0);
+`)
+  chmodSync(join(bin, 'cargo'), 0o755)
+  const paths = ['fixtures/protocol-hash-pins.json', baseFile, stateFile, kernelFile]
+  const snapshot = () => Object.fromEntries(paths.map(path => [path, readFileSync(join(r.root, path), 'utf8')]))
+  const calls = () => readFileSync(join(r.root, 'run-evidence/cargo-calls.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
+  return {
+    root: r.root, baseFile, stateFile, kernelFile, bBase, aBase, bState, aState, bKernel, aKernel, snapshot, calls,
+    run: () => spawnSync(process.execPath, [join(r.root, 'scripts/rehash-protocol-snapshots.mjs')], {
+      cwd: r.root, encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    }),
+  }
+}
+
+test('row 2510: rehash rewrites all three kernel crates in one pass and confirms in the second', t => {
+  const f = multiCrateFixture(t)
+  const before = f.snapshot(), result = f.run(), after = f.snapshot()
+  assert.equal(result.status, 0, result.stderr)
+  const cargoCalls = f.calls()
+  assert.equal(cargoCalls.length, 2, `expected 2 cargo test runs (1 rewrite + 1 confirm), got ${cargoCalls.length}`)
+  assert.ok(cargoCalls[0].includes('--no-fail-fast'), 'first cargo test run must pass --no-fail-fast')
+  assert.equal(after[f.baseFile], before[f.baseFile].replace(f.bBase, f.aBase))
+  assert.equal(after[f.stateFile], before[f.stateFile].replace(f.bState, f.aState))
+  assert.equal(after[f.kernelFile], before[f.kernelFile].replace(f.bKernel, f.aKernel))
+  assert.deepEqual(JSON.parse(after['fixtures/protocol-hash-pins.json']), { local: 8, relayPeer: 3 })
+})
+
+test('row 2510: an unrelated failure in an earlier crate under --no-fail-fast still blocks all rewrites', t => {
+  const f = multiCrateFixture(t, { baseUnrelatedFailure: true })
+  const before = f.snapshot(), result = f.run()
+  assert.equal(result.status, 1, 'unrelated failure in chariox-kernel-base must fail rehash')
+  assert.match(result.stderr, /local::unrelated_base_failure/)
+  assert.deepEqual(f.snapshot(), before)
+})
+
+test('row 2510: same-name test collision across two crates still blocks all rewrites', t => {
+  const f = multiCrateFixture(t, { sameNameCollision: true })
+  const before = f.snapshot(), result = f.run()
+  assert.equal(result.status, 1, 'cross-crate same-name unrelated failure must fail rehash')
+  assert.deepEqual(f.snapshot(), before)
+})
+
+test('row 2510: failedTests collects every crate summary block and ignores stdout lines; mismatches isolates crate sections', () => {
+  const multiOutput = [
+    'failures:',
+    '',
+    '---- base::t1 stdout ----',
+    '    fake::stdout::line',
+    panic('apps/kernel/base/src/local/mod.rs', a, b),
+    'failures:',
+    '    base::t1',
+    '',
+    'test result: FAILED. 0 passed; 1 failed;',
+    '',
+    `thread 'kernel::t2' (1) panicked at apps/kernel/src/x.rs:12:5:\n  left: "${a}"\n right: "${b}"\n`,
+    'failures:',
+    '    kernel::t2',
+    '',
+    'test result: FAILED. 0 passed; 1 failed;',
+  ].join('\n')
+  assert.deepEqual(failedTests(multiOutput), ['base::t1', 'kernel::t2'])
+  const found = mismatches(multiOutput)
+  assert.deepEqual(found.map(m => m.test), ['base::t1', 'kernel::t2'])
 })

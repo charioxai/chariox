@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // pnpm protocol:rehash: after a protocol bump (pnpm protocol:generate), rewrite every pinned snapshot hash the bump changed.
 // It runs the tests of every kernel module that pins a SHA-256 literal, replaces each hash literal that no longer matches with the computed one, repeats until
 // they pass, then records the protocol pair in fixtures/protocol-hash-pins.json. It refuses to bless a mismatch at an unchanged
@@ -26,9 +28,12 @@ export function mismatches(output) {
   return [...output.matchAll(MISMATCH)].map(match => {
     const [, file, line, left, right] = match
     const prefix = output.slice(0, match.index)
+    // Under --no-fail-fast each crate prints its own `test result:` footer; keep section lookup inside the current crate.
+    const crateStart = prefix.lastIndexOf('\ntest result:')
+    const cratePrefix = crateStart >= 0 ? prefix.slice(crateStart) : prefix
     // A large-stack test may panic on a named child thread. Libtest's section
     // identifies the registered test whose failure must remain accounted for.
-    const section = [...prefix.matchAll(/^---- ([A-Za-z_]\w*(?:::[A-Za-z_]\w*)+) stdout ----$/gm)].at(-1)
+    const section = [...cratePrefix.matchAll(/^---- ([A-Za-z_]\w*(?:::[A-Za-z_]\w*)+) stdout ----$/gm)].at(-1)
     const thread = prefix.match(/thread '([A-Za-z_]\w*(?:::[A-Za-z_]\w*)+)'(?: \(\d+\))? $/)
     return { file, line: Number(line), left, right, test: section?.[1] ?? thread?.[1] }
   })
@@ -185,7 +190,8 @@ function runTests(modules) {
     ...(existsSync(`${root}apps/kernel/state/Cargo.toml`) ? ['-p', 'chariox-kernel-state'] : []),
     '-p', 'chariox-kernel',
   ]
-  const result = spawnSync('cargo', ['test', '-q', ...packages, '--lib', '--', ...modules], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'pipe'] })
+  // --no-fail-fast runs all kernel crates in one pass so round 1 collects every mismatch and round 2 only confirms.
+  const result = spawnSync('cargo', ['test', '-q', '--no-fail-fast', ...packages, '--lib', '--', ...modules], { cwd: root, encoding: 'utf8', maxBuffer: 1 << 28, stdio: ['ignore', 'pipe', 'pipe'] })
   if (result.error) throw result.error
   if (result.status !== 0) {
     process.stdout.write(result.stdout)
@@ -402,9 +408,17 @@ function dataflowExpectation(file, source, code, owner, at) {
   return null
 }
 
-function failedTests(output) {
-  const section = output.split(/\nfailures:\n/).pop() ?? ''
-  return section.split('\n').filter(line => /^    \S+::\S+$/.test(line)).map(line => line.trim())
+// Collect failed test names from every crate's libtest `failures:` summary block
+// (under --no-fail-fast, cargo test emits one summary block per failing package).
+export function failedTests(output) {
+  const failed = []
+  for (const section of output.split(/(?:^|\n)failures:\n/).slice(1)) {
+    for (const line of section.split('\n')) {
+      if (line === '') break
+      if (/^    [A-Za-z_]\w*(?:::[A-Za-z_]\w*)*$/.test(line)) failed.push(line.trim())
+    }
+  }
+  return failed
 }
 
 function main() {
@@ -436,7 +450,7 @@ function main() {
       console.error(`protocol:rehash: ${failedTests(output).length || 'some'} test(s) fail and none is a hash mismatch it can rewrite:\n${failedTests(output).join('\n')}\n${output.slice(-3000)}`)
       process.exit(1)
     }
-    const edits = new Map(), expected = new Set()
+    const edits = new Map(), expectedCounts = new Map()
     for (const { file, line, left, right, test: reportedTest } of found) {
       if (!/^apps\/kernel\/(?:(?:base|state)\/)?src\/.*\.rs$/.test(file) || file.split('/').includes('..')) {
         console.error(`protocol:rehash: ${file}:${line}: not a tracked kernel protocol expectation`); process.exit(1)
@@ -450,13 +464,17 @@ function main() {
       if (reportedTest && (!reportedTest.startsWith(`${modulePath(file)}::`) || !new RegExp(`\\bfn\\s+${reportedTest.split('::').at(-1)}\\s*\\(`).test(rustCode(text)))) {
         console.error(`protocol:rehash: ${file}:${line}: the failed test does not belong to this protocol fixture`); process.exit(1)
       }
-      expected.add(reportedTest ?? test)
+      const ownerTest = reportedTest ?? test
+      expectedCounts.set(ownerTest, (expectedCounts.get(ownerTest) ?? 0) + 1)
       const next = replaceLiteral(text, left, right)
       if (next === null) { console.error(`protocol:rehash: ${file}:${line}: the pinned hash ${right} is not one literal of that file; edit it by hand to ${left}`); process.exit(1) }
       edits.set(file, next)
     }
     const failures = failedTests(output)
-    if (!failures.length || failures.some(test => !expected.has(test))) {
+    const failureCounts = new Map()
+    for (const test of failures) failureCounts.set(test, (failureCounts.get(test) ?? 0) + 1)
+    const unexpected = [...failureCounts.entries()].some(([test, count]) => (expectedCounts.get(test) ?? 0) < count)
+    if (!failures.length || unexpected) {
       console.error(`protocol:rehash: unrelated or unidentified tests still fail; no expectations changed:\n${failures.join('\n')}`); process.exit(1)
     }
     for (const [file, next] of edits) writeFileSync(`${root}${file}`, next)
