@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { RelayAccessEndedError, KernelNeedsUpdate, webMinimumKernelProtocol, type KernelEventRecord, type KernelEventSource, type KernelId, type KernelLinkStatus, type RelayAccess, type RelayGrant } from "@chariox/terminal-domain"
+import { shareKernelLinks } from "@chariox/terminal-domain/dist/platform/shared-kernel-links.js"
 
 import type { BrowserKernelBootstrap } from "@chariox/kernel-transport/browser-kernel-client"
 import type { KernelEventContext } from "@chariox/kernel-transport/browser-kernel-subscriptions"
@@ -519,4 +520,140 @@ test("row 2296: transport_resumed wakes a sleeping control reconnect immediately
     assert.equal(transport.connects, 3, "transport_resumed wakes the sleeping reconnect immediately")
     assert.equal(link.status().state, "ready", "link returns to ready as soon as the kernel answers again")
   } finally { await link.close() }
+})
+
+test("row 2296 review: target_not_connected during initial connect stays unreachable and reconnects via a new link once back", async () => {
+  let machineUp = false
+  const created: FakeClient[] = []
+  const relayAccess = { issuer: "pasted", grant: async () => ({}) as RelayGrant } as unknown as RelayAccess<RelayGrant>
+  const openShared = shareKernelLinks(id => openBrowserKernelLink(id, {
+    relayAccess,
+    publicKeyThumbprint: async () => "thumbprint",
+    reconnectDelayMs: 5,
+    createClient: () => {
+      const client = new FakeClient()
+      let disposed = false
+      const baseConnect = client.connect.bind(client)
+      const baseClose = client.close.bind(client)
+      client.connect = async () => {
+        if (disposed) throw new Error("kernel client closed")
+        await baseConnect()
+      }
+      client.readProtocol = async () => {
+        if (!machineUp) {
+          // Mirror BrowserKernelClient.recoverRelayRequest on target_not_connected during initial RelayStatus:
+          // control-loss fires before readProtocol rejects, and client.close() disposes the transport afterward.
+          client.lose()
+          throw new Error("target daemon is not connected to relay (code=target_not_connected)")
+        }
+      }
+      client.close = async () => {
+        disposed = true
+        await baseClose()
+      }
+      created.push(client)
+      return client
+    },
+  }))
+
+  const first = openShared(kernelId)
+  await assert.rejects(() => first.send({ RelayStatus: null }), /target_not_connected/)
+  await settle(60)
+
+  const awayStatus = first.status()
+  assert.equal(awayStatus.state, "unreachable", `initial failure must stay unreachable, got ${JSON.stringify(awayStatus)}`)
+  assert.match(awayStatus.reason, /target_not_connected/, "unreachable status keeps the relay refusal reason")
+  assert.equal(created.length, 1)
+  assert.equal(created[0]!.connects, 1, "no reconnect loop runs on the disposed initial transport")
+  assert.equal(created[0]!.closes, 1, "failed initial transport was closed once")
+  await first.close()
+
+  // Machine comes back: shareKernelLinks must replace the finished unreachable link with a fresh one.
+  machineUp = true
+  const second = openShared(kernelId)
+  try {
+    await settle(30)
+    assert.equal(created.length, 2, "must connect through a new link once the machine is back")
+    assert.equal(second.status().state, "ready", "new link reaches ready")
+  } finally {
+    await second.close()
+  }
+})
+
+test("row 2296 review: late reconnect failure never overwrites access-expired or needs-update", async () => {
+  for (const terminalError of [
+    new RelayAccessEndedError("session expired"),
+    new KernelNeedsUpdate(900),
+  ]) {
+    const transport = new FakeClient()
+    let releaseStuckReconnect!: () => void
+    const baseConnect = transport.connect.bind(transport)
+    transport.connect = async () => {
+      if (transport.connects >= 1) {
+        transport.connects += 1
+        await new Promise<void>(resolve => { releaseStuckReconnect = resolve })
+        throw new Error("late transport error")
+      }
+      await baseConnect()
+    }
+    const { link } = open({ clients: [transport], reconnectDelayMs: 5 })
+    try {
+      await link.client
+      // Trigger a reconnect that fails with a terminal error (access-expired / needs-update),
+      // while also verifying a subsequent onControlTransportLost cannot overwrite that terminal state.
+      transport.readProtocol = async () => { throw terminalError }
+      // First fail directly to enter terminal state:
+      transport.connect = async () => { transport.connects += 1 }
+      transport.lose()
+      await settle(25)
+      const expectedState = terminalError instanceof RelayAccessEndedError ? "access-expired" : "needs-update"
+      assert.equal(link.status().state, expectedState)
+      const connectsAtTerminal = transport.connects
+
+      // Late control-loss after terminal state must be ignored and never schedule retries.
+      transport.connect = async () => {
+        transport.connects += 1
+        await new Promise<void>(resolve => { releaseStuckReconnect = resolve })
+        throw new Error("late transport error")
+      }
+      transport.lose()
+      await settle(40)
+      assert.equal(link.status().state, expectedState, `late loss must not overwrite ${expectedState}`)
+      assert.equal(transport.connects, connectsAtTerminal, "no reconnect runs after terminal state")
+    } finally {
+      releaseStuckReconnect?.()
+      await link.close()
+    }
+  }
+
+  // Also prove an already in-flight reconnect rejecting AFTER send() moved status to access-expired
+  // never overwrites access-expired or schedules another retry.
+  const transport = new FakeClient()
+  let failInFlight!: (error: Error) => void
+  const baseConnect = transport.connect.bind(transport)
+  transport.connect = async () => {
+    if (transport.connects >= 1) {
+      transport.connects += 1
+      await new Promise<void>((_resolve, reject) => { failInFlight = reject })
+      return
+    }
+    await baseConnect()
+  }
+  const { link } = open({ clients: [transport], reconnectDelayMs: 5 })
+  try {
+    await link.client
+    transport.send = async () => { throw new Error("relay authorization expired") }
+    transport.lose()
+    await settle(15)
+    assert.equal(link.status().state, "reconnecting")
+    assert.equal(transport.connects, 2)
+    await assert.rejects(() => link.send({ GetDaemonHealth: null }), /relay authorization expired/)
+    assert.equal(link.status().state, "access-expired")
+    failInFlight(new Error("late reconnect failure"))
+    await settle(40)
+    assert.equal(link.status().state, "access-expired", "late in-flight reconnect failure must not overwrite access-expired")
+    assert.equal(transport.connects, 2, "no further retry after terminal access-expired")
+  } finally {
+    await link.close()
+  }
 })

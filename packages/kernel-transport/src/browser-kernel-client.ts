@@ -1853,7 +1853,8 @@ export class BrowserKernelClient {
       || !isRecoverableControlRequest(pending)
     ) {
       if (
-        pending.lane === "control"
+        !this.disposed
+        && pending.lane === "control"
         && (error.code === "target_not_connected" || error.code === "target_disconnected" || isKernelTargetAwayMessage(error.message))
       ) {
         this.socketLifecycle.noteRelayClose(error.message, false)
@@ -1862,6 +1863,7 @@ export class BrowserKernelClient {
           this.handleSocketClosed("control", error.message, {})
         } else {
           queueMicrotask(() => {
+            if (this.disposed) return
             for (const listener of this.controlLossListeners) listener()
           })
         }
