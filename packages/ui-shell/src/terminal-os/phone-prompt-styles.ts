@@ -43,12 +43,12 @@ export const phonePromptStyles = `
   .terminal-os .phone-folded-voice[data-voice-state="thinking"] { background: color-mix(in srgb, var(--accent) 20%, var(--panel)); border-color: var(--accent); animation: voice-talk-pulse calc(var(--desk-slide-duration) * 5) ease-in-out infinite; }
   .terminal-os .phone-folded-voice[data-voice-state="speaking"] { background: var(--accent); color: var(--paper); border-color: var(--accent); }
   .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="muted"] { background: color-mix(in srgb, var(--accent) 16%, var(--panel)); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 44%, transparent); }
-  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar { transform-box: fill-box; transform-origin: center; animation: voice-talk-wave 760ms ease-in-out infinite; }
-  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-1 { animation-delay: 0ms; }
-  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-2 { animation-delay: 120ms; }
-  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-3 { animation-delay: 240ms; }
-  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-4 { animation-delay: 140ms; }
-  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-5 { animation-delay: 40ms; }
+  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar { transform-box: fill-box; transform-origin: center; animation: voice-talk-wave calc(var(--ms) * 760) ease-in-out infinite; }
+  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-1 { animation-delay: var(--motion-0); }
+  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-2 { animation-delay: var(--motion-120); }
+  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-3 { animation-delay: calc(var(--motion-120) * 2); }
+  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-4 { animation-delay: var(--motion-140); }
+  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-5 { animation-delay: calc(var(--ms) * 40); }
   .terminal-os .prompt-bar .prompt-file-tile { width: 6.375rem; grid-template-columns: 3.5rem var(--touch-target); }
   .terminal-os .prompt-bar .prompt-file-name { right: var(--touch-target); pointer-events: none; }
   .terminal-os .prompt-bar .prompt-file-remove { position: static; grid-column: 2; width: var(--touch-target); height: var(--touch-target); opacity: 1; }
