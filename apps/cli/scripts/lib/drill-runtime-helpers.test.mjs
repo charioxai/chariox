@@ -243,6 +243,7 @@ test("hosted Cloud cleanup rejects missing authority before partial cleanup and 
       profile: { accountId: "account-1", machineId: "own-machine" },
       machineIds: ["own-machine"],
       kernelPresences: [{ machineId: "own-machine", kernelId: "own-kernel" }],
+      baseUrl: "https://cloud.example",
       post, logger: () => {},
     }),
     /requires an authenticated Cloud session/,
@@ -250,6 +251,7 @@ test("hosted Cloud cleanup rejects missing authority before partial cleanup and 
   await assert.rejects(
     cleanupHostedCloudIdentity({
       profile: { cloudSessionToken: "synthetic-private-session", machineCredential: "synthetic-private-credential" },
+      baseUrl: "https://cloud.example",
       post, logger: () => {},
     }),
     (error) => {
@@ -266,6 +268,7 @@ test("hosted Cloud cleanup allows an unauthenticated no-op when logout false", a
   const logs = []
   await cleanupHostedCloudIdentity({
     profile: { accountId: "account-1" }, logout: false,
+    baseUrl: "https://cloud.example",
     post: async (...args) => { calls.push(args) },
     logger: (_event, details) => { logs.push(details) },
   })

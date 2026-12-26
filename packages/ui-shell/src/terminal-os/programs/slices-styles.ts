@@ -121,6 +121,10 @@ export const slicesStyles = `
   opacity: 0.55;
   cursor: var(--cursor-default);
 }
+.terminal-os .slices-button-danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 38%, var(--line));
+}
 .slices-detail {
   display: flex;
   flex-direction: column;
@@ -186,6 +190,16 @@ export const slicesStyles = `
   font-family: var(--font-mono);
 }
 @media (max-width: 700px) {
+  .slices-row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+  .slices-row-main {
+    flex: 1 1 100%;
+  }
+  .slices-row-actions {
+    flex-wrap: wrap;
+  }
   .slices-button,
   .slices-row-main {
     min-height: var(--touch-target);

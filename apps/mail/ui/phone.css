@@ -139,7 +139,7 @@
     min-height: 36px;
     flex-shrink: 0;
   }
-  .reader-html-frame {
+  .reader-html-frame:not(.is-sized) {
     min-height: 460px;
   }
 

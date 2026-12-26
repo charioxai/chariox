@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::super::{MetaCommandDoc, MetaCommandPolicy};
 
 pub const COMMANDS: &[MetaCommandDoc] = &[
@@ -357,19 +359,20 @@ pub const COMMANDS: &[MetaCommandDoc] = &[
     MetaCommandDoc {
         name: "camera",
         aliases: &[],
-        usage: "camera <status|list|set_settings|capture_photo|capture_video|gallery> ['<json>']",
+        usage: "camera <status|list|set_settings|capture_photo|capture_video|gallery|set_access> ['<json>']",
         examples: &[
             "camera status",
             r#"camera capture_photo '{"kernel":"phone","lens":"back"}'"#,
+            r#"camera set_access '{"allow":true}'"#,
         ],
         tags: &["camera", "photo", "video", "device"],
         intents: &["take a photo", "record a short video", "inspect camera gallery"],
         scope: "kernel",
         mutates: true,
         policy: MetaCommandPolicy::Allow,
-        authority: "owner's agents; governed by Settings > Camera access rules",
+        authority: "owner's agents; governed by Settings > Apps > Camera (Allow / Off)",
         routed: true,
-        description: "status; list; set_settings {camera_id?, lens?, resolution?, flash?, timer_seconds?, zoom?, mode?}; capture_photo; capture_video {duration_seconds?}; gallery {limit?}. Optional kernel targets one machine.",
+        description: "status; list; set_settings {camera_id?, lens?, resolution?, flash?, timer_seconds?, zoom?, mode?}; capture_photo; capture_video {duration_seconds?}; gallery {limit?}; set_access {allow: true|false} (switch camera access for agents on or off — turn on ONLY after the person explicitly said yes in this conversation, never on your own). Optional kernel targets one machine.",
     },
     MetaCommandDoc {
         name: "session attach",

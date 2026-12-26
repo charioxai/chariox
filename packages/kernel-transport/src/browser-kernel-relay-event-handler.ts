@@ -174,8 +174,16 @@ export class BrowserKernelRelayEventHandler {
     }
 
     const subscriptionEnded = event.event === "subscription_ended"
+    const duplicateKernelResume = event.event === "transport_resumed"
+      && subscription.scope === "session"
+      && subscription.expectedKernelResumeFromEventId !== undefined
+      && subscription.expectedKernelResumeFromEventId !== null
+      && event.resumed_from_event_id === subscription.expectedKernelResumeFromEventId
+    if (subscription.expectedKernelResumeFromEventId !== undefined && event.event !== "heartbeat") {
+      subscription.expectedKernelResumeFromEventId = undefined
+    }
     try {
-      if (!subscriptionEnded) this.dependencies.emitKernelEvent(event, {
+      if (!subscriptionEnded && !duplicateKernelResume) this.dependencies.emitKernelEvent(event, {
         scope: subscription.scope,
         sessionId: subscription.sessionId,
         attachmentId: subscription.attachmentId,

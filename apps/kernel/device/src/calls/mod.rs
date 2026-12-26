@@ -9,9 +9,11 @@ pub mod alsa_bridge;
 pub mod answering;
 mod book;
 pub mod bridge;
+mod call_output;
 pub mod callaudiod;
 pub mod caller_voice;
 pub mod context;
+pub mod dial_country;
 pub mod dsp_bridge;
 pub mod emergency;
 pub mod generic_bridge;
@@ -266,8 +268,13 @@ pub struct CallService {
     ending_unaccepted: tokio::sync::Mutex<()>,
     /// One reconcile at a time: two could both take the same new call for theirs.
     reconciling: tokio::sync::Mutex<()>,
-    /// Told whenever an action on a call is over, for a decline that waits for a running answer.
+    /// Told whenever an action on a call is over, for a decline or take-over that waits for a running answer.
     answer_over: tokio::sync::Notify,
+    /// Told whenever a decline or take-over interrupts a running answer, so slow setup steps stop at once.
+    answer_interrupted: tokio::sync::Notify,
+    /// In-flight `open_parts` calls keyed by kernel call id; flips to `true` once `kit.open` finishes and drops any
+    /// unused streams, so remote take-over never opens streams concurrently on the same live bridge handle.
+    pending_voice_opens: Mutex<BTreeMap<String, tokio::sync::watch::Receiver<bool>>>,
     /// One call audio start or stop at a time: a stop that comes while a start runs waits for it, so a call that
     /// ends while its audio starts never keeps the audio.
     audio_ops: Arc<tokio::sync::Mutex<()>>,
@@ -645,6 +652,8 @@ impl CallService {
             ending_unaccepted: tokio::sync::Mutex::new(()),
             reconciling: tokio::sync::Mutex::new(()),
             answer_over: tokio::sync::Notify::new(),
+            answer_interrupted: tokio::sync::Notify::new(),
+            pending_voice_opens: Mutex::new(BTreeMap::new()),
             audio_ops: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(any(test, feature = "test-support"))]
             test_parts: None,
@@ -1250,7 +1259,13 @@ impl CallService {
         drop(self.audio_ops.lock().await);
     }
 
-    async fn dial(&self, modem_id: &str, number: &str) -> Result<ModemCall, DaemonError> {
+    async fn dial(
+        &self,
+        modem_id: &str,
+        number: &str,
+        source: dial_country::DialSource,
+    ) -> Result<(ModemCall, String), DaemonError> {
+        let mut dial_number = number.to_owned();
         // A SIM swap can leave the watched modem voice-capable but unregistered.
         // Never delay an emergency dial on an ordinary service check.
         if !emergency::is_emergency_number(number, &[]) {
@@ -1281,8 +1296,26 @@ impl CallService {
                     true,
                 ));
             }
+            if source == dial_country::DialSource::SavedContactWithoutCountryCode
+                && dial_country::needs_abroad_qualification(number)
+                && (modem.is_roaming() || modem.network_operator_code.is_some())
+            {
+                let sim_home_mcc = if modem.sim_home_mcc.is_some() {
+                    modem.sim_home_mcc.clone()
+                } else if let Some(sim_id) = modem.sim_id.as_deref() {
+                    self.backend.read_sim_home_mcc(sim_id).await.ok().flatten()
+                } else {
+                    None
+                };
+                dial_number =
+                    dial_country::qualify_for_dial(number, source, modem, sim_home_mcc.as_deref());
+            }
         }
-        self.backend.create_and_start_call(modem_id, number).await
+        let call = self
+            .backend
+            .create_and_start_call(modem_id, &dial_number)
+            .await?;
+        Ok((call, dial_number))
     }
 
     /// Hangs up a call and tears down its audio bridge without leaking state.

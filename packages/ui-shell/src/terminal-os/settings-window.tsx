@@ -122,7 +122,7 @@ const deviceSectionLooks: Readonly<Record<DeviceSettingsSection, { readonly labe
   about: { label: "About", icon: "info" },
 }
 
-const sectionLooks: Readonly<Record<WorkspaceSettingsSection | "archived", { readonly label: string; readonly icon: string }>> = {
+const sectionLooks: Readonly<Record<WorkspaceSettingsSection | "archived" | "addresses", { readonly label: string; readonly icon: string }>> = {
   appearance: { label: "Appearance", icon: "grid" },
   "notification-settings": { label: "Notifications", icon: "bell" },
   machines: { label: "Machines", icon: "desktop" },
@@ -132,13 +132,14 @@ const sectionLooks: Readonly<Record<WorkspaceSettingsSection | "archived", { rea
   accounts: { label: "Accounts", icon: "people" },
   dictation: { label: "Voice", icon: "mic" },
   archived: { label: "Archived Rooms", icon: "archive" },
+  addresses: { label: "Addresses", icon: "link" },
   extensions: { label: "Extensions", icon: "extensions" },
   skills: { label: "Skills", icon: "bolt" },
   slices: { label: "Slices", icon: "slices" },
 }
-// Archived Rooms follows Voice (dictation); it is not a saved choice (view-preferences.ts).
+// Archived Rooms and Addresses follow Voice (dictation); neither is a saved choice (view-preferences.ts).
 const dictationIndex = settingsSections.indexOf("dictation")
-const sections = [...settingsSections.slice(0, dictationIndex + 1), "archived" as const, ...settingsSections.slice(dictationIndex + 1)].map(id => ({ id, ...sectionLooks[id] }))
+const sections = [...settingsSections.slice(0, dictationIndex + 1), "archived" as const, "addresses" as const, ...settingsSections.slice(dictationIndex + 1)].map(id => ({ id, ...sectionLooks[id] }))
 // Section pages load in one deferred chunk so opening Settings on phone (section list only) skips parsing and evaluating off-screen pages.
 // Not lazy(): React then held a page that came a moment after Settings itself back for 300 ms.
 type SettingsPageProps = ComponentProps<typeof import("./settings-pages.js")["default"]>
@@ -180,7 +181,7 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
     const enabled = modes[mode.id]
     return enabled === null ? [] : [{ ...mode, enabled }]
   })
-  const isValidSection = (value: string): value is SettingsSection => value === "archived" || isSettingsSection(value)
+  const isValidSection = (value: string): value is SettingsSection => value === "archived" || value === "addresses" || isSettingsSection(value)
   // A device shortcut without a registered page still opens the Settings list; a machine's outdated App update request opens Machines.
   const destination = request
     ? (request.section === "updates" && request.kernelId !== null ? "machines" : isValidSection(request.section) ? request.section : availableModes.find(mode => mode.id === request.section)?.id ?? null)
@@ -266,7 +267,7 @@ export const SettingsWindow = memo(function SettingsWindow({ services, programs,
     returned.current = null
     setDetail(true)
     if (next !== rawSection) setSelection({ section: next, request: null })
-    if (!isSettingsSection(next) || next === "archived") return // Phone controls and Archived Rooms are local to this visit.
+    if (!isSettingsSection(next) || next === "archived" || next === "addresses") return // Phone controls, Archived Rooms and Addresses are local to this visit.
     const saved = saveSettingsSection(services.storage, next)
     if (!saved.saved) reportUiError("settings.section-save", saved.reason)
   }

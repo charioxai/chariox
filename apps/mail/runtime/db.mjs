@@ -27,6 +27,7 @@ CREATE TABLE IF NOT EXISTS accounts (
   delete_policy_json TEXT NOT NULL DEFAULT '{"mode":"trash"}',
   status TEXT NOT NULL DEFAULT 'idle',
   last_error_code TEXT,
+  verified_binding_id TEXT NOT NULL DEFAULT '',
   created_at_ms INTEGER NOT NULL
 );
 
@@ -241,6 +242,10 @@ export class MailDatabase {
 
   migrate() {
     this.db.exec(SCHEMA_SQL);
+    const cols = this.db.prepare('PRAGMA table_info(accounts)').all().map((c) => c.name);
+    if (!cols.includes('verified_binding_id')) {
+      this.db.exec("ALTER TABLE accounts ADD COLUMN verified_binding_id TEXT NOT NULL DEFAULT ''");
+    }
     const current = this.db.prepare('PRAGMA user_version').get()?.user_version ?? 0;
     if (current < SCHEMA_VERSION) {
       this.db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
@@ -383,6 +388,7 @@ export class MailDatabase {
       authKind: row.auth_kind,
       vaultAccountLabel: row.vault_account_label,
       vaultBindingId: row.vault_binding_id,
+      verifiedBindingId: row.verified_binding_id ?? '',
       providerId: row.provider_id,
       syncSettings: JSON.parse(row.sync_settings_json),
       deletePolicy: JSON.parse(row.delete_policy_json),
@@ -436,7 +442,13 @@ export class MailDatabase {
             auth_kind = excluded.auth_kind,
             vault_account_label = excluded.vault_account_label,
             vault_binding_id = excluded.vault_binding_id,
-            provider_id = excluded.provider_id`,
+            provider_id = excluded.provider_id,
+            verified_binding_id = CASE
+              WHEN accounts.vault_binding_id = excluded.vault_binding_id
+                AND lower(accounts.email) = lower(excluded.email)
+              THEN accounts.verified_binding_id
+              ELSE ''
+            END`,
         )
         .run(
           account.id,
@@ -481,6 +493,17 @@ export class MailDatabase {
     this.db
       .prepare('UPDATE accounts SET status = ?, last_error_code = ? WHERE id = ?')
       .run(status, lastErrorCode, accountId);
+  }
+
+  markBindingVerified(accountId, bindingId) {
+    if (!bindingId) return;
+    this.db
+      .prepare('UPDATE accounts SET verified_binding_id = ? WHERE id = ? AND vault_binding_id = ?')
+      .run(bindingId, accountId, bindingId);
+  }
+
+  clearBindingVerified(accountId) {
+    this.db.prepare("UPDATE accounts SET verified_binding_id = '' WHERE id = ?").run(accountId);
   }
 
   removeAccount(accountId) {
@@ -1514,7 +1537,7 @@ export class MailDatabase {
       params.push(JSON.stringify(recipientOutcomes));
     }
     if (vaultBindingId !== null) {
-      sets.push('vault_binding_id = ?');
+      sets.push('vault_binding_id = ?', 'last_error_code = NULL');
       params.push(vaultBindingId);
     }
     params.push(id, ...allowedStatuses);

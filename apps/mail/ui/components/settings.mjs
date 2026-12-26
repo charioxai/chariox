@@ -267,8 +267,16 @@ export function createSettingsController({
         : 'Use an app password stored in Chariox Vault to connect this account.';
     };
 
+    const existingAccountFor = (email) => {
+      const normalized = String(email || '').trim().toLowerCase();
+      if (!normalized) return null;
+      return (state?.accounts ?? []).find((a) => String(a.email || '').trim().toLowerCase() === normalized) || null;
+    };
+
     const defaultVaultLabelFor = (email, explicitLabel = '') => {
       if (explicitLabel) return normalizeAccountLabel(explicitLabel, 'mail-acct');
+      const existing = existingAccountFor(email);
+      if (existing?.vaultAccountLabel) return normalizeAccountLabel(existing.vaultAccountLabel, 'mail-acct');
       const localPart = email.split('@')[0] || '';
       const candidate = normalizeAccountLabel(localPart, 'mail-acct');
       const normalizedEmail = email.trim().toLowerCase();
@@ -369,12 +377,14 @@ export function createSettingsController({
       // "Always for this agent" on one account matches mail_send({ accountId }).
       // Treat an untouched placeholder ('mail-acct') or whitespace-only label as unset so direct
       // Manual setup derives a unique email-based label instead of overwriting 'mail-acct'.
+      const existing = existingAccountFor(email);
       const rawLabel = vaultLabel.inp.value.trim();
       const effectiveLabel =
         accountLabelOverride ||
         (rawLabel && rawLabel !== 'mail-acct' ? rawLabel : defaultVaultLabelFor(email));
       const vaultAccountLabel = normalizeAccountLabel(effectiveLabel, 'mail-default');
-      const id = vaultAccountLabel;
+      // Renew an existing account in place (preserving legacy acc-* IDs, drafts, identities, and grants).
+      const id = existing?.id || vaultAccountLabel;
       if (authSel.value === 'app_password' && dav.inp.value.trim()) {
         const grant = await callBackend('mail_connect_caldav', { account: id, host: dav.inp.value.trim() });
         vaultBindingIdOverride = grant.bindingId;
@@ -382,8 +392,8 @@ export function createSettingsController({
       await callBackend('mail_account_register', {
         id,
         email,
-        displayName: displayName.inp.value.trim(),
-        color: ACTOR_COLORS[0].hex,
+        displayName: displayName.inp.value.trim() || existing?.displayName || '',
+        color: existing?.color || ACTOR_COLORS[0].hex,
         authKind: authSel.value,
         vaultAccountLabel,
         vaultBindingId: vaultBindingIdOverride || '',
@@ -794,14 +804,21 @@ export function createSettingsController({
     serversNote.className = 'setup-manual-note';
     const named = [acc.imap, acc.smtp].filter((server) => server?.host).map(({ host, port }) => `${host} (port ${port})`);
     serversNote.textContent = `Mail servers: ${named.join(' and ')}`;
+    const needsSignIn =
+      acc.lastErrorCode === 'reauth_required' ||
+      acc.lastErrorCode === 'sign_in_refused' ||
+      acc.lastErrorCode === 'app_password_required';
+    const signInRow = document.createElement('div');
+    signInRow.className = 'reader-toolbar-group';
     const againBtn = document.createElement('button');
     againBtn.type = 'button';
-    againBtn.className = 'btn-ghost';
+    againBtn.className = needsSignIn ? 'btn-primary' : 'btn-ghost';
     againBtn.textContent = acc.authKind === 'oauth2' ? 'Sign in again' : 'Set up again';
     againBtn.addEventListener('click', () => open(state, 'setup', { account: acc }));
+    signInRow.append(againBtn);
 
-    actionRow.append(saveBtn, againBtn, removeBtn);
-    panel.append(selWrap, serversNote, nameField, swatchField, avatarRow, replyToField, sigField, sigPosField, actionRow);
+    actionRow.append(saveBtn, removeBtn);
+    panel.append(selWrap, serversNote, signInRow, nameField, swatchField, avatarRow, replyToField, sigField, sigPosField, actionRow);
   }
 
   // ---- Tab 3: Sync, Delete & Display Policies ----

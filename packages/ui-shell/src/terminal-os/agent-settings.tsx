@@ -114,8 +114,9 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
         if (request === reads.current) { setResolved({ key, config: value }); setReadFailed(false) }
         return pollDone
       } catch (error) {
-        if (request !== reads.current || error instanceof AgentLeftRoom) return pollDone
+        if (request !== reads.current) return pollDone
         setReadFailed(true)
+        if (error instanceof AgentLeftRoom) return pollDone
         if (!isKernelAwayMessage(error instanceof Error ? error.message : String(error))) reportBackgroundReadError("agent-settings.read", error)
         throw error
       }

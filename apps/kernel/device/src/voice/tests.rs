@@ -16,7 +16,9 @@ use super::download::{
 use super::engine::{SynthesizedAudio, TtsEngine};
 use super::pipewire::PipeWirePlayback;
 use super::remote::{CloudVoiceServices, CLOUD_TTS_SAMPLE_RATE_HZ};
-use super::spoken::{prepare_spoken_text, SpokenSummary, DEFAULT_MAX_SPOKEN_CHARS};
+use super::spoken::{
+    prepare_spoken_prose, prepare_spoken_text, SpokenSummary, DEFAULT_MAX_SPOKEN_CHARS,
+};
 use super::*;
 use crate::config::{CredentialVaultBackend, UserCredentialVaultConfig};
 use crate::test_temp_dir::TestTempDir;
@@ -406,6 +408,24 @@ fn spoken_text_cues_code_only_replies_and_keeps_identifiers() {
         let summary = prepare_spoken_text(raw, DEFAULT_MAX_SPOKEN_CHARS);
         assert_eq!(summary.text, "Selected en_US voice with clean emphasis.");
     }
+}
+
+#[test]
+fn spoken_prose_omits_code_tables_and_rules_without_fabricating_fallback() {
+    for raw in [
+        "```rust\nfn main() { println!(\"hi\"); }\n```\n",
+        "---",
+        "| col | val |\n|---|---|\n| a | 1 |",
+    ] {
+        let summary = prepare_spoken_prose(raw, DEFAULT_MAX_SPOKEN_CHARS);
+        assert_eq!(summary.text, "", "chunk {raw:?} should produce empty prose");
+        assert!(!summary.truncated);
+    }
+    let mixed = "Before the snippet.\n```python\ndef x():\n    return 1\n```\nAfter the snippet.";
+    assert_eq!(
+        prepare_spoken_prose(mixed, DEFAULT_MAX_SPOKEN_CHARS).text,
+        "Before the snippet. After the snippet."
+    );
 }
 
 #[test]
@@ -1937,4 +1957,95 @@ fn row_1965_the_first_use_of_a_live_voice_is_remembered_for_each_owner() {
         .note_live_voice_used(OWNER, "OpenAI live voice")
         .unwrap());
     assert!(!reloaded.live_voice_was_used("another-owner"));
+}
+
+/// Row 1248 (small speaker commit): CloudVoiceServices reuses one HTTP keep-alive connection to OpenAI
+/// across consecutive sentences instead of opening a fresh TCP/TLS connection per sentence.
+#[test]
+fn cloud_tts_reuses_http_connection_across_consecutive_sentences() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = accepts.clone();
+    let requests_bg = requests.clone();
+
+    let server = std::thread::spawn(move || {
+        let pcm = vec![0x11u8; 64];
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: keep-alive\r\nContent-Length: {}\r\n\r\n",
+            pcm.len()
+        );
+        listener.set_nonblocking(false).unwrap();
+        while requests_bg.load(Ordering::SeqCst) < 2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            loop {
+                let mut buf = Vec::new();
+                let mut byte = [0u8; 1];
+                let mut header_end = None;
+                while stream.read(&mut byte).unwrap_or(0) == 1 {
+                    buf.push(byte[0]);
+                    if buf.ends_with(b"\r\n\r\n") {
+                        header_end = Some(buf.len());
+                        break;
+                    }
+                }
+                let Some(end) = header_end else {
+                    break;
+                };
+                let head_str = String::from_utf8_lossy(&buf[..end]);
+                let content_len: usize = head_str
+                    .lines()
+                    .find_map(|line| {
+                        let (name, val) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| val.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; content_len];
+                if content_len > 0 && stream.read_exact(&mut body).is_err() {
+                    break;
+                }
+                stream.write_all(header.as_bytes()).unwrap();
+                stream.write_all(&pcm).unwrap();
+                stream.flush().unwrap();
+                if requests_bg.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
+                    break;
+                }
+            }
+        }
+    });
+
+    let services = CloudVoiceServices::for_test(format!("http://{addr}/v1/audio/speech"));
+    let first = services
+        .synthesize(
+            VoiceProvider::Openai,
+            "sk-test-key",
+            "First sentence.",
+            None,
+            || {},
+        )
+        .expect("first sentence succeeds");
+    assert_eq!(first.pcm.len(), 64);
+    let second = services
+        .synthesize(
+            VoiceProvider::Openai,
+            "sk-test-key",
+            "Second sentence.",
+            None,
+            || {},
+        )
+        .expect("second sentence succeeds");
+    assert_eq!(second.pcm.len(), 64);
+
+    server.join().unwrap();
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "consecutive OpenAI TTS sentences must reuse one HTTP keep-alive connection"
+    );
 }

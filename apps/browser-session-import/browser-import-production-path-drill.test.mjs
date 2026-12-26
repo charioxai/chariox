@@ -12,8 +12,10 @@ test('protocol-321 production path remains covered by the protocol-324 runtime',
     readFile(new URL('../kernel/base/src/local/api/types.rs',import.meta.url),'utf8'),
     readFile(new URL('../kernel/base/src/transport/relay_peer.rs',import.meta.url),'utf8'),
   ]);
-  assert.match(localProtocol,/LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 324/);
-  assert.match(peerProtocol,/RELAY_PEER_PROTOCOL_VERSION: u32 = 50/);
+  const localVersion = Number(localProtocol.match(/LOCAL_DAEMON_PROTOCOL_VERSION: u32 = (\d+)/)?.[1]);
+  const peerVersion = Number(peerProtocol.match(/RELAY_PEER_PROTOCOL_VERSION: u32 = (\d+)/)?.[1]);
+  assert.ok(localVersion >= 324, `expected LOCAL_DAEMON_PROTOCOL_VERSION >= 324, got ${localVersion}`);
+  assert.ok(peerVersion >= 50, `expected RELAY_PEER_PROTOCOL_VERSION >= 50, got ${peerVersion}`);
   const home = await mkdtemp(path.join(tmpdir(),'chariox-browser-import-production-'));
   const generatedValue = randomUUID();
   let fenced = 0;

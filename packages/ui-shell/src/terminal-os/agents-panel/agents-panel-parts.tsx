@@ -7,7 +7,7 @@ import { assistantKey, assistantStatusDot, formatElapsed, personAgentKey, waitin
 import { AgentDot } from "../agent-dot.js"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
-import { MachineReach } from "../kernel-status.js"
+import { KernelStatus, rowConnectivity } from "../kernel-status.js"
 import { useMinuteNow } from "../minute-tick.js"
 import { hasProviderIcon, ProviderIcon } from "../provider-icon.js"
 
@@ -111,7 +111,7 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
             {row.worktree ? <span className="room-agent-worktree"><Icon name={row.worktree.kind === "branch" ? "branch" : "folder"} /><span>{row.worktree.label}</span></span> : <span />}
             <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
           </span>
-          {chip ? <span className="room-agent-route agents-route"><MachineReach kernelId={row.kernel_id} name={row.machine} unreachable={row.unreachable} />
+          {chip ? <span className="room-agent-route agents-route"><KernelStatus kernelId={row.kernel_id} name={row.machine} connectivity={rowConnectivity(row)} />
             <span>{where.machine ?? where.room}</span>{where.machine && where.room ? <small>· {where.room}</small> : null}</span> : null}
         </span>
         {columns}
@@ -192,7 +192,7 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
                     </span>
                     <span className="room-agent-secondary">
                       <span className="room-agent-route agents-route">
-                        <MachineReach kernelId={row.kernel_id} name={row.machine} unreachable={row.unreachable} />
+                        <KernelStatus kernelId={row.kernel_id} name={row.machine} connectivity={rowConnectivity(row)} />
                         <span>{row.machine}</span>
                       </span>
                       <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>

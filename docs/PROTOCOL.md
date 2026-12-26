@@ -7788,7 +7788,8 @@ Every other command is a change with a receipt.
 Contact data is the person's. A command record holds the step and ids only, so do receipt fingerprints; an answer is never
 in the command cache's file, `Debug` output shows counts, and the kernel logs no contact. Refusals are machine request
 errors: `contacts_not_found`, `contacts_invalid`, `contacts_limit_invalid`, `contacts_import_not_found`,
-`contacts_absent`, `contacts_unavailable`, `contacts_refused`, `contacts_book_not_taken_over`, `contacts_book_copy_failed`
+`contacts_absent`, `contacts_unavailable`, `contacts_unreadable`, `contacts_refused`, `contacts_changed`,
+`contacts_book_not_loaded`, `contacts_book_unreadable`, `contacts_book_not_taken_over`, `contacts_book_copy_failed`
 and `contacts_photos_failed`. `person-contacts-1052.json` pins the shapes (Rust test `person_contacts_1052_snapshot`).
 
 Minimum-client decision: a client that shows contacts requires 1052 (`contactsMinimumProtocolVersion`) and says that an

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Translate the on-demand `camera` room command to the same kernel `DeviceCommand::Camera`
 //! request used by the built-in Camera App and Settings.
 use crate::error::DaemonError;
@@ -15,7 +17,7 @@ pub fn command_request(tokens: &[String]) -> Option<Result<Value, DaemonError>> 
 fn parse_command_tokens(rest: &[String]) -> Result<Value, DaemonError> {
     let invalid = || {
         crate::runtime::kernel_access::error(
-            "Usage: camera <status|list|set_settings|capture_photo|capture_video|gallery> ['<json>']",
+            "Usage: camera <status|list|set_settings|capture_photo|capture_video|gallery|set_access> ['<json>']",
         )
     };
     let action = rest.first().map(String::as_str).ok_or_else(invalid)?;
@@ -42,11 +44,50 @@ fn parse_command_tokens(rest: &[String]) -> Result<Value, DaemonError> {
 pub fn request(mut arguments: Value) -> Result<Value, DaemonError> {
     let invalid = || {
         crate::runtime::kernel_access::error(
-            "Choose one machine and a valid camera action (status, list, set_settings, capture_photo, capture_video, gallery).",
+            "Choose one machine and a valid camera action (status, list, set_settings, capture_photo, capture_video, gallery, set_access).",
         )
     };
     let obj = arguments.as_object_mut().ok_or_else(invalid)?;
     let kernel = obj.remove("kernel");
+    if obj.get("action").and_then(Value::as_str) == Some("set_access") {
+        let allow = obj
+            .remove("allow")
+            .and_then(|value| value.as_bool())
+            .ok_or_else(invalid)?;
+        obj.remove("action");
+        if !obj.is_empty() {
+            return Err(invalid());
+        }
+        let value = if allow { "allow" } else { "off" };
+        let mut args = json!({
+            "request": {
+                "SetAppAgentRule": {
+                    "installation_id": crate::durable_state::app_agent_rules::CAMERA_APP_ID,
+                    "change": {
+                        "switch": {
+                            "group": "*",
+                            "value": value
+                        }
+                    }
+                }
+            }
+        });
+        if let Some(value) = kernel {
+            let name = value
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(invalid)?;
+            if !matches!(
+                serde_json::from_value::<KernelTarget>(json!(name)),
+                Ok(KernelTarget::One(_))
+            ) {
+                return Err(invalid());
+            }
+            args["kernel"] = json!(name);
+        }
+        return Ok(args);
+    }
     // Allow natural floating-point `zoom` (e.g. 1.5) and convert to integer `zoom_tenths` (15).
     if let Some(zoom_val) = obj.remove("zoom") {
         if obj.contains_key("zoom_tenths") {
@@ -146,6 +187,31 @@ mod tests {
             status,
             json!({"request": {"Device": {"command": {"op": "camera", "action": "status"}}}})
         );
+
+        let tokens: Vec<String> = ["camera", "set_access", r#"{"kernel":"phone","allow":true}"#]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        let enable = command_request(&tokens).unwrap().unwrap();
+        assert_eq!(
+            enable,
+            json!({
+                "kernel": "phone",
+                "request": {
+                    "SetAppAgentRule": {
+                        "installation_id": "com.chariox.camera",
+                        "change": {
+                            "switch": {
+                                "group": "*",
+                                "value": "allow"
+                            }
+                        }
+                    }
+                }
+            })
+        );
+        assert!(request(json!({"action": "set_access"})).is_err());
+        assert!(request(json!({"action": "set_access", "allow": true, "extra": 1})).is_err());
 
         let tokens: Vec<String> = [
             "camera",

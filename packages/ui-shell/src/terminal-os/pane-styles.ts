@@ -371,6 +371,7 @@ user-select: none;
 .pane-work-status { display: grid; align-items: center; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--density-gap); padding: calc(var(--density-pad-block) * 1.5) calc(var(--density-pad-inline) + var(--density-pad-block)); }
 .work-goal-reason { color: var(--muted); }
 .pane-operation-status[role="alert"], .pane-transcript-progress[role="alert"] { color: var(--danger); }
+.terminal-os .agent-pane .pane-transcript-progress[data-room-open-error] { border-top: 0; padding: var(--size-4) 0; }
 .ap-error-final { margin: var(--ap-gap) 0; padding: calc(var(--density-gap) * 1.25) calc(var(--density-gap) * 1.5); border: var(--line-1) solid color-mix(in srgb, var(--danger) 36%, var(--line)); border-radius: var(--density-radius); background: color-mix(in srgb, var(--danger) 6%, var(--panel)); font-size: var(--ap-small); }
 .ap-error-final p { margin: 0 0 var(--size-6); overflow-wrap: anywhere; }
 .ap-error-final > :last-child { margin-bottom: 0; }

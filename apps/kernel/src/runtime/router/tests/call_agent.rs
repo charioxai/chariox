@@ -4900,6 +4900,7 @@ fn locked_device_screen_answers_incoming_call_by_agent_with_default_instruction_
         for command in [
             crate::local::LockCommand::TalkTo { agent: None },
             crate::local::LockCommand::SetTalkWhileLocked { on: true },
+            crate::local::LockCommand::SetHeyPhoneWhileLocked { on: true },
         ] {
             rig.harness
                 .dispatch_with_caller(
@@ -6702,4 +6703,142 @@ fn row_2214_incoming_call_from_blocked_number_is_still_declined() {
     );
     assert!(rig.open_calls().is_empty());
     assert!(rig.card("incoming_call").is_none());
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[test]
+fn row_2464_agent_call_place_qualifies_local_contact_number_abroad_without_confirmation_card() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-2464-roaming-country");
+    let create = |name: &str, number: &str| {
+        rig.harness
+            .dispatch(LocalDaemonRequest::PersonContacts(
+                crate::local::PersonContactsRequest {
+                    command: crate::local::PersonContactsCommand::Create {
+                        contact: crate::local::ContactDetails {
+                            name: name.into(),
+                            phones: vec![crate::local::ContactPhone {
+                                number: number.into(),
+                                label: Some(crate::local::ContactPhoneLabel::Mobile),
+                            }],
+                            ..Default::default()
+                        },
+                    },
+                },
+            ))
+            .expect("create contact");
+    };
+    let place = |who: &str| {
+        rig.finish(rig.tool(
+            "chariox.call.place",
+            serde_json::json!({"number": who, "goal": "Confirm dinner."}),
+        ))
+    };
+    let end = || {
+        let call = rig.open_calls().remove(0);
+        rig.call(CallCommand::Hangup {
+            call_id: call.call_id,
+        });
+        rig.until("the call is over", || rig.open_calls().is_empty());
+    };
+
+    create("Aino Niemi", "040 555 0101");
+    create("Mateo Ruiz", "600 555 019");
+    create("Stefan Weber", "0170 5550102");
+    create("Berlin Friend", "+49 30 5550188");
+
+    let place_person = |number: &str| {
+        let CallResult::Call { call, .. } = rig.call(CallCommand::Place {
+            number: number.into(),
+            handler: CallHandlerChoice::Person,
+        }) else {
+            panic!("expected CallResult::Call");
+        };
+        call
+    };
+
+    let (modem, _) = rig.harness.runtime_state().calls().test_parts();
+
+    // Finnish SIM roaming in Berlin (26201):
+    // 1. Saved Finnish contact without country code -> dials +358405550101 (agent & person) with no card.
+    modem.simulate_network_context(vec![], Some("24405"), Some("26201"), Some("roaming"));
+    let dialled = place("Aino Niemi").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+358405550101");
+    let LocalDaemonResponse::PersonInbox { cards, .. } = rig
+        .harness
+        .dispatch(LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest))
+        .unwrap()
+    else {
+        panic!("inbox");
+    };
+    assert!(
+        !cards
+            .iter()
+            .any(|card| matches!(card.body, PersonInboxCardBody::NeedsYou { .. })),
+        "roaming qualification must not raise a confirmation card: {cards:?}"
+    );
+    end();
+
+    // 2. Local Berlin restaurant 030 5550123 (NOT in any contact) -> dialled verbatim by both person & agent.
+    let typed = place_person("030 5550123");
+    assert_eq!(typed.number.as_deref(), Some("0305550123"));
+    end();
+
+    let agent_direct = place("030 5550123").unwrap();
+    assert_eq!(agent_direct["event"], "dialing");
+    assert_eq!(agent_direct["call"]["number"], "0305550123");
+    end();
+
+    // 3. Typing local 030 5550188 when a contact is saved WITH +49 30 5550188 -> NOT rewritten to +358.
+    let typed_plus_contact = place_person("030 5550188");
+    assert_eq!(typed_plus_contact.number.as_deref(), Some("0305550188"));
+    end();
+
+    let agent_plus_contact = place("030 5550188").unwrap();
+    assert_eq!(agent_plus_contact["event"], "dialing");
+    assert_eq!(agent_plus_contact["call"]["number"], "0305550188");
+    end();
+
+    // German SIM roaming in Helsinki (24405):
+    // 1. Saved German contact without country code -> dials +491705550102.
+    modem.simulate_network_context(
+        vec!["+491705550100".into()],
+        Some("26201"),
+        Some("24405"),
+        Some("roaming"),
+    );
+    let de_contact = place("Stefan Weber").unwrap();
+    assert_eq!(de_contact["event"], "dialing");
+    assert_eq!(de_contact["call"]["number"], "+491705550102");
+    end();
+
+    // 2. Local Helsinki number 040 5550199 (NOT in any contact) -> dialled verbatim by both person & agent.
+    let de_typed = place_person("040 5550199");
+    assert_eq!(de_typed.number.as_deref(), Some("0405550199"));
+    end();
+
+    let de_agent_direct = place("040 5550199").unwrap();
+    assert_eq!(de_agent_direct["event"], "dialing");
+    assert_eq!(de_agent_direct["call"]["number"], "0405550199");
+    end();
+
+    // Spanish own-number roaming in UK without SIM MCC: dials +34600555019, never +44.
+    modem.simulate_network_context(
+        vec!["+34600555010".into()],
+        None,
+        Some("23410"),
+        Some("roaming"),
+    );
+    let dialled = place("Mateo Ruiz").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+34600555019");
+    end();
+
+    // Unknown home country while roaming in Germany: dials as saved (600555019), never +49.
+    modem.simulate_network_context(vec![], None, Some("26201"), Some("roaming"));
+    let dialled = place("Mateo Ruiz").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "600555019");
+    end();
 }

@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # Phone and machine settings
 
 Use this when the person asks you to change a setting on the machine a kernel runs on: Wi-Fi,
@@ -51,7 +53,7 @@ person which service is missing and do not retry. Off Linux every area is absent
 | `sound` | PipeWire, with its tools `pw-dump` and `wpctl` | `op: "sound"` |
 | `display` | the kernel backlight, through logind | `op: "display"` |
 | `power` | UPower | `op: "power"`: read the battery, turn battery saving on or off |
-| `camera` | PipeWire / libcamera (and flash LEDs) | `op: "camera"` or `camera` room command (`chariox.commands.docs`) |
+| `camera` | PipeWire / libcamera (and flash LEDs) | `op: "camera"` or `camera` room command (`chariox.commands.docs`); Allow/Off switch — if off, tell the person in one sentence, and turn it on with `camera set_access '{"allow":true}'` only after they say yes in this conversation |
 | `airplane` | NetworkManager and BlueZ | `op: "airplane"` |
 | `notifications` | Chariox | `op: "notifications"` |
 | `lock` | Chariox PIN & shell lock | `op: "lock"` (`status` and `lock` only for agents) |
@@ -297,6 +299,8 @@ show the person the code alone.
 | `display_screen_off` | The screen is off, and this screen takes no brightness while off. Ask the person to turn the screen on, then repeat the command. |
 | `display_no_session` | The kernel's user is not signed in on the machine's screen. Ask the person to sign in on the phone screen, then repeat the command. |
 | `contacts_not_found` | No contact has that `id`; it may have been deleted on another machine. Read `list` again and use an `id` it shows. |
+| `contacts_changed` | The contact changed in the phone's address book since it was read. Read `get` or `list` again and repeat the `update` with the current `was` fields. |
+| `contacts_unreadable` | The contacts or the phone's address book could not be read right now. Try once more, then tell the person what the message says; do not report a person as missing. |
 | `contacts_invalid` | The contact has no name, phone number or email address, or an entry is blank. The message says which. Send the missing part. |
 | `contacts_limit_invalid` | Send a `limit` from 1 to 2000, and a `query` or `offset` to narrow or page the list. |
 | `contacts_import_not_found` | Only the latest imports since this machine started can be taken back. Tell the person; delete a contact only if they ask for it. |

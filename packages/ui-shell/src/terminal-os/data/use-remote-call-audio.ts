@@ -9,11 +9,11 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { createBrowserLiveAudioDriver, type LiveAudioDriver } from "./browser-live-audio.js"
 export { createBrowserLiveAudioDriver as createBrowserAudioDriver, type LiveAudioDriver as RemoteCallAudioDriver } from "./browser-live-audio.js"
 import {
+  MonoStreamResampler,
   REMOTE_CALL_AUDIO_FRAME_SAMPLES,
   REMOTE_CALL_AUDIO_SAMPLE_RATE,
   float32ToPcm16LeBase64,
   pcm16LeBase64ToFloat32,
-  resampleMonoFloat32,
 } from "@chariox/terminal-domain/phone/call-audio-pcm"
 import { callHangupRequest, deviceLockRefusal, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import {
@@ -156,11 +156,12 @@ export function useRemoteCallAudio(
       mediaStarted = true
       downlink = driverRef.current.startDownlink(rateHz || sampleRateHz)
       session.stopDownlink = () => downlink?.stop()
+      const uplinkResampler = new MonoStreamResampler()
       void driverRef.current.startUplink((chunk, inputRate) => {
         if (session.closed || sessionRef.current !== session || session.muted) return
         const resampled = inputRate === REMOTE_CALL_AUDIO_SAMPLE_RATE
           ? chunk
-          : resampleMonoFloat32(chunk, inputRate, REMOTE_CALL_AUDIO_SAMPLE_RATE)
+          : uplinkResampler.process(chunk, inputRate, REMOTE_CALL_AUDIO_SAMPLE_RATE)
         const combined = new Float32Array(session.pendingSamples.length + resampled.length)
         combined.set(session.pendingSamples, 0)
         combined.set(resampled, session.pendingSamples.length)

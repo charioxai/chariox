@@ -53,6 +53,8 @@ import { Icon } from "../icon.js"
 import { RoomExtensions } from "../room-extensions.js"
 import { useStore } from "../use-store.js"
 import { nextEndpointAlias, workflowAlias } from "./workflow-alias.js"
+import { workflowNodeDisplayName } from "./workflow-node-name.js"
+import { workflowInspectorTitle } from "./workflow-inspector-title.js"
 import { useWorkflowCommands, type WorkflowInspectorTab } from "./workflow-commands.js"
 import { projectWorkflowGraph } from "./workflow-graph.js"
 import { WorkflowMemberPicker } from "./workflow-member-picker.js"
@@ -396,7 +398,8 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
           const targetNode = findNode(cmd.node ?? "")
           if (!targetNode) return failCommand("node_not_found", `No node "${cmd.node ?? ""}" in this workflow.`)
           const endpointId = crypto.randomUUID()
-          const alias = cmd.alias?.trim() ? workflowAlias(cmd.alias) : nextEndpointAlias(targetNode.public_label || targetNode.id, (workflow.endpoints ?? []).map(item => item.alias))
+          const targetAgent = session.agents?.find(item => item.id === targetNode.agent_id)
+          const alias = cmd.alias?.trim() ? workflowAlias(cmd.alias) : nextEndpointAlias(workflowNodeDisplayName(targetNode, targetAgent?.alias, targetNode.id), (workflow.endpoints ?? []).map(item => item.alias))
           return runAsync("workflow_endpoint_failed", async () => {
             await controller.design({ kind: "endpoint_add", workflow_id: workflow.id, endpoint: { id: endpointId, alias, entry_node_id: targetNode.id } })
             return { workflow: workflow.id, action: "add", endpoint: endpointId, alias, node: targetNode.id }
@@ -722,7 +725,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
   const starting = state.starting?.has(workflow.id) === true
   const status = latestRun?.status?.toLowerCase() === "paused" ? "paused" : latestRun || starting ? "running" : "idle"
   const endpoint = workflow.endpoints?.[0]
-  const inspectorTitle = inspector?.type === "node_extensions" ? ["Node extensions", `for ${agent?.alias || agent?.id || "Agent"}`] : inspector?.type === "node" ? ["Node", `${node?.public_label || node?.id || ""} (${node?.id || ""})`] : inspector?.type === "workflow" ? ["Workflow", workflow.alias || workflow.id] : inspector?.type === "edge" ? ["Edge", inspector.id] : inspector?.type === "endpoint" ? ["Entry point", inspector.id.slice("endpoint:".length)] : ["Exit", inspector?.id.slice("exit:".length)]
+  const inspectorTitle = workflowInspectorTitle(inspector, workflow, session)
   const workflowReady = surface !== "canvas" || graph.nodes.length === 0 || canvasReady
   return <><div ref={workbenchRef} className="workflow-workbench" data-workflow-workbench={workflow.id} data-workflow-ready={workflowReady}>
     <header className="workflow-command-bar">

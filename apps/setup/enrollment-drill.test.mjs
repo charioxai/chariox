@@ -4,16 +4,32 @@ import test from "node:test"
 import { createServer } from "node:http"
 import { spawn } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
+import { existsSync } from "node:fs"
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
+import { fileURLToPath } from "node:url"
 import { setupFixture } from "./fixture.mjs"
 import { installLocal } from "./installer.mjs"
 import { availablePortPair, stopOwned } from "./machine/process-fixture.mjs"
 const { WebSocketServer, WebSocket } = createRequire(new URL("../../packages/kernel-client/package.json", import.meta.url))("ws")
-const kernel = process.env.CHARIOX_BYOM_DRILL_KERNEL
-if (!kernel?.startsWith("/")) throw new Error("MP-07/MP-08/MP-11: choose exact built CHARIOX_BYOM_DRILL_KERNEL")
+const repoRoot = fileURLToPath(new URL("../..", import.meta.url))
+function resolveDrillKernel() {
+  const explicit = process.env.CHARIOX_BYOM_DRILL_KERNEL
+  if (explicit !== undefined && explicit !== "") {
+    if (!explicit.startsWith("/") || !existsSync(explicit)) {
+      throw new Error(`MP-07/MP-08/MP-11: CHARIOX_BYOM_DRILL_KERNEL must be an existing absolute path: ${explicit}`)
+    }
+    return explicit
+  }
+  const cargoTargetDir = process.env.CARGO_TARGET_DIR?.trim()
+  const targetDir = cargoTargetDir ? resolve(repoRoot, cargoTargetDir) : join(repoRoot, "target")
+  const found = [join(targetDir, "release/chariox-kernel"), join(targetDir, "debug/chariox-kernel")].find(existsSync)
+  if (!found) throw new Error("MP-07/MP-08/MP-11: choose exact built CHARIOX_BYOM_DRILL_KERNEL (or build target/debug/chariox-kernel)")
+  return found
+}
+const kernel = resolveDrillKernel()
 const pause = () => new Promise(r => setTimeout(r, 100))
 test("MP-07/MP-08/MP-11 real self-setup device approval, stdin ticket, idempotence, readiness and state-retaining uninstall", { timeout: 300_000 }, async t => {
   const dir = await mkdtemp(join(await realpath(process.env.CHARIOX_BYOM_TEST_STATE ?? tmpdir()), "setup-live-"))
@@ -30,9 +46,10 @@ test("MP-07/MP-08/MP-11 real self-setup device approval, stdin ticket, idempoten
     t.diagnostic("MP-07/MP-08/MP-11: own fixture state, runtime identities and kernel children removed")
   })
   relay = new WebSocketServer({ host: "127.0.0.1", port: 0 }); await new Promise(r => relay.once("listening", r))
+  relay.on("headers", headers => headers.push(`x-chariox-registration-challenge: ${randomBytes(32).toString("hex")}`))
   relay.on("connection", socket => socket.on("message", raw => {
     const frame = JSON.parse(raw)
-    if (frame.kind === "daemon_register") registrations.set(frame.registration.daemon_id, frame.registration)
+    if (frame.kind === "daemon_register") { registrations.set(frame.registration.daemon_id, frame.registration); socket.send(JSON.stringify({ kind: "daemon_registered" })) }
     if (frame.kind === "daemon_metadata_query") socket.send(JSON.stringify({ kind: "daemon_metadata_response", request_id: frame.request_id, kernels: [], machines: [], error: null }))
   }))
   const relayUrl = `ws://127.0.0.1:${relay.address().port}`
@@ -44,15 +61,15 @@ test("MP-07/MP-08/MP-11 real self-setup device approval, stdin ticket, idempoten
     const send = (status, value) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)) }
     if (req.url === "/auth/device/start") {
       assert.equal(body.enrollmentKind, "KERNEL")
-      assert.ok(Object.keys(body).every(k => ["enrollmentKind","kernelId","machineId","publicKeyThumbprint","kernelAlias","machineAlias"].includes(k)))
+      assert.ok(Object.keys(body).every(k => ["enrollmentKind","kernelId","machineId","publicKeyThumbprint","machineName"].includes(k)))
       const deviceCode = randomBytes(24).toString("hex"); devices.set(deviceCode, { ...body, approved: false }); calls.push("device-start")
       return send(201, { deviceCode, userCode: "PUBLIC", verificationUrl: `${apiUrl}/approve`, expiresAt: new Date(Date.now() + 60_000).toISOString(), intervalSeconds: 1 })
     }
     if (req.url === "/auth/device/poll") {
       let identity
       if (body.ticket) {
-        const allowed = ["ticket","kernelId","machineId","publicKeyThumbprint","kernelAlias"]
-        if (Object.keys(body).some(k => !allowed.includes(k)) || (Object.hasOwn(body,"kernelAlias") && typeof body.kernelAlias !== "string")) return send(400,{})
+        const allowed = ["ticket","kernelId","machineId","publicKeyThumbprint","machineName"]
+        if (Object.keys(body).some(k => !allowed.includes(k)) || (Object.hasOwn(body,"machineName") && typeof body.machineName !== "string")) return send(400,{})
         assert.match(body.publicKeyThumbprint,/^[a-f0-9]{64}$/)
         if (!tickets.delete(body.ticket)) return send(401, {})
         calls.push("ticket-redeem"); identity = body
@@ -69,7 +86,7 @@ test("MP-07/MP-08/MP-11 real self-setup device approval, stdin ticket, idempoten
       calls.push("grant")
       await new Promise(r => setTimeout(r,1500))
       assert.equal(credentials.get(body.kernelCredential), body.subject)
-      const payload = Buffer.from(JSON.stringify({ exp: Date.now() + 600_000, public_key_thumbprint: body.publicKeyThumbprint })).toString("base64url")
+      const payload = Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 600, public_key_thumbprint: body.publicKeyThumbprint, aud: `${relayUrl}/`, realm_id: "owner" })).toString("base64url")
       return send(200, { token: `fixture.${payload}.fixture`, expiresAt: new Date(Date.now() + 600_000).toISOString() })
     }
     if (req.url === "/kernels/presence") return send(200, {})
@@ -93,19 +110,30 @@ test("MP-07/MP-08/MP-11 real self-setup device approval, stdin ticket, idempoten
     let auth
     for (let i = 0; i < 50; i++) { try { auth = await readFile(authPath, "utf8"); break } catch { await pause() } }
     assert.ok(auth, "MP-11 own kernel must expose its ordinary authenticated status surface")
-    const ws = new WebSocket(`ws://127.0.0.1:${selectedPort}/kernel`, { headers: { authorization: `Bearer ${auth.trim()}` } })
-    const status = await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { ws.terminate(); reject(new Error("MP-11 disconnected cache seed timed out")) }, 5000)
-      ws.on("error", () => { clearTimeout(timer); reject(new Error("MP-11 disconnected cache seed failed")) })
-      ws.on("open", () => ws.send(JSON.stringify({ type: "request", request_id: "byom-ready", request: { RelayStatus: null } })))
-      ws.on("message", bytes => {
-        try {
-          const value = JSON.parse(bytes)
-          if (value.request_id !== "byom-ready") return
-          clearTimeout(timer); ws.close(); resolve(value.response?.RelayStatus?.status)
-        } catch { clearTimeout(timer); ws.terminate(); reject(new Error("MP-11 invalid own status response")) }
-      })
-    })
+    let status
+    const deadline = Date.now() + 10_000
+    while (Date.now() < deadline && !status) {
+      let retryable = false
+      try {
+        status = await new Promise((resolve, reject) => {
+          const ws = new WebSocket(`ws://127.0.0.1:${selectedPort}/kernel`, { headers: { authorization: `Bearer ${auth.trim()}` } })
+          const timer = setTimeout(() => { ws.terminate(); reject(new Error("MP-11 disconnected cache seed timed out")) }, 5000)
+          ws.on("unexpected-response", (_req, res) => { retryable = res.statusCode === 503; res.resume(); clearTimeout(timer); ws.terminate(); reject(new Error(`MP-11 disconnected cache seed HTTP ${res.statusCode}`)) })
+          ws.on("error", err => { if (err?.code === "ECONNREFUSED") retryable = true; clearTimeout(timer); reject(new Error("MP-11 disconnected cache seed failed")) })
+          ws.on("open", () => ws.send(JSON.stringify({ type: "request", request_id: "byom-ready", request: { RelayStatus: null } })))
+          ws.on("message", bytes => {
+            try {
+              const value = JSON.parse(bytes)
+              if (value.request_id !== "byom-ready") return
+              clearTimeout(timer); ws.close(); resolve(value.response?.RelayStatus?.status)
+            } catch { clearTimeout(timer); ws.terminate(); reject(new Error("MP-11 invalid own status response")) }
+          })
+        })
+      } catch (err) {
+        if (!retryable || Date.now() >= deadline) throw err
+        await pause()
+      }
+    }
     assert.equal(status?.connected, false, "delayed relay grants force an early disconnected poll")
     assert.equal(status?.daemon_id, expected.kernelId)
     assert.equal(status?.machine_id, expected.machineId)

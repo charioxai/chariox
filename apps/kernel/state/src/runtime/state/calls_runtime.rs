@@ -595,7 +595,8 @@ impl KernelRuntimeState {
                 number,
                 handler: CallHandlerChoice::Person,
             } => {
-                let placed = calls.place(&number, actor).await?;
+                let source = self.dial_source_for_number(&number).await;
+                let placed = calls.place_with_source(&number, source, actor).await?;
                 self.mark_missed_calls_handled_for_callback(&number);
                 placed
             }
@@ -610,9 +611,13 @@ impl KernelRuntimeState {
                     return Ok(CallResult::EmergencyNumber { number: dial });
                 }
                 // The person's own Agent calls request is the instruction; only the call agent dials.
+                let source = self.dial_source_for_number(&dial).await;
                 let context = self.resolve_call_context(Some(&dial)).await;
                 let binding = self.person_call_agent_binding(&instruction, context)?;
-                match calls.place_for_agent(&number, binding.clone(), actor).await {
+                match calls
+                    .place_for_agent_with_source(&number, source, binding.clone(), actor)
+                    .await
+                {
                     Ok(PlaceOutcome::Placed(call)) => {
                         self.mark_missed_calls_handled_for_callback(&number);
                         self.submit_call_prompt(&binding, &call, None).await?;
@@ -668,8 +673,17 @@ impl KernelRuntimeState {
                     .answer_by_agent(&call_id, binding.clone(), actor)
                     .await;
                 let (call, _) = self.or_read_calls_again(answered).await?;
-                self.submit_call_prompt(&binding, &call, None).await?;
-                call
+                match calls.open_call(&call.call_id) {
+                    Some(open)
+                        if open.state == CallState::Active
+                            && matches!(open.handler, crate::local::CallHandler::Agent { .. }) =>
+                    {
+                        self.submit_call_prompt(&binding, &call, None).await?;
+                        call
+                    }
+                    Some(open) => open,
+                    None => return Err(call_error("call_not_found", "The call ended.")),
+                }
             }
             CallCommand::TakeOver { call_id } => {
                 if from_the_phone(self.device_services(), command_context) {
@@ -1334,6 +1348,36 @@ impl KernelRuntimeState {
         })
     }
 
+    /// Whether `raw_number` matches a contact phone saved without a country code (so abroad
+    /// dialling qualifies only saved contacts and never rewrites typed/local numbers).
+    pub async fn dial_source_for_number(
+        &self,
+        raw_number: &str,
+    ) -> crate::calls::dial_country::DialSource {
+        let Ok(normalized) = crate::calls::emergency::normalize_dial_number(raw_number) else {
+            return crate::calls::dial_country::DialSource::Direct;
+        };
+        if !crate::calls::dial_country::needs_abroad_qualification(&normalized) {
+            return crate::calls::dial_country::DialSource::Direct;
+        }
+        let Some(contacts) =
+            tokio::time::timeout(CONTACTS_LOOKUP_TIMEOUT, self.contacts_for_names())
+                .await
+                .ok()
+                .flatten()
+        else {
+            return crate::calls::dial_country::DialSource::Direct;
+        };
+        if crate::calls::dial_country::has_contact_saved_without_country_code(
+            &contacts,
+            &normalized,
+        ) {
+            crate::calls::dial_country::DialSource::SavedContactWithoutCountryCode
+        } else {
+            crate::calls::dial_country::DialSource::Direct
+        }
+    }
+
     /// Resolves owner name, own numbers, matched peer, and bounded contacts summary for a call.
     /// Bounded in time so the contacts' first read never delays ringing or answering.
     pub async fn resolve_call_context(
@@ -1668,6 +1712,7 @@ impl KernelRuntimeState {
             ));
         }
         let requested_by = self.call_requester_label(requester.as_ref());
+        let source = self.dial_source_for_number(&dial).await;
         let context = self.resolve_call_context(Some(&dial)).await;
         let binding = self
             .call_agent_binding(plain_goal, None, context)
@@ -1675,7 +1720,7 @@ impl KernelRuntimeState {
         let call = match self
             .owned
             .calls
-            .place_for_agent(&dial, binding.clone(), actor)
+            .place_for_agent_with_source(&dial, source, binding.clone(), actor)
             .await
         {
             Ok(PlaceOutcome::Placed(call)) => *call,
@@ -1826,6 +1871,12 @@ impl KernelRuntimeState {
             return;
         }
         self.app_sound_for_calls();
+        if !self.owned.calls.open_calls().is_empty() {
+            self.owned
+                .voice_conversations
+                .end_device_screen_conversations("Ended because a phone call started.")
+                .await;
+        }
         for call in &changed {
             let mut call = call.clone();
             if call.contact_name.is_none() {
@@ -2063,6 +2114,12 @@ impl KernelRuntimeState {
                     }
                 }
                 Err(error) => {
+                    if matches!(&error, DaemonError::RelayTransport { code, .. }
+                        if code == crate::calls::answering::PERSON_TOOK_OVER)
+                    {
+                        log_card_closed(&call_id, "answered");
+                        return;
+                    }
                     let declined_first = matches!(&error, DaemonError::RelayTransport { code, .. }
                         if code == crate::calls::answering::DECLINED_FIRST);
                     crate::logging::warn_with_fields(
@@ -2172,18 +2229,25 @@ impl KernelRuntimeState {
             .answer_by_agent(call_id, binding.clone(), actor.clone())
             .await
         {
-            Ok((call, _)) => {
-                if let Err(error) = self.submit_call_prompt(&binding, &call, None).await {
-                    // The modem has answered. Do not leave an open line with no recipient.
-                    crate::logging::warn_with_fields(
-                        "calls.watcher",
-                        "the assigned agent could not start its turn",
-                        serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
-                    );
-                    return self.owned.calls.hangup(call_id, actor).await;
+            Ok((call, _)) => match self.owned.calls.open_call(&call.call_id) {
+                Some(open)
+                    if open.state == CallState::Active
+                        && matches!(open.handler, crate::local::CallHandler::Agent { .. }) =>
+                {
+                    if let Err(error) = self.submit_call_prompt(&binding, &call, None).await {
+                        // The modem has answered. Do not leave an open line with no recipient.
+                        crate::logging::warn_with_fields(
+                            "calls.watcher",
+                            "the assigned agent could not start its turn",
+                            serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
+                        );
+                        return self.owned.calls.hangup(call_id, actor).await;
+                    }
+                    Ok(call)
                 }
-                Ok(call)
-            }
+                Some(open) => Ok(open),
+                None => Err(call_error("call_not_found", "The call ended.")),
+            },
             Err(DaemonError::RelayTransport { code, .. }) if code == "call_agent_busy" => {
                 unavailable(call_agent_on_call())
             }
@@ -2239,7 +2303,7 @@ impl KernelRuntimeState {
                     if matches!(
                         code.as_str(),
                         "call_busy" | "call_not_ringing" | "call_not_found"
-                    ) => {}
+                    ) || code == crate::calls::answering::PERSON_TOOK_OVER => {}
                 Err(error) => {
                     // The decline is on its way to the modem; nothing went wrong.
                     let failed = if matches!(&error, DaemonError::RelayTransport { code, .. }
@@ -2302,6 +2366,9 @@ impl KernelRuntimeState {
                         .await
                     {
                         Ok(answered) => changed.push(answered),
+                        Err(DaemonError::RelayTransport { code, .. })
+                            if code == crate::calls::answering::PERSON_TOOK_OVER
+                                || code == crate::calls::answering::DECLINED_FIRST => {}
                         Err(error) => {
                             crate::logging::warn_with_fields(
                                 "calls.watcher",

@@ -317,13 +317,6 @@ export class KernelBrowserController {
   /** The Tab Chrome's strip names instead of the shown one, and since when it has named that same Tab. */
   private divergedSince: { tabId: string; at: number } | null = null
   private recovering: Promise<void> | null = null
-  /** The kernel process this connection last answered from. The stopped-browser refusal comes from a browser stopped
-   * on purpose and from a restarted kernel alike; only a different process proves the restart (a failed read does not).
-   * A transport recovery resumes the view in whatever process answers, so it drops the baseline and the next
-   * successful state read records the process the recovered view lives in. */
-  private kernelProcess: {key: string | null} | null = null
-  private kernelProcessEpoch = 0
-  private forgetKernelProcess(): void { this.kernelProcess = null; ++this.kernelProcessEpoch }
   private reconnectAfter = 0
   get reconnecting(): boolean { return this.reconnectView !== null || this.rotationSeen?.view === this.current }
   /** Row 668: false while the controller is restarting or recovering after a cold kernel restart. */
@@ -385,7 +378,6 @@ export class KernelBrowserController {
     if (!client) return
     const lost = () => {
       if (!this.current) return
-      this.forgetKernelProcess()
       this.clearResizeCache()
       this.reconnectView = this.viewToRestore(this.current)
       this.publish()
@@ -393,7 +385,6 @@ export class KernelBrowserController {
     }
     const reload = () => {
       if (!this.current) return
-      this.forgetKernelProcess()
       this.clearResizeCache()
       this.targetDisconnected = false
       this.restarting = true
@@ -408,7 +399,6 @@ export class KernelBrowserController {
     const stopReload = client.onKernelReload?.(reload)
     const stopKernel = client.onKernelEvent?.(event => {
       if ((event.event === "transport_closed" || event.event === "display_transport_lost") && this.current) {
-        this.forgetKernelProcess()
         this.clearResizeCache()
         this.reconnectView = this.viewToRestore(this.current)
         this.publish()
@@ -624,7 +614,7 @@ export class KernelBrowserController {
       this.actingAgents.clear(); this.tabOrder = []; this.activeTabId = null; this.nativeSelection = null; this.restoreFence = null; this.openFocusFence = null
       this.releaseUnusedSubscription(this.current)
       this.clearPageCaches()
-      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.forgetKernelProcess(); this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeOpening = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
+      ++this.revision; this.current = null; this.chromeWindow = null; this.tabs = []; this.dialogs = []; this.generation = 0; this.busy = false; this.cannotStart = this.error = null; this.actionError = null; this.restarting = false; this.restartReason = null; this.stoppedNotice = false; this.targetDisconnected = false; this.binding = ""; this.stateLoaded = false; this.homeOpened = false; this.homeOpening = false; this.homeRetry = false; this.readFailures = 0; this.nextReadAt = 0; this.closing.clear(); this.publish()
     }
     this.startRecovery()
   }
@@ -971,7 +961,6 @@ export class KernelBrowserController {
       this.publish()
       this.warmUnvisitedBackgroundTabs()
       this.settleHomeRetry()
-      if (!this.kernelProcess) void this.rememberKernelProcess(client, binding)
     } catch (error) {
       // Closing the panel or a user action cancelled this wait; the kernel did not fail to answer.
       if (waiting?.signal.aborted) return
@@ -997,17 +986,13 @@ export class KernelBrowserController {
       }
       if (refused && revision === this.revision && mutations === this.mutations) {
         this.clearResizeCache()
-        // The same refusal answers a browser that was stopped on purpose and one a restarted kernel has not started yet.
-        // A different kernel process (or a relay target disconnect / hot-reload signal) shows a restart: the last picture
-        // stays, the restarting notice is shown, and the kernel-owned Start brings the browser back. Otherwise the browser
-        // stays stopped and the view retires.
+        // Row 2311: the kernel says whether the browser was stopped on request. One that ended by itself or with its kernel
+        // comes back: the last picture stays, the restarting notice is shown, and Start restores its Tabs. One stopped on
+        // request stays stopped and the view retires.
+        const stoppedOnRequest = /\bthe browser was stopped on request\b/.test(error.message)
         const shown = this.current
-        const disconnected = this.targetDisconnected
-        const canDetectRestart = !this.reconnectView || this.reconnectView.start === false
-        const restarted = canDetectRestart && shown !== null && (disconnected || await this.kernelRestarted(client, binding))
-        // The identity answer may arrive after the person opened or switched a Tab: that newer view is not ours to retire.
-        if (revision !== this.revision || mutations !== this.mutations || this.current !== shown) return
-        if (restarted && shown) { this.targetDisconnected = false; this.recent = []; this.upgradeReconnectForRestart(shown) }
+        if (stoppedOnRequest) this.reconnectView = null
+        else if (shown && (!this.reconnectView || this.reconnectView.start === false)) { this.targetDisconnected = false; this.recent = []; this.upgradeReconnectForRestart(shown) }
         if (this.reconnectView && this.reconnectView.start !== false) {
           if ((this.deps.now?.() ?? Date.now()) - this.reconnectView.since <= recoveryGiveUpMs) {
             this.restarting = true; this.stoppedNotice = false; this.error = null; this.publish()
@@ -1026,26 +1011,6 @@ export class KernelBrowserController {
       finishPoll()
       if (this.accessAgain) { this.accessAgain = false; void this.refreshWindowAccess() }
     }
-  }
-  /** Remembers the kernel process a state read was answered from (once per connection; a kernel that names none is not asked again). */
-  private async rememberKernelProcess(client: UserAppKernelClient, binding: string): Promise<void> {
-    if (!client.kernelProcess) return
-    this.kernelProcess = {key: null}
-    const epoch = this.kernelProcessEpoch
-    const key = await client.kernelProcess().catch(() => undefined)
-    if (binding !== this.binding || client !== this.client || epoch !== this.kernelProcessEpoch) return
-    this.kernelProcess = key === undefined ? null : {key}
-  }
-  /** True only when the kernel answers from a different process than the one the view was shown from. */
-  private async kernelRestarted(client: UserAppKernelClient, binding: string): Promise<boolean> {
-    const before = this.kernelProcess?.key, epoch = this.kernelProcessEpoch
-    if (!before) return false
-    try {
-      const now = await client.kernelProcess?.()
-      if (!now || binding !== this.binding || client !== this.client || epoch !== this.kernelProcessEpoch) return false
-      this.kernelProcess = {key: now}
-      return now !== before
-    } catch { return false }
   }
   /** PERF_AUDIT 4.2.2/4.2.6 (protocol 540): a band input's reply names the window it left (the Tab the
    * strip shows, the omnibox list a key opened): it is shown now, not at the next state read. Another
@@ -1419,6 +1384,8 @@ export class KernelBrowserController {
           this.current = { tab, generation: result.generation, attachmentRevision:revision, client: op === "open" ? guarded : old?.client ?? guarded, deviceScaleFactor, ...(inlineSubscription ? { initialMirrorSubscription: inlineSubscription } : {}) }
         }
         if (op === "open") {
+          // The opened Tab is what the person looks at now: a restore still running for the page they left must not take its place.
+          this.reconnectView = null; this.restarting = false; this.restartReason = null
           const ignoredActiveIds = new Set<string>()
           if (activate) for (const existing of this.tabs) if (existing.tab_id !== tab.tab_id) ignoredActiveIds.add(existing.tab_id)
           if (old && old.tab.tab_id !== tab.tab_id) ignoredActiveIds.add(old.tab.tab_id)

@@ -471,3 +471,53 @@ fn the_better_model_is_not_fetched_unless_the_phone_is_on_wifi_or_the_person_agr
     // Past the question about the network: this computer has one model.
     assert_eq!(ask(true), "dictation_no_better_model");
 }
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[test]
+fn row_2439_dictation_name_hints_collects_chariox_and_contact_names_without_numbers_or_emails() {
+    let harness = crate::local::test_support::LocalRouterTestHarness::with_config(
+        crate::config::DaemonConfig::for_tests(),
+    );
+    let state = harness.runtime_state();
+    let contacts = crate::person_contacts::ShownContacts::of_test_contacts(vec![
+        (
+            "c1",
+            crate::local::ContactDetails {
+                name: "Ana García".into(),
+                phones: vec![crate::local::ContactPhone {
+                    number: "+34 600 111 222".into(),
+                    label: None,
+                }],
+                emails: vec![crate::local::ContactEmail {
+                    address: "ana@example.com".into(),
+                    label: None,
+                }],
+                ..Default::default()
+            },
+        ),
+        (
+            "c2",
+            crate::local::ContactDetails {
+                name: "bob@example.com".into(),
+                ..Default::default()
+            },
+        ),
+        (
+            "c3",
+            crate::local::ContactDetails {
+                name: "+34 612 345 678".into(),
+                ..Default::default()
+            },
+        ),
+    ]);
+    state.set_test_contacts(contacts);
+    let hints = harness.block_on_test_task(state.dictation_name_hints("kernel-owner"));
+    assert_eq!(hints[0], "Chariox");
+    assert!(hints.iter().any(|name| name == "Ana García"), "{hints:?}");
+    assert!(
+        hints
+            .iter()
+            .all(|name| !name.contains('@') && !name.contains("600 111") && !name.contains("612")),
+        "{hints:?}"
+    );
+}

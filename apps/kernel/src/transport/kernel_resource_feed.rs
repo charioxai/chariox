@@ -1552,11 +1552,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
 
 fn first_contact_request() -> LocalDaemonRequest {
     LocalDaemonRequest::PersonContacts(crate::local::PersonContactsRequest {
-        command: crate::local::PersonContactsCommand::List {
-            query: None,
-            limit: Some(1),
-            offset: None,
-        },
+        command: crate::local::PersonContactsCommand::BookStatus,
     })
 }
 

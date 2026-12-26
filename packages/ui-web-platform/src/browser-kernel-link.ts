@@ -200,7 +200,7 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
       const source = context?.scope === "session" ? { attachmentId: context.attachmentId } : undefined
       for (const handler of eventHandlers) handler(event, source)
       // The machine's own subscriptions start over when its kernel restarted behind a relay that stayed up: it may be another version now.
-      if (event.event === "transport_resumed" && !source && current.state === "ready") reconnect(transport)
+      if (event.event === "transport_resumed" && !source && context?.scope !== "ui_surface" && (event as { readonly source?: unknown }).source !== "device_unlocked" && current.state === "ready") reconnect(transport)
     })
     transport.onControlTransportLost(() => {
       if (closed || (current.state !== "ready" && (reconnectTimer || attempting))) return

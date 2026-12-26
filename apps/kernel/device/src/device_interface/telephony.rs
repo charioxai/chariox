@@ -54,6 +54,10 @@ fn modem_info(modem: telephony::Modem) -> ModemInfo {
         state: modem.state,
         own_numbers: modem.own_numbers,
         voice_capable: modem.voice_capable,
+        sim_id: None,
+        sim_home_mcc: None,
+        network_operator_code: None,
+        registration_state: None,
     }
 }
 
