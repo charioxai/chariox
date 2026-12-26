@@ -171,6 +171,12 @@ ${shell} :is(.agents-search,.nav-row,.window-tab,.prompt-setting,.prompt-icon-bu
 ${shell} :is(.provider-menu,.prompt-bar .prompt-box,.dock,.inner-panel) {
   border-radius: var(--pane-curve);
 }
+/* Blink's corner-shape: squircle clips diagonally across a collapsed rail when
+   2 * --pane-curve exceeds its narrow width; use round corners and button-curve radius there. */
+${shell} .inner-panel-collapsed .inner-panel {
+  corner-shape: round;
+  border-radius: var(--button-curve);
+}
 @media (max-width: 700px) {
   ${shell} :is(.phone-bar,.phone-status-bar,.dock) { background: var(--chrome); }
   ${shell} .prompt-bar .prompt-box { background: var(--lens); }
