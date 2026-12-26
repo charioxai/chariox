@@ -1,6 +1,6 @@
 //! Row 1134 (`docs/ASSISTANTS.md`): assistants through the real router. The first one is made the
 //! default, a second can take over the default, its thread is a hidden Room that no Rooms list shows,
-//! and that Room hosts nothing but the thread.
+//! and the thread has only one root.
 use super::*;
 use crate::local::{AssistantView, AssistantsResult};
 
@@ -201,7 +201,7 @@ async fn the_first_prompt_makes_a_default_assistant_and_a_second_can_take_the_de
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_assistants_thread_room_is_in_no_rooms_list_and_hosts_nothing_else() {
+async fn an_assistants_thread_room_is_in_no_rooms_list_and_has_one_root() {
     let home = crate::test_support::TestWorktree::new("assistants_hidden");
     let router = router_on(&home);
     let (provider, model) = CHOICES;
@@ -270,7 +270,9 @@ async fn an_assistants_thread_room_is_in_no_rooms_list_and_hosts_nothing_else() 
     .await
     .unwrap_err();
     assert!(
-        spawn.to_string().contains("no sub-agent of its own"),
+        spawn
+            .to_string()
+            .contains("an assistant thread has one root"),
         "{spawn}"
     );
     let workflow = owner(

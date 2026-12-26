@@ -1412,6 +1412,7 @@ fn assistant_focuses_and_cycles_agents_while_sitter_guest_and_external_stay_refu
         .unwrap_or_else(|error| std::panic::resume_unwind(error));
 }
 
+mod children;
 mod parity;
 
 #[test]
