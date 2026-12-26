@@ -152,7 +152,7 @@ const STILL_PACKET_BYTES = 512 * 1024;
 // Protocol 489: resource bytes travel in slices (base64 characters, a multiple
 // of 4) of at most a packet budget; during recent input keep resource slices under
 // BULK_PACKET_BYTES (24 KB) so clicks/keys never queue behind a large image slice.
-const INPUT_PACKET_BYTES = 24 * 1024, MIN_SLICE = 16 * 1024, JUMBO_FONT_BASE64 = 2 * RESOURCE_PACKET_BYTES;
+const INPUT_PACKET_BYTES = 24 * 1024, MIN_SLICE = 16 * 1024, JUMBO_FONT_BASE64 = 2 * RESOURCE_PACKET_BYTES, ACTIVE_FONT_PACKET_BYTES = 2 * RESOURCE_PACKET_BYTES;
 // Protocol 489: a body from this size travels deflated in the subscription's
 // context (sync flush per packet, a fresh context per reset); smaller ones
 // (echoes) stay plain and outside the context.
@@ -1435,7 +1435,8 @@ export class Mirror2 {
     const scrollStill = !reset && !sized && !fallback && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
     const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && this.tilesDue(stream);
     const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
-    if (!fallback) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill);
+    const extraResourceBytes = Math.max(0, resources.reduce((n, r) => n + (r.data_base64?.length ?? 0), 0) - RESOURCE_PACKET_BYTES);
+    if (!fallback) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill, Math.max(0, STILL_PACKET_BYTES - extraResourceBytes));
     mark('tiles');
     if (await this.host.browser.appTabs?.flushDrafts(tab.target_id)) await this.host.sampleLane(tab).run('sample', () => this.host.save());
     // The page session's navigation events arrive in order with the replies above: a cached document equal to the
@@ -1866,7 +1867,10 @@ export class Mirror2 {
         : hasActiveFonts
           ? ['active-font', null, 'jumbo-font', 'deferred-font']
           : ['font', null, 'jumbo-font'];
-    const room = () => this.packetBytes(stream) - out.reduce((n, r) => n + r.data_base64.length, 0);
+    // Required active fonts hold first paint (FIRST_FONTS_MS); packing them up to ACTIVE_FONT_PACKET_BYTES
+    // prevents multi-face sets (e.g. variable sans + monospace) from splitting across RTTs and swapping after paint.
+    const activeFontBytes = this.recentInput(stream) ? this.packetBytes(stream) : ACTIVE_FONT_PACKET_BYTES;
+    const room = pass => (pass === 'active-font' ? activeFontBytes : this.packetBytes(stream)) - out.reduce((n, r) => n + r.data_base64.length, 0);
     const dueFor = (slot, pass) => {
       const active = activeFontsBySlot.get(slot);
       const matchPass = entry => {
@@ -1890,7 +1894,7 @@ export class Mirror2 {
         steps = [{ slot: 0, viewportOnly: true }, ...(shownOnly ? visible : [...visible, 0, ...children.filter(slot => !areas.has(slot))]).map(slot => ({ slot, viewportOnly: false }))];
       }
       for (const { slot, viewportOnly } of steps) {
-        const remaining = room();
+        const remaining = room(pass);
         if (remaining <= 0) return out;
         const due = dueFor(slot, pass);
         if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font' }));
@@ -2281,7 +2285,7 @@ export class Mirror2 {
     return result && typeof result === 'object' ? result : { missing: 'shape' };
   }
   async opaqueBoxes(world, stream) { return [...(await this.evaluate(world, `${world.ref}.opaqueBoxes()`)).filter(b => !b.foreign || !stream.frames.has(b.id)), ...await this.frames.opaqueBoxes(stream, world)]; }
-  async tiles(world, tab, stream, reset, still, none = false, force = false) {
+  async tiles(world, tab, stream, reset, still, none = false, force = false, maxBudget = STILL_PACKET_BYTES) {
     // No opaque region in the page and no attached frame: nothing to place or capture. A DOM echo does not wait
     // for an evaluation in the page's next task (MP-08 click path, 8-12 ms behind a busy source page).
     if (none && !stream.frames.size) { stream.tileKeys = ''; stream.tilesPending = false; stream.hasOpaque = false; stream.scrollTilesPending = false; return []; }
@@ -2299,6 +2303,7 @@ export class Mirror2 {
     const clearScrollTiles = () => { if (stream.movedAt === scrollMark) stream.scrollTilesPending = false; };
     if (!boxes.length) { if (reset || force || (still && this.scrollTilesDue(stream))) clearScrollTiles(); return []; }
     if (!still || !reset && !force && Date.now() - stream.tilesAt < TILE_REFRESH_MS) return [];
+    if (maxBudget <= 0) { stream.tilesPending = true; return []; }
     clearScrollTiles();
     const tileCaptureAt = Date.now();
     stream.tilesAt = tileCaptureAt;
@@ -2328,7 +2333,7 @@ export class Mirror2 {
     // T3: each region's own pixels may take an even share of what is left, so the first of two stills over one box (subvysion:
     // a hidden video under the canvas that paints it) cannot leave the one on top at a lower density; a share it leaves unused
     // goes to the regions after it.
-    let budget = STILL_PACKET_BYTES;
+    let budget = maxBudget;
     const send = (id, { opaque, ...tile }) => { const digest = createHash('sha256').update(`${tile.x},${tile.y},${tile.width},${tile.height},${tile.data_base64}`).digest('hex'); if (stream.tileHashes.get(id) === digest) return; stream.tileHashes.set(id, digest); budget -= tile.data_base64.length; out.push({ node_id: id, ...tile }); if (opaque === true) stream.opaqueStills.add(id); else stream.opaqueStills.delete(id); if (tile.data_base64 === CLEAR_STILL) stream.realStills.delete(id); else stream.realStills.add(id); };
     // T3: a region an opaque still covers from above (coveredBy) is never seen: the regions on top take the budget first, and a
     // covered one is skipped while its cover's still in the viewer was proven opaque (opaqueStills); otherwise it is captured.

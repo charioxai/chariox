@@ -6062,6 +6062,84 @@ test('row 1449: materialize prioritizes active loaded/loading fonts ahead of unl
   }
 });
 
+test('active-font pass packs all required active fonts up to ACTIVE_FONT_PACKET_BYTES in one packet without raising image/deferred budgets or breaking input throttling', async () => {
+  const mkWoff2 = bytes => { const b = Buffer.alloc(bytes, 0x41); b.write('wOF2', 0, 'ascii'); return b; };
+  const mkPng = bytes => { const b = Buffer.alloc(bytes, 0x42); Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0); return b; };
+  // 2 large variable fonts (~120 KB + ~132 KB b64 = 252 KB) + 4 smaller monospace faces (~18 KB b64 each = 72 KB) = ~324 KB b64.
+  const bodies = new Map([
+    ['https://example.test/inter-normal.woff2', mkWoff2(90_000)],
+    ['https://example.test/inter-italic.woff2', mkWoff2(99_000)],
+    ['https://example.test/mono-400.woff2', mkWoff2(13_500)],
+    ['https://example.test/mono-400i.woff2', mkWoff2(13_500)],
+    ['https://example.test/mono-500.woff2', mkWoff2(13_500)],
+    ['https://example.test/mono-600.woff2', mkWoff2(13_500)],
+    ['https://example.test/unused-font.woff2', mkWoff2(24_000)],
+    ['https://example.test/hero.png', mkPng(36_000)],
+  ]);
+  const protection = { mode: 'standard', revision: 1 };
+  const tab = { tab_id: 't1', target_id: 'T', document_id: 'D', url: 'https://example.test/' };
+  const connection = { send: async () => ({ result: { value: null } }) };
+  const service = new MirrorService({
+    generation: 'g1', protection, tabs: new Map([['t1', tab]]), scales: new Map([['t1', 2]]),
+    browser: { resolvePageTarget: async () => ({ connection, sessionId: 's1' }), documentIdsByTarget: new Map([['T', 'D']]) },
+    pageSize: () => ({ width: 768, height: 842 }),
+  });
+  const v2 = service.v2;
+  const world = { ref: 'globalThis.__m', connection, sessionId: 's1', frame: { id: 'F', loaderId: 'D', url: tab.url }, patience: () => 5000 };
+  const mkStream = () => ({
+    tab_id: 't1', wire: 2, world, document_id: 'D', policy: protection, fallback: null,
+    issued: 1, acked: 1, resetAt: 1, pageScroll: '[0,0]', sentScroll: [0, 0], movedAt: 0, inputAt: 0,
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'font', url: 'https://example.test/inter-normal.woff2', state: 'new', tries: 0, sent: false }],
+      ['r2', { key: 'r2', kind: 'font', url: 'https://example.test/inter-italic.woff2', state: 'new', tries: 0, sent: false }],
+      ['r3', { key: 'r3', kind: 'font', url: 'https://example.test/mono-400.woff2', state: 'new', tries: 0, sent: false }],
+      ['r4', { key: 'r4', kind: 'font', url: 'https://example.test/mono-400i.woff2', state: 'new', tries: 0, sent: false }],
+      ['r5', { key: 'r5', kind: 'font', url: 'https://example.test/mono-500.woff2', state: 'new', tries: 0, sent: false }],
+      ['r6', { key: 'r6', kind: 'font', url: 'https://example.test/mono-600.woff2', state: 'new', tries: 0, sent: false }],
+      ['r7', { key: 'r7', kind: 'font', url: 'https://example.test/unused-font.woff2', state: 'new', tries: 0, sent: false }],
+      ['r8', { key: 'r8', kind: 'image', url: 'https://example.test/hero.png', state: 'new', tries: 0, sent: false }],
+    ]),
+    attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(),
+    frameSlots: new Map(), frameSlot: 0, tileKeys: '', hurry: 0, header: {},
+  });
+  v2.resourceBody = async (_w, url) => bodies.get(url) ?? null;
+  v2.subsetFont = async (_w, body) => body;
+  v2.evaluate = async (_w, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r2', 'r3', 'r4', 'r5', 'r6'] };
+    if (expr.includes('.nearImages(')) return { near: [['r8', 100, 100, 10000]], all: ['r8'] };
+    return null;
+  };
+  try {
+    // 1) Quiet first-paint packet packs all 6 active fonts (~324 KB) together without admitting images or deferred fonts beyond 256 KB.
+    const stream = mkStream();
+    const quiet = await v2.materialize(world, stream, null, 1);
+    assert.deepEqual(quiet.map(r => r.key), ['r1', 'r2', 'r3', 'r4', 'r5', 'r6'], 'all 6 active fonts must travel together in one packet');
+    assert.equal(quiet.every(r => r.offset === undefined), true, 'every active font in the 324 KB set must arrive whole without slicing');
+
+    // 2) Recent input keeps active fonts strictly throttled to INPUT_PACKET_BYTES (24 KB).
+    const inputStream = mkStream();
+    inputStream.inputAt = Date.now();
+    const duringInput = await v2.materialize(world, inputStream, 'font', 1);
+    const inputBytes = duringInput.reduce((n, r) => n + r.data_base64.length, 0);
+    assert.ok(inputBytes > 0 && inputBytes <= 24 * 1024, `recent input must stay within 24 KB (got ${inputBytes})`);
+
+    // 3) tiles() honors reduced maxBudget (and skips capture cleanly while setting tilesPending when maxBudget <= 0).
+    let pixelCalls = 0;
+    v2.opaqueBoxes = async () => [{ id: 'n5', box: [0, 0, 100, 100] }];
+    v2.evaluate = async (_w, expr) => {
+      if (expr.includes('.elementPixels(')) { pixelCalls++; return null; }
+      return {};
+    };
+    const zeroBudgetTiles = await v2.tiles(world, tab, stream, false, true, false, false, 0);
+    assert.deepEqual(zeroBudgetTiles, []);
+    assert.equal(pixelCalls, 0, 'zero tile budget must skip elementPixels capture');
+    assert.equal(stream.tilesPending, true, 'zero tile budget must keep tilesPending for the next packet');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
+
 test('row 1449: sanitizeMirrorCss and observer activeFontKeys map @font-face rules (same-origin and cross-origin sheetKeys) to loaded/loading document.fonts faces', async () => {
   const vm = await import('node:vm');
   const { sanitizeMirrorCss, mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
