@@ -26,15 +26,37 @@ export async function applyCanonicalDisplay(viewport, environment = process.env)
   ) {
     throw new BrowserControllerError("viewport_apply_failed", "canonical physical display apply failed");
   }
+  const pythonBin = environment.CHARIOX_SLICE_VIEWER_BACKEND === "novnc"
+    ? "/usr/bin/python3"
+    : "/opt/chariox-selkies/bin/python";
   try {
-    const { stdout } = await execute(environment.CHARIOX_SLICE_VIEWER_BACKEND === "novnc" ? "/usr/bin/python3" : "/opt/chariox-selkies/bin/python", [helper,
+    const { stdout } = await execute(pythonBin, [helper,
       String(viewport.desktop_pixel_width), String(viewport.desktop_pixel_height)],
     { timeout: 35_000, maxBuffer: 1024, env: environment });
     const actual = JSON.parse(stdout);
     if (!actual || typeof actual !== "object" || Array.isArray(actual) || actual.width !== viewport.desktop_pixel_width || actual.height !== viewport.desktop_pixel_height) {
       throw new Error("display mismatch");
     }
-  } catch {
+  } catch (error) {
+    const stderr = String(error?.stderr ?? "").trim();
+    if (error?.code === "ENOENT" || stderr.includes("display_program_missing:")) {
+      const detail = stderr.includes("display_program_missing:")
+        ? stderr
+        : `required display program \`${pythonBin}\` is missing`;
+      throw new BrowserControllerError("display_program_missing", detail);
+    }
+    if (
+      error?.killed
+      || error?.signal === "SIGTERM"
+      || error?.code === "ETIMEDOUT"
+      || stderr.includes("display_program_timeout:")
+      || stderr.includes("canonical display deadline expired")
+    ) {
+      const detail = stderr.includes("display_program_timeout:")
+        ? stderr
+        : "display program did not respond before its deadline";
+      throw new BrowserControllerError("display_program_timeout", detail);
+    }
     throw new BrowserControllerError("viewport_apply_failed", "canonical physical display apply failed");
   }
 }

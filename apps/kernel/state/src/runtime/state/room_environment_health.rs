@@ -10,7 +10,54 @@ use std::{
 #[derive(Default)]
 pub struct RoomEnvironmentHealthProbes {
     rooms: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<Option<Instant>>>>>,
+    inflight_starts: Arc<Mutex<BTreeMap<String, usize>>>,
     pub startup_recovery: super::room_browser_start_failure::RoomBrowserStartRecovery,
+}
+
+pub struct InflightRoomStartGuard {
+    inflight_starts: Arc<Mutex<BTreeMap<String, usize>>>,
+    session_id: String,
+}
+
+impl Drop for InflightRoomStartGuard {
+    fn drop(&mut self) {
+        let mut inflight = self
+            .inflight_starts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(count) = inflight.get_mut(&self.session_id) {
+            if *count <= 1 {
+                inflight.remove(&self.session_id);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+impl RoomEnvironmentHealthProbes {
+    pub fn begin_start(&self, session_id: &str) -> InflightRoomStartGuard {
+        let inflight_starts = self.inflight_starts.clone();
+        *inflight_starts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .entry(session_id.to_owned())
+            .or_insert(0) += 1;
+        InflightRoomStartGuard {
+            inflight_starts,
+            session_id: session_id.to_owned(),
+        }
+    }
+
+    pub fn is_start_inflight(&self, session_id: &str) -> bool {
+        self.inflight_starts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+    }
 }
 
 impl KernelRuntimeState {
@@ -35,14 +82,37 @@ impl KernelRuntimeState {
         let Ok(environment) = self.room_environment_snapshot(session_id) else {
             return;
         };
-        if !self.browser_controller_enabled_for_room(session_id)
-            || matches!(
-                environment.lifecycle,
-                EnvironmentLifecycle::Stopped
-                    | EnvironmentLifecycle::Stopping
-                    | EnvironmentLifecycle::Failed
-            )
+        if self
+            .owned
+            .room_environment_health_probes
+            .is_start_inflight(session_id)
         {
+            return;
+        }
+        if !self.browser_controller_enabled_for_room(session_id) {
+            if environment.lifecycle == EnvironmentLifecycle::Starting {
+                let _ = self.update_room_environment_component_health(
+                    session_id,
+                    EnvironmentComponent::BrowserController,
+                    EnvironmentComponentHealthState::Unavailable,
+                    Some("controller_not_configured"),
+                );
+                let _ = self.update_room_environment_component_health(
+                    session_id,
+                    EnvironmentComponent::Browser,
+                    EnvironmentComponentHealthState::Unavailable,
+                    Some("controller_not_configured"),
+                );
+                let _ = self.transition_room_environment(session_id, EnvironmentLifecycle::Failed);
+            }
+            return;
+        }
+        if matches!(
+            environment.lifecycle,
+            EnvironmentLifecycle::Stopped
+                | EnvironmentLifecycle::Stopping
+                | EnvironmentLifecycle::Failed
+        ) {
             return;
         }
         let probe = self
@@ -85,6 +155,7 @@ impl KernelRuntimeState {
                 *lease = Some(Instant::now());
                 return;
             }
+            let expected_generation = environment.runtime_generation;
             let observed = async {
                 state
                     .ensure_browser_controller_process_started(&room)
@@ -92,50 +163,89 @@ impl KernelRuntimeState {
                 state.reconcile_browser_controller_environment(&room).await
             }
             .await;
+            if state
+                .owned
+                .room_environment_health_probes
+                .is_start_inflight(&room)
+            {
+                *lease = Some(Instant::now());
+                return;
+            }
+            let Ok(current) = state.room_environment_snapshot(&room) else {
+                *lease = Some(Instant::now());
+                return;
+            };
+            if current.runtime_generation != expected_generation {
+                *lease = Some(Instant::now());
+                return;
+            }
             if observed.is_ok() {
                 // Starting and Degraded include restored Rooms. A fresh controller/worker
                 // observation uses the same normal start completion path as initial launch.
-                if let Ok(environment) = state.room_environment_snapshot(&room) {
-                    if matches!(
-                        environment.lifecycle,
-                        EnvironmentLifecycle::Starting | EnvironmentLifecycle::Degraded
-                    ) {
-                        let _ = state
-                            .finish_room_environment_controller_start(&room, "environment.health")
-                            .await;
-                    }
+                if matches!(
+                    current.lifecycle,
+                    EnvironmentLifecycle::Starting | EnvironmentLifecycle::Degraded
+                ) {
+                    let _ = state
+                        .finish_room_environment_controller_start(&room, "environment.health")
+                        .await;
                 }
-            } else if state
-                .room_environment_snapshot(&room)
-                .is_ok_and(|environment| {
-                    matches!(
-                        environment.lifecycle,
-                        EnvironmentLifecycle::Starting
-                            | EnvironmentLifecycle::Ready
-                            | EnvironmentLifecycle::Degraded
-                    )
-                })
-            {
+            } else if matches!(
+                current.lifecycle,
+                EnvironmentLifecycle::Starting
+                    | EnvironmentLifecycle::Ready
+                    | EnvironmentLifecycle::Degraded
+            ) {
                 let _ = state.update_room_environment_component_health(
                     &room,
                     EnvironmentComponent::BrowserController,
                     EnvironmentComponentHealthState::Unavailable,
                     Some("controller_probe_unavailable"),
                 );
-                let lifecycle = observed
-                    .as_ref()
-                    .err()
-                    .and_then(|error| {
-                        state
-                            .owned
-                            .room_environment_health_probes
-                            .startup_recovery
-                            .viewport_failure(&room, error, Instant::now())
-                    })
-                    .unwrap_or(EnvironmentLifecycle::Degraded);
+                if current.lifecycle == EnvironmentLifecycle::Starting {
+                    let _ = state.update_room_environment_component_health(
+                        &room,
+                        EnvironmentComponent::Browser,
+                        EnvironmentComponentHealthState::Unavailable,
+                        Some("controller_probe_unavailable"),
+                    );
+                }
+                let lifecycle = match (current.lifecycle, observed.as_ref().err()) {
+                    (EnvironmentLifecycle::Starting, Some(error)) => state
+                        .owned
+                        .room_environment_health_probes
+                        .startup_recovery
+                        .after_start_error(&room, error, Instant::now()),
+                    (EnvironmentLifecycle::Starting, None) => EnvironmentLifecycle::Failed,
+                    (_, Some(error)) => state
+                        .owned
+                        .room_environment_health_probes
+                        .startup_recovery
+                        .viewport_failure(&room, error, Instant::now())
+                        .unwrap_or(EnvironmentLifecycle::Degraded),
+                    (_, None) => EnvironmentLifecycle::Degraded,
+                };
                 let _ = state.transition_room_environment(&room, lifecycle);
             }
             *lease = Some(Instant::now());
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RoomEnvironmentHealthProbes;
+
+    #[test]
+    fn inflight_start_guard_is_reference_counted_per_room() {
+        let probes = RoomEnvironmentHealthProbes::default();
+        assert!(!probes.is_start_inflight("room-a"));
+        let first = probes.begin_start("room-a");
+        let second = probes.begin_start("room-a");
+        assert!(probes.is_start_inflight("room-a"));
+        drop(first);
+        assert!(probes.is_start_inflight("room-a"));
+        drop(second);
+        assert!(!probes.is_start_inflight("room-a"));
     }
 }
