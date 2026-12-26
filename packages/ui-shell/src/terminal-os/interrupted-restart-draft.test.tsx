@@ -33,7 +33,11 @@ function outlineWithTurn(turn: Record<string, unknown>, agentId = "agent-1") {
 async function openRoomWithTurn(
   t: Parameters<typeof mount>[0],
   turn: Record<string, unknown>,
-  options: { readonly initialDraft?: string; readonly storage?: Parameters<typeof mount>[1] extends infer O ? O extends { storage?: infer S } ? S : never : never } = {},
+  options: {
+    readonly initialDraft?: string
+    readonly storage?: Parameters<typeof mount>[1] extends infer O ? O extends { storage?: infer S } ? S : never : never
+    readonly onBlobRequest?: (blobId: string) => Promise<{ readonly blob_id: string; readonly entries: readonly unknown[] }>
+  } = {},
 ) {
   const page = await mount(t, {
     localKernelId: id("k1"),
@@ -43,6 +47,10 @@ async function openRoomWithTurn(
       kernel.send = async <T,>(request: Parameters<typeof answer>[0]): Promise<T> => {
         if ("GetSessionHistoryOutline" in request) {
           return outlineWithTurn(turn) as T
+        }
+        if ("GetSessionHistoryBlobContent" in request && options.onBlobRequest) {
+          const blobId = (request as { GetSessionHistoryBlobContent: { blob_id: string } }).GetSessionHistoryBlobContent.blob_id
+          return { SessionHistoryBlobContent: await options.onBlobRequest(blobId) } as T
         }
         if ("AttachSessionView" in request) {
           const base = await answer<Record<string, unknown>>(request)
@@ -167,4 +175,86 @@ test("row 2159: interrupted draft and note survive reload before sending, and ar
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
   assert.equal(afterSend.input().value, "", "an already-sent interrupted turn must not be re-inserted as a draft")
   assert.equal(afterSend.doc.querySelector("[data-interrupted-draft-note]"), null)
+})
+
+test("row 2159: long interrupted prompt (>16 Ki chars) waits for delayed text blob before offering draft", async t => {
+  const prefix = "START-LONG-PROMPT " + "x".repeat(16_384)
+  const suffix = " TAIL-MUST-NOT-BE-TRUNCATED-END"
+  const fullPrompt = prefix + suffix
+  const truncatedText = fullPrompt.slice(0, 16_384)
+  let releaseBlob: (() => void) | null = null
+  const blobGate = new Promise<void>(resolve => { releaseBlob = resolve })
+  let blobRequested = false
+
+  const longTurn = interruptedTurn({
+    turn_id: "turn-interrupted-long-1",
+    user_prompt: {
+      entry_index: 1,
+      fragment_start: 0,
+      fragment_end: truncatedText.length,
+      total_chars: fullPrompt.length,
+      entry: {
+        kind: "user_prompt",
+        text: truncatedText,
+        agent_id: "agent-1",
+      },
+    },
+    blobs: [
+      {
+        blob_id: "blob-user-prompt-long-1",
+        kind: "user_prompt",
+        title: "Prompt",
+        summary: truncatedText.slice(0, 80),
+        sequence_start: 1,
+        sequence_end: 1,
+        entry_count: 1,
+        total_chars: fullPrompt.length,
+        timestamp_ms: 10,
+      },
+    ],
+  })
+
+  const page = await openRoomWithTurn(t, longTurn, {
+    onBlobRequest: async blobId => {
+      assert.equal(blobId, "blob-user-prompt-long-1")
+      blobRequested = true
+      await blobGate
+      return {
+        blob_id: blobId,
+        entries: [
+          {
+            entry_index: 1,
+            fragment_start: 0,
+            fragment_end: fullPrompt.length,
+            total_chars: fullPrompt.length,
+            entry: {
+              kind: "user_prompt",
+              text: fullPrompt,
+              agent_id: "agent-1",
+            },
+          },
+        ],
+      }
+    },
+  })
+  page.kernel.startedPromptId = "prompt-resent-long"
+
+  await until("the truncated turn renders and requests the prompt blob", () =>
+    page.doc.querySelector("[data-turn-id='turn-interrupted-long-1']") !== null && blobRequested,
+  )
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(page.input().value, "", "must not offer truncated prompt text while its blob is still loading")
+  assert.equal(page.doc.querySelector("[data-interrupted-draft-note]"), null)
+
+  releaseBlob!()
+  await until("the complete >16 Ki-char prompt populates the Prompt bar once the blob loads", () =>
+    page.input().value === fullPrompt,
+  )
+  assert.ok(page.input().value.endsWith(suffix), "recovered draft must include the complete tail beyond 16,384 chars")
+  assert.ok(page.doc.querySelector("[data-interrupted-draft-note]"))
+
+  await page.press({ key: "Enter" }, "[data-prompt-input]")
+  await until("one press submits the complete prompt", () => page.submitted().length === 1)
+  const submittedPrompt = (page.submitted()[0] as { SubmitPrompt?: { prompt?: string } }).SubmitPrompt?.prompt
+  assert.equal(submittedPrompt, fullPrompt, "submitted text must contain the entire >16 Ki-char request")
 })
