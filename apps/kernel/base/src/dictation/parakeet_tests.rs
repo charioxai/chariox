@@ -238,3 +238,98 @@ fn row_1974_an_unpacking_ends_with_the_kernel_that_started_it() {
         Some(9)
     );
 }
+
+#[cfg(target_env = "gnu")]
+fn private_dirty_kib(pid: u32) -> u64 {
+    let smaps = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).unwrap();
+    smaps
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Private_Dirty:")
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|value| value.parse::<u64>().ok())
+        })
+        .expect("Private_Dirty in smaps_rollup")
+}
+
+#[test]
+#[cfg(target_env = "gnu")]
+fn row_1972_a_loaded_recogniser_gives_freed_loading_memory_back_to_the_system() {
+    let runtime = TestTempDir::new("parakeet-trim");
+    std::fs::write(
+        runtime.path().join("numpy.py"),
+        "def frombuffer(audio, dtype): return audio\n",
+    )
+    .unwrap();
+    let library = r#"
+import ctypes, os, types
+from pathlib import Path
+def dirty_kib():
+    for line in Path("/proc/self/smaps_rollup").read_text().splitlines():
+        if line.startswith("Private_Dirty:"):
+            return int(line.split()[1])
+    raise RuntimeError("missing Private_Dirty")
+class Stream:
+    def accept_waveform(self, rate, audio): self.result = types.SimpleNamespace(text=f"{len(audio) // 4} samples")
+class OfflineRecognizer:
+    def __init__(self, sentinel):
+        self._sentinel = sentinel
+    @staticmethod
+    def from_transducer(**given):
+        libc = ctypes.CDLL(None)
+        libc.malloc.argtypes = [ctypes.c_size_t]
+        libc.malloc.restype = ctypes.c_void_p
+        libc.memset.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t]
+        libc.memset.restype = ctypes.c_void_p
+        libc.free.argtypes = [ctypes.c_void_p]
+        # Allocate 64 MiB of heap chunks (< 128 KiB mmap threshold), pin the heap top with one live
+        # chunk, then free the loading buffers so glibc retains them until malloc_trim(0) runs.
+        chunks = []
+        for _ in range(1024):
+            ptr = libc.malloc(65536)
+            assert ptr
+            libc.memset(ptr, 1, 65536)
+            chunks.append(ptr)
+        sentinel = libc.malloc(65536)
+        assert sentinel
+        libc.memset(sentinel, 1, 65536)
+        peak = dirty_kib()
+        for ptr in chunks:
+            libc.free(ptr)
+        after_free = dirty_kib()
+        Path(os.path.dirname(__file__), "mem.txt").write_text(f"{peak} {after_free}\n")
+        return OfflineRecognizer(sentinel)
+    def create_stream(self): return Stream()
+    def decode_stream(self, stream): pass
+"#;
+    std::fs::write(runtime.path().join("sherpa_onnx.py"), library).unwrap();
+
+    let (engine, _) = on_a_phone(&runtime);
+    engine.warm(Path::new("model")).unwrap();
+    let pid = engine
+        .worker
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("warm worker")
+        .child
+        .id();
+    let recorded = std::fs::read_to_string(runtime.path().join("mem.txt")).unwrap();
+    let mut parts = recorded.split_whitespace();
+    let peak_kib: u64 = parts.next().unwrap().parse().unwrap();
+    let after_free_kib: u64 = parts.next().unwrap().parse().unwrap();
+    let after_load_kib = private_dirty_kib(pid);
+    assert!(
+        peak_kib >= 64 * 1024 && after_free_kib >= 64 * 1024,
+        "expected glibc to retain the 64 MiB loading buffers before trim: peak={peak_kib} KiB, after_free={after_free_kib} KiB"
+    );
+    let reclaimed_kib = after_free_kib.saturating_sub(after_load_kib);
+    assert!(
+        reclaimed_kib >= 48 * 1024,
+        "expected malloc_trim(0) after load to return at least 48 MiB to the OS, got {reclaimed_kib} KiB (after_free={after_free_kib} KiB, after_load={after_load_kib} KiB)"
+    );
+
+    let english = RecognitionLanguages::Only(vec!["en".into()]);
+    let heard = engine.transcribe(Path::new("model"), &[0.0, 0.1], &english);
+    assert_eq!(heard.map(|heard| heard.text), Ok("2 samples".into()));
+}

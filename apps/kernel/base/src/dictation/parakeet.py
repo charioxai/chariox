@@ -14,6 +14,17 @@ def end_with_caller():
     ctypes.CDLL(None).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
 
 
+def trim_heap():
+    """Give glibc's freed model-loading buffers back to the OS right after load."""
+    import ctypes
+
+    trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+    if trim is not None:
+        trim.argtypes = [ctypes.c_size_t]
+        trim.restype = ctypes.c_int
+        trim(0)
+
+
 def library(directory, *wheels):
     import shutil
     import zipfile
@@ -50,6 +61,7 @@ def serve(directory, runtime, threads):
         tokens=str(directory / "tokens.txt"),
         model_type="nemo_transducer", num_threads=int(threads.name), provider="cpu",
     )
+    trim_heap()
     signal.alarm(0)
     print("loaded", flush=True)
     source = sys.stdin.buffer
