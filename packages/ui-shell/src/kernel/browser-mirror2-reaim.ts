@@ -12,7 +12,7 @@ type Print = { tag: string; text: string; attrs: ReadonlyArray<readonly [string,
  * like cards one can be gone by now, and the one left is not the one aimed at. */
 type ScopeStep = { kind: 'frame' | 'shadow'; host: Print; known: 'attrs' | 'text' | null }
 export type Aim = Print & { at: readonly [number, number]; anchor: Print | null; scopes: readonly ScopeStep[] }
-const ATTRS = ['id', 'name', 'type', 'role', 'aria-label', 'placeholder', 'for', 'title', 'alt'] as const
+const ATTRS = ['id', 'name', 'type', 'role', 'href', 'aria-label', 'placeholder', 'for', 'title', 'alt'] as const
 const INTERACTIVE = 'a,button,input,select,textarea,summary,label,[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[tabindex]'
 const CONTROLS = new Set(['input', 'textarea', 'select', 'option', 'button'])
 const WHITESPACE_RUN = /\s+/g
@@ -197,7 +197,7 @@ export type Aimed = { element: Element; x?: number; y?: number }
 // old one belonged to, or the same tag and attributes. Form controls must match exactly. Nothing else is ever chosen, so an
 // input is never given to a look-alike.
 export type Dropped = 'gone' | 'ambiguous' | 'nohit' | 'kin' | 'text'
-export function reaim(doc: Document, aim: Aim, pointed: boolean): Aimed | Dropped {
+export function reaim(doc: Document, aim: Aim, pointed: boolean, uniqueOnly = false): Aimed | Dropped {
   const scopes = aim.scopes ?? []
   const targetRoot = resolveScope(doc, scopes)
   if (!targetRoot) return 'gone'
@@ -213,7 +213,7 @@ export function reaim(doc: Document, aim: Aim, pointed: boolean): Aimed | Droppe
     }
   }
   if (exactCount === 1) { const kin = closestInteractive(firstExact!); return aim.anchor ? kin && sameAttrs(kin, aim.anchor) ? { element: firstExact! } : 'kin' : kin && kin !== firstExact ? 'kin' : { element: firstExact! } }
-  if (CONTROLS.has(aim.tag)) return exactCount ? 'ambiguous' : 'gone'
+  if (uniqueOnly || CONTROLS.has(aim.tag)) return exactCount ? 'ambiguous' : 'gone'
   const [pointX, pointY] = aim.at
   const { hit, x: hitX, y: hitY } = hitAtPoint(doc, pointX, pointY)
   if (!hit) return 'nohit'

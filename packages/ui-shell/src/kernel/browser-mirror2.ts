@@ -1470,11 +1470,13 @@ export class BrowserMirror2Renderer {
           let action = next.action
           if (!staysOnSite(next.epoch.document_id, epoch.document_id)) { this.onInputDropped?.('other_site'); throw lastError }
           // A click is aimed at what the person saw: nothing proves a look-alike in another document is that link,
-          // except when the new document is a reload/re-open of the exact same page URL (Row 1840) and reaim matches the same element.
+          // except when the new document is a reload/re-open of the exact same page URL (Row 1840) and reaim finds a unique match.
           // When a click on a text field waited across a same-site page change, focus that field without pressing it so typing behind it still lands there.
-          const crossDocumentClick = Boolean(next.aim && next.action.kind === 'click' && !samePageUrl(next.epoch.document_id, epoch.document_id))
+          const sameDoc = next.epoch.document_id === epoch.document_id
+          const sameUrlReload = !sameDoc && samePageUrl(next.epoch.document_id, epoch.document_id)
+          const crossDocumentClick = Boolean(next.aim && next.action.kind === 'click' && !sameDoc && !sameUrlReload)
           if (next.aim) {
-            const target = this.doc ? reaim(this.doc, next.aim, action.kind === 'click') : 'gone', id = typeof target === 'string' ? undefined : this.ids.get(target.element)
+            const target = this.doc ? reaim(this.doc, next.aim, action.kind === 'click', sameUrlReload && action.kind === 'click') : 'gone', id = typeof target === 'string' ? undefined : this.ids.get(target.element)
             if (crossDocumentClick) {
               if (typeof target === 'string' || !id || !isTextEditableTarget(target.element)) { this.onInputDropped?.('document'); throw lastError }
               action = { kind: 'focus', node_id: id }
