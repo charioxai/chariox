@@ -20,14 +20,18 @@ export function ArchivedRooms({ archived: { rows, restore } }: { readonly archiv
   return (
     <div className="settings-window" data-archived-rooms>
       <h3 className="settings-window-section" data-owner-view-row>Archived Rooms</h3>
-      <div className="settings-kernel-inventory">
-        {rows.map(row => <div key={`${row.kernelId}/${row.room.id}`} className="settings-kernel settings-kernel-management-row" data-archived-room={row.room.id}>
-          <span className="kernel-choice-name"><span>{row.room.alias ?? row.room.id}</span><small>{sub(row)}</small></span>
-          <ActionControl action="room.restore">
-            <button type="button" className="workflow-settings-button" aria-label={`Restore ${(row.room.alias ?? row.room.id)}`} onClick={() => { void restore.run(row) }}>Restore</button>
-          </ActionControl>
-        </div>)}
-      </div>
+      {rows.length === 0 ? (
+        <p className="settings-accounts-note" data-archived-rooms-empty>No archived Rooms yet.</p>
+      ) : (
+        <div className="settings-kernel-inventory">
+          {rows.map(row => <div key={`${row.kernelId}/${row.room.id}`} className="settings-kernel settings-kernel-management-row" data-archived-room={row.room.id}>
+            <span className="kernel-choice-name"><span>{row.room.alias ?? row.room.id}</span><small>{sub(row)}</small></span>
+            <ActionControl action="room.restore">
+              <button type="button" className="workflow-settings-button" aria-label={`Restore ${(row.room.alias ?? row.room.id)}`} onClick={() => { void restore.run(row) }}>Restore</button>
+            </ActionControl>
+          </div>)}
+        </div>
+      )}
     </div>
   )
 }
