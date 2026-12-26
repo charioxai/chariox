@@ -6,6 +6,8 @@ import { useLayoutEffect, type RefObject } from "react"
 export interface Box { readonly left: number; readonly top: number; readonly right: number; readonly bottom: number }
 
 const PRESSABLE = 'button,a[href],input,textarea,select,summary,[role="button"],[role="tab"],[role="menuitem"],[role="option"],[role="switch"],[role="slider"],[contenteditable="true"],.prompt-bar,.agent-work-item,.phone-status-bar,.phone-controls,.toast,.ds-toast'
+/** Window, page headers, and Store cards a toast should not cover when free space exists elsewhere. */
+const HEADERS = 'h1,h2,h3,[role="heading"],.window-header,.window-title,.store-header,.store-detail-top,.store-detail-section'
 /** A web page or a drawn screen can hold buttons this page does not know. */
 const UNKNOWN = "canvas,iframe,video"
 const GAP = 8
@@ -35,14 +37,20 @@ export function useMessagePlace(ref: RefObject<HTMLElement | null>, visible: boo
       .filter(node => !el.contains(node) && node.checkVisibility?.({ visibilityProperty: true }) !== false)
       .map(node => node.getBoundingClientRect()).filter(box => box.width > 0 && box.height > 0)
     const place = () => {
-      const own = el.getBoundingClientRect(), pressable = boxes(PRESSABLE)
+      const own = el.getBoundingClientRect(), pressable = boxes(PRESSABLE), headers = boxes(HEADERS)
+      const avoided = [...pressable, ...headers]
       const area = (desktop ?? shell).getBoundingClientRect()
       const inside = own.left >= area.left && own.right <= area.right && own.top >= area.top && own.bottom <= area.bottom
-      if (el.style.top && inside && !pressable.some(box => meets(own, box))) return
+      if (el.style.top && inside && !avoided.some(box => meets(own, box))) return
       const origin = (el.offsetParent ?? shell).getBoundingClientRect()
-      const all = [...pressable, ...boxes(UNKNOWN)]
+      const fits = (at: { readonly left: number; readonly top: number }, taken: readonly Box[]) =>
+        !taken.some(box => meets({ ...at, right: at.left + own.width, bottom: at.top + own.height }, box))
+      const all = [...avoided, ...boxes(UNKNOWN)]
       let at = freePlace(area, own.width, own.height, all)
-      if (all.some(box => meets({ ...at, right: at.left + own.width, bottom: at.top + own.height }, box))) at = freePlace(area, own.width, own.height, pressable)
+      if (!fits(at, all)) {
+        at = freePlace(area, own.width, own.height, avoided)
+        if (!fits(at, avoided)) at = freePlace(area, own.width, own.height, pressable)
+      }
       el.style.left = `${at.left - origin.left}px`; el.style.top = `${at.top - origin.top}px`
     }
     place()

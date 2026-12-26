@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Which provider accounts a launch offers, how each reads (signed out, usage limit) and when a choice must wait.
 
-import { providerFamilyId, providerHostsThirdPartyModels } from "./provider-catalog.js"
+import { formatBackendProviderLabel, providerFamilyId, providerFamilyName, providerHostsThirdPartyModels } from "./provider-catalog.js"
 import type { ProviderAccountProfile } from "../provider-accounts/types.js"
 export type { ProviderAccountProfile } from "../provider-accounts/types.js"
 
@@ -157,6 +157,19 @@ function utcDayMonth(ms: number): string {
 }
 
 
+function accountWarningSubject(provider: string, selected: ProviderAccountProfile): string {
+  const label = selected.label.trim()
+  const family = providerAccountFamily(provider)
+  const escapedFamily = family.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const internalProfileId = label.toLowerCase() === selected.profile_id.trim().toLowerCase()
+    && (selected.origin === "default" || new RegExp(`^${escapedFamily}-\\d+$`, "i").test(label))
+  if (!label || internalProfileId) {
+    const display = formatBackendProviderLabel(provider)
+    return display !== "No provider selected" ? display : providerFamilyName(provider)
+  }
+  return label
+}
+
 export function providerAccountWarning(
   provider: string,
   profiles: readonly ProviderAccountProfile[] | undefined,
@@ -185,9 +198,9 @@ export function providerAccountWarning(
   }
   const alternative = accounts.find((profile) => profile.auth_state === "authenticated")
   const requirement = selected?.auth_state === "unknown"
-    ? "sign-in not checked. Refresh its status through Provider Accounts"
-    : "needs sign-in. Sign in through Provider Accounts"
-  return `${selected?.label ?? accountProfileId ?? "Default account"} ${requirement}${alternative ? `, or select signed-in account ${alternative.label}` : ""}.`
+    ? "sign-in not checked. Refresh its status in Settings > Accounts"
+    : "needs sign-in. Sign in through Settings > Accounts"
+  return `${accountWarningSubject(provider, selected)} ${requirement}${alternative ? `, or select signed-in account ${alternative.label}` : ""}.`
 }
 
 /**

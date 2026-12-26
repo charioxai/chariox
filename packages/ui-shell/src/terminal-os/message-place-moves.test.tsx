@@ -33,3 +33,34 @@ test("a message leaves a button that arrives under it, and comes back onto a scr
   window.dispatchEvent(new window.Event("resize")); await settled()
   assert.deepEqual([at()[0]! >= 0, at()[0]! + 300 <= 390], [true, true])
 })
+
+test("Row 2580: a toast avoids covering a Store detail header on 390x844 when free space exists below", async t => {
+  const host = document.body.appendChild(document.createElement("div"))
+  host.className = "shell"
+  const box = (left: number, top: number, wide: number, high: number) => ({ left, top, width: wide, height: high, right: left + wide, bottom: top + high }) as DOMRect
+  const rect = window.Element.prototype.getBoundingClientRect
+  window.Element.prototype.getBoundingClientRect = function (this: HTMLElement) {
+    if (this.classList.contains("toast")) return box(parseFloat(this.style.left) || 0, parseFloat(this.style.top) || 0, 320, 48)
+    if (this.classList.contains("store-header")) return box(0, 0, 390, 44)
+    if (this.classList.contains("store-detail-top")) return box(16, 48, 358, 92)
+    if (this.tagName === "H2") return box(84, 56, 120, 28)
+    if (this.classList.contains("prompt-bar")) return box(0, 720, 390, 124)
+    return box(0, 0, 390, 844)
+  }
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove(); window.Element.prototype.getBoundingClientRect = rect })
+  const Message = () => { const ref = useRef<HTMLDivElement>(null); useMessagePlace(ref, true); return <div ref={ref} className="toast" /> }
+  await act(async () => {
+    root.render(<>
+      <div className="desktop">
+        <header className="store-header" />
+        <div className="store-detail-top"><h2>Todo</h2></div>
+        <div className="prompt-bar" />
+      </div>
+      <Message />
+    </>)
+  })
+  const top = parseFloat(host.querySelector<HTMLElement>(".toast")!.style.top)
+  assert.ok(top >= 140, `toast placed at top=${top} must sit clear of the Store detail header (bottom=140)`)
+  assert.ok(top + 48 <= 720, `toast placed at top=${top} must stay above the prompt bar`)
+})

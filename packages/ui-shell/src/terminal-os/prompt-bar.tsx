@@ -1500,17 +1500,24 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           const inFlight = { kernelId: machineId, edits: preEnsureEdits }
           firstPromptInFlight.current = inFlight
           const actions = await import("./assistants/assistant-actions.js").catch((error: unknown) => { ensuringAssistant.current = false; firstPromptInFlight.current = null; hold.release(); throw error })
+          const picks = footerNewRoom?.kernel === machineId ? newRoomSelection.picks : {}
           await actions.sendFirstAssistantPrompt({
             request, preEnsureEdits, draft, hold,
             ensuring: on => { ensuringAssistant.current = on },
-            ensure: () => actions.resolveAndEnsureDefaultAssistant({
-              machineId,
-              launch: launchOf(navigator.launch.get(), machineId),
-              formRows: footerNewRoom?.kernel === machineId ? footerNewRoom.form.rows : undefined,
-              picks: footerNewRoom?.kernel === machineId ? newRoomSelection.picks : {},
-              ensure: onEnsureDefaultAssistant,
-              refuse: notify,
-            }),
+            ensure: async () => {
+              const liveLaunch = await actions.waitForAssistantLaunch(navigator, machineId)
+              const liveRows = liveLaunch.catalog !== null
+                ? resolveNewRoom({ kernelId: machineId, kernelName: "", launch: liveLaunch, alias: "", picks, now: Date.now() }).rows
+                : footerNewRoom?.kernel === machineId ? footerNewRoom.form.rows : undefined
+              return actions.resolveAndEnsureDefaultAssistant({
+                machineId,
+                launch: liveLaunch,
+                formRows: liveRows,
+                picks,
+                ensure: onEnsureDefaultAssistant,
+                refuse: notify,
+              })
+            },
             adopt: (req, row) => {
               const before = recipientState.current
               recipientState.current = initial.kind === "initialAssistant"

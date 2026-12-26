@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy user-triggered assistant actions (Row 1135) — deferred out of the cold-Room initial bundle.
-import { defaultCatalogBackendProvider, launchOf, plainFailureText, providerAccountProfilesForProvider, signedOutAccountWarning, type AssistantsController, type KernelId, type Navigator, type OutlineKernel, type PersonAssistantRow, type PromptDraft, type ProviderAccountProfile } from "@chariox/terminal-domain"
+import { catalogModelOptions, defaultCatalogBackendProvider, isFreeOpenCodeModel, launchOf, plainFailureText, preferredLaunchProvider, providerAccountProfilesForProvider, providerCatalogBackendOptions, selectConfiguredModel, signedOutAccountWarning, type AssistantsController, type KernelId, type Navigator, type OutlineKernel, type PersonAssistantRow, type PromptDraft, type ProviderAccountProfile } from "@chariox/terminal-domain"
 import { tabsForFrame, type Desk, type ShellState, type WindowFrame } from "@chariox/terminal-os-model"
 import { featureId } from "../programs/open-program.js"
 import type { EnsureDefaultAssistantInput } from "../prompt-bar.js"
@@ -38,6 +38,48 @@ function assistantAccountProfile(
   return (picked ?? profiles.find(entry => entry.is_default) ?? profiles[0])?.profile_id ?? null
 }
 
+export const NO_MODEL_AVAILABLE_MESSAGE = "No model is available on this machine. Sign in to a provider in Settings > Accounts."
+
+const ASSISTANT_LAUNCH_WARM_TIMEOUT_MS = 5000
+
+/**
+ * Waits briefly when a live kernel's provider catalog or defaults are still warming so the
+ * very first prompt uses the arriving provider (such as free OpenCode models) instead of
+ * falling through to a signed-out fallback. Returns immediately when launch data is already
+ * settled or no refresh is in flight.
+ */
+export async function waitForAssistantLaunch(
+  navigator: Pick<Navigator, "launch" | "warmLaunch">,
+  machineId: KernelId,
+  timeoutMs = ASSISTANT_LAUNCH_WARM_TIMEOUT_MS,
+): Promise<ReturnType<typeof launchOf>> {
+  const ready = (current: ReturnType<typeof launchOf>): boolean => {
+    if (current.catalog === null || current.defaults === null) return false
+    if (current.refreshing && providerCatalogBackendOptions(current.catalog.catalog).length === 0) return false
+    return true
+  }
+  let current = launchOf(navigator.launch.get(), machineId)
+  if (ready(current)) return current
+  navigator.warmLaunch?.(machineId)
+  current = launchOf(navigator.launch.get(), machineId)
+  if (ready(current) || !current.refreshing) return current
+  return await new Promise(resolve => {
+    let settled = false
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      unsubscribe()
+      resolve(launchOf(navigator.launch.get(), machineId))
+    }
+    const timer = setTimeout(finish, timeoutMs)
+    const unsubscribe = navigator.launch.subscribe(() => {
+      const next = launchOf(navigator.launch.get(), machineId)
+      if (ready(next) || !next.refreshing) finish()
+    })
+  })
+}
+
 export async function runCreateAssistant(options: {
   readonly machineId: KernelId | null
   readonly outline: readonly OutlineKernel[]
@@ -55,8 +97,18 @@ export async function runCreateAssistant(options: {
     return
   }
   const launch = launchOf(options.navigator.launch.get(), target.id)
-  const provider = launch.defaults?.provider ?? defaultCatalogBackendProvider(launch.catalog?.catalog ?? null) ?? "claude"
-  const model = launch.defaults?.model ?? undefined
+  const catalog = launch.catalog?.catalog ?? null
+  const preferred = preferredLaunchProvider(catalog, launch.catalog?.accounts)
+  const provider = launch.defaults?.provider ?? preferred.provider ?? defaultCatalogBackendProvider(catalog) ?? (launch.catalog ? null : "claude")
+  if (!provider) {
+    options.announce(NO_MODEL_AVAILABLE_MESSAGE)
+    return
+  }
+  const model = launch.defaults?.model ?? (
+    preferred.freeOpenCode && provider === preferred.freeOpenCode
+      ? catalogModelOptions(catalog, provider).find(candidate => isFreeOpenCodeModel(candidate.id))?.id
+      : undefined
+  )
   const accountProfile = assistantAccountProfile(provider, launch.catalog?.accounts)
   try {
     const created = await options.controller.create({
@@ -117,16 +169,39 @@ export async function resolveAndEnsureDefaultAssistant(options: {
   readonly refuse: (reason: string) => void
 }): Promise<PersonAssistantRow | null> {
   const rowValue = (key: string) => options.formRows?.find(row => row.key === key)?.value
-  const provider = rowValue("provider") || options.picks.provider || options.launch?.defaults?.provider || defaultCatalogBackendProvider(options.launch?.catalog?.catalog ?? null) || "claude"
-  const model = rowValue("model") || options.picks.model || options.launch?.defaults?.model || undefined
-  const preferredAccount = rowValue("account") || options.picks.account || null
+  const catalogLoaded = options.launch?.catalog !== null && options.launch?.catalog !== undefined
+  const catalog = options.launch?.catalog?.catalog ?? null
   const accounts = options.launch?.catalog?.accounts
+  const preferred = preferredLaunchProvider(catalog, accounts)
+  const provider = rowValue("provider")
+    || options.picks.provider
+    || options.launch?.defaults?.provider
+    || preferred.provider
+    || defaultCatalogBackendProvider(catalog)
+    || (catalogLoaded ? "" : "claude")
+  if (!provider) {
+    options.refuse(NO_MODEL_AVAILABLE_MESSAGE)
+    return null
+  }
+  let model = rowValue("model") || options.picks.model || options.launch?.defaults?.model || undefined
+  if (!model && catalog) {
+    const models = catalogModelOptions(catalog, provider)
+    const configured = selectConfiguredModel(catalog, "", provider)
+    model = (preferred.freeOpenCode && provider === preferred.freeOpenCode && (!configured || !isFreeOpenCodeModel(configured.id))
+      ? models.find(candidate => isFreeOpenCodeModel(candidate.id))
+      : configured)?.id ?? models[0]?.id
+  }
+  const preferredAccount = rowValue("account") || options.picks.account || null
   const accountProfile = accounts ? assistantAccountProfile(provider, accounts, preferredAccount) : null
   // As in the New Room form, a provider nobody chose never starts the Assistant on a signed-out account (tracker#387).
   const chosen = Boolean(options.picks.provider || options.picks.account || options.launch?.defaults?.provider)
   const signedOut = !chosen && accounts && accountProfile ? signedOutAccountWarning(provider, accounts, accountProfile, model) : null
   if (signedOut) {
     options.refuse(signedOut)
+    return null
+  }
+  if (catalogLoaded && !chosen && !model && catalogModelOptions(catalog, provider).length === 0) {
+    options.refuse(NO_MODEL_AVAILABLE_MESSAGE)
     return null
   }
   return options.ensure({
