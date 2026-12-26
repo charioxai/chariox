@@ -560,6 +560,36 @@ async fn the_list_of_areas_hears_a_service_start_and_stop() {
     assert!(hears(&mut watch).await, "BlueZ stopped");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_of_areas_hears_a_battery_presence_change() {
+    let phone = phone().await;
+    let upower = UPowerWorld::charging_at(60.0);
+    let service = upower.serve(&phone.bus).await;
+    let mut watch = phone.services.follow(Followed::Areas);
+    heard_after(&mut watch, || async {
+        properties_changed(
+            &service,
+            DISPLAY_DEVICE,
+            UPOWER_DEVICE,
+            vec![("IsPresent", Value::from(false))],
+        )
+        .await;
+    })
+    .await;
+
+    properties_changed(
+        &service,
+        DISPLAY_DEVICE,
+        UPOWER_DEVICE,
+        vec![
+            ("IsPresent", Value::from(true)),
+            ("Type", Value::from(2u32)),
+        ],
+    )
+    .await;
+    assert!(hears(&mut watch).await, "battery present change heard");
+}
+
 /// `pw-dump --monitor` as a stand-in: it notes that it runs and prints whatever is appended to
 /// the file `changes`, as the real one prints each change of PipeWire's objects.
 const PW_DUMP: &str = r#"#!/bin/sh

@@ -1173,7 +1173,7 @@ impl DeviceServices {
                     absent(modem_guard::STOPPED)
                 }
                 DeviceArea::Modem => running(&system, MODEM).await,
-                DeviceArea::Power => running(&system, POWER).await,
+                DeviceArea::Power => power::availability(&system).await,
                 DeviceArea::Display => self.display(&system).await,
                 DeviceArea::Sound => match self.sound() {
                     Ok(_) => DeviceAvailability::Available {
@@ -1283,7 +1283,7 @@ static AREA_SERVICES: [signals::Watched; 5] = [
     signals::Watched::running(NETWORK),
     signals::Watched::running(BLUETOOTH),
     signals::Watched::running(MODEM),
-    signals::Watched::running(POWER),
+    power::PRESENCE,
     signals::Watched::running((LOGIND, "logind")),
 ];
 
