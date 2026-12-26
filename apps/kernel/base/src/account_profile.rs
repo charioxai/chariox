@@ -1018,6 +1018,32 @@ impl ProviderAccountProfile {
             || (!credits.is_empty() && credits.iter().all(healthy))
     }
 
+    /// Whether this account currently reports at least one applicable quota or credit meter for
+    /// `model`, so later meter polls can observe capacity returning without a named reset time.
+    pub fn has_usage_meter(&self, model: Option<&str>, now_ms: u64) -> bool {
+        if self.auth_state != ProviderAccountAuthState::Authenticated
+            || !matches!(
+                self.usage.availability,
+                ProviderAccountUsageAvailability::Available
+                    | ProviderAccountUsageAvailability::Partial
+            )
+        {
+            return false;
+        }
+        self.usage.meters.iter().any(|meter| {
+            meter.source != PROVIDER_REFUSAL_SOURCE
+                && usage_meter_applies_to_model(&self.provider, model, meter)
+                && !meter.is_retired(now_ms)
+                && usage_meter_is_fresh(meter, now_ms)
+                && matches!(
+                    meter.kind,
+                    ProviderAccountUsageMeterKind::RollingLimit
+                        | ProviderAccountUsageMeterKind::CreditBalance
+                        | ProviderAccountUsageMeterKind::SpendLimit
+                )
+        })
+    }
+
     /// Reuse prompt admission's plan/model and freshness policy. Missing
     /// reporting and authentication failures are not evidence of exhaustion.
     /// When this account's usage is back for `model`: `Some(None)` when it is
@@ -7628,6 +7654,88 @@ mod tests {
         profile.usage.availability = ProviderAccountUsageAvailability::Partial;
         profile.usage.meters.clear();
         assert!(!profile.usage_capacity_observed_after(Some("gpt-5.6-luna"), now - 1, now));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn row_1273_has_usage_meter_ignores_synthetic_provider_refusal_and_stale_meters() {
+        let now = PROVIDER_USAGE_STALE_AFTER_MS * 2;
+        let (root, registry) = fixture();
+        let created = registry
+            .create_managed("owner-1", "claude", "Primary")
+            .unwrap();
+        let mut profile = registry
+            .update_observation(
+                "owner-1",
+                "claude",
+                &created.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+
+        // No meters yet -> false.
+        assert!(!profile.has_usage_meter(Some("claude-sonnet-5-5"), now));
+
+        // Recording a synthetic provider.refusal meter (as mark_usage_refused does on a real
+        // provider turn failure without a named reset) must NOT count as a real usage meter.
+        let refused = registry
+            .mark_usage_refused(
+                "owner-1",
+                "claude",
+                &created.profile_id,
+                "claude-sonnet-5-5",
+                None,
+            )
+            .unwrap();
+        let refused_now = refused.usage.observed_at_ms.unwrap_or(now);
+        assert!(
+            !refused.has_usage_meter(Some("claude-sonnet-5-5"), refused_now),
+            "synthetic provider.refusal meter must not count as a real usage meter"
+        );
+
+        // A stale real meter sitting beside a fresh synthetic refusal meter must also return false.
+        let stale_real = capacity_meter(
+            "Session",
+            ProviderAccountUsageMeterKind::RollingLimit,
+            ProviderAccountUsageMeterState::Exhausted,
+            now - PROVIDER_USAGE_STALE_AFTER_MS - 1,
+            None,
+        );
+        let mut synthetic_refusal = capacity_meter(
+            "Refused",
+            ProviderAccountUsageMeterKind::RollingLimit,
+            ProviderAccountUsageMeterState::Exhausted,
+            now,
+            None,
+        );
+        synthetic_refusal.meter_id = "provider_refusal/claude-sonnet-5-5".into();
+        synthetic_refusal.source = PROVIDER_REFUSAL_SOURCE.to_string();
+        profile.usage = capacity_snapshot(
+            "claude",
+            ProviderAccountUsageAvailability::Available,
+            vec![stale_real, synthetic_refusal.clone()],
+            now,
+        );
+        assert!(
+            !profile.has_usage_meter(Some("claude-sonnet-5-5"), now),
+            "stale real meter beside fresh provider.refusal meter must not count"
+        );
+
+        // A fresh real quota meter returns true.
+        let fresh_real = capacity_meter(
+            "Session",
+            ProviderAccountUsageMeterKind::RollingLimit,
+            ProviderAccountUsageMeterState::Exhausted,
+            now,
+            None,
+        );
+        profile.usage.meters = vec![fresh_real, synthetic_refusal];
+        assert!(profile.has_usage_meter(Some("claude-sonnet-5-5"), now));
+
         std::fs::remove_dir_all(root).unwrap();
     }
 

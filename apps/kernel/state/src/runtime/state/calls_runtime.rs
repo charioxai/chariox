@@ -1122,9 +1122,12 @@ impl KernelRuntimeState {
                         .as_ref()
                         .is_none_or(|resolved| resolved.profile_id == account_profile))
         };
+        let has_meter = usage
+            .as_ref()
+            .is_some_and(|profile| profile.has_usage_meter(agent.model(), now));
         let call_limit = self.owned.calls.call_agent_usage_limit().filter(|limit| {
             matches_account(&limit.provider, &limit.account_profile)
-                && limit.reset_at_ms.is_none_or(|reset| reset > now)
+                && limit.reset_at_ms.map_or(has_meter, |reset| reset > now)
                 && !capacity_back(limit.stopped_at_ms)
         });
         let stop = agent.usage_limit_wait().filter(|stop| {
