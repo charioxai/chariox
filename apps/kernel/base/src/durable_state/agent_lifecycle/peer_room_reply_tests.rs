@@ -126,6 +126,33 @@ fn a_peer_followed_from_another_room_ends_as_one_peer_event() {
     assert!(events[0].payload.get("public_answer").is_none());
 }
 
+#[test]
+fn a_follow_carries_the_public_excerpt_and_omits_other_details() {
+    let f = Fixture::new();
+    f.begin("p");
+    follow(&f, "follow-peer", true);
+    f.apply(Operation::SourceOutcome {
+        room: "peer-room".into(),
+        source: "peer".into(),
+        occurrence: "task-terminal-turn-1".into(),
+        success: true,
+        public_answer: Some(serde_json::json!({
+            "agent_id":"peer","prompt_id":"turn-1","excerpt":"Tests passed",
+            "missing_chars": 42,"evidence":["internal details"],
+        })),
+        now: 2,
+    });
+    let events = f.store.agent_inbox("room", "parent", 0).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].payload["turn"]["turn_ref"], "turn-1");
+    assert_eq!(
+        events[0].payload["public_answer"],
+        serde_json::json!({
+            "agent_id":"peer","prompt_id":"turn-1","excerpt":"Tests passed","missing_chars":42,
+        })
+    );
+}
+
 fn peer_turn(f: &Fixture, turn: &str, success: bool) {
     f.apply(Operation::SourceOutcome {
         room: "peer-room".into(),
