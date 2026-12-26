@@ -64,6 +64,8 @@ pub fn probe_claude_skill_version(
 pub enum ClaudeCredentialCheckError {
     /// Claude's API refused the credential: invalid, expired or revoked.
     Rejected,
+    /// Provider confinement could not start on this kernel (for example nested Bubblewrap).
+    Confinement { nested: bool, reason: String },
     /// The check could not reach a verdict, e.g. network or launcher failure.
     Inconclusive(String),
 }
@@ -72,6 +74,7 @@ impl ClaudeCredentialCheckError {
     pub fn into_daemon_error(self) -> DaemonError {
         let message = match self {
             ClaudeCredentialCheckError::Rejected => "Claude rejected the setup token: invalid, expired or revoked. Choose Log in in Provider Accounts to authorize a replacement.".into(),
+            ClaudeCredentialCheckError::Confinement { reason, .. } => reason,
             ClaudeCredentialCheckError::Inconclusive(reason) => format!("Claude verification was inconclusive: {reason}. Check the network and Claude CLI, then retry Status or Refresh."),
         };
         DaemonError::LocalTransport {
@@ -115,7 +118,16 @@ pub fn verify_claude_account_credential_with_timeout(
         timeout,
         "Claude credential check",
     )
-    .map_err(|error| ClaudeCredentialCheckError::Inconclusive(error.to_string()))?;
+    .map_err(|error| {
+        if crate::provider::state_confinement::is_confinement_error(&error) {
+            ClaudeCredentialCheckError::Confinement {
+                nested: crate::provider::state_confinement::is_nested_confinement_error(&error),
+                reason: error.to_string(),
+            }
+        } else {
+            ClaudeCredentialCheckError::Inconclusive(error.to_string())
+        }
+    })?;
     let result = result.unwrap_or_default();
     if matches!(
         result

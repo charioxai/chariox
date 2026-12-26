@@ -372,6 +372,14 @@ impl ProviderAccountProfileRegistry {
                                 crate::provider::ClaudeCredentialCheckError::Rejected => {
                                     failure("provider_account_copy_rejected")
                                 }
+                                crate::provider::ClaudeCredentialCheckError::Confinement {
+                                    nested: true,
+                                    ..
+                                } => failure("provider_account_copy_nested_confinement"),
+                                crate::provider::ClaudeCredentialCheckError::Confinement {
+                                    nested: false,
+                                    ..
+                                } => failure("provider_account_copy_confinement_unavailable"),
                                 crate::provider::ClaudeCredentialCheckError::Inconclusive(_) => {
                                     failure("provider_account_copy_verification_failed")
                                 }
