@@ -1,8 +1,10 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: native readback setup provisions OpenH264 once and retries failures.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import path from 'node:path';
-import {prepareNativeCodecEnvironment,runCodecCommand} from './kernel-browser-native-codec.mjs';
+import {prepareNativeCodecEnvironment,runCodecCommand,warmNativeCodecEnvironment} from './kernel-browser-native-codec.mjs';
 import {hostFailureMessage} from './kernel-browser-error-label.mjs';
 
 test('MP-08/MP-10 installs a missing default codec before retrying the native worker probe and reuses it',async()=>{
@@ -123,4 +125,59 @@ test('Row 1449: runCodecCommand strictly caps stdout/stderr at 16384 chars, hand
 
  const timedOut=await runCodecCommand(process.execPath,['-e','setTimeout(()=>{},10000)'],process.env,80);
  assert.equal(timedOut.expired,true);
+});
+
+test('Row 1572: slow OpenH264 download keeps running in background past waitMs without blocking or duplicating install',async()=>{
+ let finishInstall;
+ const installHeld=new Promise(resolve=>{finishInstall=resolve;});
+ const calls=[],environment={CHARIOX_BROWSER_DISPLAY_CODEC_ROOT:'/kernel/state/row1572-bg-codecs'};
+ const run=async(command,args,env)=>{
+  calls.push(args[0]);
+  if(args[0]==='--display-native-codec-probe')return {code:env.CHARIOX_BROWSER_DISPLAY_OPENH264?0:1,stdout:'',stderr:env.CHARIOX_BROWSER_DISPLAY_OPENH264?'':'MD-DISPLAY: native stage native_codec_unavailable\n'};
+  await installHeld;
+  return {code:0,stdout:'/kernel/state/row1572-bg-codecs/libopenh264.so.8\n',stderr:''};
+ };
+ const options={worker:'/kernel/row1572-worker',python:'python3',environment,run,waitMs:40};
+ const startedAt=Date.now();
+ const err=await prepareNativeCodecEnvironment(options).then(()=>null,error=>error);
+ const elapsed=Date.now()-startedAt;
+ assert.ok(err,'in-flight download past waitMs must return promptly instead of blocking the first Browser window');
+ assert.equal(err.nativeStage,'native_codec_unavailable');
+ assert.equal(err.codecLoading,true);
+ assert.ok(elapsed<250,`expected bounded return near waitMs, took ${elapsed}ms`);
+
+ // A second request while the download is still running shares the same background install and also returns promptly.
+ const err2=await prepareNativeCodecEnvironment(options).then(()=>null,error=>error);
+ assert.equal(err2?.codecLoading,true);
+
+ // Once the single background download finishes, the next call succeeds immediately without running the installer again.
+ finishInstall();
+ await new Promise(resolve=>setTimeout(resolve,20));
+ const ready=await prepareNativeCodecEnvironment(options);
+ assert.equal(ready.CHARIOX_BROWSER_DISPLAY_OPENH264,'/kernel/state/row1572-bg-codecs/libopenh264.so.8');
+ assert.equal(calls.filter(arg=>path.basename(arg)==='install-display-codec.py').length,1,'install-display-codec.py must run only once');
+});
+
+test('Row 1572: warmNativeCodecEnvironment preloads OpenH264 in the background and swallows failures for retry',async()=>{
+ let resolveInstall,failOnce=true;
+ const installReady=new Promise(resolve=>{resolveInstall=resolve;});
+ const calls=[],environment={CHARIOX_BROWSER_DISPLAY_CODEC_ROOT:'/kernel/state/row1572-warm-codecs'};
+ const run=async(command,args,env)=>{
+  calls.push(args[0]);
+  if(args[0]==='--display-native-codec-probe')return {code:env.CHARIOX_BROWSER_DISPLAY_OPENH264?0:1,stdout:'',stderr:env.CHARIOX_BROWSER_DISPLAY_OPENH264?'':'MD-DISPLAY: native stage native_codec_unavailable\n'};
+  if(failOnce){failOnce=false;return {code:1,stdout:'',stderr:'transient network error'};}
+  await installReady;
+  return {code:0,stdout:'/kernel/state/row1572-warm-codecs/libopenh264.so.8\n',stderr:''};
+ };
+ const options={worker:'/kernel/row1572-warm-worker',python:'python3',environment,run};
+ // First background warm fails transiently without throwing an unhandled rejection and clears cache for retry.
+ warmNativeCodecEnvironment(options);
+ await new Promise(resolve=>setTimeout(resolve,20));
+ // Second background warm starts the install and resolves once ready so the first window gets 0ms wait.
+ warmNativeCodecEnvironment(options);
+ resolveInstall();
+ await new Promise(resolve=>setTimeout(resolve,20));
+ const result=await prepareNativeCodecEnvironment({...options,waitMs:20});
+ assert.equal(result.CHARIOX_BROWSER_DISPLAY_OPENH264,'/kernel/state/row1572-warm-codecs/libopenh264.so.8');
+ assert.equal(calls.filter(arg=>path.basename(arg)==='install-display-codec.py').length,2);
 });

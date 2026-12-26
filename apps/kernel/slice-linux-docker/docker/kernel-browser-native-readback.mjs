@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: one native readback/control adapter for page and window crops.
 // The kernel resolves window geometry and admission; clients cannot name a PID,
 // X window, shared file, mask policy or private worker configuration.
@@ -6,7 +8,7 @@ import {fileURLToPath} from 'node:url';
 import {SharedRasterPool} from './kernel-browser-shared-raster.mjs';
 import {NativePipe,NativeRaster} from './kernel-browser-native-pipe.mjs';
 import {NativeWorkerControl,nativeWorkerResource} from './kernel-browser-native-worker.mjs';
-import {prepareNativeCodecEnvironment} from './kernel-browser-native-codec.mjs';
+import {DEFAULT_CODEC_WAIT_MS,prepareNativeCodecEnvironment} from './kernel-browser-native-codec.mjs';
 import {ownsDisplay} from './kernel-browser-owned-display.mjs';
 // MP-08/MP-10/MP-11: keep the worker's private fixed stage until the public error classifier.
 export function nativeReadbackFailure(capture,message){
@@ -40,7 +42,7 @@ export async function startNativeReadback(capture,config){
   throw Error('MP-08: cropped native worker unavailable');
  config=Object.freeze({...config,...(config.window_region?{window_region:Object.freeze({...config.window_region})}:{})});
    const executable=nativeWorkerResource()?.executable,environment={...process.env,...capture.display.environment};
-   if(executable){capture.phase='codec';Object.assign(environment,await prepareNativeCodecEnvironment({worker:executable,environment}));}
+   if(executable){capture.phase='codec';Object.assign(environment,await prepareNativeCodecEnvironment({worker:executable,environment,waitMs:DEFAULT_CODEC_WAIT_MS}));}
    // Codec setup yields while a resize or navigation can retire the admitted source.
    assertOwnedReadback(capture);
    capture.phase='readback';const child=spawn(executable||process.env.CHARIOX_BROWSER_DISPLAY_PYTHON||'python3',executable?['--display-native-worker']:['-u',fileURLToPath(new URL('./kernel-browser-xshm.py',import.meta.url))],{env:environment,stdio:executable?['pipe','pipe','pipe','pipe']:['pipe','pipe','pipe']});capture.child=child;if(executable)capture.nativeWorker=new NativeWorkerControl(child,capture.timing);

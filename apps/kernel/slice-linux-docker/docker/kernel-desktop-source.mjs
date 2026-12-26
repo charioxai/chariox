@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-11: protected desktop source for the shared XDamage/codec pipeline.
 import {resumeAfterCapturePresentation} from './browser-capture-presentation.mjs';
 import { spawn } from 'node:child_process';
@@ -7,7 +9,7 @@ import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { NativePipe, NativeRaster } from './kernel-browser-native-pipe.mjs';
-import { prepareNativeCodecEnvironment } from './kernel-browser-native-codec.mjs';
+import { DEFAULT_CODEC_WAIT_MS, prepareNativeCodecEnvironment } from './kernel-browser-native-codec.mjs';
 import { NativeWorkerControl, nativeWorkerResource } from './kernel-browser-native-worker.mjs';
 import { SharedRasterPool } from './kernel-browser-shared-raster.mjs';
 import { safeChildPid } from './kernel-browser-display.mjs';
@@ -136,7 +138,7 @@ export class DesktopSource {
   async startNative() {
     const {width,height}=desktopCaptureSize(this.binding);
     const environment=this.h264?await prepareNativeCodecEnvironment({worker:this.native.executable,
-      environment:{...this.binding.environment,CHARIOX_BROWSER_DISPLAY_CODEC_ROOT:process.env.CHARIOX_BROWSER_DISPLAY_CODEC_ROOT}}):this.binding.environment;
+      environment:{...this.binding.environment,CHARIOX_BROWSER_DISPLAY_CODEC_ROOT:process.env.CHARIOX_BROWSER_DISPLAY_CODEC_ROOT},waitMs:DEFAULT_CODEC_WAIT_MS}):this.binding.environment;
     this.current=await this.scope();
     this.poolRoot=await mkdtemp(path.join(this.native.root,'raster-'));
     this.spawnOracle();

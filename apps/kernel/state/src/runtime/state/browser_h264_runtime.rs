@@ -34,6 +34,10 @@ impl KernelRuntimeState {
     /// The setting changed: video that runs in the other codec ends, and its viewers open it again.
     pub async fn apply_browser_h264(&self) -> Result<(), DaemonError> {
         let h264 = self.browser_h264();
+        #[cfg(all(feature = "native-display", target_os = "linux"))]
+        if h264 {
+            crate::runtime::browser_controller_process::native_codec::maybe_warm_openh264_in_background();
+        }
         self.owned.room_display_leases.end_home();
         let host = self.owned.kernel_browser_host.clone();
         tokio::task::spawn_blocking(move || host.update_h264(h264))
