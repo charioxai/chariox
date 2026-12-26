@@ -193,7 +193,7 @@ test("what the person has to do first is said, and talking again is not offered"
   }
 })
 
-test("an unlocked phone asks once whether it may be talked to while locked, and tells which agent is open", async t => {
+test("row 2369: unlocked phone reports active agent without showing a blocking talk-while-locked modal, and Settings -> Lock screen controls the switch", async t => {
   const shell = await mount(t, { compact: true, localKernelId: id("k1"), url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32" })
   const asked: Record<string, unknown>[] = []
   let lock: Record<string, unknown> = { ...locked, locked: false, chariox_locked: false }
@@ -225,13 +225,32 @@ test("an unlocked phone asks once whether it may be talked to while locked, and 
   for (let i = 0; i < 40 && asked.length === 0; i++) await says()
   assert.equal(asked[0]?.action, "talk_to")
   assert.ok((asked[0]?.agent as { agent_id?: string } | undefined)?.agent_id, "the agent of the open Room")
-  assert.equal(question(), null, "not while the person types")
+  assert.equal(question(), null, "no blocking question while typing")
 
   await act(async () => { field.blur(); await new Promise(resolve => setTimeout(resolve, 30)) })
-  for (let i = 0; i < 40 && !question(); i++) await says()
-  assert.match(question()?.textContent ?? "", /Someone who imitates your voice, or plays a recording of it, can use your Apps/)
-  await shell.click("[data-action='talk-while-locked-on']")
+  for (let i = 0; i < 5; i++) await says()
+  assert.equal(question(), null, "talk-while-locked question never covers the page on its own")
+  assert.ok(!(shell.doc.body.textContent ?? "").includes("Talk to your agent while the phone is locked?"), "modal text never appears")
+
+  // Switch stays available in Settings -> Lock screen and updates talk_while_locked.
+  await shell.click("[data-dock-item='settings']")
+  await shell.click("[data-settings-section='lock']")
+  const row = () => shell.doc.querySelector<HTMLButtonElement>("[data-lock-talk-while-locked]")
+  for (let i = 0; i < 40 && !row(); i++) await says()
+  assert.ok(row(), "Talk while locked switch stays in Settings -> Lock screen")
+  assert.equal(row()?.getAttribute("data-value"), "off")
+
+  await shell.click("[data-lock-talk-while-locked]")
+  await shell.click("[role='menuitemradio'][data-choice='on']")
   await says()
   assert.deepEqual(asked.at(-1), { op: "lock", action: "set_talk_while_locked", on: true })
-  assert.equal(question(), null, "it is answered")
+  assert.equal(row()?.getAttribute("data-value"), "on")
+  assert.equal(question(), null, "still no modal after changing switch")
+
+  await shell.click("[data-lock-talk-while-locked]")
+  await shell.click("[role='menuitemradio'][data-choice='off']")
+  await says()
+  assert.deepEqual(asked.at(-1), { op: "lock", action: "set_talk_while_locked", on: false })
+  assert.equal(row()?.getAttribute("data-value"), "off")
+  assert.equal(question(), null, "still no modal after turning switch off")
 })
