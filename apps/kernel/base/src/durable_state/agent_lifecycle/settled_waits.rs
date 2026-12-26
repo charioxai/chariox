@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Completion of a retained wait after its last outcome has been handled.
 use super::*;
 
@@ -262,6 +264,26 @@ pub fn unread_outcome(
     task: &AgentTaskExecution,
     wait: &AgentWait,
 ) -> Result<bool, DaemonError> {
+    outcome_exists(tx, task, wait, false)
+}
+
+/// Whether an outcome of the wait's task or sources is still pending delivery or in flight
+/// (`pending`, `submitting`, `uncertain`, `blocked`), as opposed to already delivered (`accepted`
+/// or `acknowledged`) and never going to start another turn on its own.
+pub fn in_flight_outcome(
+    tx: &Transaction<'_>,
+    task: &AgentTaskExecution,
+    wait: &AgentWait,
+) -> Result<bool, DaemonError> {
+    outcome_exists(tx, task, wait, true)
+}
+
+fn outcome_exists(
+    tx: &Transaction<'_>,
+    task: &AgentTaskExecution,
+    wait: &AgentWait,
+    in_flight_only: bool,
+) -> Result<bool, DaemonError> {
     let regs = registrations(tx, &task.task_id)?;
     // An obligation still identifies its outcome if its registration disappeared.
     let orphaned_sources = if wait
@@ -276,21 +298,208 @@ pub fn unread_outcome(
     } else {
         Vec::new()
     };
+    let state_predicate = if in_flight_only {
+        "(NOT json_valid(i.payload) OR json_extract(i.payload,'$.state') IN ('pending','submitting','uncertain','blocked'))"
+    } else {
+        "(NOT json_valid(i.payload) OR json_extract(i.payload,'$.state') NOT IN ('handled','expired','failed'))"
+    };
     tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM agent_inbox i
-         WHERE i.room_id=?1 AND i.agent_id=?2
-         AND (NOT json_valid(i.payload) OR json_extract(i.payload,'$.state') NOT IN ('handled','expired','failed'))
-         AND json_valid(i.payload)
-         AND json_extract(i.payload,'$.kind') IN ('source_completed','source_lost','child_finished','peer_event')
-         AND (json_extract(i.payload,'$.payload.task_id')=?3
-              OR EXISTS(SELECT 1 FROM json_each(json_extract(i.payload,'$.payload.task_ids')) WHERE value=?3)
-              OR EXISTS(SELECT 1 FROM json_each(?5) WHERE value=i.source_id
-                  OR value=json_extract(i.payload,'$.payload.child_task_id'))
-              OR EXISTS(SELECT 1 FROM agent_registrations r WHERE r.task_id=?3
-                  AND r.id IN (SELECT value FROM json_each(?4))
-                  AND (r.source_id=i.source_id OR r.source_id=json_extract(i.payload,'$.payload.child_task_id')))))",
-        params![task.room_id, task.agent_id, task.task_id, encode(&wait.registration_ids)?, encode(&orphaned_sources)?],
+        &format!(
+            "SELECT EXISTS(SELECT 1 FROM agent_inbox i
+             WHERE i.room_id=?1 AND i.agent_id=?2
+             AND {state_predicate}
+             AND json_valid(i.payload)
+             AND json_extract(i.payload,'$.kind') IN ('source_completed','source_lost','child_finished','peer_event')
+             AND (json_extract(i.payload,'$.payload.task_id')=?3
+                  OR EXISTS(SELECT 1 FROM json_each(json_extract(i.payload,'$.payload.task_ids')) WHERE value=?3)
+                  OR EXISTS(SELECT 1 FROM json_each(?5) WHERE value=i.source_id
+                      OR value=json_extract(i.payload,'$.payload.child_task_id'))
+                  OR EXISTS(SELECT 1 FROM agent_registrations r WHERE r.task_id=?3
+                      AND r.id IN (SELECT value FROM json_each(?4))
+                      AND (r.source_id=i.source_id OR r.source_id=json_extract(i.payload,'$.payload.child_task_id')))))"
+        ),
+        params![
+            task.room_id,
+            task.agent_id,
+            task.task_id,
+            encode(&wait.registration_ids)?,
+            encode(&orphaned_sources)?
+        ],
         |row| row.get(0),
     )
     .map_err(sql)
+}
+
+/// Retires any live registration on `task` whose wake-backed watch (`timer`, `process`, `job`,
+/// `terminal`, `adopted_process`) is already terminal or missing from `agent_wakes`.
+pub fn retire_gone_wake_registrations(
+    tx: &Transaction<'_>,
+    task: &AgentTaskExecution,
+    regs: &mut [Registration],
+) -> Result<(), DaemonError> {
+    for reg in regs.iter_mut() {
+        if !reg.live {
+            continue;
+        }
+        let is_wake_obligation = task.obligations.iter().any(|o| {
+            o.reports_after_turn()
+                && (reg.obligation_id.as_deref() == Some(o.id.as_str())
+                    || reg.id == format!("completion-{}", o.id))
+        });
+        if is_wake_obligation && !super::wakes::wake_is_live(tx, &reg.source_id)? {
+            reg.live = false;
+            tx.execute(
+                "UPDATE agent_registrations SET payload=?2 WHERE id=?1",
+                params![reg.id, encode(reg)?],
+            )
+            .map_err(sql)?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitWakeState {
+    Absent,
+    InFlight,
+    Settled,
+}
+
+/// State of the sweep's unique `deadline_reached` or `wait_recheck` event for `wait`:
+/// - `Absent`: not emitted yet;
+/// - `InFlight`: pending/submitting/uncertain/blocked, or `accepted` on a still-working turn;
+/// - `Settled`: acknowledged/handled/expired/failed, or `accepted` on an ended turn (so no
+///   second sweep event can ever be delivered for this wait).
+fn wait_wake_state(
+    tx: &Transaction<'_>,
+    task: &AgentTaskExecution,
+    wait: &AgentWait,
+    kind: &str,
+) -> Result<WaitWakeState, DaemonError> {
+    let occurrence_id = format!("wait-{}-{kind}", wait.started_at_ms);
+    let payload: Option<String> = tx
+        .query_row(
+            "SELECT payload FROM agent_inbox WHERE room_id=?1 AND agent_id=?2 AND source_id=?3 AND occurrence_id=?4",
+            params![task.room_id, task.agent_id, task.task_id, occurrence_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql)?;
+    let Some(payload) = payload else {
+        return Ok(WaitWakeState::Absent);
+    };
+    let event: InboxEvent = decode(&payload)?;
+    match event.state.as_str() {
+        "acknowledged" | "handled" | "expired" | "failed" => Ok(WaitWakeState::Settled),
+        "accepted" => {
+            let active_turn = event
+                .target_prompt_id
+                .as_deref()
+                .or(event.prompt_id.as_deref());
+            let Some(prompt) = active_turn else {
+                return Ok(WaitWakeState::Settled);
+            };
+            let running = live_tasks(tx, &task.room_id, &task.agent_id)?
+                .iter()
+                .any(|other| {
+                    other.state == ExecutionState::Working
+                        && (other.prompt_id == prompt
+                            || other.pending_prompt_id.as_deref() == Some(prompt))
+                });
+            Ok(if running {
+                WaitWakeState::InFlight
+            } else {
+                WaitWakeState::Settled
+            })
+        }
+        _ => Ok(WaitWakeState::InFlight),
+    }
+}
+
+/// Closes a non-goal waiting task when its wait can never wake it again:
+/// 1. All watched sources are gone, no outcome or sweep wake is in flight, and the wait's deadline has passed;
+/// 2. All watched sources are gone, no outcome or sweep wake is in flight, and `wait_recheck` already settled;
+/// 3. The wait's deadline has passed, no outcome or sweep wake is in flight, and `deadline_reached` already settled.
+///
+/// Never preempts a running turn that is still handling the wait's newest outcome (row 1854).
+pub fn finish_expired_or_watch_gone(
+    tx: &Transaction<'_>,
+    task: &mut AgentTaskExecution,
+    regs: &mut [Registration],
+    now: u64,
+) -> Result<bool, DaemonError> {
+    if task.state != ExecutionState::Waiting
+        || task.goal.is_some()
+        || task.pending_prompt_id.is_some()
+        || handler_goes_on(tx, task, None)?
+    {
+        return Ok(false);
+    }
+    let Some(wait) = task.wait.clone() else {
+        return Ok(false);
+    };
+    let clock_rollback = now < wait.last_checked_at_ms;
+    let deadline_passed = wait.deadline_ms.is_some_and(|deadline| deadline <= now)
+        && now >= wait.started_at_ms
+        && !clock_rollback;
+    let all_dead = wait
+        .registration_ids
+        .iter()
+        .all(|id| !regs.iter().any(|r| &r.id == id && r.live));
+    if in_flight_outcome(tx, task, &wait)? {
+        return Ok(false);
+    }
+    let recheck = wait_wake_state(tx, task, &wait, "wait_recheck")?;
+    let timeout = wait_wake_state(tx, task, &wait, "deadline_reached")?;
+    if recheck == WaitWakeState::InFlight || timeout == WaitWakeState::InFlight {
+        return Ok(false);
+    }
+    let reason = if all_dead && deadline_passed {
+        EXPIRED_WAIT_DEADLINE_AND_WATCH_GONE_REASON
+    } else if all_dead && recheck == WaitWakeState::Settled {
+        EXPIRED_WAIT_WATCH_GONE_REASON
+    } else if deadline_passed && timeout == WaitWakeState::Settled {
+        EXPIRED_WAIT_DEADLINE_REASON
+    } else {
+        return Ok(false);
+    };
+    let mut wait_sources = Vec::new();
+    let mut wait_obligations = Vec::new();
+    for reg in regs.iter_mut() {
+        if !wait.registration_ids.contains(&reg.id) {
+            continue;
+        }
+        if reg.live {
+            reg.live = false;
+            tx.execute(
+                "UPDATE agent_registrations SET payload=?2 WHERE id=?1",
+                params![reg.id, encode(reg)?],
+            )
+            .map_err(sql)?;
+        }
+        if let Some(oid) = &reg.obligation_id {
+            wait_obligations.push(oid.clone());
+        }
+        wait_sources.push(reg.source_id.clone());
+    }
+    for o in &mut task.obligations {
+        if !o.requires_resolution() {
+            continue;
+        }
+        let in_wait = wait_obligations.iter().any(|id| id == &o.id)
+            || wait
+                .registration_ids
+                .iter()
+                .any(|id| id == &format!("completion-{}", o.id))
+            || o.completion_source()
+                .is_some_and(|s| wait_sources.iter().any(|x| x == s));
+        let stale_source = o.status != "open"
+            || (o.reports_after_turn() && !super::wakes::wake_is_live(tx, &o.id)?);
+        if stale_source || (in_wait && !o.outlives_turn()) {
+            o.status = "cancelled".into();
+            o.dispatch_state = "cancelled".into();
+        }
+    }
+    close(tx, task, reason.into())?;
+    Ok(true)
 }

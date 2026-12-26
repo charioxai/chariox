@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: home-owned task/inbox transactions.
 //! No provider I/O occurs here. Intent commits precede every dispatch.
 pub const ROOM_ENDED_OR_AGENT_REMOVED_REASON: &str = "Room ended or agent removed";
@@ -135,6 +137,11 @@ pub const MESSAGE_LIMIT: usize = 32_768;
 /// sources never report still wakes and can tell it is stuck.
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 30 * 60 * 1_000;
 pub const RESOLVED_WAIT_REASON: &str = "All obligations handled and wait sources resolved";
+pub const EXPIRED_WAIT_DEADLINE_REASON: &str = "Wait ended: deadline passed";
+pub const EXPIRED_WAIT_WATCH_GONE_REASON: &str = "Wait ended: watched sources are no longer live";
+pub const EXPIRED_WAIT_DEADLINE_AND_WATCH_GONE_REASON: &str =
+    "Wait ended: deadline passed and watched sources are no longer live";
+pub const CANCELLED_WAIT_REASON: &str = "Wait cancelled";
 pub const INBOX_RENAME_MIGRATION_OWNER: &str = "agent_lifecycle";
 pub const INBOX_RENAME_MIGRATION_KEY: &str = "row816_inbox_rename_migration";
 const INBOX_INDEX_BACKFILL_KEY: &str = "row780_inbox_index_backfill";

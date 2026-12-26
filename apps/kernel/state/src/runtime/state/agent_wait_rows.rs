@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! An agent's wait is a row of its own transcript. The kernel writes the row when the wait
 //! starts and rewrites that same row when the agent wakes, with what woke it and how long it
 //! waited, so every client shows the wait from the transcript instead of deriving it.
@@ -199,10 +201,16 @@ impl KernelRuntimeOwnedState {
 
     /// A task that ended without a wake (the owner stopped it) closes the row of the wait it was in.
     pub fn record_wait_cancelled(&self, task: &AgentTaskExecution) {
+        self.record_wait_ended(task, "cancelled");
+    }
+
+    /// Closes the transcript wait row of `task` with `kind` (`cancelled`, `deadline_reached`,
+    /// `source_lost`) when its wait ends outside a wake delivery.
+    pub fn record_wait_ended(&self, task: &AgentTaskExecution, kind: &str) {
         self.close_wait_row(
             task,
             &format!("{WAIT_ROW_KEY_PREFIX}{}:", task.task_id),
-            "cancelled",
+            kind,
             &task.task_id,
         );
     }

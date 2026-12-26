@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The owner ends a wait from the agent's pane: the sources stop, nobody is woken, and the task
 //! is no longer registered for the wait.
 use super::*;
@@ -105,4 +107,196 @@ fn only_the_task_owner_cancels_a_wait_that_is_going_on() {
         again.is_err(),
         "a task that no longer waits has nothing to cancel"
     );
+}
+
+#[test]
+fn row_2274_cancel_wait_closes_wait_when_watch_ended_and_was_purged() {
+    let f = Fixture::new();
+    f.create("old-watch", "timer", Some(1_000), None);
+    f.wait_on(&["old-watch"]);
+    f.apply(Operation::FireWakes { now: 2_000 });
+    let receipt = f.inbox()[0].sequence;
+    f.apply(Operation::Ack {
+        room: "room".into(),
+        agent: "agent".into(),
+        sequence: receipt,
+        handled: false,
+        now: 2_500,
+        reader: None,
+    });
+    // Simulate finished-wake retention dropping the old watch from `agent_wakes`.
+    f.store
+        .agent_ledger_sql_for_test("DELETE FROM agent_wakes WHERE id='old-watch'");
+    assert!(f.store.agent_wake("old-watch").unwrap().is_none());
+    assert_eq!(f.task().state, ExecutionState::Waiting);
+
+    let wakes = cancel(&f, "owner").expect("cancel_wait must close a wait whose watch is gone");
+    assert!(wakes.is_empty());
+    let task = f.task();
+    assert_eq!(task.state, ExecutionState::Done, "{task:?}");
+    assert!(task.wait.is_none());
+    assert!(!task.reason.is_empty());
+    assert!(
+        task.obligations.iter().all(|o| !o.requires_resolution()),
+        "{:?}",
+        task.obligations
+    );
+}
+
+#[test]
+fn row_2274_cancel_wait_still_refuses_when_other_live_open_work_exists() {
+    let f = Fixture::new();
+    f.create("t1", "timer", Some(5_000_000), None);
+    f.apply(Operation::RegisterObligation {
+        owner: "owner".into(),
+        room: "room".into(),
+        agent: "agent".into(),
+        prompt: "p".into(),
+        run: Some("run".into()),
+        id: "live-delegate".into(),
+        kind: "delegate".into(),
+        resource: Some("child-agent".into()),
+        now: 15,
+    });
+    f.wait_on(&["t1"]);
+    let err = cancel(&f, "owner").unwrap_err();
+    assert!(
+        err.to_string().contains("the agent has other open work"),
+        "{err}"
+    );
+    assert_eq!(f.task().state, ExecutionState::Waiting);
+}
+
+#[test]
+fn row_2274_sweep_closes_expired_wait_whose_watch_is_gone_and_outcome_already_delivered() {
+    let f = Fixture::new();
+    f.create("old-watch", "timer", Some(1_000), None);
+    f.wait_on(&["old-watch"]);
+    let deadline = f.task().wait.unwrap().deadline_ms.unwrap();
+    f.apply(Operation::FireWakes { now: 2_000 });
+    let receipt = f.inbox()[0].sequence;
+    f.apply(Operation::Ack {
+        room: "room".into(),
+        agent: "agent".into(),
+        sequence: receipt,
+        handled: false,
+        now: 2_500,
+        reader: None,
+    });
+    f.store
+        .agent_ledger_sql_for_test("DELETE FROM agent_wakes WHERE id='old-watch'");
+
+    let Outcome::Swept(changed) = f.apply(Operation::Sweep {
+        now: deadline + 1,
+        vault_wait_recipients: Vec::new(),
+        busy_recipients: Vec::new(),
+        held_work: Vec::new(),
+    }) else {
+        panic!("expected Swept");
+    };
+    let task = f.task();
+    assert_eq!(task.state, ExecutionState::Done, "{task:?}");
+    assert!(task.wait.is_none());
+    assert!(!task.reason.is_empty());
+    assert!(changed.iter().any(|t| t.task_id == "p"));
+}
+
+#[test]
+fn row_2274_sweep_closes_wait_after_deadline_wake_settled_without_re_yield() {
+    let f = Fixture::new();
+    f.create("t1", "timer", Some(50_000_000), None);
+    f.wait_on(&["t1"]);
+    let deadline = f.task().wait.unwrap().deadline_ms.unwrap();
+
+    // First sweep at deadline emits `deadline_reached`.
+    f.apply(Operation::Sweep {
+        now: deadline + 1,
+        vault_wait_recipients: Vec::new(),
+        busy_recipients: Vec::new(),
+        held_work: Vec::new(),
+    });
+    let timeout_event = f
+        .inbox()
+        .into_iter()
+        .find(|e| e.kind == "deadline_reached")
+        .expect("first sweep at deadline must emit deadline_reached");
+    assert_eq!(f.task().state, ExecutionState::Waiting);
+
+    // Another turn acknowledges the timeout event without resuming or re-yielding `p`.
+    f.apply(Operation::Ack {
+        room: "room".into(),
+        agent: "agent".into(),
+        sequence: timeout_event.sequence,
+        handled: false,
+        now: deadline + 2,
+        reader: None,
+    });
+
+    // Next sweep must close the expired wait instead of leaving it open forever.
+    let Outcome::Swept(changed) = f.apply(Operation::Sweep {
+        now: deadline + 3,
+        vault_wait_recipients: Vec::new(),
+        busy_recipients: Vec::new(),
+        held_work: Vec::new(),
+    }) else {
+        panic!("expected Swept");
+    };
+    let task = f.task();
+    assert_eq!(task.state, ExecutionState::Done, "{task:?}");
+    assert!(task.wait.is_none());
+    assert!(!task.reason.is_empty());
+    assert!(changed.iter().any(|t| t.task_id == "p"));
+}
+
+#[test]
+fn row_2274_sweep_closes_wait_when_watch_disappeared_and_recheck_settled() {
+    let f = Fixture::new();
+    f.create("gone-watch", "timer", Some(50_000_000), None);
+    f.wait_on(&["gone-watch"]);
+    let deadline = f.task().wait.unwrap().deadline_ms.unwrap();
+    // Watch row vanishes from `agent_wakes` while the registration still claims `live: true`.
+    f.store
+        .agent_ledger_sql_for_test("DELETE FROM agent_wakes WHERE id='gone-watch'");
+
+    // Sweep before deadline retires the dead registration and emits `wait_recheck`.
+    f.apply(Operation::Sweep {
+        now: deadline / 2,
+        vault_wait_recipients: Vec::new(),
+        busy_recipients: Vec::new(),
+        held_work: Vec::new(),
+    });
+    assert_eq!(
+        live_registrations(&f),
+        0,
+        "gone watch registration must be retired"
+    );
+    let recheck = f
+        .inbox()
+        .into_iter()
+        .find(|e| e.kind == "wait_recheck")
+        .expect("sweep must emit wait_recheck for gone watch");
+
+    f.apply(Operation::Ack {
+        room: "room".into(),
+        agent: "agent".into(),
+        sequence: recheck.sequence,
+        handled: false,
+        now: deadline / 2 + 1,
+        reader: None,
+    });
+
+    // Next sweep closes the wait whose watch is gone and whose recheck already settled.
+    let Outcome::Swept(changed) = f.apply(Operation::Sweep {
+        now: deadline / 2 + 2,
+        vault_wait_recipients: Vec::new(),
+        busy_recipients: Vec::new(),
+        held_work: Vec::new(),
+    }) else {
+        panic!("expected Swept");
+    };
+    let task = f.task();
+    assert_eq!(task.state, ExecutionState::Done, "{task:?}");
+    assert!(task.wait.is_none());
+    assert!(!task.reason.is_empty());
+    assert!(changed.iter().any(|t| t.task_id == "p"));
 }
