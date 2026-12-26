@@ -7789,3 +7789,74 @@ test("Row 2339: overlapping reconcile during input on already-active tab does no
   assert.equal(host.tabState().active_tab_id, null, "cross-tab restore pendingActive still reports null until settled");
 }));
 
+test("Row 2339: with tabGroups enabled, late Chrome switch answers never leave the old tab active", () => using(async ({ host }) => {
+  const first = await host.request({ op: "open", url: "https://example.com/first" });
+  const second = await host.request({ op: "open", url: "https://example.com/second", background: true });
+  const firstTarget = host.tabs.get(first.tab_id).target_id;
+  const secondTarget = host.tabs.get(second.tab_id).target_id;
+  const retiredTargets = [];
+  const origRetire = host.retireNativeForeground.bind(host);
+  host.retireNativeForeground = async target => { retiredTargets.push(target); return origRetire(target); };
+
+  // 1. Transient null while switching, followed by a late answer naming the new tab: switches cleanly to second and retires first.
+  const lateSwitch = Promise.withResolvers();
+  let calls = 0;
+  host.tabGroups = {
+    active: async () => {
+      const idx = calls++;
+      if (idx === 0) return null;
+      if (idx === 1) return lateSwitch.promise;
+      return secondTarget;
+    },
+  };
+  host.activeTarget = firstTarget;
+
+  const duringNull = await host.reconcile();
+  assert.equal(duringNull.active_tab_id, first.tab_id);
+  const lateReconcile = host.reconcile();
+  while (calls < 2) await new Promise(setImmediate);
+  lateSwitch.resolve(secondTarget);
+  const afterSwitch = await lateReconcile;
+  assert.equal(host.activeTarget, secondTarget);
+  assert.equal(afterSwitch.active_tab_id, second.tab_id, "late native switch answer must move active_tab_id to the new tab");
+  assert.deepEqual(retiredTargets, [secondTarget], "switching to the new tab must retire the old foreground");
+
+  // 2. An older reconcile that resolves late with null (after a newer reconcile already saw secondTarget) never reverts to first.
+  const staleGate = Promise.withResolvers();
+  const freshGate = Promise.withResolvers();
+  let overlapCalls = 0;
+  host.activeTarget = firstTarget;
+  host.tabGroups = {
+    active: async () => {
+      const idx = overlapCalls++;
+      if (idx === 0) return staleGate.promise;
+      return freshGate.promise;
+    },
+  };
+  const older = host.reconcile();
+  while (overlapCalls < 1) await new Promise(setImmediate);
+  const newer = host.reconcile();
+  while (overlapCalls < 2) await new Promise(setImmediate);
+  freshGate.resolve(secondTarget);
+  const newerState = await newer;
+  assert.equal(newerState.active_tab_id, second.tab_id);
+  staleGate.resolve(null);
+  const olderState = await older;
+  assert.equal(host.activeTarget, secondTarget, "late older reconcile returning null must not revert activeTarget to the old tab");
+  assert.equal(olderState.active_tab_id, second.tab_id);
+
+  // 3. Late switch to an unmanaged Chrome tab drops active_tab_id to null (never keeps the old managed tab active).
+  const unmanagedGate = Promise.withResolvers();
+  let unmanagedCalls = 0;
+  host.tabGroups = {
+    active: async () => (unmanagedCalls++ === 0 ? null : unmanagedGate.promise),
+  };
+  await host.reconcile();
+  const lateUnmanaged = host.reconcile();
+  while (unmanagedCalls < 2) await new Promise(setImmediate);
+  unmanagedGate.resolve("unmanaged-settings-target");
+  const unmanagedState = await lateUnmanaged;
+  assert.equal(host.activeTarget, "unmanaged-settings-target");
+  assert.equal(unmanagedState.active_tab_id, null, "late unmanaged switch must clear active_tab_id instead of keeping the old tab");
+}));
+
