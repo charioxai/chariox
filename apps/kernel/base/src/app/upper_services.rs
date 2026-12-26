@@ -25,6 +25,12 @@ use crate::transport::relay_ports::{RelayPeerClientPort, RelayPeerPort};
 pub trait AppControlPort: Send + Sync {
     fn enroll_owner(&self, old: &str, new: &str) -> Result<(), DaemonError>;
 
+    /// Holds off background folder-grant revocation while durable owner
+    /// enrollment is moving installations and grants to the new owner.
+    fn pause_folder_grant_revocation(&self) -> Box<dyn Send + Sync> {
+        Box::new(())
+    }
+
     fn app_extension_tools_for_agent(
         &self,
         agent: &AgentInstance,

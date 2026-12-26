@@ -761,6 +761,10 @@ impl chariox_kernel_base::app::upper_services::AppControlPort for AppControlServ
         }
     }
 
+    fn pause_folder_grant_revocation(&self) -> Box<dyn Send + Sync> {
+        Box::new(self.folder_grants.pause_revocation_for_enrollment())
+    }
+
     fn app_extension_tools_for_agent(
         &self,
         agent: &crate::agent::AgentInstance,

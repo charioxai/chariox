@@ -110,12 +110,19 @@ impl KernelRuntimeState {
         let package_digest = match identity {
             Ok((digest, _)) => digest,
             Err(ActiveReleaseError::NotActive) => {
+                // Defer reconciliation while owner enrollment is moving installations and grants.
+                if folder_grants.is_enrollment_in_progress() {
+                    return Err(AppRequestErrorCode::StorageUnavailable);
+                }
                 // `active_app_release_identity` folds SQLite read errors into `NotActive`;
                 // confirm inactivity explicitly via `get_app_installation` before revoking.
                 if self
                     .is_installation_confirmed_inactive(owner, installation)
                     .await?
                 {
+                    if folder_grants.is_enrollment_in_progress() {
+                        return Err(AppRequestErrorCode::StorageUnavailable);
+                    }
                     folder_grants.clear_cached_user_folder_capability(owner, installation);
                     self.revoke_installation_folder_grants_and_prompts(owner, installation)
                         .await?;

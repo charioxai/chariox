@@ -8,7 +8,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -72,12 +71,23 @@ impl Drop for Inner {
 
 type UserFolderCapabilityCache = HashMap<(String, String), (String, bool)>;
 
+/// RAII guard that pauses background folder-grant revocation while owner enrollment
+/// moves App installations and folder grants to the new owner.
+pub struct FolderRevocationEnrollmentGuard(Arc<AtomicUsize>);
+
+impl Drop for FolderRevocationEnrollmentGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 pub struct AppFolderGrantsControl {
     inner: Arc<Mutex<Inner>>,
     /// Bounded cache of verified `externalFiles.contains(UserFolder)` keyed by
     /// `(owner_id, installation_id) -> (package_digest, has_user_folder)`.
     capability_cache: Arc<Mutex<UserFolderCapabilityCache>>,
+    enrolling_owners: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
     capability_verify_count: Arc<AtomicUsize>,
 }
@@ -95,9 +105,19 @@ impl AppFolderGrantsControl {
                 fail_revoke: false,
             })),
             capability_cache: Arc::new(Mutex::new(HashMap::new())),
+            enrolling_owners: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             capability_verify_count: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    pub fn pause_revocation_for_enrollment(&self) -> FolderRevocationEnrollmentGuard {
+        self.enrolling_owners.fetch_add(1, Ordering::SeqCst);
+        FolderRevocationEnrollmentGuard(Arc::clone(&self.enrolling_owners))
+    }
+
+    pub fn is_enrollment_in_progress(&self) -> bool {
+        self.enrolling_owners.load(Ordering::SeqCst) > 0
     }
 
     pub fn cached_user_folder_capability(
@@ -935,6 +955,9 @@ impl AppFolderGrantsControl {
                 .inner
                 .lock()
                 .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+            if self.is_enrollment_in_progress() {
+                return Err(AppRequestErrorCode::StorageUnavailable);
+            }
             #[cfg(any(test, feature = "test-support"))]
             if inner.fail_revoke {
                 return Err(AppRequestErrorCode::StorageUnavailable);
@@ -952,6 +975,9 @@ impl AppFolderGrantsControl {
             .inner
             .lock()
             .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        if self.is_enrollment_in_progress() {
+            return Err(AppRequestErrorCode::StorageUnavailable);
+        }
         #[cfg(any(test, feature = "test-support"))]
         if inner.fail_revoke {
             return Err(AppRequestErrorCode::StorageUnavailable);
