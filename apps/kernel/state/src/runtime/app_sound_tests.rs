@@ -628,3 +628,133 @@ fn a_locked_screen_says_that_a_sound_failed_and_offers_play() {
     playing(&sounds, run);
     assert_eq!(shown(Duration::ZERO), Some((true, usual)));
 }
+
+fn song_from(folder: &str, name: &str) -> SoundItem {
+    SoundItem {
+        source: SoundSource::Song {
+            grant_id: folder.into(),
+            path: format!("{name}.mp3"),
+        },
+        ..song(name)
+    }
+}
+
+#[test]
+fn row_2098_revoking_another_folder_keeps_playing_other_folder_and_prunes_revoked_items() {
+    let sounds = AppSounds::default();
+    let run = sounds
+        .play(
+            ME,
+            APP,
+            here(),
+            SoundList {
+                items: vec![
+                    song_from("folder-a", "a1"),
+                    song_from("folder-b", "b1"),
+                    song_from("folder-a", "a2"),
+                    song_from("folder-b", "b2"),
+                ],
+                index: 1,
+                position_ms: 0,
+                volume: None,
+            },
+        )
+        .unwrap();
+    playing(&sounds, run);
+    let rev = sounds.revision();
+
+    // Taking folder-a back must NOT stop b1 (from folder-b); it removes a1 and a2 and shifts index 1 -> 0.
+    assert_eq!(sounds.drop_folder(ME, APP, "folder-a"), None);
+    assert!(sounds.revision() > rev);
+    let status = sounds.status(ME, APP);
+    assert_eq!(status["state"], "playing");
+    assert_eq!(status["item"]["id"], "b1");
+    assert_eq!(status["index"], 0);
+    assert_eq!(status["count"], 2);
+
+    // Revoking an unrelated folder changes nothing.
+    let rev2 = sounds.revision();
+    assert_eq!(sounds.drop_folder(ME, APP, "folder-c"), None);
+    assert_eq!(sounds.revision(), rev2);
+
+    // Ending b1 advances directly to b2 (skipping removed a2), then ends cleanly.
+    let next = next_song(&sounds, run, host(SoundState::Ended, 0));
+    playing(&sounds, next);
+    assert_eq!(at(&sounds), ("playing".into(), "b2".into()));
+    assert_eq!(
+        sounds.told(ME, next, host(SoundState::Ended, 0)),
+        Next::Finished
+    );
+    assert_eq!(at(&sounds), ("ended".into(), "b2".into()));
+}
+
+#[test]
+fn row_2098_revoking_folder_keeps_station_in_mixed_list_playing() {
+    let sounds = AppSounds::default();
+    let run = sounds
+        .play(
+            ME,
+            APP,
+            here(),
+            SoundList {
+                items: vec![song_from("folder-a", "a1"), station("radio")],
+                index: 1,
+                position_ms: 0,
+                volume: None,
+            },
+        )
+        .unwrap();
+    playing(&sounds, run);
+
+    assert_eq!(sounds.drop_folder(ME, APP, "folder-a"), None);
+    let status = sounds.status(ME, APP);
+    assert_eq!(status["state"], "playing");
+    assert_eq!(status["item"]["id"], "radio");
+    assert_eq!(status["item"]["kind"], "station");
+    assert_eq!(status["index"], 0);
+    assert_eq!(status["count"], 1);
+}
+
+#[test]
+fn row_2098_revoking_current_song_folder_stops_playback_whether_playing_or_paused() {
+    let sounds = AppSounds::default();
+    let run = sounds
+        .play(
+            ME,
+            APP,
+            here(),
+            list(vec![
+                song_from("folder-a", "a1"),
+                song_from("folder-b", "b1"),
+            ]),
+        )
+        .unwrap();
+    playing(&sounds, run);
+
+    // Another app's folder revocation does not touch this session.
+    assert_eq!(sounds.drop_folder(ME, "other", "folder-a"), None);
+    assert_eq!(at(&sounds), ("playing".into(), "a1".into()));
+
+    // Revoking folder-a while playing a1 stops the session immediately.
+    let stopped = sounds.drop_folder(ME, APP, "folder-a").unwrap();
+    assert!(stopped > run);
+    assert_eq!(sounds.status(ME, APP)["state"], "stopped");
+
+    // Also stops when the current song from folder-a is paused.
+    let run2 = sounds
+        .play(
+            ME,
+            APP,
+            here(),
+            list(vec![
+                song_from("folder-a", "a1"),
+                song_from("folder-b", "b1"),
+            ]),
+        )
+        .unwrap();
+    playing(&sounds, run2);
+    let paused = sounds.pause(ME, APP).unwrap().unwrap();
+    let stopped2 = sounds.drop_folder(ME, APP, "folder-a").unwrap();
+    assert!(stopped2 > paused);
+    assert_eq!(sounds.status(ME, APP)["state"], "stopped");
+}

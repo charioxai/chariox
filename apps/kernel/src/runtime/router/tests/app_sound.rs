@@ -266,6 +266,93 @@ fn taking_the_folder_back_ends_its_songs_and_no_others() {
 }
 
 #[test]
+fn row_2098_revoking_one_folder_in_mixed_list_keeps_other_folder_playing_and_advances_cleanly() {
+    let player = Player::new();
+    let other_dir = player.path().join("other_mixed");
+    std::fs::create_dir(&other_dir).unwrap();
+    for name in ["other_one.wav", "other_two.wav"] {
+        std::fs::write(other_dir.join(name), "tone").unwrap();
+    }
+    let state = player.harness.runtime_state();
+    let other_grant = state
+        .app_control()
+        .folder_grants()
+        .grant_folder(
+            &player.owner,
+            APP,
+            None,
+            &other_dir.to_string_lossy(),
+            crate::local::AppFolderAccessMode::ReadOnly,
+            2,
+        )
+        .unwrap()
+        .grant_id;
+    let other_song = |name: &str| json!({ "id": name, "title": name, "source": { "kind": "song", "grantId": other_grant, "path": format!("{name}.wav") } });
+    let revoke = |grant: &str| {
+        let (state, owner) = (player.harness.runtime_state(), player.owner.clone());
+        let request = crate::local::RevokeAppFolderGrantRequest {
+            installation_id: APP.into(),
+            grant_id: grant.into(),
+        };
+        player.harness.block_on_test_task(async move {
+            state
+                .revoke_app_folder_grant(owner, APP.into(), request)
+                .await
+                .map(|_| ())
+        })
+    };
+
+    // Mixed list across two folders; currently playing a song from `other_grant`.
+    let status = player
+        .ask(json!({
+            "action": "play",
+            "list": {
+                "items": [
+                    player.song("one"),
+                    other_song("other_one"),
+                    player.song("three"),
+                    other_song("other_two"),
+                ],
+                "index": 1
+            }
+        }))
+        .unwrap();
+    assert_eq!(status["state"], "playing");
+    assert_eq!(status["item"]["id"], "other_one");
+    assert_eq!(status["index"], 1);
+    assert_eq!(status["count"], 4);
+
+    // Revoking `player.grant` must NOT stop `other_one`; it prunes the revoked folder's entries.
+    revoke(&player.grant).unwrap();
+    let status = player.ask(json!({ "action": "status" })).unwrap();
+    assert_eq!(status["state"], "playing");
+    assert_eq!(status["item"]["id"], "other_one");
+    assert_eq!(status["index"], 0);
+    assert_eq!(status["count"], 2);
+    assert!(!player.after_play().contains(&"stop".to_owned()));
+
+    // Advancing skips the removed `three.wav` and plays `other_two.wav`, then ends cleanly.
+    player.song_ends();
+    let status = player.until("other_two", |status| {
+        status["item"]["id"] == "other_two" && status["state"] == "playing"
+    });
+    assert_eq!(status["index"], 1);
+    assert_eq!(player.plays(), ["other_one", "other_two"]);
+    player.song_ends();
+    player.until("clean end", |status| status["state"] == "ended");
+
+    // Revoking `other_grant` while playing from it stops immediately.
+    let status = player
+        .ask(json!({ "action": "play", "list": { "items": [other_song("other_one")] } }))
+        .unwrap();
+    assert_eq!(status["state"], "playing");
+    revoke(&other_grant).unwrap();
+    let status = player.ask(json!({ "action": "status" })).unwrap();
+    assert_eq!(status["state"], "stopped");
+    assert!(player.after_play().contains(&"stop".to_owned()));
+}
+
+#[test]
 fn what_the_person_paused_before_a_call_stays_paused_after_it() {
     let player = Player::new();
     player.calls(ModemSignal::Modems);
