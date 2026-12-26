@@ -222,20 +222,15 @@ pub use opencode::window::{ask_opencode_server, REQUEST_LIMIT as OPENCODE_WINDOW
 pub use opencode::OPENCODE_CATALOG_START;
 pub use opencode::{
     add_opencode_key, apply_opencode_discovery_environment, ensure_opencode_account_endpoint,
-    get_cached_opencode_skills, hand_over_opencode_sign_ins, hold_opencode_settings_folders,
-    installed_opencode_version, invalidate_opencode_account_endpoint,
-    isolate_opencode_discovery_configuration, load_or_fetch_opencode_catalog,
-    opencode_cache_profile_generation, opencode_install_pending, opencode_install_running,
-    opencode_names_no_sign_in, opencode_sign_in_ids, opencode_sign_ins, opencode_sign_ins_of_home,
-    opencode_tools_name_their_missing_package, refresh_opencode_sign_ins,
+    get_cached_opencode_skills, hand_over_opencode_sign_ins, installed_opencode_version,
+    invalidate_opencode_account_endpoint, isolate_opencode_discovery_configuration,
+    load_or_fetch_opencode_catalog, opencode_cache_profile_generation, opencode_names_no_sign_in,
+    opencode_sign_in_ids, opencode_sign_ins, opencode_sign_ins_of_home, refresh_opencode_sign_ins,
     refresh_used_opencode_sign_ins, shutdown_opencode_account_endpoints,
     store_cached_opencode_skills, CachedOpenCodeSkills, OpenCodeDiscoveryConfigDirectory,
-    OpenCodeSignInIds, SettingsFolderNotes, OPENCODE_SIGN_INS_FILE,
+    OpenCodeSignInIds, OPENCODE_SIGN_INS_FILE,
 };
-pub use opencode::{
-    opencode_catalog_endpoint, plan_opencode_launch, resolve_opencode_executable,
-    take_back_left_opencode_notes,
-};
+pub use opencode::{opencode_catalog_endpoint, plan_opencode_launch, resolve_opencode_executable};
 #[cfg(any(test, feature = "test-support"))]
 pub use opencode_client::fake_server::{FakeOpenCodeServer, PromptReply};
 pub use opencode_client::opencode_listing_is_stale;

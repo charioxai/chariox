@@ -8,11 +8,6 @@ use crate::error::DaemonError;
 
 use super::OpenCodeClient;
 
-/// 200 s were measured on a fast machine.
-const INSTALL_LIMIT: Duration = Duration::from_secs(15 * 60);
-const INSTALL_STARTS_WITHIN: Duration = Duration::from_secs(20);
-const TOOLS_LOAD_WITHIN: Duration = Duration::from_secs(30);
-
 #[derive(Debug, Deserialize)]
 struct OpenCodeInfo {
     version: String,
@@ -58,45 +53,6 @@ impl OpenCodeClient {
         }
     }
 
-    /// Lets OpenCode end the install it runs inside the server, which answers nothing meanwhile.
-    /// Returns once the package is there, or once OpenCode has stopped installing without it.
-    pub fn wait_for_install(
-        &self,
-        pending: impl Fn() -> bool,
-        running: impl Fn() -> bool,
-    ) -> Result<(), DaemonError> {
-        // Reading its settings makes OpenCode begin. The answer may only come after the install.
-        self.ask_without_answer("/api/config", Duration::from_secs(5));
-        let began = Instant::now();
-        let mut last_running = began;
-        while pending() {
-            if running() {
-                last_running = Instant::now();
-            } else if last_running.elapsed() > INSTALL_STARTS_WITHIN {
-                return Ok(());
-            }
-            if began.elapsed() > INSTALL_LIMIT {
-                return Err(self.protocol_error(
-                    "opencode_install",
-                    "OpenCode did not finish installing what your own tools and plugins need"
-                        .into(),
-                ));
-            }
-            self.check_listening()?;
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        Ok(())
-    }
-
-    /// OpenCode answers this question by loading the person's own tools, as it does for a message.
-    /// It works without a plugin that does not load, but not without a tool.
-    pub fn tools_fail_to_load(&self) -> bool {
-        matches!(
-            self.send_request_once("GET", "/experimental/tool/ids", None, TOOLS_LOAD_WITHIN, ""),
-            Ok((500, _))
-        )
-    }
-
     /// MP-08 / MP-10 / MP-11: `/api/info` identifies the running official server.
     pub fn native_skill_server_version(&self) -> Result<String, DaemonError> {
         let version = self.info()?.version;
@@ -122,7 +78,6 @@ impl OpenCodeClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
@@ -152,28 +107,5 @@ mod tests {
             "cancelled OpenCode health wait must not block for 30 s (elapsed: {:?})",
             started.elapsed()
         );
-    }
-
-    #[test]
-    fn the_start_waits_for_a_silent_install_and_ends_with_a_server_that_is_gone() {
-        // It accepts connections and answers nothing, as while OpenCode installs.
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let address = listener.local_addr().unwrap();
-        let client = OpenCodeClient::new("provider-run-test", format!("http://{address}")).unwrap();
-
-        let looked = Cell::new(0);
-        client
-            .wait_for_install(
-                || {
-                    looked.set(looked.get() + 1);
-                    looked.get() < 4
-                },
-                || true,
-            )
-            .unwrap();
-        assert_eq!(looked.get(), 4);
-
-        drop(listener);
-        client.wait_for_install(|| true, || true).unwrap_err();
     }
 }
