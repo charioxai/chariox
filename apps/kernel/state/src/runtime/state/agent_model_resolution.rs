@@ -492,14 +492,7 @@ impl KernelRuntimeState {
         service_tier_source: Source,
     ) -> Result<Option<super::agent_model_choice::AgentModelChoice>, DaemonError> {
         let (catalog, from_stale_cache) = match self
-            .read_account_catalog(
-                owner_user_id,
-                provider,
-                family,
-                profile_id,
-                CatalogWait::Discover,
-                true,
-            )
+            .read_account_catalog(owner_user_id, provider, family, profile_id, true)
             .await
         {
             Ok(result) => result,
@@ -545,14 +538,7 @@ impl KernelRuntimeState {
                 refusal @ (ModelRefusal::NotOffered { .. }
                 | ModelRefusal::ServiceTierUnsupported { .. }),
             ) if from_stale_cache => match self
-                .read_account_catalog(
-                    owner_user_id,
-                    provider,
-                    family,
-                    profile_id,
-                    CatalogWait::Discover,
-                    false,
-                )
+                .read_account_catalog(owner_user_id, provider, family, profile_id, false)
                 .await
             {
                 Ok((fresh_catalog, _)) => choose_from(&fresh_catalog)
@@ -741,14 +727,7 @@ impl KernelRuntimeState {
                 // against the account's catalog at CreateSession instead of being silently accepted
                 // when the catalog is cold or requires a fresh read (e.g. OpenCode).
                 match self
-                    .read_account_catalog(
-                        owner_user_id,
-                        provider,
-                        family,
-                        &profile,
-                        CatalogWait::Discover,
-                        allow_stale,
-                    )
+                    .read_account_catalog(owner_user_id, provider, family, &profile, allow_stale)
                     .await
                 {
                     Ok((catalog, from_stale_cache)) => (catalog, from_stale_cache, None),
@@ -811,14 +790,7 @@ impl KernelRuntimeState {
                 refusal @ (ModelRefusal::NotOffered { .. }
                 | ModelRefusal::ServiceTierUnsupported { .. }),
             ) if from_stale_cache => match self
-                .read_account_catalog(
-                    owner_user_id,
-                    provider,
-                    family,
-                    &profile,
-                    CatalogWait::Discover,
-                    false,
-                )
+                .read_account_catalog(owner_user_id, provider, family, &profile, false)
                 .await
             {
                 Ok((fresh_catalog, _)) => choose_from(&fresh_catalog)
