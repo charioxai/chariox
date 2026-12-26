@@ -2538,6 +2538,233 @@ async fn row_1628_forwarded_assistant_origin_is_recorded_on_target_kernel() {
     assert_eq!(stored["approved_by"].as_str(), Some(approved_by));
 }
 
+#[cfg(feature = "test-group-surface")]
+#[tokio::test]
+async fn row_2421_assistant_over_gateway_can_update_and_reset_prompt_settings() {
+    crate::test_support::isolated_env_test!();
+    let root = TestRoot::new();
+    std::env::set_var("CHARIOX_HOME", &root.0);
+    std::env::remove_var("CHARIOX_PROMPT_SETTINGS_ADMIN_USER_IDS");
+    let mut config = root.config();
+    config.relay_url = None;
+    config.relay_token = None;
+    let app = crate::test_support::bootstrap_authenticated_app(config).unwrap();
+    let owner = crate::runtime::self_host_terminal_grants::owner_user_id(app.config());
+    let router =
+        CommandRouter::with_interactive_capacity(Arc::new(tokio::sync::Mutex::new(app)), 8);
+
+    let assistant_origin = crate::local::OnBehalfOf {
+        origin_kernel: "kernel-origin".into(),
+        origin_name: Some("Studio/main".into()),
+        grant_id: "reach:run-assistant-1".into(),
+        harness: "claude".into(),
+        assistant: true,
+        person_asked: false,
+    };
+    let seq = AtomicU64::new(1);
+    let cache = CommandResultCache::default();
+
+    let listed = dispatch_on_behalf_of(
+        &router,
+        &seq,
+        KernelCaller::for_relay_request(Some(caller(&owner)))
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+        LocalDaemonRequest::ListPromptSettings(crate::local::ListPromptSettingsRequest),
+        None,
+        &cache,
+        &assistant_origin,
+        "paired-gateway-key",
+    )
+    .await;
+    let listed_value = match listed {
+        RelayDispatchOutcome::Response(value) => value,
+        RelayDispatchOutcome::RelayError(error) => {
+            panic!("forwarded Assistant ListPromptSettings must succeed: {error:?}")
+        }
+    };
+    let settings = listed_value["PromptSettingsListed"]["settings"]
+        .as_array()
+        .expect("prompt settings array");
+    let target = settings
+        .iter()
+        .find(|s| s["editable"] == true && s["protected"] == false)
+        .expect("at least one editable prompt setting");
+    let setting_id = target["id"].as_str().unwrap().to_string();
+    let initial_rev = target["revision"].as_u64().unwrap();
+    let initial_sha = target["current_sha256"].as_str().unwrap().to_string();
+    let default_markdown = target["default"].as_str().unwrap().to_string();
+    let updated_markdown = format!("{default_markdown}\n\nRow 2421 gateway assistant note.");
+
+    // 1. UpdatePromptSetting succeeds over the gateway for the owner's assistant.
+    let updated = dispatch_on_behalf_of(
+        &router,
+        &seq,
+        KernelCaller::for_relay_request(Some(caller(&owner)))
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+        LocalDaemonRequest::UpdatePromptSetting(crate::local::UpdatePromptSettingRequest {
+            id: setting_id.clone(),
+            markdown: updated_markdown.clone(),
+            expected_revision: initial_rev,
+            expected_sha256: initial_sha,
+        }),
+        Some("gw-r2421-update-1".into()),
+        &cache,
+        &assistant_origin,
+        "paired-gateway-key",
+    )
+    .await;
+    let updated_value = match updated {
+        RelayDispatchOutcome::Response(value) => value,
+        RelayDispatchOutcome::RelayError(error) => {
+            panic!("forwarded Assistant UpdatePromptSetting must succeed: {error:?}")
+        }
+    };
+    assert_eq!(
+        updated_value["PromptSetting"]["setting"]["current"].as_str(),
+        Some(updated_markdown.as_str())
+    );
+    let updated_rev = updated_value["PromptSetting"]["setting"]["revision"]
+        .as_u64()
+        .unwrap();
+    let updated_sha = updated_value["PromptSetting"]["setting"]["current_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 2. ResetPromptSetting succeeds over the gateway for the owner's assistant.
+    let reset = dispatch_on_behalf_of(
+        &router,
+        &seq,
+        KernelCaller::for_relay_request(Some(caller(&owner)))
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+        LocalDaemonRequest::ResetPromptSetting(crate::local::ResetPromptSettingRequest {
+            id: setting_id.clone(),
+            expected_revision: updated_rev,
+            expected_sha256: updated_sha,
+        }),
+        Some("gw-r2421-reset-1".into()),
+        &cache,
+        &assistant_origin,
+        "paired-gateway-key",
+    )
+    .await;
+    let reset_value = match reset {
+        RelayDispatchOutcome::Response(value) => value,
+        RelayDispatchOutcome::RelayError(error) => {
+            panic!("forwarded Assistant ResetPromptSetting must succeed: {error:?}")
+        }
+    };
+    assert_eq!(
+        reset_value["PromptSetting"]["setting"]["current"].as_str(),
+        Some(default_markdown.as_str())
+    );
+    let reset_rev = reset_value["PromptSetting"]["setting"]["revision"]
+        .as_u64()
+        .unwrap();
+    let reset_sha = reset_value["PromptSetting"]["setting"]["current_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 3. ResetAllPromptSettings succeeds over the gateway for the owner's assistant.
+    let updated_again = dispatch_on_behalf_of(
+        &router,
+        &seq,
+        KernelCaller::for_relay_request(Some(caller(&owner)))
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+        LocalDaemonRequest::UpdatePromptSetting(crate::local::UpdatePromptSettingRequest {
+            id: setting_id.clone(),
+            markdown: updated_markdown,
+            expected_revision: reset_rev,
+            expected_sha256: reset_sha,
+        }),
+        Some("gw-r2421-update-2".into()),
+        &cache,
+        &assistant_origin,
+        "paired-gateway-key",
+    )
+    .await;
+    let updated_again_value = match updated_again {
+        RelayDispatchOutcome::Response(value) => value,
+        RelayDispatchOutcome::RelayError(error) => {
+            panic!("second forwarded Assistant UpdatePromptSetting must succeed: {error:?}")
+        }
+    };
+    let _ = updated_again_value;
+    let expected_map = crate::prompt_assembly::PromptTemplateRegistry::from_env()
+        .list_settings()
+        .expect("complete prompt catalog for ResetAllPromptSettings")
+        .into_iter()
+        .map(|setting| {
+            (
+                setting.id,
+                crate::local::PromptSettingVersion {
+                    revision: setting.revision,
+                    sha256: setting.current_sha256,
+                },
+            )
+        })
+        .collect();
+    let reset_all = dispatch_on_behalf_of(
+        &router,
+        &seq,
+        KernelCaller::for_relay_request(Some(caller(&owner)))
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+        LocalDaemonRequest::ResetAllPromptSettings(crate::local::ResetAllPromptSettingsRequest {
+            expected: expected_map,
+        }),
+        Some("gw-r2421-reset-all".into()),
+        &cache,
+        &assistant_origin,
+        "paired-gateway-key",
+    )
+    .await;
+    let reset_all_value = match reset_all {
+        RelayDispatchOutcome::Response(value) => value,
+        RelayDispatchOutcome::RelayError(error) => {
+            panic!("forwarded Assistant ResetAllPromptSettings must succeed: {error:?}")
+        }
+    };
+    let after_reset_all = reset_all_value["PromptSettingsReset"]["settings"]
+        .as_array()
+        .expect("reset settings array")
+        .iter()
+        .find(|s| s["id"] == setting_id)
+        .expect("target setting present after ResetAllPromptSettings");
+    assert_eq!(
+        after_reset_all["current"].as_str(),
+        Some(default_markdown.as_str())
+    );
+
+    // 4. Non-owner remote caller stays refused.
+    let non_owner_refused = dispatch_on_behalf_of(
+        &router,
+        &seq,
+        KernelCaller::for_relay_request(Some(caller("foreign-collaborator")))
+            .with_connection_class(crate::local::KernelConnectionClass::Terminal),
+        LocalDaemonRequest::UpdatePromptSetting(crate::local::UpdatePromptSettingRequest {
+            id: setting_id,
+            markdown: "unauthorized".into(),
+            expected_revision: after_reset_all["revision"].as_u64().unwrap(),
+            expected_sha256: after_reset_all["current_sha256"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        }),
+        Some("gw-r2421-foreign".into()),
+        &cache,
+        &assistant_origin,
+        "paired-gateway-key",
+    )
+    .await;
+    match non_owner_refused {
+        RelayDispatchOutcome::RelayError(_) => {}
+        RelayDispatchOutcome::Response(value) => {
+            panic!("non-owner caller must stay refused UpdatePromptSetting: {value}");
+        }
+    }
+}
+
 /// The notice that a new browser was signed in with the person's phone (row 1926).
 fn sign_in_notice(owner_user_id: &str) -> crate::durable_state::StoredNotice {
     let created_at_ms = crate::session::unix_epoch_ms();

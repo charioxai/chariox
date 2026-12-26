@@ -136,6 +136,22 @@ pub fn cloud_relay_caller_owner(config: &DaemonConfig, caller: &KernelCaller) ->
     false
 }
 
+/// Whether an authenticated relay client acts for this kernel's owner rather than as a Room
+/// collaborator: Cloud owner `(user_id, realm_id)` when Cloud relay is active, or the paired
+/// owner user id on self-hosted kernels.
+pub fn relay_caller_acts_for_owner(config: &DaemonConfig, caller: &KernelCaller) -> bool {
+    if caller.caller_kind != KernelCallerKind::RemoteClient {
+        return false;
+    }
+    if crate::runtime::cloud_relay_control::active_cloud_profile(config).is_some() {
+        cloud_relay_caller_owner(config, caller)
+    } else {
+        // Without Cloud, every admitted relay client is a terminal the owner paired.
+        caller.user_id.as_deref()
+            == Some(crate::runtime::self_host_terminal_grants::owner_user_id(config).as_str())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
