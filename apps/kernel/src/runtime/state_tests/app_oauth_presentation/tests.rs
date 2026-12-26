@@ -814,3 +814,452 @@ done
             "close request must carry browser generation 7 so kernel-browser-host closes the OAuth tab; saw: {close_reqs:?}"
         );
 }
+
+/// Row 2493: when Mail sign-in opens Google's OAuth page while the phone is locked (no UI surface
+/// registered yet), unlocking the phone and registering its UI surface brings that exact sign-in
+/// tab forward ONCE, never again on a later lock/unlock, and closing the tab returns to Mail.
+#[tokio::test]
+async fn row_2493_oauth_opened_while_phone_locked_shows_browser_tab_once_after_unlock() {
+    let worktree = crate::test_support::TestWorktree::new("oauth-r2493");
+    let config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    let app = crate::DaemonApp::bootstrap(config).unwrap();
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
+        Arc::new(tokio::sync::Mutex::new(app)),
+        2,
+    );
+    let state = router.runtime_state().clone();
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID.to_owned();
+    let user = state.provider_account_authority_owner_user_id(&owner);
+
+    let root = worktree.path().join("browser");
+    std::fs::create_dir_all(&root).unwrap();
+    let script = root.join("r2493-controller.sh");
+    std::fs::write(&script, r#"set -eu
+root=$1
+while IFS= read -r request; do
+ id=${request#*:}; id=${id%%,*}
+ tabs='[{"tab_id":"oauth-tab-r2493","document_id":"doc-r2493","url":"https://accounts.google.com/o/oauth2/v2/auth"}]'
+ [ -f "$root/closed" ] && tabs='[]'
+ case "$request" in
+  *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+  *'"method":"host.protect"'*|*'"method":"host.revoke_subscriptions"'*|*'"method":"host.downloads.cleanup"'*|*'"method":"host.computer.retire"'*|*'"method":"host.browser.retire_input"'*)
+   printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+  *'"op":"open"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"oauth-tab-r2493","tabs":%s}}\n' "$id" "$tabs" ;;
+  *'"op":"close"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":[]}}\n' "$id" ;;
+  *'"op":"popup_region"'*) printf '{"id":%s,"ok":true,"result":{"state":"unavailable","reason":"Browser restarted"}}\n' "$id" ;;
+  *'"op":"start"'*|*'"op":"state"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":%s,"_state_signal":1}}\n' "$id" "$tabs" ;;
+  *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+  *) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+ esac
+done
+"#).unwrap();
+    state
+        .owned
+        .kernel_browser_host
+        .install_fixture_backend(&user, &script, &root);
+    state
+        .owned
+        .kernel_browser_host
+        .protected_request(
+            &user,
+            None,
+            "host.browser",
+            serde_json::json!({"op": "start"}),
+            serde_json::json!({"unknown": false, "values": [], "targets": []}),
+        )
+        .unwrap();
+
+    // Phone starts locked: no UI surface is registered when the assistant starts Mail OAuth.
+    state.device_services().set_shell_lock_for_test(true);
+
+    let flows = state.app_control().oauth_flows();
+    let started = flows
+        .start_flow(
+            crate::runtime::app_oauth::StartOAuthFlowParams {
+                owner: owner.clone(),
+                installation_id: "app_374e367c".into(),
+                provider_id: "google".into(),
+                vault_credential_id: "mail-oauth-google-r2493".into(),
+                scopes: vec!["https://mail.google.com/".into()],
+                allowed_hosts: vec!["imap.gmail.com".into()],
+                login_hint: Some("miguel@gmail.com".into()),
+                callback_timeout: Some(Duration::from_secs(300)),
+            },
+            Arc::new(ClientConfiguredVault),
+        )
+        .await
+        .expect("OAuth flow starts");
+
+    let client = UiClient {
+        id: "phone-client-r2493".into(),
+        person: owner.clone(),
+    };
+    let mut spec = sample_oauth_spec(Some(client.clone()));
+    spec.owner = owner.clone();
+    spec.flow_id = started.flow_id.clone();
+    spec.authorization_url = started.authorization_url.clone();
+    let presenting = {
+        let state = state.clone();
+        tokio::spawn(async move { state.run_app_oauth_presentation(spec).await })
+    };
+
+    // Let presentation open the OAuth tab while the phone is locked (no UI surface yet).
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        flows.get_flow(&owner, &started.flow_id).unwrap().state,
+        OAuthFlowState::AwaitingCallback,
+        "OAuth flow stays waiting while phone is locked"
+    );
+
+    // Person unlocks the phone -> phone's UI surface registers (with browser.tab_show + app.open + app.open_installed).
+    state.device_services().set_shell_lock_for_test(false);
+    let registrations: Vec<_> = crate::runtime::ui_surface::catalogue()
+        .iter()
+        .filter(|a| matches!(a.name.as_str(), "browser.tab_show" | "app.open" | "app.open_installed"))
+        .cloned()
+        .collect();
+    let mut stream1 = state
+        .ui_surfaces
+        .open_stream("sub-r2493-1", &client, "pub-key-1")
+        .expect("open phone ui surface stream 1");
+    let surface1 = state
+        .ui_surfaces
+        .register(
+            &client,
+            crate::local::RegisterUiSurfaceRequest {
+                subscription_request_id: "sub-r2493-1".into(),
+                name: "Phone".into(),
+                kind: crate::local::UiSurfaceKind::Phone,
+                registrations: registrations.clone(),
+                state: serde_json::json!({ "focused_at_ms": 100 }),
+                resume_surface_id: None,
+            },
+        )
+        .expect("register phone ui surface 1");
+
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let first_event = tokio::time::timeout(Duration::from_secs(5), stream1.events.recv())
+        .await
+        .expect("unlocking phone must front the OAuth Browser tab promptly")
+        .expect("ui surface stream receives action");
+    match first_event {
+        crate::transport::kernel_protocol::KernelEvent::UiActionRequested {
+            call_id,
+            action,
+            input,
+            ..
+        } => {
+            seen.lock().unwrap().push((action, input));
+            state
+                .ui_surfaces
+                .answer(
+                    &client,
+                    crate::local::AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(serde_json::json!({ "opened": "browser" })),
+                        code: None,
+                        message: None,
+                    },
+                )
+                .expect("answer browser show");
+        }
+        other => panic!("expected UiActionRequested on unlock, got {other:?}"),
+    }
+
+    let daemon_id = state.owned.config_projection.snapshot().daemon_id;
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        vec![(
+            "browser.tab_show".to_owned(),
+            serde_json::json!({ "tab_id": "oauth-tab-r2493", "machine": daemon_id }),
+        )],
+        "unlock must show the exact OAuth Browser tab once"
+    );
+
+    // Re-locking and unlocking a second time while the tab is still open must NOT front Browser again.
+    state.ui_surfaces.unregister(&client, &surface1).expect("unregister 1");
+    drop(stream1);
+    let mut stream2 = state
+        .ui_surfaces
+        .open_stream("sub-r2493-2", &client, "pub-key-1")
+        .expect("open phone ui surface stream 2");
+    state
+        .ui_surfaces
+        .register(
+            &client,
+            crate::local::RegisterUiSurfaceRequest {
+                subscription_request_id: "sub-r2493-2".into(),
+                name: "Phone".into(),
+                kind: crate::local::UiSurfaceKind::Phone,
+                registrations,
+                state: serde_json::json!({ "focused_at_ms": 200 }),
+                resume_surface_id: None,
+            },
+        )
+        .expect("register phone ui surface 2");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), stream2.events.recv())
+            .await
+            .is_err(),
+        "a second unlock must not steal focus to Browser again"
+    );
+
+    // Closing the sign-in tab cancels the flow and returns focus to Mail.
+    let recorded = Arc::clone(&seen);
+    let surfaces = state.ui_surfaces.clone();
+    let answering = client.clone();
+    let responder = tokio::spawn(async move {
+        while let Some(event) = stream2.events.recv().await {
+            if let crate::transport::kernel_protocol::KernelEvent::UiActionRequested {
+                call_id,
+                action,
+                input,
+                ..
+            } = event
+            {
+                recorded.lock().unwrap().push((action, input));
+                let _ = surfaces.answer(
+                    &answering,
+                    crate::local::AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(serde_json::json!({ "opened": true })),
+                        code: None,
+                        message: None,
+                    },
+                );
+            }
+        }
+    });
+    std::fs::write(root.join("closed"), "closed\n").unwrap();
+    tokio::time::timeout(Duration::from_secs(15), presenting)
+        .await
+        .expect("closing tab ends OAuth flow")
+        .unwrap();
+    responder.abort();
+    assert_eq!(
+        flows.get_flow(&owner, &started.flow_id).unwrap().state,
+        OAuthFlowState::Failed
+    );
+    assert_eq!(
+        seen.lock().unwrap().clone(),
+        vec![
+            (
+                "browser.tab_show".to_owned(),
+                serde_json::json!({ "tab_id": "oauth-tab-r2493", "machine": daemon_id }),
+            ),
+            (
+                "app.open_installed".to_owned(),
+                serde_json::json!({ "app": "app_374e367c", "machine": daemon_id }),
+            ),
+        ]
+    );
+}
+
+/// Row 2493 review P2s:
+/// (1) When an OAuth flow ends while the phone remains locked, presentation exits promptly and
+///     closes the OAuth tab instead of hanging on unlock.
+/// (2) When the phone screen is locked, a live remote Desktop client still fronts Browser at once.
+#[tokio::test]
+async fn row_2493_oauth_cancelled_while_locked_ends_promptly_and_remote_client_fronts_while_phone_locked() {
+    let worktree = crate::test_support::TestWorktree::new("oauth-r2493-p2");
+    let config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    let app = crate::DaemonApp::bootstrap(config).unwrap();
+    let router = crate::runtime::router::CommandRouter::with_interactive_capacity(
+        Arc::new(tokio::sync::Mutex::new(app)),
+        2,
+    );
+    let state = router.runtime_state().clone();
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID.to_owned();
+    let user = state.provider_account_authority_owner_user_id(&owner);
+
+    let root = worktree.path().join("browser");
+    std::fs::create_dir_all(&root).unwrap();
+    let script = root.join("r2493-p2-controller.sh");
+    std::fs::write(&script, r#"set -eu
+root=$1
+while IFS= read -r request; do
+ printf '%s\n' "$request" >> "$root/requests.log"
+ id=${request#*:}; id=${id%%,*}
+ tabs='[{"tab_id":"oauth-tab-p2","document_id":"doc-p2","url":"https://accounts.google.com/o/oauth2/v2/auth"}]'
+ case "$request" in
+  *'"method":"health"'*) printf '{"id":%s,"ok":true,"result":{"state":"ready","process_id":%s,"diagnostic_code":null}}\n' "$id" "$$" ;;
+  *'"method":"host.protect"'*|*'"method":"host.revoke_subscriptions"'*|*'"method":"host.downloads.cleanup"'*|*'"method":"host.computer.retire"'*|*'"method":"host.browser.retire_input"'*)
+   printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+  *'"op":"open"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tab_id":"oauth-tab-p2","tabs":%s}}\n' "$id" "$tabs" ;;
+  *'"op":"close"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":[]}}\n' "$id" ;;
+  *'"op":"popup_region"'*) printf '{"id":%s,"ok":true,"result":{"state":"unavailable","reason":"Browser restarted"}}\n' "$id" ;;
+  *'"op":"start"'*|*'"op":"state"'*) printf '{"id":%s,"ok":true,"result":{"generation":1,"tabs":%s,"_state_signal":1}}\n' "$id" "$tabs" ;;
+  *'"method":"shutdown"'*) printf '{"id":%s,"ok":true,"result":{"state":"stopped","process_id":null,"diagnostic_code":null}}\n' "$id"; exit 0 ;;
+  *) printf '{"id":%s,"ok":true,"result":{}}\n' "$id" ;;
+ esac
+done
+"#).unwrap();
+    state
+        .owned
+        .kernel_browser_host
+        .install_fixture_backend(&user, &script, &root);
+    state
+        .owned
+        .kernel_browser_host
+        .protected_request(
+            &user,
+            None,
+            "host.browser",
+            serde_json::json!({"op": "start"}),
+            serde_json::json!({"unknown": false, "values": [], "targets": []}),
+        )
+        .unwrap();
+
+    // Part 1: Phone stays locked; flow is cancelled while locked -> must exit & close tab promptly.
+    state.device_services().set_shell_lock_for_test(true);
+    let flows = state.app_control().oauth_flows();
+    let started1 = flows
+        .start_flow(
+            crate::runtime::app_oauth::StartOAuthFlowParams {
+                owner: owner.clone(),
+                installation_id: "app_374e367c".into(),
+                provider_id: "google".into(),
+                vault_credential_id: "mail-oauth-google-r2493-p2a".into(),
+                scopes: vec!["https://mail.google.com/".into()],
+                allowed_hosts: vec!["imap.gmail.com".into()],
+                login_hint: Some("miguel@gmail.com".into()),
+                callback_timeout: Some(Duration::from_secs(300)),
+            },
+            Arc::new(ClientConfiguredVault),
+        )
+        .await
+        .expect("OAuth flow 1 starts");
+    let mut spec1 = sample_oauth_spec(None);
+    spec1.owner = owner.clone();
+    spec1.flow_id = started1.flow_id.clone();
+    spec1.authorization_url = started1.authorization_url.clone();
+    let presenting1 = {
+        let state = state.clone();
+        tokio::spawn(async move { state.run_app_oauth_presentation(spec1).await })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    flows.cancel_flow(&owner, &started1.flow_id);
+    tokio::time::timeout(Duration::from_secs(5), presenting1)
+        .await
+        .expect("cancelling OAuth while phone stays locked must exit promptly without hanging")
+        .unwrap();
+    let requests = std::fs::read_to_string(root.join("requests.log")).unwrap();
+    assert!(
+        requests.contains(r#""op":"close""#),
+        "cancelling while locked must still clean up the OAuth browser tab"
+    );
+
+    // Part 2: Phone screen is still locked, but a remote Desktop UI surface is live ->
+    // OAuth started from that remote Desktop must front Browser on it immediately.
+    let desktop = UiClient {
+        id: "desktop-remote-r2493".into(),
+        person: owner.clone(),
+    };
+    let registrations: Vec<_> = crate::runtime::ui_surface::catalogue()
+        .iter()
+        .filter(|a| matches!(a.name.as_str(), "browser.tab_show" | "app.open" | "app.open_installed"))
+        .cloned()
+        .collect();
+    let mut desktop_stream = state
+        .ui_surfaces
+        .open_stream("sub-desktop-r2493", &desktop, "pub-key-desktop")
+        .expect("open remote desktop stream");
+    state
+        .ui_surfaces
+        .register(
+            &desktop,
+            crate::local::RegisterUiSurfaceRequest {
+                subscription_request_id: "sub-desktop-r2493".into(),
+                name: "Mac".into(),
+                kind: crate::local::UiSurfaceKind::Desktop,
+                registrations,
+                state: serde_json::json!({ "focused_at_ms": 100 }),
+                resume_surface_id: None,
+            },
+        )
+        .expect("register remote desktop surface");
+
+    let started2 = flows
+        .start_flow(
+            crate::runtime::app_oauth::StartOAuthFlowParams {
+                owner: owner.clone(),
+                installation_id: "app_374e367c".into(),
+                provider_id: "google".into(),
+                vault_credential_id: "mail-oauth-google-r2493-p2b".into(),
+                scopes: vec!["https://mail.google.com/".into()],
+                allowed_hosts: vec!["imap.gmail.com".into()],
+                login_hint: Some("miguel@gmail.com".into()),
+                callback_timeout: Some(Duration::from_secs(300)),
+            },
+            Arc::new(ClientConfiguredVault),
+        )
+        .await
+        .expect("OAuth flow 2 starts");
+    let mut spec2 = sample_oauth_spec(Some(desktop.clone()));
+    spec2.owner = owner.clone();
+    spec2.flow_id = started2.flow_id.clone();
+    spec2.authorization_url = started2.authorization_url.clone();
+    let presenting2 = {
+        let state = state.clone();
+        tokio::spawn(async move { state.run_app_oauth_presentation(spec2).await })
+    };
+
+    let event = tokio::time::timeout(Duration::from_secs(5), desktop_stream.events.recv())
+        .await
+        .expect("remote desktop must front OAuth Browser even while phone screen is locked")
+        .expect("desktop stream receives action");
+    match event {
+        crate::transport::kernel_protocol::KernelEvent::UiActionRequested {
+            call_id,
+            action,
+            input,
+            ..
+        } => {
+            assert_eq!(action, "browser.tab_show");
+            assert_eq!(input["tab_id"], "oauth-tab-p2");
+            state
+                .ui_surfaces
+                .answer(
+                    &desktop,
+                    crate::local::AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(serde_json::json!({ "opened": "browser" })),
+                        code: None,
+                        message: None,
+                    },
+                )
+                .expect("answer remote desktop browser show");
+        }
+        other => panic!("expected UiActionRequested on remote desktop, got {other:?}"),
+    }
+    flows.cancel_flow(&owner, &started2.flow_id);
+    // Answer return_to_calling_app if sent on cancel, then await clean exit.
+    let surfaces = state.ui_surfaces.clone();
+    let answering = desktop.clone();
+    let responder = tokio::spawn(async move {
+        while let Some(ev) = desktop_stream.events.recv().await {
+            if let crate::transport::kernel_protocol::KernelEvent::UiActionRequested { call_id, .. } = ev {
+                let _ = surfaces.answer(
+                    &answering,
+                    crate::local::AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(serde_json::json!({ "opened": true })),
+                        code: None,
+                        message: None,
+                    },
+                );
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), presenting2)
+        .await
+        .expect("remote OAuth presentation exits cleanly after cancel")
+        .unwrap();
+    responder.abort();
+}

@@ -33,6 +33,10 @@ const TOOLS: [&str; 6] = [CLIENTS, STATE, CATALOG, INVOKE, POINT_TOOL, HIGHLIGHT
 const LABEL_MAX_CHARS: usize = 200;
 /// How often a waiting call looks whether the agent's turn was stopped.
 const STOP_POLL: Duration = Duration::from_millis(100);
+/// Row 2493: how long a page opened for the person while the phone is locked waits for unlock.
+const PENDING_PERSON_PAGE_TTL: Duration = Duration::from_secs(15 * 60);
+/// Best-effort deadline for revealing a deferred page on the newly unlocked screen.
+const PENDING_PERSON_PAGE_DEADLINE: Duration = Duration::from_secs(5);
 
 pub fn is_ui_tool(name: &str) -> bool {
     TOOLS.contains(&name)
@@ -503,6 +507,8 @@ impl KernelRuntimeState {
         if !load.ok {
             return Err(not_opened(load.payload.to_string()));
         }
+        let surface_rx = self.ui_surfaces.subscribe_registered();
+        let lock_rx = self.device_services().subscribe_lock_changes();
         let opened = Box::pin(self.dispatch_authenticated_runtime_tool_call(
             auth_token,
             "chariox.kernel_browser",
@@ -514,6 +520,45 @@ impl KernelRuntimeState {
             return Err(not_opened(opened.payload.to_string()));
         }
         if opened.payload["shown_on_screen"] != true {
+            let tab_id = opened
+                .payload
+                .get("tab_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned);
+            // Row 2493: an earlier own-work browser open while locked may have cached
+            // `browser_shown_in(&prompt) == Some(false)` for this turn. Always attempt to show
+            // the explicitly requested person page on a live screen before falling back or failing.
+            if let (Some(owner), Some(tab_id)) = (turn.person.clone(), tab_id) {
+                if self
+                    .try_show_person_tab_now(&owner, turn.origin.as_ref(), &turn.agent, &tab_id)
+                    .await
+                {
+                    if let Ok(prompt) = self.acting_turn(turn) {
+                        self.ui_surfaces.note_browser_shown(&prompt, true);
+                    }
+                    let mut payload = opened.payload;
+                    if let Some(object) = payload.as_object_mut() {
+                        object.insert("shown_on_screen".into(), Value::Bool(true));
+                    }
+                    return Ok(json!({"ok": true, "value": payload}));
+                }
+                if self.device_services().is_locked() {
+                    self.schedule_person_page_on_unlock(
+                        owner,
+                        turn.origin.clone(),
+                        turn.agent.clone(),
+                        tab_id,
+                        surface_rx,
+                        lock_rx,
+                    );
+                    let mut payload = opened.payload;
+                    if let Some(object) = payload.as_object_mut() {
+                        object.insert("will_show_on_unlock".into(), Value::Bool(true));
+                    }
+                    return Ok(json!({"ok": true, "value": payload}));
+                }
+            }
             return Err(refusal(
                 "UI_CLIENT_NOT_OPEN",
                 format!(
@@ -522,6 +567,118 @@ impl KernelRuntimeState {
             ));
         }
         Ok(json!({"ok": true, "value": opened.payload}))
+    }
+
+    async fn try_show_person_tab_now(
+        &self,
+        owner: &str,
+        origin: Option<&UiClient>,
+        agent: &UiActionAgent,
+        tab_id: &str,
+    ) -> bool {
+        let persons_screen = |person: &str| self.same_owner(person, owner);
+        let audience = UiAudience {
+            origin,
+            person: &persons_screen,
+        };
+        let Ok(surface_id) = self.ui_surfaces.resolve(&UiTarget::default(), &audience) else {
+            return false;
+        };
+        let Ok(registered) = self.ui_surfaces.registrations(&surface_id) else {
+            return false;
+        };
+        let (action, input) = if registered
+            .iter()
+            .any(|decl| decl.name == "browser.tab_show")
+        {
+            let daemon_id = self.owned.config_projection.snapshot().daemon_id;
+            let input = if daemon_id.trim().is_empty() {
+                json!({ "tab_id": tab_id })
+            } else {
+                json!({ "tab_id": tab_id, "machine": daemon_id })
+            };
+            ("browser.tab_show", input)
+        } else if registered.iter().any(|decl| decl.name == "app.open") {
+            ("app.open", json!({ "app": "browser" }))
+        } else {
+            return false;
+        };
+        self.ui_surfaces
+            .call(
+                &surface_id,
+                agent.clone(),
+                action,
+                input,
+                PENDING_PERSON_PAGE_DEADLINE,
+                std::future::pending(),
+            )
+            .await
+            .is_ok()
+    }
+
+    /// Row 2493: remembers the latest page explicitly opened for the person while the phone is
+    /// locked and brings that exact Browser tab forward ONCE when the person unlocks and their
+    /// screen registers. Pages the assistant opened for its own work never call this.
+    fn schedule_person_page_on_unlock(
+        &self,
+        owner: String,
+        origin: Option<UiClient>,
+        agent: UiActionAgent,
+        tab_id: String,
+        mut surface_rx: tokio::sync::watch::Receiver<u64>,
+        mut lock_rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        static NEXT_REVEAL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let reveal_id = NEXT_REVEAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let state = self.clone();
+        let owner_key = self.provider_account_authority_owner_user_id(&owner);
+        let owner_slot = owner_key.clone();
+        let handle = tokio::spawn(async move {
+            let reveal = async {
+                loop {
+                    if matches!(
+                        state.look_at_oauth_tab(&owner_slot, &tab_id).await,
+                        crate::runtime::state::app_oauth_presentation::OAuthTabLook::Closed
+                    ) {
+                        break;
+                    }
+                    if state
+                        .try_show_person_tab_now(&owner, origin.as_ref(), &agent, &tab_id)
+                        .await
+                    {
+                        break;
+                    }
+                    tokio::select! {
+                        changed = surface_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                        changed = lock_rx.changed() => {
+                            if changed.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(PENDING_PERSON_PAGE_TTL, reveal).await;
+            let mut slots = state
+                .pending_person_pages
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slots.get(&owner_slot).is_some_and(|(id, _)| *id == reveal_id) {
+                slots.remove(&owner_slot);
+            }
+        });
+        let abort_handle = handle.abort_handle();
+        let mut slots = self
+            .pending_person_pages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((_, previous)) = slots.insert(owner_key, (reveal_id, abort_handle)) {
+            previous.abort();
+        }
     }
 
     /// The person's Assistant opened a page in the Browser: the page loads in a background tab, so the same turn

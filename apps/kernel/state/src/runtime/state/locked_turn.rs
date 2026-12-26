@@ -91,13 +91,39 @@ impl super::KernelRuntimeState {
         if !self.device_services().is_locked() || !tool_waits(tool) {
             return Ok(());
         }
+        let mut surface_rx = self.ui_surfaces.subscribe_registered();
+        let mut waited = false;
         for run in self
             .owned
             .provider_store
             .get_runs_by_runtime_mcp_auth_token(auth_token)
         {
             if let Some(agent) = run.agent_instance_id() {
-                self.hold_until_unlocked(run.session_id(), agent).await?;
+                if self.locked_turn(run.session_id(), agent).is_some() {
+                    self.hold_until_unlocked(run.session_id(), agent).await?;
+                    waited = true;
+                }
+            }
+        }
+        // Row 2493: right after a spoken locked-phone turn unlocks, give the phone's web client
+        // a brief window to re-register its Phone UI surface before running ui_invoke / ui_batch
+        // (ignoring any concurrently open remote Desktop surface).
+        if waited && names_tool(PRESSES, &plain_tool_name(tool)).is_some() {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !self
+                .ui_surfaces
+                .has_live_surface_of_kind(crate::local::UiSurfaceKind::Phone)
+            {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                if tokio::time::timeout(remaining, surface_rx.changed())
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
             }
         }
         Ok(())

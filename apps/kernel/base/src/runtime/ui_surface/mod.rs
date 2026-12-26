@@ -114,13 +114,17 @@ pub struct UiClient {
 pub struct UiSurfaces {
     inner: Arc<Mutex<Registry>>,
     detach_grace: Duration,
+    /// Bumped whenever a surface registers or resumes so deferred unlock reveals wake at once.
+    registered: watch::Sender<u64>,
 }
 
 impl Default for UiSurfaces {
     fn default() -> Self {
+        let (registered, _) = watch::channel(0);
         Self {
             inner: Arc::default(),
             detach_grace: DETACH_GRACE,
+            registered,
         }
     }
 }
@@ -352,10 +356,22 @@ fn checked_registrations(registrations: &[UiActionDeclaration]) -> Result<(), Ui
 impl UiSurfaces {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_detach_grace(detach_grace: Duration) -> Self {
+        let (registered, _) = watch::channel(0);
         Self {
             inner: Arc::default(),
             detach_grace,
+            registered,
         }
+    }
+
+    /// Wakes whenever any UI surface registers or resumes (for example right after phone unlock).
+    pub fn subscribe_registered(&self) -> watch::Receiver<u64> {
+        self.registered.subscribe()
+    }
+
+    /// Whether any live UI surface of `kind` is currently registered.
+    pub fn has_live_surface_of_kind(&self, kind: UiSurfaceKind) -> bool {
+        self.lock().live().any(|surface| surface.kind == kind)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
@@ -537,6 +553,8 @@ impl UiSurfaces {
                 if let Some(notify) = reattached {
                     let _ = notify.send(ReattachState::Attached);
                 }
+                drop(registry);
+                self.registered.send_modify(|seq| *seq = seq.wrapping_add(1));
                 return Ok(resumed_id);
             }
         }
@@ -559,6 +577,8 @@ impl UiSurfaces {
                 changed: watch::Sender::new(()),
             });
         registry.end_surface(previous);
+        drop(registry);
+        self.registered.send_modify(|seq| *seq = seq.wrapping_add(1));
         Ok(id)
     }
 

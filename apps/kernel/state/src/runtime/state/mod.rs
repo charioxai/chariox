@@ -388,6 +388,9 @@ pub struct KernelRuntimeState {
     pub kernel_resource_changes: crate::boundary_stores::KernelResourceChanges,
     /// Protocol 1025: the person's open UI surfaces and the agent calls on them.
     pub ui_surfaces: crate::runtime::ui_surface::UiSurfaces,
+    /// Row 2493: latest one-shot deferred page reveal on unlock per owner (generation + abort handle).
+    pub pending_person_pages:
+        Arc<std::sync::Mutex<BTreeMap<String, (u64, tokio::task::AbortHandle)>>>,
     /// Row 1473: App prompts to an agent waiting on the person's first-use card.
     pub app_agent_prompts: app_agent_prompt_card::HeldAppPrompts,
     pub peer_file_watches: Arc<file_watch_runtime::PeerFileWatches>,
@@ -1550,6 +1553,7 @@ impl KernelRuntimeState {
             account_copy_waits: Default::default(),
             kernel_resource_changes,
             ui_surfaces,
+            pending_person_pages: Default::default(),
             app_agent_prompts: Default::default(),
             peer_file_watches: Default::default(),
             created_peer_release: Default::default(),
