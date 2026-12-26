@@ -1100,15 +1100,23 @@ mod tests {
         let append_output = |app: &DaemonApp, run_id: &str, text: &str| {
             let entry = SessionHistoryEntry::provider_output(
                 &leased.backing_session_id,
+                run_id,
+                Some(&leased.backing_agent_id),
+                TerminalOutputKind::ProviderOutput,
+                Some(format!("msg-{backing_prompt_id}-{run_id}")),
                 text,
-                Some(leased.backing_agent_id.clone()),
-                Some(run_id.to_string()),
-                Some("managed-dev-stub".to_string()),
             );
             app.operational_history_store()
                 .append_transcript(
                     &entry,
-                    HistoryEventTurnContext::for_agent_turn(Some(&backing_prompt_id), Some(run_id)),
+                    HistoryEventTurnContext {
+                        session_id: Some(leased.backing_session_id.clone()),
+                        agent_id: Some(leased.backing_agent_id.clone()),
+                        provider_run_id: Some(run_id.to_string()),
+                        prompt_id: Some(backing_prompt_id.to_string()),
+                        turn_id: Some(backing_prompt_id.to_string()),
+                        ..Default::default()
+                    },
                 )
                 .expect("append provider output");
         };
