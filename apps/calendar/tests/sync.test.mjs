@@ -924,3 +924,161 @@ test('row 2517: CalDAV create, edit, and sync preserve repeat, travelMinutes, ur
   assert.match(lastPutBody, /X-APPLE-TRAVEL-DURATION;VALUE=DURATION:PT15M/);
   assert.match(lastPutBody, /URL:https:\/\/example\.org\/updated/);
 });
+
+test('row 2517: CalDAV keeps complex bounded RRULEs read-only and preserves wall-clock timezone across DST', async (t) => {
+  const account = {
+    account: 'alice-dav-tz',
+    host: 'dav.example.org',
+    bindingId: 'vb-dav-tz',
+    authKind: 'secret',
+  };
+  const items = new Map([
+    [
+      'https://dav.example.org/cal/work/complex.ics',
+      {
+        etag: '"c1"',
+        ics: [
+          'BEGIN:VCALENDAR',
+          'VERSION:2.0',
+          'BEGIN:VEVENT',
+          'UID:complex-1',
+          'DTSTART:20300304T090000Z',
+          'DTEND:20300304T100000Z',
+          'SUMMARY:Biweekly Mon/Wed',
+          'RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;UNTIL=20300401T235959Z',
+          'END:VEVENT',
+          'END:VCALENDAR',
+        ].join('\r\n'),
+      },
+    ],
+  ]);
+  let putCount = 0;
+  let lastPutBody = '';
+  const remote = remoteCalendars(
+    async () => [account],
+    async (_, url, { method = 'GET', body } = {}) => {
+      const u = new URL(url);
+      if (method === 'PROPFIND' && u.pathname === '/.well-known/caldav') {
+        return {
+          username: 'alice@example.org',
+          text: `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/</d:href><d:propstat><d:prop><d:current-user-principal><d:href>/p/</d:href></d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
+        };
+      }
+      if (method === 'PROPFIND' && u.pathname === '/p/') {
+        return {
+          username: 'alice@example.org',
+          text: `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/p/</d:href><d:propstat><d:prop><c:calendar-home-set><d:href>/cal/</d:href></c:calendar-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
+        };
+      }
+      if (method === 'PROPFIND' && u.pathname === '/cal/') {
+        return {
+          username: 'alice@example.org',
+          text: `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/cal/work/</d:href><d:propstat><d:prop><d:displayname>Work DAV</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set><d:current-user-privilege-set><d:privilege><d:write/></d:privilege></d:current-user-privilege-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,
+        };
+      }
+      if (method === 'REPORT') {
+        const xmlItems = [...items.entries()]
+          .map(
+            ([href, it]) =>
+              `<d:response><d:href>${new URL(href).pathname}</d:href><d:propstat><d:prop><d:getetag>${it.etag}</d:getetag><c:calendar-data>${it.ics.replaceAll('&', '&amp;').replaceAll('<', '&lt;')}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`,
+          )
+          .join('');
+        return {
+          username: 'alice@example.org',
+          text: `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${xmlItems}</d:multistatus>`,
+        };
+      }
+      if (method === 'PUT') {
+        putCount++;
+        lastPutBody = body;
+        const etag = `"v${putCount}"`;
+        items.set(url, { etag, ics: body });
+        return { username: 'alice@example.org', headers: { etag }, text: '' };
+      }
+      throw Error(`Unexpected ${method} ${url}`);
+    },
+    () => Date.parse('2030-03-01T00:00:00Z'),
+  );
+  const app = createCalendar({
+    file: ':memory:',
+    remote,
+    now: () => Date.parse('2030-03-01T00:00:00Z'),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+
+  await app.tools.calendar_sync();
+  const davCal = app.tools.calendar_list().calendars.find((c) => c.name === 'Work DAV');
+  const marchSpan = {
+    startMs: Date.parse('2030-03-01T00:00:00Z'),
+    endMs: Date.parse('2030-04-05T00:00:00Z'),
+  };
+
+  // Bounded nontrivial RRULE (INTERVAL=2;BYDAY=MO,WE) stays read-only so editing cannot drop constraints.
+  const complexOccs = app.tools
+    .calendar_events(marchSpan)
+    .events.filter((e) => e.title === 'Biweekly Mon/Wed');
+  assert.ok(complexOccs.length >= 4);
+  assert.ok(complexOccs.every((e) => e.readOnly === true));
+  await assert.rejects(
+    app.tools.calendar_edit({
+      id: complexOccs[0].id,
+      revision: complexOccs[0].revision,
+      title: 'Overwritten',
+    }),
+    /Change this recurring event in its source calendar/i,
+  );
+
+  // Weekly 09:00 America/New_York series across spring DST (2030-03-10):
+  // 2030-03-04 09:00 EST = 14:00Z; 2030-03-11 09:00 EDT = 13:00Z; 2030-03-18 09:00 EDT = 13:00Z.
+  const nyCreated = await app.tools.calendar_create({
+    calendarId: davCal.id,
+    title: 'NY Morning Standup',
+    startMs: Date.parse('2030-03-04T14:00:00Z'),
+    endMs: Date.parse('2030-03-04T15:00:00Z'),
+    timeZone: 'America/New_York',
+    repeat: 'WEEKLY',
+    until: '2030-03-18',
+  });
+  assert.match(lastPutBody, /DTSTART;TZID=America\/New_York:20300304T090000/);
+  assert.match(lastPutBody, /DTEND;TZID=America\/New_York:20300304T100000/);
+  assert.match(lastPutBody, /RRULE:FREQ=WEEKLY;UNTIL=20300319T035959Z/);
+  assert.equal(nyCreated.timeZone, 'America/New_York');
+  assert.equal(nyCreated.until, '2030-03-18');
+
+  await app.tools.calendar_sync();
+  const nySynced = app.tools
+    .calendar_events(marchSpan)
+    .events.filter((e) => e.title === 'NY Morning Standup');
+  assert.deepEqual(
+    nySynced.map((e) => new Date(e.startMs).toISOString()),
+    ['2030-03-04T14:00:00.000Z', '2030-03-11T13:00:00.000Z', '2030-03-18T13:00:00.000Z'],
+  );
+  assert.equal(nySynced[0].timeZone, 'America/New_York');
+  assert.equal(nySynced[0].until, '2030-03-18');
+  assert.equal(nySynced[0].readOnly, undefined);
+
+  // Positive-offset zone (Asia/Tokyo, UTC+9): 20:00 JST on the final day must survive round-trip sync.
+  await app.tools.calendar_create({
+    calendarId: davCal.id,
+    title: 'Tokyo Evening Sync',
+    startMs: Date.parse('2030-03-04T11:00:00Z'),
+    endMs: Date.parse('2030-03-04T12:00:00Z'),
+    timeZone: 'Asia/Tokyo',
+    repeat: 'WEEKLY',
+    until: '2030-03-18',
+  });
+  assert.match(lastPutBody, /DTSTART;TZID=Asia\/Tokyo:20300304T200000/);
+  assert.match(lastPutBody, /RRULE:FREQ=WEEKLY;UNTIL=20300318T145959Z/);
+  await app.tools.calendar_sync();
+  const tokyoSynced = app.tools
+    .calendar_events(marchSpan)
+    .events.filter((e) => e.title === 'Tokyo Evening Sync');
+  assert.deepEqual(
+    tokyoSynced.map((e) => new Date(e.startMs).toISOString()),
+    ['2030-03-04T11:00:00.000Z', '2030-03-11T11:00:00.000Z', '2030-03-18T11:00:00.000Z'],
+  );
+  assert.equal(tokyoSynced[0].timeZone, 'Asia/Tokyo');
+  assert.equal(tokyoSynced[0].until, '2030-03-18');
+});

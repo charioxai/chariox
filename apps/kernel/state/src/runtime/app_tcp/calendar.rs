@@ -30,6 +30,20 @@ pub fn direct(binding: &AccountBinding, host: &str, port: u16) -> bool {
     allowed_calendar_binding(binding, "calendar-account", host, port)
 }
 
+pub fn allowed_for_source(
+    binding: &AccountBinding,
+    source_installation: &str,
+    caller_installation: &str,
+    host: &str,
+    port: u16,
+) -> bool {
+    if source_installation == caller_installation {
+        direct(binding, host, port)
+    } else {
+        shared(binding, host, port)
+    }
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarAccount {

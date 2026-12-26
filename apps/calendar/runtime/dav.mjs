@@ -22,9 +22,27 @@ function milliseconds(time, property) {
 
 const VALID_REPEAT = new Set(['DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY']);
 const pad2 = (n) => String(n).padStart(2, '0');
-function formatUntil(until) {
+const isNonUtcZone = (zone) => Boolean(zone && zone !== 'UTC' && zone !== 'Etc/UTC');
+function wallStamp(ms, zone) {
+  const local = wall(ms, zone);
+  const sec = pad2(new Date(ms).getUTCSeconds());
+  return ICAL.Time.fromString(`${local}:${sec}`);
+}
+function formatUntil(until, timeZone) {
   if (!until) return '';
+  if (!until.isDate && until.zone === ICAL.Timezone.utcTimezone && isNonUtcZone(timeZone)) {
+    return wall(until.toJSDate().getTime(), timeZone).slice(0, 10);
+  }
   return `${String(until.year).padStart(4, '0')}-${pad2(until.month)}-${pad2(until.day)}`;
+}
+function isSimpleEditableRule(master, series, rrule) {
+  if (!rrule || !VALID_REPEAT.has(rrule.freq) || !rrule.until || rrule.count != null) return false;
+  if ((rrule.interval ?? 1) !== 1) return false;
+  if (Object.keys(rrule.parts || {}).length > 0) return false;
+  if (master.getAllProperties('rrule').length !== 1) return false;
+  if (master.hasProperty('exdate') || master.hasProperty('rdate')) return false;
+  if (Object.keys(series.exceptions || {}).length > 0) return false;
+  return true;
 }
 function readAlarms(component, master) {
   const own = component.getAllSubcomponents('valarm');
@@ -55,11 +73,26 @@ function readResource(c, href, revision, source, now, bounds = { startMs: now - 
   const cancelled = (component) => component?.getFirstPropertyValue('status') === 'CANCELLED';
   if (cancelled(master)) return [{ id: resource, deleted: true }];
 
+  const masterDtStart = master.getFirstProperty('dtstart');
+  const masterZone = masterDtStart?.getParameter('tzid') || undefined;
   const rrule = master.getFirstPropertyValue('rrule');
-  const repeat = VALID_REPEAT.has(rrule?.freq) ? rrule.freq : '';
-  const until = repeat ? formatUntil(rrule?.until) : '';
-  const hasExceptions = Object.keys(series.exceptions || {}).length > 0;
-  const editableSeries = Boolean(series.isRecurring() && !hasExceptions && repeat && until);
+  const editableSeries = Boolean(series.isRecurring() && isSimpleEditableRule(master, series, rrule));
+  const repeat = editableSeries ? rrule.freq : '';
+  const until = editableSeries ? formatUntil(rrule.until, masterZone) : '';
+  let untilMs = null;
+  if (
+    series.isRecurring() &&
+    isNonUtcZone(masterZone) &&
+    series.startDate.zone === ICAL.Timezone.localTimezone &&
+    rrule?.until &&
+    !rrule.until.isDate &&
+    rrule.until.zone === ICAL.Timezone.utcTimezone
+  ) {
+    // ical.js compares floating DTSTART (no VTIMEZONE) against UTC UNTIL as if both were UTC.
+    // Convert UNTIL to the series wall clock on this parsed copy before expanding.
+    untilMs = rrule.until.toJSDate().getTime();
+    rrule.until = wallStamp(untilMs, masterZone);
+  }
 
   function read({ item, startDate, endDate }, occurrence, isFirstOccurrence = false) {
     const component = item.component;
@@ -115,7 +148,9 @@ function readResource(c, href, revision, source, now, bounds = { startMs: now - 
   let steps = 0;
   for (let next = iterator.next(); next; next = iterator.next()) {
     if (++steps > 50000) throw Error('Too many CalDAV occurrences to sync.');
-    if (next.toJSDate().getTime() > maxEnd + day) break;
+    const nextMs = milliseconds(next, masterDtStart);
+    if (nextMs > maxEnd + day) break;
+    if (untilMs != null && nextMs > untilMs) break;
     // A cancelled override may have only RECURRENCE-ID and STATUS, without DTSTART.
     const exception =
       series.exceptions[next.toString()] ??
@@ -151,11 +186,21 @@ function encodeEvent(e, action, username, operation = randomUUID()) {
     item.summary = e.title;
     item.location = e.location;
     item.description = e.notes;
-    const start = stamp(e.startMs),
-      end = stamp(e.endMs);
+    const useWallZone = !e.allDay && isNonUtcZone(e.timeZone);
+    const start = useWallZone ? wallStamp(e.startMs, e.timeZone) : stamp(e.startMs);
+    const end = useWallZone ? wallStamp(e.endMs, e.timeZone) : stamp(e.endMs);
     start.isDate = end.isDate = Boolean(e.allDay);
     item.startDate = start;
     item.endDate = end;
+    const dtstartProp = component.getFirstProperty('dtstart');
+    const dtendProp = component.getFirstProperty('dtend');
+    if (useWallZone) {
+      dtstartProp?.setParameter('tzid', e.timeZone);
+      dtendProp?.setParameter('tzid', e.timeZone);
+    } else {
+      dtstartProp?.removeParameter('tzid');
+      dtendProp?.removeParameter('tzid');
+    }
     component.updatePropertyWithValue('transp', e.free ? 'TRANSPARENT' : 'OPAQUE');
     item.sequence = (item.sequence || 0) + 1;
     const people = component.getAllProperties('attendee');
