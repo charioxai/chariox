@@ -1003,6 +1003,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
         | Operation::ClaimTaskPublication { .. }
         | Operation::TaskPublished { .. }
         | Operation::SourceOutcome { .. }
+        | Operation::PeerTurnEnded { .. }
         | Operation::DelegateUnavailable { .. }
         | Operation::ReleaseSpawn { .. }
         | Operation::ReleaseMovedDelegate { .. }

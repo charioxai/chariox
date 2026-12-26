@@ -160,3 +160,89 @@ async fn a_coordinator_follows_a_lane_task_in_another_room_until_it_ends() {
         "the follow ends with the task it follows"
     );
 }
+
+#[tokio::test]
+async fn a_peer_agent_follow_hears_turn_ended_when_agent_has_another_unfinished_task() {
+    let (runtime, [coordinator, lane], _worktrees) =
+        two_rooms("peer-follow-other-unfinished").await;
+    let token = runtime
+        .owned
+        .provider_store
+        .get_run(&coordinator.run)
+        .unwrap()
+        .runtime_mcp_auth_token()
+        .unwrap()
+        .to_owned();
+    let followed = runtime
+        .dispatch_authenticated_runtime_tool_call(
+            &token,
+            "chariox.events.subscribe",
+            serde_json::json!({
+                "work_id": coordinator.prompt.id(),
+                "origin_prompt_id": coordinator.prompt.id(),
+                "source_id": lane.agent,
+                "room": lane.room,
+            }),
+        )
+        .await
+        .expect("a lane agent in another room of the owner can be followed")
+        .payload;
+    let registration = followed["registration_id"].as_str().unwrap();
+
+    // Give the followed agent a second unfinished (waiting) task before its
+    // current turn settles, mirroring an agent with an earlier parked wait.
+    let store = &runtime.owned.durable_state_store;
+    store
+        .agent_lifecycle(Operation::Begin {
+            owner: "local".into(),
+            room: lane.room.clone(),
+            agent: lane.agent.clone(),
+            prompt: "parked-earlier-wait".into(),
+            run: Some(lane.run.clone()),
+            now: 2,
+        })
+        .unwrap();
+    assert!(store
+        .agent_has_other_unfinished_task(&lane.room, &lane.agent, lane.prompt.id())
+        .unwrap());
+
+    let Outcome::Settled { task, correction } = store
+        .agent_lifecycle(Operation::Settle {
+            room: lane.room.clone(),
+            agent: lane.agent.clone(),
+            prompt: lane.prompt.id().into(),
+            run: lane.run.clone(),
+            has_answer: true,
+            cancelled: false,
+            now: 3,
+        })
+        .unwrap()
+    else {
+        panic!("settled")
+    };
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(&lane.room, &lane.agent, Some(&lane.run))
+        .unwrap();
+    runtime
+        .finish_agent_task_settlement(Some((task, correction)), &lane.prompt)
+        .await
+        .unwrap();
+
+    let events: Vec<_> = store
+        .agent_inbox(&coordinator.room, &coordinator.agent, 0)
+        .unwrap()
+        .into_iter()
+        .filter(|event| event.kind == "peer_event")
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].payload["event"], "turn_ended", "{events:?}");
+    assert!(
+        store
+            .agent_registration(registration)
+            .unwrap()
+            .unwrap()
+            .live,
+        "an agent follow stays live after reporting a turn end"
+    );
+}

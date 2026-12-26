@@ -2036,6 +2036,22 @@ impl KernelRuntimeState {
                     }
                 }
             }
+        } else if turn_ended {
+            // A followed agent's turn that parks in Waiting/Blocked (or ends
+            // while unsettled resources keep the task open) still ended its
+            // turn; tell peer followers without closing delegate obligations.
+            let success = failure.is_none_or(|outcome| !outcome.is_error());
+            self.owned
+                .durable_state_store
+                .agent_lifecycle(Operation::PeerTurnEnded {
+                    now: crate::session::unix_epoch_ms(),
+                    public_answer: None,
+                    room: task.room_id.clone(),
+                    agent: task.agent_id.clone(),
+                    occurrence: format!("task-terminal-turn-{}", task.prompt_id),
+                    success,
+                })?;
+            self.spawn_peer_agent_outcome_delivery();
         }
         // A turn that leaves armed work is waiting. Ending that wait later must not resurrect
         // its output as a completion; a subsequent turn will record its own unread output.

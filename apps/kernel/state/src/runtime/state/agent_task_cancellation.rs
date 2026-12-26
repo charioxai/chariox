@@ -878,12 +878,22 @@ impl KernelRuntimeState {
                     .or_else(|| failure.map(|outcome| serde_json::json!({ "outcome": outcome })));
                 let terminal = Operation::SourceOutcome {
                     now: crate::session::unix_epoch_ms(),
-                    public_answer: source_answer,
+                    public_answer: source_answer.clone(),
                     room: task.room_id.clone(),
                     source: task.task_id.clone(),
                     occurrence: format!("task-terminal-{}", task.task_id),
                     success: false,
                 };
+                self.owned
+                    .durable_state_store
+                    .agent_lifecycle(Operation::PeerTurnEnded {
+                        now: crate::session::unix_epoch_ms(),
+                        public_answer: source_answer,
+                        room: task.room_id.clone(),
+                        agent: task.agent_id.clone(),
+                        occurrence: format!("task-terminal-{}", task.task_id),
+                        success: false,
+                    })?;
                 // A task cancelled from outside (a deadline, the owner, an archive) ends like any other:
                 // the parent hears of it, once, whichever path publishes the task first. Its outcome
                 // is recorded with the claim of that telling.
@@ -898,6 +908,7 @@ impl KernelRuntimeState {
                 } else {
                     self.owned.durable_state_store.agent_lifecycle(terminal)?;
                 }
+                self.spawn_peer_agent_outcome_delivery();
                 self.owned.agent_wakes.task_settled(&task.task_id);
             }
         }

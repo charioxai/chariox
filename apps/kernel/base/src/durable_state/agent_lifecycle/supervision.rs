@@ -363,7 +363,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     return Err(error("public answer excerpt limit"));
                 }
             }
-            tx.execute("INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",params![room,source,id,success,public_answer.as_ref().map(encode).transpose()?]).map_err(sql)?;
+            let inserted = tx.execute("INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",params![room,source,id,success,public_answer.as_ref().map(encode).transpose()?]).map_err(sql)?;
             let stored:(bool,Option<String>)=tx.query_row("SELECT success,public_answer FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",params![room,source,id],|r|Ok((r.get(0)?,r.get(1)?))).map_err(sql)?;
             if stored.0 != success {
                 return Err(error("conflicting terminal source occurrence"));
@@ -532,15 +532,17 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     save(tx, &t)?;
                 }
             }
-            super::peer_follows::turn_ended(
-                tx,
-                &room,
-                &source,
-                &id,
-                success,
-                public_answer.as_ref(),
-                now,
-            )?;
+            if inserted != 0 {
+                super::peer_follows::turn_ended(
+                    tx,
+                    &room,
+                    &source,
+                    &id,
+                    success,
+                    public_answer.as_ref(),
+                    now,
+                )?;
+            }
             replies::forward_to_sender_room(
                 tx,
                 &room,
@@ -553,6 +555,103 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             replies::reconcile_source(tx, &room, &source)?;
             if !success {
                 replies::recipient_lost(tx, &room, &source, now, public_answer.as_ref())?;
+            }
+            Ok(Outcome::Saved)
+        }
+        Operation::PeerTurnEnded {
+            mut public_answer,
+            room,
+            agent,
+            occurrence: id,
+            success,
+            now,
+        } => {
+            if let Some(answer) = public_answer.as_mut() {
+                crate::secret_redaction::redact_json_secrets(answer);
+                if encode(answer)?.len() > 8_192 {
+                    return Err(error("public answer excerpt limit"));
+                }
+            }
+            let inserted = tx.execute(
+                "INSERT INTO agent_source_occurrences(room_id,source_id,occurrence_id,success,public_answer) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(room_id,source_id,occurrence_id) DO NOTHING",
+                params![room, agent, id, success, public_answer.as_ref().map(encode).transpose()?],
+            ).map_err(sql)?;
+            let stored: (bool, Option<String>) = tx
+                .query_row(
+                    "SELECT success,public_answer FROM agent_source_occurrences WHERE room_id=?1 AND source_id=?2 AND occurrence_id=?3",
+                    params![room, agent, id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(sql)?;
+            if stored.0 != success {
+                return Err(error("conflicting terminal source occurrence"));
+            }
+            public_answer = stored
+                .1
+                .map(|v| decode::<serde_json::Value>(&v))
+                .transpose()?;
+            let tasks = source_tasks(tx, &room, &agent)?;
+            let mut creators = std::collections::BTreeSet::new();
+            if public_answer.is_some() {
+                let recipients: std::collections::BTreeSet<_> =
+                    tasks.iter().map(|t| (&t.room_id, &t.agent_id)).collect();
+                for (recipient_room, recipient_agent) in recipients {
+                    if super::created_peers::hears_as_creator(
+                        tx,
+                        recipient_room,
+                        recipient_agent,
+                        &agent,
+                    )? {
+                        creators.insert((recipient_room.clone(), recipient_agent.clone()));
+                    }
+                }
+            }
+            for mut t in tasks {
+                let Ok(registrations) = registrations(tx, &t.task_id) else {
+                    continue;
+                };
+                let mut matched_peer = false;
+                for mut reg in registrations {
+                    if reg.peer && reg.live && reg.source_id == agent {
+                        if !super::peer_follows::outlives(tx, &reg, &id)? {
+                            reg.live = false;
+                            tx.execute(
+                                "UPDATE agent_registrations SET payload=?2 WHERE id=?1",
+                                params![reg.id, encode(&reg)?],
+                            )
+                            .map_err(sql)?;
+                        }
+                        matched_peer = true;
+                    }
+                }
+                if matched_peer {
+                    let e = super::transitions::source_end(
+                        &t,
+                        &agent,
+                        &id,
+                        success,
+                        &public_answer,
+                        if creators.contains(&(t.room_id.clone(), t.agent_id.clone())) {
+                            super::transitions::EndHeardBy::Creator
+                        } else {
+                            super::transitions::EndHeardBy::Follower
+                        },
+                    );
+                    event(tx, e)?;
+                    t.revision += 1;
+                    save(tx, &t)?;
+                }
+            }
+            if inserted != 0 {
+                super::peer_follows::turn_ended(
+                    tx,
+                    &room,
+                    &agent,
+                    &id,
+                    success,
+                    public_answer.as_ref(),
+                    now,
+                )?;
             }
             Ok(Outcome::Saved)
         }

@@ -114,3 +114,101 @@ fn a_task_that_ended_before_the_follow_is_reported_at_once() {
     );
     assert!(!follow(&f).live);
 }
+
+#[test]
+fn peer_turn_ended_notifies_peer_followers_without_closing_delegate_obligations() {
+    let f = Fixture::new();
+    f.begin("p");
+    f.register();
+    f.subscribe();
+    // Peer follower in another room following `child` as an agent.
+    f.apply(Operation::Begin {
+        owner: "owner".into(),
+        room: "other-room".into(),
+        agent: "watcher".into(),
+        prompt: "w".into(),
+        run: None,
+        now: 1,
+    });
+    f.apply(Operation::Subscribe {
+        task: "w".into(),
+        prompt: "w".into(),
+        registration: Registration {
+            id: "follow-child".into(),
+            task_id: "w".into(),
+            source_id: "child".into(),
+            obligation_id: None,
+            source_cursor: 0,
+            live: true,
+            peer: true,
+        },
+    });
+    // Cross-kernel follower of `child`.
+    f.apply(Operation::FollowPeer {
+        kernel: "remote-k".into(),
+        owner: "owner".into(),
+        subscription: "sub-remote".into(),
+        room: "room".into(),
+        agent: "child".into(),
+        generation: 1,
+        creator: false,
+    });
+
+    f.apply(Operation::PeerTurnEnded {
+        room: "room".into(),
+        agent: "child".into(),
+        occurrence: "task-terminal-turn-2".into(),
+        success: true,
+        public_answer: None,
+        now: 10,
+    });
+
+    // Parent's non-peer delegate obligation stays open while child still has unfinished work.
+    assert_eq!(f.task().obligations[0].status, "open");
+    // Same-kernel peer follower receives turn_ended and keeps its follow live.
+    let watcher_events: Vec<_> = f
+        .store
+        .agent_inbox("other-room", "watcher", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "peer_event")
+        .collect();
+    assert_eq!(watcher_events.len(), 1, "{watcher_events:?}");
+    assert_eq!(watcher_events[0].payload["event"], "turn_ended");
+    assert!(
+        f.store
+            .agent_registration("follow-child")
+            .unwrap()
+            .unwrap()
+            .live
+    );
+    // Cross-kernel follower gets one outbox row.
+    let outbox = f.store.peer_agent_outbox_due(100, 10).unwrap();
+    assert_eq!(outbox.len(), 1, "{outbox:?}");
+    assert_eq!(outbox[0].occurrence_id, "task-terminal-turn-2");
+
+    // Delivering the cross-kernel row and later recording SourceOutcome for the same occurrence
+    // must not queue a duplicate cross-kernel outbox row or duplicate watcher inbox event.
+    f.apply(Operation::PeerOutboxDelivered {
+        delivery: outbox[0].delivery_id.clone(),
+    });
+    f.apply(Operation::SourceOutcome {
+        room: "room".into(),
+        source: "child".into(),
+        occurrence: "task-terminal-turn-2".into(),
+        success: true,
+        public_answer: None,
+        now: 11,
+    });
+    assert!(f.store.peer_agent_outbox_due(100, 11).unwrap().is_empty());
+    let watcher_events_after: Vec<_> = f
+        .store
+        .agent_inbox("other-room", "watcher", 0)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "peer_event")
+        .collect();
+    assert_eq!(watcher_events_after.len(), 1, "{watcher_events_after:?}");
+    // SourceOutcome still settled the parent's delegate obligation normally.
+    assert_eq!(f.task().obligations[0].status, "settling");
+}
