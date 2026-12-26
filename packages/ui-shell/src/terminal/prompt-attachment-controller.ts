@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { originalScreenshot, originalImage, ScreenshotVersions, type ScreenshotVersion } from "../screenshot/editor/version.js"
-import { noteFile, noteMime, readNote, type PromptNote } from "@chariox/terminal-domain"
+import { noteFile, noteMime, readNote, sanitizeExternalFileName, type PromptNote } from "@chariox/terminal-domain"
 import type { PromptAttachmentPart } from "@chariox/kernel-transport/kernel-requests"
 import { createTerminalPromptAttachmentSourceUrl } from "./prompt-attachment-source.js"
 import type {
@@ -267,7 +267,7 @@ export class TerminalPromptAttachmentController {
       this.state().attachmentObjectUrls.add(previewUrl)
     }
     const id = this.deps.createId()
-    const filename = file.name || "attachment"
+    const filename = sanitizeExternalFileName(file.name) ?? "attachment"
     return {
       id,
       filename,
@@ -324,7 +324,7 @@ export class TerminalPromptAttachmentController {
 
 export function terminalPromptAttachmentKind(file: Pick<File, "name" | "type">): TerminalPromptAttachmentKind {
   const mime = file.type || ""
-  const name = file.name.toLowerCase()
+  const name = (sanitizeExternalFileName(file.name) ?? "").toLowerCase()
   if (mime === noteMime) {
     return "note"
   }
