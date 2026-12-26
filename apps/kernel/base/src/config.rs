@@ -174,6 +174,10 @@ pub struct DaemonConfig {
     pub os_name: String,
     #[cfg(any(test, feature = "test-support"))]
     pub machine_name_for_tests: Option<String>,
+    /// Per-kernel stand-in duplex voice endpoints for tests (avoids process-global env races).
+    #[cfg(any(test, feature = "test-support"))]
+    pub duplex_voice_endpoint_overrides_for_tests:
+        std::collections::HashMap<crate::voice_capabilities::DuplexFront, String>,
     /// Owns the state `for_tests` places on disk; the last clone to drop removes it.
     pub test_state_root: Option<std::sync::Arc<crate::test_temp_dir::TestTempDir>>,
     pub relay_url: Option<String>,
@@ -326,6 +330,8 @@ impl DaemonConfig {
             os_name: default_os_name(),
             #[cfg(any(test, feature = "test-support"))]
             machine_name_for_tests: None,
+            #[cfg(any(test, feature = "test-support"))]
+            duplex_voice_endpoint_overrides_for_tests: std::collections::HashMap::new(),
             test_state_root: None,
             relay_url: None,
             relay_token: None,

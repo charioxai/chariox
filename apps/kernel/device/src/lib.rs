@@ -71,7 +71,12 @@ pub fn build_device_services(
         #[cfg(any(test, feature = "test-support"))]
         {
             let _ = &dictation;
-            calls::CallService::with_test_modem(config.private_runtime_state_root().join("calls"))
+            calls::CallService::with_test_live_voice(
+                config.private_runtime_state_root().join("calls"),
+                voice_capabilities::DuplexSessionManager::with_endpoint_overrides(
+                    config.duplex_voice_endpoint_overrides_for_tests.clone(),
+                ),
+            )
         }
         #[cfg(not(any(test, feature = "test-support")))]
         unreachable!()

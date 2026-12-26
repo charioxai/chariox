@@ -161,6 +161,8 @@ impl DaemonConfig {
             host_machine_id: runtime_identity.machine_id.clone(),
             #[cfg(any(test, feature = "test-support"))]
             machine_name_for_tests: None,
+            #[cfg(any(test, feature = "test-support"))]
+            duplex_voice_endpoint_overrides_for_tests: std::collections::HashMap::new(),
             test_state_root: None,
             os_name: env::var("CHARIOX_OS_NAME")
                 .ok()

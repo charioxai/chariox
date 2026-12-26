@@ -66,8 +66,8 @@ fn only_the_room_owner_can_talk_with_its_agents() {
     assert_eq!(code(&error), "voice_conversation_agent_missing");
 }
 
-/// A harness whose kernel Vault is set up and unlocked, so key lookups say what is there.
-fn unlocked_vault_harness(temp: &crate::test_temp_dir::TestTempDir) -> LocalRouterTestHarness {
+/// A test config whose kernel Vault is set up and unlocked, so key lookups say what is there.
+fn unlocked_vault_config(temp: &crate::test_temp_dir::TestTempDir) -> crate::config::DaemonConfig {
     let vault_path = temp.path().join("vault.json");
     let vault = crate::config::UserCredentialVaultConfig {
         backend: crate::config::CredentialVaultBackend::CharioxEncrypted,
@@ -85,7 +85,12 @@ fn unlocked_vault_harness(temp: &crate::test_temp_dir::TestTempDir) -> LocalRout
     .unwrap();
     let mut config = crate::config::DaemonConfig::for_tests();
     config.user_config.credential_vault = vault;
-    LocalRouterTestHarness::with_config(config)
+    config
+}
+
+/// A harness whose kernel Vault is set up and unlocked, so key lookups say what is there.
+fn unlocked_vault_harness(temp: &crate::test_temp_dir::TestTempDir) -> LocalRouterTestHarness {
+    LocalRouterTestHarness::with_config(unlocked_vault_config(temp))
 }
 
 #[test]
@@ -241,14 +246,12 @@ struct LiveTurn {
 fn live_turn(label: &str, request: &'static str) -> LiveTurn {
     let temp = crate::test_temp_dir::TestTempDir::new(label);
     let stand_in = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    // The live engine reads its drill endpoint when the kernel starts; the whole process shares it, so each test that
-    // talks to the stand-in runs in one of its own.
-    std::env::set_var(
-        "CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI",
+    let mut config = unlocked_vault_config(&temp);
+    config.duplex_voice_endpoint_overrides_for_tests.insert(
+        crate::voice_capabilities::DuplexFront::OpenAiRealtime,
         format!("ws://{}/v1/realtime", stand_in.local_addr().unwrap()),
     );
-    let harness = unlocked_vault_harness(&temp);
-    std::env::remove_var("CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI");
+    let harness = LocalRouterTestHarness::with_config(config);
     let vault = harness.runtime_state().credential_vault_config();
     crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &vault)
         .unwrap()
@@ -322,7 +325,6 @@ impl LiveTurn {
 
 #[test]
 fn the_live_voice_passes_the_persons_request_to_the_agent_as_a_pane_turn_and_hears_its_answer() {
-    crate::test_support::isolated_env_test!();
     let turn = live_turn("voice-conversation-turn", "Move the deploy to Thursday.");
     turn.agent_writes("Done: the deploy is on Thursday now.");
     turn.harness
@@ -355,7 +357,6 @@ fn the_live_voice_passes_the_persons_request_to_the_agent_as_a_pane_turn_and_hea
 
 #[test]
 fn a_turn_that_stops_early_tells_the_voice_what_the_agent_last_wrote() {
-    crate::test_support::isolated_env_test!();
     let turn = live_turn("voice-conversation-stopped", "Summarize the release notes.");
     turn.agent_writes("You've hit your usage limit until 21:00.");
     let LocalDaemonResponse::SessionAttached { attachment } = turn
@@ -388,6 +389,62 @@ fn a_turn_that_stops_early_tells_the_voice_what_the_agent_last_wrote() {
         "The agent stopped before answering: You've hit your usage limit until 21:00."
     );
     conversation_ended(&turn.harness, &turn.conversation_id);
+}
+
+#[test]
+fn parallel_live_voice_kernels_each_reach_their_own_stand_in() {
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+    let mut handles = Vec::new();
+    for (label, request, answer) in [
+        (
+            "voice-conversation-parallel-a",
+            "Request for kernel A.",
+            "Answer from kernel A.",
+        ),
+        (
+            "voice-conversation-parallel-b",
+            "Request for kernel B.",
+            "Answer from kernel B.",
+        ),
+    ] {
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            let turn = live_turn(label, request);
+            turn.agent_writes(answer);
+            turn.harness
+                .dispatch(LocalDaemonRequest::FocusAgent(
+                    crate::local::FocusAgentRequest {
+                        session_id: turn.session_id.clone(),
+                        agent_id: turn.agent_id.clone(),
+                    },
+                ))
+                .unwrap();
+            let LocalDaemonResponse::PromptCompleted { .. } = turn
+                .harness
+                .dispatch(LocalDaemonRequest::CompletePrompt(
+                    crate::local::CompletePromptRequest {
+                        session_id: turn.session_id.clone(),
+                    },
+                ))
+                .unwrap()
+            else {
+                panic!("the agent's turn completes");
+            };
+            assert_eq!(turn.voice_hears(), answer);
+            conversation_ended(&turn.harness, &turn.conversation_id);
+        }));
+    }
+    let env_noise = std::thread::spawn(move || {
+        barrier.wait();
+        for _ in 0..8 {
+            let _ = crate::config::DaemonConfig::for_tests();
+        }
+    });
+    for handle in handles {
+        handle.join().unwrap();
+    }
+    env_noise.join().unwrap();
 }
 
 /// A device watching the conversation's feed, as a client holding Talk does; without one it ends after the grace.
