@@ -53,6 +53,14 @@ const STORE_CSS = `
   color: var(--muted);
   flex: none;
 }
+.terminal-os .store-search:focus-within {
+  border-color: var(--accent);
+  outline: var(--line-2) solid var(--accent);
+  outline-offset: calc(var(--px) * -1);
+}
+.terminal-os .store-search:focus-within > .icon {
+  color: var(--ink);
+}
 .store-search input {
   border: 0;
   background: transparent;
@@ -60,6 +68,12 @@ const STORE_CSS = `
   font: inherit;
   width: 100%;
   outline: none;
+}
+.terminal-os .store-search input:focus-visible {
+  outline: none;
+}
+.terminal-os .store-search input::-webkit-search-cancel-button {
+  appearance: none;
 }
 .store-window[data-compact="true"] .store-header {
   flex-wrap: nowrap;
