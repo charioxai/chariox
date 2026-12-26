@@ -39,6 +39,7 @@ pub struct ExternalImportHistoryEntry {
 }
 
 /// How a prompt ended, as history stores it.
+#[derive(Debug, Clone)]
 pub struct PromptEnding {
     pub ended_at_ms: u64,
     pub status: crate::git_observer::CompletedTurnSettlementStatus,
@@ -750,17 +751,30 @@ impl OperationalHistoryStore {
         agent_id: &str,
         prompt_id: &str,
     ) -> Result<Option<PromptEnding>, DaemonError> {
+        Ok(self
+            .prompt_ending_with_run(session_id, agent_id, prompt_id)?
+            .map(|(ending, _)| ending))
+    }
+
+    /// When and how the prompt ended, together with the provider run that settled it.
+    pub fn prompt_ending_with_run(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        prompt_id: &str,
+    ) -> Result<Option<(PromptEnding, Option<String>)>, DaemonError> {
         let event = self.load_prompt_settlement_event(session_id, agent_id, prompt_id)?;
         Ok(event.and_then(|event| {
             let field = |key: &str| event.metadata.get(key).cloned();
-            Some(PromptEnding {
+            let ending = PromptEnding {
                 ended_at_ms: field(super::PROMPT_SETTLED_AT_MS_METADATA_KEY)?.as_u64()?,
                 status: serde_json::from_value(field(
                     super::PROMPT_SETTLEMENT_STATUS_METADATA_KEY,
                 )?)
                 .ok()?,
                 outcome: serde_json::from_value(field(super::TURN_OUTCOME_METADATA_KEY)?).ok()?,
-            })
+            };
+            Some((ending, event.provider_run_id))
         }))
     }
 

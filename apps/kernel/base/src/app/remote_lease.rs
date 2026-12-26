@@ -15,6 +15,7 @@ use crate::session::CreateSessionRequest;
 mod agent_move_capabilities;
 mod caller_binding;
 mod file_copy;
+pub mod finished_turn_recovery;
 pub mod git_observation;
 mod held_run_stop;
 mod leased_process;
@@ -1039,6 +1040,18 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 .insert(agent.id.clone(), caller.clone());
         }
         self.app.leased_agents.insert(agent_id, agent.clone());
+        self.retain_leased_agent_binding(
+            &agent.id,
+            &finished_turn_recovery::RetainedLeasedAgentBinding {
+                execution_lease_id: lease_id.to_string(),
+                home_kernel_id: lease.home_kernel_id.clone(),
+                home_session_id: lease.home_session_id.clone(),
+                home_agent_id: lease.home_agent_id.clone(),
+                backing_session_id: agent.backing_session_id.clone(),
+                backing_agent_id: agent.backing_agent_id.clone(),
+                provider: agent.provider.clone(),
+            },
+        )?;
         if let Some(caller) = caller {
             self.retain_leased_agent_caller(
                 &agent.id,
@@ -1268,6 +1281,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
         self.app
             .leased_projection_deliveries
             .remove(leased_agent_id);
+        let _ = self
+            .app
+            .operational_history_store()
+            .delete_leased_projection_delivery(leased_agent_id);
+        let _ = self.retire_leased_agent_binding(leased_agent_id);
         self.app
             .leased_workflow_turns
             .retain(|_, binding| binding.leased_agent_id != leased_agent_id);

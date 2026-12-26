@@ -92,7 +92,7 @@ impl KernelRuntimeState {
                 .await
                 .map_err(|error| format!("completed receipt projection drain failed: {error}"))?;
             let (response, peer) = response;
-            let authority = crate::runtime::relay_peer_authority::RemoteProjectionAuthority {
+            let mut authority = crate::runtime::relay_peer_authority::RemoteProjectionAuthority {
                 peer,
                 expected_binding: Some(binding.clone()),
                 expected_prompt_id: Some(dispatch.prompt_id.clone()),
@@ -115,14 +115,30 @@ impl KernelRuntimeState {
                     ));
                 }
             };
+            let mut effective_run_id = worker_provider_run_id.to_string();
+            if let Some(successor) = self
+                .with_app_side_effect(|_| {
+                    authority.peer.authorize_worker(&binding.worker_kernel_id)?;
+                    self.rebind_remote_prompt_to_successor_run(
+                        &dispatch.session_id,
+                        &dispatch.agent_id,
+                        &binding,
+                        &effective_run_id,
+                        &event,
+                    )
+                })
+                .await
+                .map_err(|error| format!("completed worker successor rebind failed: {error}"))?
+            {
+                if let Some(expected_binding) = authority.expected_binding.as_mut() {
+                    expected_binding.active_worker_provider_run_id = Some(successor.clone());
+                }
+                effective_run_id = successor;
+            }
             let completes =
-                completed_receipt_projection_matches(dispatch, worker_provider_run_id, &event);
+                completed_receipt_projection_matches(dispatch, &effective_run_id, &event);
             if !completes
-                && !intermediate_receipt_projection_matches(
-                    dispatch,
-                    worker_provider_run_id,
-                    &event,
-                )
+                && !intermediate_receipt_projection_matches(dispatch, &effective_run_id, &event)
             {
                 return Err(
                     "worker projection did not prove completion of the exact home prompt and provider run"

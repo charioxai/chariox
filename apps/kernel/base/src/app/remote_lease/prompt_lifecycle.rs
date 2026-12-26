@@ -513,6 +513,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
                         }
                         projection.phase = LeasedPromptReceiptPhase::Completed;
                     }
+                } else if self
+                    .find_finished_leased_turn_for_prompt(leased_agent_id, home_prompt_id)?
+                    .is_some()
+                {
+                    projection.phase = LeasedPromptReceiptPhase::Completed;
                 }
             }
             return Ok(Some(projection));
@@ -1722,14 +1727,25 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     .to_string(),
             });
         }
-        let leased_agent = self
-            .app
-            .leased_agents
-            .get(leased_agent_id)
-            .cloned()
-            .ok_or_else(|| DaemonError::LeasedAgentNotFound {
+        let Some(leased_agent) = self.app.leased_agents.get(leased_agent_id).cloned() else {
+            if let Some(turn) =
+                self.find_finished_leased_turn_for_prompt(leased_agent_id, expected_home_prompt_id)?
+            {
+                if [
+                    turn.admitted_provider_run_id.as_str(),
+                    turn.final_provider_run_id.as_str(),
+                ]
+                .contains(&expected_worker_provider_run_id)
+                {
+                    return Err(DaemonError::NoActivePrompt {
+                        session_id: turn.binding.backing_session_id,
+                    });
+                }
+            }
+            return Err(DaemonError::LeasedAgentNotFound {
                 leased_agent_id: leased_agent_id.to_string(),
-            })?;
+            });
+        };
         // A relaunch keeps the home turn on a successor run. A home that has not heard of it, or
         // ended the turn before it could, still names the ended run.
         let stopped_run = self.run_a_stop_means(

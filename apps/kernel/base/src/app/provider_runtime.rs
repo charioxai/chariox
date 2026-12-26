@@ -452,6 +452,29 @@ impl DaemonApp {
             }
             crate::app::KernelSessionReadService::new(self).session_snapshot(run.session_id())?;
         }
+        if let Some((leased_agent_id, execution_lease_id)) = self
+            .leased_agents
+            .values()
+            .find(|leased| {
+                leased.backing_session_id == run.session_id()
+                    && Some(leased.backing_agent_id.as_str()) == run.agent_instance_id()
+            })
+            .map(|leased| (leased.id.clone(), leased.lease_id.clone()))
+        {
+            if let Err(error) = crate::app::RemoteLeaseRuntime::new(self)
+                .retain_leased_provider_run(&leased_agent_id, &execution_lease_id, &run)
+            {
+                crate::logging::warn_with_fields(
+                    "daemon.app",
+                    "failed to retain leased provider run identity",
+                    serde_json::json!({
+                        "leased_agent_id": leased_agent_id,
+                        "provider_run_id": run.id(),
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
         self.update_provider_run_projection(run.clone());
         Ok(run)
     }

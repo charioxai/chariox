@@ -54,15 +54,18 @@ pub struct RemoteCompletionHarvest {
 impl<'a> RemoteLeaseRuntime<'a> {
     // MP-08 / MP-10 / MP-11: native hook rows need the runtime-owned policy.
     pub fn leased_native_output_pump_target(
-        &self,
+        &mut self,
         leased_agent_id: &str,
         provider_run_id: &str,
     ) -> Result<Option<(String, Vec<String>)>, DaemonError> {
-        let leased = self.app.leased_agents.get(leased_agent_id).ok_or_else(|| {
-            DaemonError::LeasedAgentNotFound {
-                leased_agent_id: leased_agent_id.into(),
+        let Some(leased) = self.app.leased_agents.get(leased_agent_id).cloned() else {
+            if self.has_retained_finished_turn_or_delivery(leased_agent_id, provider_run_id)? {
+                return Ok(None);
             }
-        })?;
+            return Err(DaemonError::LeasedAgentNotFound {
+                leased_agent_id: leased_agent_id.into(),
+            });
+        };
         if !self.app.execution_leases.contains_key(&leased.lease_id) {
             return Err(DaemonError::ExecutionLeaseNotFound {
                 lease_id: leased.lease_id.clone(),
@@ -117,14 +120,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
         // Home drains poll every active remote turn, including held ones, so
         // this is where a freed capacity slot is noticed.
         self.admit_leased_turns_waiting_for_capacity();
-        let leased_agent = self
-            .app
-            .leased_agents
-            .get(leased_agent_id)
-            .cloned()
-            .ok_or_else(|| DaemonError::LeasedAgentNotFound {
-                leased_agent_id: leased_agent_id.to_string(),
-            })?;
+        let Some(leased_agent) = self.app.leased_agents.get(leased_agent_id).cloned() else {
+            return self.drain_finished_leased_turn_after_restart(
+                leased_agent_id,
+                provider_run_id,
+                replay_settled_completion,
+            );
+        };
         let lease = self
             .app
             .execution_leases
@@ -888,13 +890,13 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 })
                 .collect::<Vec<_>>();
             if let Some(agent) = self.app.leased_agents.get_mut(leased_agent_id) {
-                for completion_key in completion_keys {
+                for completion_key in &completion_keys {
                     if !agent
                         .projected_completion_keys
                         .iter()
-                        .any(|key| key == &completion_key)
+                        .any(|key| key == completion_key)
                     {
-                        agent.projected_completion_keys.push(completion_key);
+                        agent.projected_completion_keys.push(completion_key.clone());
                     }
                 }
                 if let Some(completion) = completions.last() {
@@ -921,6 +923,10 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     agent.active_home_prompt_promoted_at_ms = None;
                     agent.applied_home_steer_ids.clear();
                 }
+            }
+            for completion_key in &completion_keys {
+                self.projection_delivery(leased_agent_id)
+                    .note_projected_completion(completion_key);
             }
             // A single provider run can own an active home turn and queued
             // leased turns. Only the binding whose home prompt completed is
@@ -2216,10 +2222,19 @@ pub fn leased_provider_run_completion_key(
     provider_run_id: &str,
     message_id: &str,
 ) -> String {
-    format!(
-        "{}:{provider_run_id}:{message_id}",
-        leased_agent.backing_session_id
+    leased_provider_run_completion_key_for(
+        &leased_agent.backing_session_id,
+        provider_run_id,
+        message_id,
     )
+}
+
+pub(super) fn leased_provider_run_completion_key_for(
+    backing_session_id: &str,
+    provider_run_id: &str,
+    message_id: &str,
+) -> String {
+    format!("{backing_session_id}:{provider_run_id}:{message_id}")
 }
 
 fn leased_synthetic_completion_message_id(
@@ -2257,9 +2272,20 @@ fn leased_provider_run_history_chunk_key(
     provider_run_id: &str,
     chunk: &RelayProjectedOutputChunk,
 ) -> String {
+    leased_provider_run_history_chunk_key_for(
+        &leased_agent.backing_session_id,
+        provider_run_id,
+        chunk,
+    )
+}
+
+pub(super) fn leased_provider_run_history_chunk_key_for(
+    backing_session_id: &str,
+    provider_run_id: &str,
+    chunk: &RelayProjectedOutputChunk,
+) -> String {
     format!(
-        "{}:{provider_run_id}:{:?}:{}:{}",
-        leased_agent.backing_session_id,
+        "{backing_session_id}:{provider_run_id}:{:?}:{}:{}",
         chunk.kind,
         chunk.merge_key.as_deref().unwrap_or(""),
         stable_bytes_hash(&chunk.bytes)
@@ -2271,10 +2297,24 @@ fn leased_provider_run_stream_key(
     provider_run_id: &str,
     chunk: &RelayProjectedOutputChunk,
 ) -> String {
+    let prompt_key = leased_home_prompt_projection_key(leased_agent);
+    leased_provider_run_stream_key_for(
+        &leased_agent.backing_session_id,
+        Some(prompt_key.as_str()),
+        provider_run_id,
+        chunk,
+    )
+}
+
+pub(super) fn leased_provider_run_stream_key_for(
+    backing_session_id: &str,
+    home_prompt_key: Option<&str>,
+    provider_run_id: &str,
+    chunk: &RelayProjectedOutputChunk,
+) -> String {
     format!(
-        "{}:{provider_run_id}:{}:{:?}:{}",
-        leased_agent.backing_session_id,
-        leased_home_prompt_projection_key(leased_agent),
+        "{backing_session_id}:{provider_run_id}:{}:{:?}:{}",
+        home_prompt_key.unwrap_or("no-prompt"),
         chunk.kind,
         chunk.merge_key.as_deref().unwrap_or("")
     )
