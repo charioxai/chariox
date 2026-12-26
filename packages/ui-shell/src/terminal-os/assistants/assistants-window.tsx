@@ -90,12 +90,15 @@ export const AssistantsWindow = memo(function AssistantsWindow({
   )
   const minuteNow = useMinuteNow(panelVisible && visibleAssistants.length > 0)
 
+  const defaultAssistant = useMemo(() => defaultAssistantOf(assistants), [assistants])
+  const defaultKey = defaultAssistant ? assistantKey(defaultAssistant) : null
+
   // Row 1135: the window shows the assistant the person chose. A chosen one that its machine no longer lists is removed (the
   // Prompt bar says so too); nothing takes its place. Opened without a choice, it shows the default and records that choice.
   const selectedAssistant = useMemo(() => {
     if (selectedKey) return assistants.find(row => assistantKey(row) === selectedKey) ?? null
-    return defaultAssistantOf(visibleAssistants) ?? defaultAssistantOf(assistants) ?? null
-  }, [assistants, visibleAssistants, selectedKey])
+    return defaultAssistantOf(visibleAssistants) ?? defaultAssistant ?? null
+  }, [assistants, visibleAssistants, selectedKey, defaultAssistant])
   // Removed: listed here before and gone now. A new assistant not listed yet, or a key from before a reload, is not.
   const listedKeys = useRef(new Set<string>())
   for (const row of assistants) listedKeys.current.add(assistantKey(row))
@@ -200,6 +203,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                 visibleAssistants.map(row => {
                   const key = assistantKey(row)
                   const active = selectedAssistant !== null && assistantKey(selectedAssistant) === key
+                  const isDefault = defaultKey !== null && key === defaultKey
                   const dot = assistantStatusDot(row)
                   const settled = row.last_active_ms
                   return (
@@ -208,13 +212,13 @@ export const AssistantsWindow = memo(function AssistantsWindow({
                       className={`assistant-window-row${active ? " selected" : ""}`}
                       data-assistant-item={key}
                       aria-current={active ? "true" : undefined}
-                      aria-label={`${row.name}, ${row.machine}${row.is_default ? ", default" : ""}`}
+                      aria-label={`${row.name}, ${row.machine}${isDefault ? ", default" : ""}`}
                       onClick={() => onSelect(key)}
                     >
                       <span className="assistant-window-row-body">
                         <span className="assistant-window-row-top">
                           <span className="assistant-window-row-name">{row.name}</span>
-                          {row.is_default ? <small className="assistant-window-row-default">Default</small> : null}
+                          {isDefault ? <small className="assistant-window-row-default">Default</small> : null}
                           <span className="assistant-window-row-state">
                             {dot !== "idle" || settled === null || minuteNow - settled < 60_000
                               ? null
@@ -324,7 +328,7 @@ export const AssistantsWindow = memo(function AssistantsWindow({
               </span>
             </div>
             <div className="assistants-footer-meta">
-              {selectedAssistant.is_default ? (
+              {defaultKey !== null && assistantKey(selectedAssistant) === defaultKey ? (
                 <small className="assistants-footer-default-badge" data-assistant-default-badge>Default assistant</small>
               ) : (
                 <ActionButton

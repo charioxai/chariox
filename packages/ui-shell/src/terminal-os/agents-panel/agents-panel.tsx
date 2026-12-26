@@ -15,7 +15,7 @@ import { Fragment, memo, startTransition, useEffect, useLayoutEffect, useMemo, u
 import { createPortal } from "react-dom"
 import { favoriteRoomKey } from "@chariox/terminal-os-model"
 import {
-  agentsPanelView, assistantKey, formatElapsed, narrowFilters, noAgentsPanelFilters, personAgentKey,
+  agentsPanelView, assistantKey, defaultAssistantOf, formatElapsed, narrowFilters, noAgentsPanelFilters, personAgentKey,
   type AccountUsageSummary, type AgentSearchHit, type AgentsPanelChoice, type AgentsPanelChoices, type AgentsPanelGroup, type AgentsPanelProjectRef, type AgentsPanelRoomRef, type AgentsPanelRow, type AgentsPanelSection, type KernelId, type Navigator, type PersonAgentRow, type PersonAgents, type PersonAgentStatus, type PersonAssistantRow, type RoomChange,
 } from "@chariox/terminal-domain"
 import { filterAssistants, offeredAssistantMachines } from "@chariox/terminal-domain/assistants/assistant-filters"
@@ -380,6 +380,9 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
     : view.empty === "filters" ? <div className="agents-empty" data-empty="filters"><p>No agents in this selection.</p><ActionControl action="panel.filter"><SettingButton onClick={() => change(current => ({ ...current, filters: noAgentsPanelFilters }))}>Show all</SettingButton></ActionControl></div>
     : view.empty === "search" ? <p className="agents-empty" data-empty="search">Nothing matches “{query}”.</p>
     : null
+  const defaultAssistant = useMemo(() => defaultAssistantOf(assistants), [assistants])
+  const defaultAssistantKey = defaultAssistant ? assistantKey(defaultAssistant) : null
+
   return (
     <div ref={panel} className="agents-panel-body" data-group={group} data-chip={chip} {...cachedViewMarks("agents-panel", true)}>
       <PanelTop width={width} pinned={pinned} search={search} onSearch={onSearch} onPin={() => place.setPinned(!pinned)} onWidth={() => changeWidth(width === "compact" ? "expanded" : "compact")} onBack={onBack} />
@@ -391,6 +394,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
         machineMenuOpen={menu?.kind === "assistants-machine"}
         selectedKey={selectedAssistant}
         menuKey={activeAssistantMenuRow ? assistantKey(activeAssistantMenuRow) : null}
+        defaultAssistantKey={defaultAssistantKey}
         emptyText={assistantsEmptyText}
         onMachineMenu={anchorElement => {
           setPopover(null)

@@ -3,7 +3,7 @@
 // The agents panel's markup that the first paint (agents-panel-first-paint.tsx) and the whole panel (agents-panel.tsx, its own
 // chunk) both draw, so the panel looks the same before and after its chunk is in and nothing moves when it takes over.
 import { memo, type ReactNode } from "react"
-import { assistantKey, assistantStatusDot, formatElapsed, personAgentKey, waitingForText, type AgentsPanelChoice, type AgentsPanelGroup, type PersonAgentRow, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { assistantKey, assistantStatusDot, defaultAssistantOf, formatElapsed, personAgentKey, waitingForText, type AgentsPanelChoice, type AgentsPanelGroup, type PersonAgentRow, type PersonAssistantRow } from "@chariox/terminal-domain"
 import { AgentDot } from "../agent-dot.js"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
@@ -129,7 +129,7 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
  * The menu's Assistants section (Row 1135): sits above Room agents and their filters.
  * Its only filter is a small machine chip on the section header, beside the "+" New assistant button.
  */
-export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows, totalCount, machineLabel, machineFiltered, machineMenuOpen, selectedKey, menuKey = null, emptyText, onMachineMenu, onCreate, onOpen, onMenu, now: nowProp }: {
+export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows, totalCount, machineLabel, machineFiltered, machineMenuOpen, selectedKey, menuKey = null, defaultAssistantKey, emptyText, onMachineMenu, onCreate, onOpen, onMenu, now: nowProp }: {
   readonly rows: readonly PersonAssistantRow[]
   readonly totalCount: number
   readonly machineLabel: string
@@ -137,6 +137,7 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
   readonly machineMenuOpen: boolean
   readonly selectedKey: string | null
   readonly menuKey?: string | null
+  readonly defaultAssistantKey?: string | null
   readonly emptyText: string | null
   readonly onMachineMenu?: (anchor: HTMLElement) => void
   readonly onCreate?: () => void
@@ -146,6 +147,9 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
 }) {
   const minuteNow = useMinuteNow(nowProp === undefined && rows.length > 0)
   const now = nowProp ?? minuteNow
+  const resolvedDefaultKey = defaultAssistantKey !== undefined
+    ? defaultAssistantKey
+    : (() => { const winner = defaultAssistantOf(rows); return winner ? assistantKey(winner) : null })()
   return (
     <div className="agents-assistants" data-assistants-section role="group" aria-label="Assistants">
       <header className="agents-assistants-head">
@@ -189,7 +193,7 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
                     <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}>
                       <span className="assistant-menu-name">
                         <strong data-tooltip={row.name} data-tooltip-overflow>{row.name}</strong>
-                        {row.is_default ? <small className="assistant-default-tag">Default</small> : null}
+                        {resolvedDefaultKey !== null && key === resolvedDefaultKey ? <small className="assistant-default-tag">Default</small> : null}
                       </span>
                       <span className="room-agent-state" data-has-time={elapsed ? "true" : undefined}>
                         {elapsed ? <time dateTime={new Date(settled!).toISOString()} aria-label={`Updated ${elapsed} ago`}>{elapsed}</time> : null}
