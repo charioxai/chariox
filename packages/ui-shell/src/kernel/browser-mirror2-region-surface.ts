@@ -12,8 +12,41 @@ import { keepTileInkLayout, paddingOrigin, registerTileInkPositionGuard, tileInk
 // moved box) must not flash the bare placeholder.
 const HOLD_MS = 1500
 const held = new WeakMap<Element, {node: HTMLElement; timer?: ReturnType<typeof setTimeout>; cleanup?: () => void}>()
+const patchMeta = new WeakMap<HTMLElement, { element: Element; owner: Document; place?: () => void }>()
 export const releasePatch = (element: Element) => { const old = held.get(element); if (!old) return; held.delete(element); clearTimeout(old.timer); old.cleanup?.(); old.node.remove() }
 const release = releasePatch
+
+const isComposedInside = (ancestor: Element, node: Element): boolean => {
+  for (let cur: Element | null = node, depth = 0; cur && depth < 64; depth++) {
+    if (cur === ancestor) return true
+    const root = cur.getRootNode?.() as (Node & { host?: Element }) | undefined
+    cur = cur.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null)
+  }
+  return false
+}
+
+// Row 2423: true when an active mirrored [chariox-fullscreen] element in this document (or an enclosing
+// shadow root / iframe document) covers `element` without containing it.
+const coveredByFullscreen = (element: Element, owner: Document): boolean => {
+  let cur: Element | null = element
+  for (let hop = 0; cur && hop < 16; hop++) {
+    const doc: Document | null = cur.ownerDocument
+    if (!doc || doc === owner) break
+    let atInDoc: Element = cur
+    for (let depth = 0; depth < 16; depth++) {
+      const root = atInDoc.getRootNode?.() as (Node & { host?: Element; querySelector?: (sel: string) => Element | null }) | undefined
+      if (!root || root.nodeType !== 11 || !root.host) break
+      const shadowFs = root.querySelector?.('[chariox-fullscreen]')
+      if (shadowFs && !isComposedInside(shadowFs, atInDoc)) return true
+      atInDoc = root.host
+    }
+    const docFs = doc.querySelector?.('[chariox-fullscreen]')
+    if (docFs && docFs !== doc.documentElement && !isComposedInside(docFs, atInDoc)) return true
+    const frame: Element | null | undefined = doc.defaultView?.frameElement
+    cur = frame && frame.ownerDocument !== owner ? frame : null
+  }
+  return false
+}
 
 const overlayClipPath = (x: number, y: number, width: number, height: number, bounds: RegionClipBounds | undefined): { css: string; visible: boolean } => {
   if (!bounds) return { css: '', visible: true }
@@ -206,14 +239,42 @@ export const raisePatch = (node: HTMLElement) => {
   if (!node.hasAttribute('popover')) node.setAttribute('popover', 'manual')
   try { if (!node.matches(':popover-open')) node.showPopover() } catch { /* a document that refuses the top layer keeps the z-index */ }
 }
-/** Row 497: patches shown again after a page popover or modal entered the top layer, so they stay last in it. */
+/** Row 497: patches shown again after a page popover or modal entered the top layer, so they stay last in it.
+ * Row 2423: patches whose target lies outside an active [chariox-fullscreen] element are hidden/released instead of raised over fullscreen. */
 export const raisePatches = (doc: Document) => {
   const nodes = doc.documentElement?.querySelectorAll<HTMLElement>(':scope > [data-chariox-region-video][popover], :scope > [data-chariox-region-held][popover]')
   if (!nodes) return
   for (let i = 0; i < nodes.length; i += 1) {
     const node = nodes[i]!
+    const meta = patchMeta.get(node)
+    if (meta && coveredByFullscreen(meta.element, meta.owner)) {
+      if (node.hasAttribute('data-chariox-region-held')) {
+        releasePatch(meta.element)
+      } else if (meta.place) {
+        meta.place()
+      } else {
+        node.style.setProperty('visibility', 'hidden', 'important')
+        try { if (node.matches(':popover-open')) node.hidePopover() } catch { /* not in the top layer */ }
+      }
+      continue
+    }
     try { if (node.matches(':popover-open')) node.hidePopover() } catch { /* not in the top layer */ }
     raisePatch(node)
+  }
+}
+/** Row 2423: reconcile root region overlays and drop stale held snapshots when leaving fullscreen. */
+export const syncFullscreenPatches = (doc: Document) => {
+  const nodes = doc.documentElement?.querySelectorAll<HTMLElement>(':scope > [data-chariox-region-video], :scope > [data-chariox-region-held]')
+  if (!nodes) return
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]!
+    const meta = patchMeta.get(node)
+    if (!meta) continue
+    if (node.hasAttribute('data-chariox-region-held')) {
+      releasePatch(meta.element)
+    } else if (meta.place) {
+      meta.place()
+    }
   }
 }
 const patchBackdrop = (doc: Document) => {
@@ -335,6 +396,7 @@ const filmHole = (element: HTMLElement, owner: Document, video: () => HTMLVideoE
     spot: () => where()?.spot,
     open() {
       void close()
+      if (coveredByFullscreen(element, owner)) return
       const at = where()
       if (!at) return
       node = at.doc.createElement('div')
@@ -342,6 +404,7 @@ const filmHole = (element: HTMLElement, owner: Document, video: () => HTMLVideoE
       node.style.setProperty('forced-color-adjust', 'none', 'important')
       node.style.setProperty('background-color', FILM_KEY_COLOUR, 'important')
       node.setAttribute('data-chariox-region-video', '')
+      patchMeta.set(node, { element, owner })
       writePatchBox(node, at.box)
       patchBackdrop(at.doc); at.doc.documentElement.append(node); raisePatch(node)
       correctPatchBox(node, at.box)
@@ -619,12 +682,13 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     placeWatchOff = () => { watchingPlacement = false; stop(); placeWatchOff = () => {} }
   }
   const place = () => {
+    patchMeta.set(video, { element, owner, place })
     const r = rootRect(element, owner), view = r.doc.defaultView
     if (!view) return
     if (!placed) watchPlacement(r.doc)
-    // Row 532: an element transiently collapsed to 0x0 (e.g. display:none or reflow) reports (0, 0).
-    // Hide the root overlay instead of relocating this region's live video onto (0, 0) over another region.
-    if (!(r.width > 0 && r.height > 0)) {
+    // Row 532 / 2423: an element transiently collapsed to 0x0 or covered by an outside [chariox-fullscreen]
+    // element must hide its root overlay instead of painting at (0, 0) or above the fullscreen layer.
+    if (!(r.width > 0 && r.height > 0) || coveredByFullscreen(element, owner)) {
       if (video.isConnected) {
         video.style.setProperty('visibility', 'hidden', 'important')
         try { if (video.matches?.(':popover-open')) video.hidePopover?.() } catch { /* not in top layer */ }
@@ -660,8 +724,8 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
       const box = patchBox(element, owner, r.doc.documentElement, view, r.x + (clip?.x ?? 0), r.y + (clip?.y ?? 0), size.width, size.height)
       return box.shown ? { doc: r.doc, box } : null
     }
-    // Asked before a picture is captured and encoded: a region that retires off-screen or clipped away needs none.
-    const hold = holdDirectVideo || (overlay && stream && validPlacement) ? heldBox() : null
+    // Asked before a picture is captured and encoded: a region that retires off-screen, clipped away, or covered by fullscreen needs none.
+    const hold = !coveredByFullscreen(element, owner) && (holdDirectVideo || (overlay && stream && validPlacement)) ? heldBox() : null
     const willHold = Boolean(hold || (shadow && element === element.ownerDocument.body && stream))
     // Capture retirement still BEFORE detaching video.srcObject / stopping tracks so drawImage(video) can read live decoded pixels when snapshot() returns false.
     if (willHold && lastSnapshot && lastWidth > 0 && lastHeight > 0) {
@@ -722,12 +786,13 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
         snap.style.setProperty('object-fit', 'fill', 'important')
       }
       snap.setAttribute('data-chariox-region-held', '')
+      patchMeta.set(snap, { element, owner })
       let key = hold.box.key
       writePatchBox(snap, hold.box)
       release(element); patchBackdrop(doc); doc.documentElement.append(snap); raisePatch(snap)
       correctPatchBox(snap, hold.box)
       const follow = () => {
-        const next = snap.isConnected ? heldBox() : null
+        const next = snap.isConnected && !coveredByFullscreen(element, owner) ? heldBox() : null
         if (!next) { release(element); return }
         if (next.box.key === key) return
         key = next.box.key

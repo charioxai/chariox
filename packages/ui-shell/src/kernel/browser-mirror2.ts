@@ -20,7 +20,7 @@ import { browserTabShortcut, browserTabShortcutEvent } from '../kernel-browser/t
 import { supportsPointerCursor } from '../kernel-browser/mirror-policy.js'
 import { focusBeyond, isPaneKey, leavePageByPaneKey, pageKeyExit } from '../kernel-browser/page-key-exit.js'
 import { getCurrentMirrorKeyboardTarget, isPhoneKeyboardActive, notifyBrowserHardwareKey, notifyBrowserKeyboardFocus, notifyBrowserKeyboardTap, type BrowserKeyboardTarget } from '../kernel-browser/phone-keyboard-sink.js'
-import { hideViewerControls, isRegionOverlay, keepRegionSurfaceLayout, raisePatches } from './browser-mirror2-region-surface.js'
+import { hideViewerControls, isRegionOverlay, keepRegionSurfaceLayout, raisePatches, syncFullscreenPatches } from './browser-mirror2-region-surface.js'
 import { isTileInk, paddingOrigin, paintTileInk, tileOutsideBox } from './browser-mirror2-tile-ink.js'
 import type { Mirror2RegionSend, Mirror2RegionSlot } from './browser-mirror2-regions.js'
 import { Mirror2Wheel } from './browser-mirror2-wheel.js'
@@ -3243,8 +3243,13 @@ export class BrowserMirror2Renderer {
         }
       } catch { /* a fullscreen top-layer promotion the viewer cannot take keeps CSS [chariox-fullscreen] fixed layout */ }
     }
-    // Row 497: the page's own top-layer element just opened above the region patches; they show its composited pixels.
-    if (raised && element.ownerDocument) {
+    // Row 497 / 2423: when fullscreen exits, immediately re-place hidden patches at their restored coordinates;
+    // when a top-layer or fullscreen element opens, raise patches inside it and hide/drop patches outside fullscreen.
+    if (wasFullscreen && !isFullscreen && element.ownerDocument) {
+      syncFullscreenPatches(element.ownerDocument)
+      if (this.doc && element.ownerDocument !== this.doc) syncFullscreenPatches(this.doc)
+    }
+    if ((raised || (!wasFullscreen && isFullscreen)) && element.ownerDocument) {
       raisePatches(element.ownerDocument)
       if (this.doc && element.ownerDocument !== this.doc) raisePatches(this.doc)
     }
