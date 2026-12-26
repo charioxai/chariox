@@ -212,7 +212,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .shell[data-shell-locked="true"] { content-visibility: hidden; }
   .terminal-os .shell[data-phone-window="true"] > .dock:not([data-home-dragging="true"]) { content-visibility: hidden; }
   .terminal-os .dock-edge, .terminal-os .shell .window-resize-handle, .terminal-os .shell .inner-panel-width-splitter, .terminal-os .shell .desktop-tile-separator, .terminal-os .shell .window-header, .terminal-os .agents-panel :is([data-action="pin-panel"],[data-action="panel-width"]) { display: none; }
-  .terminal-os .ui-textarea { resize: none; }
+  /* Beat desktop textarea resize rules (.ui-textarea.ui-textarea, .room-setup-row textarea, and lazy program styles) regardless of stylesheet order. */
+  .terminal-os textarea:is(textarea, .ui-textarea.ui-textarea) { resize: none; }
   /* Preserve minimized phone windows' cached layout tree via content-visibility:hidden so switching back skips full layout reconstruction. */
   .terminal-os .shell .window-frame[hidden]:not([data-has-app-view]) { display: flex; content-visibility: hidden; visibility: hidden; pointer-events: none; }
   /* While a finger rests on a Desk app tile (touchstart -> touchend), pre-rasterize its hidden window behind Desk at 0.001 opacity so frame 1 is GPU-warm on lift (Row 1394). */

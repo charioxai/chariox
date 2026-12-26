@@ -78,7 +78,7 @@ function writeFieldValue(field: EditableField, nextText: string): void {
   if (view) field.dispatchEvent(new view.Event("input", { bubbles: true }))
 }
 
-const fieldDictationStyles = `
+export const fieldDictationStyles = `
 .terminal-os .phone-field-dictation {
   position: fixed;
   left: max(var(--density-gap), env(safe-area-inset-left));
@@ -109,7 +109,7 @@ const fieldDictationStyles = `
   font-weight: 500;
   box-shadow: var(--window-shadow);
   cursor: var(--cursor-pointer);
-  touch-action: manipulation;
+  touch-action: pan-x pan-y;
 }
 .terminal-os .phone-field-dictation-pill .icon { width: calc(var(--px) * 18); height: calc(var(--px) * 18); }
 `
