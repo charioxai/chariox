@@ -130,9 +130,8 @@ impl Worker {
         run_id: &str,
         prompt: &str,
     ) -> (Result<String, String>, String) {
-        self.app
-            .providers
-            .set_skill_prompt_bridge(std::sync::Arc::new(DeliverSkill));
+        let bridge = std::sync::Arc::new(DeliverSkill::for_app(&self.app));
+        self.app.providers.set_skill_prompt_bridge(bridge);
         let files = self.scratch.join(run_id);
         fs::create_dir_all(&files).unwrap();
         let context_file = files.join("hidden-context.txt");

@@ -20,15 +20,11 @@ impl SkillDispatchService {
             .agent_instance_id()
             .map(|id| self.agents.get_agent(id))
             .transpose()?;
-        let inventory = self.inventories.for_run(
-            run,
-            &session,
-            agent.as_ref(),
-            &self.config.snapshot(),
-            0,
-            false,
-        )?;
-        let home = worker_skill_home()?;
+        let config = self.config.snapshot();
+        let inventory =
+            self.inventories
+                .for_run(run, &session, agent.as_ref(), &config, 0, false)?;
+        let home = worker_skill_home(&config)?;
         let sync = skill_sync_context(authority);
         // A missing or damaged cache asks for retransmission; it is never delivered.
         let cached_skills = names
@@ -85,7 +81,7 @@ impl SkillDispatchService {
                 })
         });
         let context = match context {
-            Some(context) => materialize_composer_context(authority, lease_id, context)?,
+            Some(context) => materialize_composer_context(&home, authority, lease_id, context)?,
             None if known_home_skill => {
                 return Err(failure(
                     "the owning home kernel must complete Skills startup before dispatch",
@@ -108,6 +104,7 @@ impl SkillDispatchService {
 }
 
 fn materialize_composer_context(
+    home: &std::path::Path,
     authority: &RemoteWorkspaceLiveSyncContext,
     lease_id: &str,
     mut turn: ComposerSkillContext,
@@ -115,10 +112,9 @@ fn materialize_composer_context(
     if let Some(names) = &turn.names {
         names.check_transferred(&turn.manifest)?;
     }
-    let home = worker_skill_home()?;
     let sync = skill_sync_context(authority);
     let materialized = crate::skill::transfer::materialize_received_packages(
-        &home,
+        home,
         &sync,
         lease_id,
         &turn.manifest,
@@ -143,7 +139,7 @@ fn materialize_composer_context(
             continue;
         }
         let cached = crate::skill::transfer::read_cached_skill(
-            &home,
+            home,
             &sync,
             lease_id,
             &body.skill_id,
@@ -179,8 +175,11 @@ fn native_only_context(prompt: &str, entries: &[NativeSkillEntry]) -> SkillTurnC
     }
 }
 
-fn worker_skill_home() -> Result<std::path::PathBuf, DaemonError> {
-    crate::config::DaemonConfig::default_user_config_path()
+fn worker_skill_home(
+    config: &crate::config::DaemonConfig,
+) -> Result<std::path::PathBuf, DaemonError> {
+    config
+        .user_config_path()
         .parent()
         .map(std::path::Path::to_path_buf)
         .ok_or_else(|| failure("Skills require a resolved Chariox home"))
@@ -222,4 +221,26 @@ fn receipt_loads(
         }
     }
     Ok(loads)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::worker_skill_home;
+    use crate::config::DaemonConfig;
+
+    #[test]
+    fn worker_skill_home_uses_config_home_not_ambient_chariox_home() {
+        crate::test_support::isolated_env_test!();
+        let config = DaemonConfig::for_tests();
+        let expected_home = config
+            .user_config_path()
+            .parent()
+            .expect("test config has a home directory")
+            .to_path_buf();
+        let missing = expected_home.join("does-not-exist-ambient-chariox-home");
+        std::env::set_var("CHARIOX_HOME", &missing);
+
+        let actual = worker_skill_home(&config).expect("worker skill home resolves from config");
+        assert_eq!(actual, expected_home);
+    }
 }

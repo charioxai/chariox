@@ -50,7 +50,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
         if let Some(names) = &skill_names {
             names.check_transferred(&manifest)?;
         }
-        let home = skill_home()?;
+        let home = self.skill_home()?;
         let materialized = crate::skill::transfer::materialize_received_packages(
             &home,
             &context,
@@ -71,17 +71,19 @@ impl<'a> RemoteLeaseRuntime<'a> {
     }
 }
 
-fn skill_home() -> Result<std::path::PathBuf, DaemonError> {
-    crate::config::DaemonConfig::default_user_config_path()
-        .parent()
-        .map(std::path::Path::to_path_buf)
-        .ok_or(DaemonError::InvalidConfig {
-            field: "CHARIOX_HOME",
-            message: "Skills require a resolved Chariox home",
-        })
-}
-
 impl<'a> RemoteLeaseRuntime<'a> {
+    fn skill_home(&self) -> Result<std::path::PathBuf, DaemonError> {
+        self.app
+            .config
+            .user_config_path()
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .ok_or(DaemonError::InvalidConfig {
+                field: "CHARIOX_HOME",
+                message: "Skills require a resolved Chariox home",
+            })
+    }
+
     /// The only skill cache a managed provider of this leased agent may read.
     pub fn leased_skill_cache_root(
         &self,
@@ -105,7 +107,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             home_agent_id: lease.home_agent_id.clone(),
             leased_agent_id: leased_agent_id.to_string(),
         };
-        crate::skill::transfer::execution_cache_root(&skill_home()?, &context, &agent.lease_id)
+        crate::skill::transfer::execution_cache_root(&self.skill_home()?, &context, &agent.lease_id)
     }
 }
 
@@ -124,5 +126,57 @@ impl<'a> RemoteLeaseRuntime<'a> {
                     && agent.backing_agent_id == backing_agent_id
             })
             .map(|agent| agent.id.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::DaemonApp;
+    use crate::config::DaemonConfig;
+
+    #[cfg(unix)]
+    #[test]
+    fn leased_skill_cache_root_uses_kernel_config_home_not_ambient_chariox_home() {
+        crate::test_support::isolated_env_test!();
+        let mut config = DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let expected_home = config
+            .user_config_path()
+            .parent()
+            .expect("test config has a home directory")
+            .to_path_buf();
+        let mut app = DaemonApp::bootstrap(config).expect("daemon bootstrap");
+        // Point process-global CHARIOX_HOME at a missing path as a concurrent test might.
+        let missing = expected_home.join("does-not-exist-ambient-chariox-home");
+        std::env::set_var("CHARIOX_HOME", &missing);
+
+        let mut runtime = RemoteLeaseRuntime::new(&mut app);
+        let lease = runtime
+            .create_execution_lease("home-kernel", "home-room", "home-agent", false, "home-user")
+            .expect("execution lease");
+        let leased = runtime
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                Some("native-tui-idle".into()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("leased agent");
+        let root = runtime
+            .leased_skill_cache_root(&leased.id)
+            .expect("leased skill cache root must use the kernel's own home");
+        assert!(
+            root.starts_with(std::fs::canonicalize(&expected_home).unwrap()),
+            "expected cache root {} under kernel home {}",
+            root.display(),
+            expected_home.display()
+        );
     }
 }
