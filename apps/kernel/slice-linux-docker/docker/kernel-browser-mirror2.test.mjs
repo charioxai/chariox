@@ -9034,3 +9034,156 @@ test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Ru
   mirror.adoptLeavingPushed(stream, { scroll: [0, 300], ops: [{ op: 'scroll', id: 'n1', scroll: [0, 50] }] });
   assert.deepEqual(ended, [null, 'n1'], 'adoptLeavingPushed must end direct leases on both root and container scroll');
 });
+
+test('drain resync document_mode rebuilds a reset packet carrying the settled document_mode', async () => {
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const connection = { isOpen: () => true, send: async () => ({}), subscribe: () => () => {} };
+  const host = {
+    generation: 1,
+    protection: 'p1',
+    tabs: new Map([['t', tab]]),
+    scales: new Map([['t', 1]]),
+    pageSize: () => ({ width: 800, height: 600 }),
+    viewport: () => ({ css_width: 800, css_height: 600, device_scale_factor: 1 }),
+    displayTarget: async () => tab,
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T', 'D1']]),
+      sessionsByTarget: new Map([['T', 'S1']]),
+      resolvePageTarget: async () => ({ connection, sessionId: 'S1' }),
+    },
+  };
+  const service = { host, streams: new Map(), require: id => service.streams.get(id) };
+  const mirror = new Mirror2(service);
+  const stream = mirror.stream({ id: 's', scope: 'owner', audience: 'owner', tab_id: 't', expires: Date.now() + 60_000, policy: 'p1', initialDocument: 'D1' });
+  stream.document_id = 'D1';
+  stream.issued = 1;
+  stream.resetAt = 1;
+  stream.acked = 1;
+  stream.layoutKey = mirror.layoutKey('t');
+  stream.world = { connection, sessionId: 'S1', ref: 'obs', frame: { loaderId: 'D1', url: 'https://example.test/' } };
+  stream.header = { snapshot_complete: 'false', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  service.streams.set('s', stream);
+  mirror.world = async () => stream.world;
+  mirror.syncScriptFonts = async () => {};
+  mirror.protectTargets = async () => {};
+  mirror.prefetchSheets = () => {};
+  mirror.askWheelBackground = () => {};
+  mirror.sheetOps = async () => [];
+  mirror.markClosedHosts = async () => false;
+  mirror.frames.attach = async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] });
+  mirror.tiles = async () => [];
+  mirror.evaluate = async (_world, expression) => {
+    if (expression.includes('.drain(')) return { resync: 'document_mode' };
+    return {};
+  };
+  mirror.snapshotOnce = async () => ({
+    root: 'n1', copy: 2,
+    nodes: [{ id: 'n1', parent: null, kind: 'document', document_mode: 'quirks' }],
+    ops: [], sheets: [], resources: [], scroll: [0, 0], focused: null, focus_visible: false,
+    selection: null, fragment: null, snapshot_complete: true, document_mode: 'quirks',
+  });
+  const packet = await mirror.build(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 0 }, 'owner', undefined, Date.now(), 0);
+  assert.equal(packet.reset, true, 'document_mode resync must emit a reset packet');
+  assert.equal(packet.document_mode, 'quirks', 'reset packet after document_mode resync must carry quirks');
+});
+
+test('real observer detects streaming document_mode transition in drain() and wakes changed()', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  for (const [label, applyTransition, expectedMode] of [
+    ['quirks', (doc) => { doc.compatMode = 'BackCompat'; }, 'quirks'],
+    ['limited-quirks', (doc) => {
+      doc.compatMode = 'CSS1Compat';
+      doc.doctype = {
+        name: 'html',
+        publicId: '-//W3C//DTD XHTML 1.0 Transitional//EN',
+        systemId: 'http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd',
+      };
+    }, 'limited-quirks'],
+  ]) {
+    const defaultStyle = {
+      display: 'block', visibility: 'visible', opacity: '1', position: 'static', overflowX: 'visible', overflowY: 'visible',
+      transform: 'none', perspective: 'none', filter: 'none', backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none',
+      contain: 'none', willChange: 'auto', contentVisibility: 'visible', mixBlendMode: 'normal', fontFamily: 'sans-serif',
+      paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
+      borderLeftWidth: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px',
+    };
+    const listeners = new Map();
+    const doc = {
+      nodeType: 9,
+      URL: 'https://example.test/',
+      baseURI: 'https://example.test/',
+      location: { href: 'https://example.test/', hash: '' },
+      title: 'Stream',
+      compatMode: 'CSS1Compat',
+      doctype: null,
+      readyState: 'loading',
+      styleSheets: [],
+      adoptedStyleSheets: [],
+      fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+      activeElement: null,
+      visibilityState: 'visible',
+      fullscreenElement: null,
+      childNodes: [],
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, []); listeners.get(type).push(fn); },
+      removeEventListener() {},
+      getSelection: () => null,
+    };
+    const allNodes = [];
+    const makeEl = (tag, parent) => {
+      const el = {
+        nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+        attributes: [], childNodes: [], children: [], validity: { customError: false }, validationMessage: '',
+        parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null,
+        ownerDocument: doc, isConnected: true, assignedSlot: null, shadowRoot: null,
+        scrollLeft: 0, scrollTop: 0, scrollWidth: 300, scrollHeight: 150, clientLeft: 0, clientTop: 0, clientWidth: 300, clientHeight: 150,
+        offsetWidth: 300, offsetHeight: 150, getAttribute: () => null, hasAttribute: () => false, getRootNode: () => doc,
+        getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, width: 300, height: 150, right: 300, bottom: 150 }),
+        matches: () => false, querySelectorAll: () => [], _style: { ...defaultStyle },
+      };
+      if (parent) { parent.childNodes.push(el); parent.children.push(el); }
+      allNodes.push(el);
+      return el;
+    };
+    const html = makeEl('html', null);
+    const body = makeEl('body', html);
+    doc.documentElement = html;
+    doc.body = body;
+    doc.childNodes = [html];
+    html.parentNode = doc;
+    doc.getElementsByTagName = () => allNodes;
+    class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+    class FakePerformanceObserver { observe() {} disconnect() {} }
+    class FakeDOMMatrixReadOnly { constructor() { this.a = 1; this.b = 0; this.c = 0; this.d = 1; this.e = 0; this.f = 0; } }
+    const win = {
+      document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+      DOMMatrixReadOnly: FakeDOMMatrixReadOnly, AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+      ShadowRoot: function ShadowRoot() {}, devicePixelRatio: 1, innerWidth: 300, innerHeight: 150, scrollX: 0, scrollY: 0,
+      getComputedStyle: () => defaultStyle,
+      addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout,
+      requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout, performance: { now: () => 0 },
+    };
+    win.window = win; win.top = win; win.parent = win; doc.defaultView = win;
+    vm.runInNewContext(mirror2ObserverExpression('s-docmode'), { ...win, globalThis: win, window: win, document: doc });
+    const obs = win.__charioxMirror2.get('s-docmode');
+    try {
+      const snap1 = obs.snapshot();
+      assert.equal(snap1.document_mode, 'no-quirks', `${label}: initial CSS1Compat snapshot starts as no-quirks`);
+      assert.equal(obs.drain().resync, undefined, `${label}: no resync before transition`);
+
+      const waited = obs.waitDrain(200);
+      applyTransition(doc);
+      doc.readyState = 'interactive';
+      for (const fn of listeners.get('readystatechange') ?? []) fn();
+
+      assert.deepEqual(JSON.parse(JSON.stringify(await waited)), { resync: 'document_mode' }, `${label}: readystatechange wakes waitDrain() with resync document_mode`);
+
+      const snap2 = obs.snapshot();
+      assert.equal(snap2.document_mode, expectedMode, `${label}: resynced snapshot reports ${expectedMode}`);
+      assert.equal(obs.drain().resync, undefined, `${label}: no repeat resync after settled snapshot`);
+    } finally {
+      obs.dispose();
+    }
+  }
+});
