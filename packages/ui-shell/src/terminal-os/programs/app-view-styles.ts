@@ -9,6 +9,7 @@ export const appViewStyles = `
 .terminal-os .workspace-app-view .app-view-frame { position: relative; flex: 1; min-height: 0; width: 100%; height: 100%; background: transparent; }
 .terminal-os .workspace-app-view .app-view-frame > iframe { background: transparent; }
 .terminal-os .workspace-app-view .app-view-frame-staged { position: absolute; inset: 0; visibility: hidden; pointer-events: none; z-index: calc(var(--z-raised) * -1); }
+.app-view-standby-host { position: fixed; inset: 0; visibility: hidden; pointer-events: none; z-index: calc(var(--z-raised) * -1); contain: strict; }
 /* What the App asks has a strip of its own above the page: the page begins below it while the question stands there, so nothing of the App is covered. On the phone it is a sheet. */
 .terminal-os .workspace-app-view .app-view-requests { flex: 0 0 auto; box-sizing: border-box; max-height: 50%; overflow: auto; border-bottom: var(--rule); background: var(--paper); }
 .terminal-os .workspace-app-view .app-view-drop-overlay { position: absolute; inset: 0; z-index: var(--z-dropdown); display: grid; place-items: center; background: color-mix(in srgb, var(--panel) 84%, transparent); border: calc(var(--density-pad-block) / 2) dashed var(--accent); color: var(--ink); font-weight: 500; }

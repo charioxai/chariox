@@ -52,5 +52,12 @@ export interface MountedAppView {
 export interface PreloadedAppHost {
   dispose(): void
 }
+export interface DormantAppView {
+  /** Resolves when the verified host shell and empty srcdoc document are loaded (zero App JS executed). */
+  readonly ready: Promise<void>
+  isUsable(): boolean
+  dispose(): void
+}
 export function preloadAppHost(container: Element, hostUrl: string): PreloadedAppHost
-export function mountAppView(container: Element, options: { readonly hostUrl: string; readonly bundle: unknown; readonly trust: unknown; readonly allowedOrigins?: readonly string[]; readonly theme?: AppViewTheme; readonly call: (method: string, input: unknown, options?: AppViewBridgeCallOptions) => Promise<unknown>; readonly timeoutMs?: number; readonly confirmLeave?: AppViewConfirmLeave | null; readonly onContentReady?: (() => void) | null; readonly preloadedHost?: PreloadedAppHost | null }): MountedAppView
+export function prepareDormantAppView(container: Element, options: { readonly hostUrl: string; readonly bundle: unknown; readonly trust: unknown; readonly allowedOrigins?: readonly string[]; readonly theme?: AppViewTheme; readonly timeoutMs?: number }): DormantAppView
+export function mountAppView(container: Element, options: { readonly hostUrl: string; readonly bundle: unknown; readonly trust: unknown; readonly allowedOrigins?: readonly string[]; readonly theme?: AppViewTheme; readonly call: (method: string, input: unknown, options?: AppViewBridgeCallOptions) => Promise<unknown>; readonly timeoutMs?: number; readonly confirmLeave?: AppViewConfirmLeave | null; readonly onContentReady?: (() => void) | null; readonly preloadedHost?: PreloadedAppHost | null; readonly dormant?: DormantAppView | null }): MountedAppView

@@ -8,6 +8,9 @@ import { PERMISSIONS, SANDBOX, renderAppDocument } from './document.mjs';
 // client may establish the single private port. App window messages are ignored.
 // The port outlives mounting: it carries the page's backend calls and host push events.
 let attached = false;
+let dormant = false;
+let activated = false;
+let srcdocReady = false;
 let tornDown = false;
 let builtIn = false;
 let frame = null;
@@ -15,6 +18,7 @@ let page = null;
 let port = null;
 let portDelivered = false;
 let pendingScript = null;
+let pendingActivation = null;
 let stopRelay = () => {};
 let stopTheme = () => {};
 let contentReadySent = false;
@@ -31,12 +35,22 @@ function notifyContentReady() {
 }
 
 function deliverPortOnce() {
-  if (tornDown || portDelivered || !frame?.contentWindow || !page || pendingScript === null) return;
+  if (tornDown || !activated || portDelivered || !frame?.contentWindow || !page || pendingScript === null) return;
   portDelivered = true;
   const script = pendingScript;
   pendingScript = null;
   frame.contentWindow.postMessage({ type: 'chariox.app-view.port', script }, '*', [page.port2]);
   contentReadyFallbackTimer = setTimeout(notifyContentReady, 3000);
+}
+
+function onFrameReady() {
+  srcdocReady = true;
+  if (tornDown) return;
+  if (activated) {
+    deliverPortOnce();
+  } else {
+    try { port?.postMessage({ type: 'chariox.app-host.dormant-ready' }); } catch {}
+  }
 }
 
 // Serves the page's calls over `nextPort` and, for a built-in App, mirrors theme pushes onto the frame.
@@ -55,9 +69,30 @@ function bindPort(nextPort) {
   stopTheme = () => nextPort.removeEventListener('message', onThemeMessage);
 }
 
+function activateDormant(nextPort, theme) {
+  if (tornDown || !frame || !page || !dormant || activated) {
+    try { nextPort?.close(); } catch {}
+    return;
+  }
+  activated = true;
+  dormant = false;
+  const oldPort = port;
+  try { oldPort?.close(); } catch {}
+  if (theme && builtIn) {
+    const nextTheme = filterThemePayload(theme, { builtIn: true });
+    if (nextTheme) {
+      document.documentElement.style.colorScheme = nextTheme.base;
+      frame.style.colorScheme = nextTheme.base;
+    }
+  }
+  bindPort(nextPort);
+  if (srcdocReady) deliverPortOnce();
+  port.postMessage({ type: 'chariox.app-host.mounted' });
+}
+
 addEventListener('message', async event => {
   if (frame && event.source === frame.contentWindow && event.data?.type === 'chariox.app-view.ready') {
-    deliverPortOnce();
+    onFrameReady();
     return;
   }
   if (frame && event.source === frame.contentWindow && event.data?.type === 'chariox.app-view.content-ready') {
@@ -65,8 +100,24 @@ addEventListener('message', async event => {
     return;
   }
   if (event.source !== parent || event.source === window || event.origin !== location.origin) return;
+  if (event.data?.type === 'chariox.app-host.activate' && event.ports.length === 1) {
+    if (!attached || !dormant || activated || tornDown) {
+      try { event.ports[0]?.close(); } catch {}
+      return;
+    }
+    if (!frame || !page) {
+      if (pendingActivation) {
+        try { event.ports[0]?.close(); } catch {}
+        return;
+      }
+      pendingActivation = { port: event.ports[0], theme: event.data.theme ?? null };
+      return;
+    }
+    activateDormant(event.ports[0], event.data.theme ?? null);
+    return;
+  }
   if (event.data?.type === 'chariox.app-host.reattach-port' && event.ports.length === 1) {
-    if (!attached || tornDown || !frame || !page) return;
+    if (!attached || dormant || tornDown || !frame || !page) return;
     const oldPort = port;
     stopRelay();
     stopTheme();
@@ -76,7 +127,7 @@ addEventListener('message', async event => {
     return;
   }
   if (event.data?.type === 'chariox.app-host.disconnect-guest') {
-    if (!attached || tornDown || !frame?.contentWindow) return;
+    if (!attached || dormant || tornDown || !frame?.contentWindow) return;
     const payload = Number.isSafeInteger(event.data.id) && event.data.id >= 0
       ? { type: 'chariox.app-view.host-disconnected', id: event.data.id }
       : { type: 'chariox.app-view.host-disconnected' };
@@ -85,6 +136,8 @@ addEventListener('message', async event => {
   }
   if (attached || event.data?.type !== 'chariox.app-host.attach' || event.ports.length !== 1) return;
   attached = true;
+  dormant = event.data.dormant === true;
+  activated = !dormant;
   port = event.ports[0];
   try {
     const source = await verifyView(event.data.bundle, event.data.trust);
@@ -97,15 +150,20 @@ addEventListener('message', async event => {
       nextFrame.style.colorScheme = initialTheme.base;
     }
     nextFrame.srcdoc = await renderAppDocument(source, event.data.allowedOrigins, initialTheme, { deliverScriptViaPort: true, reportsLinks: builtIn });
+    if (tornDown) return;
     frame = nextFrame;
     page = new MessageChannel();
     pendingScript = source.script;
-    bindPort(port);
+    if (!dormant) bindPort(port);
     addEventListener('pagehide', ev => {
       // Keep the relay and ports intact when entering bfcache so Back restores a live view.
       if (ev.persisted || tornDown) return;
       tornDown = true;
       pendingScript = null;
+      if (pendingActivation) {
+        try { pendingActivation.port?.close(); } catch {}
+        pendingActivation = null;
+      }
       if (contentReadyFallbackTimer !== null) {
         clearTimeout(contentReadyFallbackTimer);
         contentReadyFallbackTimer = null;
@@ -116,12 +174,26 @@ addEventListener('message', async event => {
       try { port?.close(); } catch {}
     });
     // Deliver as soon as bootstrap signals ready, with load as fallback if an older document does not signal early.
-    frame.addEventListener('load', deliverPortOnce, { once: true });
+    frame.addEventListener('load', onFrameReady, { once: true });
     document.body.append(frame);
-    port.postMessage({ type: 'chariox.app-host.mounted' });
+    if (dormant) {
+      if (pendingActivation) {
+        const queued = pendingActivation;
+        pendingActivation = null;
+        activateDormant(queued.port, queued.theme);
+      }
+    } else {
+      port.postMessage({ type: 'chariox.app-host.mounted' });
+    }
   } catch (error) {
-    port.postMessage({ type: 'chariox.app-host.failed', reason: error instanceof Error ? error.message : 'App view verification failed' });
+    const reason = error instanceof Error ? error.message : 'App view verification failed';
+    port.postMessage({ type: 'chariox.app-host.failed', reason });
     port.close();
+    if (pendingActivation) {
+      try { pendingActivation.port.postMessage({ type: 'chariox.app-host.failed', reason }); } catch {}
+      try { pendingActivation.port.close(); } catch {}
+      pendingActivation = null;
+    }
   }
 });
 parent.postMessage({ type: 'chariox.app-host.ready' }, location.origin);

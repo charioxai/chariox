@@ -89,7 +89,7 @@ export interface AppViewSessionCallbacks {
   readonly windowId?: string
   readonly storage?: ClientStorage | null
   readonly restoreTimeoutMs?: number
-  readonly mount: (view: Pick<NativeAppView, "viewId" | "bundle" | "trust" | "tier" | "call">, options?: { readonly staged?: boolean }) => MountedAppView
+  readonly mount: (view: Pick<NativeAppView, "viewId" | "generation" | "packageDigest" | "bundle" | "trust" | "tier" | "call">, options?: { readonly staged?: boolean }) => MountedAppView
   /** Answers why this client may not open an App of the kernel's tier (an untrusted App outside Chariox Desktop), or null. */
   readonly refuse?: (tier: AppViewTier) => string | null
   readonly onOpening?: () => void
@@ -422,8 +422,10 @@ export function startAppViewSession({
   // APP_UPDATE_PREPARING engages the edit fence immediately; APP_VIEW_STALE mounts the new release.
   // On protocol >= 1024 kernels, non-lease calls carry `scope_id` (`opened.viewId`) and an idempotent `operation_id`,
   // reconciling ambiguous transport errors through `GetAppViewOperation` before surfacing failure.
-  const refreshedWhenStale = (opened: NativeAppView): Pick<NativeAppView, "viewId" | "bundle" | "trust" | "tier" | "call"> => ({
+  const refreshedWhenStale = (opened: NativeAppView): Pick<NativeAppView, "viewId" | "generation" | "packageDigest" | "bundle" | "trust" | "tier" | "call"> => ({
     viewId: opened.viewId,
+    generation: opened.generation,
+    ...(opened.packageDigest !== undefined ? { packageDigest: opened.packageDigest } : {}),
     bundle: opened.bundle,
     trust: opened.trust,
     tier: opened.tier,
