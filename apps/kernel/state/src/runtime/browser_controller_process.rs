@@ -816,6 +816,24 @@ impl BrowserControllerProcessStdioBackend {
                         }),
                     });
                 }
+                if matches!(method, "health" | "browser.reconcile") {
+                    // Row 2413: a timed-out barrier RPC leaves the controller wedged
+                    // behind `activeBarrier = true`. Kill and clear the child so the
+                    // next start/retry gets a clean controller instead of timing out too.
+                    self.shutdown_handle.clear();
+                    if let Some(mut wedged) = self.process.take() {
+                        wedged
+                            .pending_responses
+                            .fail_all(&format!("browser controller `{method}` timed out"));
+                        kill_owned_child(
+                            &mut wedged
+                                .child
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()),
+                            &mut wedged.owned_group,
+                        );
+                    }
+                }
                 return Err(format!(
                     "browser controller `{method}` timed out after {}ms",
                     timeout.as_millis()

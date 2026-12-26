@@ -18,6 +18,7 @@ impl RoomEnvironment {
         ) {
             return;
         }
+        let was_starting = self.lifecycle == EnvironmentLifecycle::Starting;
         self.runtime_generation = self.runtime_generation.saturating_add(1);
         self.browser_controller_recovering = false;
         self.element_references.clear();
@@ -29,6 +30,26 @@ impl RoomEnvironment {
             self.emit_action_changed(&action_id, EnvironmentActionState::Failed);
         }
         self.emit(EnvironmentEventKind::InputOwnershipChanged);
+        if was_starting {
+            // Row 2413: a kernel restart in the middle of an unfinished start never
+            // leaves the Room wedged in Starting or Degraded with "starting" components.
+            self.lifecycle = EnvironmentLifecycle::Failed;
+            self.emit(EnvironmentEventKind::RuntimeInvalidated);
+            self.emit(EnvironmentEventKind::LifecycleChanged {
+                lifecycle: self.lifecycle,
+            });
+            self.update_component_health(
+                EnvironmentComponent::BrowserController,
+                EnvironmentComponentHealthState::Unavailable,
+                Some("kernel_restarted"),
+            );
+            self.update_component_health(
+                EnvironmentComponent::Browser,
+                EnvironmentComponentHealthState::Unavailable,
+                Some("kernel_restarted"),
+            );
+            return;
+        }
         self.lifecycle = EnvironmentLifecycle::Degraded;
         self.emit(EnvironmentEventKind::RuntimeInvalidated);
         self.emit(EnvironmentEventKind::LifecycleChanged {

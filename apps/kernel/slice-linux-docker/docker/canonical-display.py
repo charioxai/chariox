@@ -293,6 +293,14 @@ if __name__ == "__main__":
             raise DisplayError("canonical display requires width and height")
         apply(int(sys.argv[1]), int(sys.argv[2]))
         print(json.dumps({"width": int(sys.argv[1]), "height": int(sys.argv[2])}))
+    except FileNotFoundError as error:
+        missing = error.filename or "display command"
+        print(f"display_program_missing: required display program `{missing}` is not installed", file=sys.stderr)
+        sys.exit(1)
+    except subprocess.TimeoutExpired as error:
+        cmd = error.cmd[0] if isinstance(error.cmd, (list, tuple)) and error.cmd else "display command"
+        print(f"display_program_timeout: display command `{cmd}` timed out", file=sys.stderr)
+        sys.exit(1)
     except BaseException as error:
         # Never expose private token tables, backend payloads or HTTP errors.
         diagnostic = str(error) if isinstance(error, DisplayError) else "canonical physical display apply failed"

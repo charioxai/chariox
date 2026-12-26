@@ -107,10 +107,15 @@ async fn a_start_fails_at_once_on_a_browser_error_that_waiting_cannot_fix() {
 #[tokio::test]
 async fn refused_physical_viewport_does_not_publish_a_new_canonical_revision() {
     let (started, tool, state, session_id) = start_with_reconcile_failures("", 0).await;
-    started.expect("initial viewport should start");
-    state
-        .transition_room_environment(&session_id, crate::session::EnvironmentLifecycle::Ready)
-        .expect("fixture reaches Ready after controller startup");
+    let LocalDaemonResponse::RoomEnvironmentUpdated { environment } =
+        started.expect("initial viewport should start")
+    else {
+        panic!("expected Environment projection");
+    };
+    assert_eq!(
+        environment.lifecycle,
+        crate::session::EnvironmentLifecycle::Ready
+    );
     state
         .reconcile_room_environment_actors(&session_id, Some(crate::session::DEFAULT_LOCAL_USER_ID))
         .expect("local actor participates");
@@ -235,4 +240,356 @@ async fn refused_physical_viewport_does_not_publish_a_new_canonical_revision() {
     assert!(committed.health.iter().any(|health| health.component
         == crate::session::EnvironmentComponent::Browser
         && health.state == crate::session::EnvironmentComponentHealthState::Ready));
+}
+
+#[tokio::test]
+async fn row_2413_start_without_controller_fails_immediately_instead_of_hanging_in_starting() {
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot"),
+    ));
+    let (session_id, terminal_stream) = {
+        let mut app = app.lock().await;
+        let (session, _agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new("no-ctrl-ws", "no-ctrl-wt"))
+            .expect("session should be created");
+        (session.id().to_string(), app.terminal_stream_store())
+    };
+    let state = owned_runtime_state(&app).await;
+    let observer = state.clone();
+    let runtime = SessionRuntime::with_queue_limit_and_focus_projection(
+        state,
+        1,
+        FocusedAgentProjection::default(),
+        SessionStateProjectionStore::default(),
+        AgentRuntimeProjectionStore::default(),
+        terminal_stream,
+    );
+    let request =
+        LocalDaemonRequest::StartRoomEnvironment(crate::local::StartRoomEnvironmentRequest {
+            session_id: session_id.clone(),
+            viewport: crate::local::RoomEnvironmentViewportRequest {
+                css_width: 1280,
+                css_height: 800,
+                device_scale_factor: 1,
+                desktop_pixel_width: 1280,
+                desktop_pixel_height: 800,
+            },
+        });
+    let error = runtime
+        .dispatch_session_command(
+            KernelCommand::from_local_request("row2413-no-controller", None, None, &request),
+            request,
+        )
+        .await
+        .expect_err("start without controller or slice must fail with a clear reason");
+    assert!(
+        error
+            .to_string()
+            .contains("environment_controller_not_configured"),
+        "expected clear unconfigured controller error, got: {error}"
+    );
+    let snapshot = observer
+        .room_environment_snapshot(&session_id)
+        .expect("Room Environment snapshot");
+    assert_eq!(
+        snapshot.lifecycle,
+        crate::session::EnvironmentLifecycle::Failed
+    );
+    for component in [
+        crate::session::EnvironmentComponent::BrowserController,
+        crate::session::EnvironmentComponent::Browser,
+    ] {
+        let health = snapshot
+            .health
+            .iter()
+            .find(|h| h.component == component)
+            .expect("component health");
+        assert_eq!(
+            health.state,
+            crate::session::EnvironmentComponentHealthState::Unavailable
+        );
+        assert_eq!(
+            health.diagnostic_code.as_deref(),
+            Some("controller_not_configured")
+        );
+    }
+}
+
+#[tokio::test]
+async fn row_2413_local_controller_start_reaches_ready_and_grants_desktop_and_tab_takeover() {
+    let (response, _tool, state, session_id) = start_with_reconcile_failures("", 0).await;
+    let LocalDaemonResponse::RoomEnvironmentUpdated { environment } =
+        response.expect("local controller start must succeed")
+    else {
+        panic!("expected Environment projection");
+    };
+    assert_eq!(
+        environment.lifecycle,
+        crate::session::EnvironmentLifecycle::Ready
+    );
+    assert!(environment
+        .health
+        .iter()
+        .all(|h| h.state == crate::session::EnvironmentComponentHealthState::Ready));
+    let tab_id = environment
+        .focused_tab_id
+        .clone()
+        .expect("focused tab from Chromium reconcile");
+    let actor = crate::session::EnvironmentActor::new(
+        crate::session::human_environment_actor_id(crate::session::DEFAULT_LOCAL_USER_ID),
+        crate::session::EnvironmentActorKind::Human,
+        "Local user",
+    );
+    let (desktop_outcome, _) = state
+        .request_room_environment_takeover_as_actor(
+            &session_id,
+            actor.clone(),
+            crate::session::InputTarget::Desktop,
+        )
+        .expect("Desktop takeover must succeed once StartRoomEnvironment settles to Ready");
+    assert_eq!(desktop_outcome, crate::session::TakeoverOutcome::Granted);
+    let (tab_outcome, _) = state
+        .request_room_environment_takeover_as_actor(
+            &session_id,
+            actor,
+            crate::session::InputTarget::BrowserTab(tab_id),
+        )
+        .expect("BrowserTab takeover must succeed once StartRoomEnvironment settles to Ready");
+    assert_eq!(tab_outcome, crate::session::TakeoverOutcome::Granted);
+}
+
+#[tokio::test]
+async fn row_2413_missing_or_timed_out_display_program_fails_immediately_with_clear_diagnostic() {
+    for code in ["display_program_missing", "display_program_timeout"] {
+        let (response, tool, state, session_id) = start_with_reconcile_failures(code, 5).await;
+        let error = response.expect_err("missing/timed-out display program must fail start");
+        assert!(error.to_string().contains(code), "{error}");
+        assert_eq!(
+            reconcile_count(&tool),
+            1,
+            "{code} must fail at once without burning the retry budget"
+        );
+        let environment = state.room_environment_snapshot(&session_id).unwrap();
+        assert_eq!(
+            environment.lifecycle,
+            crate::session::EnvironmentLifecycle::Failed
+        );
+        for component in [
+            crate::session::EnvironmentComponent::Browser,
+            crate::session::EnvironmentComponent::Desktop,
+        ] {
+            let health = environment
+                .health
+                .iter()
+                .find(|h| h.component == component)
+                .expect("component health");
+            assert_eq!(
+                health.state,
+                crate::session::EnvironmentComponentHealthState::Unavailable
+            );
+            assert_eq!(health.diagnostic_code.as_deref(), Some(code));
+        }
+    }
+}
+
+#[tokio::test]
+async fn row_2413_hung_controller_timeout_kills_wedged_child_so_next_start_reaches_ready() {
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot"),
+    ));
+    let (session_id, terminal_stream) = {
+        let mut app = app.lock().await;
+        let (session, _agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(CreateSessionRequest::new("hung-ctrl-ws", "hung-ctrl-wt"))
+            .expect("session should be created");
+        (session.id().to_string(), app.terminal_stream_store())
+    };
+    let tool = TestBrowserControllerTool::new();
+    let hang_flag = tool.root.join("hang-health");
+    std::fs::write(&hang_flag, "1").unwrap();
+    let script = std::fs::read_to_string(&tool.path).unwrap().replace(
+        "    *'\"method\":\"health\"'*)",
+        &format!(
+            "    *'\"method\":\"health\"'*)\n      if [ -f '{}' ]; then sleep 10; fi",
+            hang_flag.display()
+        ),
+    );
+    std::fs::write(&tool.path, script).unwrap();
+    let mut state = owned_runtime_state(&app).await;
+    state.set_browser_controller_process_store_for_test(
+        crate::runtime::browser_controller_process::BrowserControllerProcessStore::new(
+            &tool.path,
+            Vec::new(),
+            Duration::from_millis(600),
+        ),
+    );
+    let observer = state.clone();
+    let runtime = SessionRuntime::with_queue_limit_and_focus_projection(
+        state,
+        1,
+        FocusedAgentProjection::default(),
+        SessionStateProjectionStore::default(),
+        AgentRuntimeProjectionStore::default(),
+        terminal_stream,
+    );
+    let req = || {
+        LocalDaemonRequest::StartRoomEnvironment(crate::local::StartRoomEnvironmentRequest {
+            session_id: session_id.clone(),
+            viewport: crate::local::RoomEnvironmentViewportRequest {
+                css_width: 1280,
+                css_height: 800,
+                device_scale_factor: 1,
+                desktop_pixel_width: 1280,
+                desktop_pixel_height: 800,
+            },
+        })
+    };
+    let first_err = runtime
+        .dispatch_session_command(
+            KernelCommand::from_local_request("hung-start-1", None, None, &req()),
+            req(),
+        )
+        .await
+        .expect_err("hung controller must time out in bounded time");
+    assert!(
+        first_err.to_string().contains("timed out"),
+        "expected timeout reason, got: {first_err}"
+    );
+    assert_eq!(
+        observer
+            .room_environment_snapshot(&session_id)
+            .unwrap()
+            .lifecycle,
+        crate::session::EnvironmentLifecycle::Failed
+    );
+    // Clear the hang flag: the wedged child was killed, so a fresh StartRoomEnvironment
+    // from Failed must succeed and reach Ready without needing manual Stop/Retry.
+    std::fs::remove_file(&hang_flag).unwrap();
+    let second = runtime
+        .dispatch_session_command(
+            KernelCommand::from_local_request("hung-start-2", None, None, &req()),
+            req(),
+        )
+        .await
+        .expect("fresh start after timeout must recover to Ready");
+    let LocalDaemonResponse::RoomEnvironmentUpdated { environment } = second else {
+        panic!("expected Environment projection");
+    };
+    assert_eq!(
+        environment.lifecycle,
+        crate::session::EnvironmentLifecycle::Ready
+    );
+}
+
+#[tokio::test]
+async fn row_2413_kernel_restart_mid_start_settles_to_failed_and_restarts_cleanly_to_ready() {
+    let config = DaemonConfig::for_tests();
+    let session_id = {
+        let app = Arc::new(Mutex::new(
+            DaemonApp::bootstrap(config.clone()).expect("daemon should boot"),
+        ));
+        let session_id = {
+            let mut app = app.lock().await;
+            let (session, _agent) = crate::app::KernelSessionService::new(&mut app)
+                .create_session(CreateSessionRequest::new(
+                    "restart-mid-ws",
+                    "restart-mid-wt",
+                ))
+                .expect("session");
+            session.id().to_string()
+        };
+        let state = owned_runtime_state(&app).await;
+        let viewport = crate::session::CanonicalViewport::new(1280, 800, 1, 1280, 800).unwrap();
+        // Simulate a kernel crash while lifecycle == Starting was persisted in SQLite.
+        let started = state
+            .start_room_environment(&session_id, viewport)
+            .expect("starting environment persisted");
+        assert_eq!(
+            started.lifecycle,
+            crate::session::EnvironmentLifecycle::Starting
+        );
+        session_id
+    };
+    // Reboot on the same durable state DB.
+    let app = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(config).expect("daemon should reboot"),
+    ));
+    let terminal_stream = app.lock().await.terminal_stream_store();
+    let tool = TestBrowserControllerTool::new();
+    let mut state = owned_runtime_state(&app).await;
+    state.set_browser_controller_process_store_for_test(
+        crate::runtime::browser_controller_process::BrowserControllerProcessStore::new(
+            &tool.path,
+            Vec::new(),
+            Duration::from_secs(5),
+        ),
+    );
+    let after_restart = state
+        .room_environment_snapshot(&session_id)
+        .expect("restored Environment");
+    assert_eq!(
+        after_restart.lifecycle,
+        crate::session::EnvironmentLifecycle::Failed,
+        "interrupted Starting must settle to Failed on restart, not stay Starting or Degraded"
+    );
+    for component in [
+        crate::session::EnvironmentComponent::BrowserController,
+        crate::session::EnvironmentComponent::Browser,
+    ] {
+        let health = after_restart
+            .health
+            .iter()
+            .find(|h| h.component == component)
+            .unwrap();
+        assert_eq!(
+            health.state,
+            crate::session::EnvironmentComponentHealthState::Unavailable
+        );
+        assert_eq!(health.diagnostic_code.as_deref(), Some("kernel_restarted"));
+    }
+    let runtime = SessionRuntime::with_queue_limit_and_focus_projection(
+        state.clone(),
+        1,
+        FocusedAgentProjection::default(),
+        SessionStateProjectionStore::default(),
+        AgentRuntimeProjectionStore::default(),
+        terminal_stream,
+    );
+    let request =
+        LocalDaemonRequest::StartRoomEnvironment(crate::local::StartRoomEnvironmentRequest {
+            session_id: session_id.clone(),
+            viewport: crate::local::RoomEnvironmentViewportRequest {
+                css_width: 1280,
+                css_height: 800,
+                device_scale_factor: 1,
+                desktop_pixel_width: 1280,
+                desktop_pixel_height: 800,
+            },
+        });
+    let restarted = runtime
+        .dispatch_session_command(
+            KernelCommand::from_local_request("after-restart-start", None, None, &request),
+            request,
+        )
+        .await
+        .expect("fresh StartRoomEnvironment after mid-start restart must reach Ready");
+    let LocalDaemonResponse::RoomEnvironmentUpdated { environment } = restarted else {
+        panic!("expected Environment projection");
+    };
+    assert_eq!(
+        environment.lifecycle,
+        crate::session::EnvironmentLifecycle::Ready
+    );
+    let (outcome, _) = state
+        .request_room_environment_takeover_as_actor(
+            &session_id,
+            crate::session::EnvironmentActor::new(
+                crate::session::human_environment_actor_id(crate::session::DEFAULT_LOCAL_USER_ID),
+                crate::session::EnvironmentActorKind::Human,
+                "Local user",
+            ),
+            crate::session::InputTarget::Desktop,
+        )
+        .expect("human takeover must succeed after restart recovery");
+    assert_eq!(outcome, crate::session::TakeoverOutcome::Granted);
 }

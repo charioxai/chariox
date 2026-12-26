@@ -61,23 +61,12 @@ async fn fixture() -> (
             crate::session::CanonicalViewport::new(1280, 800, 1, 1280, 800).unwrap(),
         )
         .unwrap();
-    state
+    let started = state
         .finish_room_environment_controller_start(&session_id, "test.start")
         .await
         .unwrap();
-    for component in [
-        Component::Browser,
-        Component::BrowserController,
-        Component::Desktop,
-        Component::Streamer,
-    ] {
-        state
-            .update_room_environment_component_health(&session_id, component, Health::Ready, None)
-            .unwrap();
-    }
-    state
-        .transition_room_environment(&session_id, Lifecycle::Ready)
-        .unwrap();
+    assert_eq!(started.lifecycle, Lifecycle::Ready);
+    assert!(started.health.iter().all(|h| h.state == Health::Ready));
     let slices = app.lock().await.slices();
     (state, session_id, tool, slices)
 }
