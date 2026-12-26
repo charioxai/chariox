@@ -21,7 +21,7 @@ import { PhoneWindow } from "./phone-window.js"
 import { CompactPersonCallBanner, personCallBannerStyles } from "./person-call-banner.js"
 import { CallBanners, CallDock, CallScreen } from "./call-layer.js"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
-import { useCallScreenDrawn, type CallScreenDrawn } from "./use-call-screen-drawn.js"
+import { answerShownTiming, useCallScreenDrawn, type CallScreenDrawn } from "./use-call-screen-drawn.js"
 import { memo, useEffect, useRef, useState, type FormEvent } from "react"
 import {
   insertDictatedWords,
@@ -895,6 +895,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
         ]
         return (
           <CallScreen
+            key={interaction.id}
             className="incoming-call-screen"
             role="dialog"
             aria-modal="true"
@@ -925,6 +926,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                   return (
                     <button
                       key={choice.id}
+                      {...(choice.id === answer?.id ? answerShownTiming(interaction.id) : {})}
                       type="button"
                       className={`${isDanger ? "button-danger" : isPrimary ? "button-success" : "button-secondary"}${isWide ? " incoming-call-choice-wide" : ""}`}
                       data-solid={isDanger || isPrimary ? "true" : undefined}
