@@ -9,6 +9,7 @@ import { memo, useContext, useEffect, useMemo, useRef, useState } from "react"
 import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import {
   callHandOverUnavailable,
+  plainFailureText,
   type CallSnapshot,
   type KernelContactsClient,
   type KernelId,
@@ -282,7 +283,11 @@ export const PhoneWindow = memo(function PhoneWindow({
     }
   }
 
-  const perform = async (action: () => Promise<PhoneActionOutcome>, stillShown = () => true) => {
+  const perform = async (
+    action: () => Promise<PhoneActionOutcome>,
+    stillShown = () => true,
+    fallback = "The phone could not do that. Try again.",
+  ) => {
     setActionError(null)
     try {
       const outcome = await action()
@@ -303,11 +308,11 @@ export const PhoneWindow = memo(function PhoneWindow({
         setSourceMicMuted(true)
         return
       }
-      showActionError(errorMessage(err))
+      showActionError(plainFailureText(err, fallback))
       throw err
     }
   }
-  const placeAction = useAction("phone.place", (action: () => Promise<PhoneActionOutcome>) => perform(action))
+  const placeAction = useAction("phone.place", (action: () => Promise<PhoneActionOutcome>) => perform(action, () => true, "Couldn’t start the call. Try again."))
   const callAction = useKeyedAction(
     "phone.action",
     (callId: string, _action: () => Promise<PhoneActionOutcome>) => callId,

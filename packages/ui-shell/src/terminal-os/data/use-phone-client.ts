@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   phoneHistoryResource,
   phoneStatusResource,
+  plainFailureText,
   whenKernelReady,
   type CallSnapshot,
   type CallTranscriptLine,
@@ -25,10 +26,6 @@ import { reportBackgroundReadError } from "../ui-error.js"
 import { useOptionalDataStore } from "./data-context.js"
 import { useCallTranscript } from "./use-call-transcript.js"
 import { useOptionalResource } from "./use-resource.js"
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
 
 export function usePhoneClient(
   navigator: Pick<Navigator, "openViewLink"> | undefined,
@@ -205,7 +202,7 @@ export function usePhoneData(
       setSyncCount(count => count + 1)
     } catch (err) {
       setStatusLoaded(true)
-      setReadError(errorMessage(err))
+      setReadError(plainFailureText(err, "Couldn’t reach the phone. Try again."))
     }
   }, [client, store, publishStatus, publishHistory])
 

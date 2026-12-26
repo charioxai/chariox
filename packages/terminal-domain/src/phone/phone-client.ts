@@ -429,6 +429,7 @@ export function createKernelPhoneClient(
     parse: (reply: unknown) => T,
     act = false,
     onError?: (error: unknown) => PhoneServiceError | null,
+    fallback = "The phone could not do that. Try again.",
   ): Promise<T> => {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -444,7 +445,7 @@ export function createKernelPhoneClient(
           await wait(delay)
           continue
         }
-        throw new PhoneServiceError(plainFailureText(refusal ? refusal.message : error, "The phone could not do that. Try again."), refusal?.code ?? null)
+        throw new PhoneServiceError(plainFailureText(refusal ? refusal.message : error, fallback), refusal?.code ?? null)
       }
     }
   }
@@ -458,7 +459,7 @@ export function createKernelPhoneClient(
     kernelId,
     status: () => run(callStatusRequest(), readPhoneStatusResponse),
     history: (limit, beforeMs) => run(callHistoryRequest(limit, beforeMs), readPhoneHistoryResponse),
-    place: (number, handler) => run(callPlaceRequest(number, handler), readPhoneActionResponse),
+    place: (number, handler) => run(callPlaceRequest(number, handler), readPhoneActionResponse, false, undefined, "Couldn’t start the call. Try again."),
     answer: (callId, handler) => run(callAnswerRequest(callId, handler), readPhoneActionResponse, true),
     decline: callId => run(callDeclineRequest(callId), readPhoneActionResponse, true),
     hangup: callId => run(callHangupRequest(callId), readPhoneActionResponse, true),

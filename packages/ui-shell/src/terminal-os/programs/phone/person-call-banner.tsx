@@ -6,6 +6,7 @@
 import { memo, useEffect, useRef, useState } from "react"
 import {
   callHandOverUnavailable,
+  plainFailureText,
   type CallSnapshot,
   type KernelId,
   type KernelsState,
@@ -23,10 +24,6 @@ import { CallAgentConnecting, CallAgentWhy } from "./call-agent-why.js"
 import { handOverInstructionMaxLength } from "./phone-in-call.js"
 import { audioRouteFailureMessage, callActionErrorDismissMs, isStickyCallAudioWarning, PhoneWindow } from "./phone-window.js"
 import { useHandOver } from "./use-hand-over.js"
-
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
 
 export const personCallBannerStyles = `
 .terminal-os .shell.variant-a:not(.browser-popout-shell)[data-has-call-dock="true"] { grid-template-areas: "system system" "dock call-bar" "dock desktop" "dock prompt"; grid-template-rows: var(--system-row-h) auto minmax(0, 1fr) auto; }
@@ -166,7 +163,7 @@ export const CompactPersonCallBanner = memo(function CompactPersonCallBanner({
         await resync()
         return
       }
-      showActionError(errorMessage(err))
+      showActionError(plainFailureText(err, "The phone could not do that. Try again."))
       throw err
     }
   }

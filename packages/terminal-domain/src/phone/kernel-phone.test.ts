@@ -1001,3 +1001,13 @@ test("row 1802: a call whose text is locked says why, also with a reason of a la
   assert.equal(read("later_reason").open_calls[0]!.text_locked, "vault")
   assert.equal(read("vault", true).texts_locked, true)
 })
+
+test("row 2212: place() translates raw browser fetch errors to plain words instead of leaking 'Failed to fetch'", async () => {
+  const client = createKernelPhoneClient("phone" as KernelId, {
+    send: async () => { throw new TypeError("Failed to fetch") },
+  })
+  await assert.rejects(
+    client.place("+15550303", { kind: "person" }),
+    (error: unknown) => error instanceof PhoneServiceError && error.message === "Couldn’t start the call. Try again.",
+  )
+})
