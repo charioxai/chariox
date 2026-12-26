@@ -832,96 +832,174 @@ async fn read_aloud(
     use crate::voice::replies::ReplySignal;
     let mut splitter = crate::voice::replies::SentenceSplitter::starting_early();
     let mut captions = Captions::default();
-    let mut pending = std::collections::VecDeque::new();
+    let mut ready_sentences = std::collections::VecDeque::<String>::new();
+    let mut prefetch: Option<(String, Result<crate::voice::SpeakStream, DaemonError>)> = None;
     let mut unsaid = false;
+
+    let enqueue_prose = |queue: &mut std::collections::VecDeque<String>, sentences: Vec<String>| {
+        for sentence in sentences {
+            let prose = crate::voice::spoken::prepare_spoken_prose(
+                &sentence,
+                crate::voice::spoken::DEFAULT_MAX_SPOKEN_CHARS,
+            );
+            if !prose.text.is_empty() {
+                queue.push_back(prose.text);
+            }
+        }
+    };
+
+    let apply_reply_piece = |piece: crate::voice::replies::ReplyText,
+                             splitter: &mut crate::voice::replies::SentenceSplitter,
+                             unsaid: &mut bool,
+                             queue: &mut std::collections::VecDeque<String>|
+     -> bool {
+        match piece.signal {
+            ReplySignal::Chunk => {
+                *unsaid = true;
+                enqueue_prose(queue, splitter.push(&piece));
+                false
+            }
+            ReplySignal::TurnComplete => {
+                *unsaid = false;
+                enqueue_prose(queue, splitter.finish_turn());
+                false
+            }
+            ReplySignal::TurnCancelled => true,
+        }
+    };
+
+    let maybe_prefetch = |queue: &mut std::collections::VecDeque<String>,
+                          prefetch: &mut Option<(
+        String,
+        Result<crate::voice::SpeakStream, DaemonError>,
+    )>| {
+        if prefetch.is_none() && voice.selected_service() != crate::voice::VoiceProvider::Local {
+            if let Some(next_text) = queue.pop_front() {
+                let stream = voice.start_speak_stream(&owner_id, &next_text, true, vault.clone());
+                *prefetch = Some((next_text, stream));
+            }
+        }
+    };
+
     let reason = loop {
-        let piece = if let Some(queued) = pending.pop_front() {
-            Some(queued)
-        } else {
-            tokio::select! {
+        if prefetch.is_none() && ready_sentences.is_empty() {
+            let piece = tokio::select! {
                 piece = replies.recv() => match piece {
                     Ok(piece) => Some(piece),
                     Err(broadcast::error::RecvError::Lagged(_)) => continue,
                     Err(broadcast::error::RecvError::Closed) => break "The agent is gone.".to_owned(),
                 },
                 () = tokio::time::sleep(READ_ALOUD_QUIET), if unsaid => None,
-            }
-        };
-        let sentences = match piece {
-            Some(piece) => match piece.signal {
-                ReplySignal::Chunk => {
-                    unsaid = true;
-                    splitter.push(&piece)
+            };
+            let cancelled = match piece {
+                Some(piece) => {
+                    apply_reply_piece(piece, &mut splitter, &mut unsaid, &mut ready_sentences)
                 }
-                ReplySignal::TurnComplete => {
+                None => {
                     unsaid = false;
-                    splitter.finish_turn()
+                    enqueue_prose(&mut ready_sentences, splitter.flush());
+                    false
                 }
-                ReplySignal::TurnCancelled => {
-                    unsaid = false;
-                    splitter.clear_unsaid();
-                    pending.clear();
-                    voice.cancel_speak(&owner_id, None);
-                    let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
-                    captions.close_line();
-                    shared.set_state(VoiceConversationState::Listening);
-                    Vec::new()
-                }
-            },
-            None => {
+            };
+            if cancelled {
                 unsaid = false;
-                splitter.flush()
+                splitter.clear_unsaid();
+                ready_sentences.clear();
+                prefetch = None;
+                voice.cancel_speak(&owner_id, None);
+                let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
+                captions.close_line();
+                shared.set_state(VoiceConversationState::Listening);
+                continue;
             }
-        };
+        }
+
         let mut failed = None;
         let mut cancelled = false;
-        for sentence in sentences {
+        while prefetch.is_some() || !ready_sentences.is_empty() {
             while let Ok(incoming) = replies.try_recv() {
-                if incoming.signal == ReplySignal::TurnCancelled {
+                if apply_reply_piece(incoming, &mut splitter, &mut unsaid, &mut ready_sentences) {
                     cancelled = true;
                     break;
                 }
-                pending.push_back(incoming);
             }
             if cancelled {
                 break;
             }
-            let prose = crate::voice::spoken::prepare_spoken_prose(
-                &sentence,
-                crate::voice::spoken::DEFAULT_MAX_SPOKEN_CHARS,
-            );
-            if prose.text.is_empty() {
-                continue;
-            }
-            if let Some(caption) =
-                captions.add(VoiceCaptionSpeaker::Voice, &format!("{} ", prose.text))
+
+            let (sentence, current_result) = match prefetch.take() {
+                Some(ready) => ready,
+                None => {
+                    let Some(next_text) = ready_sentences.pop_front() else {
+                        break;
+                    };
+                    let stream =
+                        voice.start_speak_stream(&owner_id, &next_text, true, vault.clone());
+                    (next_text, stream)
+                }
+            };
+
+            // Start downloading sentence N+1 over HTTP right away while sentence N streams.
+            maybe_prefetch(&mut ready_sentences, &mut prefetch);
+
+            if let Some(caption) = captions.add(VoiceCaptionSpeaker::Voice, &format!("{sentence} "))
             {
                 let _ = shared.feed.send(caption);
             }
-            let say_fut = say_raw(&voice, &owner_id, &prose.text, vault.clone(), &shared);
-            tokio::pin!(say_fut);
+
+            let mut current_stream = match current_result {
+                Ok(stream) => stream,
+                Err(error) => {
+                    failed = Some(error.to_string());
+                    break;
+                }
+            };
+
             loop {
                 tokio::select! {
-                    result = &mut say_fut => {
-                        if let Err(error) = result {
-                            failed = Some(error.to_string());
-                        }
-                        break;
-                    }
+                    biased;
                     incoming = replies.recv() => match incoming {
-                        Ok(incoming) if incoming.signal == ReplySignal::TurnCancelled => {
-                            cancelled = true;
-                            break;
+                        Ok(incoming) => {
+                            if apply_reply_piece(incoming, &mut splitter, &mut unsaid, &mut ready_sentences) {
+                                cancelled = true;
+                                break;
+                            }
+                            maybe_prefetch(&mut ready_sentences, &mut prefetch);
                         }
-                        Ok(incoming) => pending.push_back(incoming),
                         Err(broadcast::error::RecvError::Lagged(_)) => {}
                         Err(broadcast::error::RecvError::Closed) => {
                             failed = Some("The agent is gone.".to_owned());
                             break;
                         }
+                    },
+                    chunk = current_stream.next_chunk() => match chunk {
+                        Some(Ok(chunk)) => {
+                            shared.set_state(VoiceConversationState::Speaking);
+                            if shared.speaker.load(Ordering::SeqCst) && !chunk.pcm.is_empty() {
+                                let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
+                                let pcm_base64 =
+                                    base64::engine::general_purpose::STANDARD.encode(&chunk.pcm);
+                                let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
+                                    seq,
+                                    sample_rate_hz: chunk.sample_rate_hz,
+                                    pcm_base64,
+                                });
+                            }
+                        }
+                        Some(Err(error)) => {
+                            failed = Some(error.to_string());
+                            break;
+                        }
+                        None => break,
+                    },
+                    () = tokio::time::sleep(READ_ALOUD_QUIET), if unsaid && ready_sentences.is_empty() && prefetch.is_none() => {
+                        unsaid = false;
+                        enqueue_prose(&mut ready_sentences, splitter.flush());
+                        maybe_prefetch(&mut ready_sentences, &mut prefetch);
                     }
                 }
             }
+            drop(current_stream);
             if cancelled || failed.is_some() {
                 break;
             }
@@ -929,7 +1007,8 @@ async fn read_aloud(
         if cancelled {
             unsaid = false;
             splitter.clear_unsaid();
-            pending.clear();
+            ready_sentences.clear();
+            prefetch = None;
             voice.cancel_speak(&owner_id, None);
             let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
             captions.close_line();
@@ -937,9 +1016,10 @@ async fn read_aloud(
             continue;
         }
         if let Some(reason) = failed {
+            drop(prefetch);
             break reason;
         }
-        if !unsaid && pending.is_empty() {
+        if !unsaid && ready_sentences.is_empty() && prefetch.is_none() {
             captions.close_line();
             shared.set_state(VoiceConversationState::Listening);
         }
@@ -965,16 +1045,6 @@ pub async fn say(
     say_with_mode(voice, owner_id, sentence, false, vault, shared).await
 }
 
-async fn say_raw(
-    voice: &Arc<crate::voice::VoiceService>,
-    owner_id: &str,
-    sentence: &str,
-    vault: Option<UserCredentialVaultConfig>,
-    shared: &Shared,
-) -> Result<(), DaemonError> {
-    say_with_mode(voice, owner_id, sentence, true, vault, shared).await
-}
-
 async fn say_with_mode(
     voice: &Arc<crate::voice::VoiceService>,
     owner_id: &str,
@@ -983,27 +1053,21 @@ async fn say_with_mode(
     vault: Option<UserCredentialVaultConfig>,
     shared: &Shared,
 ) -> Result<(), DaemonError> {
-    let utterance = voice.speak_text(owner_id, sentence, raw, vault).await?;
-    shared.set_state(VoiceConversationState::Speaking);
-    let mut offset = 0;
-    loop {
-        let chunk = voice.read_audio_chunk(owner_id, &utterance.utterance_id, offset)?;
-        offset += base64::engine::general_purpose::STANDARD
-            .decode(&chunk.pcm_base64)
-            .map(|pcm| pcm.len() as u64)
-            .unwrap_or_default();
-        if shared.speaker.load(Ordering::SeqCst) && !chunk.pcm_base64.is_empty() {
+    let mut stream = voice.start_speak_stream(owner_id, sentence, raw, vault)?;
+    while let Some(chunk) = stream.next_chunk().await {
+        let chunk = chunk?;
+        shared.set_state(VoiceConversationState::Speaking);
+        if shared.speaker.load(Ordering::SeqCst) && !chunk.pcm.is_empty() {
             let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
+            let pcm_base64 = base64::engine::general_purpose::STANDARD.encode(&chunk.pcm);
             let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
                 seq,
-                sample_rate_hz: utterance.sample_rate_hz,
-                pcm_base64: chunk.pcm_base64,
+                sample_rate_hz: chunk.sample_rate_hz,
+                pcm_base64,
             });
         }
-        if chunk.eof {
-            return Ok(());
-        }
     }
+    Ok(())
 }
 
 /// Live captions: the person's words arrive as one line per utterance, the model's in pieces while it talks. Each
