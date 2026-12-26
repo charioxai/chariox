@@ -746,6 +746,11 @@ impl RuntimeSession {
         self.assistant.as_ref()
     }
 
+    /// Helpers share the hidden Room but only its root acts as the assistant.
+    pub fn is_assistant_agent(&self, agent: &AgentInstance) -> bool {
+        self.assistant.is_some() && agent.session_id() == self.id() && !agent.is_sub_agent()
+    }
+
     pub fn assistant_mut(&mut self) -> Option<&mut super::SessionAssistant> {
         self.assistant.as_mut()
     }

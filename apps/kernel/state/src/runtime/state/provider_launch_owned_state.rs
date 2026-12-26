@@ -316,14 +316,17 @@ impl KernelRuntimeOwnedState {
             .map(|agent| self.agent_moves.execution_session(&session, agent))
             .transpose()?
             .unwrap_or(session);
-        if session.assistant().is_some() {
-            request = request.with_assistant();
-        }
         let config = self.config_projection.snapshot();
         let agent = request
             .agent_id
             .as_deref()
             .and_then(|agent_id| self.agent_store.get_agent(agent_id).ok());
+        if agent
+            .as_ref()
+            .is_some_and(|agent| session.is_assistant_agent(agent))
+        {
+            request = request.with_assistant();
+        }
         request.local_access_socket = agent.as_ref().map(|_| config.local_socket_path.clone());
         let effective_config = match agent.as_ref() {
             Some(agent) => {
