@@ -493,10 +493,13 @@ pub async fn listen<S: AsyncRead + Unpin>(
     };
     drop(recorder);
     let end_noticed = voiced_at.elapsed();
-    let speech_frames = detector.last_utterance_stats().map_or_else(
-        || detector.utterance_speech_frames(),
-        |stats| stats.speech_frames,
-    );
+    let speech_frames = if detector.is_speaking() {
+        detector.utterance_speech_frames()
+    } else {
+        detector
+            .last_utterance_stats()
+            .map_or(0, |stats| stats.speech_frames)
+    };
     let round_tenth = |db: f32| (f64::from(db) * 10.0).round() / 10.0;
     let measured = |words_ready: Option<Duration>, voice_known: Option<Duration>| {
         let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);

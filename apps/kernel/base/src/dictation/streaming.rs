@@ -75,12 +75,14 @@ struct AdaptiveProfile {
     /// shorter than `min_utterance_frames` (such as a start chime or knock) end
     /// after `short_hangover_frames` instead of holding a long utterance hangover.
     short_burst_hangover: Option<(usize, usize)>,
-    /// Optional 1-pole high-pass pole `a` (`y[n] = a * (y[n-1] + x[n] - x[n-1])`) so
-    /// phone microphones with DC offset or 50/60 Hz rumble measure voice-band energy.
+    /// Optional 2-stage cascaded 1-pole high-pass pole `a` (~215 Hz, -12 dB/oct) so
+    /// phone microphones with DC offset or 50/100/150 Hz rumble measure voice-band energy.
     high_pass_alpha: Option<f64>,
-    /// Ignore exact digital zeros (`rms <= SILENCE_DBFS`) and, before idle room audio
-    /// has been observed, startup ADC ramp-up frames at or below this level.
-    startup_ignore_below_dbfs: Option<f32>,
+    /// When non-zero, ignore exact digital zeros (`rms <= SILENCE_DBFS`) and skip this many
+    /// initial non-zero idle frames before updating `noise_floor_dbfs` or `observed_idle`, so
+    /// PipeWire/ALSA startup zeros and ADC ramp-up do not plunge the floor while quiet rooms
+    /// still settle cleanly once warmup finishes.
+    startup_warmup_frames: usize,
     /// Frame-to-level tolerance (dB) for `recover_line_noise`.
     steady_tolerance_db: f32,
     /// When set, `recover_line_noise` uses an EMA-smoothed steady level and while
@@ -103,15 +105,16 @@ const CALL_ADAPTIVE_PROFILE: AdaptiveProfile = AdaptiveProfile {
     fast_init_down_alpha: 0.15,
     short_burst_hangover: None,
     high_pass_alpha: None,
-    startup_ignore_below_dbfs: None,
+    startup_warmup_frames: 0,
     steady_tolerance_db: 2.0,
     straddle_recover_margin_db: None,
 };
 
 /// Adaptive VAD profile for the phone's own microphone (double press): strips DC/low-frequency
-/// microphone rumble (~160 Hz 1-pole high-pass), ignores PipeWire/ALSA startup zero and ADC
-/// ramp-up frames, tracks quiet room floors down to -82 dBFS without clamping at telephone-line
-/// bounds, sheds short start chimes quickly, and recovers from rising/fluctuating room noise.
+/// microphone rumble (2-stage cascaded 1-pole high-pass, ~215 Hz, -12 dB/oct), ignores
+/// PipeWire/ALSA startup zeros and a bounded 100 ms ADC ramp-up warmup, tracks quiet room floors
+/// down to -82 dBFS without clamping at telephone-line bounds, sheds short start chimes quickly,
+/// and recovers from rising/fluctuating room noise.
 const PHONE_MIC_INITIAL_NOISE_FLOOR_DBFS: f32 = -48.0;
 const PHONE_MIC_MIN_NOISE_FLOOR_DBFS: f32 = -82.0;
 const PHONE_MIC_MAX_NOISE_FLOOR_DBFS: f32 = -36.0;
@@ -122,7 +125,7 @@ const PHONE_MIC_CONTINUE_HYSTERESIS_DB: f32 = 1.5;
 const PHONE_MIC_CONTINUE_MIN_DBFS: f32 = -72.0;
 const PHONE_MIC_SHORT_BURST_HANGOVER_FRAMES: usize = 25;
 const PHONE_MIC_HIGH_PASS_ALPHA: f64 = 0.92;
-const PHONE_MIC_STARTUP_IGNORE_BELOW_DBFS: f32 = -82.0;
+const PHONE_MIC_STARTUP_WARMUP_FRAMES: usize = 5;
 
 const PHONE_MIC_ADAPTIVE_PROFILE: AdaptiveProfile = AdaptiveProfile {
     initial_noise_floor_dbfs: PHONE_MIC_INITIAL_NOISE_FLOOR_DBFS,
@@ -141,7 +144,7 @@ const PHONE_MIC_ADAPTIVE_PROFILE: AdaptiveProfile = AdaptiveProfile {
         PHONE_MIC_SHORT_BURST_HANGOVER_FRAMES,
     )),
     high_pass_alpha: Some(PHONE_MIC_HIGH_PASS_ALPHA),
-    startup_ignore_below_dbfs: Some(PHONE_MIC_STARTUP_IGNORE_BELOW_DBFS),
+    startup_warmup_frames: PHONE_MIC_STARTUP_WARMUP_FRAMES,
     steady_tolerance_db: 4.0,
     straddle_recover_margin_db: Some(1.5),
 };
@@ -849,6 +852,7 @@ pub struct BargeInDetector {
     adaptive: Option<AdaptiveProfile>,
     noise_floor_dbfs: f32,
     idle_frames: usize,
+    startup_warmup_seen: usize,
     observed_idle: bool,
     steady_level: Option<(f32, usize)>,
     hpf_state: (f64, f64, f64, f64),
@@ -889,6 +893,7 @@ impl BargeInDetector {
             adaptive: None,
             noise_floor_dbfs: CALL_INITIAL_NOISE_FLOOR_DBFS,
             idle_frames: 0,
+            startup_warmup_seen: 0,
             observed_idle: false,
             steady_level: None,
             hpf_state: (0.0, 0.0, 0.0, 0.0),
@@ -911,6 +916,7 @@ impl BargeInDetector {
             adaptive: Some(profile),
             noise_floor_dbfs: profile.initial_noise_floor_dbfs,
             idle_frames: 0,
+            startup_warmup_seen: 0,
             observed_idle: false,
             steady_level: None,
             hpf_state: (0.0, 0.0, 0.0, 0.0),
@@ -994,6 +1000,7 @@ impl BargeInDetector {
                 profile.initial_noise_floor_dbfs
             });
         self.idle_frames = 0;
+        self.startup_warmup_seen = 0;
         self.pending_speech_ended = false;
         self.steady_level = None;
         self.observed_idle = false;
@@ -1118,7 +1125,7 @@ impl BargeInDetector {
             level.clamp(profile.min_noise_floor_dbfs, profile.max_noise_floor_dbfs);
         // Only discount an uninterrupted noise bed present from startup.
         // Never retroactively remove speech from an established turn.
-        if !self.observed_idle && self.utterance_total_frames == frames - 1 {
+        if !self.observed_idle && self.utterance_total_frames < frames {
             self.utterance_speech_frames = 0;
             self.silence_streak = frames - 1;
         }
@@ -1126,8 +1133,12 @@ impl BargeInDetector {
     }
 
     fn update_idle_noise_floor(&mut self, rms: f32, profile: AdaptiveProfile) {
-        if let Some(startup_floor) = profile.startup_ignore_below_dbfs {
-            if rms <= SILENCE_DBFS || (!self.observed_idle && rms <= startup_floor) {
+        if profile.startup_warmup_frames > 0 {
+            if rms <= SILENCE_DBFS {
+                return;
+            }
+            if !self.observed_idle && self.startup_warmup_seen < profile.startup_warmup_frames {
+                self.startup_warmup_seen += 1;
                 return;
             }
         }

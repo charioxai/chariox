@@ -1543,3 +1543,56 @@ async fn twenty_non_speech_room_noises_produce_zero_heard_words() {
         }
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn ultra_quiet_bedroom_and_adc_ramp_into_louder_room_both_hear_speech() {
+    struct Words;
+    impl CallTranscriber for Words {
+        fn transcribe_16khz_pcm<'a>(&'a self, _pcm: &'a [u8]) -> CallFuture<'a, String> {
+            Box::pin(async { Ok("What time is it?".to_owned()) })
+        }
+    }
+
+    // 1. Ultra-quiet bedroom (-78 dBFS pink noise -> <= -82 dBFS post-HPF) + short 700 ms -50 dBFS speech.
+    let mut bedroom = vec![0.0_f64; 3 * 320];
+    bedroom.extend(mic1_room_samples(16_000, -70.0, -78.0, 0xB302));
+    bedroom.extend(modulated_speech_samples(700, -50.0, 4.0));
+    bedroom.extend(mic1_room_samples(16_000 * 3, -70.0, -78.0, 0xB304));
+    let result = listen(
+        stream_pcm(samples_to_pcm16(&bedroom)),
+        Arc::new(Words),
+        None,
+        |_| {},
+    )
+    .await;
+    assert_eq!(
+        result.state,
+        LockTalkState::Heard,
+        "short -50 dBFS command in -78 dBFS bedroom must be heard: {result:?}"
+    );
+
+    // 2. Startup zeros + 5-frame ADC ramp into a -45 dBFS room; person speaks at t = 4.0 s
+    // (must NOT prematurely close the mic at 3.24 s on false room-noise onset).
+    let mut loud_room = vec![0.0_f64; 3 * 320];
+    for db in [-90.0_f64, -84.0, -78.0, -70.0, -60.0] {
+        let amp = 10.0_f64.powf(db / 20.0) * 32_768.0 * std::f64::consts::SQRT_2;
+        for k in 0..320 {
+            loud_room.push(amp * (2.0 * std::f64::consts::PI * 1000.0 * k as f64 / 16_000.0).sin());
+        }
+    }
+    loud_room.extend(mic1_room_samples(16_000 * 4, -41.0, -45.0, 0xD201));
+    loud_room.extend(modulated_speech_samples(1_500, -30.0, 4.0));
+    loud_room.extend(mic1_room_samples(16_000 * 3, -41.0, -45.0, 0xD203));
+    let result = listen(
+        stream_pcm(samples_to_pcm16(&loud_room)),
+        Arc::new(Words),
+        None,
+        |_| {},
+    )
+    .await;
+    assert_eq!(
+        result.state,
+        LockTalkState::Heard,
+        "ADC ramp into -45 dBFS room must keep mic open for speech starting at 4 s: {result:?}"
+    );
+}

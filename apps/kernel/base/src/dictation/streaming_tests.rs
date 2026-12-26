@@ -2349,3 +2349,76 @@ fn phone_mic_vad_zero_false_starts_across_10_minutes_of_mic1_noise() {
         );
     }
 }
+
+#[test]
+fn phone_mic_vad_settles_in_ultra_quiet_bedroom_and_hears_short_1m_speech() {
+    // Regression for review P2 #2: -78 dBFS pink noise measures <= -82 dBFS post-HPF.
+    // Warmup must stay bounded so noise_floor_dbfs settles instead of freezing at -48 dBFS.
+    let mut vad = BargeInDetector::for_phone_mic();
+    for _ in 0..3 {
+        assert_eq!(
+            vad.feed_pcm(&vec![0u8; VAD_FRAME_BYTES]),
+            BargeInEvent::Silent
+        );
+    }
+    let bedroom = phone_mic_room_pcm(40, -70.0, -78.0, 0xB301);
+    for frame in bedroom.as_chunks::<VAD_FRAME_BYTES>().0 {
+        assert_eq!(vad.feed_pcm(frame), BargeInEvent::Silent);
+    }
+    assert!(
+        vad.noise_floor_dbfs() < -72.0,
+        "ultra-quiet room must settle below -72 dBFS after bounded warmup, got {}",
+        vad.noise_floor_dbfs()
+    );
+    // Even a short 600 ms command at -50 dBFS must trigger SpeechOnset promptly.
+    let speech = phone_mic_tone_frame(950.0, -50.0);
+    let mut saw_onset = false;
+    for _ in 0..30 {
+        if vad.feed_pcm(&speech) == BargeInEvent::SpeechOnset {
+            saw_onset = true;
+            break;
+        }
+    }
+    assert!(
+        saw_onset,
+        "short -50 dBFS command in -78 dBFS bedroom must trigger SpeechOnset (floor={}, onset={})",
+        vad.noise_floor_dbfs(),
+        vad.onset_threshold_dbfs()
+    );
+}
+
+#[test]
+fn phone_mic_vad_adc_ramp_into_louder_rooms_never_false_triggers_utterance() {
+    // Regression for review P2 #3: startup zeros + 4/5-frame ADC ramp into -50/-45/-40 dBFS
+    // voice-band rooms must not plunge floor or emit a false >=12-frame utterance.
+    for (seed, dc_db, voice_db) in [
+        (0xD101, -46.0, -50.0),
+        (0xD102, -41.0, -45.0),
+        (0xD103, -38.0, -40.0),
+    ] {
+        let mut vad = BargeInDetector::for_phone_mic();
+        for _ in 0..3 {
+            let _ = vad.feed_pcm(&vec![0u8; VAD_FRAME_BYTES]);
+        }
+        for db in [-90.0, -84.0, -78.0, -70.0, -60.0] {
+            let _ = vad.feed_pcm(&phone_mic_tone_frame(1000.0, db));
+        }
+        let room = phone_mic_room_pcm(250, dc_db, voice_db, seed); // 5 seconds
+        let mut false_utterances = 0usize;
+        for frame in room.as_chunks::<VAD_FRAME_BYTES>().0 {
+            if vad.feed_pcm(frame) == BargeInEvent::SpeechEnded
+                && vad
+                    .last_utterance_stats()
+                    .is_some_and(|s| s.speech_frames >= CALL_MIN_UTTERANCE_SPEECH_FRAMES)
+            {
+                false_utterances += 1;
+            }
+        }
+        assert_eq!(
+            false_utterances, 0,
+            "ADC ramp into ({dc_db}, {voice_db}) dBFS room must not emit a false utterance (floor={}, onset={})",
+            vad.noise_floor_dbfs(),
+            vad.onset_threshold_dbfs()
+        );
+    }
+}
