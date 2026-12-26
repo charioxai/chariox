@@ -27,6 +27,7 @@ use super::projection::{
     leased_provider_run_completion_key_for, leased_provider_run_history_chunk_key_for,
     leased_provider_run_stream_key_for,
 };
+use super::projection_delivery::DrainedLeasedProjection;
 use super::RemoteLeaseRuntime;
 
 const BINDING_EVENT: &str = "remote_lease.leased_agent_binding";
@@ -70,7 +71,25 @@ pub struct FinishedLeasedTurn {
     pub backing_prompt_id: String,
     pub admitted_provider_run_id: String,
     pub final_provider_run_id: String,
+    /// Full chronological run chain for this turn (`A -> B -> C`), including any intermediate
+    /// successor runs home may have followed before disconnecting.
+    pub provider_run_ids: Vec<String>,
     pub ending: PromptEnding,
+}
+
+impl FinishedLeasedTurn {
+    pub fn contains_run(&self, provider_run_id: &str) -> bool {
+        self.provider_run_ids
+            .iter()
+            .any(|run_id| run_id == provider_run_id)
+    }
+}
+
+struct PreparedFinishedTurnRecovery {
+    home_kernel_id: String,
+    event: RelayPeerEvent,
+    completion_key: Option<String>,
+    cursor_batches: Vec<crate::history::leased_projection::LeasedProjectionCursorBatch>,
 }
 
 impl RemoteLeaseRuntime<'_> {
@@ -216,9 +235,7 @@ impl RemoteLeaseRuntime<'_> {
         else {
             return Ok(None);
         };
-        if latest_finished.admitted_provider_run_id == requested_provider_run_id
-            || latest_finished.final_provider_run_id == requested_provider_run_id
-        {
+        if latest_finished.contains_run(requested_provider_run_id) {
             return Ok(Some(latest_finished));
         }
         // Fallback: if home asks specifically about an earlier finished turn (for example,
@@ -227,9 +244,7 @@ impl RemoteLeaseRuntime<'_> {
             let Some(finished) = self.resolve_finished_turn_for_receipt(&binding, record)? else {
                 continue;
             };
-            if finished.admitted_provider_run_id == requested_provider_run_id
-                || finished.final_provider_run_id == requested_provider_run_id
-            {
+            if finished.contains_run(requested_provider_run_id) {
                 return Ok(Some(finished));
             }
         }
@@ -263,20 +278,17 @@ impl RemoteLeaseRuntime<'_> {
         else {
             return Ok(false);
         };
-        Ok(
-            finished.admitted_provider_run_id == retained_provider_run_id
-                || finished.final_provider_run_id == retained_provider_run_id,
-        )
+        Ok(finished.contains_run(retained_provider_run_id))
     }
 
-    /// Drains any unprojected answer text and the completion of a turn that durably finished
-    /// on this worker before an ordinary restart.
-    pub fn drain_finished_leased_turn_after_restart(
+    /// Prepares the unprojected answer chunks, completion, and cursor batches for a finished turn
+    /// without mutating SQLite or in-memory delivery state yet.
+    fn prepare_finished_leased_turn_recovery(
         &mut self,
         leased_agent_id: &str,
         requested_provider_run_id: &str,
         replay_settled_completion: bool,
-    ) -> Result<Option<(String, RelayPeerEvent)>, DaemonError> {
+    ) -> Result<Option<PreparedFinishedTurnRecovery>, DaemonError> {
         let Some(turn) =
             self.find_finished_leased_turn_for_run(leased_agent_id, requested_provider_run_id)?
         else {
@@ -286,18 +298,10 @@ impl RemoteLeaseRuntime<'_> {
         };
         let history_store = self.app.operational_history_store();
         let mut output_chunks = Vec::new();
-        // If a mid-turn relaunch moved execution from admitted_run -> final_run, drain any
-        // unprojected output from the admitted run first so no pre-relaunch text is lost.
-        let runs_to_drain: Vec<&str> =
-            if turn.admitted_provider_run_id != turn.final_provider_run_id {
-                vec![
-                    turn.admitted_provider_run_id.as_str(),
-                    turn.final_provider_run_id.as_str(),
-                ]
-            } else {
-                vec![turn.final_provider_run_id.as_str()]
-            };
-        for run_id in runs_to_drain {
+        let mut cursor_batches = Vec::new();
+        // Drain every run in the turn's chronological chain (`A -> B -> C`) so no pre-relaunch
+        // or intermediate successor output is left behind.
+        for run_id in &turn.provider_run_ids {
             let projection_id = format!(
                 "{}:{}:{run_id}",
                 turn.binding.backing_session_id, turn.binding.backing_agent_id
@@ -312,13 +316,14 @@ impl RemoteLeaseRuntime<'_> {
             )?;
             let mut projected_stream_keys = BTreeSet::new();
             let mut history_keys = Vec::new();
+            let mut emitted_output_for_run = false;
             for (committed_sequence, event) in history_events {
                 history_cursor.committed_sequence = committed_sequence;
                 let Some(entry) = event.to_session_history_entry() else {
                     continue;
                 };
                 if entry.is_external_provider_observed()
-                    || entry.provider_run_id.as_deref() != Some(run_id)
+                    || entry.provider_run_id.as_deref() != Some(run_id.as_str())
                     || entry.kind != SessionHistoryEntryKind::ProviderOutput
                 {
                     continue;
@@ -346,6 +351,7 @@ impl RemoteLeaseRuntime<'_> {
                 if !already_projected {
                     projected_stream_keys.insert(stream_key.clone());
                     output_chunks.push(chunk);
+                    emitted_output_for_run = true;
                 }
                 history_keys.push(crate::history::leased_projection::ProjectedHistoryKeys {
                     event_id: event.event_id,
@@ -353,20 +359,17 @@ impl RemoteLeaseRuntime<'_> {
                     snapshot_key,
                 });
             }
-            if output_chunks
-                .iter()
-                .any(|chunk| chunk.kind == TerminalOutputKind::ProviderOutput)
-            {
+            if emitted_output_for_run {
                 history_cursor.output_prompt_key = Some(turn.home_prompt_id.clone());
             }
             if history_cursor != initial_cursor || !history_keys.is_empty() {
-                history_store.commit_leased_projection_cursor(
-                    &projection_id,
-                    &history_cursor,
-                    &[],
-                    &history_keys,
-                    &[],
-                )?;
+                cursor_batches.push(
+                    crate::history::leased_projection::LeasedProjectionCursorBatch {
+                        projection_id,
+                        cursor: history_cursor,
+                        history_keys,
+                    },
+                );
             }
         }
 
@@ -397,6 +400,7 @@ impl RemoteLeaseRuntime<'_> {
             .projection_delivery(leased_agent_id)
             .is_completion_projected(&completion_key);
         let mut completions = Vec::new();
+        let mut noted_completion_key = None;
         if !already_projected || replay_settled_completion {
             let model_usage = history_store
                 .turn_model_usage(
@@ -429,8 +433,7 @@ impl RemoteLeaseRuntime<'_> {
                 home_prompt_id: Some(turn.home_prompt_id.clone()),
                 provider_termination: None,
             });
-            self.projection_delivery(leased_agent_id)
-                .note_projected_completion(&completion_key);
+            noted_completion_key = Some(completion_key);
         }
 
         if output_chunks.is_empty() && completions.is_empty() {
@@ -442,9 +445,9 @@ impl RemoteLeaseRuntime<'_> {
             &turn.binding.execution_lease_id,
             &turn.final_provider_run_id,
         )?;
-        Ok(Some((
-            turn.binding.home_kernel_id,
-            RelayPeerEvent::LeasedRuntimeProjection {
+        Ok(Some(PreparedFinishedTurnRecovery {
+            home_kernel_id: turn.binding.home_kernel_id,
+            event: RelayPeerEvent::LeasedRuntimeProjection {
                 home_session_id: turn.binding.home_session_id,
                 home_agent_id: turn.binding.home_agent_id,
                 provider_run_id: turn.final_provider_run_id,
@@ -454,7 +457,90 @@ impl RemoteLeaseRuntime<'_> {
                 notices: Vec::new(),
                 completions,
             },
-        )))
+            completion_key: noted_completion_key,
+            cursor_batches,
+        }))
+    }
+
+    /// Drains any unprojected answer text and the completion of a turn that durably finished
+    /// on this worker before an ordinary restart, committing the delivery payload atomically
+    /// with its history cursors and dedupe keys.
+    pub fn drain_acknowledged_finished_leased_turn_after_restart(
+        &mut self,
+        leased_agent_id: &str,
+        requested_provider_run_id: &str,
+        replay_settled_completion: bool,
+    ) -> Result<Option<DrainedLeasedProjection>, DaemonError> {
+        let Some(prepared) = self.prepare_finished_leased_turn_recovery(
+            leased_agent_id,
+            requested_provider_run_id,
+            replay_settled_completion,
+        )?
+        else {
+            return Ok(None);
+        };
+        let drained = self.commit_recovered_projection_delivery(
+            leased_agent_id,
+            requested_provider_run_id,
+            prepared.event,
+            prepared.completion_key,
+            &prepared.cursor_batches,
+        )?;
+        Ok(Some(drained))
+    }
+
+    /// Unacknowledged drain path (for internal callers/tests): still commits cursor updates and
+    /// retains the delivery payload atomically.
+    pub fn drain_finished_leased_turn_after_restart(
+        &mut self,
+        leased_agent_id: &str,
+        requested_provider_run_id: &str,
+        replay_settled_completion: bool,
+    ) -> Result<Option<(String, RelayPeerEvent)>, DaemonError> {
+        let Some(prepared) = self.prepare_finished_leased_turn_recovery(
+            leased_agent_id,
+            requested_provider_run_id,
+            replay_settled_completion,
+        )?
+        else {
+            return Ok(None);
+        };
+        let home_kernel_id = prepared.home_kernel_id;
+        let drained = self.commit_recovered_projection_delivery(
+            leased_agent_id,
+            requested_provider_run_id,
+            prepared.event,
+            prepared.completion_key,
+            &prepared.cursor_batches,
+        )?;
+        Ok(Some((home_kernel_id, drained.event)))
+    }
+
+    fn retained_provider_run_ids_in_order(
+        &self,
+        leased_agent_id: &str,
+        execution_lease_id: &str,
+    ) -> Result<Vec<String>, DaemonError> {
+        let events = self.app.durable_state_store().load_subject_events_by_kind(
+            leased_agent_id,
+            PROVIDER_RUN_EVENT,
+            MAX_RETAINED_PROVIDER_RUNS_PER_AGENT,
+        )?;
+        let mut ids = Vec::new();
+        for event in events {
+            let Ok(record) = serde_json::from_value::<RetainedLeasedProviderRun>(event.payload)
+            else {
+                continue;
+            };
+            if record.execution_lease_id != execution_lease_id {
+                continue;
+            }
+            let run_id = record.run.id().to_string();
+            if !ids.contains(&run_id) {
+                ids.push(run_id);
+            }
+        }
+        Ok(ids)
     }
 
     fn resolve_finished_turn_for_receipt(
@@ -488,12 +574,43 @@ impl RemoteLeaseRuntime<'_> {
         let final_provider_run_id = settled_run_id
             .filter(|run_id| !run_id.trim().is_empty())
             .unwrap_or_else(|| admitted_provider_run_id.to_string());
+        let retained_runs = self.retained_provider_run_ids_in_order(
+            &record.receipt.leased_agent_id,
+            &binding.execution_lease_id,
+        )?;
+        let mut provider_run_ids = Vec::new();
+        if let (Some(start), Some(end)) = (
+            retained_runs
+                .iter()
+                .position(|id| id == admitted_provider_run_id),
+            retained_runs
+                .iter()
+                .rposition(|id| id == &final_provider_run_id),
+        ) {
+            if start <= end {
+                for id in &retained_runs[start..=end] {
+                    if !provider_run_ids.contains(id) {
+                        provider_run_ids.push(id.clone());
+                    }
+                }
+            }
+        }
+        if !provider_run_ids
+            .iter()
+            .any(|id| id == admitted_provider_run_id)
+        {
+            provider_run_ids.insert(0, admitted_provider_run_id.to_string());
+        }
+        if !provider_run_ids.contains(&final_provider_run_id) {
+            provider_run_ids.push(final_provider_run_id.clone());
+        }
         Ok(Some(FinishedLeasedTurn {
             binding: binding.clone(),
             home_prompt_id: record.receipt.home_prompt_id.clone(),
             backing_prompt_id: backing_prompt_id.to_string(),
             admitted_provider_run_id: admitted_provider_run_id.to_string(),
             final_provider_run_id,
+            provider_run_ids,
             ending,
         }))
     }
@@ -884,5 +1001,190 @@ mod tests {
             .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, true, 0)
             .expect_err("destroyed leased agent must remain absent after restart");
         assert!(matches!(err, DaemonError::LeasedAgentNotFound { .. }));
+    }
+
+    #[test]
+    fn recovery_commits_delivery_atomically_with_cursor_and_survives_second_restart() {
+        let config = worker_config();
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let (leased, run_id, backing_prompt_id) =
+            setup_leased_turn(&mut app, "home-prompt-atomic-recovery");
+        finish_turn_in_history(
+            &app,
+            &leased,
+            &run_id,
+            &backing_prompt_id,
+            "Answer that must survive a crash during recovery",
+        );
+
+        // First restart: worker has no live leased agent, only durable history.
+        let mut restarted_1 = ordinary_restart(app, &config);
+        let projection_id = format!(
+            "{}:{}:{run_id}",
+            leased.backing_session_id, leased.backing_agent_id
+        );
+        assert_eq!(
+            restarted_1
+                .operational_history_store()
+                .load_leased_projection_cursor(&projection_id)
+                .unwrap()
+                .committed_sequence,
+            0
+        );
+        assert!(restarted_1
+            .operational_history_store()
+            .load_leased_projection_delivery(&leased.id)
+            .unwrap()
+            .is_none());
+
+        // Recovery drain commits BOTH the cursor/history keys AND the delivery payload in one
+        // SQLite transaction. Simulate a second crash/power loss before home can ack seq 1.
+        let drained_1 = RemoteLeaseRuntime::new(&mut restarted_1)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, true, 0)
+            .expect("first recovery drain")
+            .expect("first recovery projection");
+        assert_eq!(drained_1.sequence, 1);
+        assert!(
+            restarted_1
+                .operational_history_store()
+                .load_leased_projection_cursor(&projection_id)
+                .unwrap()
+                .committed_sequence
+                > 0,
+            "cursor advanced atomically"
+        );
+        assert!(
+            restarted_1
+                .operational_history_store()
+                .load_leased_projection_delivery(&leased.id)
+                .unwrap()
+                .is_some(),
+            "delivery payload persisted atomically with cursor"
+        );
+
+        let mut restarted_2 = ordinary_restart(restarted_1, &config);
+        let replayed = RemoteLeaseRuntime::new(&mut restarted_2)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, true, 0)
+            .expect("second restart replay succeeds")
+            .expect("retained recovery delivery survives second restart");
+        assert_eq!(replayed.sequence, 1);
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            output_chunks,
+            completions,
+            ..
+        } = replayed.event;
+        let texts: Vec<String> = output_chunks
+            .into_iter()
+            .map(|c| String::from_utf8_lossy(&c.bytes).into_owned())
+            .collect();
+        assert_eq!(
+            texts,
+            vec!["Answer that must survive a crash during recovery".to_string()]
+        );
+        assert_eq!(completions.len(), 1);
+
+        // Once home acknowledges seq 1, no duplicate answer or completion is emitted.
+        let after_ack = RemoteLeaseRuntime::new(&mut restarted_2)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, false, 1)
+            .expect("drain after ack");
+        assert!(after_ack.is_none());
+    }
+
+    #[test]
+    fn intermediate_successor_run_b_in_chain_a_b_c_recovers_all_output_after_restart() {
+        let config = worker_config();
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let (leased, run_a_id, backing_prompt_id) =
+            setup_leased_turn(&mut app, "home-prompt-chain-abc");
+
+        let append_output = |app: &DaemonApp, run_id: &str, text: &str| {
+            let entry = SessionHistoryEntry::provider_output(
+                &leased.backing_session_id,
+                text,
+                Some(leased.backing_agent_id.clone()),
+                Some(run_id.to_string()),
+                Some("managed-dev-stub".to_string()),
+            );
+            app.operational_history_store()
+                .append_transcript(
+                    &entry,
+                    HistoryEventTurnContext::for_agent_turn(Some(&backing_prompt_id), Some(run_id)),
+                )
+                .expect("append provider output");
+        };
+
+        let make_successor = |app: &DaemonApp, id: &str| -> RuntimeProviderRun {
+            let base = app
+                .providers
+                .get_run(&run_a_id)
+                .expect("run A")
+                .handover_identity();
+            let mut value = serde_json::to_value(&base).unwrap();
+            value["id"] = serde_json::json!(id);
+            serde_json::from_value(value).unwrap()
+        };
+
+        // Run A produces pre-relaunch output, then relaunches to B, which produces intermediate
+        // output, then relaunches to C, which produces the final answer and settles the turn.
+        append_output(&app, &run_a_id, "Part from run A");
+        let run_b = make_successor(&app, "provider-run-b");
+        RemoteLeaseRuntime::new(&mut app)
+            .retain_leased_provider_run(&leased.id, &leased.lease_id, &run_b)
+            .expect("retain run B");
+        append_output(&app, "provider-run-b", "Part from run B");
+
+        let run_c = make_successor(&app, "provider-run-c");
+        RemoteLeaseRuntime::new(&mut app)
+            .retain_leased_provider_run(&leased.id, &leased.lease_id, &run_c)
+            .expect("retain run C");
+        finish_turn_in_history(
+            &app,
+            &leased,
+            "provider-run-c",
+            &backing_prompt_id,
+            "Final part from run C",
+        );
+
+        let mut restarted = ordinary_restart(app, &config);
+        // Home already followed A -> B before disconnecting, so after worker restart it asks for B.
+        let drained = RemoteLeaseRuntime::new(&mut restarted)
+            .drain_acknowledged_leased_runtime_projection(
+                &leased.id,
+                "provider-run-b",
+                true,
+                true,
+                0,
+            )
+            .expect("drain via intermediate run B must succeed")
+            .expect("projection returned for A -> B -> C chain");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            provider_run_id,
+            provider_run,
+            output_chunks,
+            completions,
+            ..
+        } = drained.event;
+        assert_eq!(provider_run_id, "provider-run-c");
+        assert_eq!(
+            provider_run.expect("final run C attached").id(),
+            "provider-run-c"
+        );
+        let texts: Vec<String> = output_chunks
+            .into_iter()
+            .map(|c| String::from_utf8_lossy(&c.bytes).into_owned())
+            .collect();
+        assert_eq!(
+            texts,
+            vec![
+                "Part from run A".to_string(),
+                "Part from run B".to_string(),
+                "Final part from run C".to_string(),
+            ]
+        );
+        assert_eq!(completions.len(), 1);
+        assert_eq!(
+            completions[0].home_prompt_id.as_deref(),
+            Some("home-prompt-chain-abc")
+        );
     }
 }

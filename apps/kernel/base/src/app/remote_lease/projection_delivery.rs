@@ -198,6 +198,13 @@ impl RemoteLeaseRuntime<'_> {
                 }));
             }
         }
+        if !self.app.leased_agents.contains_key(leased_agent_id) {
+            return self.drain_acknowledged_finished_leased_turn_after_restart(
+                leased_agent_id,
+                provider_run_id,
+                replay_settled_completion,
+            );
+        }
         let Some((_target_daemon_id, event)) = self.drain_leased_runtime_projection_with_recovery(
             leased_agent_id,
             provider_run_id,
@@ -217,6 +224,43 @@ impl RemoteLeaseRuntime<'_> {
         });
         self.persist_projection_delivery(leased_agent_id);
         Ok(Some(DrainedLeasedProjection { event, sequence }))
+    }
+
+    /// Commits a recovered post-restart delivery payload and all its history cursor/key updates
+    /// in a single SQLite transaction so a crash or power cut can never advance cursors without
+    /// durably retaining the answer payload for replay.
+    pub(super) fn commit_recovered_projection_delivery(
+        &mut self,
+        leased_agent_id: &str,
+        requested_provider_run_id: &str,
+        event: RelayPeerEvent,
+        completion_key: Option<String>,
+        cursor_batches: &[crate::history::leased_projection::LeasedProjectionCursorBatch],
+    ) -> Result<DrainedLeasedProjection, DaemonError> {
+        let mut next_delivery = self.projection_delivery(leased_agent_id).clone();
+        if let Some(key) = completion_key {
+            next_delivery.note_projected_completion(&key);
+        }
+        next_delivery.last_sequence += 1;
+        let sequence = next_delivery.last_sequence;
+        next_delivery.unacknowledged = Some(RetainedProjection {
+            sequence,
+            provider_run_id: requested_provider_run_id.to_string(),
+            event: event.clone(),
+        });
+        let sanitized = next_delivery.sanitized_for_durable_storage();
+        let delivery_json =
+            serde_json::to_string(&sanitized).map_err(|error| DaemonError::LocalTransport {
+                operation: "encode recovered leased projection delivery",
+                message: error.to_string(),
+            })?;
+        self.app
+            .operational_history_store()
+            .commit_leased_projection_recovery(leased_agent_id, &delivery_json, cursor_batches)?;
+        self.app
+            .leased_projection_deliveries
+            .insert(leased_agent_id.to_string(), next_delivery);
+        Ok(DrainedLeasedProjection { event, sequence })
     }
 }
 
