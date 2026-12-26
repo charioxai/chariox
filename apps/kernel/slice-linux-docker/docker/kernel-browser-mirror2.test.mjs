@@ -6062,6 +6062,84 @@ test('row 1449: materialize prioritizes active loaded/loading fonts ahead of unl
   }
 });
 
+test('active-font pass packs all required active fonts up to ACTIVE_FONT_PACKET_BYTES in one packet without raising image/deferred budgets or breaking input throttling', async () => {
+  const mkWoff2 = bytes => { const b = Buffer.alloc(bytes, 0x41); b.write('wOF2', 0, 'ascii'); return b; };
+  const mkPng = bytes => { const b = Buffer.alloc(bytes, 0x42); Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(b, 0); return b; };
+  // 2 large variable fonts (~120 KB + ~132 KB b64 = 252 KB) + 4 smaller monospace faces (~18 KB b64 each = 72 KB) = ~324 KB b64.
+  const bodies = new Map([
+    ['https://example.test/inter-normal.woff2', mkWoff2(90_000)],
+    ['https://example.test/inter-italic.woff2', mkWoff2(99_000)],
+    ['https://example.test/mono-400.woff2', mkWoff2(13_500)],
+    ['https://example.test/mono-400i.woff2', mkWoff2(13_500)],
+    ['https://example.test/mono-500.woff2', mkWoff2(13_500)],
+    ['https://example.test/mono-600.woff2', mkWoff2(13_500)],
+    ['https://example.test/unused-font.woff2', mkWoff2(24_000)],
+    ['https://example.test/hero.png', mkPng(36_000)],
+  ]);
+  const protection = { mode: 'standard', revision: 1 };
+  const tab = { tab_id: 't1', target_id: 'T', document_id: 'D', url: 'https://example.test/' };
+  const connection = { send: async () => ({ result: { value: null } }) };
+  const service = new MirrorService({
+    generation: 'g1', protection, tabs: new Map([['t1', tab]]), scales: new Map([['t1', 2]]),
+    browser: { resolvePageTarget: async () => ({ connection, sessionId: 's1' }), documentIdsByTarget: new Map([['T', 'D']]) },
+    pageSize: () => ({ width: 768, height: 842 }),
+  });
+  const v2 = service.v2;
+  const world = { ref: 'globalThis.__m', connection, sessionId: 's1', frame: { id: 'F', loaderId: 'D', url: tab.url }, patience: () => 5000 };
+  const mkStream = () => ({
+    tab_id: 't1', wire: 2, world, document_id: 'D', policy: protection, fallback: null,
+    issued: 1, acked: 1, resetAt: 1, pageScroll: '[0,0]', sentScroll: [0, 0], movedAt: 0, inputAt: 0,
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'font', url: 'https://example.test/inter-normal.woff2', state: 'new', tries: 0, sent: false }],
+      ['r2', { key: 'r2', kind: 'font', url: 'https://example.test/inter-italic.woff2', state: 'new', tries: 0, sent: false }],
+      ['r3', { key: 'r3', kind: 'font', url: 'https://example.test/mono-400.woff2', state: 'new', tries: 0, sent: false }],
+      ['r4', { key: 'r4', kind: 'font', url: 'https://example.test/mono-400i.woff2', state: 'new', tries: 0, sent: false }],
+      ['r5', { key: 'r5', kind: 'font', url: 'https://example.test/mono-500.woff2', state: 'new', tries: 0, sent: false }],
+      ['r6', { key: 'r6', kind: 'font', url: 'https://example.test/mono-600.woff2', state: 'new', tries: 0, sent: false }],
+      ['r7', { key: 'r7', kind: 'font', url: 'https://example.test/unused-font.woff2', state: 'new', tries: 0, sent: false }],
+      ['r8', { key: 'r8', kind: 'image', url: 'https://example.test/hero.png', state: 'new', tries: 0, sent: false }],
+    ]),
+    attrSequence: new Map(), ownScrolls: new Map(), frames: new Map(),
+    frameSlots: new Map(), frameSlot: 0, tileKeys: '', hurry: 0, header: {},
+  });
+  v2.resourceBody = async (_w, url) => bodies.get(url) ?? null;
+  v2.subsetFont = async (_w, body) => body;
+  v2.evaluate = async (_w, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r2', 'r3', 'r4', 'r5', 'r6'] };
+    if (expr.includes('.nearImages(')) return { near: [['r8', 100, 100, 10000]], all: ['r8'] };
+    return null;
+  };
+  try {
+    // 1) Quiet first-paint packet packs all 6 active fonts (~324 KB) together without admitting images or deferred fonts beyond 256 KB.
+    const stream = mkStream();
+    const quiet = await v2.materialize(world, stream, null, 1);
+    assert.deepEqual(quiet.map(r => r.key), ['r1', 'r2', 'r3', 'r4', 'r5', 'r6'], 'all 6 active fonts must travel together in one packet');
+    assert.equal(quiet.every(r => r.offset === undefined), true, 'every active font in the 324 KB set must arrive whole without slicing');
+
+    // 2) Recent input keeps active fonts strictly throttled to INPUT_PACKET_BYTES (24 KB).
+    const inputStream = mkStream();
+    inputStream.inputAt = Date.now();
+    const duringInput = await v2.materialize(world, inputStream, 'font', 1);
+    const inputBytes = duringInput.reduce((n, r) => n + r.data_base64.length, 0);
+    assert.ok(inputBytes > 0 && inputBytes <= 24 * 1024, `recent input must stay within 24 KB (got ${inputBytes})`);
+
+    // 3) tiles() honors reduced maxBudget (and skips capture cleanly while setting tilesPending when maxBudget <= 0).
+    let pixelCalls = 0;
+    v2.opaqueBoxes = async () => [{ id: 'n5', box: [0, 0, 100, 100] }];
+    v2.evaluate = async (_w, expr) => {
+      if (expr.includes('.elementPixels(')) { pixelCalls++; return null; }
+      return {};
+    };
+    const zeroBudgetTiles = await v2.tiles(world, tab, stream, false, true, false, false, 0);
+    assert.deepEqual(zeroBudgetTiles, []);
+    assert.equal(pixelCalls, 0, 'zero tile budget must skip elementPixels capture');
+    assert.equal(stream.tilesPending, true, 'zero tile budget must keep tilesPending for the next packet');
+  } finally {
+    service.clear();
+    clearInterval(service.expiry);
+  }
+});
+
 test('row 1449: sanitizeMirrorCss and observer activeFontKeys map @font-face rules (same-origin and cross-origin sheetKeys) to loaded/loading document.fonts faces', async () => {
   const vm = await import('node:vm');
   const { sanitizeMirrorCss, mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
@@ -7906,6 +7984,149 @@ test('Row 1449: pruned first-paint full-sheet backfills yield to ready fonts and
   const mScroll = makeMirror(sScroll);
   const ps2 = await mScroll.next(sScroll, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
   assert.equal((ps2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'post-reset scroll must flush prunedFull sheet immediately');
+
+  // 5. When active non-jumbo fonts ride on a quiet delta packet (no styling DOM delta),
+  // prunedFull backfills yield by one packet so required fonts land before FIRST_FONTS_MS without bundling a huge
+  // full stylesheet into the font packet. A styling DOM delta (hydration class/children), user input (recentInput),
+  // post-reset scroll, and unused/deferred fonts flush prunedFull immediately so hydrated DOM never paints unstyled.
+  const fontRes = { key: 'f1', resource_id: 'hf1', mime_type: 'font/woff2', data_base64: 'd09GMgABAAAAAA==' };
+  const fontRes2 = { key: 'f2', resource_id: 'hf2', mime_type: 'font/woff2', data_base64: 'd09GMgABAAAAAQ==' };
+  const attachFontEval = (mirror, activeKeys, deltaFn, viewportKeys = null) => {
+    mirror.evaluate = async (_w, expr) => {
+      if (expr.includes('.activeFontKeys()')) return viewportKeys ? { active: activeKeys, viewport: viewportKeys } : { active: activeKeys };
+      if (expr.includes('.drain(') || expr.includes('.waitDrain(')) return deltaFn();
+      return [];
+    };
+  };
+  const sFontQuiet = makeStream({
+    fontRequirements: true,
+    resources: new Map([
+      ['f1', { key: 'f1', kind: 'font', url: 'https://example.test/inter.woff2', state: 'ok', sent: false, resource: fontRes }],
+    ]),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}/*pruned-full*/', prunedFull: true }],
+  });
+  const mFontQuiet = makeMirror(sFontQuiet);
+  attachFontEval(mFontQuiet, ['f1'], () => baseDelta);
+  const pfq2 = await mFontQuiet.next(sFontQuiet, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.deepEqual((pfq2.resources ?? []).map(r => r.key), ['f1'], 'pkt 2 must ship active font f1');
+  assert.equal((pfq2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), false, 'pkt 2 must not bundle prunedFull CSS on top of quiet riding active fonts');
+  assert.equal(sFontQuiet.deferredSheets.length, 1, 'prunedFull sheet stays queued for pkt 3');
+  const pfq3 = await mFontQuiet.next(sFontQuiet, { subscription_id: 's', generation: 1, after_sequence: pfq2.sequence, wait_ms: 50 }, 'owner');
+  assert.equal((pfq3.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'pkt 3 delivers prunedFull CSS immediately after active fonts');
+
+  // 5-hydration. A styling DOM delta (e.g. Next.js hydration class/children) must flush prunedFull alongside active fonts.
+  const sFontDom = makeStream({
+    fontRequirements: true,
+    resources: new Map([
+      ['f1', { key: 'f1', kind: 'font', url: 'https://example.test/inter.woff2', state: 'ok', sent: false, resource: fontRes }],
+    ]),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}/*pruned-full*/', prunedFull: true }],
+  });
+  const mFontDom = makeMirror(sFontDom);
+  attachFontEval(mFontDom, ['f1'], () => ({ ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'class', value: 'hydrated' }] }));
+  const pfd2 = await mFontDom.next(sFontDom, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.deepEqual((pfd2.resources ?? []).map(r => r.key), ['f1'], 'pkt 2 ships active font f1 alongside hydration');
+  assert.equal((pfd2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'styling hydration delta must flush prunedFull in the same packet as active fonts');
+
+  // 5a. Recent user input + styling delta must flush prunedFull immediately even if a font is unsent.
+  const sFontInput = makeStream({
+    fontRequirements: true,
+    inputAt: Date.now(),
+    resources: new Map([
+      ['f1', { key: 'f1', kind: 'font', url: 'https://example.test/inter.woff2', state: 'ok', sent: false, resource: fontRes }],
+    ]),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}/*pruned-full*/', prunedFull: true }],
+  });
+  const mFontInput = makeMirror(sFontInput);
+  attachFontEval(mFontInput, ['f1'], () => ({ ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'class', value: 'open' }] }));
+  const pfi2 = await mFontInput.next(sFontInput, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.equal((pfi2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'recentInput styling delta must flush prunedFull immediately');
+
+  // 5b. Post-reset scroll must flush prunedFull immediately even if an active font rides.
+  const sFontScroll = makeStream({
+    fontRequirements: true,
+    deferredAt: now - 50,
+    movedAt: now,
+    resources: new Map([
+      ['f1', { key: 'f1', kind: 'font', url: 'https://example.test/inter.woff2', state: 'ok', sent: false, resource: fontRes }],
+    ]),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}/*pruned-full*/', prunedFull: true }],
+  });
+  const mFontScroll = makeMirror(sFontScroll);
+  attachFontEval(mFontScroll, ['f1'], () => baseDelta);
+  const pfs2 = await mFontScroll.next(sFontScroll, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.equal((pfs2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'post-reset scroll must flush prunedFull even when active fonts ride');
+
+  // 5c. Unused/deferred fonts must not hold prunedFull back when a styling delta arrives.
+  const sDeferredFont = makeStream({
+    fontRequirements: true,
+    resources: new Map([
+      ['f1', { key: 'f1', kind: 'font', url: 'https://example.test/inter.woff2', state: 'ok', sent: true, resource: fontRes }],
+      ['f2', { key: 'f2', kind: 'font', url: 'https://example.test/unused.woff2', state: 'ok', sent: false, resource: fontRes2 }],
+    ]),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}/*pruned-full*/', prunedFull: true }],
+  });
+  const mDeferredFont = makeMirror(sDeferredFont);
+  attachFontEval(mDeferredFont, ['f1'], () => ({ ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'class', value: 'hydrated' }] }));
+  const pdf2 = await mDeferredFont.next(sDeferredFont, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.equal((pdf2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'unused/deferred fonts must not hold prunedFull CSS');
+
+  // 5d. Immediately after a bulk navigation reset (bulkSeq === resetAt, acked < resetAt),
+  // a pipelined credit pipelines narrowed viewport-visible fonts without waiting for the reset ack,
+  // while non-narrowed pages, off-screen/unused fonts, images, prunedFull CSS, and subsequent unacked credits stay gated.
+  const sPostReset = makeStream({
+    fontRequirements: true,
+    viewportFirst: true,
+    issued: 2,
+    resetAt: 2,
+    acked: 1,
+    bulkSeq: 2,
+    resources: new Map([
+      ['f1', { key: 'f1', kind: 'font', url: 'https://example.test/inter.woff2', state: 'ok', sent: false, resource: fontRes }],
+      ['f2', { key: 'f2', kind: 'font', url: 'https://example.test/inter-italic.woff2', state: 'ok', sent: false, resource: fontRes2 }],
+      ['img1', { key: 'img1', kind: 'image', url: 'https://example.test/hero.png', state: 'ok', sent: false, resource: { key: 'img1', resource_id: 'img1', mime_type: 'image/png', data_base64: 'AAAA' } }],
+    ]),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}/*pruned-full*/', prunedFull: true }],
+  });
+  const mPostReset = makeMirror(sPostReset);
+  attachFontEval(mPostReset, ['f1', 'f2'], () => baseDelta, ['f1']);
+  const ppr2 = await mPostReset.next(sPostReset, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.deepEqual((ppr2.resources ?? []).map(r => r.key), ['f1'], 'only narrowed viewport font pipelines ahead of reset ack');
+  assert.equal((ppr2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), false, 'prunedFull stays deferred while reset is unacked');
+  // A non-narrowed page (all active fonts already visible) waits for reset ack instead of splitting fonts from prunedFull/hydration.
+  const sPostResetUnnarrowed = makeStream({
+    fontRequirements: true,
+    viewportFirst: true,
+    issued: 2,
+    resetAt: 2,
+    acked: 1,
+    bulkSeq: 2,
+    resources: new Map([
+      ['f1', { key: 'f1', kind: 'font', url: 'https://example.test/inter.woff2', state: 'ok', sent: false, resource: fontRes }],
+    ]),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}/*pruned-full*/', prunedFull: true }],
+  });
+  const mPostResetUnnarrowed = makeMirror(sPostResetUnnarrowed);
+  attachFontEval(mPostResetUnnarrowed, ['f1'], () => ({ ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'data-tick', value: '1' }] }), ['f1']);
+  const pprUn = await mPostResetUnnarrowed.next(sPostResetUnnarrowed, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.equal((pprUn.resources ?? []).length, 0, 'non-narrowed page must not pipeline unacked fonts ahead of bulkReady');
+  // A second unacked credit does not re-trigger the post-reset font fast path (initialFontSeq > resetAt).
+  const sPostResetDone = makeStream({
+    fontRequirements: true,
+    viewportFirst: true,
+    issued: 3,
+    resetAt: 2,
+    acked: 1,
+    bulkSeq: 2,
+    initialFontSeq: 3,
+    resources: new Map([
+      ['f2', { key: 'f2', kind: 'font', url: 'https://example.test/unused.woff2', state: 'ok', sent: false, resource: fontRes2 }],
+    ]),
+  });
+  const mPostResetDone = makeMirror(sPostResetDone);
+  attachFontEval(mPostResetDone, ['f1', 'f2'], () => ({ ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'data-tick', value: '1' }] }), ['f1']);
+  const ppr3 = await mPostResetDone.next(sPostResetDone, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.equal((ppr3.resources ?? []).length, 0, 'post-reset font fast path fires at most once per reset');
 });
 
 test('Row 1449: observer sheetChanged (CSS.enable initial flush / imports) does not re-queue unchanged external/lossy <link> stylesheets while reload/href change still does', async () => {
@@ -8255,4 +8476,756 @@ test('stale pipelined credits after byte_budget fallback wait for mirror_close i
   mirror.dispose(stream);
   await assert.rejects(pending, /stale or foreign mirror/);
   assert.equal(stream.issued, 3, 'cancelled stale credit must never issue a duplicate fallback packet');
+});
+
+test('viewport-first initial fonts scope op:fonts and first font packet to visible viewport faces and unicode ranges, then expand', async () => {
+  const mkEl = (tag, text, rect, style) => {
+    const el = {
+      nodeType: 1, localName: tag, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+      attributes: [], childNodes: [], parentNode: null, style: {},
+      getAttribute: () => null, hasAttribute: () => false,
+      getBoundingClientRect: () => rect,
+      _style: style,
+    };
+    if (text) el.childNodes.push({ nodeType: 3, data: text, parentNode: el });
+    return el;
+  };
+  const html = mkEl('html', '', { x: 0, y: 0, width: 768, height: 2400, top: 0, left: 0, right: 768, bottom: 2400 }, { fontFamily: 'Inter, sans-serif', fontWeight: '400', fontStyle: 'normal', visibility: 'visible' });
+  const head = mkEl('head', '', { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }, {});
+  const body = mkEl('body', '', { x: 0, y: 0, width: 768, height: 2400, top: 0, left: 0, right: 768, bottom: 2400 }, { fontFamily: 'Inter, sans-serif', fontWeight: '400', fontStyle: 'normal', visibility: 'visible' });
+  const h1 = mkEl('h1', 'Hello World', { x: 24, y: 80, width: 400, height: 60, top: 80, left: 24, right: 424, bottom: 140 }, { fontFamily: 'Inter, sans-serif', fontWeight: '600', fontStyle: 'normal', visibility: 'visible' });
+  const below = mkEl('p', 'Offscreen italic', { x: 24, y: 1500, width: 400, height: 40, top: 1500, left: 24, right: 424, bottom: 1540 }, { fontFamily: 'Inter, sans-serif', fontWeight: '400', fontStyle: 'italic', visibility: 'visible' });
+  html.childNodes.push(head, body); body.childNodes.push(h1, below);
+  head.parentNode = html; body.parentNode = html; h1.parentNode = body; below.parentNode = body;
+  const fLatin = { family: 'Inter', style: 'normal', weight: '100 900', stretch: '100%', unicodeRange: 'U+0000-00FF', status: 'loaded' };
+  const fCyr = { family: 'Inter', style: 'normal', weight: '100 900', stretch: '100%', unicodeRange: 'U+0400-04FF', status: 'loaded' };
+  const fItalic = { family: 'Inter', style: 'italic', weight: '100 900', stretch: '100%', unicodeRange: 'U+0000-00FF', status: 'loaded' };
+  const styleEl = mkEl('style', '', { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }, {});
+  styleEl.sheet = {
+    ownerNode: styleEl, href: null, disabled: false, media: { mediaText: '' },
+    cssRules: [
+      { type: 5, cssText: '@font-face { font-family: "Inter"; font-style: normal; font-weight: 100 900; unicode-range: U+0000-00FF; src: url("https://example.test/inter-latin.woff2") format("woff2"); }' },
+      { type: 5, cssText: '@font-face { font-family: "Inter"; font-style: normal; font-weight: 100 900; unicode-range: U+0400-04FF; src: url("https://example.test/inter-cyr.woff2") format("woff2"); }' },
+      { type: 5, cssText: '@font-face { font-family: "Inter"; font-style: italic; font-weight: 100 900; unicode-range: U+0000-00FF; src: url("https://example.test/inter-italic.woff2") format("woff2"); }' },
+    ],
+  };
+  head.childNodes.push(styleEl); styleEl.parentNode = head;
+  const allEls = [html, head, styleEl, body, h1, below];
+  const doc = {
+    nodeType: 9, documentElement: html, head, body, childNodes: [html], title: 'VP', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: Object.assign(new Set([fLatin, fCyr, fItalic]), { status: 'loaded', addEventListener() {} }),
+    styleSheets: [styleEl.sheet], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => allEls, querySelectorAll: () => [],
+    addEventListener() {}, removeEventListener() {},
+  };
+  for (const n of allEls) { n.ownerDocument = doc; n.getElementsByTagName = () => n === body ? [h1, below] : []; }
+  const win = {
+    document: doc, MutationObserver: class { observe() {} disconnect() {} }, PerformanceObserver: class { observe() {} disconnect() {} },
+    CSSStyleSheet: class { replaceSync(t) { this.cssRules = t.trim() ? [{ type: 1, cssText: t }] : []; } },
+    AbortController, TextEncoder, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 768, innerHeight: 842, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: (el, pseudo) => pseudo ? { content: 'none' } : ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal', ...(el._style ?? {}) }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('vp1');
+  const [fontKeys] = obs.sheetKeys([{
+    urls: [
+      ['https://example.test/inter-latin.woff2', 'https://example.test/', 'font', fLatin],
+      ['https://example.test/inter-cyr.woff2', 'https://example.test/', 'font', fCyr],
+      ['https://example.test/inter-italic.woff2', 'https://example.test/', 'font', fItalic],
+    ],
+    imageSets: '', values: [],
+  }]);
+  const snap = obs.snapshot([], { viewport_first: true });
+  const fontOp0 = snap.ops.find(op => op.op === 'fonts');
+  assert.equal(fontOp0?.required?.length, 1, 'initial viewport-first op:fonts must require only the visible Latin normal face');
+  const keys0 = obs.activeFontKeys();
+  assert.equal(keys0.active.length, 3, 'activeFontKeys.active still lists all 3 loaded faces');
+  assert.deepEqual([...keys0.viewport], [fontKeys[0]], 'activeFontKeys.viewport excludes off-screen italic and unused Cyrillic unicode-range slice');
+
+  // Expanding requirements restores all 3 loaded faces in op:fonts and activeFontKeys.viewport.
+  obs.expandFontRequirements();
+  const d1 = obs.drain();
+  const fontOp1 = d1.ops.find(op => op.op === 'fonts');
+  assert.equal(fontOp1?.required?.length, 3, 'expandFontRequirements must restore all 3 loaded faces to op:fonts');
+  assert.equal(obs.activeFontKeys().viewport.length, 3, 'after expansion activeFontKeys.viewport matches active');
+  obs.dispose();
+
+  // Mirror2 materialize ships only viewport-font in packet 1, then expands and ships remaining active-font faces in packet 2.
+  const payload = k => ({ key: k, resource_id: k, mime_type: 'font/woff2', data_base64: 'A'.repeat(40000) });
+  const makeEntry = k => ({ key: k, kind: 'font', url: `https://example.test/${k}.woff2`, state: 'ok', sent: false, tries: 0, resource: payload(k) });
+  const mirror = new Mirror2({ host: { protection: 'p', generation: 1, pageSize, scales: new Map(), tabs: new Map() }, require: () => {}, streams: new Map() });
+  let expanded = false;
+  mirror.evaluate = async (_, expr) => {
+    if (expr.includes('.activeFontKeys()')) return expanded ? { active: ['r1', 'r2', 'r3'], viewport: ['r1', 'r2', 'r3'] } : { active: ['r1', 'r2', 'r3'], viewport: ['r1'] };
+    if (expr.includes('.loadedCount()')) return 3;
+    return null;
+  };
+  const stream = {
+    issued: 1, resetAt: 1, acked: 1, bulkSeq: 1, viewportFirst: true, fontRequirements: true,
+    resources: new Map([['r1', makeEntry('r1')], ['r2', makeEntry('r2')], ['r3', makeEntry('r3')]]),
+    frameSlots: new Map(), movedAt: 0, inputAt: 0,
+  };
+  const world = { ref: 'obs' };
+  const p1 = await mirror.materialize(world, stream, null, 3, false);
+  assert.deepEqual(p1.map(r => r.key), ['r1'], 'first font packet must ship only viewport-visible face r1');
+  assert.equal(stream.viewportFontSeq, 2);
+  assert.equal(stream.viewportFontsPending, false);
+  expanded = true;
+  const p2 = await mirror.materialize(world, stream, null, 3, false);
+  assert.deepEqual(p2.map(r => r.key), ['r2', 'r3'], 'next packet ships the remaining off-screen active faces r2 and r3');
+
+  // Pipelined bulk-reset guard: canExpandViewportFonts waits until bulkReady AND acked >= viewportFontSeq.
+  const pipeStream = {
+    issued: 2, resetAt: 1, bulkSeq: 1, acked: 0, viewportFirst: true, fontRequirements: true,
+    viewportFontSeq: 2, viewportFontsPending: false, viewportFontsExpanded: false,
+    resources: new Map([['r2', makeEntry('r2')]]), frameSlots: new Map(), movedAt: 0, inputAt: 0,
+  };
+  assert.equal(mirror.canExpandViewportFonts(pipeStream), false, 'pipelined credit before ack must not expand op:fonts');
+  pipeStream.acked = 1;
+  assert.equal(mirror.canExpandViewportFonts(pipeStream), false, 'reset ack alone (before viewportFontSeq ack) must not expand op:fonts');
+  pipeStream.acked = 2;
+  assert.equal(mirror.canExpandViewportFonts(pipeStream), true, 'once viewportFontSeq is acked and bulkReady holds, op:fonts expands');
+
+  // Early-return budget exhaustion on slot 0 while slot 1 still has a due viewport font must keep viewportFontsPending true.
+  const big = k => ({ key: k, kind: 'font', url: `https://example.test/${k}.woff2`, state: 'ok', sent: false, tries: 0, resource: { key: k, resource_id: k, mime_type: 'font/woff2', data_base64: 'A'.repeat(512 * 1024) } });
+  const slot1Entry = { ...makeEntry('r1000001'), key: 'r1000001', slot: 1, resource: payload('r1000001') };
+  const multiStream = {
+    issued: 1, resetAt: 1, acked: 1, bulkSeq: 1, viewportFirst: true, fontRequirements: true,
+    resources: new Map([['r1', big('r1')], ['r2', makeEntry('r2')], ['r1000001', slot1Entry], ['r1000002', { ...makeEntry('r1000002'), key: 'r1000002', slot: 1 }]]),
+    frameSlots: new Map([[1, { child: { ref: 'child1' } }]]), movedAt: 0, inputAt: 0,
+  };
+  mirror.evaluate = async (_, expr) => {
+    if (expr.includes('obs.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1'] };
+    if (expr.includes('child1.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1'] };
+    if (expr.includes('.loadedCount()')) return 4;
+    return null;
+  };
+  const mp1 = await mirror.materialize(world, multiStream, null, 4, false);
+  assert.deepEqual(mp1.map(r => r.key), ['r1']);
+  assert.equal(multiStream.viewportFontsPending, true, 'early budget return must still mark viewportFontsPending true when slot 1 viewport font remains unsent');
+  assert.equal(mirror.canExpandViewportFonts({ ...multiStream, acked: 2 }), false, 'must not expand while viewportFontsPending is true');
+
+  // Auto-clear viewportFontOnly when all loaded faces are visible (zero per-drain layout thrash).
+  let rectReads = 0;
+  const body2 = mkEl('body', 'Direct body text', { x: 0, y: 0, width: 768, height: 842, top: 0, left: 0, right: 768, bottom: 842 }, { fontFamily: 'Inter, sans-serif', fontWeight: '400', fontStyle: 'normal', visibility: 'visible' });
+  body2.getBoundingClientRect = () => { rectReads++; return { x: 0, y: 0, width: 768, height: 842, top: 0, left: 0, right: 768, bottom: 842 }; };
+  const html2 = mkEl('html', '', { x: 0, y: 0, width: 768, height: 842, top: 0, left: 0, right: 768, bottom: 842 }, {});
+  html2.childNodes.push(body2); body2.parentNode = html2;
+  const fA = { family: 'Inter', style: 'normal', weight: '400', stretch: '100%', unicodeRange: 'U+0000-00FF', status: 'loaded' };
+  const doc2 = {
+    nodeType: 9, documentElement: html2, head: mkEl('head', '', { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }, {}), body: body2, childNodes: [html2], title: 'AllVis', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: Object.assign(new Set([fA, { ...fA, weight: '400' }]), { status: 'loaded', addEventListener() {} }),
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body2,
+    getSelection: () => null, getElementsByTagName: () => [html2, body2], querySelectorAll: () => [],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html2.ownerDocument = doc2; body2.ownerDocument = doc2; body2.getElementsByTagName = () => [];
+  const win2 = {
+    ...win, __charioxMirror2: undefined, document: doc2,
+    get scrollX() { return 0; }, get scrollY() { return 0; },
+  };
+  win2.window = win2; win2.top = win2; win2.globalThis = win2; doc2.defaultView = win2;
+  vm.runInNewContext(mirror2ObserverExpression(), win2);
+  const obs2 = win2.__charioxMirror2.get('vp2');
+  obs2.snapshot([], { viewport_first: true });
+  const readsAfterSnap = rectReads;
+  assert.ok(readsAfterSnap > 0, 'initial snapshot on complete page must scan viewport fonts');
+  obs2.drain();
+  obs2.drain();
+  assert.equal(rectReads, readsAfterSnap, 'non-narrowed viewport_first page must auto-clear viewportFontOnly and never re-scan layout on subsequent drains');
+  obs2.dispose();
+
+  // Cache key includes root.readyState and viewportFilled:
+  // 1) A streaming SSR document (readyState === 'loading') whose body already fills the viewport
+  //    (body.bottom >= innerHeight) must narrow viewport fonts immediately instead of waiting for load.
+  // 2) While readyState === 'loading' and body.bottom < innerHeight, activeFontKeys reports loading: true
+  //    and re-evaluates once body fills or readyState advances to 'complete'.
+  let loadingBottom = 200;
+  body.getBoundingClientRect = () => ({ x: 0, y: 0, width: 768, height: loadingBottom, top: 0, left: 0, right: 768, bottom: loadingBottom });
+  doc.readyState = 'loading';
+  const obsLoad = win.__charioxMirror2.get('vp-load');
+  const [loadFontKeys] = obsLoad.sheetKeys([{
+    urls: [
+      ['https://example.test/inter-latin.woff2', 'https://example.test/', 'font', fLatin],
+      ['https://example.test/inter-cyr.woff2', 'https://example.test/', 'font', fCyr],
+      ['https://example.test/inter-italic.woff2', 'https://example.test/', 'font', fItalic],
+    ],
+    imageSets: '', values: [],
+  }]);
+  obsLoad.snapshot([], { viewport_first: true });
+  const kUnfilled = obsLoad.activeFontKeys();
+  assert.equal(kUnfilled.loading, true, 'unfilled loading document must signal loading: true so materialize does not disarm viewport narrowing');
+  assert.equal(kUnfilled.viewport.length, 3, 'unfilled loading document must not prematurely narrow');
+  loadingBottom = 1600;
+  let loadRectReads = 0;
+  body.getBoundingClientRect = () => { loadRectReads++; return { x: 0, y: 0, width: 768, height: loadingBottom, top: 0, left: 0, right: 768, bottom: loadingBottom }; };
+  const kFilledLoading = obsLoad.activeFontKeys();
+  assert.equal(kFilledLoading.loading, undefined, 'filled streaming SSR document must narrow immediately while readyState is still loading');
+  assert.deepEqual([...kFilledLoading.viewport], [loadFontKeys[0]], 'filled streaming SSR document narrows to viewport-visible Latin face only');
+  const readsAfterFilled = loadRectReads;
+  obsLoad.activeFontKeys();
+  obsLoad.drain();
+  assert.equal(loadRectReads, readsAfterFilled, 'once viewportFilled is true during loading, cached checks must not re-read body.getBoundingClientRect');
+  doc.readyState = 'complete';
+  obsLoad.dispose();
+
+  doc2.readyState = 'loading';
+  body2.getBoundingClientRect = () => { rectReads++; return { x: 0, y: 0, width: 768, height: 100, top: 0, left: 0, right: 768, bottom: 100 }; };
+  const obs3 = win2.__charioxMirror2.get('vp3');
+  obs3.snapshot([], { viewport_first: true });
+  const readsWhileLoading = rectReads;
+  doc2.readyState = 'complete';
+  body2.getBoundingClientRect = () => { rectReads++; return { x: 0, y: 0, width: 768, height: 842, top: 0, left: 0, right: 768, bottom: 842 }; };
+  obs3.drain();
+  assert.ok(rectReads > readsWhileLoading, 'advancing readyState from loading to complete must invalidate viewportFontCache and re-evaluate');
+  const readsAfterComplete = rectReads;
+  obs3.drain();
+  assert.equal(rectReads, readsAfterComplete, 'after re-evaluating at complete, non-narrowed page auto-clears viewportFontOnly');
+  obs3.dispose();
+
+  // Unfilled loading reply (`loading: true`) must NOT advance viewportFontSeq or allow premature expansion.
+  const loadGuardMirror = new Mirror2({ host: { protection: 'p', generation: 1, pageSize, scales: new Map(), tabs: new Map() }, require: () => {}, streams: new Map() });
+  loadGuardMirror.evaluate = async (_, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1', 'r2'], loading: true };
+    if (expr.includes('.loadedCount()')) return 1;
+    return null;
+  };
+  const loadGuardStream = {
+    issued: 1, resetAt: 1, acked: 1, bulkSeq: 1, viewportFirst: true, fontRequirements: true,
+    viewportFontSeq: 0, viewportFontsPending: false, viewportFontsExpanded: false,
+    resources: new Map([['r1', makeEntry('r1')], ['r2', makeEntry('r2')]]),
+    frameSlots: new Map(), movedAt: 0, inputAt: 0,
+  };
+  await loadGuardMirror.materialize(world, loadGuardStream, 'font', 1, true, true);
+  assert.equal(loadGuardStream.viewportFontSeq, 0, 'loading: true must not advance viewportFontSeq to resetAt');
+  assert.equal(loadGuardMirror.canExpandViewportFonts(loadGuardStream), false, 'must not expand viewport fonts while loading: true and fonts remain due');
+  loadGuardMirror.fontSubsets.close();
+
+  // In-flight font in responseBodies.isLoading() must not trigger cached() (Network.loadNetworkResource)
+  // and must keep viewportFontsPending true until finished, then retry via hasLoaded() even if loadedCount is unchanged.
+  let loading = true, loadedInBodies = false, cachedCalls = 0;
+  const woff2Stub = Buffer.from('wOF2' + 'A'.repeat(60));
+  const flightMirror = new Mirror2({
+    host: {
+      protection: 'p', generation: 1, pageSize, scales: new Map(), tabs: new Map(),
+      browser: {
+        responseBodies: {
+          isLoading: (_w, u) => loading && u.endsWith('/r1.woff2'),
+          hasLoaded: (_w, u) => loadedInBodies && u.endsWith('/r1.woff2'),
+          read: async (_w, u) => loadedInBodies && u.endsWith('/r1.woff2') ? woff2Stub : null,
+        },
+      },
+    },
+    require: () => {}, streams: new Map(),
+  });
+  flightMirror.cached = async () => { cachedCalls++; return woff2Stub; };
+  flightMirror.evaluate = async (_, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1'] };
+    if (expr.includes('.loadedCount()')) return 5;
+    if (expr.includes('.loaded()')) return [];
+    return null;
+  };
+  flightMirror.resourceTree = async () => ({ frameTree: { frame: { id: 'F' }, resources: [{ url: 'https://example.test/r1.woff2' }] } });
+  const flightStream = {
+    issued: 1, resetAt: 1, acked: 1, bulkSeq: 1, viewportFirst: true, fontRequirements: true,
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'font', url: 'https://example.test/r1.woff2', state: 'new', sent: false, tries: 0 }],
+      ['r2', makeEntry('r2')],
+    ]),
+    frameSlots: new Map(), movedAt: 0, inputAt: 0,
+  };
+  const flightWorld = { ref: 'obs', sessionId: 'S', frame: { id: 'F', loaderId: 'D' } };
+  const fp1 = await flightMirror.materialize(flightWorld, flightStream, null, 5, false);
+  assert.deepEqual(fp1, [], 'in-flight viewport font waits without launching duplicate cached() fetch');
+  assert.equal(cachedCalls, 0, 'in-flight resource must never call Network.loadNetworkResource');
+  assert.equal(flightStream.viewportFontsPending, true, 'waiting viewport font must keep viewportFontsPending true');
+  assert.equal(flightMirror.canExpandViewportFonts({ ...flightStream, acked: 2 }), false, 'must not expand while viewport font is still waiting');
+  // Retry on the same loadedCount while r1 is still in flight must NOT bypass r1 to ship off-screen r2 or clear viewportFontsPending.
+  const fp1Retry = await flightMirror.materialize(flightWorld, flightStream, null, 5, false);
+  assert.deepEqual(fp1Retry, [], 'subsequent materialize with unchanged loadedCount must not ship off-screen r2 ahead of in-flight viewport font r1');
+  assert.equal(flightStream.viewportFontsPending, true, 'viewportFontsPending stays true across retry while r1 is in flight');
+  // Even if r2 is already sent (no other font due), an in-flight r1 still keeps activeFontKeys consulted and viewportFontsPending true.
+  flightStream.resources.get('r2').sent = true;
+  const fp1Only = await flightMirror.materialize(flightWorld, flightStream, null, 5, false);
+  assert.deepEqual(fp1Only, [], 'sole remaining in-flight viewport font stays pending');
+  assert.equal(flightStream.viewportFontsPending, true, 'sole in-flight viewport font must not clear viewportFontsPending');
+  flightStream.resources.get('r2').sent = false;
+  loading = false; loadedInBodies = true;
+  const fp2 = await flightMirror.materialize(flightWorld, flightStream, null, 5, false);
+  assert.deepEqual(fp2.map(r => r.key), ['r1'], 'once responseBodies.hasLoaded becomes true, waiting font delivers immediately even with unchanged loadedCount');
+  assert.equal(flightStream.viewportFontsPending, false);
+  // An unfetched @font-face fallback URL (waiting, not in flight) must NOT stall expansion after primary woff2 ships.
+  flightStream.resources.set('r1fb', { key: 'r1fb', kind: 'font', url: 'https://example.test/r1-fallback.woff', state: 'waiting', triedAt: 5, sent: false, tries: 0 });
+  flightMirror.evaluate = async (_, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r1fb', 'r2'], viewport: ['r1', 'r1fb'] };
+    if (expr.includes('.loadedCount()')) return 5;
+    if (expr.includes('.loaded()')) return [];
+    return null;
+  };
+  flightStream.viewportFontsPending = true;
+  await flightMirror.materialize(flightWorld, flightStream, null, 5, false);
+  assert.equal(flightStream.viewportFontsPending, false, 'unfetched fallback src URL (not in flight) must not stall viewport font expansion');
+  flightMirror.fontSubsets.close();
+
+  // Reviewer P2: expandViewportFonts in the long-poll loop honors holdContinuation (drain(true)) and breaks
+  // immediately without falling into waitDrain(500).
+  const evalCalls = [];
+  let expandedFlag = false;
+  const p2Policy = { display_masked: false, targets: [] };
+  const p2Tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const p2Stream = {
+    id: 's', tab_id: 't', scope: 'viewer', issued: 2, resetAt: 1, acked: 1, bulkSeq: 1,
+    viewportFirst: true, fontRequirements: true, viewportFontSeq: 2, viewportFontsPending: false, viewportFontsExpanded: false,
+    document_id: 'D1', policy: p2Policy, fallback: null, layoutKey: '1280x720@1',
+    header: { snapshot_complete: 'false', snapshot_viewport_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+    sentScroll: [0, 0], pageScroll: '[0,0]',
+    resources: new Map([['r1', { ...makeEntry('r1'), sent: true }]]),
+    attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', movedAt: 0, inputAt: Date.now(), deferredSheets: [],
+  };
+  const p2Host = {
+    generation: 1, pageSize, scales: new Map([['t', 1]]), protection: p2Policy,
+    browser: { connection: { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) }, documentIdsByTarget: new Map([['T', 'D1']]), appTabs: { flushDrafts: async () => false } },
+    mirrorTarget: async () => p2Tab, timing: Object.assign(() => {}, { event() {} }),
+  };
+  const p2Mirror = new Mirror2({ host: p2Host, require: () => p2Stream, streams: new Map([['s', p2Stream]]) });
+  p2Stream.layoutKey = p2Mirror.layoutKey('t');
+  p2Mirror.world = async () => ({ connection: p2Host.browser.connection, sessionId: 'S1', frame: { loaderId: 'D1', url: p2Tab.url }, ref: 'obs' });
+  let syncCalls = 0;
+  p2Mirror.syncScriptFonts = async () => { if (++syncCalls === 2) p2Stream.acked = 2; }; // ack lands inside the while loop before expandViewportFonts
+  p2Mirror.tiles = async () => [];
+  p2Mirror.evaluate = async (_w, expr) => {
+    evalCalls.push(expr);
+    if (expr.includes('.expandFontRequirements()')) { expandedFlag = true; return true; }
+    if (expr.includes('.drain(')) {
+      return {
+        ops: expandedFlag ? [{ op: 'fonts', id: 'n1', required: ['h1', 'h2'] }] : [],
+        sheets: [], resources: [], changed: [], scroll: [0, 0],
+        snapshot_complete: false, snapshot_viewport_complete: true, font_failures: [],
+        focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, loaded: 1,
+      };
+    }
+    if (expr.includes('.waitDrain(')) throw new Error('must not stall in waitDrain after expandViewportFonts drained op:fonts');
+    return [];
+  };
+  const p2Pkt = await p2Mirror.packet(p2Stream, { subscription_id: 's', generation: 1, after_sequence: 1 }, 'viewer', undefined, Date.now() + 2000);
+  assert.ok(evalCalls.includes('obs.drain(true)'), 'expandViewportFonts must use drain(true) when inputBurst/holdContinuation is active');
+  assert.ok(!evalCalls.some(e => e.includes('.waitDrain(')), 'must break out of long-poll immediately after draining expanded op:fonts');
+  assert.ok((p2Pkt.ops ?? []).some(op => op.op === 'fonts' && op.required?.length === 2), 'expanded op:fonts delivered immediately');
+  p2Mirror.fontSubsets.close();
+
+  // Long-poll wake on font load: BrowserResponseBodies.fontListeners wakes a stream with viewportFontsPending,
+  // and waitDrain() returning op:fonts materializes the ready font in the same packet without an extra RTT.
+  const wakeFontListeners = new Set();
+  const wokeStreams = [];
+  let fontReady = false;
+  const wPolicy = { display_masked: false, targets: [] };
+  const wTab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const wWorld = { connection: { isOpen: () => true, send: async () => ({ frameTree: { frame: { id: 'F', loaderId: 'D1' } } }) }, sessionId: 'S1', frame: { id: 'F', loaderId: 'D1', url: wTab.url }, ref: 'obs' };
+  const wStream = {
+    id: 'ws', wire: 2, tab_id: 't', scope: 'viewer', issued: 2, resetAt: 1, acked: 2, bulkSeq: 1,
+    viewportFirst: true, fontRequirements: true, viewportFontSeq: 0, viewportFontsPending: false, viewportFontsExpanded: false,
+    document_id: 'D1', policy: wPolicy, fallback: null, world: wWorld,
+    header: { snapshot_complete: 'false', snapshot_viewport_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+    sentScroll: [0, 0], pageScroll: '[0,0]',
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'font', url: 'https://example.test/r1.woff2', state: 'new', sent: false, tries: 0 }],
+      ['r2', makeEntry('r2')],
+    ]),
+    attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', movedAt: 0, inputAt: 0, deferredSheets: [],
+  };
+  const wHost = {
+    generation: 1, pageSize, scales: new Map([['t', 1]]), protection: wPolicy,
+    browser: {
+      connection: wWorld.connection, documentIdsByTarget: new Map([['T', 'D1']]), appTabs: { flushDrafts: async () => false },
+      responseBodies: {
+        fontListeners: wakeFontListeners,
+        isLoading: (_w, u) => !fontReady && u.endsWith('/r1.woff2'),
+        hasLoaded: (_w, u) => fontReady && u.endsWith('/r1.woff2'),
+        read: async (_w, u) => fontReady && u.endsWith('/r1.woff2') ? woff2Stub : null,
+      },
+    },
+    mirrorTarget: async () => wTab, timing: Object.assign(() => {}, { event() {} }),
+  };
+  const wMirror = new Mirror2({ host: wHost, require: () => wStream, streams: new Map([['ws', wStream]]) });
+  wStream.layoutKey = wMirror.layoutKey('t');
+  wMirror.world = async () => wWorld;
+  wMirror.syncScriptFonts = async () => {};
+  wMirror.tiles = async () => [];
+  wMirror.wake = s => { wokeStreams.push(s.id); };
+  wMirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1'] };
+    if (expr.includes('.loadedCount()')) return 5;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.drain(')) {
+      return { ops: [], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: false, snapshot_viewport_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, loaded: 5 };
+    }
+    if (expr.includes('.waitDrain(')) {
+      assert.equal(wStream.viewportFontsPending, true, 'viewportFontsPending must be true when entering waitDrain');
+      fontReady = true;
+      for (const fn of wakeFontListeners) fn('S1', 'F', 'D1');
+      return { ops: [{ op: 'fonts', id: 'n1', required: ['h1'] }], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: false, snapshot_viewport_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, loaded: 5 };
+    }
+    return [];
+  };
+  const wPkt = await wMirror.packet(wStream, { subscription_id: 'ws', generation: 1, after_sequence: 2 }, 'viewer', undefined, Date.now() + 2000);
+  assert.deepEqual(wokeStreams, ['ws'], 'font completion in BrowserResponseBodies must wake the waiting stream');
+  assert.ok((wPkt.ops ?? []).some(op => op.op === 'fonts'), 'woken packet carries op:fonts');
+  assert.deepEqual((wPkt.resources ?? []).map(r => r.key), ['r1'], 'woken packet delivers newly loaded viewport font in the same packet as op:fonts');
+  wMirror.fontSubsets.close();
+
+  // Unused prunedFull CSS must stay held while a viewport font is still in flight (viewportFontsPending),
+  // rather than shipping a 99 KB bulk CSS packet ahead of the font; stylingDelta still flushes prunedFull.
+  const prunedHoldStream = {
+    id: 'ph', wire: 2, tab_id: 't', scope: 'viewer', issued: 2, resetAt: 1, acked: 2, bulkSeq: 1,
+    viewportFirst: true, fontRequirements: true, viewportFontSeq: 2, viewportFontsPending: true, viewportFontsExpanded: false,
+    document_id: 'D1', policy: wPolicy, fallback: null, world: wWorld,
+    header: { snapshot_complete: 'false', snapshot_viewport_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+    sentScroll: [0, 0], pageScroll: '[0,0]',
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'font', url: 'https://example.test/r1.woff2', state: 'waiting', triedAt: 5, sent: false, tries: 1 }],
+      ['r2', makeEntry('r2')],
+    ]),
+    attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', movedAt: 0, inputAt: 0, deferredAt: Date.now(),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}', prunedFull: true }],
+  };
+  const phHost = {
+    generation: 1, pageSize, scales: new Map([['t', 1]]), protection: wPolicy,
+    browser: {
+      connection: wWorld.connection, documentIdsByTarget: new Map([['T', 'D1']]), appTabs: { flushDrafts: async () => false },
+      responseBodies: {
+        fontListeners: new Set(),
+        isLoading: (_w, u) => u.endsWith('/r1.woff2'),
+        hasLoaded: () => false,
+        read: async () => null,
+      },
+    },
+    mirrorTarget: async () => wTab, timing: Object.assign(() => {}, { event() {} }),
+  };
+  const phMirror = new Mirror2({ host: phHost, require: () => prunedHoldStream, streams: new Map([['ph', prunedHoldStream]]) });
+  prunedHoldStream.layoutKey = phMirror.layoutKey('t');
+  phMirror.world = async () => wWorld;
+  phMirror.syncScriptFonts = async () => {};
+  phMirror.tiles = async () => [];
+  let phOps = [];
+  let phWaitDrains = 0;
+  const phEvalExprs = [];
+  phMirror.evaluate = async (_w, expr) => {
+    phEvalExprs.push(expr);
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1'] };
+    if (expr.includes('.loadedCount()')) return 5;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.drain(')) {
+      return { ops: phOps, sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: false, snapshot_viewport_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, loaded: 5 };
+    }
+    if (expr.includes('.waitDrain(')) {
+      phWaitDrains++;
+      return { ops: [{ op: 'text', id: 'n2', value: 'hello' }], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: false, snapshot_viewport_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, loaded: 5 };
+    }
+    return [];
+  };
+  const phPkt1 = await phMirror.packet(prunedHoldStream, { subscription_id: 'ph', generation: 1, after_sequence: 2 }, 'viewer', undefined, Date.now() + 2000);
+  assert.equal(phWaitDrains, 1, 'empty drain with held prunedFull must park in waitDrain instead of spinning empty packets');
+  assert.ok(phEvalExprs.includes('obs.drain()'), 'held prunedFull must not pass holdBulk=true to drain() and starve unfinished continuations');
+  assert.ok(phEvalExprs.some(e => /^obs\.waitDrain\(\d+\)$/.test(e)), 'held prunedFull must not pass holdBulk=true to waitDrain() and starve unfinished continuations');
+  assert.equal((phPkt1.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), false, 'prunedFull CSS must stay held while viewportFontsPending is true on non-styling deltas');
+  assert.equal(prunedHoldStream.deferredSheets.length, 1, 'prunedFull stays queued until viewport font arrives');
+  phOps = [{ op: 'attr', id: 'n2', name: 'class', value: 'hydrated' }];
+  const phPkt2 = await phMirror.packet(prunedHoldStream, { subscription_id: 'ph', generation: 1, after_sequence: 3 }, 'viewer', undefined, Date.now() + 2000);
+  assert.equal((phPkt2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'stylingDelta still flushes prunedFull immediately even while viewportFontsPending is true');
+  assert.equal(prunedHoldStream.deferredSheets.length, 0, 'flushed prunedFull is removed from deferredSheets');
+  phMirror.fontSubsets.close();
+
+  // Non-narrowed stream (all active fonts visible -> hasViewportFonts false) with an in-flight active font
+  // still sets activeFontsPending and wakes on BrowserResponseBodies.fontListeners.
+  const activeWakeListeners = new Set();
+  const activeWoke = [];
+  let activeReady = false;
+  const awStream = {
+    id: 'aws', wire: 2, tab_id: 't', scope: 'viewer', issued: 2, resetAt: 1, acked: 2, bulkSeq: 1,
+    viewportFirst: true, fontRequirements: true, viewportFontSeq: 1, viewportFontsPending: false, activeFontsPending: false, viewportFontsExpanded: false,
+    document_id: 'D1', policy: wPolicy, fallback: null, world: wWorld,
+    header: { snapshot_complete: 'false', snapshot_viewport_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+    sentScroll: [0, 0], pageScroll: '[0,0]',
+    resources: new Map([['r1', { key: 'r1', kind: 'font', url: 'https://example.test/r1.woff2', state: 'new', sent: false, tries: 0 }]]),
+    attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', movedAt: 0, inputAt: 0, deferredSheets: [],
+  };
+  const awHost = {
+    generation: 1, pageSize, scales: new Map([['t', 1]]), protection: wPolicy,
+    browser: {
+      connection: wWorld.connection, documentIdsByTarget: new Map([['T', 'D1']]), appTabs: { flushDrafts: async () => false },
+      responseBodies: {
+        fontListeners: activeWakeListeners,
+        isLoading: (_w, u) => !activeReady && u.endsWith('/r1.woff2'),
+        hasLoaded: (_w, u) => activeReady && u.endsWith('/r1.woff2'),
+        read: async (_w, u) => activeReady && u.endsWith('/r1.woff2') ? woff2Stub : null,
+      },
+    },
+    mirrorTarget: async () => wTab, timing: Object.assign(() => {}, { event() {} }),
+  };
+  const awMirror = new Mirror2({ host: awHost, require: () => awStream, streams: new Map([['aws', awStream]]) });
+  awStream.layoutKey = awMirror.layoutKey('t');
+  awMirror.world = async () => wWorld;
+  awMirror.syncScriptFonts = async () => {};
+  awMirror.tiles = async () => [];
+  awMirror.wake = s => { activeWoke.push(s.id); };
+  awMirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1'], viewport: ['r1'] };
+    if (expr.includes('.loadedCount()')) return 5;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.expandFontRequirements()')) return true;
+    if (expr.includes('.drain(')) {
+      return { ops: [], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: false, snapshot_viewport_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, loaded: 5 };
+    }
+    if (expr.includes('.waitDrain(')) {
+      assert.equal(awStream.activeFontsPending, true, 'activeFontsPending must be true for non-narrowed in-flight active font');
+      activeReady = true;
+      for (const fn of activeWakeListeners) fn('S1', 'F', 'D1');
+      return { ops: [{ op: 'fonts', id: 'n1', required: ['h1'] }], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: false, snapshot_viewport_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, loaded: 5 };
+    }
+    return [];
+  };
+  const awPkt = await awMirror.packet(awStream, { subscription_id: 'aws', generation: 1, after_sequence: 2 }, 'viewer', undefined, Date.now() + 2000);
+  assert.deepEqual(activeWoke, ['aws'], 'non-narrowed stream must wake on font completion via activeFontsPending');
+  assert.deepEqual((awPkt.resources ?? []).map(r => r.key), ['r1'], 'non-narrowed woken packet delivers active font immediately');
+  awMirror.fontSubsets.close();
+
+  // Zero-main-thread post-reset font fast path: when reset cached resetFonts (active_fonts + code points)
+  // and responseBodies already holds the viewport font, seq=2 ships it with zero Runtime.evaluate calls.
+  const fastEvalCalls = [];
+  const ffStream = {
+    id: 'ff', wire: 2, tab_id: 't', scope: 'viewer', issued: 2, resetAt: 2, acked: 1, bulkSeq: 2,
+    viewportFirst: true, fontRequirements: true, viewportFontSeq: 0, viewportFontsPending: false, activeFontsPending: false, viewportFontsExpanded: false,
+    document_id: 'D1', policy: wPolicy, fallback: null, world: wWorld,
+    header: { snapshot_complete: 'false', snapshot_viewport_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+    sentScroll: [0, 0], pageScroll: '[0,0]', loadedCount: -1,
+    resetFonts: { activeFonts: { active: ['r1', 'r2'], viewport: ['r1'] }, codePoints: [65, 66, 67] },
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'font', url: 'https://example.test/r1.woff2', state: 'new', sent: false, tries: 0 }],
+      ['r2', { key: 'r2', kind: 'font', url: 'https://example.test/r2.woff2', state: 'new', sent: false, tries: 0 }],
+    ]),
+    attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', movedAt: 0, inputAt: 0, deferredAt: Date.now(),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}', prunedFull: true }],
+  };
+  const ffHost = {
+    generation: 1, pageSize, scales: new Map([['t', 1]]), protection: wPolicy,
+    browser: {
+      connection: wWorld.connection, documentIdsByTarget: new Map([['T', 'D1']]), appTabs: { flushDrafts: async () => false },
+      responseBodies: {
+        isLoading: () => false,
+        hasLoaded: (_w, u) => u.endsWith('/r1.woff2'),
+        read: async (_w, u) => u.endsWith('/r1.woff2') ? woff2Stub : null,
+      },
+    },
+    mirrorTarget: async () => wTab, timing: Object.assign(() => {}, { event() {} }),
+  };
+  const ffMirror = new Mirror2({ host: ffHost, require: () => ffStream, streams: new Map([['ff', ffStream]]) });
+  ffStream.layoutKey = ffMirror.layoutKey('t');
+  ffMirror.world = async () => wWorld;
+  ffMirror.syncScriptFonts = async () => {};
+  ffMirror.tiles = async () => { throw new Error('fast-path font packet must not run tiles()'); };
+  ffMirror.evaluate = async (_w, expr) => { fastEvalCalls.push(expr); throw new Error(`unexpected main-thread evaluate on fast path: ${expr}`); };
+  const ffPkt = await ffMirror.packet(ffStream, { subscription_id: 'ff', generation: 1, after_sequence: 1 }, 'viewer', undefined, Date.now() + 2000);
+  assert.deepEqual(fastEvalCalls, [], 'fast-path font packet must not block on any Chrome main-thread Runtime.evaluate');
+  assert.deepEqual((ffPkt.resources ?? []).map(r => r.key), ['r1'], 'fast-path delivers ready viewport font immediately without waiting for drain()');
+  assert.equal(ffStream.resetFonts, null, 'resetFonts seed is consumed once');
+  assert.equal(ffStream.fontsDirty, true, 'fontsDirty is armed so refreshFonts verifies full textCodePoints on the next drain');
+  assert.equal(ffStream.deferredSheets.length, 1, 'deferredSheets remain untouched during fast-path font packet');
+  // Single loaded web font (e.g., an icon font rendered via ::before private-use glyphs):
+  // snapshot() still collects on-screen generated content into viewport_codes so fastFontSeed never strips icons,
+  // while a truncated viewport scan omits viewport_codes so the fast path does not run with partial code points.
+  const iconFace = { family: 'IconFont', style: 'normal', weight: '400', stretch: 'normal', unicodeRange: 'U+0-10FFFF', status: 'loaded' };
+  const iconEl = {
+    nodeType: 1, localName: 'i', tagName: 'I', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], children: [],
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 10, bottom: 30, left: 10, right: 30, width: 20, height: 20 }),
+  };
+  const emptyBoxIcon = {
+    nodeType: 1, localName: 'span', tagName: 'SPAN', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], children: [],
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 20, bottom: 20, left: 20, right: 20, width: 0, height: 0 }),
+  };
+  const contentsIcon = {
+    nodeType: 1, localName: 'span', tagName: 'SPAN', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], children: [],
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }),
+  };
+  let iconScanElements = [iconEl, emptyBoxIcon, contentsIcon];
+  const iconBody = {
+    nodeType: 1, localName: 'body', tagName: 'BODY', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [iconEl, emptyBoxIcon, contentsIcon], children: [iconEl, emptyBoxIcon, contentsIcon],
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 0, bottom: 900, left: 0, right: 768, width: 768, height: 900 }),
+    getElementsByTagName: () => iconScanElements,
+  };
+  const iconDoc = {
+    nodeType: 9, readyState: 'complete', title: '', baseURI: 'https://example.test/', URL: 'https://example.test/',
+    compatMode: 'CSS1Compat', documentElement: iconBody, body: iconBody, head: null,
+    styleSheets: [], adoptedStyleSheets: [], activeElement: null, childNodes: [iconBody],
+    fonts: Object.assign([iconFace], { status: 'loaded', addEventListener() {}, removeEventListener() {} }),
+    getSelection: () => null, addEventListener() {}, removeEventListener() {},
+    querySelectorAll: () => [], getElementsByTagName: () => iconScanElements,
+  };
+  iconEl.ownerDocument = iconDoc; emptyBoxIcon.ownerDocument = iconDoc; contentsIcon.ownerDocument = iconDoc; iconBody.ownerDocument = iconDoc;
+  const iconWin = {
+    document: iconDoc, innerWidth: 768, innerHeight: 842, scrollX: 0, scrollY: 0, devicePixelRatio: 2,
+    location: { href: 'https://example.test/' },
+    performance: { now: () => 0, getEntriesByType: () => [] },
+    MutationObserver: class { observe() {} disconnect() {} }, PerformanceObserver: class { observe() {} disconnect() {} },
+    CSSStyleSheet: class { replaceSync(t) { this.cssRules = t.trim() ? [{ type: 1, cssText: t }] : []; } },
+    AbortController, TextEncoder, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, URL,
+    getComputedStyle: (el, pseudo) => pseudo === '::before' && el === iconEl
+      ? { fontFamily: 'IconFont', fontWeight: '400', fontStyle: 'normal', visibility: 'visible', content: '"\uf002"' }
+      : pseudo === '::before' && el === emptyBoxIcon
+        ? { fontFamily: 'IconFont', fontWeight: '400', fontStyle: 'normal', visibility: 'visible', content: '"\uf003"' }
+        : pseudo === '::before' && el === contentsIcon
+          ? { fontFamily: 'IconFont', fontWeight: '400', fontStyle: 'normal', visibility: 'visible', content: '"\uf004"' }
+          : pseudo
+            ? { content: 'none' }
+            : { display: el === contentsIcon ? 'contents' : 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal' },
+    addEventListener() {}, removeEventListener() {}, setTimeout: () => 0, clearTimeout() {},
+  };
+  iconWin.window = iconWin; iconWin.top = iconWin; iconWin.globalThis = iconWin; iconDoc.defaultView = iconWin;
+  vm.runInNewContext(mirror2ObserverExpression(), iconWin);
+  const iconObs = iconWin.__charioxMirror2.get('icon1');
+  const iconSnap = iconObs.snapshot([], { viewport_first: true });
+  assert.ok(Array.isArray(iconSnap.viewport_codes), 'single-face page still emits complete viewport_codes');
+  assert.ok(iconSnap.viewport_codes.includes(0xf002), 'single-face ::before private-use icon glyph is captured in viewport_codes');
+  assert.ok(iconSnap.viewport_codes.includes(0xf003), 'empty-box (0x0) host ::before icon glyph is captured in viewport_codes');
+  assert.ok(iconSnap.viewport_codes.includes(0xf004), 'display:contents host ::before icon glyph is captured in viewport_codes');
+  // Dropped shadow root (>63 shadow roots queued) must omit viewport_codes so fastFontSeed does not run incomplete.
+  iconScanElements = Array.from({ length: 65 }, () => ({
+    nodeType: 1, localName: 'div', tagName: 'DIV', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], children: [], ownerDocument: iconDoc,
+    shadowRoot: { nodeType: 11, getElementsByTagName: () => [], querySelectorAll: () => [] },
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 10, bottom: 20, left: 10, right: 20, width: 10, height: 10 }),
+  }));
+  const shadowTruncSnap = iconObs.snapshot([], { viewport_first: true });
+  assert.equal(shadowTruncSnap.viewport_codes, undefined, 'dropped shadow root beyond queue cap marks viewport scan incomplete');
+  // Same-origin iframe with loaded web fonts must omit viewport_codes so fastFontSeed falls back to textCodePoints().
+  const childIframe = {
+    nodeType: 1, localName: 'iframe', tagName: 'IFRAME', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], children: [], ownerDocument: iconDoc,
+    contentDocument: { fonts: [{ family: 'ChildIcon', status: 'loaded' }] },
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 10, bottom: 100, left: 10, right: 100, width: 90, height: 90 }),
+  };
+  iconScanElements = [iconEl, childIframe];
+  const iframeSnap = iconObs.snapshot([], { viewport_first: true });
+  assert.equal(iframeSnap.viewport_codes, undefined, 'same-origin iframe with loaded faces marks viewport_codes incomplete');
+  // Truncated scan (>5000 elements) must omit viewport_codes so fastFontSeed falls back to full textCodePoints().
+  iconScanElements = Array.from({ length: 5005 }, () => iconEl);
+  const truncSnap = iconObs.snapshot([], { viewport_first: true });
+  assert.equal(truncSnap.viewport_codes, undefined, 'truncated viewport scan omits viewport_codes to avoid partial icon subsetting');
+  // Descendants of a display:none element are skipped without calling getComputedStyle or leaking hidden ::before glyphs.
+  const hiddenParent = {
+    nodeType: 1, localName: 'div', tagName: 'DIV', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], children: [], ownerDocument: iconDoc, parentNode: iconBody,
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }),
+  };
+  const hiddenChild = {
+    nodeType: 1, localName: 'span', tagName: 'SPAN', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], children: [], ownerDocument: iconDoc, parentNode: hiddenParent,
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }),
+  };
+  hiddenParent.childNodes = [hiddenChild]; hiddenParent.children = [hiddenChild];
+  let hiddenChildStyleCalls = 0;
+  const origIconStyle = iconWin.getComputedStyle;
+  iconWin.getComputedStyle = (el, pseudo) => {
+    if (el === hiddenParent) return pseudo ? { content: 'none' } : { display: 'none', visibility: 'visible' };
+    if (el === hiddenChild) { hiddenChildStyleCalls++; return pseudo === '::before' ? { fontFamily: 'IconFont', fontWeight: '400', fontStyle: 'normal', visibility: 'visible', content: '"\uf005"' } : { display: 'inline', visibility: 'visible' }; }
+    return origIconStyle(el, pseudo);
+  };
+  iconScanElements = [iconEl, hiddenParent, hiddenChild];
+  const hiddenSnap = iconObs.snapshot([], { viewport_first: true });
+  assert.equal(hiddenChildStyleCalls, 0, 'display:none subtree skips descendant getComputedStyle calls');
+  assert.ok(!hiddenSnap.viewport_codes.includes(0xf005), 'hidden display:none descendant ::before glyph is excluded');
+  iconWin.getComputedStyle = origIconStyle;
+  iconObs.dispose();
+  // When snapshot() carried viewport_codes but the later cross-origin sheet activeFontKeys() omits viewport_codes
+  // (e.g. a same-origin iframe started loading a font in the meantime), reset must clear viewport_codes so resetFonts stays null.
+  const staleVcWorld = { ...wWorld };
+  const staleVcStream = {
+    id: 'stale-vc', wire: 2, tab_id: 't', scope: 'viewer', issued: 0, resetAt: 0, acked: 0, bulkSeq: 0,
+    viewportFirst: true, fontRequirements: true, viewportFontSeq: 0, viewportFontsPending: false, activeFontsPending: false, viewportFontsExpanded: false,
+    document_id: 'D1', policy: wPolicy, fallback: null, world: staleVcWorld,
+    header: {}, sentScroll: [0, 0], loadedCount: -1,
+    resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', movedAt: 0, inputAt: 0, deferredSheets: [],
+  };
+  const staleVcMirror = new Mirror2({ host: ffHost, require: () => staleVcStream, streams: new Map([['stale-vc', staleVcStream]]) });
+  staleVcMirror.world = async () => staleVcWorld;
+  staleVcMirror.syncScriptFonts = async () => {};
+  staleVcMirror.prefetchSheets = () => {};
+  staleVcMirror.askWheelBackground = () => {};
+  staleVcMirror.protectTargets = async () => {};
+  staleVcMirror.markClosedHosts = async () => false;
+  staleVcMirror.frames = { attach: async () => ({ records: [], ops: [], opaque: [] }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_s, src) => src };
+  staleVcMirror.tiles = async () => [];
+  staleVcMirror.snapshotOnce = async () => ({
+    root: 'n1', copy: 1,
+    nodes: [{ id: 'n1', parent: null, kind: 'document' }, { id: 'n2', parent: 'n1', kind: 'element', tag: 'body' }],
+    ops: [], sheets: [{ id: 's1', url: 'https://cdn.example/a.css', top: true }], resources: [],
+    scroll: [0, 0], focused: null, focus_visible: false, selection: null, fragment: null,
+    opaque: false, loaded: 1, snapshot_complete: true, snapshot_viewport_complete: true, font_failures: [],
+    viewport_codes: [65],
+  });
+  staleVcMirror.sheetOps = async w => {
+    w.resetActiveFonts = { active: ['r1'], viewport: ['r1'] };
+    w.resetSheetFonts = [{ key: 'r1', url: 'https://cdn.example/icon.woff2', kind: 'font' }];
+    return [];
+  };
+  await staleVcMirror.packet(staleVcStream, { subscription_id: 'stale-vc', generation: 1, after_sequence: 0 }, 'viewer', undefined, Date.now() + 2000);
+  assert.equal(staleVcStream.resetFonts, null, 'activeFontKeys() omitting viewport_codes overrides stale snapshot viewport_codes so resetFonts stays null');
+  staleVcMirror.fontSubsets.close();
+  // Layout change between reset and seq=2 bypasses fastFontSeed so tiles() re-captures opaque regions at the new size.
+  const resizedStream = {
+    id: 'ff-resize', wire: 2, tab_id: 't', scope: 'viewer', issued: 2, resetAt: 2, acked: 1, bulkSeq: 2, initialFontSeq: 0,
+    viewportFirst: true, fontRequirements: true, viewportFontSeq: 0, viewportFontsPending: false, activeFontsPending: false, viewportFontsExpanded: false,
+    document_id: 'D1', policy: wPolicy, fallback: null, world: wWorld,
+    layoutDelta: true, layoutKey: '320x240@1',
+    header: { snapshot_complete: 'true', snapshot_viewport_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+    sentScroll: [0, 0], pageScroll: '[0,0]', loadedCount: -1,
+    resetFonts: { activeFonts: { active: ['r1', 'r2'], viewport: ['r1'] }, codePoints: [65, 66, 67] },
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'font', url: 'https://example.test/r1.woff2', state: 'new', sent: false, tries: 0 }],
+      ['r2', { key: 'r2', kind: 'font', url: 'https://example.test/r2.woff2', state: 'new', sent: false, tries: 0 }],
+    ]),
+    attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', movedAt: 0, inputAt: 0, deferredAt: Date.now(), deferredSheets: [],
+  };
+  let resizedTilesCalled = 0;
+  const resizedMirror = new Mirror2({ host: ffHost, require: () => resizedStream, streams: new Map([['ff-resize', resizedStream]]) });
+  resizedMirror.world = async () => wWorld;
+  resizedMirror.syncScriptFonts = async () => {};
+  resizedMirror.frames = { attach: async () => ({ records: [], ops: [], opaque: [] }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_s, src) => src };
+  resizedMirror.tiles = async () => { resizedTilesCalled++; return []; };
+  resizedMirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1'] };
+    if (expr.includes('.loadedCount()')) return 1;
+    if (expr.includes('.textCodePoints()')) return [65];
+    return { ops: [], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: true, snapshot_viewport_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, opaque: true, loaded: 1 };
+  };
+  await resizedMirror.packet(resizedStream, { subscription_id: 'ff-resize', generation: 1, after_sequence: 1 }, 'viewer', undefined, Date.now() + 2000);
+  assert.equal(resizedTilesCalled, 1, 'layout change between reset and seq=2 skips fastFontSeed so tiles() re-captures at new size');
+  resizedMirror.fontSubsets.close();
+  ffMirror.fontSubsets.close();
 });

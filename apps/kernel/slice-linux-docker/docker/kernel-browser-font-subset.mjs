@@ -5,7 +5,7 @@ import { Worker } from 'node:worker_threads';
 
 // A face below this size travels whole: the saving would not pay for the worker's round trip.
 export const SUBSET_MIN_BYTES = 32 * 1024;
-const BROTLI_QUALITY = 9, IDLE_MS = 20_000, KEPT_FACES = 32;
+const BROTLI_QUALITY = 5, IDLE_MS = 20_000, KEPT_FACES = 32;
 // What any page may show after it loads, whatever the text it started with: ASCII, the no-break space, typographic
 // punctuation, the euro sign and the trade mark sign.
 const STANDARD_RANGES = [[0x20, 0x7e], [0xa0, 0xa0], [0x2010, 0x2027], [0x2030, 0x203a], [0x20ac, 0x20ac], [0x2122, 0x2122]];
@@ -89,6 +89,13 @@ class Subsetter {
     this.#pending.clear();
     this.#stop();
   }
+  warm() {
+    if (this.#worker) return;
+    this.#start();
+    const worker = this.#worker;
+    worker?.unref?.();
+    this.#ready?.then(() => { if (this.#worker === worker) this.#rest(); }, () => {});
+  }
   async run(bytes, codePoints) {
     this.#starting++;
     let worker, dispatch = false;
@@ -123,6 +130,7 @@ class Subsetter {
 // bytes, so the viewer's retained copy still names them. A page that needs a letter the subset lacks gets a new one.
 export class FontSubsets {
   constructor(options) { this.subsetter = new Subsetter(options); this.faces = new Map(); }
+  warm() { this.subsetter.warm(); }
   close() { this.subsetter.close(); }
   // The face as it should travel, or null when it stays whole.
   // `pageCodePoints` reads the page's characters, asked only for a face large enough to subset.

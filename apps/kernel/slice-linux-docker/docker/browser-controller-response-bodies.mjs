@@ -13,7 +13,7 @@ const url = value => typeof value === 'string' && value.length <= 8192 && /^http
 const cacheableStatus = status => status === undefined || (status >= 200 && status < 300 && status !== 204 && status !== 205 && status !== 206) || status === 304;
 const cacheableMethod = method => method !== 'HEAD' && method !== 'OPTIONS';
 export class BrowserResponseBodies {
-  constructor() { this.requests = new Map(); this.loaded = new Map(); this.frames = new Map(); }
+  constructor() { this.requests = new Map(); this.loaded = new Map(); this.frames = new Map(); this.fontListeners = new Set(); }
   clear() { this.requests.clear(); this.loaded.clear(); this.frames.clear(); }
   drop(sessionId) {
     for (const [id, entry] of this.requests) if (entry.sessionId === sessionId) this.requests.delete(id);
@@ -136,6 +136,9 @@ export class BrowserResponseBodies {
         this.loaded.delete(lookup); this.loaded.set(lookup, entry);
         if (this.loaded.size > MAX) this.loaded.delete(this.loaded.keys().next().value);
       }
+      if (entry.type === 'Font' && this.fontListeners.size) {
+        for (const listener of this.fontListeners) listener(sessionId, entry.frameId, entry.loaderId);
+      }
     } else if (method === 'Network.loadingFailed') this.requests.delete(id);
   }
   // Row 342 F3: the stylesheets this document has finished loading, known from Network events (the browser's, not the
@@ -165,6 +168,25 @@ export class BrowserResponseBodies {
     }
   }
   forgetFonts(world) { for (const entry of this.loaded.values()) if (entry.sessionId === world.sessionId) entry.ahead = undefined; }
+  isLoading(world, address) {
+    const documentId = world?.documentId ?? world?.frame?.loaderId;
+    if (!documentId || typeof world?.frame?.id !== 'string') return false;
+    const allowed = new Set([key(world.frame.id, documentId)]);
+    for (const child of this.sameOriginChildren(world)) allowed.add(key(child.frameId, child.loaderId));
+    for (const entry of this.requests.values()) {
+      if (entry.sessionId === world.sessionId && allowed.has(key(entry.frameId, entry.loaderId)) && entry.urls.has(address)) return true;
+    }
+    return false;
+  }
+  hasLoaded(world, address) {
+    const documentId = world?.documentId ?? world?.frame?.loaderId;
+    if (!documentId || typeof world?.frame?.id !== 'string') return false;
+    const candidates = [{ frameId: world.frame.id, loaderId: documentId }, ...this.sameOriginChildren(world)];
+    for (const candidate of candidates) {
+      if (this.loaded.has(key(world.sessionId, candidate.frameId, candidate.loaderId, address))) return true;
+    }
+    return false;
+  }
   async read(world, address, maxBytes = MAX_RESPONSE_BODY_BYTES) {
     const documentId = world.documentId ?? world.frame?.loaderId;
     if (!documentId || typeof world.frame?.id !== 'string') return null;
