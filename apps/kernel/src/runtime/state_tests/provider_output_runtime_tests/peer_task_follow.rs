@@ -355,13 +355,10 @@ async fn a_peer_agent_follow_hears_turn_failed_once_when_cancelled_with_unsettle
         "prompt_id": task.prompt_id,
         "outcome": "cancelled",
     });
-    assert!(
-        runtime
-            .publish_agent_task_completion(&task, None, Some(answer))
-            .await
-            .unwrap(),
-        "promoting a peer_only occurrence with a populated answer must publish cleanly"
-    );
+    runtime
+        .publish_agent_task_completion(&task, None, Some(answer))
+        .await
+        .expect("promoting a peer_only occurrence with a populated answer must publish cleanly");
     let events_after: Vec<_> = store
         .agent_inbox(&coordinator.room, &coordinator.agent, 0)
         .unwrap()
