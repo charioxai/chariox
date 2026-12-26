@@ -5,11 +5,11 @@
 // open (24h seen / 7d unseen), Clear per dismissible group + individual Dismiss, and per-App delivery settings.
 import { memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react"
 import type { RoomBrowserPage } from "@chariox/terminal-os-model"
-import { grantAppFiles, navigatorOutline, personInboxResource, takeAppFile, takeAppHostAction, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
+import { navigatorOutline, personInboxResource, type ClientStorage, type KernelId, type Navigator, type NotificationTraceTurn, type OutlineKernel, type PersonInbox } from "@chariox/terminal-domain"
 import { useNotificationPreferences } from "../data/use-notification-preferences.js"
 
 import { PersonNoticesContext } from "../data/person-notices.js"
-import { answerInboxCard, useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
+import { answerInboxCard, appOfferTransport, useInboxAnswer, useInboxMute } from "../data/use-inbox-answer.js"
 import { useTurnOnBatterySaving } from "../data/use-turn-on-battery-saving.js"
 import {
   inboxEntries,
@@ -566,16 +566,11 @@ export const NotificationCenterWindow = memo(function NotificationCenterWindow({
     const opened = openInboxTarget(entry, targetHandlers)
     if (opened && !isSavingStopped(entry)) personNotices?.opened(entry)
   }
-  const offers = (entry: InboxEntry) => {
-    const send = (request: Record<string, unknown>) => navigator.requestKernel(entry.kernel.id, request as Parameters<typeof navigator.requestKernel>[1])
-    return offerActions({
-      kioskLink,
-      grant: (operationId, files) => grantAppFiles(send, entry.card.roomId, operationId, files),
-      take: operationId => takeAppHostAction(send, entry.card.roomId, operationId),
-      takeFile: operationId => takeAppFile(send, entry.card.roomId, operationId),
-      keep: notice => setOfferNotices(keepNotice(notice)),
-    })
-  }
+  const offers = (entry: InboxEntry) => offerActions({
+    kioskLink,
+    ...appOfferTransport(navigator, entry.kernel.id, entry.card.roomId),
+    keep: notice => setOfferNotices(keepNotice(notice)),
+  })
   const nameFolder = (entry: InboxEntry, choiceId: string, path: string) => answerInboxCard(navigator, entry, choiceId, path)
   const cardActionsRef = useRef<NotificationCenterCardActions>({ change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, nameFolder, offers })
   cardActionsRef.current = { change, mute, answer, passkeys, openRoom, openPage, openTargetAndMarkRead, nameFolder, offers }
