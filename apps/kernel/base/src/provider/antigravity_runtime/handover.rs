@@ -57,6 +57,8 @@ struct AntigravityTurn {
     active_prompt_request_id: Option<u64>,
     active_tool_ids: BTreeSet<String>,
     tool_calls: BTreeMap<String, AntigravityToolCallMeta>,
+    #[serde(default)]
+    last_background_tool_id: Option<String>,
     turn_emitted_assistant_output: bool,
     #[serde(default)]
     turn_segments: AntigravityTurnSegments,
@@ -104,6 +106,7 @@ impl AntigravityHandover {
                 active_prompt_request_id: Some(1),
                 active_tool_ids: BTreeSet::new(),
                 tool_calls: BTreeMap::new(),
+                last_background_tool_id: None,
                 turn_segments: Default::default(),
                 turn_emitted_assistant_output: false,
                 last_context_window: None,
@@ -202,6 +205,7 @@ pub fn hand_over_antigravity_runtime(
             active_prompt_request_id: state.active_prompt_request_id,
             active_tool_ids: std::mem::take(&mut state.active_tool_ids),
             tool_calls: std::mem::take(&mut state.tool_calls),
+            last_background_tool_id: state.last_background_tool_id.take(),
             turn_emitted_assistant_output: state.turn_emitted_assistant_output,
             turn_segments: state.turn_segments,
             last_context_window: state.last_context_window,
@@ -322,6 +326,8 @@ pub unsafe fn adopt(
         steer_channel,
         native_approval_origin: None,
         tool_calls: handover.turn.tool_calls,
+        last_background_tool_id: handover.turn.last_background_tool_id,
+        continuation_paused_tool_id: None,
         adopted_turn: true,
     })
 }

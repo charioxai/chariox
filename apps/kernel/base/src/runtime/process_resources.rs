@@ -2520,6 +2520,8 @@ pub fn samples_for_key(key: &str) -> Vec<ProcessSample> {
         .unwrap_or_default()
 }
 
+const COMMAND_START_SLACK_MS: u64 = 2_000;
+
 fn running_command_in_observation(
     observation: &Observation,
     turn_started_at_ms: Option<u64>,
@@ -2538,14 +2540,26 @@ fn running_command_in_observation(
                 return None;
             }
             let started_at_ms = sample.sampled_at_ms.saturating_sub(sample.age_ms);
-            if turn_started_at_ms.is_some_and(|turn_start| started_at_ms < turn_start) {
+            if turn_started_at_ms.is_some_and(|turn_start| {
+                started_at_ms < turn_start.saturating_sub(COMMAND_START_SLACK_MS)
+            }) {
                 return None;
             }
-            let name = sample.command.trim();
+            let effective = observation
+                .samples
+                .iter()
+                .find(|candidate| candidate.pid == command.effective)
+                .unwrap_or(sample);
+            let name = effective.command.trim();
             let label = if name.is_empty() {
+                sample.command.trim()
+            } else {
+                name
+            };
+            let label = if label.is_empty() {
                 "a command".to_owned()
             } else {
-                name.to_owned()
+                label.to_owned()
             };
             Some((label, started_at_ms))
         })

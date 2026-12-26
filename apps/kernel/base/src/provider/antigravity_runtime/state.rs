@@ -155,6 +155,13 @@ pub struct AntigravityRuntimeState {
     /// Metadata for tool calls observed during the active turn so `tool_call_update`
     /// keeps each call's name/input and tracks native background/subagent launches.
     pub tool_calls: BTreeMap<String, AntigravityToolCallMeta>,
+    /// Most recent background-capable tool call observed during this turn so a non-final
+    /// `Stop` (`continuation-paused`) can keep reporting what background work the agent is
+    /// waiting on after ACP stops emitting tool updates for it.
+    pub last_background_tool_id: Option<String>,
+    /// Background tool call id currently kept open in `ActivePromptState` while ACP is in
+    /// `continuation-paused`; closed as soon as `continuation-paused` clears or turn progress resumes.
+    pub continuation_paused_tool_id: Option<String>,
     pub adopted_turn: bool,
 }
 
