@@ -203,14 +203,16 @@ fn is_executable(_: &std::fs::Metadata) -> bool {
 }
 
 /// Follows ModemManager until the task is dropped; the child ends with it (killed by its own PID). `on_signal`
-/// gets `Modems` first, then every change; `on_state_changed` receives every `Call.StateChanged` reason in order
-/// before the coalesced `Calls` read runs so fast call deletions never drop the termination cause.
-pub async fn follow_modem_manager<F, Fut, S>(gdbus: &str, mut on_signal: F, mut on_state_changed: S)
+/// gets `Modems` first, then every change; `on_state_changed` runs on the signal reader task as each
+/// `Call.StateChanged` line arrives so termination causes are recorded even while a reconcile read is already
+/// in flight and before a fast `CallDeleted` can finalize the missing call.
+pub async fn follow_modem_manager<F, Fut, S>(gdbus: &str, mut on_signal: F, on_state_changed: S)
 where
     F: FnMut(ModemSignal) -> Fut,
     Fut: Future<Output = ()>,
-    S: FnMut(ModemCallStateChanged),
+    S: Fn(ModemCallStateChanged) + Send + Sync + 'static,
 {
+    let on_state_changed = std::sync::Arc::new(on_state_changed);
     loop {
         let mut command = crate::process_spawn::async_command(gdbus);
         command
@@ -239,12 +241,15 @@ where
         // Lines are read on their own task, so a slow read of ModemManager never holds them back.
         let stdout = child.stdout.take().expect("piped stdout");
         let (signals, mut pending) = tokio::sync::mpsc::unbounded_channel();
+        let record_state_changed = on_state_changed.clone();
         let reader = tokio::spawn(async move {
             let mut lines = tokio::io::BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 if let Some(signal) = classify(&line) {
-                    let change = parse_state_changed(&line);
-                    if signals.send((signal, change)).is_err() {
+                    if let Some(change) = parse_state_changed(&line) {
+                        record_state_changed(change);
+                    }
+                    if signals.send(signal).is_err() {
                         break;
                     }
                 }
@@ -253,18 +258,12 @@ where
         on_signal(ModemSignal::Modems).await;
         // A call comes with a burst of signals (added, then each property and state change). Everything that
         // arrived while a read ran is one more read, not one read per line: the kernel stays at most one read
-        // behind ModemManager, while preserving every StateChanged reason from the burst.
-        while let Some((first, first_change)) = pending.recv().await {
+        // behind ModemManager, while `record_state_changed` has already captured every StateChanged reason.
+        while let Some(first) = pending.recv().await {
             let mut signal = first;
-            if let Some(change) = first_change {
-                on_state_changed(change);
-            }
-            while let Ok((next, next_change)) = pending.try_recv() {
+            while let Ok(next) = pending.try_recv() {
                 if next == ModemSignal::Modems {
                     signal = ModemSignal::Modems;
-                }
-                if let Some(change) = next_change {
-                    on_state_changed(change);
                 }
             }
             on_signal(signal).await;
@@ -611,6 +610,138 @@ mod tests {
         assert!(
             observed_with_reason,
             "StateChanged reason must be delivered before the coalesced Calls reconcile runs"
+        );
+    }
+
+    #[tokio::test]
+    async fn row_2542_state_changed_is_recorded_during_in_flight_reconcile_before_call_finalization(
+    ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        use super::super::modem::ModemBackend as _;
+        use super::super::CallService;
+        use crate::local::{CallActor, CallEndReason, CallState};
+
+        let dir = crate::test_temp_dir::TestTempDir::new("calls-watcher-inflight-reason");
+        let service = CallService::with_test_modem(dir.path().to_path_buf());
+        let (modem, _bridge) = service.test_parts();
+        service.watch_modem().await;
+
+        // Place an outgoing call and advance it to RingingOut so the service tracks it as ringing.
+        let placed = service
+            .place(
+                "+358401234567",
+                CallActor::Person {
+                    client: "phone".into(),
+                },
+            )
+            .await
+            .expect("place outgoing call");
+        let (_, modem_call_id) = service
+            .modem_identity(&placed.call_id)
+            .expect("modem call identity");
+        modem.set_call_state("0", &modem_call_id, ModemCallState::RingingOut);
+        let ringing = service.reconcile(12 * 60).await.expect("reconcile ringing");
+        assert_eq!(ringing.len(), 1);
+        assert_eq!(ringing[0].state, CallState::RingingOut);
+
+        let trigger = dir.path().join("emit_termination");
+        let script = dir.path().join("gdbus");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 echo \"/org/freedesktop/ModemManager1/Call/{id}: org.freedesktop.DBus.Properties.PropertiesChanged ('org.freedesktop.ModemManager1.Call', {{}}, @as [])\"\n\
+                 while [ ! -f \"{trigger}\" ]; do sleep 0.02; done\n\
+                 echo \"/org/freedesktop/ModemManager1/Call/{id}: org.freedesktop.ModemManager1.Call.StateChanged (2, 7, uint32 5)\"\n\
+                 echo \"/org/freedesktop/ModemManager1/Modem/0: org.freedesktop.ModemManager1.Modem.Voice.CallDeleted (objectpath '/org/freedesktop/ModemManager1/Call/{id}',)\"\n\
+                 sleep 30\n",
+                id = modem_call_id,
+                trigger = trigger.display(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let reconcile_in_flight = Arc::new(tokio::sync::Notify::new());
+        let allow_finish = Arc::new(tokio::sync::Notify::new());
+        let reason_recorded = Arc::new(tokio::sync::Notify::new());
+        let paused_once = Arc::new(AtomicBool::new(false));
+        let (ended_tx, mut ended_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        let svc_signal = service.clone();
+        let in_flight_tx = reconcile_in_flight.clone();
+        let allow_rx = allow_finish.clone();
+        let paused_flag = paused_once.clone();
+        let svc_state = service.clone();
+        let reason_tx = reason_recorded.clone();
+        let program = script.display().to_string();
+        let follower = tokio::spawn(async move {
+            follow_modem_manager(
+                &program,
+                move |signal| {
+                    let svc = svc_signal.clone();
+                    let in_flight = in_flight_tx.clone();
+                    let allow = allow_rx.clone();
+                    let paused = paused_flag.clone();
+                    let ended = ended_tx.clone();
+                    async move {
+                        if signal == ModemSignal::Calls && !paused.swap(true, Ordering::SeqCst) {
+                            in_flight.notify_one();
+                            allow.notified().await;
+                            let changed = svc.reconcile(12 * 60).await.expect("reconcile ended");
+                            let _ = ended.send(changed);
+                        }
+                    }
+                },
+                move |change| {
+                    let is_refused = change.reason == ModemCallStateReason::RefusedOrBusy;
+                    svc_state.record_modem_state_changed(change);
+                    if is_refused {
+                        reason_tx.notify_one();
+                    }
+                },
+            )
+            .await;
+        });
+
+        // Wait until the Calls reconcile is mid-flight (blocked before reading/finalizing).
+        tokio::time::timeout(Duration::from_secs(5), reconcile_in_flight.notified())
+            .await
+            .expect("reconcile entered");
+
+        // Remove the call from the modem and emit StateChanged + CallDeleted while reconcile is still blocked.
+        modem
+            .delete_call("0", &modem_call_id)
+            .await
+            .expect("delete call");
+        std::fs::write(&trigger, "go").unwrap();
+
+        // The termination reason must be recorded WHILE reconcile is still in flight.
+        tokio::time::timeout(Duration::from_secs(5), reason_recorded.notified())
+            .await
+            .expect("StateChanged reason must be recorded while reconcile is in flight");
+
+        // Now let the in-flight reconcile finish against the empty modem call list.
+        allow_finish.notify_one();
+        let changed = tokio::time::timeout(Duration::from_secs(5), ended_rx.recv())
+            .await
+            .expect("reconcile finished")
+            .expect("channel open");
+        follower.abort();
+
+        assert_eq!(changed.len(), 1, "{changed:?}");
+        assert_eq!(
+            changed[0].state,
+            CallState::Ended {
+                reason: CallEndReason::Dropped
+            },
+            "termination reason recorded during in-flight reconcile must classify fast-deleted RingingOut call as Dropped"
         );
     }
 }

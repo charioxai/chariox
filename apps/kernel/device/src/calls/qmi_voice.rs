@@ -1311,7 +1311,9 @@ impl Drop for OwnedFd {
 impl QrtrQmiVoiceTransport {
     pub const AF_QIPCRTR: libc::c_int = 42;
     const QRTR_PORT_CTRL: u32 = 0xFFFF_FFFE;
+    const QRTR_TYPE_BYE: u32 = 3;
     const QRTR_TYPE_NEW_SERVER: u32 = 4;
+    const QRTR_TYPE_DEL_SERVER: u32 = 5;
     const QRTR_TYPE_NEW_LOOKUP: u32 = 10;
 
     fn set_socket_timeout(fd: libc::c_int, timeout: Duration) {
@@ -1607,30 +1609,73 @@ impl QmiVoiceTransport for QrtrQmiVoiceTransport {
     }
 }
 
+/// Outcome of one QMI voice end-reason listener run (row 2542).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QmiListenerOutcome {
+    /// QRTR is unsupported on this host or disabled via env: never retry.
+    Unsupported,
+    /// QRTR exists on this host, but no voice service was registered yet or the stream ended:
+    /// re-arm discovery once ModemManager reports a voice modem available/recovered.
+    RetryOnModemAvailable,
+}
+
+/// Runs a QMI voice indication listener and re-arms discovery whenever `modem_ready` advances
+/// (for example when a modem finishes booting or recovers after kernel startup). Exits immediately
+/// without spinning when the host has no QRTR support.
+pub async fn follow_qmi_voice_with_rearm<Run, RunFut>(
+    mut modem_ready: tokio::sync::watch::Receiver<u64>,
+    mut run_once: Run,
+) where
+    Run: FnMut() -> RunFut,
+    RunFut: std::future::Future<Output = QmiListenerOutcome>,
+{
+    loop {
+        // Mark the current modem generation seen before probing so any modem-ready transition
+        // landing during or after this attempt is never missed.
+        let _ = modem_ready.borrow_and_update();
+        match run_once().await {
+            QmiListenerOutcome::Unsupported => return,
+            QmiListenerOutcome::RetryOnModemAvailable => {
+                if modem_ready.changed().await.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Best-effort Linux QRTR listener for `QMI_VOICE_ALL_CALL_STATUS_IND` (`0x002E`) call end reasons.
-/// Exits cleanly on machines without QRTR or when `CHARIOX_DISABLE_QMI_VOICE=1`.
+/// Returns [`QmiListenerOutcome::Unsupported`] on machines without QRTR or when
+/// `CHARIOX_DISABLE_QMI_VOICE=1`, and [`QmiListenerOutcome::RetryOnModemAvailable`] when QRTR is
+/// supported but the voice service is not registered yet or disconnects.
 #[cfg(target_os = "linux")]
-pub async fn follow_qmi_voice_end_reasons<F>(mut on_end_reason: F)
+pub async fn follow_qmi_voice_end_reasons<F>(mut on_end_reason: F) -> QmiListenerOutcome
 where
     F: FnMut(QmiCallEndRecord) + Send + 'static,
 {
     if std::env::var_os("CHARIOX_DISABLE_QMI_VOICE").as_deref() == Some(std::ffi::OsStr::new("1")) {
-        return;
+        return QmiListenerOutcome::Unsupported;
     }
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let cancel = std::sync::Arc::new(QmiCancelToken::new());
     let cancel_thread = cancel.clone();
     let reader = tokio::task::spawn_blocking(move || {
+        // Distinguish hosts without AF_QIPCRTR (never retry) from Qualcomm hosts where the modem
+        // voice service has not registered on QRTR yet.
+        match QrtrQmiVoiceTransport::open_socket() {
+            Ok(_probe) => {}
+            Err(_) => return QmiListenerOutcome::Unsupported,
+        }
         let transport = QrtrQmiVoiceTransport;
         let deadline = Instant::now() + Duration::from_secs(3);
         let endpoints = match transport.discover_endpoints(deadline, &cancel_thread) {
             Ok(endpoints) if !endpoints.is_empty() => endpoints,
-            _ => return,
+            _ => return QmiListenerOutcome::RetryOnModemAvailable,
         };
         let endpoint = endpoints[0];
         let (fd, _) = match QrtrQmiVoiceTransport::open_socket() {
             Ok(opened) => opened,
-            Err(_) => return,
+            Err(_) => return QmiListenerOutcome::RetryOnModemAvailable,
         };
         let dest = SockAddrQrtr {
             sq_family: QrtrQmiVoiceTransport::AF_QIPCRTR as libc::sa_family_t,
@@ -1656,8 +1701,18 @@ where
                 revents: 0,
             };
             let rc = unsafe { libc::poll(&mut pfd, 1, 500) };
-            if rc <= 0 {
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return QmiListenerOutcome::RetryOnModemAvailable;
+            }
+            if rc == 0 {
                 continue;
+            }
+            if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                return QmiListenerOutcome::RetryOnModemAvailable;
             }
             let mut from = SockAddrQrtr {
                 sq_family: 0,
@@ -1675,6 +1730,24 @@ where
                     &mut from_len,
                 )
             };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
+                }
+                return QmiListenerOutcome::RetryOnModemAvailable;
+            }
+            if from.sq_port == QrtrQmiVoiceTransport::QRTR_PORT_CTRL && (n as usize) >= 4 {
+                let cmd = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+                if cmd == QrtrQmiVoiceTransport::QRTR_TYPE_BYE
+                    || cmd == QrtrQmiVoiceTransport::QRTR_TYPE_DEL_SERVER
+                {
+                    return QmiListenerOutcome::RetryOnModemAvailable;
+                }
+                continue;
+            }
             if n < 7 || from.sq_node != endpoint.node || from.sq_port != endpoint.port {
                 continue;
             }
@@ -1694,10 +1767,11 @@ where
                     observed_at_ms: now_ms,
                 };
                 if tx.send(record).is_err() {
-                    return;
+                    return QmiListenerOutcome::RetryOnModemAvailable;
                 }
             }
         }
+        QmiListenerOutcome::RetryOnModemAvailable
     });
     struct CancelGuard(std::sync::Arc<QmiCancelToken>);
     impl Drop for CancelGuard {
@@ -1709,14 +1783,17 @@ where
     while let Some(record) = rx.recv().await {
         on_end_reason(record);
     }
-    let _ = reader.await;
+    reader
+        .await
+        .unwrap_or(QmiListenerOutcome::RetryOnModemAvailable)
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn follow_qmi_voice_end_reasons<F>(_on_end_reason: F)
+pub async fn follow_qmi_voice_end_reasons<F>(_on_end_reason: F) -> QmiListenerOutcome
 where
     F: FnMut(QmiCallEndRecord) + Send + 'static,
 {
+    QmiListenerOutcome::Unsupported
 }
 
 /// Non-Linux stub (macOS / Windows never host a Linux QRTR Qualcomm modem).

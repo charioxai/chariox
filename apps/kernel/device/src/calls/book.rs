@@ -258,6 +258,9 @@ impl CallService {
         service.qmi_end_reasons.clear();
         drop(service);
         self.modem_searches.send_replace(failed);
+        if matches!(state, CallModemState::Watching { .. }) {
+            self.modem_ready.send_modify(|generation| *generation += 1);
+        }
         state
     }
 
@@ -289,6 +292,11 @@ impl CallService {
     /// Moves with each search for the voice modem: true when no list of modems came back.
     pub fn modem_searches(&self) -> tokio::sync::watch::Receiver<bool> {
         self.modem_searches.subscribe()
+    }
+
+    /// Moves whenever `watch_modem` finds or recovers a voice-capable modem (row 2542).
+    pub fn modem_ready(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.modem_ready.subscribe()
     }
 
     pub fn modem_state(&self) -> CallModemState {

@@ -266,6 +266,9 @@ pub struct CallService {
     decline_timeout: std::time::Duration,
     /// Each search for the voice modem, and whether it got no list of modems.
     modem_searches: tokio::sync::watch::Sender<bool>,
+    /// Incremented whenever `watch_modem` discovers or recovers a voice-capable modem, so late-starting
+    /// baseband listeners (e.g. QMI voice indications) re-arm without spinning.
+    modem_ready: tokio::sync::watch::Sender<u64>,
     /// The waits between the attempts to end a call that was perhaps accepted, and one attempt at a time.
     unaccepted_retry_delays: &'static [std::time::Duration],
     ending_unaccepted: tokio::sync::Mutex<()>,
@@ -653,6 +656,7 @@ impl CallService {
             decline_retry_delays: TEST_DECLINE_RETRY_DELAYS,
             decline_timeout: DEFAULT_DECLINE_TIMEOUT,
             modem_searches: tokio::sync::watch::Sender::new(false),
+            modem_ready: tokio::sync::watch::Sender::new(0),
             unaccepted_retry_delays: UNACCEPTED_RETRY_DELAYS,
             ending_unaccepted: tokio::sync::Mutex::new(()),
             reconciling: tokio::sync::Mutex::new(()),
