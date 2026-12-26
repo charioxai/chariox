@@ -1827,6 +1827,11 @@ impl KernelRuntimeState {
                 Err(error) => return Err(error),
             }
         };
+        let _starting_guard = started.starting_target().map(|(session_id, agent_id)| {
+            self.owned
+                .session_projection
+                .begin_starting_prompt_run(session_id, agent_id)
+        });
         let _initialization_permit = self
             .provider_runtime_lanes
             .acquire(started.provider_run_id())

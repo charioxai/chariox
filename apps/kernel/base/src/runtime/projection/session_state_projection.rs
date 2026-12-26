@@ -38,12 +38,34 @@ struct SessionProjectionState {
     // PromptStateOwner, prompt admission, or prompt settlement authority.
     external_observed_activity:
         HashMap<(String, String, String), ExternalObservedActivityProjection>,
+    // Read-model-only mark while a provider run is starting for a message (row 2092).
+    starting_prompt_activity: HashMap<(String, String), StartingPromptActivityProjection>,
 }
 
 #[derive(Default)]
 struct ExternalObservedActivityProjection {
     latest_observation_generation: u64,
     active_prompt: Option<PromptQueueItem>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct StartingPromptActivityProjection {
+    count: usize,
+    started_at_ms: u64,
+}
+
+/// Clears the read-model "starting for a message" mark when the start settles, stops or fails.
+pub struct StartingPromptRunGuard {
+    projection: SessionStateProjectionStore,
+    session_id: String,
+    agent_id: String,
+}
+
+impl Drop for StartingPromptRunGuard {
+    fn drop(&mut self) {
+        self.projection
+            .end_starting_prompt_run(&self.session_id, &self.agent_id);
+    }
 }
 
 impl SessionStateProjectionStore {
@@ -96,7 +118,7 @@ impl SessionStateProjectionStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (
             state.session_list.clone(),
-            external_observed_working_agents(&state),
+            projected_working_agents(&state),
             state.projection_revision,
             state.external_working_generation,
         )
@@ -291,6 +313,9 @@ impl SessionStateProjectionStore {
             state
                 .external_observed_activity
                 .retain(|(projected_session_id, _, _), _| projected_session_id != session_id);
+            state
+                .starting_prompt_activity
+                .retain(|(projected_session_id, _), _| projected_session_id != session_id);
             if let Some(session_list) = state.session_list.take() {
                 let mut session_list = session_list.iter().cloned().collect::<Vec<_>>();
                 session_list.retain(|session| session.id() != session_id);
@@ -400,6 +425,72 @@ impl SessionStateProjectionStore {
         changed
     }
 
+    /// Marks `agent_id` in `session_id` as working in read models while its provider run is
+    /// starting for a message, so other devices and reloaded views show it working and offer Stop.
+    pub fn begin_starting_prompt_run(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> StartingPromptRunGuard {
+        let key = (session_id.to_string(), agent_id.to_string());
+        let became_starting = {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let entry = state.starting_prompt_activity.entry(key).or_default();
+            let first = entry.count == 0;
+            entry.count = entry.count.saturating_add(1);
+            if first {
+                entry.started_at_ms = crate::session::unix_epoch_ms();
+                state.external_working_generation =
+                    state.external_working_generation.saturating_add(1);
+                state.projection_revision = state.projection_revision.saturating_add(1);
+            }
+            first
+        };
+        if became_starting {
+            self.changes.record_change();
+            self.session_change_signal(session_id).record_change();
+        }
+        StartingPromptRunGuard {
+            projection: self.clone(),
+            session_id: session_id.to_string(),
+            agent_id: agent_id.to_string(),
+        }
+    }
+
+    fn end_starting_prompt_run(&self, session_id: &str, agent_id: &str) {
+        let key = (session_id.to_string(), agent_id.to_string());
+        let cleared = {
+            let mut state = self
+                .state
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let removed = match state.starting_prompt_activity.get_mut(&key) {
+                Some(entry) if entry.count > 1 => {
+                    entry.count -= 1;
+                    false
+                }
+                Some(_) => {
+                    state.starting_prompt_activity.remove(&key);
+                    true
+                }
+                None => false,
+            };
+            if removed {
+                state.external_working_generation =
+                    state.external_working_generation.saturating_add(1);
+                state.projection_revision = state.projection_revision.saturating_add(1);
+            }
+            removed
+        };
+        if cleared {
+            self.changes.record_change();
+            self.session_change_signal(session_id).record_change();
+        }
+    }
+
     pub fn project_external_observed_activity(
         &self,
         session_id: &str,
@@ -409,8 +500,9 @@ impl SessionStateProjectionStore {
             .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now_ms = crate::session::unix_epoch_ms();
         for (agent_id, agent_activity) in activity {
-            let Some((_, prompt)) = state
+            if let Some((_, prompt)) = state
                 .external_observed_activity
                 .iter()
                 .filter_map(|(key, activity)| {
@@ -425,45 +517,76 @@ impl SessionStateProjectionStore {
                         .cmp(&right.1.created_at_ms())
                         .then_with(|| left.1.id().cmp(right.1.id()))
                 })
-            else {
+            {
+                if agent_activity.status == AgentRuntimeStatus::Error
+                    || agent_activity.busy
+                    || agent_activity.active_turn.is_some()
+                {
+                    continue;
+                }
+                let Some(external) = prompt.external_observed_id() else {
+                    continue;
+                };
+                agent_activity.status = AgentRuntimeStatus::Working;
+                agent_activity.prompt_status = AgentPromptRuntimeStatus::Running;
+                agent_activity.busy = true;
+                agent_activity.active_prompt_count = agent_activity.active_prompt_count.max(1);
+                agent_activity.unread_idle_output = false;
+                for control in agent_activity
+                    .queued_prompt_controls
+                    .values_mut()
+                    .filter(|control| control.status == "queued")
+                {
+                    control.can_steer = false;
+                    control.steer_disabled_reason = Some(
+                        super::queued_prompt_controls::QUEUED_PROMPT_STEER_EXTERNAL_REASON
+                            .to_string(),
+                    );
+                }
+                agent_activity.active_turn = Some(AgentActiveTurnProjection {
+                    prompt_id: prompt.id().to_string(),
+                    provider_run_id: None,
+                    source_attachment_id: Some(prompt.source_attachment_id().to_string()),
+                    prompt_origin: Some(prompt.prompt_origin()),
+                    external_provider: Some(external.provider),
+                    external_provider_session_id: Some(external.provider_session_id),
+                    external_provider_turn_id: Some(external.provider_turn_id),
+                    status: AgentPromptRuntimeStatus::Running,
+                    phase: AgentTurnRuntimePhase::Streaming,
+                    started_at_ms: Some(prompt.created_at_ms()),
+                });
                 continue;
-            };
+            }
             if agent_activity.status == AgentRuntimeStatus::Error
                 || agent_activity.busy
                 || agent_activity.active_turn.is_some()
             {
                 continue;
             }
-            let Some(external) = prompt.external_observed_id() else {
+            let Some(starting) = state
+                .starting_prompt_activity
+                .get(&(session_id.to_string(), agent_id.clone()))
+            else {
                 continue;
             };
             agent_activity.status = AgentRuntimeStatus::Working;
-            agent_activity.prompt_status = AgentPromptRuntimeStatus::Running;
+            if matches!(
+                agent_activity.prompt_status,
+                AgentPromptRuntimeStatus::None | AgentPromptRuntimeStatus::Queued
+            ) {
+                agent_activity.prompt_status = AgentPromptRuntimeStatus::Dispatching;
+            }
             agent_activity.busy = true;
             agent_activity.active_prompt_count = agent_activity.active_prompt_count.max(1);
             agent_activity.unread_idle_output = false;
-            for control in agent_activity
-                .queued_prompt_controls
-                .values_mut()
-                .filter(|control| control.status == "queued")
-            {
-                control.can_steer = false;
-                control.steer_disabled_reason = Some(
-                    super::queued_prompt_controls::QUEUED_PROMPT_STEER_EXTERNAL_REASON.to_string(),
-                );
-            }
-            agent_activity.active_turn = Some(AgentActiveTurnProjection {
-                prompt_id: prompt.id().to_string(),
-                provider_run_id: None,
-                source_attachment_id: Some(prompt.source_attachment_id().to_string()),
-                prompt_origin: Some(prompt.prompt_origin()),
-                external_provider: Some(external.provider),
-                external_provider_session_id: Some(external.provider_session_id),
-                external_provider_turn_id: Some(external.provider_turn_id),
-                status: AgentPromptRuntimeStatus::Running,
-                phase: AgentTurnRuntimePhase::Streaming,
-                started_at_ms: Some(prompt.created_at_ms()),
-            });
+            agent_activity.waiting = false;
+            agent_activity.liveness = super::AgentLiveness::of_provider(
+                &AgentRuntimeStatus::Working,
+                None,
+                Some(starting.started_at_ms),
+                None,
+                now_ms,
+            );
         }
     }
 
@@ -687,6 +810,17 @@ fn external_observed_working_agents(
                 .or_default()
                 .insert(agent_id.clone());
         }
+    }
+    agents
+}
+
+fn projected_working_agents(state: &SessionProjectionState) -> BTreeMap<String, BTreeSet<String>> {
+    let mut agents = external_observed_working_agents(state);
+    for (session_id, agent_id) in state.starting_prompt_activity.keys() {
+        agents
+            .entry(session_id.clone())
+            .or_default()
+            .insert(agent_id.clone());
     }
     agents
 }

@@ -946,6 +946,7 @@ impl KernelRuntimeState {
                     authorize()?;
                     let mut starting_workflow_run = None;
                     let mut workflow_run_retirement = None;
+                    let mut _starting_prompt_guard = None;
                     if crate::scheduler::runtime::is_workflow_prompt_attachment(&attachment_id) {
                         let fresh_context = owned.workflow_prompt_requires_fresh_provider_context(
                             &session_id,
@@ -1019,8 +1020,15 @@ impl KernelRuntimeState {
                                 return self.queue_prompt_for_vault_unlock(&prepared).await;
                             }
                             started => {
+                                let started = started?;
+                                _starting_prompt_guard =
+                                    started.starting_target().map(|(session_id, agent_id)| {
+                                        self.owned
+                                            .session_projection
+                                            .begin_starting_prompt_run(session_id, agent_id)
+                                    });
                                 if let PromptProviderStart::Stopped(stopped_by) =
-                                    self.finish_prompt_provider_start(started?).await?
+                                    self.finish_prompt_provider_start(started).await?
                                 {
                                     authorize()?;
                                     return self

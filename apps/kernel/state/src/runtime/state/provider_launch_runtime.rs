@@ -602,6 +602,11 @@ impl KernelRuntimeState {
         if let crate::app::PromptProviderRun::Ready(provider_run_id) = started {
             return Ok(provider_run_id);
         }
+        let _starting_guard = started.starting_target().map(|(session_id, agent_id)| {
+            self.owned
+                .session_projection
+                .begin_starting_prompt_run(session_id, agent_id)
+        });
         let handshake_failed = |error: tokio::task::JoinError| DaemonError::LocalTransport {
             operation: "initialize provider runtime",
             message: error.to_string(),
