@@ -26,9 +26,6 @@ import { ActionControl } from "./action-control.js"
 import { AgentDot, AgentPane } from "./agent-pane.js"
 import { useCarryAgent } from "./carry-state.js"
 import { Icon } from "./icon.js"
-import { useLinkCarriers } from "./link-carriers-context.js"
-import { isLinkDeveloperToolKey } from "./link-developer-tool.js"
-import { LinkDeveloperTool } from "./link-developer-panel.js"
 import { FilesRoomView, RoomExtensions, SlicesWindowChunk } from "./lazy-surfaces.js"
 import { RoomHidden } from "./room-hidden.js"
 import { useOwnerRoomApps } from "./room-apps.js"
@@ -250,19 +247,6 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   // A pane with nothing to show says why when the one shared link state is certain of it; a Room opened from remembered state while its kernel is gone is not an empty frame.
   const terminalLine = terminalLinkLine(kernel?.link)
   const connectivity = kernel ? kernelConnectivity(kernel) : null
-  // The kernel link is the one source of "online", as in the Sidebar and the Prompt bar; a Room still re-reading its state keeps what it last showed.
-  const linkCarriers = useLinkCarriers()
-  const [linkTool, setLinkTool] = useState(false)
-  // Captured on the document so the key works wherever focus sits in the focused Room; other Rooms, even visible beside it, stay untouched.
-  useEffect(() => {
-    if (!focused || !deskActive || !linkCarriers) { setLinkTool(false); return }
-    const toggle = (event: KeyboardEvent) => {
-      if (!isLinkDeveloperToolKey(event)) return
-      event.preventDefault(); event.stopPropagation(); setLinkTool(open => !open)
-    }
-    document.addEventListener("keydown", toggle, true)
-    return () => document.removeEventListener("keydown", toggle, true)
-  }, [focused, deskActive, linkCarriers])
   const reachable = !!creating || !!kernel && kernelConnectivity(kernel).state === "connected"
   const listedOnce = useRef(Boolean(listedRoom))
   useEffect(() => {
@@ -963,7 +947,6 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
           </footer>
         )
       })()}
-      {linkTool && linkCarriers ? <LinkDeveloperTool carriers={linkCarriers} kernelName={id => navigator.kernels.get().byId[id as KernelId]?.name ?? id} onClose={() => setLinkTool(false)} /> : null}
     </section>
   )
 })
