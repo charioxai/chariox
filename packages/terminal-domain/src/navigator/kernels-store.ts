@@ -230,11 +230,18 @@ export function applyObservedMachineName(
 /** Applies machine names reported by another connected kernel's `remote_machines_changed` / `ListRemoteMachines` without letting a stale list revert a newer rename. */
 export function applyMachineNames(state: KernelsState, machines: MachinesState, acceptTransitions = false): KernelsState {
   if (machines.phase !== "known") return state
+  const knownPerMachine = new Map<string, number>()
+  for (const id of state.order) {
+    const mid = state.byId[id]?.machineId
+    if (mid) knownPerMachine.set(mid, (knownPerMachine.get(mid) ?? 0) + 1)
+  }
   let next = state
   for (const id of state.order) {
     const item = next.byId[id]
     if (!item) continue
-    const reported = machineDisplayName(machines, id, item.machineId)
+    const explicitKernelName = machines.kernelNames.get(id) ?? null
+    if (explicitKernelName === null && item.machineId && (knownPerMachine.get(item.machineId) ?? 0) > 1) continue
+    const reported = explicitKernelName ?? machineDisplayName(machines, id, item.machineId)
     if (!reported) continue
     const transitionedFrom = acceptTransitions ? machineTransitionedFrom(machines, id, item.machineId) : null
     const freshTransition = transitionedFrom !== null
@@ -242,14 +249,16 @@ export function applyMachineNames(state: KernelsState, machines: MachinesState, 
       && (transitionedFrom === item.name || transitionedFrom === item.machineName)
     // Cloud disambiguates offline machines that share a hostname (e.g. "mac (A1B2)" vs "mac (C3D4)");
     // ListRemoteMachines.offline_machines only carries the raw hostname, so never clobber an offline Cloud machineName without a live rename transition.
-    const fromOfflineOnly = !machines.kernelNames.has(id) && (!item.machineId || !(item.machineId in machines.listed))
+    const fromOfflineOnly = explicitKernelName === null && (!item.machineId || !(item.machineId in machines.listed))
     if (!freshTransition && fromOfflineOnly && item.issuer === "cloud" && item.presence === "offline" && item.machineName !== null) continue
     if (
       !freshTransition
       && item.renamed
       && (item.renamed.from.includes(reported) || item.renamed.fromMachine?.includes(reported))
     ) continue
-    const priorNames = item.machineId ? machines.renamedFrom[item.machineId] ?? [] : []
+    const priorNames = explicitKernelName !== null
+      ? (transitionedFrom ? [transitionedFrom] : [])
+      : (item.machineId ? machines.renamedFrom[item.machineId] ?? [] : [])
     next = applyObservedMachineName(next, id, reported, priorNames)
   }
   return next
