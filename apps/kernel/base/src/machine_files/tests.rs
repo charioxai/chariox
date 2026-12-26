@@ -970,25 +970,26 @@ fn a_listing_names_each_entrys_kind_size_time_and_revision_and_pages_by_offset()
     let (entries, truncated) = page(0);
     assert!(!truncated);
     assert_eq!(entries.len(), 6);
-    assert_eq!(entries[0].name, "f0.txt");
+    assert_eq!(entries[0].name, "sub");
+    assert_eq!(entries[0].kind, KernelFileKind::Directory);
+    assert_eq!(entries[1].name, "f0.txt");
     assert_eq!(
-        (entries[0].kind, entries[0].size),
+        (entries[1].kind, entries[1].size),
         (KernelFileKind::File, 10)
     );
-    assert!(entries[0].modified_ms.is_some() && !entries[0].revision.is_empty());
-    assert_eq!(entries[5].kind, KernelFileKind::Directory);
+    assert!(entries[1].modified_ms.is_some() && !entries[1].revision.is_empty());
     let (rest, _) = page(4);
     assert_eq!(
         rest.iter()
             .map(|entry| entry.name.as_str())
             .collect::<Vec<_>>(),
-        ["f4.txt", "sub"]
+        ["f3.txt", "f4.txt"]
     );
     // A write to the file changes its revision.
-    let before = entries[0].revision.clone();
+    let before = entries[1].revision.clone();
     std::thread::sleep(Duration::from_millis(5));
     std::fs::write(root.join("f0.txt"), b"changed content").unwrap();
-    assert_ne!(page(0).0[0].revision, before);
+    assert_ne!(page(0).0[1].revision, before);
 }
 
 // ---- a kernel that stops and starts again -------------------------------------------------
