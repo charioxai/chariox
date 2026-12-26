@@ -3,6 +3,7 @@
 // A startup address is cleaned before acting on its intent so reload never repeats it.
 import { useEffect, useRef, useState } from "react"
 import { plainFailureText, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { joinSessionInvite } from "./data/join-session-invite.js"
 import { reportUiError } from "./ui-error.js"
 import { startupTarget, type InviteHost, type StartupTarget } from "./startup-target.js"
 import type { RoomLaunch } from "./prepared-rooms.js"
@@ -71,10 +72,8 @@ export function useStartupTarget({ href, ready, navigator, outline, directoryLoa
       try {
         let title = pending.title
         if (pending.join) {
-          const joined = await navigator.requestKernel(kernel.id, { JoinSessionInvite: { invite_token: pending.join.localToken, user_id: pending.join.userId } })
-          const session = (joined.SessionInviteJoined as { session?: { id?: unknown; alias?: unknown } } | undefined)?.session
-          if (session?.id !== pending.sessionId) throw new Error("The machine did not join this invite.")
-          if (typeof session.alias === "string") title = session.alias
+          const alias = await joinSessionInvite(navigator, kernel.id, pending.sessionId, pending.join)
+          if (alias !== null) title = alias
         }
         const known = kernel.projects.flatMap(project => project.rooms).find(entry => entry.room.id === pending.sessionId)
         if (pending.workflowId) { openWorkflow({ kernelId: kernel.id, sessionId: pending.sessionId, workflowId: pending.workflowId, title: "Workflow" }); return }
