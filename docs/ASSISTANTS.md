@@ -29,7 +29,7 @@ or deleted, without clobbering a hidden default's stored flag).
 
 ## Hosting: one machine, one hidden thread
 
-An assistant's thread is a hidden Room of kind `assistant` with exactly one agent. The hidden Room is the host, not a
+An assistant's thread is a hidden Room of kind `assistant` with exactly one root agent. The hidden Room is the host, not a
 Room the person sees: it never appears in Room lists, and it reuses what a Room agent already has: provider launch,
 transcript and history, prompt queue, attachments for clients, restart recovery, durable wakes and the provider's
 conversation resume.
@@ -37,9 +37,12 @@ conversation resume.
 - Working folder: `$CHARIOX_HOME/assistants/<assistant_id>/`, its own, outside the kernel's secret folders
   (ARCHITECTURE.md 3.6.2 applies unchanged: it is confined like every agent process).
 - Provider permission prompts are off: permission `yolo`, mode `build`.
-- It has no workspace, worktree, slice, sub-agents, workflows or Apps of its own. The kernel refuses, in its hidden Room:
-  `SpawnAgent`, workflow creation, worktree/slice placement, App bindings, and Room invites. It reaches all of these in
-  other Rooms through the client surface below.
+- It can start helpers with `chariox.agents.run` and collect their answers in the same call. Helpers share the hidden
+  Room. Only the root gets assistant instructions and authority. The Room refuses additional roots, workflows,
+  worktree/slice placement, App bindings and invites.
+- To adopt an existing lane, use `SetAgentParent` with the lane's Room and agent IDs and the assistant's thread agent
+  ID as parent. The lane stays visible in its Room and keeps its running turn. Its answers reach the assistant through
+  `child_finished`. Set the parent to null to release the lane.
 - It survives a machine restart because its Room, agent and prompt state are durable like any Room's.
 - Its thread's agent goes by the assistant's name (kept in step on rename), so whatever names an agent (the on-screen
   pointer, "<name> is using your screen", cards) names the assistant.

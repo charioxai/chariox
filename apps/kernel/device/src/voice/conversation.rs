@@ -107,14 +107,73 @@ enum Engine {
     },
 }
 
+/// Tracks whether the live voice's current spoken reply is reading aloud an answer that already
+/// stands in the agent's pane history, so pane history keeps each answer once by origin rather
+/// than by comparing text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AgentReadbackState {
+    /// Direct voice reply, handover sentence, or spoken failure reason: mirror into pane history.
+    #[default]
+    Mirror,
+    /// A pane-stored agent answer was just handed to the live voice; its next spoken response is
+    /// the readback of that answer.
+    AwaitingReadback,
+    /// The live voice is speaking that readback response.
+    InReadback,
+    /// The person interrupted mid-readback; suppress any trailing cancelled transcript of that
+    /// readback until `ResponseFinished` or the next `ResponseStarted`.
+    ReadbackInterrupted,
+}
+
+impl AgentReadbackState {
+    fn expect_readback(&mut self) {
+        *self = Self::AwaitingReadback;
+    }
+
+    fn on_response_started(&mut self) {
+        *self = match *self {
+            Self::AwaitingReadback | Self::InReadback => Self::InReadback,
+            Self::ReadbackInterrupted | Self::Mirror => Self::Mirror,
+        };
+    }
+
+    fn on_barge_in(&mut self) {
+        *self = match *self {
+            Self::InReadback | Self::ReadbackInterrupted => Self::ReadbackInterrupted,
+            Self::AwaitingReadback | Self::Mirror => Self::Mirror,
+        };
+    }
+
+    fn on_response_finished(&mut self) {
+        *self = match *self {
+            Self::InReadback | Self::ReadbackInterrupted => Self::Mirror,
+            Self::AwaitingReadback => Self::AwaitingReadback,
+            Self::Mirror => Self::Mirror,
+        };
+    }
+
+    fn should_mirror_voice(&mut self) -> bool {
+        match *self {
+            Self::Mirror => true,
+            Self::AwaitingReadback => {
+                *self = Self::InReadback;
+                false
+            }
+            Self::InReadback | Self::ReadbackInterrupted => false,
+        }
+    }
+}
+
 /// What the feed, the invoker and the action pump share.
 pub struct Shared {
     view: Mutex<VoiceConversationView>,
     pub feed: broadcast::Sender<VoiceConversationFeedEvent>,
+    history_mirror: broadcast::Sender<VoiceConversationFeedEvent>,
     speaker: AtomicBool,
     audio_seq: AtomicU64,
     last_pushed_seq: Mutex<Option<u64>>,
     watchers: AtomicUsize,
+    pending_tool_readbacks: AtomicUsize,
 }
 
 impl Shared {
@@ -135,11 +194,25 @@ impl Shared {
                 started_at_unix_ms: crate::session::unix_epoch_ms(),
             }),
             feed: broadcast::channel(FEED_BUFFER).0,
+            history_mirror: broadcast::channel(FEED_BUFFER).0,
             speaker: AtomicBool::new(true),
             audio_seq: AtomicU64::new(0),
             last_pushed_seq: Mutex::new(None),
             watchers: AtomicUsize::new(0),
+            pending_tool_readbacks: AtomicUsize::new(0),
         })
+    }
+
+    fn note_pane_answer_returned(&self) {
+        self.pending_tool_readbacks.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn take_pane_answer_returned(&self) -> bool {
+        self.pending_tool_readbacks
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                count.checked_sub(1)
+            })
+            .is_ok()
     }
 
     fn view(&self) -> MutexGuard<'_, VoiceConversationView> {
@@ -154,8 +227,16 @@ impl Shared {
             changed
         };
         if changed {
-            let _ = self.feed.send(VoiceConversationFeedEvent::State { state });
+            let event = VoiceConversationFeedEvent::State { state };
+            let _ = self.history_mirror.send(event.clone());
+            let _ = self.feed.send(event);
         }
+    }
+
+    fn send_ended(&self, reason: String) {
+        let event = VoiceConversationFeedEvent::Ended { reason };
+        let _ = self.history_mirror.send(event.clone());
+        let _ = self.feed.send(event);
     }
 }
 
@@ -610,12 +691,7 @@ impl VoiceConversations {
                 Ok(())
             }
         };
-        let _ = conversation
-            .shared
-            .feed
-            .send(VoiceConversationFeedEvent::Ended {
-                reason: reason.to_owned(),
-            });
+        conversation.shared.send_ended(reason.to_owned());
         stopped
     }
 
@@ -648,6 +724,18 @@ impl VoiceConversations {
         self.owned(owner_id, conversation_id)
             .ok()
             .map(|conversation| conversation.shared.feed.subscribe())
+    }
+
+    /// Passive subscription for mirroring live voice captions into the focused agent's pane
+    /// history: omits voice readbacks of answers already stored in the agent's pane.
+    pub fn subscribe_history_mirror(
+        &self,
+        owner_id: &str,
+        conversation_id: &str,
+    ) -> Option<broadcast::Receiver<VoiceConversationFeedEvent>> {
+        self.owned(owner_id, conversation_id)
+            .ok()
+            .map(|conversation| conversation.shared.history_mirror.subscribe())
     }
 }
 
@@ -741,6 +829,9 @@ impl AgentToolInvoker for ThinkingInvoker {
         Box::pin(async move {
             self.shared.set_state(VoiceConversationState::Thinking);
             let answer = self.inner.invoke_agent(session_id, agent_id, prompt).await;
+            if matches!(&answer, Ok(text) if !text.trim().is_empty()) {
+                self.shared.note_pane_answer_returned();
+            }
             self.shared.set_state(VoiceConversationState::Listening);
             answer
         })
@@ -754,6 +845,7 @@ async fn pump_actions(
     shared: Arc<Shared>,
 ) {
     let mut captions = Captions::default();
+    let mut readback = AgentReadbackState::Mirror;
     let reason = loop {
         let action = match actions.recv().await {
             Ok(action) => action,
@@ -780,26 +872,47 @@ async fn pump_actions(
                 }
             }
             DuplexAction::Transcript { role, text } => {
-                let speaker = if role == "user" {
+                let is_user = role.eq_ignore_ascii_case("user");
+                let speaker = if is_user {
                     VoiceCaptionSpeaker::Person
                 } else {
                     VoiceCaptionSpeaker::Voice
                 };
+                let mirror_caption = is_user || readback.should_mirror_voice();
                 if let Some(caption) = captions.add(speaker, &text) {
+                    if mirror_caption {
+                        let _ = shared.history_mirror.send(caption.clone());
+                    }
                     let _ = shared.feed.send(caption);
                 }
             }
+            DuplexAction::AgentToolCompleted { .. } => {
+                if shared.take_pane_answer_returned() {
+                    readback.expect_readback();
+                }
+            }
             DuplexAction::StopPlayback => {
+                readback.on_barge_in();
                 captions.close_line();
                 let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
                 shared.set_state(VoiceConversationState::Listening);
             }
-            DuplexAction::Mark(DuplexMark::ResponseFinished) => {
-                captions.close_line();
-                if shared.view().state == VoiceConversationState::Speaking {
-                    shared.set_state(VoiceConversationState::Listening);
+            DuplexAction::Mark(mark) => match mark {
+                DuplexMark::CallerSpeechStarted => {
+                    readback.on_barge_in();
                 }
-            }
+                DuplexMark::ResponseStarted => {
+                    readback.on_response_started();
+                }
+                DuplexMark::ResponseFinished => {
+                    readback.on_response_finished();
+                    captions.close_line();
+                    if shared.view().state == VoiceConversationState::Speaking {
+                        shared.set_state(VoiceConversationState::Listening);
+                    }
+                }
+                _ => {}
+            },
             DuplexAction::Closed { reason } => {
                 break reason
                     .unwrap_or_else(|| "The voice service closed the conversation.".to_owned());
@@ -811,9 +924,7 @@ async fn pump_actions(
         return;
     };
     if conversations.open().remove(&conversation_id).is_some() {
-        let _ = shared
-            .feed
-            .send(VoiceConversationFeedEvent::Ended { reason });
+        shared.send_ended(reason);
     }
 }
 
