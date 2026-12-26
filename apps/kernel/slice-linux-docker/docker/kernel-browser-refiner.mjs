@@ -7,21 +7,13 @@ export class NativeRefiner {
  // 20Hz wheel events. Its native preparation delays input/readback, then the
  // next input invalidates that work. Wait through wheel and typing gaps;
  // protected live frames keep their existing fences and continue immediately.
- constructor(capture,{pixels=new PixelWorker(),now=()=>performance.now(),quietMs=300,quietNativeMs=150,verifyMs=250,stillVerifyMs=4000,prepareTiles=false,timing=()=>{}}={}){Object.assign(this,{capture,pixels,now,quietMs,quietNativeMs,verifyMs,stillVerifyMs,prepareTiles,timing});this.rested(null);this.latest=null;this.active=null;this.closed=false;this.verifiedAt=-Infinity;this.revision=0;this.prepared=null;}
- same(a,b){return a&&b&&a.source===b.source&&a.document===b.document&&a.policy===b.policy&&a.epoch===b.epoch&&(a.pixels!==undefined||b.pixels!==undefined?a.pixels===b.pixels:a.serial===b.serial)&&a.native===b.native&&a.nativeDelivered===b.nativeDelivered&&Boolean(a.whole)===Boolean(b.whole);}
- // Row 2285: a paused film or a dead video stays on the page for hours, and every check takes and decodes a whole new screenshot (up
- // to four a second). From the second check that finds the same pixels, each one doubles the time to the next, up to stillVerifyMs.
- // A new picture of the source, an input, another page or other pixels start again at verifyMs, so only a change too fine for the
- // lossy source can show later than before.
- rested(found){
-  const last=this.latest?.pixels,same=Boolean(found?.pixels&&last?.pixels&&last.width===found.width&&last.height===found.height&&Buffer.compare(last.pixels,found.pixels)===0);
-  this.wait=same&&this.still?Math.min(2*this.wait,Math.max(this.verifyMs,this.stillVerifyMs)):this.verifyMs;this.still=same;
- }
+ constructor(capture,{pixels=new PixelWorker(),now=()=>performance.now(),quietMs=300,quietNativeMs=150,prepareTiles=false,timing=()=>{}}={}){Object.assign(this,{capture,pixels,now,quietMs,quietNativeMs,prepareTiles,timing});this.latest=null;this.active=null;this.closed=false;this.revision=0;this.prepared=null;}
+ same(a,b){return a&&b&&a.source===b.source&&a.document===b.document&&a.policy===b.policy&&a.epoch===b.epoch&&(a.pixels!==undefined||b.pixels!==undefined?a.pixels===b.pixels:a.serial===b.serial)&&a.cropRevision===b.cropRevision&&a.native===b.native&&a.nativeDelivered===b.nativeDelivered&&Boolean(a.whole)===Boolean(b.whole);}
  request(binding,changedAt,valid){
   if(this.closed)throw Error('MD-DISPLAY: refiner closed');
   if(this.failure)throw this.failure;
-  if(!this.same(this.wanted,binding)){this.wanted=binding;this.latest=null;this.revision++;this.rested(null)}
-  if(!this.active&&this.now()-changedAt>=(binding.native?this.quietNativeMs:this.quietMs)&&(!this.latest||(!binding.native&&this.now()-this.verifiedAt>=this.wait))){
+  if(!this.same(this.wanted,binding)){this.wanted=binding;this.latest=null;this.revision++}
+  if(!this.active&&!this.latest&&this.now()-changedAt>=(binding.native?this.quietNativeMs:this.quietMs)){
    const revision=this.revision;
    this.active=(async()=>{
     let at=timestamp();
@@ -60,14 +52,13 @@ export class NativeRefiner {
      this.timing('exact_tiles_prepare',at);
     }
     if(!this.closed&&revision===this.revision&&this.same(this.wanted,binding)&&valid()){
-     this.rested(pixels);
-     this.latest={...source,pixels,repair_tiles,settled_verified:true,refinement_serial:binding.serial};this.verifiedAt=this.now();
+     this.latest={...source,pixels,repair_tiles,settled_verified:true,refinement_serial:binding.serial};
      if(repair_tiles&&pixels?.pixels)this.prepared={pixels,tiles:repair_tiles};
     }
    })().catch(error=>{if(!error?.busy&&!this.closed&&revision===this.revision&&valid())this.failure=Error('MD-DISPLAY: exact verification failed')}).finally(()=>{this.active=null});
   }
   return this.same(this.wanted,binding)?this.latest:null;
  }
- invalidate(){this.revision++;this.latest=null;this.wanted=null;this.prepared=null;this.verifiedAt=-Infinity;this.rested(null);}
+ invalidate(){this.revision++;this.latest=null;this.wanted=null;this.prepared=null;}
  close(){if(this.closing)return this.closing;this.closed=true;this.invalidate();return this.closing=(async()=>{await this.active;await this.pixels.close();})();}
 }
