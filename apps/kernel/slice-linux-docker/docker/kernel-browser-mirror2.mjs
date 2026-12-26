@@ -807,6 +807,7 @@ export class Mirror2 {
         stream.pageScroll = scrollKey;
         const reconciledAt = stream.reconciledScrolls?.get(scrollKey);
         if (scrolled && !(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
+          stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           stream.movedAt = Date.now();
           if (stream.hasOpaque) stream.scrollTilesPending = true;
           this.regions?.endDirectLeases?.(stream);
@@ -820,6 +821,7 @@ export class Mirror2 {
         stream.scrollEpoch = (stream.scrollEpoch ?? 0) + 1;
         this.regions?.endDirectLeases?.(stream, op.id);
         if (stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue;
+        stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
         if (stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
       }
       if (op.op === 'children' && op.nodes?.some?.(r => r.foreign)) needsResyncAfterLeave = true;
@@ -1461,7 +1463,7 @@ export class Mirror2 {
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
-      stream.pushedDeltas = []; stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null;
+      stream.pushedDeltas = []; stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null; stream.hoverScrollEpoch = 0; stream.lastPointer = null;
     }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
     if (stream.frameSlot >= 900) reset = true;
@@ -1568,6 +1570,7 @@ export class Mirror2 {
         stream.pageScroll = scrollKey;
         const reconciledAt = stream.reconciledScrolls?.get(scrollKey);
         if (scrolled && !(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
+          stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           stream.movedAt = Date.now();
           if (stream.hasOpaque) stream.scrollTilesPending = true;
           this.regions?.endDirectLeases?.(stream);
@@ -1577,6 +1580,7 @@ export class Mirror2 {
         if (op.op === 'scroll') {
           stream.scrollEpoch = (stream.scrollEpoch ?? 0) + 1;
           if (stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue; // this viewer's own scroll
+          stream.hoverScrollEpoch = (stream.hoverScrollEpoch ?? 0) + 1;
           if (stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
         }
         if (op.op === 'children') {
@@ -2998,7 +3002,29 @@ export class Mirror2 {
     if (action.kind === 'selection' && slotOf(action.anchor_id) !== slotOf(action.focus_id)) throw new Error('MP-11: invalid mirror selection');
     // A viewer scrolled ahead of the native page (smooth scrolling still animating): the point comes into range within a moment.
     const retryOffscreen = async resolve => { for (let attempt = 0; ; attempt++) { try { return await resolve(); } catch (error) { if (error?.mirrorReason !== 'offscreen_node' || attempt >= 3) throw error; assertNotCancelled(signal); await new Promise(done => setTimeout(done, 150)); } } };
-    if (action.kind === 'leave') return { input: { kind: 'leave' }, guard: async () => { assertEpoch(); assertNotCancelled(signal); } };
+    if (action.kind === 'leave') {
+      return {
+        input: { kind: 'leave' },
+        guard: async () => { assertEpoch(); assertNotCancelled(signal); stream.lastPointer = null; },
+      };
+    }
+    const rehoverAt = async pt => {
+      if (!pt || pt.document_id !== tab.document_id || typeof world.connection?.send !== 'function') return false;
+      const { width, height } = this.host.pageSize(tab.tab_id);
+      if (!(pt.x >= 0 && pt.y >= 0 && pt.x < width && pt.y < height)) return false;
+      // Row 2564: Blink deduplicates Input.dispatchMouseEvent(mouseMoved) at identical viewport coordinates;
+      // a 1-CSS-px step and return forces :hover / pointerover / mouseenter / mouseleave to re-evaluate.
+      const nx = pt.x + 1 < width ? pt.x + 1 : pt.x > 0 ? pt.x - 1 : pt.x;
+      const ny = nx === pt.x && pt.y + 1 < height ? pt.y + 1 : nx === pt.x && pt.y > 0 ? pt.y - 1 : pt.y;
+      const sendMove = (x, y) => world.connection.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none', buttons: 0, pointerType: 'mouse' }, world.sessionId);
+      const steps = nx !== pt.x || ny !== pt.y ? [sendMove(nx, ny), sendMove(pt.x, pt.y)] : [sendMove(pt.x, pt.y)];
+      try {
+        await Promise.all(steps);
+        return true;
+      } catch {
+        return false;
+      }
+    };
     // B3: a hover move aims like a click but never scrolls the page (or a frame) to its node and has no hit fence. A node off
     // the kernel's viewport, a frame no longer mirrored, or a node changed since the viewer's view drops the move: it has no
     // outcome to report. A node inside a mirrored cross-origin frame is placed through the frame chain, as a click is.
@@ -3020,7 +3046,21 @@ export class Mirror2 {
       const { width, height } = this.host.pageSize(tab.tab_id);
       if (!(at.x >= 0 && at.y >= 0 && at.x < width && at.y < height)) return skip;
       const visible = !entry && at.visible === true;
-      return { input: { kind: 'move', x: Math.floor(at.x), y: Math.floor(at.y) }, fenced: true, ...(visible ? { visible: true } : {}), resumeFocus: false, guard: async () => { assertEpoch(); assertNotCancelled(signal); } };
+      const pt = { x: Math.floor(at.x), y: Math.floor(at.y) };
+      const prev = stream.lastPointer;
+      const currentEpoch = stream.hoverScrollEpoch ?? 0;
+      const needsNudge = Boolean(prev && prev.document_id === tab.document_id && prev.x === pt.x && prev.y === pt.y && prev.scrollEpoch !== currentEpoch);
+      return {
+        input: { kind: 'move', ...pt, ...(needsNudge ? { nudge: true } : {}) },
+        fenced: true,
+        ...(visible ? { visible: true } : {}),
+        resumeFocus: false,
+        guard: async () => {
+          assertEpoch();
+          assertNotCancelled(signal);
+          stream.lastPointer = { document_id: tab.document_id, x: pt.x, y: pt.y, scrollEpoch: stream.hoverScrollEpoch ?? 0 };
+        },
+      };
     }
     if (action.kind === 'click' || action.kind === 'scroll') {
       const entry = frameOf(action.node_id);
@@ -3119,14 +3159,23 @@ export class Mirror2 {
         const wakeTiles = () => { if (stream.hasOpaque && stream.world) void this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {}); };
         if (entry) {
           stream.movedAt = Date.now(); this.regions?.endDirectLeases?.(stream, action.node_id ?? null);
+          const prevChildPos = stream.ownScrolls.get(action.node_id);
           // A viewer-owned child iframe scroll echoes back as a child scroll op: remember it so it is suppressed.
           const framed = await inFrame(entry, `${m}.scrollTo(${JSON.stringify({ node_id: localId(action.node_id), x: action.x, y: action.y })})`);
-          stream.ownScrolls.set(action.node_id, JSON.stringify(Array.isArray(framed) ? framed : framed?.pos));
+          const childPosKey = JSON.stringify(Array.isArray(framed) ? framed : framed?.pos);
+          stream.ownScrolls.set(action.node_id, childPosKey);
+          if (prevChildPos !== childPosKey) {
+            const epoch = (stream.hoverScrollEpoch ?? 0) + 1;
+            stream.hoverScrollEpoch = epoch;
+            const pt = stream.lastPointer;
+            if (await rehoverAt(pt) && stream.lastPointer === pt) pt.scrollEpoch = epoch;
+          }
           wakeTiles();
           return;
         }
         // An element the rebuilt copy has not reached yet has no regions in it.
         const watch = action.node_id && !shownId ? [] : this.regions?.prepareScroll?.(stream, shownId) ?? [];
+        const prevPosKey = stream.ownScrolls.get(action.node_id ?? null) ?? (!action.node_id ? stream.pageScroll : undefined);
         const payload = { node_id: action.node_id ?? null, x: action.x, y: action.y, ...(earlier ? { copy: earlier.copy } : {}), ...(watch.length ? { watch } : {}) };
         stream.scrollToInFlight = (stream.scrollToInFlight ?? 0) + 1;
         let out;
@@ -3150,6 +3199,12 @@ export class Mirror2 {
           if (recent.size > 16) recent.delete(recent.keys().next().value);
         }
         if (watch.length) this.regions?.reconcileScroll?.(stream, Array.isArray(out?.regions) ? out.regions : [], movedAt, shownId);
+        if (prevPosKey !== posKey) {
+          const epoch = (stream.hoverScrollEpoch ?? 0) + 1;
+          stream.hoverScrollEpoch = epoch;
+          const pt = stream.lastPointer;
+          if (await rehoverAt(pt) && stream.lastPointer === pt) pt.scrollEpoch = epoch;
+        }
         wakeTiles();
       } };
     }
