@@ -101,12 +101,60 @@ impl CallerTurn {
         })
     }
 
+    /// Discards the in-progress turn without releasing it (used when a short mid-sentence
+    /// backchannel like "Mm." or "Yes." lets the agent continue its paused sentence).
+    pub fn clear(&mut self) {
+        self.stopped_at = None;
+        self.parts = 0;
+        self.written = 0;
+        self.lines.clear();
+    }
+
     /// What the caller said in a turn that is not over, for a call that ends in the middle of it.
     pub fn take_text(&mut self) -> Option<String> {
         (self.parts, self.written) = (0, 0);
         let lines = std::mem::take(&mut self.lines);
         (!lines.is_empty()).then(|| lines.join(" "))
     }
+}
+
+/// Short mid-sentence listener acknowledgements (backchannels) in English and Spanish that mean
+/// "I am listening, go on" rather than "stop talking".
+#[rustfmt::skip]
+const SHORT_BACKCHANNELS: &[&str] = &[
+    // English & universal vocal acknowledgements
+    "mm", "mmm", "mmmm", "mhm", "mmhm", "mmhmm", "hm", "hmm", "hmmm",
+    "uhhuh", "uh huh", "aha", "uh", "um",
+    "yes", "yeah", "yep", "yup", "right", "sure", "ok", "okay", "gotcha",
+    // Spanish
+    "sí", "si", "aja", "ajá", "vale", "claro", "okey", "ya",
+];
+
+/// Returns `true` when `text` is solely a brief 1-to-2 word backchannel acknowledgement
+/// (for example `"Mm."`, `"Mhm"`, `"Yes."`, `"Yeah, okay."`, `"Sí."`).
+pub fn is_short_backchannel(text: &str) -> bool {
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|raw| {
+            raw.chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() || words.len() > 2 {
+        return false;
+    }
+    if words.len() == 2 {
+        let joined = format!("{} {}", words[0], words[1]);
+        if SHORT_BACKCHANNELS.contains(&joined.as_str()) {
+            return true;
+        }
+    }
+    words
+        .iter()
+        .all(|word| SHORT_BACKCHANNELS.contains(&word.as_str()))
 }
 
 /// Words that lead on to more, in English and Spanish. A word that often ends a sentence is left out ("it", "so",
@@ -309,6 +357,46 @@ mod tests {
         assert!(early_replies_enabled(Some("on")));
         for off in ["off", " 0 ", "false", "no"] {
             assert!(!early_replies_enabled(Some(off)), "{off}");
+        }
+    }
+
+    #[test]
+    fn short_backchannels_are_recognized_without_swallowing_real_interruptions() {
+        for bc in [
+            "Mm.",
+            "Mmm",
+            "Mhm.",
+            "Uh-huh.",
+            "Uh huh",
+            "Yes.",
+            "Yeah!",
+            "Okay.",
+            "OK",
+            "Right.",
+            "Sure.",
+            "Sí.",
+            "Vale.",
+            "Claro.",
+            "Yeah, okay.",
+        ] {
+            assert!(is_short_backchannel(bc), "expected backchannel: {bc}");
+        }
+        for real in [
+            "",
+            "No.",
+            "Wait.",
+            "Stop.",
+            "Hold on.",
+            "Yes, wait.",
+            "Actually tomorrow at five.",
+            "Sí, pero mejor mañana.",
+            "Excuse me.",
+            "Yes yes yes.",
+        ] {
+            assert!(
+                !is_short_backchannel(real),
+                "must not treat real interruption as backchannel: {real}"
+            );
         }
     }
 }

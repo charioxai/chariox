@@ -242,6 +242,9 @@ impl fmt::Debug for StartDuplexSessionRequest {
 pub struct StartedDuplexSession {
     pub summary: DuplexSessionSummary,
     pub actions: broadcast::Receiver<DuplexAction>,
+    /// True only when this started session actually runs with [`TurnEnd::Early`] (for example
+    /// OpenAI Realtime with early replies enabled; Gemini Live always forces [`TurnEnd::Certain`]).
+    pub early_replies: bool,
 }
 
 enum SessionCommand {
@@ -253,6 +256,7 @@ enum SessionCommand {
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
     ReleaseReply,
+    DiscardEarlyReply,
     Stop {
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
@@ -574,6 +578,7 @@ impl DuplexSessionManager {
         Ok(StartedDuplexSession {
             summary,
             actions: actions_rx,
+            early_replies: turn_end == TurnEnd::Early,
         })
     }
 
@@ -692,6 +697,19 @@ impl DuplexSessionManager {
     pub async fn release_reply(&self, owner_id: &str, session_id: &str) -> Result<(), DaemonError> {
         self.owner_command_tx(owner_id, session_id)?
             .send(SessionCommand::ReleaseReply)
+            .await
+            .map_err(|_| session_unknown())
+    }
+
+    /// Discards a held early reply without playing it (for example when a short mid-sentence
+    /// backchannel like "Mm." or "Yes." is not a real interruption).
+    pub async fn discard_early_reply(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.owner_command_tx(owner_id, session_id)?
+            .send(SessionCommand::DiscardEarlyReply)
             .await
             .map_err(|_| session_unknown())
     }
@@ -1010,6 +1028,9 @@ async fn run_duplex_session(
                     Some(SessionCommand::SendGuidance { guidance, reply }) => {
                         let result = uplink.send_guidance(&guidance).await;
                         if result.is_ok() {
+                            if guidance.speak_now {
+                                held.open_for_guidance();
+                            }
                             send(DuplexAction::GuidanceApplied {
                                 text: guidance.text,
                             });
@@ -1026,6 +1047,28 @@ async fn run_duplex_session(
                         let _ = reply.send(result);
                     }
                     Some(SessionCommand::ReleaseReply) => released.extend(held.release()),
+                    Some(SessionCommand::DiscardEarlyReply) => {
+                        if let Some(dropped) = held.discard() {
+                            dropped
+                                .over
+                                .into_iter()
+                                .map(DuplexAction::ReplyDropped)
+                                .for_each(send);
+                            if uplink
+                                .drop_reply(dropped.running, &dropped.items)
+                                .await
+                                .is_err()
+                            {
+                                tool_tasks.abort_all();
+                                let _ = uplink.close().await;
+                                lines.flush_all().into_iter().for_each(send);
+                                send(DuplexAction::Closed {
+                                    reason: Some("Could not interrupt live voice.".to_owned()),
+                                });
+                                break;
+                            }
+                        }
+                    }
                     Some(SessionCommand::Stop { reply }) => {
                         tool_tasks.abort_all();
                         let result = uplink.close().await;

@@ -7,6 +7,7 @@ pub mod agent_call;
 pub mod agent_loop;
 pub mod alsa_bridge;
 pub mod answering;
+mod barge_in;
 mod book;
 pub mod bridge;
 pub mod callaudiod;

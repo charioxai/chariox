@@ -23,11 +23,17 @@ use crate::voice_capabilities::{
 use super::agent_call::{AgentConversation, LIVE_VOICE_CALL_RULES};
 use super::agent_loop::CallAudioSink;
 use super::alsa_bridge::CallAudioCapture;
+use super::barge_in::{
+    can_guard_mid_sentence_backchannel, BackchannelDecision, CallRttTracker, LocalBargeIn,
+    LocalPause, LocalSpeechBurst, PendingBackchannel, RECENT_SPEECH_LINK_WINDOW,
+};
 use super::bridge::DEFAULT_CALL_SAMPLE_RATE_HZ;
 use super::context::CallContext;
 use super::playback_pacer::{call_audio_verbose_enabled, PlaybackPacer};
 use super::resampler::{Pcm16Resampler, TelephonyHighPass};
-use super::turn_end::{early_replies_enabled, CallerTurn, ENV_CALL_EARLY_REPLIES};
+use super::turn_end::{
+    early_replies_enabled, is_short_backchannel, CallerTurn, ENV_CALL_EARLY_REPLIES,
+};
 
 const CAPTURE_CHANNEL_CAPACITY: usize = 128;
 const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
@@ -360,7 +366,7 @@ impl LiveVoiceKit {
             input_rate_hz: started.summary.input_sample_rate_hz,
             provider_id: provider_id.to_owned(),
             stand_in: started.summary.endpoint_overridden,
-            early_replies: self.early_replies,
+            early_replies: started.early_replies,
             actions: started.actions,
         })
     }
@@ -705,6 +711,7 @@ pub async fn run_live_voice(
                             &mut spoke,
                             &mut reply,
                             &mut reply_playing,
+                            None,
                             audio_verbose,
                             &mut verbose_tick_counter,
                             last_downlink_in_hz,
@@ -792,6 +799,11 @@ pub async fn run_live_voice(
     let mut dropped_replies = 0u32;
     let mut dropped_usage = ReplyUsage::default();
     let mut line_quiet_since = Instant::now();
+    let mut rtt_tracker = CallRttTracker::default();
+    let mut local_barge_in = LocalBargeIn::default();
+    let mut local_pause: Option<LocalPause> = None;
+    let mut pending_backchannel: Option<PendingBackchannel> = None;
+    let mut recent_caller_speech: Option<LocalSpeechBurst> = None;
     let failure: Option<DaemonError> = 'voice: loop {
         if conversation.cancelled() {
             break None;
@@ -809,11 +821,40 @@ pub async fn run_live_voice(
             frame = frame_rx.recv() => {
                 // The call's audio ended or broke: the call service ends the call.
                 let Some(frame) = frame else { break None };
-                let voiced = pcm16_rms_dbfs(&frame) > DEFAULT_SPEECH_THRESHOLD_DBFS;
-                conversation.time(|timer| timer.caller_frame(voiced, Instant::now()));
+                let frame_dbfs = pcm16_rms_dbfs(&frame);
+                let voiced = frame_dbfs > DEFAULT_SPEECH_THRESHOLD_DBFS;
+                let frame_now = Instant::now();
+                conversation.time(|timer| timer.caller_frame(voiced, frame_now));
                 // Not every service says that the caller speaks again after a finished reply.
                 caller_voice.feed_pcm(&frame);
+                if caller_voice.voiced_frame() {
+                    recent_caller_speech = Some(LocalSpeechBurst::note_voiced(
+                        recent_caller_speech,
+                        frame_now,
+                    ));
+                }
                 only_first_words &= !voiced;
+                if let Some(pb) = pending_backchannel.as_mut() {
+                    if pb.is_foreground_voiced(caller_voice.voiced_frame(), frame_dbfs) {
+                        pb.note_voiced(frame_now);
+                    }
+                    local_barge_in.advance_outbound_only();
+                } else if maybe_pause_playback_locally(
+                    &frame,
+                    frame_dbfs,
+                    caller_voice.voiced_frame(),
+                    caller_turn_open,
+                    reply_playing,
+                    &mut local_pause,
+                    &mut local_barge_in,
+                    &conversation,
+                    &reply,
+                    &mut pacer,
+                    &sink,
+                    &mut warm_task,
+                ) {
+                    reply_playing = false;
+                }
                 reply.caller_frame(
                     caller_voice.voiced_frame(),
                     caller_turn_open && (voiced || caller_voice.voiced_frame()),
@@ -856,24 +897,61 @@ pub async fn run_live_voice(
                         None => text,
                     });
                 }
-                if let Some(turn) = caller_turn.finished(caller_voiced_at, Instant::now()) {
-                    let now = Instant::now();
-                    crate::logging::info_with_fields(
-                        "calls.voice.turn",
-                        "the caller has finished",
-                        serde_json::json!({
-                            "call_id": conversation.call_id,
-                            "silent_ms": caller_voiced_at.map(|at| millis(now.saturating_duration_since(at))),
-                            "service_ended_ms_ago": millis(turn.since_service),
-                            "words_known": turn.text.is_some(),
-                        }),
-                    );
-                    conversation.time(|timer| timer.endpoint(now));
-                    if let Some(text) = turn.text {
-                        conversation.caller_said_live(text);
+                if let Some(decision) = pending_backchannel
+                    .as_ref()
+                    .map(|pb| pb.decide(Instant::now(), caller_turn_open))
+                {
+                    match decision {
+                        BackchannelDecision::Hold => {}
+                        BackchannelDecision::Resume => {
+                            pending_backchannel = None;
+                            caller_turn.clear();
+                            let _ = live
+                                .sessions
+                                .discard_early_reply(&live.owner_id, &live.session_id)
+                                .await;
+                            pacer.reset_burst();
+                            local_barge_in.reset_outbound();
+                        }
+                        BackchannelDecision::ConfirmInterrupt => {
+                            let held_text = pending_backchannel
+                                .take()
+                                .and_then(|pb| pb.held_transcript);
+                            confirm_pending_backchannel_interrupt(
+                                &conversation,
+                                &mut reply,
+                                &mut outbound,
+                                &mut pacer,
+                                &mut downlink_resampler,
+                                &mut outbound_hpf,
+                                &mut response_active,
+                                &mut reply_playing,
+                                &mut caller_turn,
+                                held_text,
+                            );
+                        }
                     }
-                    // A session that is gone says so itself, with its reason.
-                    let _ = live.sessions.release_reply(&live.owner_id, &live.session_id).await;
+                }
+                if pending_backchannel.is_none() {
+                    if let Some(turn) = caller_turn.finished(caller_voiced_at, Instant::now()) {
+                        let now = Instant::now();
+                        crate::logging::info_with_fields(
+                            "calls.voice.turn",
+                            "the caller has finished",
+                            serde_json::json!({
+                                "call_id": conversation.call_id,
+                                "silent_ms": caller_voiced_at.map(|at| millis(now.saturating_duration_since(at))),
+                                "service_ended_ms_ago": millis(turn.since_service),
+                                "words_known": turn.text.is_some(),
+                            }),
+                        );
+                        conversation.time(|timer| timer.endpoint(now));
+                        if let Some(text) = turn.text {
+                            conversation.caller_said_live(text);
+                        }
+                        // A session that is gone says so itself, with its reason.
+                        let _ = live.sessions.release_reply(&live.owner_id, &live.session_id).await;
+                    }
                 }
                 let caller_speaking = caller_turn_open
                     || caller_turn.waiting()
@@ -893,7 +971,16 @@ pub async fn run_live_voice(
                         response_active = true;
                     }
                 }
-                if !outbound.is_empty() {
+                if local_pause.is_some_and(|pause| {
+                    pause.should_resume(Instant::now(), rtt_tracker.current())
+                }) {
+                    local_pause = None;
+                    pacer.reset_burst();
+                    local_barge_in.reset_outbound();
+                }
+                if local_pause.is_some() || pending_backchannel.is_some() {
+                    pacer.note_tick(Instant::now());
+                } else if !outbound.is_empty() {
                     if !write_due_playback(
                         &mut outbound,
                         &mut pacer,
@@ -902,6 +989,7 @@ pub async fn run_live_voice(
                         &mut spoke,
                         &mut reply,
                         &mut reply_playing,
+                        Some(&mut local_barge_in),
                         audio_verbose,
                         &mut verbose_tick_counter,
                         last_downlink_in_hz,
@@ -916,6 +1004,7 @@ pub async fn run_live_voice(
                 let waits = reply.waits(conversation.is_muted());
                 if reply_playing && (waits || (outbound.is_empty() && !response_active)) {
                     reply_playing = false;
+                    local_barge_in.reset();
                     let _ = sink.finish_turn_playback();
                     conversation.time(|timer| timer.reply_finished());
                 }
@@ -924,6 +1013,20 @@ pub async fn run_live_voice(
             }
             action = live.actions.recv() => match action {
                 Ok(DuplexAction::PlayAudio { pcm, sample_rate_hz }) => {
+                    if let Some(pb) = pending_backchannel.take() {
+                        confirm_pending_backchannel_interrupt(
+                            &conversation,
+                            &mut reply,
+                            &mut outbound,
+                            &mut pacer,
+                            &mut downlink_resampler,
+                            &mut outbound_hpf,
+                            &mut response_active,
+                            &mut reply_playing,
+                            &mut caller_turn,
+                            pb.held_transcript,
+                        );
+                    }
                     only_first_words = false;
                     if reply.replaced_by_the_new_one() {
                         outbound.truncate(reply.earlier);
@@ -961,7 +1064,9 @@ pub async fn run_live_voice(
                     }
                     // Flush the first due frames immediately on burst start rather than waiting up
                     // to 20 ms for the next pacer tick (row 1334).
-                    if !reply.begun
+                    if local_pause.is_none()
+                        && pending_backchannel.is_none()
+                        && !reply.begun
                         && outbound.len() >= VAD_FRAME_BYTES
                         && !write_due_playback(
                             &mut outbound,
@@ -971,6 +1076,7 @@ pub async fn run_live_voice(
                             &mut spoke,
                             &mut reply,
                             &mut reply_playing,
+                            Some(&mut local_barge_in),
                             audio_verbose,
                             &mut verbose_tick_counter,
                             last_downlink_in_hz,
@@ -981,47 +1087,153 @@ pub async fn run_live_voice(
                 Ok(DuplexAction::StopPlayback) => {
                     // The service stops its reply whenever the caller starts; it is an interruption only when the
                     // caller talked over a reply that was still playing, not over one that waits for the unmute.
+                    let now = Instant::now();
+                    let prior_local_pause = local_pause.take();
+                    let was_paused_locally = prior_local_pause.is_some();
+                    if let Some(lp) = prior_local_pause {
+                        rtt_tracker.observe_stop_playback(now, lp.started);
+                    }
+                    let ambient_floor_now = local_barge_in.caller_noise_floor_dbfs();
+                    local_barge_in.reset();
                     let muted = conversation.is_muted();
                     let waiting = reply.waits_finished(outbound.len(), response_active, muted);
-                    let was_playing = reply_playing
-                        || if waiting {
-                            reply.earlier > 0
+                    let can_guard_backchannel = can_guard_mid_sentence_backchannel(
+                        live.early_replies,
+                        waiting,
+                        reply.waits(muted),
+                        pending_backchannel.is_some(),
+                        outbound.len(),
+                    );
+                    if can_guard_backchannel {
+                        let (started, first_voiced, last_voiced, voiced_frames, ambient_floor_dbfs) =
+                            match prior_local_pause {
+                                Some(lp) => {
+                                    let linked_start = recent_caller_speech
+                                        .filter(|b| {
+                                            b.first_voiced <= lp.started
+                                                && lp
+                                                    .started
+                                                    .saturating_duration_since(b.first_voiced)
+                                                    <= std::time::Duration::from_millis(200)
+                                        })
+                                        .map_or(lp.started, |b| b.first_voiced);
+                                    (
+                                        linked_start,
+                                        Some(linked_start),
+                                        Some(lp.last_voiced),
+                                        lp.voiced_frames,
+                                        lp.ambient_floor_dbfs,
+                                    )
+                                }
+                                None => match recent_caller_speech.filter(|b| {
+                                    now.saturating_duration_since(b.last_voiced)
+                                        <= RECENT_SPEECH_LINK_WINDOW
+                                }) {
+                                    Some(b) => (
+                                        b.first_voiced,
+                                        Some(b.first_voiced),
+                                        Some(b.last_voiced),
+                                        b.voiced_frames,
+                                        ambient_floor_now,
+                                    ),
+                                    None => (now, None, None, 0, ambient_floor_now),
+                                },
+                            };
+                        pacer.reset_burst();
+                        if !was_paused_locally {
+                            let _ = sink.stop_playback();
+                        }
+                        schedule_warm_sink(&mut warm_task, &sink);
+                        response_active = false;
+                        reply_playing = false;
+                        pending_backchannel = Some(PendingBackchannel::start(
+                            started,
+                            first_voiced,
+                            last_voiced,
+                            voiced_frames,
+                            ambient_floor_dbfs,
+                            rtt_tracker.current(),
+                        ));
+                    } else {
+                        if let Some(pb) = pending_backchannel.take() {
+                            if let Some(held_text) = pb.held_transcript {
+                                if let Some(text) = caller_turn.caller_said(held_text) {
+                                    conversation.caller_said_live(text);
+                                }
+                            }
+                        }
+                        let was_playing = reply_playing
+                            || if waiting {
+                                reply.earlier > 0
+                            } else {
+                                response_active || !outbound.is_empty()
+                            };
+                        if !reply.waits(muted) && (response_active || !outbound.is_empty()) {
+                            conversation.barged_in();
+                        }
+                        if waiting {
+                            // A noise can have made the service think so: the answer is in doubt, not gone.
+                            outbound.drain(..reply.earlier);
+                            reply.doubted(muted);
                         } else {
-                            response_active || !outbound.is_empty()
-                        };
-                    if !reply.waits(muted) && (response_active || !outbound.is_empty()) {
-                        conversation.barged_in();
+                            reply.interrupted(muted);
+                            outbound.clear();
+                        }
+                        pacer.reset_burst();
+                        if let Some(resampler) = downlink_resampler.as_mut() {
+                            resampler.reset();
+                        }
+                        outbound_hpf.reset();
+                        if !was_paused_locally {
+                            if was_playing {
+                                let _ = sink.stop_playback();
+                            } else {
+                                let _ = sink.reset_finished_playback();
+                            }
+                        }
+                        schedule_warm_sink(&mut warm_task, &sink);
+                        response_active = false;
+                        reply_playing = false;
                     }
-                    if waiting {
-                        // A noise can have made the service think so: the answer is in doubt, not gone.
-                        outbound.drain(..reply.earlier);
-                        reply.doubted(muted);
-                    } else {
-                        reply.interrupted(muted);
-                        outbound.clear();
-                    }
-                    pacer.reset_burst();
-                    if let Some(resampler) = downlink_resampler.as_mut() {
-                        resampler.reset();
-                    }
-                    outbound_hpf.reset();
-                    if was_playing {
-                        let _ = sink.stop_playback();
-                    } else {
-                        let _ = sink.reset_finished_playback();
-                    }
-                    schedule_warm_sink(&mut warm_task, &sink);
-                    response_active = false;
-                    reply_playing = false;
                 }
                 Ok(DuplexAction::Transcript { role, text }) => {
                     if role.eq_ignore_ascii_case("user") {
-                        if let Some(text) = caller_turn.caller_said(text) {
-                            conversation.caller_said_live(text);
-                        }
-                        only_first_words = false;
-                        if reply.outdated_by_words(response_active) {
-                            outbound.truncate(reply.earlier);
+                        if let Some(pb) = pending_backchannel.as_mut() {
+                            if is_short_backchannel(&text) && pb.speech_within_backchannel_limit() {
+                                pb.confirmed_backchannel = true;
+                                pb.held_transcript = Some(text);
+                            } else {
+                                let held_text = pending_backchannel
+                                    .take()
+                                    .and_then(|p| p.held_transcript);
+                                confirm_pending_backchannel_interrupt(
+                                    &conversation,
+                                    &mut reply,
+                                    &mut outbound,
+                                    &mut pacer,
+                                    &mut downlink_resampler,
+                                    &mut outbound_hpf,
+                                    &mut response_active,
+                                    &mut reply_playing,
+                                    &mut caller_turn,
+                                    held_text,
+                                );
+                                if let Some(text) = caller_turn.caller_said(text) {
+                                    conversation.caller_said_live(text);
+                                }
+                                only_first_words = false;
+                                if reply.outdated_by_words(response_active) {
+                                    outbound.truncate(reply.earlier);
+                                }
+                            }
+                        } else {
+                            if let Some(text) = caller_turn.caller_said(text) {
+                                conversation.caller_said_live(text);
+                            }
+                            only_first_words = false;
+                            if reply.outdated_by_words(response_active) {
+                                outbound.truncate(reply.earlier);
+                            }
                         }
                     } else {
                         reply.said(text, &conversation);
@@ -1032,13 +1244,66 @@ pub async fn run_live_voice(
                     let talks = !reply.waits(conversation.is_muted()) && (response_active || !outbound.is_empty());
                     match mark {
                         DuplexMark::CallerSpeechStarted => {
+                            if let Some(pb) = pending_backchannel.take() {
+                                confirm_pending_backchannel_interrupt(
+                                    &conversation,
+                                    &mut reply,
+                                    &mut outbound,
+                                    &mut pacer,
+                                    &mut downlink_resampler,
+                                    &mut outbound_hpf,
+                                    &mut response_active,
+                                    &mut reply_playing,
+                                    &mut caller_turn,
+                                    pb.held_transcript,
+                                );
+                            }
                             caller_turn_open = true;
+                            local_barge_in.on_caller_speech_started();
                             caller_turn.caller_started();
-                            conversation.time(|timer| timer.caller_started());
+                            let muted = conversation.is_muted();
+                            let waiting =
+                                reply.waits_finished(outbound.len(), response_active, muted);
+                            if !can_guard_mid_sentence_backchannel(
+                                live.early_replies,
+                                waiting,
+                                reply.waits(muted),
+                                pending_backchannel.is_some(),
+                                outbound.len(),
+                            ) {
+                                conversation.time(|timer| timer.caller_started());
+                            }
                             conversation.set_speaking(talks || held.is_some(), Some(true));
                         }
                         DuplexMark::CallerSpeechStopped => {
                             caller_turn_open = false;
+                            let last_voice_end = pending_backchannel
+                                .as_ref()
+                                .and_then(|pb| pb.last_voiced)
+                                .or_else(|| recent_caller_speech.map(|b| b.last_voiced));
+                            rtt_tracker.observe_speech_stopped(now, last_voice_end);
+                            recent_caller_speech = None;
+                            if let Some(pb) = pending_backchannel.as_mut() {
+                                pb.speech_stopped = Some(now);
+                                pb.measured_rtt = rtt_tracker.current();
+                                if !pb.speech_within_backchannel_limit() {
+                                    let held_text = pending_backchannel
+                                        .take()
+                                        .and_then(|p| p.held_transcript);
+                                    confirm_pending_backchannel_interrupt(
+                                        &conversation,
+                                        &mut reply,
+                                        &mut outbound,
+                                        &mut pacer,
+                                        &mut downlink_resampler,
+                                        &mut outbound_hpf,
+                                        &mut response_active,
+                                        &mut reply_playing,
+                                        &mut caller_turn,
+                                        held_text,
+                                    );
+                                }
+                            }
                             if live.early_replies {
                                 caller_turn.service_stopped(now);
                             } else {
@@ -1053,11 +1318,35 @@ pub async fn run_live_voice(
                                 outbound.truncate(reply.earlier);
                             }
                         }
-                        DuplexMark::CallerWordless => caller_turn.wordless(),
+                        DuplexMark::CallerWordless => {
+                            if let Some(pb) = pending_backchannel.as_mut() {
+                                if pb.speech_within_backchannel_limit() {
+                                    pb.confirmed_backchannel = true;
+                                }
+                            }
+                            caller_turn.wordless();
+                        }
                         DuplexMark::ResponseStarted => {
+                            if let Some(pb) = pending_backchannel.take() {
+                                confirm_pending_backchannel_interrupt(
+                                    &conversation,
+                                    &mut reply,
+                                    &mut outbound,
+                                    &mut pacer,
+                                    &mut downlink_resampler,
+                                    &mut outbound_hpf,
+                                    &mut response_active,
+                                    &mut reply_playing,
+                                    &mut caller_turn,
+                                    pb.held_transcript,
+                                );
+                            }
                             // An answer means the caller's turn is over, also for a service that never marks its end.
                             caller_turn_open = false;
+                            recent_caller_speech = None;
                             response_active = true;
+                            local_pause = None;
+                            local_barge_in.reset();
                             reply.started(outbound.len());
                             if outbound.is_empty() {
                                 pacer.reset_burst();
@@ -1073,6 +1362,10 @@ pub async fn run_live_voice(
                                 resampler.reset();
                             }
                             outbound_hpf.reset();
+                            if outbound.is_empty() {
+                                local_pause = None;
+                                local_barge_in.reset();
+                            }
                         }
                     }
                 }
@@ -1361,6 +1654,7 @@ fn write_due_playback(
     spoke: &mut bool,
     reply: &mut ReplyProgress,
     reply_playing: &mut bool,
+    mut local_barge_in: Option<&mut LocalBargeIn>,
     audio_verbose: bool,
     verbose_tick_counter: &mut u64,
     downlink_in_hz: u32,
@@ -1387,6 +1681,9 @@ fn write_due_playback(
         conversation.set_speaking(true, None);
         if sink.write_16khz_pcm(&frame).is_err() {
             return false;
+        }
+        if let Some(gate) = local_barge_in.as_deref_mut() {
+            gate.observe_outbound(&frame);
         }
         pacer.record_frame_written();
         written_this_tick += 1;
@@ -1612,4 +1909,76 @@ fn read_capture(
         }
     }
     capture
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confirm_pending_backchannel_interrupt(
+    conversation: &AgentConversation,
+    reply: &mut ReplyProgress,
+    outbound: &mut VecDeque<u8>,
+    pacer: &mut PlaybackPacer,
+    downlink_resampler: &mut Option<Pcm16Resampler>,
+    outbound_hpf: &mut TelephonyHighPass,
+    response_active: &mut bool,
+    reply_playing: &mut bool,
+    caller_turn: &mut CallerTurn,
+    held_transcript: Option<String>,
+) {
+    let muted = conversation.is_muted();
+    if !reply.waits(muted) && (*response_active || !outbound.is_empty()) {
+        conversation.barged_in();
+    }
+    conversation.time(|timer| timer.caller_started());
+    reply.interrupted(muted);
+    outbound.clear();
+    pacer.reset_burst();
+    if let Some(resampler) = downlink_resampler.as_mut() {
+        resampler.reset();
+    }
+    outbound_hpf.reset();
+    *response_active = false;
+    *reply_playing = false;
+    if let Some(held_text) = held_transcript {
+        if let Some(text) = caller_turn.caller_said(held_text) {
+            conversation.caller_said_live(text);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_pause_playback_locally(
+    frame: &[u8],
+    frame_dbfs: f32,
+    vad_voiced: bool,
+    caller_turn_open: bool,
+    reply_playing: bool,
+    local_pause: &mut Option<LocalPause>,
+    local_barge_in: &mut LocalBargeIn,
+    conversation: &AgentConversation,
+    reply: &ReplyProgress,
+    pacer: &mut PlaybackPacer,
+    sink: &Arc<dyn CallAudioSink>,
+    warm_task: &mut Option<tokio::task::JoinHandle<()>>,
+) -> bool {
+    if let Some(pause) = local_pause.as_mut() {
+        if pause.is_foreground_voiced(vad_voiced, frame_dbfs) {
+            pause.note_voiced(Instant::now());
+        }
+        local_barge_in.advance_outbound_only();
+        return false;
+    }
+    if !reply_playing || reply.waits(conversation.is_muted()) {
+        local_barge_in.observe_caller_idle(frame, vad_voiced, caller_turn_open);
+        return false;
+    }
+    let ambient_floor_before = local_barge_in.caller_noise_floor_dbfs();
+    if !local_barge_in.observe_caller(frame, vad_voiced) {
+        return false;
+    }
+    let _ = sink.stop_playback();
+    pacer.reset_burst();
+    *local_pause = Some(LocalPause::start(Instant::now(), ambient_floor_before));
+    local_barge_in.reset_outbound();
+    schedule_warm_sink(warm_task, sink);
+    true
 }
