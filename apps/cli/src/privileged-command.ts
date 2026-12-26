@@ -1,5 +1,5 @@
 import { CommandFailure, parseArguments, usageOf } from "./agent-command-table.js"
-import { reportFailure } from "./kernels-command.js"
+import { envDaemonSocket, reportFailure } from "./kernels-command.js"
 import { LocalIpcClient } from "@chariox/kernel-client/ipc"
 import { defaultKernelEndpoint } from "./cli-options.js"
 import { kernelUnixClient } from "./kernel-unix-client.js"
@@ -46,7 +46,8 @@ export async function runPrivilegedCommand(argv: readonly string[]): Promise<boo
     const { request, options } = parsePrivilegedRun(argv.slice(2))
     // The run may take 240 seconds plus the kernel's sudo grace. Never
     // replay it automatically after an uncertain result: it has side effects.
-    const client = options.socket ? kernelUnixClient(options.socket) : new LocalIpcClient(defaultKernelEndpoint(), {
+    const socket = options.socket ?? envDaemonSocket()
+    const client = socket ? kernelUnixClient(socket) : new LocalIpcClient(defaultKernelEndpoint(), {
       controlRequestRetryDeadlineMs: 0, controlResponseStallMs: 300000,
     })
     try {

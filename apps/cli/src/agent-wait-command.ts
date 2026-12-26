@@ -1,9 +1,7 @@
 import type { SendRequest } from "./kernel-files.js"
 import { CommandFailure, parseArguments, usageOf, wantsHelp } from "./agent-command-table.js"
 import { resolveAgentTarget } from "./agent-deadline-command.js"
-import { reportFailure, withKernel } from "./kernels-command.js"
-import { defaultKernelEndpoint } from "./cli-options.js"
-import { LocalIpcClient } from "./ipc.js"
+import { reportFailure, withAgentKernel } from "./kernels-command.js"
 
 interface WaitEventRecord {
   readonly id: string
@@ -72,9 +70,7 @@ export async function runAgentSubAgentsVisibility(reference: string, hidden: boo
 async function runWithEndpoint(flags: Map<string, string | boolean>, fn: (send: SendRequest) => Promise<unknown>): Promise<unknown> {
   const socket = flags.get("--socket") as string | undefined
   const kernel = flags.get("--kernel") as string | undefined
-  if (socket || kernel) return withKernel({ socket, kernel, timeoutSeconds: 30 }, fn)
-  const client = new LocalIpcClient(defaultKernelEndpoint(), { controlRequestRetryDeadlineMs: 0, controlResponseStallMs: 30000 })
-  try { return await fn(body => client.send(body)) } finally { await client.close() }
+  return withAgentKernel({ socket, kernel, timeoutSeconds: 30 }, fn)
 }
 
 export async function runAgentWaitCommand(argv: string[]): Promise<boolean> {
