@@ -646,3 +646,72 @@ test("row 1293: removing an offline kernel before its first link opens invalidat
     }
   }
 })
+
+test("row 2448: room_list_rows_changed arriving during an in-flight snapshot read updates navigator.assistants immediately", async () => {
+  const directory = new FakeDirectory()
+  directory.entries = [entry("k1")]
+  const links = new Map<string, FakeLink[]>()
+  const clock = virtualClock()
+  const navigator = startNavigator({
+    directory,
+    openKernelLink: (id: KernelId) => {
+      const link = new FakeLink(id)
+      links.set(id, [...(links.get(id) ?? []), link])
+      return link
+    },
+    schedule: clock.schedule,
+    now: clock.now,
+    retryDelaysMs: [2_000],
+    jitter: delay => delay,
+  })
+  const idleAssistant = {
+    assistant_id: "asst-1",
+    name: "Assistant",
+    provider: "claude",
+    model: null,
+    account_profile: "default",
+    effort: null,
+    is_default: true,
+    default_since_ms: 1,
+    thread: { session_id: "hidden-room-1", agent_id: "asst-agent-1" },
+    machine_alias: "k1",
+    activity: "idle" as const,
+    created_at_ms: 1,
+  }
+  let releaseSecondRead: ((value: unknown) => void) | null = null
+  try {
+    await settle()
+    const link = links.get("k1")!.at(-1)!
+    let readCount = 0
+    link.answer = request => {
+      if (!("GetRoomListSnapshot" in request)) return {}
+      readCount++
+      if (readCount === 1) return reply({ ...snapshot([]), assistants: [idleAssistant] })
+      return new Promise(resolve => { releaseSecondRead = resolve })
+    }
+    link.setStatus({ state: "ready", protocol: 1040 })
+    await settle()
+    assert.equal(navigator.assistants.get()[kernelId("k1")]?.[0]?.activity, "idle")
+
+    // Start an in-flight inventory read, then push a room_list_rows_changed showing the Assistant working.
+    link.emit({ event: "room_list_changed" } as KernelEventRecord)
+    await clock.advance(inventoryReadGapMs)
+    assert.equal(readCount, 2, "second read must be in flight")
+    link.emit({
+      ...rowsChanged([], "v2"),
+      assistants: [{ ...idleAssistant, activity: "working" }],
+      removed_assistant_ids: [],
+    } as unknown as KernelEventRecord)
+    await settle()
+
+    assert.equal(
+      navigator.assistants.get()[kernelId("k1")]?.[0]?.activity,
+      "working",
+      "provisional row delta during in-flight read must update navigator.assistants immediately",
+    )
+  } finally {
+    if (releaseSecondRead) (releaseSecondRead as (value: unknown) => void)(reply({ ...snapshot([]), assistants: [idleAssistant] }))
+    await settle()
+    await navigator.close()
+  }
+})

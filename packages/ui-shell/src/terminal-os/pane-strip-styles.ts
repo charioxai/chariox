@@ -6,7 +6,7 @@
 // focused, which put Room switches over their budget). Rows without a visible ⋮ trigger (Assistants, pending rows, and collapsed Room
 // sidebars) keep their state visible and their working spinner running.
 // The strip, its panes, their frames in the Room's Overview and the small overview move in one time, over within 200 ms of the press.
-const slideTime = "min(var(--desk-slide-duration), calc(var(--ms) * 140))"
+const slideTime = "min(var(--move-duration, var(--desk-slide-duration)), calc(var(--ms) * 140))"
 export const paneStripStyles = `
 .terminal-os .workspace-surface > .room-strip { width: 100%; height: 100%; }
 .terminal-os .room-strip { position: relative; overflow: hidden; background: var(--desktop); overscroll-behavior: contain; touch-action: pan-y; }

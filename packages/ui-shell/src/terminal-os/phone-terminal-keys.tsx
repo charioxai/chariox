@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { memo, useLayoutEffect, useRef } from "react"
+import { memo, useLayoutEffect, useRef, useSyncExternalStore } from "react"
+import { isPhoneKeyboardDictateActive, subscribePhoneKeyboardDictateActive } from "../kernel-browser/phone-keyboard-sink.js"
 import { Icon } from "./icon.js"
 import { ActionControl } from "./action-control.js"
+import { DictationBanner } from "./dictation-banner.js"
+import { DictationInlineControls } from "./dictation-waveform.js"
+import type { DictationPhase } from "./use-dictation.js"
 
 const keys = [
   { name: "Esc", label: "Esc", sequence: "\x1b" },
@@ -13,7 +17,29 @@ const keys = [
   { name: "Right", icon: "arrow-right", sequence: "\x1b[C" },
 ] as const
 
-export const PhoneTerminalKeys = memo(function PhoneTerminalKeys({ ctrl, toggle, pressKey }: { ctrl: boolean; toggle: () => void; pressKey: (text: string) => void }) {
+export interface PhoneTerminalDictation {
+  readonly phase: DictationPhase
+  readonly levels: readonly number[]
+  readonly problem: string | null
+  readonly canUnmuteMic: boolean
+  readonly unmuting: boolean
+  readonly onToggle: () => void
+  readonly onCancel: () => void
+  readonly onUnmuteAndRetry: () => void
+  readonly onDismissProblem: () => void
+}
+
+export const PhoneTerminalKeys = memo(function PhoneTerminalKeys({
+  ctrl,
+  toggle,
+  pressKey,
+  dictation,
+}: {
+  ctrl: boolean
+  toggle: () => void
+  pressKey: (text: string) => void
+  dictation?: PhoneTerminalDictation | undefined
+}) {
   const keysRow = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     const screen = keysRow.current?.parentElement
@@ -41,8 +67,50 @@ export const PhoneTerminalKeys = memo(function PhoneTerminalKeys({ ctrl, toggle,
       if (lastCovered) screen.style.removeProperty("--terminal-keyboard")
     }
   }, [])
-  return <div ref={keysRow} role="toolbar" aria-label="Terminal keys" className="phone-terminal-keys" onPointerDown={event => event.preventDefault()}>
-    <ActionControl action="room.terminal"><button type="button" data-terminal-key="Ctrl" aria-pressed={ctrl} onClick={toggle}>Ctrl</button></ActionControl>
-    {keys.map(key => <ActionControl key={key.name} action="room.terminal"><button type="button" data-terminal-key={key.name} aria-label={key.name} onClick={() => pressKey(key.sequence)}>{"icon" in key ? <Icon name={key.icon} /> : key.label}</button></ActionControl>)}
+  const dictating = dictation !== undefined && dictation.phase !== "idle"
+  const keyboardOwnsDictate = useSyncExternalStore(
+    subscribePhoneKeyboardDictateActive,
+    isPhoneKeyboardDictateActive,
+    () => false,
+  )
+  const showRowMic = dictation !== undefined && !keyboardOwnsDictate
+  return <div ref={keysRow} role="toolbar" aria-label="Terminal keys" className="phone-terminal-keys" data-terminal-dictating={dictating ? "true" : undefined} onPointerDown={event => event.preventDefault()}>
+    {dictation?.problem ? (
+      <DictationBanner
+        problem={dictation.problem}
+        actionLabel={dictation.canUnmuteMic ? "Unmute" : undefined}
+        actionBusy={dictation.unmuting}
+        onAction={dictation.canUnmuteMic ? dictation.onUnmuteAndRetry : undefined}
+        onDismiss={dictation.onDismissProblem}
+      />
+    ) : null}
+    {dictating ? (
+      <DictationInlineControls
+        phase={dictation.phase as Exclude<DictationPhase, "idle">}
+        levels={dictation.levels}
+        cancelAction="terminal-dictation-cancel"
+        onCancel={dictation.onCancel}
+        stopAction="terminal-dictation-stop"
+        onStop={dictation.onToggle}
+      />
+    ) : <>
+      <ActionControl action="room.terminal"><button type="button" data-terminal-key="Ctrl" aria-pressed={ctrl} onClick={toggle}>Ctrl</button></ActionControl>
+      {keys.map(key => <ActionControl key={key.name} action="room.terminal"><button type="button" data-terminal-key={key.name} aria-label={key.name} onClick={() => pressKey(key.sequence)}>{"icon" in key ? <Icon name={key.icon} /> : key.label}</button></ActionControl>)}
+      {showRowMic ? (
+        <ActionControl action="room.terminal">
+          <button
+            type="button"
+            data-terminal-key="Dictate"
+            data-action="terminal-dictate"
+            data-dictation-phase={dictation.phase}
+            aria-label="Dictate into terminal"
+            aria-pressed={false}
+            onClick={dictation.onToggle}
+          >
+            <Icon name="mic" />
+          </button>
+        </ActionControl>
+      ) : null}
+    </>}
   </div>
 })

@@ -33,9 +33,22 @@ export const phonePromptStyles = `
   }
   /* Row 1070: typing above the keyboard, the access and effort summary is hidden and gives its width to the model name; it keeps its height, so the chip does not move. */
   .terminal-os .shell .prompt-bar[data-phone-typing="true"] .phone-model-summary { visibility: hidden; pointer-events: none; flex: none; width: 0; }
-  .terminal-os .shell .prompt-bar[data-phone-folded="true"] { left: auto; }
-  .terminal-os .shell .prompt-bar[data-phone-folded="true"] > :not(.phone-show-prompt, style) { display: none; }
+  .terminal-os .shell .prompt-bar[data-phone-folded="true"] { left: auto; flex-direction: row; align-items: center; gap: var(--density-gap); }
+  .terminal-os .shell .prompt-bar[data-phone-folded="true"] > :not(.phone-show-prompt, .phone-folded-voice, style) { display: none; }
   .terminal-os .phone-show-prompt { min-height: var(--touch-target); padding-inline: 0.875rem; border: var(--rule); border-radius: 1rem; background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow); }
+  .terminal-os .phone-folded-voice { display: inline-flex; align-items: center; gap: var(--density-gap); min-height: var(--touch-target); padding-inline: 0.875rem; border: var(--rule); border-radius: 1rem; background: color-mix(in srgb, var(--accent) 16%, var(--panel)); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); box-shadow: var(--window-shadow); cursor: var(--cursor-pointer); white-space: nowrap; }
+  .terminal-os .phone-folded-voice .icon { width: var(--size-20); height: var(--size-20); flex: 0 0 auto; }
+  .terminal-os .phone-folded-voice-end { font-weight: 600; }
+  .terminal-os .phone-folded-voice[data-voice-state="connecting"] { animation: voice-talk-pulse calc(var(--desk-slide-duration) * 4) ease-in-out infinite; }
+  .terminal-os .phone-folded-voice[data-voice-state="thinking"] { background: color-mix(in srgb, var(--accent) 20%, var(--panel)); border-color: var(--accent); animation: voice-talk-pulse calc(var(--desk-slide-duration) * 5) ease-in-out infinite; }
+  .terminal-os .phone-folded-voice[data-voice-state="speaking"] { background: var(--accent); color: var(--paper); border-color: var(--accent); }
+  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="muted"] { background: color-mix(in srgb, var(--accent) 16%, var(--panel)); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 44%, transparent); }
+  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar { transform-box: fill-box; transform-origin: center; animation: voice-talk-wave calc(var(--ms) * 760) ease-in-out infinite; }
+  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-1 { animation-delay: var(--motion-0); }
+  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-2 { animation-delay: var(--motion-120); }
+  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-3 { animation-delay: calc(var(--motion-120) * 2); }
+  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-4 { animation-delay: var(--motion-140); }
+  .terminal-os .phone-folded-voice[data-voice-state="speaking"][data-voice-speaker="on"] .voice-bar-5 { animation-delay: calc(var(--ms) * 40); }
   .terminal-os .prompt-bar .prompt-file-tile { width: 6.375rem; grid-template-columns: 3.5rem var(--touch-target); }
   .terminal-os .prompt-bar .prompt-file-name { right: var(--touch-target); pointer-events: none; }
   .terminal-os .prompt-bar .prompt-file-remove { position: static; grid-column: 2; width: var(--touch-target); height: var(--touch-target); opacity: 1; }

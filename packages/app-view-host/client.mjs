@@ -26,10 +26,51 @@ import {
   serveCalls,
 } from './call-bridge.mjs';
 
+const PRELOADED_HOST = Symbol('preloadedAppHost');
+
+/** Starts loading the static same-origin host iframe inside `container` while kernel open/delivery runs in parallel. */
+export function preloadAppHost(container, hostUrl) {
+  const view = container.ownerDocument.defaultView;
+  const url = new URL(hostUrl, view.location.href);
+  if (url.origin !== view.location.origin || url.search || url.hash) throw new Error('App host must be a same-origin static document');
+  const host = container.ownerDocument.createElement('iframe');
+  host.title = 'App host';
+  host.src = url.href;
+  host.style.cssText = 'display:block;width:100%;height:100%;border:0;background:transparent';
+  let hostReady = false;
+  let disposed = false;
+  let consumed = false;
+  const onReady = event => {
+    if (disposed || consumed || event.source !== host.contentWindow || event.origin !== url.origin || event.data?.type !== 'chariox.app-host.ready') return;
+    hostReady = true;
+    view.removeEventListener('message', onReady);
+  };
+  view.addEventListener('message', onReady);
+  container.append(host);
+  const dispose = () => {
+    if (disposed || consumed) return;
+    disposed = true;
+    view.removeEventListener('message', onReady);
+    host.remove();
+  };
+  return {
+    dispose,
+    [PRELOADED_HOST]: (targetContainer, targetHref) => {
+      if (disposed || consumed || targetContainer !== container || targetHref !== url.href || !host.isConnected || !host.contentWindow) {
+        dispose();
+        return null;
+      }
+      consumed = true;
+      view.removeEventListener('message', onReady);
+      return { host, hostReady };
+    },
+  };
+}
+
 // Shared by Web and Desktop hosts. The verified frontend bytes attach to the static host;
 // `call(method, input, options?)` is the client's own authority over the App's backend, served to the page over a private port.
 // `allowedOrigins` comes from the kernel's trusted tier and needs the trusted host; an untrusted App passes none.
-export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins, theme, call, timeoutMs = 10000, confirmLeave = null, onContentReady = null }) {
+export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins, theme, call, timeoutMs = 10000, confirmLeave = null, onContentReady = null, preloadedHost = null }) {
   if (typeof call !== 'function') throw new Error('An App view needs the call that serves its backend');
   const isBuiltIn = Array.isArray(allowedOrigins);
   // The latest theme travels with every attach, so a reloaded host starts in the current theme, not the first one.
@@ -40,8 +81,15 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
   const view = container.ownerDocument.defaultView;
   const url = new URL(hostUrl, view.location.href);
   if (url.origin !== view.location.origin || url.search || url.hash) throw new Error('App host must be a same-origin static document');
-  const host = container.ownerDocument.createElement('iframe'); host.title = 'App host'; host.src = url.href;
-  host.style.cssText = 'display:block;width:100%;height:100%;border:0;background:transparent';
+  const reused = preloadedHost && typeof preloadedHost[PRELOADED_HOST] === 'function'
+    ? preloadedHost[PRELOADED_HOST](container, url.href)
+    : null;
+  if (!reused && preloadedHost && typeof preloadedHost.dispose === 'function') preloadedHost.dispose();
+  const host = reused ? reused.host : container.ownerDocument.createElement('iframe');
+  if (!reused) {
+    host.title = 'App host'; host.src = url.href;
+    host.style.cssText = 'display:block;width:100%;height:100%;border:0;background:transparent';
+  }
   if (currentTheme && isBuiltIn) host.style.colorScheme = currentTheme.base;
   let channel = new MessageChannel();
   let finish, stopServing = () => {};
@@ -357,7 +405,17 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
     view.addEventListener('message', onHostWindowMessage);
     stopServing = serveCalls(channel.port1, call);
     channel.port1.addEventListener('message', onPortMessage);
-    container.append(host);
+    if (reused) {
+      if (reused.hostReady) {
+        try {
+          host.contentWindow.postMessage(attachMessage(), url.origin, [channel.port2]);
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error('App host attach failed'));
+        }
+      }
+    } else {
+      container.append(host);
+    }
   });
 
   const teardown = () => {

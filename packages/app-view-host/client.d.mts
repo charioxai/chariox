@@ -49,4 +49,8 @@ export interface MountedAppView {
   hasUnsavedChanges(): boolean
   close(options?: AppViewCloseOptions): Promise<void>
 }
-export function mountAppView(container: Element, options: { readonly hostUrl: string; readonly bundle: unknown; readonly trust: unknown; readonly allowedOrigins?: readonly string[]; readonly theme?: AppViewTheme; readonly call: (method: string, input: unknown, options?: AppViewBridgeCallOptions) => Promise<unknown>; readonly timeoutMs?: number; readonly confirmLeave?: AppViewConfirmLeave | null; readonly onContentReady?: (() => void) | null }): MountedAppView
+export interface PreloadedAppHost {
+  dispose(): void
+}
+export function preloadAppHost(container: Element, hostUrl: string): PreloadedAppHost
+export function mountAppView(container: Element, options: { readonly hostUrl: string; readonly bundle: unknown; readonly trust: unknown; readonly allowedOrigins?: readonly string[]; readonly theme?: AppViewTheme; readonly call: (method: string, input: unknown, options?: AppViewBridgeCallOptions) => Promise<unknown>; readonly timeoutMs?: number; readonly confirmLeave?: AppViewConfirmLeave | null; readonly onContentReady?: (() => void) | null; readonly preloadedHost?: PreloadedAppHost | null }): MountedAppView

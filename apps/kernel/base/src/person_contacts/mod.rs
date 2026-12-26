@@ -14,7 +14,7 @@ pub mod vcard;
 #[cfg(test)]
 mod vcard_tests;
 
-pub use book_cards::{details_on_card, sha256_of, BookCards};
+pub use book_cards::{card_with_details, details_on_card, sha256_of, BookCards};
 pub use bridge::{
     changes_from_book, changes_to_book, known_from_before, BookStep, CardNow, Cards, CardsGone,
     ManyCardsGone,

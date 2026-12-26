@@ -87,3 +87,53 @@ test("row 1596: on the person's own computer a signed-in Claude account offers t
   const start = sent.find(request => "StartProviderLogin" in request) as { readonly StartProviderLogin: { readonly method?: string } } | undefined
   assert.equal(start?.StartProviderLogin.method, "setup_token")
 })
+
+test("row 2297: signed-out, expired, and failed account rows offer an inline Sign in button that starts login, while signed-in rows omit it", async t => {
+  const { host, sent } = await show(t, undefined, "not_configured")
+  const signInBtn = host.querySelector<HTMLButtonElement>('[data-settings-account="default"] [data-action="account-sign-in"]')
+  assert.equal(signInBtn !== null, true, "not_configured row must render an inline Sign in button")
+  assert.equal(signInBtn?.textContent, "Sign in")
+  assert.match(host.textContent!, /Sign-in required/)
+
+  await act(async () => { signInBtn!.click() })
+  await settle()
+  assert.equal(document.querySelector("[data-account-login]") !== null, true, "clicking inline Sign in opens the login dialog")
+  assert.equal(sent.some(request => "StartProviderLogin" in request), true, "clicking inline Sign in starts provider login")
+})
+
+test("row 2297: authenticated account row omits inline Sign in button", async t => {
+  const { host } = await show(t, undefined, "authenticated")
+  assert.equal(
+    host.querySelector('[data-settings-account="default"] [data-action="account-sign-in"]') === null,
+    true,
+    "authenticated row must not show inline Sign in button",
+  )
+})
+
+test("row 2297: unconfigured OpenCode account notes free models are available instead of claiming Sign-in required, and offers inline Sign in", async t => {
+  setProviderRegistry([{ id: "opencode", display_name: "OpenCode", backends: [], hosts_third_party_models: false }])
+  const profile = { owner_user_id: "owner", provider: "opencode", profile_id: "default", label: "OpenCode default", origin: "default", is_default: true, auth_state: "not_configured" }
+  const registry = new ProviderAccountsRegistry({
+    kernels: createStore({ byId: { k1: { link: { state: "ready", protocol: 1080 } } } }) as never,
+    relayPublicKey: async () => "key",
+    watchKernelResource: ((_kernel: unknown, resource: { readonly name: string; readonly sanitize: (value: unknown) => unknown }, _params: unknown, _options: unknown, onValue: (value: unknown) => void) => {
+      if (resource.name === providerAccountsResource.name) onValue(resource.sanitize({ profiles: [profile] }))
+      return () => {}
+    }) as never,
+    requestKernel: (async (_kernel: unknown, request: Record<string, unknown>) => {
+      if ("ListProviderAccountProfiles" in request) return { ProviderAccountProfilesListed: { profiles: [profile] } }
+      return new Promise(() => {})
+    }) as never,
+  })
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); registry.close(); host.remove() })
+  await act(async () => { root.render(<Accounts services={{ registry, openVault: () => {}, notify: () => {} }} kernels={[kernel]} kernel={kernel} />) })
+  await settle()
+
+  const row = host.querySelector('[data-settings-account="default"]')
+  assert.equal(row !== null, true, "OpenCode row renders")
+  assert.match(row!.textContent!, /Not signed in · Free models available/, "OpenCode unconfigured row notes free models are available")
+  assert.doesNotMatch(row!.textContent!, /Sign-in required/, "OpenCode unconfigured row must not say Sign-in required")
+  assert.equal(row!.querySelector('[data-action="account-sign-in"]') !== null, true, "OpenCode row still offers inline Sign in for Go/Zen")
+})

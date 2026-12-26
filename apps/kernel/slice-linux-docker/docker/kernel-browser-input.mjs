@@ -68,10 +68,17 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
       if (!documentCurrent()) throw new BrowserActionError("stale_document_reference", "browser document retired before native input");
     };
     // The page session's ordered navigation events name its document: a busy renderer is not asked (a person's first
-    // wheel waited 5 s for it, r55). A navigation in flight leaves no proof, then the renderer is asked as before.
+    // wheel waited 5 s for it, r55). A leaving document whose ordered events still prove it on screen is also admitted
+    // for live Input.* actions without blocking on Page.getFrameTree.
+    let resolved;
     const eventDocument = () => {
       const current = browser.currentPageFrame?.(tab.target_id);
-      return current && current.connection === connection && current.sessionId === sessionId ? current.frame.loaderId : null;
+      if (current && current.connection === connection && current.sessionId === sessionId) return current.frame.loaderId;
+      if (resolved?.leaving === true) {
+        const left = browser.leavingPage?.(tab.target_id, connection, sessionId);
+        if (left) return left.frame.loaderId;
+      }
+      return null;
     };
     const check = async (fresh = false) => {
       assertNotCancelled(signal);
@@ -137,7 +144,6 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
     };
     // MP-11: sequence-only refusals precede even focus emulation. No page
     // focus/selection/physical input may run before mirror epoch admission.
-    let resolved;
     if(input.kind==='mirror') {
       if(!resolveMirror)throw new Error('MP-11: mirror input resolver unavailable');
       // MP-08/MP-10/MP-11: resolvers fence the document before their first

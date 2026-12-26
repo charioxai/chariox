@@ -6,6 +6,8 @@ import test, { type TestContext } from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { ActionNoticeProvider } from "../data/data-context.js"
+import { workflowStylesPart004 } from "../../styles/workflows/part-004.js"
+import { workflowStyles } from "./workflow-styles.js"
 import { WorkflowQueues } from "./workflow-queues.js"
 
 /** A refusal in the kernel's own words (`InvalidWorkflowGraphReference`), as its client passes it on. */
@@ -107,4 +109,12 @@ test("WorkflowQueues checks queued prompts per queue in O(Q + P) instead of scan
     <WorkflowQueues session={{ id: "s", workflow_prompt_queues: queues, workflow_queued_prompts: prompts } as never} workflowId="w" controller={controller} run={action => { void action() }} />
   </ActionNoticeProvider>))
   assert.ok(idReads <= 150, `expected <= 150 queue.id reads (O(Q + P)), got ${idReads}`)
+})
+
+test("row 2197: workflow queue checkboxes carry zero padding and center their white tick inside the box", () => {
+  const boxRule = workflowStyles.match(/\.terminal-os \.workflow-settings input\[type="checkbox"\] \{([^}]*)\}/)?.[1] ?? ""
+  assert.match(boxRule, /\bpadding:\s*0\b/, "workflow checkbox resets padding so generic input padding cannot push its tick into the corner")
+  const tickRule = workflowStyles.match(/\.terminal-os \.workflow-settings input\[type="checkbox"\]:checked:not\(:indeterminate\)::after \{([^}]*)\}/)?.[1] ?? ""
+  assert.match(tickRule, /translate\([^)]+\)\s+rotate\(/, "translate before rotating so the tick stays centered instead of shifting right")
+  assert.doesNotMatch(workflowStylesPart004, /\.workflow-queue-row input\s*,/, "legacy workflow-queue-row input rule must not style checkboxes")
 })

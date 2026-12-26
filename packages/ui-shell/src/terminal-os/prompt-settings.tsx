@@ -48,6 +48,7 @@ const PhonePromptSettings = memo(function PhonePromptSettings({ navigator, agent
   }, [settings.config, phoneSheetOpen])
 
   const config = settings.config
+  if (!config && settings.readFailed) return <span className="prompt-settings prompt-settings-phone" aria-label="Prompt configuration" />
   const modelLabel = settings.label("model") ?? "Loading…"
   const accessLabel = config ? accessModeLabel(accessModeOf(config.mode, config.permission)) : null
   const effortSummary = config && hasNamedProvider(config.provider)
@@ -121,7 +122,7 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
   const compactTrigger = useRef<HTMLButtonElement>(null)
   const closeMenu = () => setMenu(false)
   const [collapsed, setCollapsed] = useState(false)
-  const compact = !readOnly && (collapsed || settings.readFailed || menu)
+  const compact = !readOnly && (collapsed || menu)
   const root = useRef<HTMLSpanElement>(null)
   const full = useRef<HTMLSpanElement>(null)
   useLayoutEffect(() => {
@@ -223,7 +224,7 @@ const DesktopPromptSettings = memo(function DesktopPromptSettings({ navigator, a
       }) : null}
       {canConfigureSubstitutes && substitutesApplicable(settings.config!, settings.launch) ? <button type="button" className="prompt-setting prompt-setting-substitutes" data-action="open-substitutes" aria-haspopup="dialog" aria-expanded={substitutesOpen} data-tooltip="Fallback substitutes" onClick={() => { setKernelMenu(null); settings.close(); setSubstitutesOpen(true) }}><Icon name="return" /><span>{settings.config!.substitutes?.length ? `Substitutes (${settings.config!.substitutes.length})` : "Substitutes"}</span></button> : null}
     </span>
-    {compact ? <span className="prompt-settings-collapsed">{kernel}{assistantMode ? null : place}{settings.config || settings.readFailed ? <span className="prompt-setting-slot">
+    {compact ? <span className="prompt-settings-collapsed">{kernel}{assistantMode ? null : place}{settings.config ? <span className="prompt-setting-slot">
       {(() => {
         const compactMode = settings.config && hasNamedProvider(settings.config.provider) ? backendExecutionModeLabel(settings.config.provider) : null
         const compactTip = settings.config && hasNamedProvider(settings.config.provider)

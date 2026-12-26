@@ -55,8 +55,8 @@ export async function renderAppDocument(source, allowedOrigins = [], theme = nul
     const css = 'html,body{margin:0;width:100%;height:100%;overflow:hidden}#' + source.rootId + '{width:100%;height:100%}' + source.style;
     const styleLink = '<link rel="stylesheet" href="data:text/css;base64,' + base64(encoder.encode(css)) + '">';
     return '<!doctype html><html' + htmlAttr + '><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="' + csp
-      + '"><meta name="referrer" content="no-referrer"><meta name="x-dns-prefetch-control" content="off">' + themeLink + styleLink + '<script>' + bootstrapScript
-      + '</script></head><body><div id="' + source.rootId + '"></div></body></html>';
+      + '"><meta name="referrer" content="no-referrer"><meta name="x-dns-prefetch-control" content="off">' + themeLink + styleLink
+      + '</head><body><div id="' + source.rootId + '"></div><script>' + bootstrapScript + '</script></body></html>';
   }
   const csp = resourcesFor(allowedOriginsOf(allowedOrigins)) + '; script-src ' + bootstrapHash + ' ' + assemblyHash + ' ' + appHash + reporter + " 'wasm-unsafe-eval'";
   const payload = verifiedSourcePayload(source) ?? base64(encoder.encode(JSON.stringify(source)));

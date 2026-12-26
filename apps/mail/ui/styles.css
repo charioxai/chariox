@@ -1426,6 +1426,9 @@ input[type="checkbox"]:checked {
   display: block;
   background: transparent;
 }
+.reader-html-frame.is-sized {
+  min-height: 0;
+}
 
 .reader-plain-body {
   margin: 0;

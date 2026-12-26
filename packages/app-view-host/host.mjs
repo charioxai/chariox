@@ -13,6 +13,8 @@ let builtIn = false;
 let frame = null;
 let page = null;
 let port = null;
+let portDelivered = false;
+let pendingScript = null;
 let stopRelay = () => {};
 let stopTheme = () => {};
 let contentReadySent = false;
@@ -26,6 +28,15 @@ function notifyContentReady() {
     contentReadyFallbackTimer = null;
   }
   try { port?.postMessage({ type: 'chariox.app-host.content-ready' }); } catch {}
+}
+
+function deliverPortOnce() {
+  if (tornDown || portDelivered || !frame?.contentWindow || !page || pendingScript === null) return;
+  portDelivered = true;
+  const script = pendingScript;
+  pendingScript = null;
+  frame.contentWindow.postMessage({ type: 'chariox.app-view.port', script }, '*', [page.port2]);
+  contentReadyFallbackTimer = setTimeout(notifyContentReady, 3000);
 }
 
 // Serves the page's calls over `nextPort` and, for a built-in App, mirrors theme pushes onto the frame.
@@ -45,6 +56,10 @@ function bindPort(nextPort) {
 }
 
 addEventListener('message', async event => {
+  if (frame && event.source === frame.contentWindow && event.data?.type === 'chariox.app-view.ready') {
+    deliverPortOnce();
+    return;
+  }
   if (frame && event.source === frame.contentWindow && event.data?.type === 'chariox.app-view.content-ready') {
     notifyContentReady();
     return;
@@ -84,11 +99,13 @@ addEventListener('message', async event => {
     nextFrame.srcdoc = await renderAppDocument(source, event.data.allowedOrigins, initialTheme, { deliverScriptViaPort: true, reportsLinks: builtIn });
     frame = nextFrame;
     page = new MessageChannel();
+    pendingScript = source.script;
     bindPort(port);
     addEventListener('pagehide', ev => {
       // Keep the relay and ports intact when entering bfcache so Back restores a live view.
       if (ev.persisted || tornDown) return;
       tornDown = true;
+      pendingScript = null;
       if (contentReadyFallbackTimer !== null) {
         clearTimeout(contentReadyFallbackTimer);
         contentReadyFallbackTimer = null;
@@ -98,12 +115,8 @@ addEventListener('message', async event => {
       page.port1.close();
       try { port?.close(); } catch {}
     });
-    // The page's bootstrap listens before any App script runs, so the load event cannot outrun it.
-    frame.addEventListener('load', () => {
-      if (tornDown) return;
-      frame.contentWindow.postMessage({ type: 'chariox.app-view.port', script: source.script }, '*', [page.port2]);
-      contentReadyFallbackTimer = setTimeout(notifyContentReady, 3000);
-    }, { once: true });
+    // Deliver as soon as bootstrap signals ready, with load as fallback if an older document does not signal early.
+    frame.addEventListener('load', deliverPortOnce, { once: true });
     document.body.append(frame);
     port.postMessage({ type: 'chariox.app-host.mounted' });
   } catch (error) {

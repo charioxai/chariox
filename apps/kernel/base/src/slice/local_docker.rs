@@ -297,7 +297,18 @@ pub fn run_local_docker_slice_action(
     } else {
         None
     };
-    let script = linux_docker_slice_script()?;
+    let script = match linux_docker_slice_script() {
+        Ok(script) => script,
+        Err(_)
+            if matches!(
+                action,
+                LocalDockerSliceAction::Stop | LocalDockerSliceAction::Destroy
+            ) && local_docker_cleanup_has_nothing_to_do(record, action) =>
+        {
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     let mut command = crate::process_spawn::command(&script);
     let action_name = action.as_str();
     command.arg(action_name);
@@ -1665,6 +1676,135 @@ fn ensure_local_docker_auth_target_container(
         operation,
         message: format!("failed to inspect slice container `{container_name}`: {stderr}"),
     })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalDockerContainerPresence {
+    Present { running: bool },
+    Absent,
+    DockerNotInstalled,
+    DockerUnavailable,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalDockerVolumePresence {
+    Present,
+    Absent,
+    DockerNotInstalled,
+    DockerUnavailable,
+    Unknown,
+}
+
+fn docker_inspect_not_found(stderr: &str, resource: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains(&format!("no such {resource}")) || lower.contains("no such object")
+}
+
+fn docker_daemon_unavailable(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("permission denied") {
+        return false;
+    }
+    lower.contains("cannot connect to the docker daemon")
+        || lower.contains("is the docker daemon running")
+        || lower.contains("docker daemon is not running")
+        || lower.contains("failed to connect to the docker api")
+        || lower.contains("error during connect")
+}
+
+fn inspect_local_docker_container(container: &str) -> LocalDockerContainerPresence {
+    match docker_command()
+        .args([
+            "container",
+            "inspect",
+            "--format",
+            "{{.State.Running}}",
+            container,
+        ])
+        .bounded_output()
+    {
+        Ok(output) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            LocalDockerContainerPresence::Present {
+                running: stdout.trim() != "false",
+            }
+        }
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if docker_inspect_not_found(&stderr, "container") {
+                LocalDockerContainerPresence::Absent
+            } else if docker_daemon_unavailable(&stderr) {
+                LocalDockerContainerPresence::DockerUnavailable
+            } else {
+                LocalDockerContainerPresence::Unknown
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            LocalDockerContainerPresence::DockerNotInstalled
+        }
+        Err(_) => LocalDockerContainerPresence::Unknown,
+    }
+}
+
+fn inspect_local_docker_volume(volume: &str) -> LocalDockerVolumePresence {
+    match docker_command()
+        .args(["volume", "inspect", volume])
+        .bounded_output()
+    {
+        Ok(output) if output.status.success() => LocalDockerVolumePresence::Present,
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if docker_inspect_not_found(&stderr, "volume") {
+                LocalDockerVolumePresence::Absent
+            } else if docker_daemon_unavailable(&stderr) {
+                LocalDockerVolumePresence::DockerUnavailable
+            } else {
+                LocalDockerVolumePresence::Unknown
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            LocalDockerVolumePresence::DockerNotInstalled
+        }
+        Err(_) => LocalDockerVolumePresence::Unknown,
+    }
+}
+
+/// Returns true only when `stop` or `destroy` has no Docker container/volume to clean up,
+/// so a failed-start slice can still be stopped or removed when the provisioner script is absent.
+fn local_docker_cleanup_has_nothing_to_do(
+    record: &SliceRecord,
+    action: LocalDockerSliceAction,
+) -> bool {
+    if broker::configured() {
+        return false;
+    }
+    let container = local_docker_container_name(record);
+    match action {
+        LocalDockerSliceAction::Stop => matches!(
+            inspect_local_docker_container(&container),
+            LocalDockerContainerPresence::Absent
+                | LocalDockerContainerPresence::Present { running: false }
+                | LocalDockerContainerPresence::DockerNotInstalled
+                | LocalDockerContainerPresence::DockerUnavailable
+        ),
+        LocalDockerSliceAction::Destroy => match inspect_local_docker_container(&container) {
+            LocalDockerContainerPresence::DockerNotInstalled => true,
+            LocalDockerContainerPresence::DockerUnavailable => {
+                record.worker_kernel_id.is_none() && record.saved_state_ref.is_none()
+            }
+            LocalDockerContainerPresence::Absent => {
+                let home_volume = format!("{container}-home");
+                let workspace_volume = format!("{container}-workspace");
+                inspect_local_docker_volume(&home_volume) == LocalDockerVolumePresence::Absent
+                    && inspect_local_docker_volume(&workspace_volume)
+                        == LocalDockerVolumePresence::Absent
+            }
+            LocalDockerContainerPresence::Present { .. }
+            | LocalDockerContainerPresence::Unknown => false,
+        },
+        _ => false,
+    }
 }
 
 pub fn local_docker_container_is_running(record: &SliceRecord) -> bool {

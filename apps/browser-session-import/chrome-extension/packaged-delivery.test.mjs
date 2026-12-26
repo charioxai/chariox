@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import {mkdtemp,rm} from 'node:fs/promises';
+import {createRequire} from 'node:module';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import test from 'node:test';
-import {packageChromeExtension} from './package-extension.mjs';
+import {loadTypeScriptModule,packageChromeExtension} from './package-extension.mjs';
 
 const requestId = 'a'.repeat(32);
 const selection = {session_id:'room',attachment_id:'attachment',environment_id:'environment',
@@ -153,7 +154,9 @@ test('packaged confirmation path delivers only an encrypted batch and releases i
     load(packaged,'apps/browser-session-import/relay-connector.mjs'),
     load(packaged,'apps/browser-session-import/chrome-import-consent-flow.mjs'),
     load(packaged,'apps/browser-session-import/chrome-extension/delivery-adapter.mjs'),
-    import(process.env.WS_MODULE),
+    process.env.WS_MODULE
+      ? import(process.env.WS_MODULE)
+      : Promise.resolve(createRequire(new URL('../../../packages/kernel-client/package.json', import.meta.url))('ws')),
   ]);
   const ws = wsModule;
   const kernel = await createRelayKeypair();
@@ -260,11 +263,9 @@ test('packaged failed delivery releases once and sends request-scoped cancellati
 });
 
 async function packageTree(t) {
-  assert.ok(process.env.TYPESCRIPT_MODULE);
-  assert.ok(process.env.WS_MODULE);
   const root = await mkdtemp(path.join(tmpdir(),'chariox-packaged-delivery-'));
   t.after(() => rm(root,{recursive:true,force:true}));
-  await packageChromeExtension(root,(await import(process.env.TYPESCRIPT_MODULE)).default);
+  await packageChromeExtension(root,await loadTypeScriptModule());
   return root;
 }
 

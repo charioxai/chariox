@@ -262,7 +262,7 @@ policy["URLAllowlist"] = [site, "http://127.0.0.1", "ws://127.0.0.1", *sign_in, 
 # refused without asking.
 app = urlsplit(url)
 app_origin = [f"{app.scheme}://{app.netloc}", "http://127.0.0.1:*"]
-for allowed in ("NotificationsAllowedForUrls", "AudioCaptureAllowedUrls", "VideoCaptureAllowedUrls", "ClipboardAllowedForUrls"):
+for allowed in ("NotificationsAllowedForUrls", "AudioCaptureAllowedUrls", "VideoCaptureAllowedUrls", "ClipboardAllowedForUrls", "AutomaticFullscreenAllowedForUrls"):
     policy[allowed] = app_origin
 policy.update(AudioCaptureAllowed=False, VideoCaptureAllowed=False)
 for default in ("DefaultNotificationsSetting", "DefaultClipboardSetting", "DefaultGeolocationSetting", "DefaultSensorsSetting",

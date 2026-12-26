@@ -68,6 +68,7 @@ export async function navigateBrowser({
   skipDocumentCheck = false,
   reportLoadError = false,
   getDocumentHttpStatus = null,
+  timeoutMs = undefined,
 }) {
   assertNotCancelled(signal);
   const normalizedUrl = normalizeNavigationUrl(url);
@@ -77,6 +78,7 @@ export async function navigateBrowser({
     "Page.navigate",
     { url: normalizedUrl },
     sessionId,
+    timeoutMs === undefined ? undefined : { timeoutMs },
   );
   // An attachment keeps the current document; Chrome reports ERR_ABORTED with isDownload.
   if (result?.isDownload === true) return { target_id: targetId, document_id: documentId, url: normalizedUrl, download_started: true };

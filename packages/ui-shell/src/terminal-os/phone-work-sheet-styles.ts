@@ -49,7 +49,12 @@ export const phoneWorkSheetStyles = `
   .terminal-os .shell .provider-menu[role=menu][data-phone-sheet] { box-shadow: none !important; }
   .terminal-os .shell .provider-menu[role=menu][data-phone-sheet][data-sheet-dragging], .terminal-os[data-look] .shell .shell-overlay > [data-phone-sheet][data-sheet-dragging], .terminal-os[data-look] .shell :is(.provider-menu,.session-flyout-panel)[data-phone-sheet][data-sheet-dragging], .terminal-os .shell [data-phone-sheet][data-sheet-dragging] { box-shadow: none !important; }
   .terminal-os .shell .phone-menu-scrim { position: fixed; inset: 0; pointer-events: auto; background: var(--sheet-shade); transform: translateZ(0); contain: strict; }
-  .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"] { background: var(--sheet-shade); }
+  .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"] { background: transparent; }
+  /* Draw the shade on its own pseudo-element so open/close/drag fades animate compositor-only opacity without making the sheet see-through or repainting background-color across the whole screen (row 2476). */
+  .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"]::before {
+    content: ""; position: fixed; inset: 0; pointer-events: none;
+    background: var(--sheet-shade); will-change: opacity;
+  }
   .terminal-os .short-sheet[data-phone-sheet] .ui-input.ui-input.ui-input { height: auto; min-height: var(--touch-target); }
   .terminal-os .short-sheet[data-phone-sheet] .dialog-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .terminal-os .phone-sheet-controls { position: sticky; top: 0; display: flex; align-items: center; min-height: var(--touch-target); padding-top: var(--density-pad-inline); z-index: calc(var(--z-raised) + 1); background: var(--panel); touch-action: none; }
@@ -85,8 +90,8 @@ export const phoneWorkSheetStyles = `
    * at the end is drawn once more. */
   @keyframes phone-sheet-comes { 0% { opacity: 0.01; transform: none; } 0.1% { opacity: 1; transform: translate3d(0, var(--sheet-way, 100dvh), 0); } }
   @keyframes phone-sheet-leaves { to { transform: translate3d(0, var(--sheet-way, 100dvh), 0); } }
-  @keyframes phone-shade-leaves { to { background-color: transparent; } }
-  @keyframes phone-shade-comes { from { background-color: transparent; } }
+  @keyframes phone-shade-leaves { to { opacity: 0; } }
+  @keyframes phone-shade-comes { from { opacity: 0; } }
   @keyframes phone-dialog-stays { from, to { opacity: 1; } }
   @keyframes phone-dialog-shade-leaves { to { opacity: 0; } }
   @media (prefers-reduced-motion: no-preference) {
@@ -110,14 +115,16 @@ export const phoneWorkSheetStyles = `
     .terminal-os .shell :is(.shell-overlay > *, .session-flyout-panel, .provider-menu)[data-phone-sheet]:not([data-sheet-dragging]) {
       transition: transform var(--move-duration) cubic-bezier(0.22, 1, 0.36, 1);
     }
-    /* The shade behind a sheet comes and goes with it, never in one step. It moves as a colour: faded with its layer, the sheet would be see-through. */
-    .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"]:not(.phone-switcher-layer, [data-leaving]) { animation: phone-shade-comes var(--move-duration) cubic-bezier(0.22, 1, 0.36, 1) backwards; }
-    /* Its own layer: in one with the desktop, each step of the shade would draw the whole desktop again. */
-    .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"] { will-change: opacity; }
+    /* The shade behind a sheet fades on ::before with compositor-only opacity so the sheet stays opaque and Chromium never repaints a full-screen background-color animation (row 2476). */
+    .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"]:not(.phone-switcher-layer, [data-leaving])::before { animation: phone-shade-comes var(--move-duration) cubic-bezier(0.22, 1, 0.36, 1) backwards; }
     /* Put back for its way out, a sheet must not come in once more. */
     .terminal-os .shell [data-leaving], .terminal-os .shell [data-leaving] > * { transition: none !important; }
     .terminal-os .shell [data-leaving], .terminal-os .shell [data-leaving] > * { pointer-events: none; }
-    .terminal-os .shell :is(.shell-overlay, .phone-menu-scrim)[data-leaving] { animation: phone-shade-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
+    /* Hold the leaving overlay for leaveMoving's animationend on layer while ::before fades with compositor-only opacity. */
+    .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"][data-leaving] { animation: phone-dialog-stays var(--move-duration) forwards; }
+    .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"][data-leaving]::before { animation: phone-shade-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
+    .terminal-os .shell .phone-menu-scrim[data-leaving] { animation: phone-shade-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
+    .terminal-os .shell .shell-overlay[data-has-phone-sheet="true"][data-sheet-dismissing]::before { animation: phone-shade-leaves var(--motion-140) linear forwards; }
     .terminal-os .shell :is(.shell-overlay[data-leaving] > *, [data-leaving])[data-phone-sheet] { animation: phone-sheet-leaves var(--move-duration) cubic-bezier(0.3, 0.2, 0.6, 0.9) forwards; }
     .terminal-os .shell .phone-menu-scrim { will-change: opacity; }
     .terminal-os .shell .phone-menu-scrim:not([data-sheet-dragging]) {
