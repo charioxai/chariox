@@ -5,7 +5,7 @@
 // a single speech-gated uplink leveler (lifts quiet speech toward -26 dBFS without lifting silence or downlink echo),
 // and gap-free playback of PCM frames directly to a persistent hardware audio context with a small jitter lead.
 import { dictationMessage, DictationRecorderError } from "@chariox/terminal-domain"
-import { openRealMicrophoneStream } from "@chariox/ui-web-platform/browser-microphone"
+import { createChromeFakeBeepDetector, openRealMicrophoneSession, type ChromeFakeBeepDetector } from "@chariox/ui-web-platform/browser-microphone"
 import { UplinkVoiceLeveler } from "./uplink-voice-leveler.js"
 
 export interface LiveVoicePageTelemetry {
@@ -200,9 +200,9 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
       if (!mediaDevices?.getUserMedia) {
         throw new Error("This browser does not expose a microphone.")
       }
-      let stream: MediaStream
+      let session: Awaited<ReturnType<typeof openRealMicrophoneSession>>
       try {
-        stream = await openRealMicrophoneStream({
+        session = await openRealMicrophoneSession({
           echoCancellation: true,
           noiseSuppression: true,
           autoGainControl: false,
@@ -215,10 +215,11 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
         }
         throw error
       }
+      let activeStream = session.stream
       const AudioCtx = (globalThis as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext
         ?? (globalThis as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
       if (!AudioCtx) {
-        for (const track of stream.getTracks()) track.stop()
+        for (const track of activeStream.getTracks()) track.stop()
         throw new Error("WebAudio is not available in this browser.")
       }
       let ctx: AudioContext | null = null
@@ -230,20 +231,66 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
         publishLiveVoiceTelemetry(new Float32Array(0), new Float32Array(0), true)
         ctx = new AudioCtx()
         if (ctx.state === "suspended") await ctx.resume().catch(() => {})
-        source = ctx.createMediaStreamSource(stream)
+        source = ctx.createMediaStreamSource(activeStream)
         silentGain = ctx.createGain()
         silentGain.gain.value = 0
         const leveler = new UplinkVoiceLeveler()
         let stopped = false
+        let switchingToFallback = false
         const activeCtx = ctx
-        const activeSource = source
+        let activeSource = source
         const activeGain = silentGain
-        const emitChunk = (input: Float32Array) => {
-          if (stopped || input.length === 0) return
+        let beepDetector: ChromeFakeBeepDetector | null = session.fallbackToConcrete
+          ? createChromeFakeBeepDetector(activeCtx.sampleRate)
+          : null
+        let pendingFrames: Float32Array[] = []
+        const deliverFrame = (input: Float32Array) => {
           const downlinkActive = Date.now() < downlinkActiveUntilMs
           const leveled = leveler.process(input, activeCtx.sampleRate, downlinkActive)
           publishLiveVoiceTelemetry(input, leveled)
           onChunk(leveled, activeCtx.sampleRate)
+        }
+        let targetNode: AudioNode | null = null
+        const switchFromFakeDefault = () => {
+          if (stopped || switchingToFallback || !session.fallbackToConcrete) return
+          switchingToFallback = true
+          pendingFrames = []
+          beepDetector = null
+          try { activeSource.disconnect() } catch { /* already disconnected */ }
+          for (const track of activeStream.getTracks()) track.stop()
+          void session.fallbackToConcrete().then(
+            replacement => {
+              if (stopped) {
+                for (const track of replacement.getTracks()) track.stop()
+                return
+              }
+              activeStream = replacement
+              activeSource = activeCtx.createMediaStreamSource(activeStream)
+              if (targetNode) activeSource.connect(targetNode)
+              switchingToFallback = false
+            },
+            () => {
+              switchingToFallback = false
+            },
+          )
+        }
+        const emitChunk = (input: Float32Array) => {
+          if (stopped || switchingToFallback || input.length === 0) return
+          if (beepDetector) {
+            pendingFrames.push(new Float32Array(input))
+            const verdict = beepDetector.push(input)
+            if (verdict === "pending") return
+            if (verdict === "fakeBeep") {
+              switchFromFakeDefault()
+              return
+            }
+            beepDetector = null
+            const buffered = pendingFrames
+            pendingFrames = []
+            for (const frame of buffered) deliverFrame(frame)
+            return
+          }
+          deliverFrame(input)
         }
 
         // Prefer audio-thread AudioWorklet capture to eliminate main-thread ScriptProcessorNode jitter;
@@ -258,11 +305,13 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
               const frame = event.data
               if (frame instanceof Float32Array) emitChunk(frame)
             }
+            targetNode = workletNode
             activeSource.connect(workletNode)
             workletNode.connect(activeGain)
             activeGain.connect(activeCtx.destination)
           } catch {
             workletNode = null
+            targetNode = null
           } finally {
             URL.revokeObjectURL(blobUrl)
           }
@@ -273,6 +322,7 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
           processor.onaudioprocess = event => {
             emitChunk(event.inputBuffer.getChannelData(0))
           }
+          targetNode = processor
           activeSource.connect(processor)
           processor.connect(activeGain)
           activeGain.connect(activeCtx.destination)
@@ -284,13 +334,15 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
           stop() {
             if (stopped) return
             stopped = true
+            pendingFrames = []
+            beepDetector = null
             if (activeWorklet) activeWorklet.port.onmessage = null
             if (activeProcessor) activeProcessor.onaudioprocess = null
             try { activeSource.disconnect() } catch { /* already disconnected */ }
             try { activeWorklet?.disconnect() } catch { /* already disconnected */ }
             try { activeProcessor?.disconnect() } catch { /* already disconnected */ }
             try { activeGain.disconnect() } catch { /* already disconnected */ }
-            for (const track of stream.getTracks()) track.stop()
+            for (const track of activeStream.getTracks()) track.stop()
             void activeCtx.close().catch(() => {})
           },
         }
@@ -301,7 +353,7 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
         try { workletNode?.disconnect() } catch { /* ignore */ }
         try { processor?.disconnect() } catch { /* ignore */ }
         try { silentGain?.disconnect() } catch { /* ignore */ }
-        for (const track of stream.getTracks()) track.stop()
+        for (const track of activeStream.getTracks()) track.stop()
         void ctx?.close().catch(() => {})
         throw err
       }

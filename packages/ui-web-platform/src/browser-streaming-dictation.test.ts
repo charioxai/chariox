@@ -432,3 +432,208 @@ test("row 2449: batch capture starts MediaRecorder before transient PipeWire unm
   assert.equal(mutedRecStops, 1, "permanently muted track must stop MediaRecorder on rejection")
   assert.equal(stuckTrack.stopped, 1, "permanently muted track must stop MediaStream track on rejection")
 })
+
+test("row 2530: live dictation keeps opaque Linux default when real audio flows, and hot-swaps to concrete[0] when Chrome AUDIO_FAKE 500ms beep arrives", async () => {
+  const sampleRate = 16_000
+  const makeChromeBeepSignal = (totalMs: number): Float32Array => {
+    const out = new Float32Array(Math.round((sampleRate * totalMs) / 1000))
+    for (const startMs of [480, 980, 1480]) {
+      const s0 = Math.round((sampleRate * startMs) / 1000)
+      const s1 = Math.min(out.length, Math.round((sampleRate * (startMs + 100)) / 1000))
+      for (let i = s0; i < s1; i++) {
+        out[i] = 0.55 * Math.sin((2 * Math.PI * 325 * (i - s0)) / sampleRate)
+      }
+    }
+    return out
+  }
+  const makeRealTone = (totalMs: number, freqHz = 880): Float32Array => {
+    const out = new Float32Array(Math.round((sampleRate * totalMs) / 1000))
+    for (let i = 0; i < out.length; i++) out[i] = 0.25 * Math.sin((2 * Math.PI * freqHz * i) / sampleRate)
+    return out
+  }
+
+  const linuxDevices = [
+    { kind: "audioinput", deviceId: "default", groupId: "grp-default-hash", label: "Default" },
+    { kind: "audioinput", deviceId: "hw-first", groupId: "grp-first", label: "First Mic" },
+    { kind: "audioinput", deviceId: "hw-second", groupId: "grp-second", label: "Second Mic" },
+  ]
+
+  // Case A: Chrome AUDIO_FAKE 500ms 325Hz beep on opaque "Default" while real mics exist ->
+  // discards fake beep PCM, stops fake "default" stream, opens hw-first, and streams real audio from hw-first!
+  {
+    let defaultStopped = 0
+    let concreteStopped = 0
+    const gumRequests: unknown[] = []
+    const defaultStream = {
+      id: "default-fake-beep",
+      getTracks: () => [{ label: "Default", readyState: "live", getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+      getAudioTracks: () => [{ label: "Default", readyState: "live", getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+    } as unknown as MediaStream
+    const concreteStream = {
+      id: "concrete-hw-first",
+      getTracks: () => [{ label: "First Mic", readyState: "live", getSettings: () => ({ deviceId: "hw-first" }), stop: () => { concreteStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+      getAudioTracks: () => [{ label: "First Mic", readyState: "live", getSettings: () => ({ deviceId: "hw-first" }), stop: () => { concreteStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+    } as unknown as MediaStream
+
+    const attachedStreams: string[] = []
+    let processor: { onaudioprocess: ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null } | null = null
+    class FakeCtx {
+      state = "running"
+      sampleRate = sampleRate
+      destination = {}
+      createMediaStreamSource(stream: MediaStream) {
+        attachedStreams.push((stream as unknown as { id: string }).id)
+        return { connect() {}, disconnect() {} }
+      }
+      createScriptProcessor() {
+        processor = { onaudioprocess: null }
+        return Object.assign(processor, { connect() {}, disconnect() {} })
+      }
+      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+      async close() {}
+    }
+
+    const emitted: Uint8Array[] = []
+    const live = await startBrowserLivePcmCapture(
+      pcm => emitted.push(pcm),
+      {
+        enumerateDevices: async () => linuxDevices,
+        getUserMedia: async constraints => {
+          const id = (constraints.audio as MediaTrackConstraints).deviceId ?? null
+          gumRequests.push(id)
+          return id === null ? defaultStream : concreteStream
+        },
+        AudioContext: FakeCtx as unknown as new () => AudioContext,
+      },
+    )
+
+    // Feed 1300ms of Chrome AUDIO_FAKE 500ms 325Hz beep in 320-sample (20ms) chunks.
+    const fakeAudio = makeChromeBeepSignal(1300)
+    for (let off = 0; off + 320 <= fakeAudio.length; off += 320) {
+      processor!.onaudioprocess!({ inputBuffer: { getChannelData: () => fakeAudio.subarray(off, off + 320) } })
+    }
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    assert.equal(defaultStopped, 1, "fake beep default stream must be stopped")
+    assert.deepEqual(gumRequests, [null, { exact: "hw-first" }], "must fall back to first concrete mic hw-first")
+    assert.deepEqual(attachedStreams, ["default-fake-beep", "concrete-hw-first"], "AudioContext must hot-swap to concrete mic")
+    assert.equal(emitted.length, 0, "fake beep audio must never be emitted to onPcm")
+
+    // Now feed real audio from hw-first -> must flow cleanly to onPcm.
+    const realAudio = makeRealTone(100, 880)
+    processor!.onaudioprocess!({ inputBuffer: { getChannelData: () => realAudio } })
+    assert.ok(emitted.length >= 1 && emitted[0]!.byteLength === realAudio.length * 2, "real mic audio must flow after fallback")
+
+    await live.stop()
+    assert.equal(concreteStopped, 1, "concrete fallback stream must be stopped on stop()")
+  }
+
+  // Case B: Opaque Linux "Default" carrying real microphone audio -> keeps default open from first sound, zero fallback!
+  {
+    let defaultStopped = 0
+    const gumRequests: unknown[] = []
+    const defaultStream = {
+      id: "default-real-mic",
+      getTracks: () => [{ label: "Default", readyState: "live", getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+      getAudioTracks: () => [{ label: "Default", readyState: "live", getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+    } as unknown as MediaStream
+
+    let processor: { onaudioprocess: ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null } | null = null
+    class FakeCtx {
+      state = "running"
+      sampleRate = sampleRate
+      destination = {}
+      createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+      createScriptProcessor() {
+        processor = { onaudioprocess: null }
+        return Object.assign(processor, { connect() {}, disconnect() {} })
+      }
+      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+      async close() {}
+    }
+
+    const emitted: Uint8Array[] = []
+    const live = await startBrowserLivePcmCapture(
+      pcm => emitted.push(pcm),
+      {
+        enumerateDevices: async () => linuxDevices,
+        getUserMedia: async constraints => {
+          gumRequests.push((constraints.audio as MediaTrackConstraints).deviceId ?? null)
+          return defaultStream
+        },
+        AudioContext: FakeCtx as unknown as new () => AudioContext,
+      },
+    )
+
+    const realAudio = makeRealTone(120, 880)
+    for (let off = 0; off + 320 <= realAudio.length; off += 320) {
+      processor!.onaudioprocess!({ inputBuffer: { getChannelData: () => realAudio.subarray(off, off + 320) } })
+    }
+    const totalBytes = emitted.reduce((sum, buf) => sum + buf.byteLength, 0)
+    assert.equal(totalBytes, realAudio.length * 2, "must deliver real audio from the very first sample with zero loss")
+    assert.deepEqual(gumRequests, [null], "must keep system default open without falling back")
+    assert.equal(defaultStopped, 0, "real default stream must stay open while listening")
+    await live.stop()
+    assert.equal(defaultStopped, 1)
+  }
+
+  // Case C: Compact/batch MediaRecorder dictation also hot-swaps from opaque Linux default Chrome AUDIO_FAKE beep to hw-first!
+  {
+    let defaultStopped = 0
+    let concreteStopped = 0
+    const recorderStreams: string[] = []
+    const defaultStream = {
+      id: "batch-default-fake",
+      getTracks: () => [{ label: "Default", readyState: "live", muted: false, getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+      getAudioTracks: () => [{ label: "Default", readyState: "live", muted: false, getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+    } as unknown as MediaStream
+    const concreteStream = {
+      id: "batch-concrete-first",
+      getTracks: () => [{ label: "First Mic", readyState: "live", muted: false, getSettings: () => ({ deviceId: "hw-first" }), stop: () => { concreteStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+      getAudioTracks: () => [{ label: "First Mic", readyState: "live", muted: false, getSettings: () => ({ deviceId: "hw-first" }), stop: () => { concreteStopped += 1 }, addEventListener() {}, removeEventListener() {} }],
+    } as unknown as MediaStream
+
+    let probeProc: { onaudioprocess: ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null } | null = null
+    class ProbeCtx {
+      state = "running"
+      sampleRate = sampleRate
+      destination = {}
+      createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+      createScriptProcessor() {
+        probeProc = { onaudioprocess: null }
+        return Object.assign(probeProc, { connect() {}, disconnect() {} })
+      }
+      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+      async decodeAudioData() { return { duration: 0.2, sampleRate, getChannelData: () => new Float32Array(3200).fill(0.1) } }
+      async close() {}
+    }
+    class FakeBatchRecorder {
+      state: "inactive" | "recording" | "paused" = "inactive"
+      ondataavailable: ((event: { readonly data: Blob }) => void) | null = null
+      onstop: (() => void) | null = null
+      onerror: (() => void) | null = null
+      constructor(stream: MediaStream) { recorderStreams.push((stream as unknown as { id: string }).id) }
+      start() { this.state = "recording" }
+      stop() { this.state = "inactive"; this.onstop?.() }
+    }
+
+    const batch = await beginBrowserBatchDictation({
+      enumerateDevices: async () => linuxDevices,
+      getUserMedia: async c => ((c.audio as MediaTrackConstraints).deviceId ? concreteStream : defaultStream),
+      MediaRecorder: FakeBatchRecorder as unknown as Parameters<typeof beginBrowserBatchDictation>[0]["MediaRecorder"],
+      AudioContext: ProbeCtx as unknown as new () => AudioContext,
+      OfflineAudioContext: (class {}) as unknown as new (c: number, l: number, r: number) => OfflineAudioContext,
+    })
+
+    const fakeAudio = makeChromeBeepSignal(1300)
+    for (let off = 0; off + 320 <= fakeAudio.length; off += 320) {
+      probeProc!.onaudioprocess?.({ inputBuffer: { getChannelData: () => fakeAudio.subarray(off, off + 320) } })
+    }
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    assert.equal(defaultStopped, 1, "batch dictation must stop fake default stream on Chrome beep")
+    assert.deepEqual(recorderStreams, ["batch-default-fake", "batch-concrete-first"], "batch dictation must restart MediaRecorder on concrete[0]")
+    batch.abort()
+    assert.equal(concreteStopped, 1)
+  }
+})

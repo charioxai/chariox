@@ -442,3 +442,95 @@ test("row 2441: startUplink surfaces plain-English dictation messages instead of
     (err: Error) => /microphone is blocked/i.test(err.message) && err.message !== "denied",
   )
 })
+
+test("row 2530: Talk startUplink hot-swaps from opaque Linux default Chrome AUDIO_FAKE beep to concrete[0] without sending beep frames", async t => {
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator")
+  const prevAudioContext = (globalThis as { AudioContext?: unknown }).AudioContext
+  t.after(() => {
+    if (originalNavigator) Object.defineProperty(globalThis, "navigator", originalNavigator)
+    else delete (globalThis as Record<string, unknown>).navigator
+    ;(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioContext
+  })
+
+  const sr = 16_000
+  let defaultStopped = 0
+  let concreteStopped = 0
+  const gumRequests: unknown[] = []
+  const attachedStreams: string[] = []
+  const defaultStream = {
+    id: "talk-default-fake",
+    getTracks: () => [{ label: "Default", getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 } }],
+    getAudioTracks: () => [{ label: "Default", getSettings: () => ({ deviceId: "default" }), stop: () => { defaultStopped += 1 } }],
+  } as unknown as MediaStream
+  const concreteStream = {
+    id: "talk-concrete-first",
+    getTracks: () => [{ label: "First Mic", getSettings: () => ({ deviceId: "hw-first" }), stop: () => { concreteStopped += 1 } }],
+    getAudioTracks: () => [{ label: "First Mic", getSettings: () => ({ deviceId: "hw-first" }), stop: () => { concreteStopped += 1 } }],
+  } as unknown as MediaStream
+
+  let proc: { onaudioprocess: ((ev: { inputBuffer: { getChannelData: (c: number) => Float32Array } }) => void) | null } | null = null
+  class FakeCtx {
+    state = "running"
+    sampleRate = sr
+    destination = {}
+    resume() { return Promise.resolve() }
+    close() { return Promise.resolve() }
+    createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+    createMediaStreamSource(stream: MediaStream) {
+      attachedStreams.push((stream as unknown as { id: string }).id)
+      return { connect() {}, disconnect() {} }
+    }
+    createScriptProcessor() {
+      proc = { onaudioprocess: null }
+      return Object.assign(proc, { connect() {}, disconnect() {} })
+    }
+  }
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      mediaDevices: {
+        enumerateDevices: async () => [
+          { kind: "audioinput", deviceId: "default", groupId: "grp-default-hash", label: "Default" },
+          { kind: "audioinput", deviceId: "hw-first", groupId: "grp-first", label: "First Mic" },
+          { kind: "audioinput", deviceId: "hw-second", groupId: "grp-second", label: "Second Mic" },
+        ],
+        getUserMedia: async (constraints: MediaStreamConstraints) => {
+          const id = (constraints.audio as MediaTrackConstraints).deviceId ?? null
+          gumRequests.push(id)
+          return id === null ? defaultStream : concreteStream
+        },
+      },
+    },
+  })
+  ;(globalThis as { AudioContext?: unknown }).AudioContext = FakeCtx
+
+  const sent: Float32Array[] = []
+  const driver = createBrowserLiveAudioDriver()
+  const uplink = await driver.startUplink(chunk => sent.push(chunk))
+
+  // Feed 1300ms of Chrome AUDIO_FAKE 500ms 325Hz beep.
+  const fakeBuf = new Float32Array(Math.round((sr * 1300) / 1000))
+  for (const startMs of [480, 980]) {
+    const s0 = Math.round((sr * startMs) / 1000)
+    const s1 = Math.round((sr * (startMs + 100)) / 1000)
+    for (let i = s0; i < s1; i++) fakeBuf[i] = 0.55 * Math.sin((2 * Math.PI * 325 * (i - s0)) / sr)
+  }
+  for (let off = 0; off + 320 <= fakeBuf.length; off += 320) {
+    proc!.onaudioprocess!({ inputBuffer: { getChannelData: () => fakeBuf.subarray(off, off + 320) } })
+  }
+  await new Promise(resolve => setTimeout(resolve, 20))
+
+  assert.equal(defaultStopped, 1, "Talk must stop fake default stream on Chrome AUDIO_FAKE beep")
+  assert.deepEqual(gumRequests, [null, { exact: "hw-first" }], "Talk must fall back to concrete[0]")
+  assert.deepEqual(attachedStreams, ["talk-default-fake", "talk-concrete-first"])
+  assert.equal(sent.length, 0, "Talk must never transmit Chrome fake beep frames")
+
+  // Real audio from concrete[0] must flow after fallback.
+  const realTone = makeTone(320, 0.25, 880, sr)
+  proc!.onaudioprocess!({ inputBuffer: { getChannelData: () => realTone } })
+  assert.equal(sent.length, 1, "Talk must emit real mic audio after switching to concrete[0]")
+
+  uplink.stop()
+  assert.equal(concreteStopped, 1)
+})

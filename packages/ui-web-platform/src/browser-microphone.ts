@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Shared browser microphone opener (L5): resolves a concrete non-"default" audioinput deviceId
-// before calling getUserMedia so Chromium on Linux/PulseAudio never hits the AUDIO_FAKE
-// (FakeAudioInputStream 500 ms beep) fallback when the default source is a monitor or latched stale.
+// Shared browser microphone opener (L5): verifies a real audioinput exists before calling
+// getUserMedia so Chromium on Linux/PulseAudio never hits AUDIO_FAKE when no real mic is present,
+// honors an explicit settings deviceId first, otherwise opens the system default microphone so
+// Linux/PulseAudio/PipeWire respects the person's chosen mic and follows default switches.
 import { DictationRecorderError, type DictationFailure, type DictationRecorderEvents } from "@chariox/terminal-domain"
 
 const defaultStartTimeoutMs = 1_500
@@ -24,8 +25,169 @@ export interface RealMicrophoneEnvironment {
 
 export type ConcreteMicrophoneSelection =
   | { readonly kind: "concrete"; readonly deviceId: string }
+  | { readonly kind: "default"; readonly fallbackDeviceId: string }
   | { readonly kind: "needsPermission" }
   | { readonly kind: "none" }
+
+export type ChromeFakeBeepVerdict = "pending" | "real" | "fakeBeep"
+
+export interface ChromeFakeBeepDetector {
+  readonly state: ChromeFakeBeepVerdict
+  push(samples: Float32Array): ChromeFakeBeepVerdict
+}
+
+export interface RealMicrophoneSession {
+  readonly stream: MediaStream
+  /** Present only when an opaque Linux `"default"` track was opened and a concrete microphone exists as fallback. */
+  readonly fallbackToConcrete?: () => Promise<MediaStream>
+}
+
+/**
+ * Classifies whether an opaque Linux `"Default"` stream is Chromium's built-in `AUDIO_FAKE`
+ * fallback (`FakeAudioInputStream`: exact digital silence interrupted every ~500 ms by a short
+ * ~325 Hz tone burst when PulseAudio/PipeWire's default source is a loudspeaker monitor).
+ *
+ * Exits to `"real"` quickly on continuous audio, room noise, out-of-band frequencies, or quiet
+ * silence past the first-beep window so real microphones never trigger a false fallback.
+ */
+export function createChromeFakeBeepDetector(sampleRate: number): ChromeFakeBeepDetector {
+  let state: ChromeFakeBeepVerdict = Number.isFinite(sampleRate) && sampleRate > 0 ? "pending" : "real"
+  const windowMs = 20
+  const windowSamples = Math.max(1, Math.round((sampleRate * windowMs) / 1000))
+  const windowBuf = new Float32Array(windowSamples)
+  let windowFill = 0
+
+  let elapsedMs = 0
+  let nonSilentRunMs = 0
+  let interBurstSilenceMs = 0
+  let firstBurst: { readonly startMs: number; readonly freqHz: number } | null = null
+
+  let inBurst = false
+  let burstStartMs = 0
+  let burstDurationMs = 0
+  let burstPeakRms = 0
+  let burstWindowFreqs: number[] = []
+
+  const silenceRmsMax = 0.0025
+  const activeRmsMin = 0.015
+  const beepPeakRmsMin = 0.03
+  const maxNonSilentRunMs = 240
+  const firstBurstDeadlineMs = 850
+
+  const resetBurst = () => {
+    inBurst = false
+    burstStartMs = 0
+    burstDurationMs = 0
+    burstPeakRms = 0
+    burstWindowFreqs = []
+  }
+
+  const analyzeWindow = () => {
+    if (state !== "pending") return
+    let sumSq = 0
+    let posCrossings = 0
+    let prev = windowBuf[0]!
+    for (let i = 0; i < windowSamples; i++) {
+      const sample = windowBuf[i]!
+      sumSq += sample * sample
+      if (i > 0 && prev <= 0 && sample > 0) posCrossings += 1
+      prev = sample
+    }
+    const rms = Math.sqrt(sumSq / windowSamples)
+    const freqHz = (posCrossings * sampleRate) / windowSamples
+    const windowStartMs = elapsedMs
+    elapsedMs += windowMs
+
+    if (rms >= silenceRmsMax) {
+      nonSilentRunMs += windowMs
+      if (nonSilentRunMs > maxNonSilentRunMs) {
+        state = "real"
+        return
+      }
+      if (rms >= activeRmsMin) {
+        if (freqHz < 180 || freqHz > 580) {
+          state = "real"
+          return
+        }
+        if (!inBurst) {
+          inBurst = true
+          burstStartMs = windowStartMs
+          burstDurationMs = 0
+          burstPeakRms = 0
+          burstWindowFreqs = []
+        }
+        burstDurationMs += windowMs
+        if (rms > burstPeakRms) burstPeakRms = rms
+        burstWindowFreqs.push(freqHz)
+      } else if (inBurst) {
+        burstDurationMs += windowMs
+      }
+      return
+    }
+
+    nonSilentRunMs = 0
+    if (inBurst) {
+      const freqs = burstWindowFreqs
+      const duration = burstDurationMs
+      const peak = burstPeakRms
+      const start = burstStartMs
+      resetBurst()
+
+      if (freqs.length === 0 || duration < 20 || duration > maxNonSilentRunMs || peak < beepPeakRmsMin) {
+        state = "real"
+        return
+      }
+      const meanFreq = freqs.reduce((acc, f) => acc + f, 0) / freqs.length
+      const tonal = meanFreq >= 200
+        && meanFreq <= 540
+        && freqs.every(f => Math.abs(f - meanFreq) <= Math.max(70, meanFreq * 0.4))
+      if (!tonal) {
+        state = "real"
+        return
+      }
+      if (firstBurst === null) {
+        firstBurst = { startMs: start, freqHz: meanFreq }
+        interBurstSilenceMs = windowMs
+      } else {
+        const periodMs = start - firstBurst.startMs
+        const freqConsistent = Math.abs(meanFreq - firstBurst.freqHz) <= Math.max(80, firstBurst.freqHz * 0.25)
+        if (periodMs >= 400 && periodMs <= 600 && interBurstSilenceMs >= 160 && freqConsistent) {
+          state = "fakeBeep"
+        } else {
+          state = "real"
+        }
+        return
+      }
+    } else if (firstBurst !== null) {
+      interBurstSilenceMs += windowMs
+    }
+
+    if (firstBurst === null && elapsedMs >= firstBurstDeadlineMs) {
+      state = "real"
+    } else if (firstBurst !== null && elapsedMs >= firstBurst.startMs + 700) {
+      state = "real"
+    }
+  }
+
+  return {
+    get state() { return state },
+    push(samples: Float32Array): ChromeFakeBeepVerdict {
+      if (state !== "pending" || samples.length === 0) return state
+      let offset = 0
+      while (offset < samples.length && state === "pending") {
+        const take = Math.min(windowSamples - windowFill, samples.length - offset)
+        windowBuf.set(samples.subarray(offset, offset + take), windowFill)
+        windowFill += take
+        offset += take
+        if (windowFill === windowSamples) {
+          windowFill = 0
+          analyzeWindow()
+        }
+      }
+      return state
+    },
+  }
+}
 
 export function defaultMicrophoneEnvironment(): RealMicrophoneEnvironment {
   const view = globalThis as unknown as { navigator?: Navigator }
@@ -51,9 +213,37 @@ function isVirtualDefaultId(deviceId: string): boolean {
   return deviceId === "" || deviceId === "default" || deviceId === "communications"
 }
 
+function isMonitorLabel(label: string): boolean {
+  return /^monitor(\s+of\b|$)/i.test(label.trim())
+}
+
+function extractPreferredDeviceId(constraint: ConstrainDOMString | undefined): string | undefined {
+  if (typeof constraint === "string") return constraint
+  if (Array.isArray(constraint)) return constraint.find(id => typeof id === "string" && id.length > 0)
+  if (constraint && typeof constraint === "object") {
+    const exact = constraint.exact
+    if (typeof exact === "string") return exact
+    if (Array.isArray(exact)) return exact.find(id => typeof id === "string" && id.length > 0)
+    const ideal = constraint.ideal
+    if (typeof ideal === "string") return ideal
+    if (Array.isArray(ideal)) return ideal.find(id => typeof id === "string" && id.length > 0)
+  }
+  return undefined
+}
+
+function withoutDeviceId(constraints: MediaTrackConstraints): MediaTrackConstraints {
+  if (!("deviceId" in constraints)) return constraints
+  const { deviceId: _ignored, ...rest } = constraints
+  return rest
+}
+
 /**
- * Picks a concrete non-"default" audioinput deviceId while preserving the person's chosen
- * default microphone when multiple microphones are present.
+ * Selects which microphone to open:
+ * 1. An explicit non-virtual `preferredDeviceId` chosen in settings wins over the system default.
+ * 2. Otherwise, when a real microphone exists and the browser exposes a usable `"default"` entry
+ *    (not explicitly a monitor or unmatched `"Default - <name>"`), selects `"default"` so the OS
+ *    chosen microphone is opened and default-source changes are followed while listening.
+ * 3. Falls back to the first concrete microphone only when neither (1) nor (2) exists.
  * Returns `"needsPermission"` when the browser redacts deviceIds prior to permission grant,
  * and `"none"` when zero concrete microphones exist.
  */
@@ -81,22 +271,28 @@ export function selectConcreteMicrophone(
   const defaultEntry = audioInputs.find(device => device.deviceId === "default")
   if (defaultEntry) {
     const defaultLabel = defaultEntry.label ?? ""
-    const defaultName = defaultLabel.startsWith(defaultLabelPrefix)
+    const hasDefaultPrefix = defaultLabel.startsWith(defaultLabelPrefix)
+    const defaultName = hasDefaultPrefix
       ? defaultLabel.slice(defaultLabelPrefix.length)
       : ""
     const defaultGroup = defaultEntry.groupId ?? ""
 
-    if (defaultName && defaultGroup) {
-      const both = concrete.find(device => device.label === defaultName && device.groupId === defaultGroup)
-      if (both) return { kind: "concrete", deviceId: both.deviceId }
-    }
-    if (defaultName) {
-      const byLabel = concrete.find(device => device.label === defaultName)
-      if (byLabel) return { kind: "concrete", deviceId: byLabel.deviceId }
-    }
-    if (defaultGroup) {
-      const byGroup = concrete.find(device => device.groupId === defaultGroup)
-      if (byGroup) return { kind: "concrete", deviceId: byGroup.deviceId }
+    const matchedConcrete =
+      (defaultName && defaultGroup
+        ? concrete.find(device => device.label === defaultName && device.groupId === defaultGroup)
+        : undefined)
+      ?? (defaultName ? concrete.find(device => device.label === defaultName) : undefined)
+      ?? (defaultGroup ? concrete.find(device => device.groupId === defaultGroup) : undefined)
+
+    const defaultNamesNonMicrophone =
+      (hasDefaultPrefix && !matchedConcrete)
+      || (!matchedConcrete && isMonitorLabel(defaultLabel))
+
+    if (!defaultNamesNonMicrophone) {
+      return {
+        kind: "default",
+        fallbackDeviceId: matchedConcrete?.deviceId ?? concrete[0]!.deviceId,
+      }
     }
   }
 
@@ -176,9 +372,9 @@ async function requestStreamWithGuard(
   }
 }
 
-function rejectIfFakeTrack(stream: MediaStream): MediaStream {
+function rejectIfFakeTrack(stream: MediaStream, rejectMonitor = false): MediaStream {
   const track = typeof stream.getAudioTracks === "function" ? stream.getAudioTracks()[0] : undefined
-  if (track?.label && /\bfake\b/i.test(track.label)) {
+  if (track?.label && (/\bfake\b/i.test(track.label) || (rejectMonitor && isMonitorLabel(track.label)))) {
     stream.getTracks().forEach(t => t.stop())
     throw new DictationRecorderError("microphoneUnavailable")
   }
@@ -190,31 +386,55 @@ function isMissingDeviceError(error: unknown): boolean {
   return name === "OverconstrainedError" || name === "NotFoundError"
 }
 
+function isOpaqueLinuxDefault(devices: readonly RealMicrophoneDevice[]): boolean {
+  const audioInputs = devices.filter(device => device.kind === "audioinput")
+  const concrete = audioInputs.filter(device => !isVirtualDefaultId(device.deviceId))
+  const defaultEntry = audioInputs.find(device => device.deviceId === "default")
+  if (!defaultEntry || concrete.length === 0) return false
+  const defaultLabel = defaultEntry.label ?? ""
+  const defaultName = defaultLabel.startsWith(defaultLabelPrefix)
+    ? defaultLabel.slice(defaultLabelPrefix.length)
+    : ""
+  const defaultGroup = defaultEntry.groupId ?? ""
+  const matched =
+    (defaultName && defaultGroup
+      ? concrete.find(device => device.label === defaultName && device.groupId === defaultGroup)
+      : undefined)
+    ?? (defaultName ? concrete.find(device => device.label === defaultName) : undefined)
+    ?? (defaultGroup ? concrete.find(device => device.groupId === defaultGroup) : undefined)
+  return !matched
+}
+
+function isTrackVirtualDefault(stream: MediaStream): boolean {
+  const track = typeof stream.getAudioTracks === "function" ? stream.getAudioTracks()[0] : undefined
+  const activeId = typeof track?.getSettings === "function" ? track.getSettings().deviceId : undefined
+  return activeId === undefined || isVirtualDefaultId(activeId)
+}
+
 /**
- * Shared microphone acquisition for every page capture path (dictation, prompt barge-in,
- * incoming-call guidance, voice conversations, and remote browser calls).
- *
- * Always enumerates audio inputs freshly (so unplug/replug with a new deviceId works cleanly),
- * passes a concrete non-"default" deviceId to bypass Chromium's PulseAudio `default_source_is_monitor_`
- * AUDIO_FAKE fallback, preserves the user's chosen default mic, and throws `microphoneUnavailable`
- * immediately when no real microphone exists.
+ * Opens a microphone stream and, when Linux PulseAudio/PipeWire exposes an opaque `"Default"`
+ * entry whose real underlying source cannot be verified from metadata alone, returns a
+ * `fallbackToConcrete` opener so live capture can switch cleanly to the first concrete microphone
+ * if Chromium's `AUDIO_FAKE` 500 ms beep is detected.
  */
-export async function openRealMicrophoneStream(
+export async function openRealMicrophoneSession(
   audioConstraints: MediaTrackConstraints,
   env: RealMicrophoneEnvironment = defaultMicrophoneEnvironment(),
   events?: DictationRecorderEvents,
-): Promise<MediaStream> {
+): Promise<RealMicrophoneSession> {
   if (!env.getUserMedia) {
     throw new DictationRecorderError("microphoneUnavailable")
   }
-  const preferredDeviceId = typeof audioConstraints.deviceId === "string"
-    ? audioConstraints.deviceId
-    : undefined
+  const preferredDeviceId = extractPreferredDeviceId(audioConstraints.deviceId)
 
-  const openDirect = async (constraints: MediaTrackConstraints, expectPrompt = false): Promise<MediaStream> => {
+  const openDirect = async (
+    constraints: MediaTrackConstraints,
+    expectPrompt = false,
+    rejectMonitor = false,
+  ): Promise<MediaStream> => {
     try {
       const stream = await requestStreamWithGuard(env.getUserMedia!, { audio: constraints }, env, events, expectPrompt)
-      return rejectIfFakeTrack(stream)
+      return rejectIfFakeTrack(stream, rejectMonitor)
     } catch (error) {
       if (error instanceof DictationRecorderError) throw error
       throw new DictationRecorderError(captureMicrophoneFailure(error))
@@ -222,19 +442,57 @@ export async function openRealMicrophoneStream(
   }
 
   if (!env.enumerateDevices) {
-    return await openDirect(audioConstraints)
+    return { stream: await openDirect(audioConstraints) }
   }
 
   let devices: readonly RealMicrophoneDevice[]
   try {
     devices = await env.enumerateDevices()
   } catch {
-    return await openDirect(audioConstraints)
+    return { stream: await openDirect(audioConstraints) }
+  }
+
+  const openConcreteFallback = async (fallbackDeviceId: string): Promise<MediaStream> => {
+    let targetId = fallbackDeviceId
+    try {
+      const freshDevices = await env.enumerateDevices!()
+      const freshConcrete = freshDevices.filter(device => device.kind === "audioinput" && !isVirtualDefaultId(device.deviceId))
+      if (freshConcrete.length === 0) {
+        throw new DictationRecorderError("microphoneUnavailable")
+      }
+      targetId = freshConcrete.find(device => device.deviceId === fallbackDeviceId)?.deviceId ?? freshConcrete[0]!.deviceId
+    } catch (error) {
+      if (error instanceof DictationRecorderError) throw error
+    }
+    return await openDirect({ ...audioConstraints, deviceId: { exact: targetId } })
+  }
+
+  const wrapDefaultSession = (
+    stream: MediaStream,
+    currentDevices: readonly RealMicrophoneDevice[],
+    fallbackDeviceId: string,
+  ): RealMicrophoneSession => {
+    if (isOpaqueLinuxDefault(currentDevices) && isTrackVirtualDefault(stream)) {
+      return { stream, fallbackToConcrete: () => openConcreteFallback(fallbackDeviceId) }
+    }
+    return { stream }
   }
 
   const selection = selectConcreteMicrophone(devices, preferredDeviceId)
   if (selection.kind === "none") {
     throw new DictationRecorderError("microphoneUnavailable")
+  }
+
+  if (selection.kind === "default") {
+    try {
+      const stream = await openDirect(withoutDeviceId(audioConstraints), false, true)
+      return wrapDefaultSession(stream, devices, selection.fallbackDeviceId)
+    } catch (error) {
+      if (error instanceof DictationRecorderError && error.failure === "microphoneUnavailable") {
+        return { stream: await openConcreteFallback(selection.fallbackDeviceId) }
+      }
+      throw error
+    }
   }
 
   if (selection.kind === "concrete") {
@@ -245,7 +503,7 @@ export async function openRealMicrophoneStream(
         env,
         events,
       )
-      return rejectIfFakeTrack(stream)
+      return { stream: rejectIfFakeTrack(stream) }
     } catch (error) {
       // If the mic was unplugged/replugged between enumerateDevices and getUserMedia, re-enumerate once.
       if (isMissingDeviceError(error)) {
@@ -256,37 +514,74 @@ export async function openRealMicrophoneStream(
           throw new DictationRecorderError("microphoneUnavailable")
         }
         const retrySelection = selectConcreteMicrophone(freshDevices, preferredDeviceId)
-        if (retrySelection.kind !== "concrete") {
-          throw new DictationRecorderError("microphoneUnavailable")
+        if (retrySelection.kind === "concrete") {
+          return { stream: await openDirect({ ...audioConstraints, deviceId: { exact: retrySelection.deviceId } }) }
         }
-        return await openDirect({ ...audioConstraints, deviceId: { exact: retrySelection.deviceId } })
+        if (retrySelection.kind === "default") {
+          try {
+            const stream = await openDirect(withoutDeviceId(audioConstraints), false, true)
+            return wrapDefaultSession(stream, freshDevices, retrySelection.fallbackDeviceId)
+          } catch (defaultError) {
+            if (defaultError instanceof DictationRecorderError && defaultError.failure === "microphoneUnavailable") {
+              return { stream: await openConcreteFallback(retrySelection.fallbackDeviceId) }
+            }
+            throw defaultError
+          }
+        }
+        throw new DictationRecorderError("microphoneUnavailable")
       }
       if (error instanceof DictationRecorderError) throw error
       throw new DictationRecorderError(captureMicrophoneFailure(error))
     }
   }
 
-  // Permission not yet granted: ask once (without timing out the browser's permission prompt even when permissions.query is unavailable), then re-enumerate to ensure we hold a concrete real mic.
-  const initial = await openDirect(audioConstraints, true)
+  // Permission not yet granted: ask once (without timing out the browser's permission prompt even when permissions.query is unavailable), then re-enumerate to verify a real mic exists and honor explicit settings or bypass a monitor default.
+  const initial = await openDirect(withoutDeviceId(audioConstraints), true)
   let postDevices: readonly RealMicrophoneDevice[]
   try {
     postDevices = await env.enumerateDevices()
   } catch {
-    return initial
+    return { stream: initial }
   }
   const postSelection = selectConcreteMicrophone(postDevices, preferredDeviceId)
   if (postSelection.kind === "none") {
     initial.getTracks().forEach(track => track.stop())
     throw new DictationRecorderError("microphoneUnavailable")
   }
+  if (postSelection.kind === "default") {
+    const track = typeof initial.getAudioTracks === "function" ? initial.getAudioTracks()[0] : undefined
+    if (track?.label && isMonitorLabel(track.label)) {
+      initial.getTracks().forEach(t => t.stop())
+      return { stream: await openDirect({ ...audioConstraints, deviceId: { exact: postSelection.fallbackDeviceId } }) }
+    }
+    return wrapDefaultSession(initial, postDevices, postSelection.fallbackDeviceId)
+  }
   if (postSelection.kind === "concrete") {
     const track = typeof initial.getAudioTracks === "function" ? initial.getAudioTracks()[0] : undefined
     const activeId = typeof track?.getSettings === "function" ? track.getSettings().deviceId : undefined
-    if (activeId && !isVirtualDefaultId(activeId)) {
-      return initial
+    if (activeId === postSelection.deviceId) {
+      return { stream: initial }
     }
     initial.getTracks().forEach(t => t.stop())
-    return await openDirect({ ...audioConstraints, deviceId: { exact: postSelection.deviceId } })
+    return { stream: await openDirect({ ...audioConstraints, deviceId: { exact: postSelection.deviceId } }) }
   }
-  return initial
+  return { stream: initial }
+}
+
+/**
+ * Shared microphone acquisition for every page capture path (dictation, prompt barge-in,
+ * incoming-call guidance, voice conversations, and remote browser calls).
+ *
+ * Enumerates audio inputs freshly before opening so zero real microphones fail immediately
+ * with `microphoneUnavailable` without triggering Chromium's AUDIO_FAKE fallback, respects
+ * any explicit settings `deviceId` over the system default, otherwise opens the system default
+ * microphone so OS/PulseAudio/PipeWire choices and live default switches are followed, and
+ * falls back to a concrete microphone only when neither exists or `"default"` fails/is unusable.
+ */
+export async function openRealMicrophoneStream(
+  audioConstraints: MediaTrackConstraints,
+  env: RealMicrophoneEnvironment = defaultMicrophoneEnvironment(),
+  events?: DictationRecorderEvents,
+): Promise<MediaStream> {
+  return (await openRealMicrophoneSession(audioConstraints, env, events)).stream
 }
