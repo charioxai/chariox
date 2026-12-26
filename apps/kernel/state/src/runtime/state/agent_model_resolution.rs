@@ -386,6 +386,19 @@ impl KernelRuntimeState {
         if has_prior_run {
             return Ok(());
         }
+        // When primary account admission is refused (either because a usable substitute will
+        // serve the turn instead of the primary, or because the primary account itself is
+        // unauthenticated/exhausted), do not validate or refuse the primary's model ahead of
+        // substitute fallback or the named account refusal.
+        if (family != "opencode"
+            || crate::account_profile::is_opencode_go_model(Some(stored_model)))
+            && !matches!(
+                self.owned.admit_agent_account(agent, None, "submit prompt"),
+                Ok(false)
+            )
+        {
+            return Ok(());
+        }
         let registry = self.provider_account_profile_registry();
         let account_selection = agent.provider_account_profile();
         let account_owner = crate::account_profile::provider_account_authority_owner_for_profile(

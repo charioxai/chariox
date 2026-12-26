@@ -1259,9 +1259,10 @@ impl KernelRuntimeState {
         } else {
             match self
                 .owned
-                .require_agent_account_authenticated(target, None, "send agent message")
+                .admit_agent_account(target, None, "send agent message")
             {
-                Ok(()) => self.validate_unstarted_agent_model(target).await,
+                Ok(true) => Ok(()),
+                Ok(false) => self.validate_unstarted_agent_model(target).await,
                 Err(error) => Err(error),
             }
         } {
