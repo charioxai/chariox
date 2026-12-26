@@ -207,6 +207,10 @@ impl DeviceServices {
         None
     }
 
+    pub fn talk_to(&self) -> Option<crate::local::LockTalkAgent> {
+        self.lock.talk_to()
+    }
+
     pub fn show_talk(&self, _talk: Option<crate::local::LockTalk>) {}
 
     /// Only the device-event task runs it, which runs off Linux only in tests.

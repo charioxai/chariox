@@ -376,17 +376,27 @@ impl KernelRuntimeState {
         })
     }
 
-    /// The name of `target`'s agent when it is in that Room.
+    /// The name of `target`'s agent when it is in that Room. For an Assistant thread, returns
+    /// the Assistant's current name so Talk always shows whom the person chose (even after renames).
     pub fn voice_agent_name(
         &self,
         target: &crate::local::VoiceConversationTarget,
     ) -> Option<String> {
-        self.owned
+        let agent = self
+            .owned
             .agent_store
             .get_agent(&target.agent_id)
             .ok()
-            .filter(|agent| agent.session_id() == target.session_id)
-            .map(|agent| agent.alias().unwrap_or(agent.agent_ref()).to_owned())
+            .filter(|agent| agent.session_id() == target.session_id)?;
+        if let Ok(session) = self.owned.session_store.get_session(&target.session_id) {
+            if let Some(assistant) = session.assistant() {
+                let name = assistant.name.trim();
+                if !name.is_empty() {
+                    return Some(name.to_owned());
+                }
+            }
+        }
+        Some(agent.alias().unwrap_or(agent.agent_ref()).to_owned())
     }
 
     pub fn voice_conversations(&self) -> &Arc<crate::voice::conversation::VoiceConversations> {

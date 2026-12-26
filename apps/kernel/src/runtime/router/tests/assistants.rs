@@ -2084,3 +2084,220 @@ async fn row_463_switching_assistant_provider_away_and_back_restores_conversatio
         assert_eq!(agent.provider_resume_state().claude_session_id(), None);
     }
 }
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2507_chosen_second_assistant_survives_kernel_restart_for_double_press_and_talk() {
+    async fn device_screen(
+        router: &CommandRouter,
+        value: serde_json::Value,
+        same_computer: bool,
+    ) -> Result<LocalDaemonResponse, DaemonError> {
+        let request: LocalDaemonRequest = serde_json::from_value(value).unwrap();
+        let mut command = KernelCommand::from_local_request(
+            format!("assistants-screen-{}", rand::random::<u64>()),
+            None,
+            None,
+            &request,
+        );
+        command.same_computer = same_computer;
+        command.caller = router
+            .local_terminal_caller(KernelCommandSource::LocalIpc, "assistants-screen")
+            .await;
+        router.dispatch(command, request).await
+    }
+
+    let home = crate::test_support::TestWorktree::new("assistants_row2507_restart");
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = home.path().join("config.toml");
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config.clone()).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let (provider, model) = CHOICES;
+
+    let AssistantsResult::Ensured {
+        assistant: first, ..
+    } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "ensure_default", "provider": provider, "model": model,
+        }),
+    )
+    .await
+    else {
+        panic!("expected default assistant")
+    };
+    let AssistantsResult::Created { assistant: second } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "create", "name": "Work", "provider": provider, "model": model,
+        }),
+    )
+    .await
+    else {
+        panic!("expected second assistant")
+    };
+    let AssistantsResult::Updated { assistant: second } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "rename", "assistant_id": second.assistant_id, "name": "Studio",
+        }),
+    )
+    .await
+    else {
+        panic!("expected renamed second assistant")
+    };
+    assert_ne!(first.thread.session_id, second.thread.session_id);
+    assert_eq!(second.name, "Studio");
+
+    // Choose the second assistant on this device's unlocked screen.
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock { lock },
+    } = device_screen(
+        &router,
+        serde_json::json!({
+            "Device": {
+                "command": {
+                    "op": "lock",
+                    "action": "talk_to",
+                    "agent": {
+                        "session_id": second.thread.session_id,
+                        "agent_id": second.thread.agent_id,
+                    }
+                }
+            }
+        }),
+        true,
+    )
+    .await
+    .expect("talk_to must succeed on unlocked device screen")
+    else {
+        panic!("expected DeviceResult::Lock")
+    };
+    assert_eq!(
+        lock.talk_to,
+        Some(crate::local::LockTalkAgent {
+            session_id: second.thread.session_id.clone(),
+            agent_id: second.thread.agent_id.clone(),
+        })
+    );
+
+    drop(router);
+    drop(app);
+
+    // Restart the kernel from the same durable state & config.
+    let restarted_app = Arc::new(Mutex::new(
+        crate::test_support::bootstrap_after_test_owner_exit(config).await,
+    ));
+    let restarted = CommandRouter::with_interactive_capacity(Arc::clone(&restarted_app), 4);
+    let status_req = serde_json::json!({
+        "Device": { "command": { "op": "lock", "action": "status" } }
+    });
+    // Unlocked device screen receives the persisted talk_to; remote clients do not.
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock { lock: local_lock },
+    } = device_screen(&restarted, status_req.clone(), true)
+        .await
+        .expect("local lock status")
+    else {
+        panic!("expected DeviceResult::Lock")
+    };
+    assert_eq!(
+        local_lock.talk_to,
+        Some(crate::local::LockTalkAgent {
+            session_id: second.thread.session_id.clone(),
+            agent_id: second.thread.agent_id.clone(),
+        }),
+        "restarted kernel must return persisted talk_to to its own unlocked screen"
+    );
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock { lock: remote_lock },
+    } = device_screen(&restarted, status_req.clone(), false)
+        .await
+        .expect("remote lock status")
+    else {
+        panic!("expected DeviceResult::Lock")
+    };
+    assert_eq!(
+        remote_lock.talk_to, None,
+        "remote screens must not receive the device's local talk_to"
+    );
+
+    // Double press (press_to_talk::talk_agent) must still route to Studio, not default Assistant.
+    let owner_id = restarted.runtime_state.kernel_owner_user_id();
+    assert_eq!(
+        restarted
+            .runtime_state
+            .press_to_talk_target_for_test(&owner_id),
+        Some((
+            second.thread.session_id.clone(),
+            second.thread.agent_id.clone(),
+            "Studio".to_owned(),
+        )),
+        "after kernel restart, double press must still go to the chosen second assistant"
+    );
+
+    // While locked, LockState.talk_to is omitted from status, yet double press still goes to Studio.
+    device_screen(
+        &restarted,
+        serde_json::json!({ "Device": { "command": { "op": "lock", "action": "lock" } } }),
+        true,
+    )
+    .await
+    .expect("lock device");
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock { lock: locked_state },
+    } = device_screen(&restarted, status_req, true)
+        .await
+        .expect("locked status")
+    else {
+        panic!("expected DeviceResult::Lock")
+    };
+    assert!(locked_state.locked);
+    assert_eq!(
+        locked_state.talk_to, None,
+        "talk_to is omitted while locked"
+    );
+    assert_eq!(
+        restarted
+            .runtime_state
+            .press_to_talk_target_for_test(&owner_id),
+        Some((
+            second.thread.session_id.clone(),
+            second.thread.agent_id.clone(),
+            "Studio".to_owned(),
+        ))
+    );
+
+    // Starting live Talk on the chosen (and renamed) assistant must show its current assistant name ("Studio").
+    let voice_name = restarted
+        .runtime_state
+        .voice_conversation_agent_name(
+            &owner_id,
+            &crate::local::VoiceConversationTarget {
+                session_id: second.thread.session_id.clone(),
+                agent_id: second.thread.agent_id.clone(),
+            },
+        )
+        .expect("voice conversation target must resolve after restart");
+    assert_eq!(
+        voice_name, "Studio",
+        "Talk must show the chosen assistant's current name, not a stale agent alias"
+    );
+
+    // Removing the chosen second assistant falls back cleanly to the default assistant.
+    owner(
+        &restarted,
+        serde_json::json!({
+            "Assistants": { "action": "delete", "assistant_id": second.assistant_id }
+        }),
+    )
+    .await
+    .expect("delete second assistant");
+    assert_eq!(
+        restarted
+            .runtime_state
+            .press_to_talk_target_for_test(&owner_id),
+        Some((first.thread.session_id, first.thread.agent_id, first.name,)),
+        "after deleting the chosen assistant, double press must fall back to the default assistant"
+    );
+}

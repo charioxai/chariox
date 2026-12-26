@@ -142,6 +142,32 @@ test("parseDeviceLockState parses privacy-safe notifications and strips unexpect
   ])
 })
 
+test("parseDeviceLockState preserves valid talk_to target and ignores malformed ones", () => {
+  const base = {
+    pin_configured: false,
+    locked: false,
+    chariox_locked: false,
+    shell_locked: false,
+    screen_blanked: false,
+    failed_attempts: 0,
+    enforced_for_client: true,
+  }
+  const valid = deviceLockResource.sanitize({
+    result: {
+      op: "lock",
+      lock: { ...base, talk_to: { session_id: "hidden-asst-2", agent_id: "agent-asst-2" } },
+    },
+  })
+  assert.deepEqual(valid?.talk_to, { session_id: "hidden-asst-2", agent_id: "agent-asst-2" })
+  const malformed = deviceLockResource.sanitize({
+    result: {
+      op: "lock",
+      lock: { ...base, talk_to: { session_id: "", agent_id: "agent-asst-2" } },
+    },
+  })
+  assert.equal(malformed?.talk_to, undefined)
+})
+
 test("parseDeviceLockState parses protocol 1041 do_not_disturb and keeps LockState.cards for the lock screen, which keeps only well-formed cards", () => {
   const parsed = deviceLockResource.sanitize({
     result: {

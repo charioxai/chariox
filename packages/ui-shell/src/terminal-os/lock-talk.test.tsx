@@ -235,3 +235,154 @@ test("an unlocked phone asks once whether it may be talked to while locked, and 
   assert.deepEqual(asked.at(-1), { op: "lock", action: "set_talk_while_locked", on: true })
   assert.equal(question(), null, "it is answered")
 })
+
+test("row 2507: choosing a second assistant on the phone persists in the kernel, survives page/kernel restart on Home bar and Talk, and both show who receives it", async t => {
+  const first = {
+    assistant_id: "asst-default",
+    name: "Assistant",
+    is_default: true,
+    default_since_ms: 1000,
+    machine_name: "k1",
+    provider: "codex",
+    model: "gpt-5",
+    account_profile: null,
+    status: "idle" as const,
+    last_active_ms: null,
+    thread: { session_id: "hidden-asst-1", agent_id: "agent-asst-1" },
+    created_at_ms: 1000,
+  }
+  const second = {
+    assistant_id: "asst-work",
+    name: "Work",
+    is_default: false,
+    default_since_ms: null,
+    machine_name: "k1",
+    provider: "codex",
+    model: "gpt-5",
+    account_profile: null,
+    status: "idle" as const,
+    last_active_ms: null,
+    thread: { session_id: "hidden-asst-2", agent_id: "agent-asst-2" },
+    created_at_ms: 2000,
+  }
+  const url = "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32"
+
+  // Session 1: choose the second assistant ("Work") and return to Home.
+  let savedTalkTo: { session_id: string; agent_id: string } | undefined
+  {
+    const shell = await mount(t, {
+      compact: true,
+      localKernelId: id("k1"),
+      url,
+      beforeStart: parts => { parts.kernel.assistants = [first, second] },
+    })
+    const asked: Record<string, unknown>[] = []
+    let lock: Record<string, unknown> = { ...locked, locked: false, chariox_locked: false, talk_while_locked: true }
+    const send = shell.kernel.send.bind(shell.kernel)
+    shell.kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+      const command = (request as { Device?: { command?: Record<string, unknown> } }).Device?.command
+      if (command?.op === "lock" && command.action === "talk_to") {
+        asked.push(command)
+        savedTalkTo = command.agent as { session_id: string; agent_id: string } | undefined
+        lock = { ...lock, ...(savedTalkTo ? { talk_to: savedTalkTo } : {}) }
+        if (!savedTalkTo) delete lock.talk_to
+        return { Device: { result: { op: "lock", lock } } } as T
+      }
+      return send<T>(request)
+    }
+    const pushLock = async () => {
+      await act(async () => {
+        shell.kernel.emit({
+          event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: JSON.stringify(lock),
+          body: { snapshot: { data: { result: { op: "lock", lock } } } },
+        } as never)
+      })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    }
+    await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1101 }))
+    await shell.kernel.pushResources()
+    await pushLock()
+
+    // Open Start / Agents panel and choose the second assistant ("Work").
+    await shell.click("[data-dock-start]")
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    const workBtn = [...shell.doc.querySelectorAll<HTMLButtonElement>("button")].find(b => b.textContent?.includes("Work"))
+    assert.ok(workBtn, "Agents panel lists the second assistant Work")
+    await act(async () => { workBtn.click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    await pushLock()
+
+    // Close the floating assistant window back to the Home screen.
+    const closeAssistant = shell.doc.querySelector<HTMLButtonElement>("[aria-label='Close assistant']")
+    if (closeAssistant) {
+      await act(async () => { closeAssistant.click() })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+      await pushLock()
+    }
+
+    assert.deepEqual(savedTalkTo, { session_id: second.thread.session_id, agent_id: second.thread.agent_id }, "kernel keeps Work as talk_to on Home screen")
+    const input = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+    assert.equal(input.placeholder, "Ask Work…", "Home bar shows whom you talk to")
+    const talkBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-voice-conversation']")!
+    assert.match(talkBtn.getAttribute("aria-label") ?? "", /Work/, "Talk button names who receives it")
+  }
+
+  // Session 2: fresh page after kernel + page restart; kernel reports saved talk_to = Work.
+  {
+    const shell = await mount(t, {
+      compact: true,
+      localKernelId: id("k1"),
+      url,
+      beforeStart: parts => { parts.kernel.assistants = [first, second] },
+    })
+    const asked: Record<string, unknown>[] = []
+    let lock: Record<string, unknown> = {
+      ...locked,
+      locked: false,
+      chariox_locked: false,
+      talk_while_locked: true,
+      talk_to: savedTalkTo,
+    }
+    const send = shell.kernel.send.bind(shell.kernel)
+    shell.kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+      const command = (request as { Device?: { command?: Record<string, unknown> } }).Device?.command
+      if (command?.op === "lock" && command.action === "talk_to") {
+        asked.push(command)
+        return { Device: { result: { op: "lock", lock } } } as T
+      }
+      return send<T>(request)
+    }
+    const pushLock = async () => {
+      await act(async () => {
+        shell.kernel.emit({
+          event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: JSON.stringify(lock),
+          body: { snapshot: { data: { result: { op: "lock", lock } } } },
+        } as never)
+      })
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    }
+    await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1101 }))
+    await shell.kernel.pushResources()
+    await pushLock()
+
+    // Reloaded page must NEVER clear the kernel's saved talk_to back to default/None.
+    assert.equal(asked.some(cmd => !cmd.agent), false, "reloaded page must not clobber kernel talk_to with None")
+    const input = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+    assert.equal(input.placeholder, "Ask Work…", "after restart, Home bar still targets Work")
+    // Focusing and typing keeps Work visible in the bar even after the placeholder disappears.
+    await act(async () => { input.focus() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+    assert.match(shell.doc.querySelector("[data-prompt-recipient]")?.textContent ?? "", /Work/, "expanded bar keeps showing whom you talk to")
+
+    // Clicking Talk targets Work (not default Assistant) and shows Work on the voice pill.
+    const talkBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-voice-conversation']")!
+    assert.match(talkBtn.getAttribute("aria-label") ?? "", /Work/, "after restart, Talk button still names Work")
+    await act(async () => { talkBtn.click() })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+    const startCmd = shell.kernel.voiceConversations.find(cmd => cmd.op === "start") as { op: string; target?: { session_id: string; agent_id: string } } | undefined
+    assert.deepEqual(startCmd?.target, { session_id: second.thread.session_id, agent_id: second.thread.agent_id }, "Talk starts on Work, not the default Assistant")
+    const pill = shell.doc.querySelector<HTMLElement>("[data-voice-conversation-pill]")
+    assert.ok(pill, "Talk pill renders")
+    assert.match(pill.querySelector(".voice-pill-agent")?.textContent ?? "", /Work/, "Talk pill shows Work receives it")
+  }
+})

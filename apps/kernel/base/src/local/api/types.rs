@@ -1014,4 +1014,5 @@ pub use workspace::*;
 ///   brings what several accounts of one person made on this kernel together, after an approval by each of them.
 ///
 /// Local 1100 (row 2214, relay peer unchanged): CallPolicy drops outbound_requires_confirmation and outbound_allowed_numbers.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1100;
+/// Local 1101 (row 2507, relay peer unchanged): LockState.talk_to exposes the persisted target agent for this device's own unlocked screen so Home bar, Talk and double press keep the chosen assistant across kernel and page restarts.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1101;

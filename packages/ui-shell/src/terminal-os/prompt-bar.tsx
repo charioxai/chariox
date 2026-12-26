@@ -175,6 +175,7 @@ type PromptBarProps = {
   readonly machineContributions?: MachineContributions | undefined
   readonly assistants?: readonly PersonAssistantRow[] | undefined
   readonly assistantFocus?: { readonly key: string; readonly row: PersonAssistantRow | null } | null | undefined
+  readonly homeAssistant?: PersonAssistantRow | null | undefined
   readonly shellPerson: { readonly current: { readonly acting: boolean; readonly picks: number } }
   readonly canEnsureDefaultAssistant?: boolean | undefined
   readonly onEnsureDefaultAssistant?: ((draft: EnsureDefaultAssistantInput) => Promise<PersonAssistantRow | null>) | undefined
@@ -223,6 +224,7 @@ function samePromptBarInnerProps(prev: PromptBarInnerProps, next: PromptBarInner
     && prev.machineContributions === next.machineContributions
     && prev.assistants === next.assistants
     && prev.assistantFocus === next.assistantFocus
+    && prev.homeAssistant === next.homeAssistant
     && prev.shellPerson === next.shellPerson
     && prev.canEnsureDefaultAssistant === next.canEnsureDefaultAssistant
     && prev.onEnsureDefaultAssistant === next.onEnsureDefaultAssistant
@@ -336,7 +338,7 @@ export function promptAgentsSignature(agents: ReturnType<Navigator["agents"]["ge
   return parts.join("\x1e")
 }
 
-const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
+const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus, homeAssistant, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
   // The Room just created and its first agent are known before the Navigator lists them.
   const [opening, setOpening] = useState<(AgentRef & { readonly title: string }) | null>(null)
@@ -362,8 +364,14 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const kernels = useMemo(() => { void kernelsSig; return navigator.kernels.get() }, [navigator, kernelsSig])
   const supportsInitialAssistant = (canEnsureDefaultAssistant ?? (onEnsureDefaultAssistant !== undefined)) && onEnsureDefaultAssistant !== undefined
   const deskMachine = selectedMachine ?? listedKernelIds(kernels)[0] ?? null
-  // The desk proposes the default assistant of its machine, never another machine's.
-  const recipientLive: RecipientLive = { defaultOn: kernelId => defaultAssistantOf(kernelId ? assistants.filter(row => row.kernel_id === kernelId) : assistants), canEnsure: supportsInitialAssistant }
+  // The desk proposes the person's chosen Home assistant on this machine, falling back to its default assistant.
+  const recipientLive: RecipientLive = {
+    defaultOn: kernelId => {
+      if (homeAssistant && (!kernelId || homeAssistant.kernel_id === kernelId)) return homeAssistant
+      return defaultAssistantOf(kernelId ? assistants.filter(row => row.kernel_id === kernelId) : assistants)
+    },
+    canEnsure: supportsInitialAssistant,
+  }
   // Row 1135: with nothing in front the composer proposes the default assistant, on every layout; the agent last focused is
   // kept only for a Browser window (shellPromptContext). On the phone, a standalone Browser window hides any background Room
   // behind it, so ignore stale remembered Room focus when this machine has or can ensure an Assistant. A phone's home has no carried agent either.
@@ -1929,7 +1937,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     onPointerDownCapture={event => {
       // Keep the keyboard and the tapped control in place until its click opens the picker or sends; mic taps collapse the phone keyboard.
       const targetEl = event.target as Element
-      if (phone.active && phone.focused && targetEl.closest(".prompt-box button, .prompt-settings button") && !targetEl.closest("[data-action='toggle-microphone'], [data-action='cancel-dictation']")) event.preventDefault()
+      if (phone.active && phone.focused && targetEl.closest(".prompt-box button, .prompt-settings button") && !targetEl.closest("[data-action='toggle-microphone'], [data-action='cancel-dictation'], [data-action='toggle-voice-conversation']")) event.preventDefault()
     }}>
     {phone.active && phone.folded ? <button type="button" className="phone-show-prompt" data-action="show-prompt" onClick={() => { flushSync(() => phone.fold(false)); input.current?.focus() }}>Show prompt</button> : null}
     <SkillPickerMenu key={`skills:${id}`} phone={phone.active} picker={skills} />
@@ -1993,6 +2001,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           ? <button type="button" className="prompt-icon-button prompt-plus" data-action="cancel-dictation" data-tooltip="Cancel dictation" aria-label="Cancel dictation" onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={cancelDictationSession}><Icon name="close" /></button>
           : <button type="button" ref={plus} className="prompt-icon-button prompt-plus" data-action="prompt-plus" data-tooltip="Add to the prompt" aria-label="Add to the prompt" aria-haspopup="menu" aria-expanded={panel === "plus"} onClick={() => { setPlusOrigin("button"); setPanel(panel === "plus" ? null : "plus") }}><Icon name="plus" /></button>}
         <div className="prompt-controls-settings">
+          {matchedAssistant ? <span className="prompt-recipient" data-prompt-recipient={matchedAssistantName} title={`Talking to ${matchedAssistantName}`}>{matchedAssistantName}</span> : null}
           {target.kind === "newRoom" ? <NewRoomPromptSettings assistantMode={firstDefaultAssistantMode} phone={compact} onPhoneSheetChange={setPhoneSheetOpen} openNewRoom={openNewRoomSettings} navigator={navigator} preferred={target.kernelId ?? selectedMachine} selection={newRoomSelection} change={setNewRoomSelection} picked={onNewRoomPicked} /> : null}
           {agent ? <PromptSettings key={JSON.stringify(agent)} assistantMode={activeAssistant !== null} phone={compact} onPhoneSheetChange={setPhoneSheetOpen} machineNote={machineNote} navigator={navigator} agent={agent} route={usage?.route} workspaceLocation={listedAgent?.location ?? undefined} working={listedAgent?.working === true} kernelName={listedKernel?.name ?? agent.kernelId} /> : null}
         </div>
@@ -2000,7 +2009,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         <span className="prompt-toolbar">
           <PromptFileInput inputRef={fileInput} onFiles={onFileInput} />
           <Suspense fallback={null}><PromptSound navigator={navigator} storage={storage} principal={principal} focusedAgent={agent} kernelId={dictationKernel} openVoiceSettings={openDictationSettings} notify={notify} player={voicePlayer} dictationRecorder={dictationRecorder} speakerBridgeRef={voiceSpeaker} isDictating={dictation.phase !== "idle"} suspended={voiceConversationActive} onBargeIn={handoff => { if (phone.active) input.current?.blur(); else input.current?.focus(); dictation.startFromBargeIn(handoff) }} /></Suspense>
-          <Suspense fallback={null}><PromptVoiceConversation navigator={navigator} target={agent ?? (() => { const fallback = recipientLive.defaultOn(deskMachine); return fallback?.session_id && fallback.agent_id ? { kernelId: fallback.kernel_id, sessionId: fallback.session_id, agentId: fallback.agent_id } : null })()} phone={phone.active} onBeforeStart={() => { setVoiceConversationActive(true); voiceSpeaker.current?.stopNow(); if (dictation.phase !== "idle") cancelDictationSession() }} onActiveChange={setVoiceConversationActive} endRef={voiceConversationEndRef} notify={notify} host={phone.bar.current?.closest<HTMLElement>(".shell") ?? null} audioDriver={voiceAudioDriver} /></Suspense>
+          <Suspense fallback={null}><PromptVoiceConversation navigator={navigator} target={agent ?? (() => { const fallback = recipientLive.defaultOn(deskMachine); return fallback?.session_id && fallback.agent_id ? { kernelId: fallback.kernel_id, sessionId: fallback.session_id, agentId: fallback.agent_id } : null })()} targetName={matchedAssistantName || agentDisplayName || undefined} phone={phone.active} onBeforeStart={() => { if (phone.active) input.current?.blur(); setVoiceConversationActive(true); voiceSpeaker.current?.stopNow(); if (dictation.phase !== "idle") cancelDictationSession() }} onActiveChange={setVoiceConversationActive} endRef={voiceConversationEndRef} notify={notify} host={phone.bar.current?.closest<HTMLElement>(".shell") ?? null} audioDriver={voiceAudioDriver} /></Suspense>
           {phone.active ? <PhonePromptLayoutSlot bar={phone.bar} navigator={navigator} kernelId={dictationKernel} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} /> : null}
           <button ref={microphone} type="button" className={`prompt-icon-button${dictation.phase === "idle" ? "" : " active"}`} data-action="toggle-microphone" data-dictation-phase={dictation.phase} data-tooltip={microphoneLabel} aria-label={microphoneLabel} aria-pressed={dictation.phase === "listening"} aria-busy={dictation.phase === "transcribing" || undefined} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={beginDictation}><Icon name={dictation.phase === "listening" ? "stop" : "mic"} /></button>
           <button type="button" className="send-button" data-action={stopMode ? "stop-turn" : "send-prompt"} data-tooltip={stopMode ? sendLabel : sendTooltip} aria-label={sendLabel} aria-busy={(stopMode ? stopTurn.stopping : flushingSend) || undefined} disabled={targetRestarted || (stopMode ? false : loading.current.has(id) || flushingSend || target.kind === "none" || (!sendText.trim() && !current.attachments.length && dictation.phase === "idle"))} onClick={() => { if (targetRestarted) return; if (stopMode) stopAsked.press(); else void send() }}><Icon name={stopMode ? "stop" : "send"} /></button>

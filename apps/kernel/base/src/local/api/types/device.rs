@@ -924,6 +924,10 @@ pub struct LockState {
     /// What the phone hears after a double press of its power key. Only for this device's own locked screen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub talk: Option<LockTalk>,
+    /// Which agent this device's own screen talks to (Home bar, Talk, and power-key double press).
+    /// `None`: the default Assistant. Omitted while locked or for remote screens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub talk_to: Option<LockTalkAgent>,
     /// Whether a double press of the power key talks to an agent. `None`: the person was not asked yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub talk_while_locked: Option<bool>,
