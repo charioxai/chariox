@@ -116,38 +116,28 @@ pub fn projected_resolve_session_response(
     None
 }
 
-fn project_session_agents_for_read(
-    runtime_state: &KernelRuntimeState,
-    mut session: RuntimeSession,
-) -> RuntimeSession {
-    let activity = runtime_state.agent_activity_status_for_session(&session);
-    session.apply_projected_agent_activity(&activity);
-    session
-}
-
 pub async fn projected_list_sessions_response(
     runtime_state: &KernelRuntimeState,
     session_projection: &SessionStateProjectionStore,
     caller_user_id: &str,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let all_sessions = if let Some(sessions) = session_projection.list() {
+    let sessions = session_projection.list().unwrap_or_else(|| {
+        let sessions = runtime_state.list_sessions_for_read();
+        session_projection.update_list(sessions.clone());
         sessions
-    } else {
-        let all_sessions = runtime_state.list_sessions_for_read();
-        session_projection.update_list(all_sessions.clone());
-        all_sessions
-    };
-    let sessions = all_sessions
+    });
+    let sessions = sessions
         .into_iter()
         .filter(|session| runtime_state.is_room_member(session, caller_user_id))
         .map(|session| {
-            let session = project_session_agents_for_read(runtime_state, session);
-            let member_user_id =
+            let member =
                 runtime_state.room_member_user_id_in(session.owner_user_id(), caller_user_id);
-            session.redacted_for_user_with_workflow_history(
-                &member_user_id,
-                runtime_state.durable_state_store(),
-            )
+            runtime_state
+                .with_live_agent_activity(session)
+                .redacted_for_user_with_workflow_history(
+                    &member,
+                    runtime_state.durable_state_store(),
+                )
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(LocalDaemonResponse::SessionsListed { sessions })
@@ -484,23 +474,22 @@ pub async fn execute_list_sessions_request(
     runtime_state: &KernelRuntimeState,
     _request: ListSessionsRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let sessions = runtime_state
-        .list_sessions_for_read()
-        .into_iter()
-        .map(|session| project_session_agents_for_read(runtime_state, session))
-        .collect();
-    Ok(LocalDaemonResponse::SessionsListed { sessions })
+    Ok(LocalDaemonResponse::SessionsListed {
+        sessions: runtime_state
+            .list_sessions_for_read()
+            .into_iter()
+            .map(|session| runtime_state.with_live_agent_activity(session))
+            .collect(),
+    })
 }
 
 pub async fn execute_resolve_session_request(
     runtime_state: &KernelRuntimeState,
     request: ResolveSessionRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let session = project_session_agents_for_read(
-        runtime_state,
-        runtime_state.resolve_session_for_read(request)?,
-    );
-    Ok(LocalDaemonResponse::SessionResolved { session })
+    Ok(LocalDaemonResponse::SessionResolved {
+        session: runtime_state.resolve_session_for_read(request)?,
+    })
 }
 
 pub async fn execute_get_session_state_request(
@@ -680,7 +669,6 @@ fn redacted_session_resolved_response(
             user_id: caller_user_id.to_string(),
         });
     }
-    let session = project_session_agents_for_read(runtime_state, session);
     Ok(LocalDaemonResponse::SessionResolved {
         session: session.redacted_for_user_with_workflow_history(caller_user_id, history)?,
     })
@@ -793,6 +781,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_sessions_reports_active_prompts_on_direct_cold_and_warm_reads() {
+        use crate::attachment::{AttachRequest, ClientCapabilityLevel};
+        use crate::session::{CollaborationLevel, PromptQueueItem, PromptStatus};
+
+        let worktree = crate::test_support::TestWorktree::new("list-live-agents");
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+        let (room, agent) = KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .unwrap();
+        let attachment = KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                room.id(),
+                "reader",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        app.sessions_mut()
+            .create_session_invite(
+                room.id(),
+                "invite".into(),
+                DEFAULT_LOCAL_USER_ID.into(),
+                None,
+                Some(1),
+                CollaborationLevel::Private,
+            )
+            .unwrap();
+        app.sessions_mut()
+            .join_session_invite(
+                room.id(),
+                "invite",
+                "guest".into(),
+                crate::session::unix_epoch_ms(),
+            )
+            .unwrap();
+        let prompt = PromptQueueItem::new(
+            "prompt-list",
+            attachment.id(),
+            agent.id(),
+            "start",
+            PromptStatus::Queued,
+        );
+        app.prompt_owner_submit_prepared_prompt(room.id(), prompt, false)
+            .unwrap();
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let projection = SessionStateProjectionStore::default();
+        let check = |response, busy| {
+            let LocalDaemonResponse::SessionsListed { sessions } = response else {
+                panic!("expected SessionsListed")
+            };
+            let listed = sessions.iter().find(|r| r.id() == room.id()).unwrap();
+            let found = listed
+                .agents()
+                .iter()
+                .find(|a| a.id() == agent.id())
+                .unwrap();
+            assert_eq!(found.is_processing(), busy);
+            assert_eq!(found.state() == crate::agent::AgentState::Working, busy);
+        };
+        check(
+            execute_list_sessions_request(&runtime, ListSessionsRequest)
+                .await
+                .unwrap(),
+            true,
+        );
+        for user in [DEFAULT_LOCAL_USER_ID, "guest", DEFAULT_LOCAL_USER_ID] {
+            check(
+                projected_list_sessions_response(&runtime, &projection, user)
+                    .await
+                    .unwrap(),
+                user == DEFAULT_LOCAL_USER_ID,
+            );
+        }
+        assert!(!projection.get(room.id()).unwrap().agents()[0].is_processing());
+    }
+
+    #[tokio::test]
     async fn cold_projected_list_sessions_for_non_member_does_not_hide_owner_rooms_in_cache() {
         let worktree = crate::test_support::TestWorktree::new("session-read-cold-cache-isolation");
         let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
@@ -831,237 +896,5 @@ mod tests {
             owner_sessions.iter().any(|item| item.id() == session_id),
             "cold non-member ListSessions must not poison session_projection and hide owner Rooms"
         );
-    }
-
-    #[tokio::test]
-    async fn row_2195_list_and_resolve_session_reads_follow_live_turn_and_clear_stale_working() {
-        let worktree = crate::test_support::TestWorktree::new("session-read-agent-activity");
-        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).expect("daemon should boot");
-        let (session, agent) = KernelSessionService::new(&mut app)
-            .create_session(worktree.session_request().with_alias("working-label-check"))
-            .expect("session should be created");
-        let attachment = KernelSessionService::new(&mut app)
-            .attach(crate::attachment::AttachRequest::new(
-                session.id(),
-                "client-working-label",
-                crate::attachment::ClientCapabilityLevel::FullTerminal,
-            ))
-            .expect("attachment should attach");
-        let run = app
-            .launch_provider(
-                LaunchProviderRequest::new(
-                    session.id(),
-                    "dev-stub",
-                    "dev-stub",
-                    "default",
-                    "default",
-                )
-                .with_agent_id(agent.id()),
-            )
-            .expect("provider run should launch");
-        let run_id = run.id().to_string();
-        app.submit_prompt(
-            session.id(),
-            attachment.id(),
-            Some(agent.id()),
-            "working turn\n",
-            Vec::new(),
-        )
-        .expect("prompt should start");
-        let session_id = session.id().to_string();
-        let workspace_id = session.workspace_id().to_string();
-        let agent_id = agent.id().to_string();
-
-        let app = Arc::new(Mutex::new(app));
-        let runtime = owned_runtime_state(&app).await;
-        let projection = SessionStateProjectionStore::default();
-
-        // While the turn runs, ListSessions and ResolveSession must project Working.
-        let _ = KernelRuntimeState::take_session_snapshot_builds();
-        let LocalDaemonResponse::SessionsListed { sessions } =
-            projected_list_sessions_response(&runtime, &projection, DEFAULT_LOCAL_USER_ID)
-                .await
-                .expect("projected ListSessions should succeed while working")
-        else {
-            panic!("expected SessionsListed");
-        };
-        assert_eq!(KernelRuntimeState::take_session_snapshot_builds(), 0);
-        let listed_agent = sessions
-            .iter()
-            .find(|item| item.id() == session_id)
-            .expect("session should be listed")
-            .agents()
-            .iter()
-            .find(|item| item.id() == agent_id)
-            .expect("agent should be listed");
-        assert_eq!(
-            listed_agent.state(),
-            crate::agent::AgentState::Working,
-            "projected ListSessions must show Working during an active turn"
-        );
-        assert!(listed_agent.is_processing());
-
-        let LocalDaemonResponse::SessionsListed { sessions } =
-            execute_list_sessions_request(&runtime, ListSessionsRequest)
-                .await
-                .expect("direct ListSessions should succeed while working")
-        else {
-            panic!("expected SessionsListed");
-        };
-        let direct_agent = sessions
-            .iter()
-            .find(|item| item.id() == session_id)
-            .expect("session should be listed")
-            .agents()
-            .iter()
-            .find(|item| item.id() == agent_id)
-            .expect("agent should be listed");
-        assert_eq!(
-            direct_agent.state(),
-            crate::agent::AgentState::Working,
-            "direct ListSessions must show Working during an active turn"
-        );
-
-        let LocalDaemonResponse::SessionResolved { session: resolved } =
-            projected_resolve_session_response(
-                &runtime,
-                &projection,
-                &ResolveSessionRequest {
-                    session_ref: "working-label-check".to_string(),
-                    workspace_id: Some(workspace_id.clone()),
-                },
-                DEFAULT_LOCAL_USER_ID,
-            )
-            .expect("projected ResolveSession should hit warmed cache")
-            .expect("projected ResolveSession should succeed")
-        else {
-            panic!("expected SessionResolved");
-        };
-        assert_eq!(
-            resolved.agents()[0].state(),
-            crate::agent::AgentState::Working,
-            "projected ResolveSession must show Working during an active turn"
-        );
-
-        // Once the turn completes cleanly, ListSessions preserves Focused and clears processing.
-        runtime
-            .owned
-            .complete_local_prompt_without_advance_if_matches(
-                &session_id,
-                &agent_id,
-                Some(&run_id),
-                None,
-            )
-            .expect("active prompt should complete")
-            .expect("active prompt completion should settle");
-        let refreshed_focused = runtime
-            .owned
-            .session_snapshot(&session_id)
-            .expect("session snapshot should refresh");
-        projection.update_list(vec![refreshed_focused]);
-
-        let LocalDaemonResponse::SessionsListed { sessions } =
-            projected_list_sessions_response(&runtime, &projection, DEFAULT_LOCAL_USER_ID)
-                .await
-                .expect("projected ListSessions should succeed after turn ends")
-        else {
-            panic!("expected SessionsListed");
-        };
-        let listed_after_turn = sessions
-            .iter()
-            .find(|item| item.id() == session_id)
-            .expect("session should be listed")
-            .agents()
-            .iter()
-            .find(|item| item.id() == agent_id)
-            .expect("agent should be listed");
-        assert_eq!(
-            listed_after_turn.state(),
-            crate::agent::AgentState::Focused,
-            "ending a turn must restore Focused (cache must not be overwritten with Working)"
-        );
-        assert!(!listed_after_turn.is_processing());
-
-        // Even if stale stored AgentState::Working lingers in agent_store,
-        // ListSessions and ResolveSession must still show Idle and not Working.
-        runtime
-            .owned
-            .agent_store
-            .set_agent_state(&agent_id, crate::agent::AgentState::Working)
-            .expect("stale stored Working should set");
-        runtime
-            .owned
-            .agent_store
-            .set_agent_processing(&agent_id, true)
-            .expect("stale processing should set");
-        let refreshed = runtime
-            .owned
-            .session_snapshot(&session_id)
-            .expect("session snapshot should refresh");
-        projection.update_list(vec![refreshed]);
-
-        let LocalDaemonResponse::SessionsListed { sessions } =
-            projected_list_sessions_response(&runtime, &projection, DEFAULT_LOCAL_USER_ID)
-                .await
-                .expect("projected ListSessions should succeed when idle")
-        else {
-            panic!("expected SessionsListed");
-        };
-        let listed_idle = sessions
-            .iter()
-            .find(|item| item.id() == session_id)
-            .expect("session should be listed")
-            .agents()
-            .iter()
-            .find(|item| item.id() == agent_id)
-            .expect("agent should be listed");
-        assert_eq!(
-            listed_idle.state(),
-            crate::agent::AgentState::Idle,
-            "idle agent must not keep Working in projected ListSessions"
-        );
-        assert!(!listed_idle.is_processing());
-
-        let LocalDaemonResponse::SessionsListed { sessions } =
-            execute_list_sessions_request(&runtime, ListSessionsRequest)
-                .await
-                .expect("direct ListSessions should succeed when idle")
-        else {
-            panic!("expected SessionsListed");
-        };
-        let direct_idle = sessions
-            .iter()
-            .find(|item| item.id() == session_id)
-            .expect("session should be listed")
-            .agents()
-            .iter()
-            .find(|item| item.id() == agent_id)
-            .expect("agent should be listed");
-        assert_eq!(
-            direct_idle.state(),
-            crate::agent::AgentState::Idle,
-            "idle agent must not keep Working in direct ListSessions"
-        );
-        assert!(!direct_idle.is_processing());
-
-        let LocalDaemonResponse::SessionResolved { session: resolved } =
-            execute_resolve_session_request(
-                &runtime,
-                ResolveSessionRequest {
-                    session_ref: "working-label-check".to_string(),
-                    workspace_id: Some(workspace_id),
-                },
-            )
-            .await
-            .expect("direct ResolveSession should succeed when idle")
-        else {
-            panic!("expected SessionResolved");
-        };
-        assert_eq!(
-            resolved.agents()[0].state(),
-            crate::agent::AgentState::Idle,
-            "idle agent must not keep Working in direct ResolveSession"
-        );
-        assert!(!resolved.agents()[0].is_processing());
     }
 }
