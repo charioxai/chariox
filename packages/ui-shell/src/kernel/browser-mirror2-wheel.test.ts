@@ -120,3 +120,37 @@ test('Mirror2Wheel respects CSS Containment 2 body overflow propagation and inde
   assert.equal(doc.defaultView.scrollY, windowY)
   wheel3.close()
 })
+
+test('Mirror2Wheel reaches fractional subpixel maxScrollTop above rounded scrollHeight - clientHeight and still chains afterwards', () => {
+  const styles = new WeakMap<FakeEl, FakeStyle>()
+  const { doc, makeEl } = makeFakeDoc(styles)
+  // Matches Wired #fides-banner-inner-container at DPR2: CSSOM integer scrollHeight - clientHeight = 47,
+  // while Blink's real fractional scroll ceiling is 47.5 CSS px.
+  const trueMax = 47.5
+  const modal = makeEl({ overflowY: 'auto' }, {
+    parentElement: doc.body,
+    scrollHeight: 468,
+    clientHeight: 421,
+    scrollTo(opts: { left?: number; top?: number }) {
+      if (typeof opts.top === 'number') modal.scrollTop = Math.min(trueMax, Math.max(0, opts.top))
+    },
+  })
+  const inner = makeEl({}, { parentElement: modal })
+
+  const frames: FrameRequestCallback[] = []
+  let frameId = 0
+  const wheel = new Mirror2Wheel(fn => { frames.push(fn); return ++frameId }, () => { frames.length = 0 })
+  assert.equal(wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, inner as unknown as Element, 100), 'scrolled')
+  // Advance the 160 ms notch ease to completion.
+  for (let t = 116; t <= 320 && frames.length; t += 16) {
+    const fn = frames.shift()!
+    const origNow = performance.now
+    performance.now = () => t
+    try { fn(t) } finally { performance.now = origNow }
+  }
+  assert.equal(modal.scrollTop, 47.5, 'notch wheel reaches fractional subpixel scroll ceiling 47.5 instead of stopping at integer 47')
+  // Next wheel notch down must chain cleanly to the outer document rather than stalling at the bottom.
+  assert.equal(wheel.take({ ctrlKey: false, shiftKey: false, deltaMode: 0, deltaX: 0, deltaY: 120 } as WheelEvent, inner as unknown as Element, 400), 'scrolled')
+  assert.ok(doc.defaultView.scrollY > 0, 'outer document scrolls once subpixel scroller reached its true ceiling')
+  wheel.close()
+})

@@ -25,6 +25,11 @@ const root = (el: Element): boolean => el === el.ownerDocument.scrollingElement 
 const view = (el: Element): Window => el.ownerDocument.defaultView!
 const position = (el: Element): [number, number] => root(el) ? [view(el).scrollX, view(el).scrollY] : [el.scrollLeft, el.scrollTop]
 const limit = (el: Element): [number, number] => { const s = root(el) ? el.ownerDocument.scrollingElement ?? el : el; return [s.scrollWidth - s.clientWidth, s.scrollHeight - s.clientHeight] }
+// CSSOM scrollHeight/clientHeight round independently to integers, so an overflowing scroller's
+// true fractional max scroll offset can exceed `limit(el)` by up to 1 CSS px (e.g. 47.5 vs 47
+// at DPR2). Clamping glide targets to `max + 1` lets scrollTo() reach the browser's exact
+// subpixel ceiling instead of stopping 0.5–1 px short.
+const targetLimit = (el: Element): [number, number] => { const [mx, my] = limit(el); return [mx > 0 ? mx + 1 : 0, my > 0 ? my + 1 : 0] }
 const scrollable = (overflow: string): boolean => overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay'
 const containsDoc = (ancestor: Document, doc: Document): boolean => {
   let cur: Document | null = doc
@@ -155,7 +160,7 @@ export class Mirror2Wheel {
   }
   private displace(glide: Glide, dx: number, dy: number): void {
     if (dy > 0) glide.grown += dy; else glide.shrunk -= dy
-    const [mx, my] = limit(glide.el)
+    const [mx, my] = targetLimit(glide.el)
     glide.x = Math.min(mx, Math.max(0, glide.x + dx))
     glide.y = Math.min(my, Math.max(0, glide.y + dy))
     glide.rx = Math.min(mx, Math.max(0, glide.x + glide.rx)) - glide.x
@@ -165,7 +170,7 @@ export class Mirror2Wheel {
   // Chrome keeps the place in whole pixels, so something above that grows and shrinks again can leave one over: the glide ends without it.
   private dropRemainder(glide: Glide): void {
     const over = glide.grown - glide.shrunk
-    if (glide.grown && glide.shrunk && Math.abs(over) <= 1) glide.y = Math.min(limit(glide.el)[1], Math.max(0, glide.y - over))
+    if (glide.grown && glide.shrunk && Math.abs(over) <= 1) glide.y = Math.min(targetLimit(glide.el)[1], Math.max(0, glide.y - over))
   }
   // 'scrolled': taken here (the caller prevents its default); 'native': the viewer's own wheel default
   // applies; 'page': nothing scrolls, so only the kernel's page can react (the caller forwards it).
@@ -191,7 +196,7 @@ export class Mirror2Wheel {
     const isNotch = interval > 32 && (notch(rawDx) || notch(rawDy))
     const tau = interval <= 32 ? 0 : Math.min(MAX_EASE_MS, interval - 16)
     this.steps.set(el, now)
-    const [mx, my] = limit(el)
+    const [mx, my] = targetLimit(el)
     if (!tau && (glide.rx || glide.ry)) {
       // Follow same-direction precise input immediately; on reversal, cancel the opposing tail first
       // so the viewport never jumps past the target and bounces back along the old glide curve.
