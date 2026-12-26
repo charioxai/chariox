@@ -124,6 +124,8 @@ pub struct ProcessTree {
     ids: BTreeMap<u32, String>,
     /// Parent of each owned process at the last sample.
     parents: BTreeMap<u32, u32>,
+    /// Cumulative CPU time (ms) of each owned process at the last sample when known (Linux).
+    cpu_time_ms: BTreeMap<u32, u64>,
     /// Failed reads so far of a root that is not owned yet.
     root_unread: Option<u8>,
     /// Consecutive failed reads of each owned process.
@@ -184,6 +186,7 @@ impl ProcessTree {
             owned: BTreeMap::new(),
             ids: BTreeMap::new(),
             parents: BTreeMap::new(),
+            cpu_time_ms: BTreeMap::new(),
             root_unread: Some(0),
             unreadable: BTreeMap::new(),
             harness: std::collections::BTreeSet::from([root]),
@@ -243,6 +246,7 @@ impl ProcessTree {
             owned: BTreeMap::new(),
             ids: BTreeMap::new(),
             parents: BTreeMap::new(),
+            cpu_time_ms: BTreeMap::new(),
             root_unread: None,
             unreadable: BTreeMap::new(),
             harness: std::collections::BTreeSet::from([owned.root]),
@@ -348,11 +352,22 @@ impl ProcessTree {
         Ok(self.finish_sample(&rows))
     }
 
+    /// Cumulative CPU time (ms) of `pid` at the last sample, when the host
+    /// reports monotonic CPU ticks (Linux).
+    pub fn cpu_time_ms(&self, pid: u32) -> Option<u64> {
+        self.cpu_time_ms.get(&pid).copied()
+    }
+
     fn finish_sample(&mut self, rows: &[Row]) -> Vec<ProcessSample> {
         self.parents = rows
             .iter()
             .filter(|row| self.owned.contains_key(&row.pid))
             .map(|row| (row.pid, row.parent))
+            .collect();
+        self.cpu_time_ms = rows
+            .iter()
+            .filter(|row| self.owned.contains_key(&row.pid))
+            .filter_map(|row| row.cpu_time_ms.map(|ms| (row.pid, ms)))
             .collect();
         self.harness = std::collections::BTreeSet::from([self.root]);
         let mut current = rows.iter().find(|row| row.pid == self.root);
@@ -1064,6 +1079,8 @@ pub struct Row {
     parent: u32,
     rss: u64,
     cpu: u64,
+    /// Cumulative CPU time in milliseconds when available (Linux `/proc/pid/stat`).
+    cpu_time_ms: Option<u64>,
     age_ms: u64,
     /// When the process started (clock ticks since boot on Linux, the time `ps`
     /// prints elsewhere): unlike the elapsed time it is the same at every sample
@@ -1491,6 +1508,7 @@ fn read_process_rows_within(deadline: std::time::Duration) -> Result<Vec<Row>, S
                 parent,
                 rss,
                 cpu,
+                cpu_time_ms: None,
                 age_ms,
                 birth,
                 sampled_at_ms,
@@ -1534,6 +1552,7 @@ mod marker_cache_tests {
             parent: 1,
             rss: 0,
             cpu: 0,
+            cpu_time_ms: None,
             age_ms: 0,
             birth: birth.into(),
             sampled_at_ms: 0,
@@ -1705,6 +1724,7 @@ mod snapshot_stall_tests {
                     parent: 2,
                     rss: 1,
                     cpu: 0,
+                    cpu_time_ms: None,
                     age_ms: 1,
                     birth: "fixture".into(),
                     sampled_at_ms: 1,

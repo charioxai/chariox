@@ -345,9 +345,26 @@ impl ActiveTurnState {
     }
 }
 
+#[derive(Debug, Default)]
+struct ActiveTurnStoreInner {
+    turns: Mutex<BTreeMap<String, ActiveTurnState>>,
+}
+
+impl Drop for ActiveTurnStoreInner {
+    fn drop(&mut self) {
+        let turns = self
+            .turns
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for provider_run_id in turns.keys() {
+            crate::runtime::process_resources::set_activity_for_key(provider_run_id, false);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ActiveTurnStore {
-    inner: Arc<Mutex<BTreeMap<String, ActiveTurnState>>>,
+    inner: Arc<ActiveTurnStoreInner>,
 }
 
 impl ActiveTurnStore {
@@ -355,6 +372,7 @@ impl ActiveTurnStore {
         let (turn, replaced) = {
             let mut guard = self
                 .inner
+                .turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let turn = if let Some(existing) = guard.get(&turn.provider_run_id) {
@@ -379,8 +397,13 @@ impl ActiveTurnStore {
             (turn, replaced)
         };
         for replaced_turn in replaced {
+            crate::runtime::process_resources::set_activity_for_key(
+                &replaced_turn.provider_run_id,
+                false,
+            );
             record_active_turn_clear(replaced_turn);
         }
+        crate::runtime::process_resources::set_activity_for_key(&turn.provider_run_id, true);
         record_active_turn_event(&turn, "active_turn_start", turn.settlement_requested);
     }
 
@@ -397,6 +420,7 @@ impl ActiveTurnStore {
     pub fn mark_thinking(&self, provider_run_id: &str, tokens: u64) {
         if let Some(turn) = self
             .inner
+            .turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(provider_run_id)
@@ -421,6 +445,7 @@ impl ActiveTurnStore {
     pub fn mark_settling(&self, provider_run_id: &str) {
         if let Some(turn) = self
             .inner
+            .turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(provider_run_id)
@@ -444,6 +469,7 @@ impl ActiveTurnStore {
     ) -> Option<u64> {
         let mut turns = self
             .inner
+            .turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let turn = turns.get_mut(provider_run_id)?;
@@ -461,6 +487,7 @@ impl ActiveTurnStore {
     fn advance_phase(&self, provider_run_id: &str, phase: ActiveTurnPhase, event: &str) {
         if let Some(turn) = self
             .inner
+            .turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_mut(provider_run_id)
@@ -478,9 +505,11 @@ impl ActiveTurnStore {
     pub fn clear(&self, provider_run_id: &str) {
         let removed = self
             .inner
+            .turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(provider_run_id);
+        crate::runtime::process_resources::set_activity_for_key(provider_run_id, false);
         if let Some(turn) = removed {
             record_active_turn_clear(turn);
         }
@@ -488,6 +517,7 @@ impl ActiveTurnStore {
 
     pub fn get(&self, provider_run_id: &str) -> Option<ActiveTurnState> {
         self.inner
+            .turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(provider_run_id)
@@ -506,6 +536,7 @@ impl ActiveTurnStore {
         let removed = {
             let mut guard = self
                 .inner
+                .turns
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let provider_run_ids = guard
@@ -520,6 +551,7 @@ impl ActiveTurnStore {
         };
         let removed_count = removed.len();
         for turn in removed {
+            crate::runtime::process_resources::set_activity_for_key(&turn.provider_run_id, false);
             record_active_turn_clear(turn);
         }
         removed_count
@@ -527,6 +559,7 @@ impl ActiveTurnStore {
 
     pub fn snapshot(&self) -> BTreeMap<String, ActiveTurnState> {
         self.inner
+            .turns
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()

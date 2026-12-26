@@ -68,6 +68,7 @@ pub fn note_prompt_started(app: &mut DaemonApp, provider_run_id: &str) {
             },
         );
     }
+    crate::runtime::process_resources::set_activity_for_key(provider_run_id, true);
     if let Some(turn) = active_turn {
         app.active_turns.start(turn);
         app.active_turns.mark_awaiting_first_output(provider_run_id);
@@ -87,6 +88,7 @@ pub fn clear_prompt_activity(app: &mut DaemonApp, provider_run_id: &str) {
         }
     }
     app.active_turns.clear(provider_run_id);
+    crate::runtime::process_resources::set_activity_for_key(provider_run_id, false);
     if app.release_prompt_workspace_claim(provider_run_id) {
         crate::app::workflow_runtime::retry_blocked_workflow_claims_from_runtime(app);
     }
