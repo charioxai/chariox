@@ -15,15 +15,16 @@ const MAX_DEBUG_BUNDLE_LIMIT: usize = 10_000;
 pub fn execute_export_debug_bundle_request(
     request: ExportDebugBundleRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    execute_export_debug_bundle_request_with_scrubbers(request, &[])
+    execute_export_debug_bundle_request_with_scrubbers(request, &[], false)
 }
 
 pub fn execute_export_debug_bundle_request_with_scrubbers(
     request: ExportDebugBundleRequest,
-    scrubbers: &[&RoomSecretObservations],
+    scrubbers: &[(&RoomSecretObservations, &str)],
+    withhold_all: bool,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     let log_root = crate::logging::default_log_root();
-    let export = export_debug_bundle_from_log_root(&log_root, request, scrubbers)?;
+    let export = export_debug_bundle_from_log_root(&log_root, request, scrubbers, withhold_all)?;
     Ok(LocalDaemonResponse::DebugBundleExported {
         bundle_dir: export.bundle_dir.display().to_string(),
         manifest_path: export.manifest_path.display().to_string(),
@@ -45,13 +46,20 @@ struct DebugBundleExport {
 fn export_debug_bundle_from_log_root(
     log_root: &Path,
     request: ExportDebugBundleRequest,
-    scrubbers: &[&RoomSecretObservations],
+    scrubbers: &[(&RoomSecretObservations, &str)],
+    withhold_all: bool,
 ) -> Result<DebugBundleExport, DaemonError> {
     let limit = request
         .limit
         .unwrap_or(DEFAULT_DEBUG_BUNDLE_LIMIT)
         .clamp(1, MAX_DEBUG_BUNDLE_LIMIT);
-    let records = matching_log_records(log_root, &request.session_id, limit, scrubbers)?;
+    let records = matching_log_records(
+        log_root,
+        &request.session_id,
+        limit,
+        scrubbers,
+        withhold_all,
+    )?;
     let bundle_dir = default_debug_bundle_dir(
         log_root,
         &request.session_id,
@@ -135,7 +143,8 @@ fn matching_log_records(
     log_root: &Path,
     session_id: &str,
     limit: usize,
-    scrubbers: &[&RoomSecretObservations],
+    scrubbers: &[(&RoomSecretObservations, &str)],
+    withhold_all: bool,
 ) -> Result<Vec<LogLine>, DaemonError> {
     let mut records = Vec::new();
     let entries = match fs::read_dir(log_root) {
@@ -159,7 +168,14 @@ fn matching_log_records(
         if path.extension().and_then(|extension| extension.to_str()) != Some("ndjson") {
             continue;
         }
-        read_matching_log_file(&path, session_id, scrubbers, &mut sequence, &mut records)?;
+        read_matching_log_file(
+            &path,
+            session_id,
+            scrubbers,
+            withhold_all,
+            &mut sequence,
+            &mut records,
+        )?;
     }
 
     records.sort_by_key(|record| (record.timestamp_ms, record.sequence));
@@ -172,7 +188,8 @@ fn matching_log_records(
 fn read_matching_log_file(
     path: &Path,
     session_id: &str,
-    scrubbers: &[&RoomSecretObservations],
+    scrubbers: &[(&RoomSecretObservations, &str)],
+    withhold_all: bool,
     sequence: &mut usize,
     records: &mut Vec<LogLine>,
 ) -> Result<(), DaemonError> {
@@ -197,7 +214,13 @@ fn read_matching_log_file(
             .get("timestamp_ms")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let redacted_line = redact_debug_bundle_log_value(session_id, &mut value, scrubbers);
+        let redacted_line = redact_debug_bundle_log_value(
+            session_id,
+            timestamp_ms,
+            &mut value,
+            scrubbers,
+            withhold_all,
+        );
         records.push(LogLine {
             timestamp_ms,
             sequence: *sequence,
@@ -208,24 +231,34 @@ fn read_matching_log_file(
     Ok(())
 }
 
-/// Scrubs keys, tokens, secret-named fields, and any Vault values registered for the Room so a
+/// Scrubs keys, tokens, secret-named fields, and any Vault values registered for the Room or
+/// kernel browser profile scopes, and withholds historical lines at or before a reset cutoff so a
 /// debug bundle never echoes credentials back to a caller or model.
 fn redact_debug_bundle_log_value(
     session_id: &str,
+    timestamp_ms: u64,
     value: &mut Value,
-    scrubbers: &[&RoomSecretObservations],
+    scrubbers: &[(&RoomSecretObservations, &str)],
+    withhold_all: bool,
 ) -> String {
+    let withheld = || {
+        serde_json::to_string(&json!({
+            "session_id": session_id,
+            "message": "[sensitive Room observation withheld]",
+        }))
+        .unwrap_or_default()
+    };
+    if withhold_all {
+        return withheld();
+    }
     crate::secret_redaction::redact_json_secrets(value);
-    for scrubber in scrubbers {
-        match scrubber.scrub(session_id, value.clone()) {
+    for (scrubber, scope) in scrubbers {
+        if scrubber.withholds_history(scope, timestamp_ms) {
+            return withheld();
+        }
+        match scrubber.scrub(scope, value.clone()) {
             Ok(scrubbed) => *value = scrubbed,
-            Err(_) => {
-                return serde_json::to_string(&json!({
-                    "session_id": session_id,
-                    "message": "[sensitive Room observation withheld]",
-                }))
-                .unwrap_or_default();
-            }
+            Err(_) => return withheld(),
         }
     }
     serde_json::to_string(value).unwrap_or_default()
@@ -316,6 +349,7 @@ mod tests {
                 limit: Some(10),
             },
             &[],
+            false,
         )
         .expect("debug bundle should export");
 
@@ -358,6 +392,7 @@ mod tests {
                 limit: Some(1),
             },
             &[],
+            false,
         )
         .expect("debug bundle should export");
 
@@ -375,6 +410,7 @@ mod tests {
         let log_root = root.join("logs");
         fs::create_dir_all(&log_root).expect("log root should be created");
         let vault_secret = "chariox-vault-passphrase-9941-secret";
+        let browser_secret = "plainbrowserpassphrase7731";
         let api_key = "sk-ant-api03-1234567890abcdef1234567890abcdef";
         let bearer = "ghp_1234567890abcdef1234567890abcdef1234";
         let field_token = "opaque-session-token-value-8832";
@@ -383,16 +419,27 @@ mod tests {
             &json!({
                 "timestamp_ms": 1,
                 "session_id": "session-1",
-                "message": format!("key={api_key} auth=Bearer {bearer} vault={vault_secret}"),
+                "message": format!(
+                    "key={api_key} auth=Bearer {bearer} vault={vault_secret} browser={browser_secret}"
+                ),
                 "access_token": field_token,
             })
             .to_string(),
         )
         .expect("log should be written");
 
-        let obs = RoomSecretObservations::new(root.join("obs"), std::collections::BTreeSet::new());
-        obs.register("session-1", vault_secret)
-            .expect("register vault value");
+        let room_obs =
+            RoomSecretObservations::new(root.join("obs"), std::collections::BTreeSet::new());
+        room_obs
+            .register("session-1", vault_secret)
+            .expect("register room vault value");
+        let browser_obs = RoomSecretObservations::new(
+            root.join("browser-obs"),
+            std::collections::BTreeSet::new(),
+        );
+        browser_obs
+            .register("browser-profile-hex-scope", browser_secret)
+            .expect("register browser vault value");
 
         let export = export_debug_bundle_from_log_root(
             &log_root,
@@ -401,7 +448,11 @@ mod tests {
                 bundle_label: Some("redacted".to_string()),
                 limit: Some(10),
             },
-            &[&obs],
+            &[
+                (&room_obs, "session-1"),
+                (&browser_obs, "browser-profile-hex-scope"),
+            ],
+            false,
         )
         .expect("debug bundle should export");
 
@@ -418,7 +469,94 @@ mod tests {
         );
         assert!(
             !logs.contains(vault_secret),
-            "Vault value leaked in bundle: {logs}"
+            "Room Vault value leaked in bundle: {logs}"
+        );
+        assert!(
+            !logs.contains(browser_secret),
+            "Browser Vault value leaked in bundle: {logs}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn debug_bundle_withholds_pre_cutoff_history_and_fail_closed_when_scopes_unreadable() {
+        let root = test_root("debug-bundle-history-cutoff");
+        let log_root = root.join("logs");
+        fs::create_dir_all(&log_root).expect("log root should be created");
+        let pre_reset_secret = "pre-reset-plain-value-5511";
+        let post_reset_marker = "post-reset-safe-line";
+        let room_obs =
+            RoomSecretObservations::new(root.join("obs"), std::collections::BTreeSet::new());
+        room_obs
+            .register("session-1", pre_reset_secret)
+            .expect("register pre-reset secret");
+        room_obs
+            .reset_environment("session-1")
+            .expect("reset environment sets historical cutoff");
+
+        let future_ts = unix_epoch_ms().saturating_add(60_000);
+        write_text_file(
+            &log_root.join("daemon.ndjson"),
+            &[
+                json!({
+                    "timestamp_ms": 1,
+                    "session_id": "session-1",
+                    "message": format!("before reset {pre_reset_secret}"),
+                })
+                .to_string(),
+                json!({
+                    "timestamp_ms": future_ts,
+                    "session_id": "session-1",
+                    "message": post_reset_marker,
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .expect("logs should be written");
+
+        let export = export_debug_bundle_from_log_root(
+            &log_root,
+            ExportDebugBundleRequest {
+                session_id: "session-1".to_string(),
+                bundle_label: Some("cutoff".to_string()),
+                limit: Some(10),
+            },
+            &[(&room_obs, "session-1")],
+            false,
+        )
+        .expect("debug bundle should export");
+        let logs = fs::read_to_string(export.logs_path).expect("logs should be readable");
+        assert!(
+            !logs.contains(pre_reset_secret),
+            "pre-reset log line must be withheld: {logs}"
+        );
+        assert!(
+            logs.contains("[sensitive Room observation withheld]"),
+            "pre-reset log line must emit withheld marker: {logs}"
+        );
+        assert!(
+            logs.contains(post_reset_marker),
+            "post-reset log line should remain: {logs}"
+        );
+
+        let withheld_export = export_debug_bundle_from_log_root(
+            &log_root,
+            ExportDebugBundleRequest {
+                session_id: "session-1".to_string(),
+                bundle_label: Some("fail-closed".to_string()),
+                limit: Some(10),
+            },
+            &[(&room_obs, "session-1")],
+            true,
+        )
+        .expect("fail-closed debug bundle should export");
+        let withheld_logs =
+            fs::read_to_string(withheld_export.logs_path).expect("logs should be readable");
+        assert!(
+            !withheld_logs.contains(post_reset_marker),
+            "withhold_all must fail closed for every line: {withheld_logs}"
         );
 
         let _ = fs::remove_dir_all(root);
