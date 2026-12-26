@@ -3,19 +3,3 @@ HH EY1 F OW0 N @V02
 HH EY0 F OW1 N @V03
 HH EH1 F OW1 N @V04
 HH EY1 F AO1 N @V05
-HH EY1 F AA1 N @V06
-HH EH1 F AO1 N @V07
-HH EH1 F AA1 N @V08
-HH IY1 F OW1 N @V09
-HH IY1 F AO1 N @V10
-HH IY1 F AA1 N @V11
-h ēi f ēng @V12
-h ēi f éng @V13
-h ēi f ěng @V14
-h ēi f èng @V15
-h ēi f ōng @V16
-h ēi f óng @V17
-h ēi f òng @V18
-h ēi f ōu @V19
-h éi f ēng @V20
-h èi f ēng @V21

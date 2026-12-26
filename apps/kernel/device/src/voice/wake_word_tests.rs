@@ -1157,3 +1157,25 @@ async fn row_2593_follow_up_and_unlocked_state_logged_accurately() {
         );
     }
 }
+
+#[test]
+fn row_2593_keywords_file_contains_only_five_tight_english_hey_phone_variants() {
+    let lines: Vec<&str> = WAKE_WORD_KEYWORDS_TXT
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    assert_eq!(
+        lines,
+        vec![
+            "HH EY1 F OW1 N @V01",
+            "HH EY1 F OW0 N @V02",
+            "HH EY0 F OW1 N @V03",
+            "HH EH1 F OW1 N @V04",
+            "HH EY1 F AO1 N @V05",
+        ],
+        "wake_word_keywords.txt must keep only the 5 tight ARPAbet spellings without loose HH IY1 / F AA1 N / Mandarin Pinyin entries"
+    );
+    assert_eq!(KWS_KEYWORDS_SCORE, "1.5");
+    assert_eq!(KWS_KEYWORDS_THRESHOLD, "0.15");
+}
