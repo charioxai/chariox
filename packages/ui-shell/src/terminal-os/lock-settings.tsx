@@ -12,7 +12,7 @@ import { heyPhoneWhileLockedUse, talkWhileLockedReadyUse, talkWhileLockedUse } f
 import { ChoiceRow } from "./choice-row.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
-import { useDeviceLock, useDeviceLockHost } from "./data/use-device-lock.js"
+import { useDeviceLock, useDeviceLockHost, useOwnerVoiceRecorded } from "./data/use-device-lock.js"
 
 const lockSettingsStyles = `
 .terminal-os .device-lock-settings-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--density-gap); padding: var(--density-gap) 0; border-bottom: var(--rule); }
@@ -69,30 +69,10 @@ export const LockSettingsPage = memo(function LockSettingsPage({
   const [sheet, setSheet] = useState<PinSheetMode | null>(null)
   const [sheetError, setSheetError] = useState<string | null>(null)
   const [statusNote, setStatusNote] = useState<string | null>(null)
-  const [hasVoicePrint, setHasVoicePrint] = useState(false)
+  const hasVoicePrint = useOwnerVoiceRecorded(navigator, host.kernel?.id ?? null)
   const currentPinRef = useRef<HTMLInputElement>(null)
   const newPinRef = useRef<HTMLInputElement>(null)
   const confirmPinRef = useRef<HTMLInputElement>(null)
-
-  useEffect(() => {
-    const kernelId = host.kernel?.id
-    if (!kernelId) {
-      setHasVoicePrint(false)
-      return
-    }
-    let cancelled = false
-    void navigator.requestKernel(kernelId, { Voice: { command: { op: "status" } } })
-      .then(reply => {
-        if (cancelled) return
-        const voice = (reply as { Voice?: { result?: { status?: { owner_voice?: { recorded_at_ms?: number | null } } } } })
-          ?.Voice?.result?.status?.owner_voice
-        setHasVoicePrint(typeof voice?.recorded_at_ms === "number")
-      })
-      .catch(() => {
-        if (!cancelled) setHasVoicePrint(false)
-      })
-    return () => { cancelled = true }
-  }, [navigator, host.kernel?.id])
 
   useEffect(() => {
     if (!sheet) return

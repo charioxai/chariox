@@ -392,3 +392,27 @@ export function useLockEmergencyCall(
     },
   }
 }
+
+/** Reads whether the kernel has a recorded owner voice print for "Hey phone" while locked. */
+export function useOwnerVoiceRecorded(navigator: Navigator, kernelId: KernelId | null): boolean {
+  const [hasVoicePrint, setHasVoicePrint] = useState(false)
+  useEffect(() => {
+    if (!kernelId) {
+      setHasVoicePrint(false)
+      return
+    }
+    let cancelled = false
+    void navigator.requestKernel(kernelId, { Voice: { command: { op: "status" } } })
+      .then(reply => {
+        if (cancelled) return
+        const voice = (reply as { Voice?: { result?: { status?: { owner_voice?: { recorded_at_ms?: number | null } } } } })
+          ?.Voice?.result?.status?.owner_voice
+        setHasVoicePrint(typeof voice?.recorded_at_ms === "number")
+      })
+      .catch(() => {
+        if (!cancelled) setHasVoicePrint(false)
+      })
+    return () => { cancelled = true }
+  }, [navigator, kernelId])
+  return hasVoicePrint
+}
