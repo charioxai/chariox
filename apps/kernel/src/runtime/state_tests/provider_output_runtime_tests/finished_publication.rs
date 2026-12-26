@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Row 816: the finished-task publisher. A parent that does not take its child's end holds only that
 //! child's publication; the outcomes of other agents are recorded at once.
 use super::*;
@@ -213,6 +216,137 @@ async fn a_publication_turned_away_by_full_work_starts_when_a_place_frees() {
     assert!(
         recorded.is_ok(),
         "the turned-away publication starts when a place frees up"
+    );
+}
+
+/// Row 2554: when a task settles in the ledger while its agent still has an active prompt, the
+/// publisher's ledger-commit pass skips it because the agent is not yet between turns. Clearing
+/// that active prompt must wake the publisher even with no further ledger commit, both when child
+/// work places are free and when they are full until a place frees up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_task_committed_during_an_active_turn_publishes_when_the_prompt_clears() {
+    let worktree = crate::test_support::TestWorktree::new("publish-prompt-clear");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (room, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    crate::test_support::admit_room_test_turn(&mut app, room.id(), agent.id());
+    let prompt = app
+        .sessions()
+        .get_session(room.id())
+        .unwrap()
+        .active_prompt_for_agent(agent.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let run = app
+        .providers()
+        .get_run_for_agent(room.id(), agent.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    // Commit Done in the ledger BEFORE the prompt clears, then let the publisher drain that
+    // commit while the prompt is still active.
+    let task = end_ledger_turn(&runtime, room.id(), agent.id(), &prompt, &run);
+    let publisher = {
+        let runtime = runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    let store = &runtime.owned.durable_state_store;
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !store.agent_task_terminal_recorded(&task).unwrap(),
+        "the task waits while the agent's prompt is still active"
+    );
+    // Clearing the prompt with no further ledger commit wakes the publisher.
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(room.id(), agent.id(), Some(&run))
+        .unwrap();
+    let recorded = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !store.agent_task_terminal_recorded(&task).unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    publisher.abort();
+    runtime.task_work_settled().await;
+    assert!(
+        recorded.is_ok(),
+        "clearing the active prompt wakes the publisher to record the finished task"
+    );
+}
+
+/// Row 2554: deterministic form of the full-work race. When the publisher consumes the ledger
+/// commit before the active prompt clears, clearing the prompt must wake it so the task joins
+/// `children_waiting` behind the full child pool and publishes once a place frees up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_finished_task_cleared_behind_full_work_starts_when_a_place_frees() {
+    let worktree = crate::test_support::TestWorktree::new("publish-full-after-clear");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (room, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    crate::test_support::admit_room_test_turn(&mut app, room.id(), agent.id());
+    let prompt = app
+        .sessions()
+        .get_session(room.id())
+        .unwrap()
+        .active_prompt_for_agent(agent.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let run = app
+        .providers()
+        .get_run_for_agent(room.id(), agent.id())
+        .unwrap()
+        .id()
+        .to_owned();
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+    let (release, held) = tokio::sync::watch::channel(false);
+    for place in 0..super::super::task_work_flight::WORK_AT_ONCE {
+        let mut held = held.clone();
+        runtime.spawn_child_task_work(format!("hold:{place}"), move |_| async move {
+            let _ = held.wait_for(|released| *released).await;
+            Ok(())
+        });
+    }
+    let task = end_ledger_turn(&runtime, room.id(), agent.id(), &prompt, &run);
+    let publisher = {
+        let runtime = runtime.clone();
+        tokio::spawn(async move { runtime.run_finished_task_publisher().await })
+    };
+    let store = &runtime.owned.durable_state_store;
+    // Let the publisher observe Done while the prompt is still active and go back to sleep.
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    runtime
+        .owned
+        .complete_local_prompt_without_advance(room.id(), agent.id(), Some(&run))
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    assert!(
+        !store.agent_task_terminal_recorded(&task).unwrap(),
+        "no place was free for the publication"
+    );
+    release.send(true).unwrap();
+    let recorded = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !store.agent_task_terminal_recorded(&task).unwrap() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    publisher.abort();
+    runtime.task_work_settled().await;
+    assert!(
+        recorded.is_ok(),
+        "the turned-away publication starts when a place frees up even if the prompt cleared after the ledger commit"
     );
 }
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Publish a completed task whether it ended at a provider boundary or while handling a receipt.
 use super::*;
 use crate::durable_state::agent_lifecycle::{
@@ -18,15 +21,16 @@ const SETTLING_TASK: &str = "settling-task:";
 impl KernelRuntimeState {
     /// Row 816: a finished task publishes the moment its last wait ends, not on a later sweep.
     /// Every committed lifecycle step can be that end, so after each one the tasks that wait on
-    /// nothing the ledger holds publish. A task whose agent is in a turn is read again after the
-    /// next step, as the end of that turn publishes every finished task of its agent: whichever
-    /// comes first publishes it. A publication turned away while every place of the work runs
+    /// nothing the ledger holds publish. A task whose agent is in a turn publishes when that
+    /// prompt clears, or when the turn's own settlement publishes every finished task of its
+    /// agent: whichever comes first. A publication turned away while every place of the work runs
     /// is started again when a place frees up.
     pub async fn run_finished_task_publisher(&self) {
         loop {
             self.publish_due_finished_tasks();
             tokio::select! {
                 () = self.owned.durable_state_store.agent_lifecycle_commit() => {}
+                () = self.owned.prompt_state_owner.prompt_cleared() => {}
                 () = self.task_work.child_place_freed() => {}
             }
         }
