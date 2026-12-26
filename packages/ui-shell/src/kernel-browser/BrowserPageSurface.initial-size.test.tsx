@@ -10,15 +10,16 @@ import { webFeatureMinimumProtocolVersion } from "@chariox/kernel-transport/web-
 const stubPresenterUrl = `data:text/javascript,${encodeURIComponent(`
 export async function attachBrowserDisplay(_canvas, _transport, _tab, options) {
   let presented = false;
+  const dims = globalThis.__r2347OnAttach?.() ?? { css_width: 768, css_height: 842 };
   return {
-    binding: { css_width: 768, css_height: 842, device_scale_factor: 1 },
+    binding: { css_width: dims.css_width, css_height: dims.css_height, device_scale_factor: 1 },
     running: true,
     error: null,
     start() {
       if (presented) return;
       presented = true;
       queueMicrotask(() => {
-        const frame = { sequence: 1, document_id: "doc-3", css_width: 768, css_height: 842, kind: "png" };
+        const frame = { sequence: 1, document_id: "doc-3", css_width: dims.css_width, css_height: dims.css_height, kind: "png" };
         options.onAccepted?.(frame);
         options.onPresented?.(frame, { decodedAt: 0 });
       });
@@ -375,6 +376,131 @@ test("Row 1666: typing that is thrown away is shown to the person, also in the q
   } finally {
     await act(async () => { root.unmount() })
     for (const r of releaseNext.splice(0)) r()
+    env.cleanup()
+  }
+})
+
+test("Row 2347: enlarging while displayReady is false reconciles to the enlarged size as soon as displayReady returns true", async () => {
+  const env = setupDom({ width: 640, height: 360 })
+  const releaseNext: Array<() => void> = []
+  const resizes: Array<{ width: number; height: number }> = []
+  const listeners = new Set<(value: boolean) => void>()
+  let ready = true
+  const displayReady = {
+    get value() { return ready },
+    subscribe(fn: (value: boolean) => void) { listeners.add(fn); return () => { listeners.delete(fn) } },
+    set(next: boolean) { ready = next; for (const fn of [...listeners]) fn(next) },
+  }
+  const client = {
+    localDaemonProtocolVersion: webFeatureMinimumProtocolVersion,
+    onKernelEvent: () => () => {},
+    send: async <T,>(request: { KernelBrowser?: { command?: Record<string, unknown> } }): Promise<T> => {
+      const command = request.KernelBrowser?.command ?? {}
+      if (command.op === "mirror_subscribe") return { KernelBrowser: { result: { subscription_id: "m1" } } } as T
+      if (command.op === "mirror_next" || command.op === "display_next") {
+        await new Promise<void>(resolve => { releaseNext.push(resolve) })
+      }
+      if (command.op === "resize") {
+        resizes.push({ width: Number(command.width), height: Number(command.height) })
+        return { KernelBrowser: { result: { width: command.width, height: command.height } } } as T
+      }
+      return { KernelBrowser: { result: {} } } as T
+    },
+  }
+  const host = env.dom.window.document.createElement("div")
+  env.dom.window.document.body.append(host)
+  const { createRoot } = await import("react-dom/client")
+  const root = createRoot(host)
+  const view = { client, tab: { tab_id: "tab-r2347-1", document_id: "doc-1", url: "https://example.com/", title: "Example" }, generation: 1, deviceScaleFactor: 1, attachmentRevision: 1 } as unknown as BrowserView
+  try {
+    await act(async () => {
+      root.render(<BrowserPageSurface view={view} displayReady={displayReady} onMode={() => {}} onError={() => {}} />)
+    })
+    await act(async () => { await new Promise(r => setTimeout(r, 30)) })
+    assert.deepEqual(resizes.at(-1), { width: 640, height: 360 })
+
+    // Display becomes temporarily unready while user enlarges Browser window to 1200x900.
+    await act(async () => {
+      displayReady.set(false)
+      env.setPanel({ width: 1200, height: 900 })
+      await new Promise(r => setTimeout(r, 30))
+    })
+    assert.deepEqual(resizes.at(-1), { width: 640, height: 360 }, "resize is gated while displayReady is false")
+
+    // Display returns ready: surface must automatically send resize(1200, 900) without shrinking/enlarging again.
+    await act(async () => {
+      displayReady.set(true)
+      await new Promise(r => setTimeout(r, 30))
+    })
+    assert.deepEqual(resizes.at(-1), { width: 1200, height: 900 }, "enlarged size must reconcile as soon as displayReady flips back to true")
+  } finally {
+    await act(async () => { root.unmount() })
+    for (const r of releaseNext.splice(0)) r()
+    env.cleanup()
+  }
+})
+
+test("Row 2347: becoming current when another tab already resized the shared window swaps a stale small video display without waiting", async () => {
+  const env = setupDom({ width: 768, height: 842 })
+  let attaches = 0
+  ;(globalThis as { __r2347OnAttach?: () => { css_width: number; css_height: number } }).__r2347OnAttach = () => {
+    attaches++
+    return attaches === 1 ? { css_width: 768, css_height: 842 } : { css_width: 1200, css_height: 900 }
+  }
+  let modeSeen = ""
+  const resizeCache: { generation: number; last?: string; done?: { key: string; width: number; height: number } } = {
+    generation: 1,
+    last: "768x842",
+    done: { key: "768x842", width: 768, height: 842 },
+  }
+  const client = {
+    localDaemonProtocolVersion: webFeatureMinimumProtocolVersion,
+    onKernelEvent: () => () => {},
+    send: async <T,>(request: { KernelBrowser?: { command?: Record<string, unknown> } }): Promise<T> => {
+      const command = request.KernelBrowser?.command ?? {}
+      if (command.op === "mirror_subscribe") throw Error("MD-2: mirror_unavailable")
+      return { KernelBrowser: { result: {} } } as T
+    },
+  }
+  const host = env.dom.window.document.createElement("div")
+  env.dom.window.document.body.append(host)
+  const { createRoot } = await import("react-dom/client")
+  const root = createRoot(host)
+  const view = {
+    client,
+    tab: { tab_id: "tab-r2347-2", document_id: "doc-3", url: "https://example.com/video", title: "Video" },
+    generation: 1,
+    deviceScaleFactor: 1,
+    attachmentRevision: 1,
+  } as unknown as BrowserView
+  try {
+    // 1. Paint this tab in video mode at 768x842.
+    await act(async () => {
+      root.render(<BrowserPageSurface view={view} current={true} resizeCache={resizeCache} onMode={m => { modeSeen = m }} onError={() => {}} />)
+    })
+    for (let i = 0; i < 60 && modeSeen !== "video"; i++) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    }
+    assert.equal(modeSeen, "video")
+    assert.equal(attaches, 1)
+    // 2. Switch to another tab; that tab enlarges the shared window to 1200x900 and updates resizeCache.
+    await act(async () => {
+      root.render(<BrowserPageSurface view={view} current={false} resizeCache={resizeCache} onMode={m => { modeSeen = m }} onError={() => {}} />)
+    })
+    env.setPanel({ width: 1200, height: 900 })
+    resizeCache.last = "1200x900"
+    resizeCache.done = { key: "1200x900", width: 1200, height: 900 }
+    // 3. Switching back to this tab reconciles immediately and replaces the stale 768x842 video display with a fresh 1200x900 subscription.
+    await act(async () => {
+      root.render(<BrowserPageSurface view={view} current={true} resizeCache={resizeCache} onMode={m => { modeSeen = m }} onError={() => {}} />)
+    })
+    for (let i = 0; i < 60 && attaches < 2; i++) {
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    }
+    assert.ok(attaches >= 2, "becoming current after another tab resized the shared window must swap the stale video display immediately")
+  } finally {
+    delete (globalThis as { __r2347OnAttach?: unknown }).__r2347OnAttach
+    await act(async () => { root.unmount() })
     env.cleanup()
   }
 })

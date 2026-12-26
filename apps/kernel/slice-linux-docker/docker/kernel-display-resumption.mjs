@@ -69,6 +69,9 @@ export class DisplaySessions {
       ...(stream.source_kind==='region'?{source_kind:'region',binding_id:stream.binding_id,
         document_id:stream.regionLease.document_id,sequence:stream.regionLease.sequence,
         css_width:stream.css_width,css_height:stream.css_height,
-        ...(stream.regionPlacement?{region_offset:stream.regionPlacement}:{})}:{})};
+        ...(stream.regionPlacement?{region_offset:stream.regionPlacement}:{})}:{}),
+      // Row 2347: whole-page streams report css_width/css_height on subscribe; include them on resume so resized frames validate.
+      ...(stream.source_kind!=='desktop'&&stream.source_kind!=='region'&&Number.isSafeInteger(stream.css_width)&&Number.isSafeInteger(stream.css_height)
+        ?{css_width:stream.css_width,css_height:stream.css_height}:{})};
   }
 }

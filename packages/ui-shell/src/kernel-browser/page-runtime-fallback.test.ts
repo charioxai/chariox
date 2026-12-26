@@ -1400,3 +1400,210 @@ test("row 2099: the notice about input that was lost stays when the rest has gon
   assert.match(view.notices.at(-1) ?? "", /not delivered/)
   await view.runtime.close()
 })
+
+test("row 2347: resizeApplied while a non-rebind video display is attaching replaces that stale pre-resize display at once", async () => {
+  const { container, canvas } = fakeSurface()
+  let displays = 0
+  let closedFirst = false
+  let releaseFirstAttach: (() => void) | undefined
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 1 },
+      container,
+      canvas,
+      onMode() {},
+      onError() {},
+      onMirror() {},
+    },
+    {
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        setTimeout(() => h.packet({ wire: 2, sequence: 1, fallback: "byte_budget" }), 0)
+        return { renderer: { frame: {}, painted: true }, close: async () => {} }
+      }) as any,
+      display: async () => {
+        const index = ++displays
+        if (index === 1) {
+          await new Promise<void>(resolve => { releaseFirstAttach = resolve })
+        }
+        let closed = false
+        return {
+          viewport: index === 1 ? { width: 640, height: 360 } : { width: 1200, height: 900 },
+          documentId: "d1",
+          region: { source_kind: "browser_page", resize_rebind: false },
+          next: async () => {
+            if (closed) return false
+            await new Promise(resolve => setTimeout(resolve, 15))
+            return !closed
+          },
+          close: async () => {
+            closed = true
+            if (index === 1) closedFirst = true
+          },
+          input: async () => ({}),
+        } as any
+      },
+    },
+  )
+  try {
+    for (let i = 0; i < 40 && !releaseFirstAttach; i++) await new Promise(r => setTimeout(r, 5))
+    assert.ok(releaseFirstAttach, "first video display attach should be in flight")
+    // Resize completes on the kernel while the first non-rebind video display is still attaching.
+    runtime.resizeApplied?.()
+    releaseFirstAttach!()
+    for (let i = 0; i < 60 && displays < 2; i++) await new Promise(r => setTimeout(r, 10))
+    assert.equal(closedFirst, true, "stale pre-resize display must be closed immediately")
+    assert.ok(displays >= 2, "video loop must subscribe a fresh display at the new size")
+  } finally {
+    await runtime.close()
+  }
+})
+
+test("row 2347: geometry/binding mismatch or RESIZE_APPLIED never suspends/resumes the stale video display", async () => {
+  const { container, canvas } = fakeSurface()
+  const closeCalls: Array<{ index: number; options?: { preserveFrame?: boolean; suspend?: boolean; skipRemote?: boolean } }> = []
+  const resumeHintsSeen: Array<unknown> = []
+  let displays = 0
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 2 },
+      container,
+      canvas,
+      onMode() {},
+      onError() {},
+      onMirror() {},
+    },
+    {
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        setTimeout(() => h.packet({ wire: 2, sequence: 1, fallback: "byte_budget" }), 0)
+        return { renderer: { frame: {}, painted: true }, close: async () => {} }
+      }) as any,
+      display: async (_client: any, _binding: any, _canvas: any, _target: any, callbacks: any) => {
+        const index = ++displays
+        resumeHintsSeen.push(callbacks?.resume?.hint ?? null)
+        let closed = false
+        let calls = 0
+        return {
+          viewport: index === 1 ? { width: 528, height: 662 } : { width: 1066, height: 662 },
+          documentId: "d1",
+          next: async () => {
+            calls++
+            if (index === 1 && calls === 1) return true
+            if (index === 1) {
+              // Simulate a resized whole-page frame arriving on the old binding before resize RPC replies.
+              throw new Error("MD-DISPLAY: invalid geometry/binding")
+            }
+            if (closed) return false
+            await new Promise(resolve => setTimeout(resolve, 15))
+            return !closed
+          },
+          close: async (options?: { preserveFrame?: boolean; suspend?: boolean; skipRemote?: boolean }) => {
+            closed = true
+            closeCalls.push({ index, options })
+            if (options?.suspend && callbacks?.resume) {
+              callbacks.resume.hint = { subscription_id: `sub-${index}` }
+            }
+          },
+          input: async () => ({}),
+        } as any
+      },
+    },
+  )
+  try {
+    for (let i = 0; i < 80 && displays < 2; i++) await new Promise(r => setTimeout(r, 15))
+    assert.ok(displays >= 2, "video loop must reconnect after geometry/binding mismatch")
+    const firstClose = closeCalls.find(c => c.index === 1)
+    assert.equal(firstClose?.options?.suspend, false, "geometry mismatch must retire the old stream instead of suspending it for display_resume")
+    assert.equal(resumeHintsSeen[1], null, "next display attach must subscribe afresh with resume.hint cleared")
+  } finally {
+    await runtime.close()
+  }
+})
+
+test("row 2347: resizeApplied while a navigation transition preview is showing replaces its stale non-rebind video display at once", async () => {
+  const { container, canvas } = fakeSurface()
+  let displayCalls = 0
+  let firstClosed = false
+  let releaseFirstNext: (() => void) | undefined
+  let emitMirrorPacket: ((packet: any) => void) | undefined
+  let emitPreparing: ((packet: any) => void) | undefined
+  const runtime = startBrowserPage(
+    {
+      client: { localDaemonProtocolVersion: 1040, send: async <T>() => ({} as T) },
+      binding: { tab_id: "t", generation: 1, device_scale_factor: 2 },
+      container,
+      canvas,
+      onMode() {},
+      onError() {},
+      onMirror() {},
+    },
+    {
+      mirror2: (async (_t: any, _c: any, _b: any, h: any) => {
+        emitMirrorPacket = h.packet
+        emitPreparing = h.preparing
+        setTimeout(() => {
+          h.packet({ wire: 2, sequence: 1, document_id: "doc-1", css_width: 1066, css_height: 662, device_scale_factor: 2, snapshot_complete: true, nodes: [] })
+        }, 0)
+        return {
+          renderer: {
+            frame: { inert: false, focus() {} },
+            documentId: "doc-1",
+            painted: true,
+            viewportFilled: () => true,
+            viewportPlaced: () => true,
+            readyForHandover: async () => false,
+          },
+          synchronize: async () => ({ wire: 2, sequence: 2, document_id: "doc-2", css_width: 1066, css_height: 662, device_scale_factor: 2, snapshot_complete: false }),
+          close: async () => {},
+        }
+      }) as any,
+      display: async () => {
+        const index = ++displayCalls
+        let closed = false
+        let calls = 0
+        return {
+          viewport: index === 1 ? { width: 1066, height: 662 } : { width: 1066, height: 722 },
+          documentId: "doc-2",
+          next: async () => {
+            calls++
+            if (calls === 1) return true
+            if (closed) return false
+            await new Promise<void>(resolve => {
+              const t = setTimeout(resolve, 200)
+              if (index === 1) releaseFirstNext = () => { clearTimeout(t); resolve() }
+            })
+            return !closed
+          },
+          close: async () => {
+            closed = true
+            if (index === 1) {
+              firstClosed = true
+              releaseFirstNext?.()
+            }
+          },
+          input: async () => ({}),
+        } as any
+      },
+    },
+  )
+  try {
+    for (let i = 0; i < 40 && !emitMirrorPacket; i++) await new Promise(r => setTimeout(r, 10))
+    await new Promise(r => setTimeout(r, 20))
+    // Start a navigation to doc-2 whose mirror is not settled yet -> transition preview shows video display #1 at 1066x662.
+    const doc2Packet = { wire: 2, sequence: 2, document_id: "doc-2", css_width: 1066, css_height: 662, device_scale_factor: 2, snapshot_complete: false, reset: true }
+    emitPreparing?.(doc2Packet)
+    emitMirrorPacket!(doc2Packet)
+    for (let i = 0; i < 60 && (displayCalls < 1 || runtime.viewport?.height !== 662); i++) await new Promise(r => setTimeout(r, 10))
+    assert.equal(displayCalls, 1)
+    assert.deepEqual(runtime.viewport, { width: 1066, height: 662 })
+    // Window enlarges to 1066x722 while transition preview is showing.
+    runtime.resizeApplied?.()
+    for (let i = 0; i < 60 && (displayCalls < 2 || runtime.viewport?.height !== 722); i++) await new Promise(r => setTimeout(r, 10))
+    assert.equal(firstClosed, true, "stale pre-resize transition display must be closed immediately")
+    assert.ok(displayCalls >= 2, "transition must attach a fresh video display at the resized viewport")
+    assert.deepEqual(runtime.viewport, { width: 1066, height: 722 })
+  } finally {
+    await runtime.close()
+  }
+})
