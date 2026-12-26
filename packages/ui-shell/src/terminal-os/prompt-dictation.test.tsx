@@ -546,3 +546,220 @@ test("row 2437: dictating into the closed phone prompt bar keeps it expanded to 
   assert.equal(field.value, "", "draft cleared on send")
   assert.equal(bar.dataset.phoneExpanded, "false", "bar collapses back to one line once the dictated text is sent")
 })
+
+test("dictation follows the service status() really returns on the first tap after local -> cloud and cloud -> local, keeping early audio", async t => {
+  const earlyChunk = new Uint8Array(12_000).fill(7)
+  const batchTail = new Uint8Array(16_000).fill(9)
+  const liveChunk = new Uint8Array(16_000).fill(4)
+  let liveBegins = 0
+  let liveStops = 0
+  let batchBegins = 0
+  let liveOnPcm: ((pcm: Uint8Array) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin(onPcm) {
+      batchBegins += 1
+      return {
+        stop: async () => batchTail,
+        abort() { if (onPcm) undefined },
+      }
+    },
+    async beginLive(onPcm) {
+      liveBegins += 1
+      liveOnPcm = onPcm
+      return {
+        stop: async () => {
+          liveStops += 1
+          if (liveOnPcm === onPcm) liveOnPcm = null
+        },
+        abort() {
+          if (liveOnPcm === onPcm) liveOnPcm = null
+        },
+      }
+    },
+  }
+  const shell = await mount(t, { compact: false, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+
+  // 1) Local streaming dictation first.
+  shell.kernel.dictation.configured = true
+  shell.kernel.dictation.service = "local"
+  shell.kernel.dictation.model = "ready"
+  shell.kernel.dictation.partialTexts = ["first local"]
+  shell.kernel.dictation.text = "first local words"
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(liveBegins, 1)
+  assert.equal(batchBegins, 0)
+  await act(async () => { liveOnPcm?.(liveChunk) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+  assert.equal(field.value, "first local words")
+
+  // Clear field before next dictation.
+  await act(async () => {
+    field.value = ""
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+  })
+
+  // 2) Switch Settings > Dictation from local -> cloud (openai): VERY FIRST dictation must switch to batch
+  //    AND preserve early audio spoken before status() answered!
+  shell.kernel.dictation.service = "openai"
+  shell.kernel.dictation.keyState = "saved"
+  shell.kernel.dictation.partialTexts = []
+  shell.kernel.dictation.text = "cloud batch words"
+  let releaseCloudStatus = () => {}
+  shell.kernel.dictation.statusGate = new Promise<void>(resolve => { releaseCloudStatus = resolve })
+  const reqCountBeforeCloud = shell.kernel.requests.length
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  // Speaker says opening words while status() is still in flight.
+  await act(async () => { liveOnPcm?.(earlyChunk) })
+  await act(async () => {
+    releaseCloudStatus()
+    shell.kernel.dictation.statusGate = null
+    await new Promise(resolve => setTimeout(resolve, 40))
+  })
+  assert.equal(batchBegins, 1, "local -> cloud first dictation must switch to batch recording once status() answers openai")
+  assert.equal(liveStops, 2, "live recorder started on tap must stop cleanly when handing over to batch")
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(field.value, "cloud batch words")
+  const cloudAppends = shell.kernel.requests
+    .slice(reqCountBeforeCloud)
+    .flatMap(r => ("Dictation" in r && (r.Dictation as { command?: { op?: string; pcm_base64?: string } }).command?.op === "append_audio")
+      ? [Buffer.from((r.Dictation as { command: { pcm_base64: string } }).command.pcm_base64, "base64")]
+      : [])
+  const totalCloudBytes = cloudAppends.reduce((sum, b) => sum + b.byteLength, 0)
+  assert.equal(
+    totalCloudBytes,
+    earlyChunk.byteLength + batchTail.byteLength,
+    "early PCM captured before status() and batch tail must both be uploaded in order",
+  )
+  assert.equal(cloudAppends[0]?.[0], 7, "early PCM precedes batch tail")
+  assert.equal(cloudAppends.at(-1)?.[0], 9, "batch tail follows early PCM")
+
+  // Clear field before switching back to local.
+  await act(async () => {
+    field.value = ""
+    field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+  })
+
+  // 3) Switch Settings > Dictation from cloud -> local: VERY FIRST dictation must run live with
+  //    live partial text and real waveform bars (no stale batch choice from previous cloud turn).
+  shell.kernel.dictation.service = "local"
+  shell.kernel.dictation.model = "ready"
+  shell.kernel.dictation.partialTexts = ["live partial again"]
+  shell.kernel.dictation.text = "live partial again done"
+  const batchBeforeLocal = batchBegins
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(batchBegins, batchBeforeLocal, "cloud -> local first dictation must not use batch recording")
+  assert.ok(liveOnPcm !== null, "cloud -> local first dictation must keep live recorder active")
+  const loud = new Uint8Array(16_000)
+  const view = new DataView(loud.buffer)
+  for (let i = 0; i < loud.byteLength / 2; i++) {
+    view.setInt16(i * 2, Math.round(Math.sin((2 * Math.PI * 440 * i) / 16_000) * 14_000), true)
+  }
+  await act(async () => { liveOnPcm?.(loud) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(field.value, "live partial again", "first dictation after cloud -> local shows live partial text while speaking")
+  const barHeights = [...shell.doc.querySelectorAll<HTMLElement>("[data-dictation-waveform='listening'] .dictation-waveform-bar")].map(
+    el => Math.round(20_000 * Number(/scaleY\(([\d.]+)\)/.exec(el.style.transform)?.[1] ?? 0)) / 1000,
+  )
+  assert.ok(barHeights.some(h => h > 2), "first dictation after cloud -> local drives real waveform bars from audio")
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+  assert.equal(field.value, "live partial again done")
+})
+
+test("Stop while dictation.status() is in flight turns mic off immediately; ends quietly if <0.3s, transcribes if >=0.3s", async t => {
+  const logged = captureUiErrors(t)
+  let liveBegins = 0
+  let liveStops = 0
+  let batchBegins = 0
+  let liveOnPcm: ((pcm: Uint8Array) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin() {
+      batchBegins += 1
+      return { stop: async () => new Uint8Array(0), abort() {} }
+    },
+    async beginLive(onPcm) {
+      liveBegins += 1
+      liveOnPcm = onPcm
+      return {
+        stop: async () => {
+          liveStops += 1
+          if (liveOnPcm === onPcm) liveOnPcm = null
+        },
+        abort() {
+          if (liveOnPcm === onPcm) liveOnPcm = null
+        },
+      }
+    },
+  }
+  const shell = await mount(t, { compact: false, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+
+  // Case A: < 0.3 s recorded before Stop while status() is in flight -> mic off immediately, NO session opened, NO noSpeech error.
+  let releaseStatusA = () => {}
+  shell.kernel.dictation.statusGate = new Promise<void>(resolve => { releaseStatusA = resolve })
+  const reqBeforeA = shell.kernel.requests.length
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+  assert.equal(liveStops, 1, "Stop turns microphone off immediately while status() is still in flight")
+  assert.equal(liveOnPcm, null, "microphone is no longer listening immediately after Stop")
+  const liveBeginsAtStopA = liveBegins
+  const batchBeginsAtStopA = batchBegins
+
+  await act(async () => {
+    releaseStatusA()
+    shell.kernel.dictation.statusGate = null
+    await new Promise(resolve => setTimeout(resolve, 50))
+  })
+  const opsA = shell.kernel.requests
+    .slice(reqBeforeA)
+    .flatMap(r => "Dictation" in r ? [(r.Dictation as { command: { op: string } }).command.op] : [])
+  assert.deepEqual(opsA, ["status"], "no append_audio or transcribe session may open after Stop with <0.3s audio")
+  assert.equal(liveBegins, liveBeginsAtStopA, "no live recording begins after Stop")
+  assert.equal(batchBegins, batchBeginsAtStopA, "no batch recording begins after Stop")
+  assert.equal(pressed(shell), "false")
+  assert.equal(toast(shell), "", "quiet stop with <0.3s audio shows no error")
+  assert.equal(logged.text().includes("noSpeech") || logged.text().includes("Nothing was heard"), false)
+
+  // Case B: >= 0.3 s recorded before Stop while status() is in flight (even if machine answers openai) ->
+  //         mic off immediately, NO new recording opened after Stop, kept audio transcribed as usual.
+  shell.kernel.dictation.service = "openai"
+  shell.kernel.dictation.keyState = "saved"
+  shell.kernel.dictation.text = "kept early sentence"
+  let releaseStatusB = () => {}
+  shell.kernel.dictation.statusGate = new Promise<void>(resolve => { releaseStatusB = resolve })
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  await act(async () => { liveOnPcm?.(new Uint8Array(16_000).fill(6)) })
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 15)) })
+  assert.equal(liveStops, 2, "Stop turns microphone off immediately")
+  assert.equal(liveOnPcm, null)
+  const liveBeginsAtStopB = liveBegins
+  const batchBeginsAtStopB = batchBegins
+
+  await act(async () => {
+    releaseStatusB()
+    shell.kernel.dictation.statusGate = null
+    await new Promise(resolve => setTimeout(resolve, 60))
+  })
+  assert.equal(liveBegins, liveBeginsAtStopB, "no live recording begins after Stop")
+  assert.equal(batchBegins, batchBeginsAtStopB, "no batch recording begins after Stop")
+  assert.equal(field.value, "kept early sentence", "recorded >0.3s speech is transcribed once status() answers")
+  assert.equal(pressed(shell), "false")
+})
