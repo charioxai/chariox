@@ -75,6 +75,40 @@ async fn agents() {
 }
 
 #[test]
+fn room_agents_pages_the_owners_agents_with_parent_links() {
+    run_large_stack_async_test("owner-agents", owner_agents);
+}
+async fn owner_agents() {
+    let world = coordinator("owner-agents").await;
+    let result = room_command(&world, "q", "room agents").await;
+    assert!(result.ok, "{result:?}");
+    let rows = result.payload["response"]["agents"].as_array().unwrap();
+    for (child, parent) in [("b", "a"), ("s", "a"), ("d", "b")] {
+        let row = rows
+            .iter()
+            .find(|row| row["id"] == world.ids[child])
+            .unwrap();
+        assert_eq!(row["parent_agent_id"], world.ids[parent]);
+        assert_eq!(row["room_id"], world.room);
+        assert_eq!(row["is_processing"], false);
+        assert!(row.get("work").is_none());
+    }
+    assert!(rows
+        .iter()
+        .any(|row| row["id"] == world.ids["q"] && row["room_id"] == world.other_room));
+    let cursor = format!(
+        "{}:{}",
+        rows[1]["room_id"].as_str().unwrap(),
+        rows[1]["id"].as_str().unwrap()
+    );
+    let next = room_command(&world, "q", &format!("room agents --after {cursor}")).await;
+    assert_eq!(
+        next.payload["response"]["agents"].as_array().unwrap(),
+        &rows[2..]
+    );
+}
+
+#[test]
 fn xroom_02_owner_lists_pending_cards_with_their_choices() {
     run_large_stack_async_test("xroom-02", cards);
 }
@@ -344,6 +378,7 @@ async fn guest() {
     let token = launch(&world.app, &world.room, guest.id()).await;
     world.tokens.insert("guest", token);
     for command in [
+        "room agents".to_owned(),
         format!("room agents {}", world.other_room),
         format!("room cards {}", world.other_room),
         "room cards".to_owned(),
@@ -510,6 +545,13 @@ async fn visibility() {
             .unwrap();
         room.id().to_owned()
     };
+    let page = room_command(&world, "a", "room agents").await;
+    assert!(page.ok, "{page:?}");
+    assert!(page.payload["response"]["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["room_id"] != foreign));
     for verb in ["agents", "cards"] {
         let result = room_command(&world, "a", &format!("room {verb} {foreign}")).await;
         assert!(!result.ok, "{result:?}");
