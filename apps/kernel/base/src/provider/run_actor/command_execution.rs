@@ -15,7 +15,8 @@ use super::super::{
         submit_antigravity_prompt,
     },
     claude_runtime::{
-        abort_claude_turn, drain_claude_events, end_claude_runtime, submit_claude_prompt,
+        abort_claude_turn, abort_idle_claude_command, claude_session_idle, drain_claude_events,
+        end_claude_runtime, submit_claude_prompt,
     },
     codex_runtime::CodexPollResult,
     codex_runtime::{abort_codex_turn, drain_codex_events, submit_codex_prompt},
@@ -397,6 +398,15 @@ fn run_claude_utility_prompt_on_runtime(
     if cancellation.is_some_and(|c| c.is_cancelled()) {
         return Err(cancelled_metadata_utility(run));
     }
+    // A background session command borrows the live conversation. Recheck at
+    // the actor, after any earlier submissions, and give it back on demand.
+    let idle = admission.filter(|_| policy == ProviderUtilityExecutionPolicy::SessionCommand);
+    if idle.is_some() && !claude_session_idle(state) {
+        return Err(DaemonError::LocalTransport {
+            operation: "compact idle session",
+            message: "Claude is busy".into(),
+        });
+    }
     let guard = admission.map(|check| check.acquire()).transpose()?;
     submit_claude_prompt(run, state, envelope)?;
     drop(guard);
@@ -440,6 +450,15 @@ fn run_claude_utility_prompt_on_runtime(
             }
             return Ok(output);
         }
+        if let Some(check) = idle {
+            if let Err(error) = check.acquire() {
+                abort_idle_claude_command(run, state)?;
+                return Err(error);
+            }
+        }
+    }
+    if idle.is_some() {
+        abort_idle_claude_command(run, state)?;
     }
     Err(DaemonError::ProviderProtocol {
         provider_run_id: run.id().to_string(),

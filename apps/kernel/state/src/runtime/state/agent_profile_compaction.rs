@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use crate::provider::{ProviderRunState, ProviderUtilityExecutionPolicy, RuntimeProviderRun};
 
 use super::KernelRuntimeState;
+mod idle;
 pub mod unknown_context;
 
 /// The share of the new window above which the session is compacted first.
