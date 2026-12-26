@@ -213,6 +213,7 @@ const IDLE_WRITE_DELTA: u64 = 64 * 1024;
 /// a tick counts as active rather than steady.
 const IDLE_CPU_MILLICORES: u64 = 100;
 
+#[cfg(test)]
 fn watch_interval(quiet_ticks: u8) -> Duration {
     watch_interval_capped(quiet_ticks, IDLE_MAX_INTERVAL)
 }
