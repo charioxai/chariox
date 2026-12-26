@@ -259,6 +259,9 @@ Linux-phone code. Its interfaces with the kernel and the web app are part of thi
     once its `card` waits, so never a call without buttons. Its places, sizes and colours are measured on the page's call
     screen (`apps/ui/phone-call-look.mjs`). The mark U+206A in the window title says
     that the page wears a dark look.
+  - While the display is off the page draws its lock screen black. The mark U+206B says that the lock screen is lit. After a
+    call on the controller's own picture its clock stays until that mark comes, and a page that is still black one second
+    after a wake is covered by the clock.
 - **Auto-lock**: `in_use` is true while someone touches the screen or types (the compositor's `ext_idle_notifier_v1`, so
   also in web pages and Apps) and while a video plays (Chromium's `org.freedesktop.ScreenSaver` hold); `uses` counts the
   starts. The file holds no time, no key and no content. The kernel locks after the set time without use, never while a
