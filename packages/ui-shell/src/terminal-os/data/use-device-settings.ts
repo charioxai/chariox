@@ -256,7 +256,11 @@ export function useMobileArea(navigator: Navigator, kernelId: KernelId, enabled:
   // The feed delivers values only. A modem may exist even when its network service
   // is unavailable, so resolve a cold panel once without replacing a newer feed value.
   const store = useOptionalDataStore()
-  const [unavailable, setUnavailable] = useState<KernelId | null>(null)
+  const [unavailable, setUnavailable] = useState<{
+    readonly kernel: KernelId
+    readonly kind: "absent" | "unavailable"
+    readonly reason: string | null
+  } | null>(null)
   useEffect(() => {
     setUnavailable(null)
     if (!enabled || data || store?.view(deviceMobileResource, kernelId, undefined).state === "data") return
@@ -265,8 +269,13 @@ export function useMobileArea(navigator: Navigator, kernelId: KernelId, enabled:
       if (current && store?.view(deviceMobileResource, kernelId, undefined).state !== "data") set(value)
     }, error => {
       if (!current) return
+      const refusal = deviceRefusal(error, "")
+      if (refusal.code === "mobile_absent") {
+        setUnavailable({ kernel: kernelId, kind: "absent", reason: refusal.text || null })
+        return
+      }
       reportBackgroundReadError("device-settings.mobile.status", error)
-      setUnavailable(kernelId)
+      setUnavailable({ kernel: kernelId, kind: "unavailable", reason: null })
     })
     return () => { current = false }
   }, [enabled, kernelId, device, data, set, store])
@@ -276,10 +285,13 @@ export function useMobileArea(navigator: Navigator, kernelId: KernelId, enabled:
   const unlockSimAction = useDeviceMutation("device-settings.mobile.unlock-sim", "Couldn’t unlock the SIM", set, (pin: string) => device.mobile.unlockSim(kernelId, pin), { inlineCodes: simInlineCodes })
   const unlockSimPukAction = useDeviceMutation("device-settings.mobile.unlock-sim-puk", "Couldn’t unlock the SIM with the PUK", set, (puk: string, newPin: string) => device.mobile.unlockSimPuk(kernelId, puk, newPin), { inlineCodes: simInlineCodes })
   const refreshAction = useDeviceMutation("device-settings.mobile.status", "Couldn’t read the mobile settings", set, () => device.mobile.status(kernelId))
+  const activeUnavailable = unavailable?.kernel === kernelId && !data ? unavailable : null
   return {
     view,
     data,
-    unavailable: unavailable === kernelId && !data,
+    absent: activeUnavailable?.kind === "absent",
+    absentReason: activeUnavailable?.kind === "absent" ? activeUnavailable.reason : null,
+    unavailable: activeUnavailable !== null,
     busy: setDataEnabledAction.busy || setDataRoamingAction.busy || unlockSimAction.busy || unlockSimPukAction.busy || refreshAction.busy,
     setDataEnabled: setDataEnabledAction.run,
     setDataRoaming: setDataRoamingAction.run,

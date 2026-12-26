@@ -70,8 +70,14 @@ export const MobilePanel = memo(function MobilePanel({
     <div className="settings-window" data-device-panel="mobile">
       <h2 className="settings-window-title" data-owner-view-row>Mobile</h2>
       {!state ? (
-        <div className="status-row settings-kernel settings-kernel-management-row" role="status">
-          {mobile.unavailable ? <>
+        <div
+          className="status-row settings-kernel settings-kernel-management-row"
+          role="status"
+          data-mobile-absent={mobile.absent ? "true" : undefined}
+        >
+          {mobile.absent ? (
+            <span>{mobile.absentReason || "This machine has no mobile modem."}</span>
+          ) : mobile.unavailable ? <>
             <span>Mobile service isn't available on this machine.</span>
             <ActionButton kind="secondary" data-action="mobile-refresh" disabled={mobile.busy} onClick={() => { void mobile.refresh() }}>Try again</ActionButton>
           </> : <span>Checking mobile service…</span>}
