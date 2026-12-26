@@ -2438,3 +2438,30 @@ test("device_area lock transition to unlocked wakes pending reconnects immediate
     await client.close()
   }
 })
+
+test("row 2296: target daemon disconnect on an event lane drops control and notifies control-loss listeners at once", async t => {
+  const client = new BrowserKernelClient(bootstrap())
+  let controlLosses = 0
+  let closedControl = 0
+  client.onControlTransportLost(() => { controlLosses++ })
+  const internals = client as unknown as {
+    socketLifecycle: {
+      isOpen: (lane: "control" | "event" | "inventory_event") => boolean
+      close: (lane: "control" | "event" | "inventory_event") => Promise<void>
+      clear: (lane: "control" | "event" | "inventory_event") => void
+    }
+    handleSocketClosed: (lane: "control" | "event" | "inventory_event", message: string, diagnostic?: Record<string, unknown>) => void
+  }
+  let controlOpen = true
+  t.mock.method(internals.socketLifecycle, "isOpen", (lane: string) => lane === "control" && controlOpen)
+  t.mock.method(internals.socketLifecycle, "close", async (lane: string) => { if (lane === "control") { controlOpen = false; closedControl++ } })
+  t.mock.method(internals.socketLifecycle, "clear", (lane: string) => { if (lane === "control") controlOpen = false })
+  try {
+    internals.handleSocketClosed("event", "target daemon disconnected from relay", {})
+    await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(closedControl, 1, "open control socket is closed when relay announces target daemon disconnected")
+    assert.equal(controlLosses, 1, "onControlTransportLost fires immediately instead of waiting for liveness timeout")
+  } finally {
+    await client.close()
+  }
+})

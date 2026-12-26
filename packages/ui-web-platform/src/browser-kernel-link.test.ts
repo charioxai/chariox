@@ -503,3 +503,20 @@ test("closing a link synchronously from onStatus during a failed reconnect sched
   await settle(40)
   assert.equal(transport.connects, 2, "no retry fires after synchronous close inside onStatus")
 })
+
+test("row 2296: transport_resumed wakes a sleeping control reconnect immediately", async () => {
+  const transport = new FakeClient()
+  const { link } = open({ clients: [transport], reconnectDelayMs: 60_000 })
+  try {
+    await link.client
+    transport.failConnects = 1
+    transport.lose()
+    await settle(20)
+    assert.equal(link.status().state, "reconnecting")
+    assert.equal(transport.connects, 2, "first reconnect failed and is now sleeping on the 60s backoff timer")
+    transport.emit({ event: "transport_resumed" }, { scope: "session", sessionId: "room-1", attachmentId: "att-1" })
+    await settle(20)
+    assert.equal(transport.connects, 3, "transport_resumed wakes the sleeping reconnect immediately")
+    assert.equal(link.status().state, "ready", "link returns to ready as soon as the kernel answers again")
+  } finally { await link.close() }
+})

@@ -200,7 +200,8 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
       const source = context?.scope === "session" ? { attachmentId: context.attachmentId } : undefined
       for (const handler of eventHandlers) handler(event, source)
       // The machine's own subscriptions start over when its kernel restarted behind a relay that stayed up: it may be another version now.
-      if (event.event === "transport_resumed" && !source && current.state === "ready") reconnect(transport)
+      // When already reconnecting, a resumed subscription proves the kernel is back so wake the control reconnect at once.
+      if (event.event === "transport_resumed" && (current.state === "reconnecting" || (!source && current.state === "ready"))) reconnect(transport)
     })
     transport.onControlTransportLost(() => {
       if (closed || (current.state !== "ready" && (reconnectTimer || attempting))) return
