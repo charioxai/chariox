@@ -1372,3 +1372,38 @@ async fn row_1974_a_large_download_knows_when_it_would_cost_mobile_data() {
         );
     }
 }
+
+#[tokio::test]
+async fn row_2540_modem_service_name_loss_and_return_recovers_mobile_state() {
+    let phone = phone(Setup::default()).await;
+    let initial = phone.mobile(MobileCommand::Status).await.unwrap();
+    assert_eq!(initial.registration, MobileRegistration::Home);
+    assert_eq!(initial.sim, SimState::Ready);
+
+    // ModemManager loses its D-Bus name: the kernel reports mobile_unavailable rather than crashing.
+    phone
+        ._modem_manager
+        .release_name("org.freedesktop.ModemManager1")
+        .await
+        .unwrap();
+    let (err_code, _) = code(phone.mobile(MobileCommand::Status).await.unwrap_err());
+    assert_eq!(err_code, "mobile_unavailable");
+
+    // A fresh ModemManager connection takes the bus name again: the kernel recovers immediately.
+    let recovered_mm = phone._bus.serve("org.freedesktop.ModemManager1").await;
+    let server = recovered_mm.object_server();
+    server.at(MODEM, Modem(phone.world.clone())).await.unwrap();
+    server
+        .at(MODEM, Modem3gpp(phone.world.clone()))
+        .await
+        .unwrap();
+    server.at(SIM, Sim(phone.world.clone())).await.unwrap();
+    server
+        .at("/org/freedesktop/ModemManager1", zbus::fdo::ObjectManager)
+        .await
+        .unwrap();
+
+    let back = phone.mobile(MobileCommand::Status).await.unwrap();
+    assert_eq!(back.registration, MobileRegistration::Home);
+    assert_eq!(back.sim, SimState::Ready);
+}

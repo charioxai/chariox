@@ -115,6 +115,12 @@ pub enum DeviceCondition {
         any(test, feature = "test-support")
     ))]
     IncomingCallsFailed,
+    /// The phone's modem service stopped answering and did not come back after recovery.
+    #[cfg(any(
+        all(target_os = "linux", not(chariox_device_unsupported)),
+        any(test, feature = "test-support")
+    ))]
+    ModemServiceFailed,
     /// The web issues relay tokens in a form from before this kernel's version, so the device has
     /// no remote connection until the web is updated.
     WebOlder,
@@ -139,6 +145,11 @@ impl DeviceCondition {
                 any(test, feature = "test-support")
             ))]
             Self::IncomingCallsFailed => "incoming_calls_failed",
+            #[cfg(any(
+                all(target_os = "linux", not(chariox_device_unsupported)),
+                any(test, feature = "test-support")
+            ))]
+            Self::ModemServiceFailed => "modem_service_failed",
             Self::WebOlder => "web_older",
         }
     }

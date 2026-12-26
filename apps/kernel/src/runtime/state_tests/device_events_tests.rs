@@ -318,6 +318,38 @@ async fn a_failed_call_recovery_is_one_inbox_notice_and_a_recovery_is_none() {
 }
 
 #[tokio::test]
+async fn an_unresponsive_modem_service_is_one_plain_inbox_notice_and_recovery_clears_it() {
+    let rig = rig().await;
+    let failed = |holds| {
+        rig.runtime
+            .take_device_signal(DeviceSignal::Condition {
+                condition: DeviceCondition::ModemServiceFailed,
+                holds,
+            })
+            .unwrap();
+    };
+    failed(false);
+    assert_eq!(rig.device_notices(), vec![]);
+
+    failed(true);
+    failed(true);
+    let notices = rig.device_notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].title, "Texts and calls stopped working");
+    assert_eq!(
+        notices[0].body.as_deref(),
+        Some(
+            "The phone's modem service did not come back, so restart this phone to get texts and calls again."
+        )
+    );
+    assert_eq!(notices[0].origin, PersonInboxNoticeOrigin::Kernel);
+    assert_eq!(notices[0].priority, PersonInboxPriority::High);
+
+    failed(false);
+    assert_eq!(rig.device_notices(), vec![]);
+}
+
+#[tokio::test]
 async fn a_locked_sim_survives_inbox_retention_and_pruning_until_unlock() {
     let rig = rig().await;
     let locked = |holds| {

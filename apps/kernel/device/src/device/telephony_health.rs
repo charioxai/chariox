@@ -13,16 +13,26 @@ use tokio::sync::mpsc;
 
 const HEALTH_VERSION: u32 = 1;
 const HEALTH_MAX_BYTES: u64 = 4 * 1024;
+const REASON_MODEM_UNRESPONSIVE: &str = "modem_unresponsive";
+const TELEPHONY_CONDITIONS: [DeviceCondition; 2] = [
+    DeviceCondition::IncomingCallsFailed,
+    DeviceCondition::ModemServiceFailed,
+];
 
 #[derive(Deserialize)]
 struct Health {
     version: u32,
     /// The pack gave up: the person has to act.
     notify: bool,
+    /// Why the pack gave up, when `notify` is true.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 /// What the file says, if it is there and says something this kernel understands.
-fn read(file: &Path) -> Result<Option<bool>, String> {
+/// Returns `Ok(Some(None))` when healthy, `Ok(Some(Some(condition)))` when a failure holds,
+/// and `Ok(None)` when the file does not exist.
+fn read(file: &Path) -> Result<Option<Option<DeviceCondition>>, String> {
     // Neither a link to another file nor a pipe that would block is followed.
     let opened = std::fs::OpenOptions::new()
         .read(true)
@@ -48,7 +58,14 @@ fn read(file: &Path) -> Result<Option<bool>, String> {
     if health.version != HEALTH_VERSION {
         return Err(format!("version {} is not known", health.version));
     }
-    Ok(Some(health.notify))
+    let active = if !health.notify {
+        None
+    } else if health.reason.as_deref() == Some(REASON_MODEM_UNRESPONSIVE) {
+        Some(DeviceCondition::ModemServiceFailed)
+    } else {
+        Some(DeviceCondition::IncomingCallsFailed)
+    };
+    Ok(Some(active))
 }
 
 /// Tells `changed` when `file` or a folder on the way to it changes. A folder that does not exist
@@ -93,7 +110,7 @@ impl DeviceServices {
             return;
         };
         let (changed, mut changes) = mpsc::channel(1);
-        let mut said = None;
+        let mut said: [Option<bool>; 2] = [None, None];
         let mut refused = None;
         loop {
             // Followed anew after every change, since the folder may be another one now, and before
@@ -108,8 +125,8 @@ impl DeviceServices {
                     return;
                 }
             };
-            let (holds, error) = match read(&file) {
-                Ok(holds) => (holds, None),
+            let (active, error) = match read(&file) {
+                Ok(active) => (active, None),
                 Err(error) => (None, Some(error)),
             };
             if let Some(error) = error.as_ref().filter(|_| error != refused) {
@@ -119,12 +136,16 @@ impl DeviceServices {
                 );
             }
             refused = error;
-            if let Some(holds) = holds.filter(|holds| said != Some(*holds)) {
-                said = Some(holds);
-                let condition = DeviceCondition::IncomingCallsFailed;
-                let signal = DeviceSignal::Condition { condition, holds };
-                if signals.send(signal).await.is_err() {
-                    return;
+            if let Some(active) = active {
+                for (index, condition) in TELEPHONY_CONDITIONS.into_iter().enumerate() {
+                    let holds = active == Some(condition);
+                    if said[index] != Some(holds) {
+                        said[index] = Some(holds);
+                        let signal = DeviceSignal::Condition { condition, holds };
+                        if signals.send(signal).await.is_err() {
+                            return;
+                        }
+                    }
                 }
             }
             changes.recv().await;
