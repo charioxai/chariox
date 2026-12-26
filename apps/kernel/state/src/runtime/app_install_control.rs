@@ -59,6 +59,7 @@ struct Shared {
     admission: Arc<Semaphore>,
     lifecycle: AppLifecycleService,
     handoff: HandoffSlotHandle,
+    committed_requests: Arc<Mutex<Vec<Key>>>,
     #[cfg(any(test, feature = "test-support"))]
     after_handoff_checkpoint: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -136,6 +137,24 @@ impl AppInstallControl {
         lifecycle: AppLifecycleService,
         handoff: HandoffSlotHandle,
     ) -> Self {
+        Self::new_with_committed_requests(
+            store,
+            preparation,
+            admission,
+            lifecycle,
+            handoff,
+            Arc::new(Mutex::new(Vec::new())),
+        )
+    }
+
+    pub fn new_with_committed_requests(
+        store: DurableKernelStateStore,
+        preparation: AppPackagePreparation,
+        admission: Arc<Semaphore>,
+        lifecycle: AppLifecycleService,
+        handoff: HandoffSlotHandle,
+        committed_requests: Arc<Mutex<Vec<Key>>>,
+    ) -> Self {
         Self(Arc::new(Inner {
             shared: Arc::new(Shared {
                 store,
@@ -143,6 +162,7 @@ impl AppInstallControl {
                 admission,
                 lifecycle,
                 handoff,
+                committed_requests,
                 #[cfg(any(test, feature = "test-support"))]
                 after_handoff_checkpoint: Mutex::new(None),
             }),

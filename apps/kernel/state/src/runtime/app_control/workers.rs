@@ -185,6 +185,7 @@ pub struct AppWorkerPublisher {
     workers: ActiveWorkers,
     event_pump: crate::runtime::app_event_pump::AppEventPump,
     handoff: Option<crate::runtime::client_app_views::HandoffSlotHandle>,
+    committed_requests: Arc<Mutex<Vec<(String, String)>>>,
 }
 impl AppWorkerPublisher {
     pub fn new(
@@ -195,6 +196,7 @@ impl AppWorkerPublisher {
             workers,
             event_pump,
             handoff: None,
+            committed_requests: Arc::new(Mutex::new(Vec::new())),
         }
     }
     pub fn with_handoff(
@@ -203,6 +205,9 @@ impl AppWorkerPublisher {
     ) -> Self {
         self.handoff = Some(handoff);
         self
+    }
+    pub fn committed_requests_handle(&self) -> Arc<Mutex<Vec<(String, String)>>> {
+        self.committed_requests.clone()
     }
     pub fn finalize_handoff_commit(
         &self,
@@ -218,6 +223,11 @@ impl AppWorkerPublisher {
                 committed_generation,
                 request_id,
             );
+        }
+        if let Some(request_id) = request_id {
+            if let Ok(mut queue) = self.committed_requests.lock() {
+                queue.push((owner.to_owned(), request_id.to_owned()));
+            }
         }
     }
     pub fn abort_handoff_precommit(

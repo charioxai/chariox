@@ -968,6 +968,7 @@ async fn recovery_and_direct_start_cannot_bypass_prequiescence_barrier() {
                     expected_generation: 1,
                 }),
                 deployment: None,
+                owner_turn_consent: None,
             },
             &digest,
             budget(),

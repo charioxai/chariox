@@ -25,6 +25,14 @@ impl KernelRuntimeState {
     }
 
     pub fn store_tool_caller(&self, auth_token: &str) -> Result<(String, String), DaemonError> {
+        let (session_id, owner, _) = self.store_tool_caller_agent(auth_token)?;
+        Ok((session_id, owner))
+    }
+
+    pub fn store_tool_caller_agent(
+        &self,
+        auth_token: &str,
+    ) -> Result<(String, String, Option<String>), DaemonError> {
         let runs = self
             .owned
             .provider_store
@@ -39,6 +47,7 @@ impl KernelRuntimeState {
         Ok((
             run.session_id().to_owned(),
             session.owner_user_id().to_owned(),
+            run.agent_instance_id().map(str::to_owned),
         ))
     }
 

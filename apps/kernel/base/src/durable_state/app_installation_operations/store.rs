@@ -188,6 +188,7 @@ pub fn load(
                             deployment_id,
                         },
                     ),
+                    owner_turn_consent: None,
                 }),
                 (None, None) => None,
                 _ => return Err(InstallOperationError::Storage),

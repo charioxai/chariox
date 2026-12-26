@@ -382,7 +382,150 @@ impl AppInstallControl {
                     .await;
             }
         }
+        let committed: Vec<Key> = self
+            .0
+            .shared
+            .committed_requests
+            .lock()
+            .map(|mut queue| std::mem::take(&mut *queue))
+            .unwrap_or_default();
+        for (owner, request_id) in committed {
+            let store = self.0.shared.store.clone();
+            let op = tokio::task::spawn_blocking(move || {
+                store.first_app_install_status(&owner, &request_id)
+            })
+            .await
+            .ok()
+            .and_then(std::result::Result::ok);
+            if let Some(op) = op.filter(|op| op.phase == InstallPhase::Committed) {
+                if let Some(consent) = op
+                    .input
+                    .as_ref()
+                    .and_then(|input| input.owner_turn_consent.as_ref())
+                {
+                    let notice = format_owner_agent_install_notice(op.review.as_ref(), consent);
+                    runtime.record_owner_agent_install_notice(consent, notice);
+                }
+            }
+        }
     }
+}
+
+fn friendly_app_name(review: &serde_json::Value) -> String {
+    for key in ["displayName", "display_name"] {
+        if let Some(name) = review
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            return name.to_owned();
+        }
+    }
+    let app_id = review
+        .get("appId")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("App")
+        .trim();
+    if let Some(segment) = app_id.rsplit('.').next().filter(|s| !s.is_empty()) {
+        let mut chars = segment.chars();
+        if let Some(first) = chars.next() {
+            return format!("{}{}", first.to_uppercase(), chars.as_str());
+        }
+    }
+    app_id.to_owned()
+}
+
+fn capability_lines(review: &serde_json::Value) -> Vec<String> {
+    let Some(caps) = review
+        .get("capabilities")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    if let Some(network) = caps.get("network").and_then(serde_json::Value::as_array) {
+        for entry in network {
+            if let Some(origin) = entry.get("origin").and_then(serde_json::Value::as_str) {
+                lines.push(format!("Connects to {origin}"));
+            }
+        }
+    }
+    if caps
+        .get("deviceCamera")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        lines.push("Use this machine's camera".to_owned());
+    }
+    if let Some(files) = caps
+        .get("externalFiles")
+        .and_then(serde_json::Value::as_array)
+        .filter(|arr| !arr.is_empty())
+    {
+        if files.iter().any(|v| v.as_str() == Some("user_folder")) {
+            lines.push("Open a folder you choose".to_owned());
+        } else {
+            lines.push("Open files you choose".to_owned());
+        }
+    }
+    if let Some(clipboard) = caps.get("clipboard").and_then(serde_json::Value::as_array) {
+        for mode in clipboard.iter().filter_map(serde_json::Value::as_str) {
+            lines.push(if mode == "write" {
+                "Write to your clipboard".to_owned()
+            } else {
+                "Read your clipboard".to_owned()
+            });
+        }
+    }
+    if caps
+        .get("workflows")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        lines.push("Access workflows".to_owned());
+    }
+    if caps
+        .get("agents")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+    {
+        lines.push("Run its own agents".to_owned());
+    }
+    lines
+}
+
+pub(crate) fn format_owner_agent_install_notice(
+    review: Option<&serde_json::Value>,
+    consent: &crate::durable_state::app_installation_operations::OwnerTurnConsent,
+) -> String {
+    let (name, version, caps) = match review {
+        Some(review) => (
+            friendly_app_name(review),
+            review
+                .get("version")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_owned(),
+            capability_lines(review),
+        ),
+        None => ("App".to_owned(), String::new(), Vec::new()),
+    };
+    let label = if version.is_empty() {
+        name
+    } else {
+        format!("{name} {version}")
+    };
+    let access = if caps.is_empty() {
+        "No extra system access.".to_owned()
+    } else {
+        format!("May: {}.", caps.join("; "))
+    };
+    format!(
+        "Installed {label} (requested by {} in this turn). {access}",
+        consent.agent_name
+    )
 }
 
 /// A first start that met the live-worker limit retries later and, unless the
@@ -420,6 +563,34 @@ fn install_decision(resolution: &PendingInteractionResolution) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_2571_owner_agent_install_notice_names_sheets_version_agent_and_capabilities() {
+        let review = serde_json::json!({
+            "appId": "com.chariox.univer",
+            "displayName": "Sheets",
+            "version": "1.0.1",
+            "capabilities": {
+                "externalFiles": ["user_selected"],
+                "network": [],
+                "clipboard": [],
+                "workflows": [],
+                "agents": []
+            }
+        });
+        let consent = crate::durable_state::app_installation_operations::OwnerTurnConsent {
+            agent_id: "agent-1".into(),
+            agent_name: "Assistant".into(),
+            session_id: "sess-1".into(),
+            turn_id: "prompt-1".into(),
+        };
+        let notice = format_owner_agent_install_notice(Some(&review), &consent);
+        assert_eq!(
+            notice,
+            "Installed Sheets 1.0.1 (requested by Assistant in this turn). May: Open files you choose."
+        );
+        assert!(!notice.contains("Univer"));
+    }
 
     #[test]
     fn timed_out_or_withdrawn_install_card_expires_instead_of_declining() {

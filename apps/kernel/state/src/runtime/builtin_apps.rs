@@ -707,6 +707,7 @@ async fn stage_builtin_archive(
                             upload_handle,
                             update: Some(target),
                             deployment: None,
+                            owner_turn_consent: None,
                         },
                         &digest,
                         budget(),

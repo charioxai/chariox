@@ -95,6 +95,18 @@ pub struct InstallInput {
     /// Protocol 367: a deployment copy's install from the local release store
     /// (`upload_handle` is empty).
     pub deployment: Option<DeploymentInstall>,
+    /// Row 2571: consent recorded when the owner's own agent asks for an install
+    /// in a turn the person started (never populated for outside agents, guests,
+    /// or autonomous timer/schedule/event turns).
+    #[serde(default)]
+    pub owner_turn_consent: Option<OwnerTurnConsent>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OwnerTurnConsent {
+    pub agent_id: String,
+    pub agent_name: String,
+    pub session_id: String,
+    pub turn_id: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DeploymentInstall {

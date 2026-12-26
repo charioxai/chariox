@@ -1,7 +1,7 @@
 //! Shared authenticated terminal adapter. Slow work is owned after a durable ACK.
 use super::*;
 use crate::durable_state::app_installation_operations::{
-    DeploymentInstall, InstallInput, UpdateTarget,
+    DeploymentInstall, InstallInput, OwnerTurnConsent, UpdateTarget,
 };
 use crate::{local::*, runtime::command::KernelCommand};
 
@@ -55,6 +55,18 @@ impl AppInstallControl {
         runtime: &KernelRuntimeState,
         command: &KernelCommand,
         request: &LocalDaemonRequest,
+    ) -> Option<LocalDaemonResponse> {
+        let consent = runtime.owner_agent_install_consent(command);
+        self.execute_with_consent(runtime, command, request, consent)
+            .await
+    }
+
+    pub async fn execute_with_consent(
+        &self,
+        runtime: &KernelRuntimeState,
+        command: &KernelCommand,
+        request: &LocalDaemonRequest,
+        owner_turn_consent: Option<OwnerTurnConsent>,
     ) -> Option<LocalDaemonResponse> {
         let request_id = match request {
             LocalDaemonRequest::BeginAppInstall(value) => &value.request_id,
@@ -129,6 +141,7 @@ impl AppInstallControl {
                         upload_handle: upload.clone(),
                         update,
                         deployment: None,
+                        owner_turn_consent,
                     },
                     digest.clone(),
                 ))
@@ -250,6 +263,7 @@ impl AppInstallControl {
             upload_handle: String::new(),
             update,
             deployment: Some(deployment),
+            owner_turn_consent: None,
         };
         let (reserve_owner, reserve_request, digest) = (
             owner.to_owned(),

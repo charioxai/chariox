@@ -129,6 +129,11 @@ fn a_staged_release_keeps_its_presentation_in_the_store() {
         journal[0].release.display_name.as_deref(),
         Some("Todo list")
     );
+    assert_eq!(
+        candidate.review_metadata()["displayName"].as_str(),
+        Some("Todo list"),
+        "review metadata must carry signed displayName so install prompts show the human name even when the Store is closed"
+    );
     assert!(journal[0].release.icon.is_some());
 }
 

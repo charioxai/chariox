@@ -129,7 +129,7 @@ impl VerifiedInstallCandidate {
             chariox_app_package::ReleaseManifest::Node(manifest) => manifest.publisher.name,
             chariox_app_package::ReleaseManifest::Wasm(manifest) => manifest.publisher.name,
         };
-        let review = json!({
+        let mut review = json!({
             "appId": release.app_id, "version": release.version,
             "publisherId": signer.publisher_id, "publisherName": publisher_name, "keyId": signer.key_id,
             "keyFingerprint": digest(signer.public_key.as_bytes()), "trustRevision": trust.revision().to_string(),
@@ -138,6 +138,9 @@ impl VerifiedInstallCandidate {
             "authoritySet": authority,
             "actions": declarations.actions.iter().map(|a| json!({"name":a.name,"criticalValidation":a.critical_validation,"effectRoutes":a.effect_routes})).collect::<Vec<_>>()
         });
+        if let Some(display_name) = release.display_name.as_deref() {
+            review["displayName"] = json!(display_name);
+        }
         Ok(Self {
             release,
             trust: trust.clone(),
