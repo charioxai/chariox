@@ -17,7 +17,7 @@ const shared: Record<string, string[][]> = {
   start: [["start", "install-1"]],
   stop: [["stop", "install-1"]],
   restart: [["restart", "install-1"]],
-  open: [["open", "install-1", "--session", "session-1"]],
+  open: [["open", "install-1"]],
   uninstall: [["uninstall", "install-1", "--generation", "3"]],
   automation: [
     ["automation", "list", "install-1"],
@@ -138,7 +138,7 @@ test("App command parity snapshot", () => {
     "start: cli=start INSTALLATION | tui=start INSTALLATION",
     "stop: cli=stop INSTALLATION | tui=stop INSTALLATION",
     "restart: cli=restart INSTALLATION | tui=restart INSTALLATION",
-    "open: cli=open INSTALLATION --session SESSION | tui=open INSTALLATION [--session SESSION]",
+    "open: cli=open INSTALLATION | tui=open INSTALLATION",
     "uninstall: cli=uninstall INSTALLATION [--generation N] [--delete-data] | tui=uninstall INSTALLATION [--generation N] [--delete-data]",
     "automation: cli=automation list|add|disable|pause INSTALLATION … | tui=automation list|add|disable|pause INSTALLATION …",
     "inbox: cli=inbox list|add|remove|pause|resume|test INSTALLATION … | tui=inbox list|add|remove|pause|resume|test INSTALLATION …",
@@ -185,11 +185,7 @@ test("file grant and save still direct standalone CLI users to the TUI", async (
 })
 
 
-test("CLI open requires an explicit session while TUI open uses its attached session", async () => {
-  await assert.rejects(runAppCommand(["app", "open", "install-1"], {
-    createClient: () => assert.fail("missing session must not connect"),
-    write: () => {},
-  }), /pass --session/)
+test("an attached slash command opens the same user view as the CLI", async () => {
   const requests: unknown[] = []
   await handleAppSlashCommand({
     currentAppSessionId: () => "session-1",
@@ -197,5 +193,5 @@ test("CLI open requires an explicit session while TUI open uses its attached ses
     appendNotice: () => {},
     flashFooter: () => {},
   }, { kind: "app", raw: "/app open install-1", args: ["open", "install-1"] }).catch(() => {})
-  assert.deepEqual(requests, await cliRequests(["open", "install-1", "--session", "session-1"]))
+  assert.deepEqual(requests, await cliRequests(["open", "install-1"]))
 })

@@ -94,9 +94,6 @@ pub fn request_session_scope(request: &LocalDaemonRequest) -> Option<SessionMemb
                 ))
             }
         }
-        LocalDaemonRequest::OpenAppView(request) => Some(SessionMembershipScope::SessionId(
-            request.session_id.clone(),
-        )),
         LocalDaemonRequest::SetAppViewPanel(request) => Some(SessionMembershipScope::SessionId(
             request.session_id.clone(),
         )),

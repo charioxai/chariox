@@ -39,12 +39,13 @@ test("room-list App opens client-native view without session and closes on dispo
   } finally { await h.controller.dispose() }
   assert.deepEqual(h.requests.at(-1),{CloseUserAppView:{view_id:"v"}})
 })
-test("App open uses user domain; a --session open stays with the Room",async()=>{
+test("App open uses user domain; the controller leaves invalid flags to the command parser",async()=>{
   const h=harness()
   try { assert.equal(await h.controller.handle(["open","fixture"]),true)
     assert.deepEqual(h.requests[0],{OpenUserAppView:{installation_id:"fixture"}})
     const count=h.requests.length
     assert.equal(await h.controller.handle(["open","fixture","--session","room"]),false)
+    assert.equal(await h.controller.handle(["open","--session"]),false)
     assert.equal(h.requests.length,count)
   } finally {await h.controller.dispose()}
 })
@@ -116,7 +117,7 @@ test("session-less critical popup is flag gated; proof reply requires matching k
 test("actual TUI slash handler opens user-domain App views with and without a Room", async () => {
   const h = harness()
   const room: any[] = []
-  const deps = {userAppViews:h.controller,sendAppRequest:async(request:any)=>{room.push(request);return {AppViewOpened:{installation_id:"fixture",tab_id:"room-tab",session_id:"room"}}},appendNotice(){},flashFooter(){}}
+  const deps = {userAppViews:h.controller,sendAppRequest:async(request:any)=>{room.push(request);return {}},appendNotice(){},flashFooter(){}}
   try {
     await handleAppSlashCommand(deps,parseSlashCommand("/app open fixture") as any)
     assert.deepEqual(h.requests[0],{OpenUserAppView:{installation_id:"fixture"}})

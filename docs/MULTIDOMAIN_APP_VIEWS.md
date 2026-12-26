@@ -1,9 +1,7 @@
 # App views without a session
 
-Protocol 418 introduces user-domain App views. The domain follows attachment:
-a Room view is attached to a session; a user view has no session, Room, slice,
-workspace or provider run. The home kernel owns both. Relay remains encrypted
-transport and Cloud remains bootstrap/control plane.
+User-domain App views are independent of Room attachment. The home kernel
+owns each view. Opening an App needs no session, slice, workspace or provider run.
 
 ## Identity and authority
 
@@ -20,8 +18,7 @@ Room, agent, credentials or approval context.
 `OpenUserAppView` returns a view descriptor and the frontend's entry and
 security policy, never its files: a view may be far larger than one relay reply
 (the kernel refuses a reply over 1 MiB), so a client that renders the view
-itself fetches the signed files through `ClientAppView`, and a kernel browser
-Tab is handed them inside the kernel. `ListUserAppViews` lists the owner's live
+itself fetches the signed files through `ClientAppView`. `ListUserAppViews` lists the owner's live
 instances. `GetUserAppViewFrontend` re-verifies the active release (the same
 entry and policy, no files) and refuses a generation mismatch; reopen after an
 update. `CallUserAppView` invokes the App channel; `CloseUserAppView` ends
@@ -74,16 +71,6 @@ pending prompt. A Session is never created just to host an approval.
 
 ## Hosts and frontend isolation
 
-A small `AppViewHost` command interface separates presentation from policy.
-The existing Room host delegates to the slice/local Room browser controller,
-with the existing operation-slot retries, call polling, document cancellation,
-recovery, layout and foreground binding unchanged. The user-domain runtime
-allocates instances and returns native bundles/channel responses through the
-same kernel protocol. The kernel Chromium host implements the presentation seam
-for an explicit fallback, through the same owner's existing host controller;
-it owns rendering only and gains no installation or permission authority.
-No Selkies/noVNC or display transport choice is embedded in this interface.
-
 Native clients must serve the bundle on an isolated per-owner/installation
 origin, apply the supplied strict CSP, prohibit top navigation/popups and run
 it in a sandboxed frame. UI scripts may run inside that App frame; they must
@@ -101,39 +88,8 @@ Bind messages to the exact frame window, its App origin and the kernel view
 id; recheck after navigation and reject messages from other frames/origins.
 The page cannot select another view id or call the terminal's approval API.
 App origin persistence is separate from Rooms and the trusted UI. Approval,
-Vault and conversation UI stay outside that frame. A TUI projects App data
-through its own renderer; if it cannot render the signed frontend it uses a
-kernel Chromium fallback. The Cloud native frontend remains a separate flagged
-prototype; no replacement display transport is selected here.
-
-## Apps as kernel-browser Tabs (MP-08 / MP-10 / MP-11, 2026-10-13)
-
-Owner direction: an App is a Tab of the owner's kernel browser, projected like
-any Tab (DOM mirror under the same observation protection, display stream,
-screenshots). Web and TUI open Apps with `host: "kernel_browser"`; the web
-client shows that Tab in its browser modal and needs no isolated App origin.
-With the App-view feature enabled, `/app open` uses this host both from the
-Room list and while a Room is attached. The TUI projects the same Tab as
-text and sends its input through the kernel browser.
-A focused or granted agent may input in (including a Vault fill), navigate
-within the App origin and close an App Tab after the kernel claimed
-`UserDomainResource::AppView` in its own grant; the host refuses agent
-mutations without that claim. Each page call
-carries who drove the Tab. An agent-driven call runs as that agent
-(`Actor::Agent`, `agent_id`, `room_id`, running turn) and only while the agent
-still holds the App view and its own App grant (rechecked at enqueue and
-reply; otherwise `AGENT_APP_NOT_GRANTED`); it never borrows the owner's App
-authority. Who a call runs as comes only from the input the kernel host
-dispatched into that Tab, recorded by the controller; the page cannot name it.
-Timers, browser-generated events (scroll, focus, load) and the App's own
-navigations can outlive the input that caused them by any delay, so once an
-agent drove the Tab, through any of its documents, every call from it runs as
-that agent (a person's own click there acts with no more than the agent's
-grants), and is refused with `APP_ACTOR_UNKNOWN` when several agents did. A Tab
-no agent drove is the person's; closing the App view and opening it again
-starts a clean Tab. Critical effects still need the owner's validation and passkey.
-Existing Room-hosted instances keep the Room rule below; opening an App from
-a client no longer selects that host merely because a Room is attached.
+Vault and conversation UI stay outside that frame. The TUI shows
+a summary of the native view. See [TUI App views](MULTIDOMAIN_TUI_APP_VIEWS.md).
 
 ## Agent access and migration
 
@@ -152,15 +108,16 @@ own App binding. Browser mutations cannot borrow the human App channel. View
 ids remain routing ids; they cannot answer RuntimeInteractions, fetch Vault
 material or grant window access.
 
-Existing `OpenAppView` and Room tab identities keep their behavior and wire
-shape. Room views do not silently move to the user domain. A client opening an
-App explicitly chooses `OpenUserAppView` when the App-view feature is enabled;
-moving an existing Room view
-means opening a new instance in the destination and closing the old one. App
-backend/data remain installation-scoped; transient frontend state remains
-per instance. Human/agent simultaneous frontend editing remains deferred.
+Clients use `OpenUserAppView` to open an installation in the user domain.
+The returned view ID identifies the instance independently of any Room.
+App data belongs to the installation. Each instance has its own frontend state. Human/agent simultaneous frontend editing remains deferred.
 
-## Open questions
+## Historical integration notes
+
+The kernel browser host described below has been retired. Local protocol 1116
+uses the native client host.
+
+### Open questions
 
 - Final display-tier choice, transport and Mac acceptance; Linux kernel Chromium
   is bound through lane kbrowser's 417 seam in MULTIDOMAIN_INTEGRATION.md.
@@ -169,7 +126,7 @@ per instance. Human/agent simultaneous frontend editing remains deferred.
 - Kernel browser profile selection, display transport and App multi-interaction
   remain owner decisions outside this lane.
 
-## First integration
+### First integration
 
 See MULTIDOMAIN_INTEGRATION.md. Native remains the default; optional
 `host: "kernel_browser"` binds the verified frontend to the same owner's kernel

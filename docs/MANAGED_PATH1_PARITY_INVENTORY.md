@@ -439,8 +439,7 @@ independent review of this MP-11 provider-launch change.
 The ordinary App-view path opens one background Tab per installation in the
 acting agent's Room. The catalog uses the installation ID as a stable view
 handle; after idle retirement it resolves to a fresh Tab on the active release.
-Human `OpenAppView` adopts the existing target and document. Agent catalog reads
-never demote an adopted Tab or focus another Room's browser.
+Human clients open a separate user-domain view with `OpenUserAppView`.
 
 Security anchors: `state/tool_dispatch/app/view_agent.rs` checks the current
 agent/App binding before opening and after asynchronous admission;

@@ -215,13 +215,10 @@ pub use workspace::*;
 /// approvals and publisher enrollment) onto the main protocol line.
 /// Version 345 adds owner-scoped App worker control (status/start/stop/restart)
 /// and App automation list/configure/disable requests.
-/// Version 346 opens App views as managed Room Tabs (`OpenAppView`) and adds
-/// the room-controller `app_view` command.
+/// Version 346 added the room-controller `app_view` command.
 /// Version 347 adds owner-scoped `UninstallApp` at an expected generation.
 /// Version 348 adds `GetAppLogs` for the App's own `log.write` entries.
 /// Version 349 adds `BeginAppUpdate`, a local release replacement.
-/// Version 350 binds a foreground App to the focus agent: `AppViewOpened`
-/// gains `bound_agent_id`.
 /// Version 351 marks App view Tabs in the Room snapshot: `EnvironmentTab.app`
 /// with the installation and the reserved private conversation panel.
 /// Version 352 adds `CreateAgentWorkflow`: a visible one-node workflow for an
@@ -1016,4 +1013,5 @@ pub use workspace::*;
 /// Local 1100 (row 2214, relay peer unchanged): CallPolicy drops outbound_requires_confirmation and outbound_allowed_numbers.
 /// Local 1102 (row 2406, relay peer unchanged): MirrorNext adds optional `materialize` to flush scroll-gated mirror2 backfills on demand.
 /// Local 1103 (row 1409, relay peer unchanged): opt-in "Hey phone" wake word while locked (`LockCommand::SetHeyPhoneWhileLocked`, `LockState.hey_phone_while_locked`, `LockState.hey_phone_status`).
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1103;
+/// Local 1116 (row 2426, relay peer unchanged) removes the obsolete Room App Tab open request and reply.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1116;
