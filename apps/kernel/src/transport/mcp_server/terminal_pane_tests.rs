@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::local::{PaneCardChoice, PaneCardReply, PaneIdentity, PaneSettings};
 
@@ -65,6 +67,7 @@ fn feed(cards: Vec<PaneCard>, link: Option<&str>) -> PaneFeed {
 
 fn dialog(answers: DialogAnswers) -> Dialog {
     Dialog {
+        router_key: 0,
         run_id: "run".into(),
         session_id: "s".into(),
         owner_user_id: "owner".into(),
@@ -83,7 +86,9 @@ fn the_status_line_names_the_pane_its_settings_and_what_waits() {
     let waiting = feed(vec![card(true)], None);
     assert_eq!(
         status_lines(&waiting).lines().nth(1),
-        Some("Waiting for your answer · 1 card waiting · Open in Chariox: https://chariox.test/terminal?session=s&agent=a")
+        Some(
+            "Waiting for your answer · 1 card waiting · Open in Chariox: https://chariox.test/terminal?session=s&agent=a"
+        )
     );
 }
 
