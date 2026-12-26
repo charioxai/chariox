@@ -47,6 +47,7 @@ const namedEntity = /\b(?:agent|account|profile|session|room)\s+`[^`]*`/gi
 
 // What marks a message as machine text: a snake_case code, a file position, a transport or controller name, a process outcome, braces or a stack.
 const machineText = [
+  /^(?:typeerror:\s*)?(?:failed to fetch|load failed|networkerror(?:\s+when\s+attempting\s+to\s+fetch\s+resource)?|the network connection was lost|network request failed)\.?$/i,
   /\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/,
   /\bERR_[A-Z_]+\b/,
   /\.(?:mjs|cjs|js|ts|tsx|rs):\d+/,

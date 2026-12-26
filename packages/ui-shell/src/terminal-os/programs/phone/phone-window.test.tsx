@@ -219,11 +219,11 @@ class FakePhoneClient implements KernelPhoneClient {
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
 
-async function mountPhone(t: test.TestContext, client: FakePhoneClient, nowMs = 52_000, store?: ReturnType<typeof createDataStore>, handset = false, wrap: (phone: ReactNode) => ReactNode = phone => phone) {
+async function mountPhone(t: test.TestContext, client: KernelPhoneClient & { readonly contactList?: FakePhoneClient["contactList"] }, nowMs = 52_000, store?: ReturnType<typeof createDataStore>, handset = false, wrap: (phone: ReactNode) => ReactNode = phone => phone) {
   const host = document.createElement("div")
   document.body.appendChild(host)
   const root = createRoot(host)
-  const contactsClient = new FakeContacts([...client.contactList])
+  const contactsClient = new FakeContacts([...(client.contactList ?? [])])
   t.after(async () => {
     await act(async () => { root.unmount() })
     host.remove()
@@ -2013,4 +2013,46 @@ test("Row 2259: hanging Mute/Speaker does not wedge keypad or next call after Ha
   await settle()
   assert.equal(Boolean(host.querySelector("[data-phone-incall='call-2259-next-2']")), false, "late takeOver reply must not resurrect ended call-2")
   assert.ok(resolveSpeaker1 !== null)
+})
+
+test("row 2212: placing a call when connection drops shows plain guidance instead of raw browser 'Failed to fetch'", async t => {
+  const client = new FakePhoneClient()
+  client.place = async () => { throw new TypeError("Failed to fetch") }
+  const { host } = await mountPhone(t, client)
+
+  for (const digit of ["1", "5", "5", "5", "0", "3", "0", "3"]) {
+    await act(async () => { host.querySelector<HTMLButtonElement>(`[data-dial-key='${digit}']`)!.click() })
+  }
+  await act(async () => { host.querySelector<HTMLButtonElement>("[data-action='phone-place-call']")!.click() })
+  await settle()
+
+  const text = host.querySelector("[data-phone-error] .phone-error-text")?.textContent ?? ""
+  assert.equal(text, "Couldn’t start the call. Try again.")
+  assert.doesNotMatch(text, /Failed to fetch/i)
+
+  // Real phone-client path (createKernelPhoneClient over a link whose send throws TypeError("Failed to fetch")) also maps to plain words.
+  const { createKernelPhoneClient } = await import("@chariox/terminal-domain/phone")
+  const realClient = createKernelPhoneClient(phoneKernel.id, {
+    send: async request => {
+      const op = (request as { Call?: { command: { op: string } } }).Call?.command.op
+      if (op === "status") return { Call: { result: { event: "status", status: { modem: { state: "watching", modem_id: "0" }, policy: {}, open_calls: [] } } } } as never
+      if (op === "history") return { Call: { result: { event: "history", calls: [] } } } as never
+      throw new TypeError("Failed to fetch")
+    },
+  })
+  const mountedReal = await mountPhone(t, realClient)
+  for (const digit of ["1", "5", "5"]) {
+    await act(async () => { mountedReal.host.querySelector<HTMLButtonElement>(`[data-dial-key='${digit}']`)!.click() })
+  }
+  await act(async () => { mountedReal.host.querySelector<HTMLButtonElement>("[data-action='phone-place-call']")!.click() })
+  await settle()
+  const realText = mountedReal.host.querySelector("[data-phone-error] .phone-error-text")?.textContent ?? ""
+  assert.equal(realText, "Couldn’t start the call. Try again.")
+  assert.doesNotMatch(realText, /Failed to fetch/i)
+
+  // A real plain refusal sentence from the modem/kernel is preserved verbatim.
+  client.place = async () => { throw new Error("Another call is already active.") }
+  await act(async () => { host.querySelector<HTMLButtonElement>("[data-action='phone-place-call']")!.click() })
+  await settle()
+  assert.equal(host.querySelector("[data-phone-error] .phone-error-text")?.textContent, "Another call is already active.")
 })

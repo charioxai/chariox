@@ -86,3 +86,17 @@ test("row 1888 a folder of the machine's own data is refused in plain words, how
   // Another refusal of Files keeps its own sentence.
   assert.equal(plainKernelFailure("`/home/me/a` is not a folder (code=file_not_a_directory retryable=false)"), "`/home/me/a` is not a folder.")
 })
+
+test("row 2212 raw browser fetch errors fall back to the caller's plain sentence", () => {
+  const fallback = "Couldn’t start the call. Try again."
+  for (const error of [
+    new TypeError("Failed to fetch"),
+    new TypeError("Load failed"),
+    new TypeError("NetworkError when attempting to fetch resource."),
+    new Error("The network connection was lost."),
+    new Error("Network request failed"),
+    "TypeError: Failed to fetch",
+  ]) {
+    assert.equal(plainFailureText(error, fallback), fallback)
+  }
+})
