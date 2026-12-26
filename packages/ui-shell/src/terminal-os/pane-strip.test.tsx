@@ -107,3 +107,76 @@ test("a phone hides a pane out of view without `inert`, which would restyle its 
   await desktop.choose("agent-c")
   assert.equal(desktop.pane("agent-a").hasAttribute("inert"), true)
 })
+
+test("a cold Room does not paint its pane at width 0 before ResizeObserver reports the strip size", async t => {
+  const before = Object.getOwnPropertyDescriptor(window, "ResizeObserver")
+  const beforeMedia = Object.getOwnPropertyDescriptor(window, "matchMedia")
+  const callbacks: Array<() => void> = []
+  let isPhone = false
+  Object.defineProperty(window, "matchMedia", {
+    configurable: true,
+    value: (query: string) => ({ matches: isPhone && query === phoneMediaQuery, addEventListener() {}, removeEventListener() {} }),
+  })
+  Object.defineProperty(window, "ResizeObserver", {
+    configurable: true,
+    value: class {
+      private cb: () => void
+      constructor(cb: () => void) { this.cb = cb }
+      observe() { callbacks.push(this.cb) }
+      disconnect() {}
+    },
+  })
+  const beforeW = Object.getOwnPropertyDescriptor(window.HTMLElement.prototype, "offsetWidth")
+  const beforeH = Object.getOwnPropertyDescriptor(window.HTMLElement.prototype, "clientHeight")
+  Object.defineProperty(window.HTMLElement.prototype, "offsetWidth", { configurable: true, get: () => 921 })
+  Object.defineProperty(window.HTMLElement.prototype, "clientHeight", { configurable: true, get: () => 780 })
+  t.after(() => {
+    if (before) Object.defineProperty(window, "ResizeObserver", before); else Reflect.deleteProperty(window, "ResizeObserver")
+    if (beforeMedia) Object.defineProperty(window, "matchMedia", beforeMedia); else Reflect.deleteProperty(window, "matchMedia")
+    if (beforeW) Object.defineProperty(window.HTMLElement.prototype, "offsetWidth", beforeW); else Reflect.deleteProperty(window.HTMLElement.prototype, "offsetWidth")
+    if (beforeH) Object.defineProperty(window.HTMLElement.prototype, "clientHeight", beforeH); else Reflect.deleteProperty(window.HTMLElement.prototype, "clientHeight")
+  })
+
+  function SingleRoom() {
+    const strip = useRoomStrip({ storage: null, principal: null, kernelId: "k", roomId: "r-cold-1", agents: ["agent-1"], ready: true, selected: "agent-1", select: () => {} })
+    return <PaneStrip strip={strip} agents={["agent-1"]} ready label="Agents" overviewAgents={new Map()} renderPane={id => <article>{id}</article>} />
+  }
+  const host = document.body.appendChild(document.createElement("div")), root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  await act(async () => root.render(<SingleRoom />))
+
+  const pane = host.querySelector<HTMLElement>('[data-strip-pane="agent-1"]')!
+  assert.notEqual(pane.style.width, "0px", "single-pane cold Room must not paint at 0px width before ResizeObserver")
+  assert.equal(pane.style.width, "calc(100% - 12px)")
+  assert.equal(pane.style.height, "calc(100% - 12px)")
+  assert.equal(pane.style.transform, "translate(6px, 6px)")
+
+  await act(async () => { callbacks.splice(0).forEach(cb => cb()) })
+  assert.equal(pane.style.width, "909px")
+  assert.equal(pane.style.height, "768px")
+  assert.equal(pane.style.transform, "translate(6px, 6px)")
+
+  function MultiRoom({ roomId }: { readonly roomId: string }) {
+    const strip = useRoomStrip({ storage: null, principal: null, kernelId: "k", roomId, agents: ["agent-1", "agent-2"], ready: true, selected: "agent-1", select: () => {} })
+    return <PaneStrip strip={strip} agents={["agent-1", "agent-2"]} ready label="Agents" overviewAgents={new Map()} renderPane={id => <article>{id}</article>} />
+  }
+  const host2 = document.body.appendChild(document.createElement("div")), root2 = createRoot(host2)
+  t.after(async () => { await act(async () => root2.unmount()); host2.remove() })
+  await act(async () => root2.render(<MultiRoom roomId="r-cold-2" />))
+
+  const multiPane = host2.querySelector<HTMLElement>('[data-strip-pane="agent-1"]')!
+  assert.equal(multiPane.style.visibility, "hidden", "desktop multi-pane cold Room must not visibly paint at 0px width before measurement")
+  await act(async () => { callbacks.splice(0).forEach(cb => cb()) })
+  assert.equal(multiPane.style.visibility, "")
+  assert.equal(multiPane.style.width, "909px")
+
+  // On a phone (compact), the selected pane fills the strip even in a multi-agent Room.
+  isPhone = true
+  const host3 = document.body.appendChild(document.createElement("div")), root3 = createRoot(host3)
+  t.after(async () => { await act(async () => root3.unmount()); host3.remove() })
+  await act(async () => root3.render(<MultiRoom roomId="r-cold-phone" />))
+  const phoneSelected = host3.querySelector<HTMLElement>('[data-strip-pane="agent-1"]')!
+  const phoneOther = host3.querySelector<HTMLElement>('[data-strip-pane="agent-2"]')!
+  assert.equal(phoneSelected.style.width, "calc(100% - 12px)")
+  assert.equal(phoneOther.style.visibility, "hidden")
+})
