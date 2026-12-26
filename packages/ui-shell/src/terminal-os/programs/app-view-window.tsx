@@ -6,7 +6,7 @@ import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, use
 import { heldViewLink, type ClientStorage, type DictationRecorder, type KernelId, type Navigator, type RoomInteraction } from "@chariox/terminal-domain"
 import type { ShellState, WindowTab } from "@chariox/terminal-os-model"
 
-import { mountAppView, type AppViewTheme, type MountedAppView } from "@chariox/app-view-host/client.mjs"
+import { mountAppView, preloadAppHost, type AppViewTheme, type MountedAppView, type PreloadedAppHost } from "@chariox/app-view-host/client.mjs"
 import { formatAppViewUpdateNeededMessage, type AppViewLoadProgress } from "../../user-app-views/native-app-view.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { appViewThemeOf } from "../theme-paint.js"
@@ -446,6 +446,21 @@ export const AppViewWindow = memo(function AppViewWindow({
 
     lastNavNonce.current = null
     const slotContainer = (slot: 0 | 1) => (slot === 0 ? slot0Ref.current! : slot1Ref.current!)
+    let preloadedHost: PreloadedAppHost | null = null
+    const disposePreloadedHost = () => {
+      if (!preloadedHost) return
+      preloadedHost.dispose()
+      preloadedHost = null
+    }
+    // Start loading the static trusted host iframe in parallel with kernel view open/delivery;
+    // untrusted Apps or failed/cancelled opens dispose it cleanly without retaining anything after close.
+    if (slot0Ref.current) {
+      try {
+        preloadedHost = preloadAppHost(slot0Ref.current, trustedHostUrl)
+      } catch {
+        preloadedHost = null
+      }
+    }
 
     const session = startAppViewSession({
       link: heldViewLink(navigator, kernelId),
@@ -489,8 +504,14 @@ export const AppViewWindow = memo(function AppViewWindow({
           }
           return pending
         }
+        const reusableHost = !isStaged && targetSlot === 0 ? preloadedHost : null
+        if (!isStaged) {
+          if (reusableHost) preloadedHost = null
+          else disposePreloadedHost()
+        }
         const mountedHandle = mountAppView(slotContainer(targetSlot), {
           ...(isBuiltIn ? { hostUrl: trustedHostUrl, allowedOrigins: view.tier.allowedOrigins } : { hostUrl }),
+          ...(reusableHost ? { preloadedHost: reusableHost } : {}),
           bundle: view.bundle,
           trust: view.trust,
           theme: initialTheme,
@@ -563,6 +584,7 @@ export const AppViewWindow = memo(function AppViewWindow({
         return containment.allowed ? null : containment.guidance
       },
       onFailed: reason => {
+        disposePreloadedHost()
         clearContentTimers()
         bootCallInFlightRef.current = null
         setContentReady(false)
@@ -571,6 +593,7 @@ export const AppViewWindow = memo(function AppViewWindow({
         setPhase("failed")
       },
       onRefused: guidance => {
+        disposePreloadedHost()
         clearContentTimers()
         bootCallInFlightRef.current = null
         setContentReady(false)
@@ -630,6 +653,7 @@ export const AppViewWindow = memo(function AppViewWindow({
     })
     sessionRef.current = session
     return () => {
+      disposePreloadedHost()
       clearContentTimers()
       bootCallInFlightRef.current = null
       stagedBridgeRef.current?.bridge.close()

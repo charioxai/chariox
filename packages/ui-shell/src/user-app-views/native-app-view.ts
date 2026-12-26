@@ -553,153 +553,59 @@ export async function openNativeAppView(
   admit: (tier: AppViewTier) => void = () => {},
   onProgress?: (progress: AppViewLoadProgress) => void,
 ): Promise<NativeAppView> {
-  const opened = (await link.send<Opened>({ OpenUserAppView: { installation_id: installationId, host: "client_native" } })).UserAppViewOpened?.view
-  if (typeof opened?.view_id !== "string" || typeof opened.generation !== "string") throw new Error("The machine opened the App without a view")
-  const viewId = opened.view_id
-  let ended = false, stopRenewing = () => {}
-  const close = async () => {
-    stopRenewing()
-    // A view the kernel already ended has nothing left to close.
-    if (!ended) await link.send({ CloseUserAppView: { view_id: viewId } })
+  // Pipeline opening the kernel view + initial lease with loading/verifying the signed frontend bundle so reopening an App
+  // does not serialize five separate round-trips before mounting its view.
+  let openedViewId: string | null = null
+  const closeOpenedView = async () => {
+    const id = openedViewId
+    if (!id) return
+    openedViewId = null
+    await link.send({ CloseUserAppView: { view_id: id } }).catch(() => undefined)
   }
-  let tierMissing = false
-  try {
-    const delivery = await loadClientAppView({
-      rpc: async (request: unknown) => {
-        const reply = await link.send<Record<string, unknown>>(request as Record<string, unknown>)
-        if (
-          request && typeof request === "object" && "ClientAppView" in request
-          && (request as { readonly ClientAppView?: Record<string, unknown> }).ClientAppView?.Open !== undefined
-        ) {
-          const openedDelivery = (reply?.ClientAppView as { readonly Opened?: Record<string, unknown> } | undefined)?.Opened
-          if (openedDelivery && typeof openedDelivery === "object" && !("tier" in openedDelivery)) {
-            tierMissing = true
-          }
-        }
-        return reply
-      },
-      kernelOwner: kernelId,
-      installationId,
-      cache,
-      admit,
-      ...(onProgress ? { onProgress } : {}),
-    })
-    // The verified bytes are in memory; the delivery lease has done its job.
-    await delivery.close().catch(() => undefined)
-    if (delivery.descriptor.generation !== opened.generation) throw new Error("The App was updated while its view opened")
-    const renew = () => link.send<Leased>({ CallUserAppView: { view_id: viewId, method: "chariox.lease", input: {} } })
-    const held = async () => {
-      const views = (await link.send<Listed>({ ListUserAppViews: {} })).UserAppViewsListed?.views
-      if (!Array.isArray(views)) throw new Error("The machine did not list the App views")
-      return views.some(view => view.view_id === viewId)
+
+  const openAndLeaseTask = (async () => {
+    const opened = (await link.send<Opened>({ OpenUserAppView: { installation_id: installationId, host: "client_native" } })).UserAppViewOpened?.view
+    if (typeof opened?.view_id !== "string" || typeof opened.generation !== "string") {
+      throw new Error("The machine opened the App without a view")
     }
+    openedViewId = opened.view_id
+    const renew = () => link.send<Leased>({ CallUserAppView: { view_id: opened.view_id, method: "chariox.lease", input: {} } })
+    const leasedAt = Date.now()
     const leaseMs = grantedLeaseMs(await renew())
     if (leaseMs === null) throw new Error("The machine did not grant the view a lease")
-    let lastRenewedAt = Date.now(), renewInFlight = false, beatAgain = false
-    let markEnded = () => {}
-    const endedSignal = new Promise<void>(resolve => { markEnded = resolve })
-    // A closed or crashed tab never closes its view; the kernel ends it once nothing renews it, so renew well inside the lease.
-    const end = () => {
-      ended = true
-      stopRenewing()
-      markEnded()
-    }
-    const stale = () => Date.now() - lastRenewedAt >= leaseMs / 4
-    const beat = async () => {
-      if (ended) return
-      // A wake while a beat is in flight (say a lease the reconnect drops unanswered) runs once more when it settles.
-      if (renewInFlight) { beatAgain = true; return }
-      renewInFlight = true
-      try {
-        // The transport carries requests again before the link's own reconnect backoff reports "ready", so a link that is
-        // not ready still beats. After a missed beat (phone sleep, background throttle, an outage) or while the link is not
-        // ready, the kernel may have reaped the view: ask ListUserAppViews (which never refuses) before a lease it would refuse.
-        const status = link.status?.()
-        if ((status && status.state !== "ready") || Date.now() - lastRenewedAt >= leaseMs / 2) {
-          let stillHeld: boolean
-          try { stillHeld = await held() } catch (error) {
-            if (refusedByKernel(error)) end()
-            return
-          }
-          if (ended) return
-          if (!stillHeld) { end(); return }
-        }
-        // An answer without a lease (the kernel's own "no such view" or a call that found the view closed) says the view is gone;
-        // so does a refusal. A dropped link says nothing and is retried at the next beat.
-        const answer = await renew()
-        if (grantedLeaseMs(answer) === null) end()
-        else lastRenewedAt = Date.now()
-      } catch (error) {
-        if (refusedByKernel(error)) end()
-      } finally {
-        renewInFlight = false
-        if (beatAgain) {
-          beatAgain = false
-          if (!ended && stale()) void beat()
+    return { viewId: opened.view_id, generation: opened.generation, leaseMs, leasedAt, renew }
+  })()
+
+  let tierMissing = false
+  const deliveryTask = loadClientAppView({
+    rpc: async (request: unknown) => {
+      const reply = await link.send<Record<string, unknown>>(request as Record<string, unknown>)
+      if (
+        request && typeof request === "object" && "ClientAppView" in request
+        && (request as { readonly ClientAppView?: Record<string, unknown> }).ClientAppView?.Open !== undefined
+      ) {
+        const openedDelivery = (reply?.ClientAppView as { readonly Opened?: Record<string, unknown> } | undefined)?.Opened
+        if (openedDelivery && typeof openedDelivery === "object" && !("tier" in openedDelivery)) {
+          tierMissing = true
         }
       }
-    }
-    const timer = setInterval(() => { void beat() }, leaseMs / 4)
-    // Coming back (the tab shown again, the link ready, the transport resumed) checks the view at once, not at the next beat.
-    const wake = () => { if (!ended && stale()) void beat() }
-    const doc = typeof document !== "undefined" ? document : undefined
-    const onVisibilityChange = () => { if (doc && !doc.hidden) wake() }
-    const stopStatus = link.onStatus?.(status => { if (status.state === "ready") wake() }) ?? (() => {})
-    const stopEvents = link.onEvent?.(record => {
-      const event = (record as { readonly event?: unknown }).event
-      if (event === "transport_resumed" || event === "transport_reconnect_completed") wake()
-    }) ?? (() => {})
-    doc?.addEventListener?.("visibilitychange", onVisibilityChange)
-    stopRenewing = () => {
-      clearInterval(timer)
-      stopStatus()
-      stopEvents()
-      doc?.removeEventListener?.("visibilitychange", onVisibilityChange)
-    }
-    return {
-      viewId,
-      generation: opened.generation,
-      bundle: delivery.bundle,
-      trust: delivery.trust,
-      tier: delivery.tier,
-      ended: endedSignal,
-      close,
-      held,
-      async call(method, input, options) {
-        const operationId = options?.operation_id ?? options?.operationId
-        const scopeId = options?.scope_id ?? options?.scopeId
-        const expectedStateRevision = options?.expected_state_revision ?? options?.expectedStateRevision
-        const draftRef = options?.draft_ref ?? options?.draftRef
-        const requestedPrepareSave = options?.prepare_save ?? options?.prepareSave
-        const hasHandoffOptions = Boolean(operationId || scopeId || expectedStateRevision || draftRef || requestedPrepareSave === true)
-        const supportsHandoff = hasHandoffOptions ? await resolveAppViewHandoffSupport(link) : false
-        const allowPrepareSave = requestedPrepareSave === true
-          && method !== "chariox.lease"
-          && method !== "view_changes"
-          && Boolean(operationId)
-          && Boolean(expectedStateRevision || draftRef)
-        const response = await link.send<Called>({
-          CallUserAppView: {
-            view_id: viewId,
-            method,
-            input,
-            ...(supportsHandoff && operationId ? { operation_id: operationId } : {}),
-            ...(supportsHandoff && scopeId ? { scope_id: scopeId } : {}),
-            ...(supportsHandoff && allowPrepareSave ? { prepare_save: true } : {}),
-            ...(supportsHandoff && expectedStateRevision ? { expected_state_revision: expectedStateRevision } : {}),
-            ...(supportsHandoff && draftRef ? { draft_ref: draftRef } : {}),
-          },
-        })
-        if (response.AppRequestFailed) throw coded(String(response.AppRequestFailed.code ?? "CALL_FAILED"), "The App could not run this call")
-        const outcome = response.UserAppViewCallResult
-        if (!outcome) throw new Error("The machine did not answer the call")
-        if (outcome.error) throw coded(String(outcome.error.code), String(outcome.error.message))
-        lastRenewedAt = Date.now()
-        return outcome.result
-      },
-    }
-  } catch (error) {
-    await close().catch(() => undefined)
+      return reply
+    },
+    kernelOwner: kernelId,
+    installationId,
+    cache,
+    admit,
+    ...(onProgress ? { onProgress } : {}),
+  })
+
+  const [openResult, deliveryResult] = await Promise.allSettled([openAndLeaseTask, deliveryTask])
+  if (deliveryResult.status === "fulfilled") {
+    // The verified bytes are in memory; release the delivery lease without blocking mount.
+    void deliveryResult.value.close().catch(() => undefined)
+  }
+  if (openResult.status === "rejected" || deliveryResult.status === "rejected") {
+    await closeOpenedView()
+    const error = deliveryResult.status === "rejected" ? deliveryResult.reason : (openResult as PromiseRejectedResult).reason
     if (tierMissing) {
       const status = link.status?.()
       let knownProtocol: number | null = status?.state === "ready" && typeof status.protocol === "number"
@@ -712,5 +618,144 @@ export async function openNativeAppView(
       throw new AppViewMachineUpdateRequiredError(knownProtocol)
     }
     throw error
+  }
+
+  const { viewId, generation, leaseMs, leasedAt, renew } = openResult.value
+  const delivery = deliveryResult.value
+  if (delivery.descriptor.generation !== generation) {
+    await closeOpenedView()
+    throw new Error("The App was updated while its view opened")
+  }
+  const held = async () => {
+    const views = (await link.send<Listed>({ ListUserAppViews: {} })).UserAppViewsListed?.views
+    if (!Array.isArray(views)) throw new Error("The machine did not list the App views")
+    return views.some(view => view.view_id === viewId)
+  }
+  let lastRenewedAt = leasedAt
+  if (Date.now() - lastRenewedAt >= leaseMs / 2) {
+    try {
+      const stillHeld = await held()
+      if (!stillHeld) {
+        openedViewId = null
+        throw new Error("The App view lease expired while loading")
+      }
+      const refreshStartedAt = Date.now()
+      const refreshedMs = grantedLeaseMs(await renew())
+      if (refreshedMs === null) throw new Error("The machine did not grant the view a lease")
+      lastRenewedAt = refreshStartedAt
+    } catch (error) {
+      await closeOpenedView()
+      throw error
+    }
+  }
+  let ended = false, stopRenewing = () => {}
+  const close = async () => {
+    stopRenewing()
+    // A view the kernel already ended has nothing left to close.
+    if (!ended) await link.send({ CloseUserAppView: { view_id: viewId } })
+  }
+  let renewInFlight = false, beatAgain = false
+  let markEnded = () => {}
+  const endedSignal = new Promise<void>(resolve => { markEnded = resolve })
+  // A closed or crashed tab never closes its view; the kernel ends it once nothing renews it, so renew well inside the lease.
+  const end = () => {
+    ended = true
+    stopRenewing()
+    markEnded()
+  }
+  const stale = () => Date.now() - lastRenewedAt >= leaseMs / 4
+  const beat = async () => {
+    if (ended) return
+    // A wake while a beat is in flight (say a lease the reconnect drops unanswered) runs once more when it settles.
+    if (renewInFlight) { beatAgain = true; return }
+    renewInFlight = true
+    try {
+      // The transport carries requests again before the link's own reconnect backoff reports "ready", so a link that is
+      // not ready still beats. After a missed beat (phone sleep, background throttle, an outage) or while the link is not
+      // ready, the kernel may have reaped the view: ask ListUserAppViews (which never refuses) before a lease it would refuse.
+      const status = link.status?.()
+      if ((status && status.state !== "ready") || Date.now() - lastRenewedAt >= leaseMs / 2) {
+        let stillHeld: boolean
+        try { stillHeld = await held() } catch (error) {
+          if (refusedByKernel(error)) end()
+          return
+        }
+        if (ended) return
+        if (!stillHeld) { end(); return }
+      }
+      // An answer without a lease (the kernel's own "no such view" or a call that found the view closed) says the view is gone;
+      // so does a refusal. A dropped link says nothing and is retried at the next beat.
+      const answer = await renew()
+      if (grantedLeaseMs(answer) === null) end()
+      else lastRenewedAt = Date.now()
+    } catch (error) {
+      if (refusedByKernel(error)) end()
+    } finally {
+      renewInFlight = false
+      if (beatAgain) {
+        beatAgain = false
+        if (!ended && stale()) void beat()
+      }
+    }
+  }
+  const timer = setInterval(() => { void beat() }, leaseMs / 4)
+  if (stale()) void beat()
+  // Coming back (the tab shown again, the link ready, the transport resumed) checks the view at once, not at the next beat.
+  const wake = () => { if (!ended && stale()) void beat() }
+  const doc = typeof document !== "undefined" ? document : undefined
+  const onVisibilityChange = () => { if (doc && !doc.hidden) wake() }
+  const stopStatus = link.onStatus?.(status => { if (status.state === "ready") wake() }) ?? (() => {})
+  const stopEvents = link.onEvent?.(record => {
+    const event = (record as { readonly event?: unknown }).event
+    if (event === "transport_resumed" || event === "transport_reconnect_completed") wake()
+  }) ?? (() => {})
+  doc?.addEventListener?.("visibilitychange", onVisibilityChange)
+  stopRenewing = () => {
+    clearInterval(timer)
+    stopStatus()
+    stopEvents()
+    doc?.removeEventListener?.("visibilitychange", onVisibilityChange)
+  }
+  return {
+    viewId,
+    generation,
+    bundle: delivery.bundle,
+    trust: delivery.trust,
+    tier: delivery.tier,
+    ended: endedSignal,
+    close,
+    held,
+    async call(method, input, options) {
+      const operationId = options?.operation_id ?? options?.operationId
+      const scopeId = options?.scope_id ?? options?.scopeId
+      const expectedStateRevision = options?.expected_state_revision ?? options?.expectedStateRevision
+      const draftRef = options?.draft_ref ?? options?.draftRef
+      const requestedPrepareSave = options?.prepare_save ?? options?.prepareSave
+      const hasHandoffOptions = Boolean(operationId || scopeId || expectedStateRevision || draftRef || requestedPrepareSave === true)
+      const supportsHandoff = hasHandoffOptions ? await resolveAppViewHandoffSupport(link) : false
+      const allowPrepareSave = requestedPrepareSave === true
+        && method !== "chariox.lease"
+        && method !== "view_changes"
+        && Boolean(operationId)
+        && Boolean(expectedStateRevision || draftRef)
+      const response = await link.send<Called>({
+        CallUserAppView: {
+          view_id: viewId,
+          method,
+          input,
+          ...(supportsHandoff && operationId ? { operation_id: operationId } : {}),
+          ...(supportsHandoff && scopeId ? { scope_id: scopeId } : {}),
+          ...(supportsHandoff && allowPrepareSave ? { prepare_save: true } : {}),
+          ...(supportsHandoff && expectedStateRevision ? { expected_state_revision: expectedStateRevision } : {}),
+          ...(supportsHandoff && draftRef ? { draft_ref: draftRef } : {}),
+        },
+      })
+      if (response.AppRequestFailed) throw coded(String(response.AppRequestFailed.code ?? "CALL_FAILED"), "The App could not run this call")
+      const outcome = response.UserAppViewCallResult
+      if (!outcome) throw new Error("The machine did not answer the call")
+      if (outcome.error) throw coded(String(outcome.error.code), String(outcome.error.message))
+      lastRenewedAt = Date.now()
+      return outcome.result
+    },
   }
 }

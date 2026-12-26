@@ -172,6 +172,7 @@ test('renderAppDocument deliverScriptViaPort keeps exact CSP script hash while o
   const viaPort = await renderAppDocument(large, [], null, { deliverScriptViaPort: true });
   assert.ok(!viaPort.includes('id="app-source"'), 'deliverScriptViaPort must omit base64 app-source blob');
   assert.ok(viaPort.includes('<div id="root"></div>'), 'deliverScriptViaPort mounts the verified root element directly');
+  assert.ok(viaPort.includes('<body><div id="root"></div><script>'), 'deliverScriptViaPort runs bootstrap right after the root element so early ready signals see document.body');
   assert.ok(viaPort.includes('data:text/css;base64,'), 'deliverScriptViaPort embeds the stylesheet directly');
   assert.ok(selfContained.length - viaPort.length >= 120_000, `expected script payload omitted from srcdoc (${viaPort.length} vs ${selfContained.length})`);
   const selfHashes = [...selfContained.matchAll(/'sha256-[A-Za-z0-9+/=]+'/g)].map(m => m[0]);
