@@ -1429,6 +1429,7 @@ struct MockModemState {
     hangup_error_remaining: BTreeMap<(String, String), usize>,
     accept_log: Vec<String>,
     accept_refusals: std::collections::VecDeque<AcceptRefusal>,
+    accept_delay: Duration,
 }
 
 /// How the simulated modem refuses the next answer.
@@ -1478,6 +1479,7 @@ impl MockModemBackend {
                 hangup_error_remaining: BTreeMap::new(),
                 accept_log: Vec::new(),
                 accept_refusals: std::collections::VecDeque::new(),
+                accept_delay: Duration::ZERO,
             }),
         }
     }
@@ -1532,6 +1534,13 @@ impl MockModemBackend {
     /// Refuses the next answers, one per entry.
     pub fn refuse_accepts(&self, refusals: impl IntoIterator<Item = AcceptRefusal>) {
         self.lock().accept_refusals.extend(refusals);
+    }
+
+    /// Delays returning from a successful `accept_call` so tests can exercise a caller hang-up
+    /// while the answer action is still in flight (`tracked.acting == true`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn delay_accepts(&self, delay: Duration) {
+        self.lock().accept_delay = delay;
     }
 
     /// ModemManager learns the number of a call it already listed.
@@ -1840,53 +1849,59 @@ impl ModemBackend for MockModemBackend {
         Box::pin(async move {
             validate_modem_id(&modem_id)?;
             validate_call_id(&call_id)?;
-            let mut state = self.lock();
-            Self::ensure_modem_exists(&state, &modem_id)?;
-            state.accept_log.push(call_id.clone());
-            let refusal = state.accept_refusals.pop_front();
-            let record = state
-                .calls
-                .get_mut(&(modem_id.clone(), call_id.clone()))
-                .ok_or_else(|| {
-                    super::refuse(
-                        "calls_not_found",
-                        format!("Call `{call_id}` on modem `{modem_id}` was not found."),
-                        false,
+            let (accepted, delay) = {
+                let mut state = self.lock();
+                Self::ensure_modem_exists(&state, &modem_id)?;
+                state.accept_log.push(call_id.clone());
+                let refusal = state.accept_refusals.pop_front();
+                let record = state
+                    .calls
+                    .get_mut(&(modem_id.clone(), call_id.clone()))
+                    .ok_or_else(|| {
+                        super::refuse(
+                            "calls_not_found",
+                            format!("Call `{call_id}` on modem `{modem_id}` was not found."),
+                            false,
+                        )
+                    })?;
+                if record.direction != ModemCallDirection::Incoming
+                    || !matches!(
+                        record.state,
+                        ModemCallState::RingingIn | ModemCallState::Waiting
                     )
-                })?;
-            if record.direction != ModemCallDirection::Incoming
-                || !matches!(
-                    record.state,
-                    ModemCallState::RingingIn | ModemCallState::Waiting
-                )
-            {
-                return Err(super::refuse(
-                    "calls_invalid_state",
-                    format!(
-                        "Call `{call_id}` cannot be accepted from state {:?}.",
-                        record.state
-                    ),
-                    false,
-                ));
-            }
-            if let Some(refusal) = refusal {
-                if refusal.ends_entry {
-                    record.state = ModemCallState::Terminated;
-                    record.state_reason = Some("error".to_string());
+                {
+                    return Err(super::refuse(
+                        "calls_invalid_state",
+                        format!(
+                            "Call `{call_id}` cannot be accepted from state {:?}.",
+                            record.state
+                        ),
+                        false,
+                    ));
                 }
-                for number in &refusal.lists {
-                    Self::list_incoming(&mut state, &modem_id, number);
+                if let Some(refusal) = refusal {
+                    if refusal.ends_entry {
+                        record.state = ModemCallState::Terminated;
+                        record.state_reason = Some("error".to_string());
+                    }
+                    for number in &refusal.lists {
+                        Self::list_incoming(&mut state, &modem_id, number);
+                    }
+                    return Err(super::refuse(
+                        "calls_modem_command_failed",
+                        "The phone couldn’t do that. Check your SIM and mobile service, then try again.",
+                        true,
+                    ));
                 }
-                return Err(super::refuse(
-                    "calls_modem_command_failed",
-                    "The phone couldn’t do that. Check your SIM and mobile service, then try again.",
-                    true,
-                ));
+                record.state = ModemCallState::Active;
+                record.state_reason = Some("accepted".to_string());
+                record.started_at_ms = Some(crate::session::unix_epoch_ms());
+                (record.clone(), state.accept_delay)
+            };
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
             }
-            record.state = ModemCallState::Active;
-            record.state_reason = Some("accepted".to_string());
-            record.started_at_ms = Some(crate::session::unix_epoch_ms());
-            Ok(record.clone())
+            Ok(accepted)
         })
     }
 
