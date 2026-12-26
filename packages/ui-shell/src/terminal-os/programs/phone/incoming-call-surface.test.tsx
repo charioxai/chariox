@@ -3044,17 +3044,44 @@ test("Row 2259: Hang up pressed while reconnecting waits, sends once on return f
 
   let currentKernels: readonly OutlineKernel[] = [makeKernel("connected")]
   let statusListener: ((status: PhoneStatus) => void) | null = null
-  const sent: unknown[] = []
-  let nextReply: (req: unknown) => Promise<unknown> = async () => ({ Call: { result: { event: "call", call: wireCall({ ...makeAgentCall("call-a"), state: "ended", ended_at_ms: 1_700_000_020_000 }), lines: [], next_seq: 0 } } })
+  let cachedStatus: PhoneStatus | null = null
+  let serverOpenCalls: readonly CallSnapshot[] = []
+  const hangupsSent: unknown[] = []
+  let statusRpcCount = 0
+  let resolveStatusRpc: (() => void) | null = null
+  let holdStatusRpc = false
+  let nextHangupReply: (req: unknown) => Promise<unknown> = async () => ({ Call: { result: { event: "call", call: wireCall({ ...makeAgentCall("call-a"), state: "ended", ended_at_ms: 1_700_000_020_000 }), lines: [], next_seq: 0 } } })
   const nav = {
     dictation: {} as Navigator["dictation"],
     watchKernelResource: (_kid: unknown, _res: unknown, _p: unknown, _o: unknown, onValue: (v: PhoneStatus) => void) => {
       statusListener = onValue
+      // Simulate real Navigator.watchKernelResource synchronous cache replay from DataStore before fresh kernel data arrives.
+      if (cachedStatus) onValue(cachedStatus)
       return () => { if (statusListener === onValue) statusListener = null }
     },
     requestKernel: async (_kid: unknown, req: unknown) => {
-      sent.push(req)
-      return await nextReply(req)
+      const op = (req as { Call?: { command?: { op?: string } } })?.Call?.command?.op
+      if (op === "status") {
+        statusRpcCount++
+        if (holdStatusRpc) {
+          await new Promise<void>(resolve => { resolveStatusRpc = resolve })
+        }
+        return {
+          Call: {
+            result: {
+              event: "status",
+              status: {
+                modem: { state: "watching", modem_id: "0" },
+                voice_capable: true,
+                open_calls: serverOpenCalls.map(call => ({ call: wireCall(call), lines: [] })),
+                missed_count: 0,
+              },
+            },
+          },
+        }
+      }
+      hangupsSent.push(req)
+      return await nextHangupReply(req)
     },
   } as unknown as Navigator
 
@@ -3083,15 +3110,18 @@ test("Row 2259: Hang up pressed while reconnecting waits, sends once on return f
     await act(async () => { root.render(<Harness kernels={currentKernels} />) })
   }
   const pushStatus = async (open_calls: readonly CallSnapshot[]) => {
+    cachedStatus = { voice_capable: true, open_calls: [...open_calls], missed_count: 0 }
     await act(async () => {
-      statusListener?.({ voice_capable: true, open_calls: [...open_calls], missed_count: 0 })
+      statusListener?.(cachedStatus!)
     })
   }
 
   await act(async () => { root.render(<Harness kernels={currentKernels} />) })
 
-  // Case A: call-a active -> disconnect -> press Hang up (waits, 0 RPCs offline, 2nd press ignored) -> reconnect with call-a still open -> sends hangup ONCE for call-a.
+  // Case A: call-a active -> disconnect -> press Hang up (waits, 0 RPCs offline, 2nd press ignored) -> reconnect:
+  // synchronous cache replay must NOT fire hangup before fresh status arrives; once fresh status confirms call-a is open, sends hangup ONCE.
   const callA = makeAgentCall("call-a")
+  serverOpenCalls = [callA]
   await pushStatus([callA])
   await setConnectivity("reconnecting")
   const hangA = host.querySelector<HTMLButtonElement>("[data-agent-call-fullscreen='call-a'] [data-choice-id='hangup']")!
@@ -3100,26 +3130,36 @@ test("Row 2259: Hang up pressed while reconnecting waits, sends once on return f
   assert.equal(hangA.getAttribute("aria-busy"), null)
 
   await act(async () => { hangA.click() })
-  assert.equal(sent.length, 0, "no hangup RPC sent while offline")
+  assert.equal(hangupsSent.length, 0, "no hangup RPC sent while offline")
   assert.equal(hangA.disabled, true, "second press of Hang up itself is ignored while waiting for reconnect")
   assert.equal(hangA.getAttribute("aria-busy"), "true", "queued Hang up shows waiting ring while offline")
   await act(async () => { hangA.click() })
-  assert.equal(sent.length, 0)
+  assert.equal(hangupsSent.length, 0)
 
   let resolveHangA!: (v: unknown) => void
-  nextReply = () => new Promise(resolve => { resolveHangA = resolve })
+  nextHangupReply = () => new Promise(resolve => { resolveHangA = resolve })
+  holdStatusRpc = true
   await setConnectivity("connected")
+  assert.equal(hangupsSent.length, 0, "synchronous stale cache replay on subscribe must NOT fire hangup before fresh status confirms")
+  assert.equal(statusRpcCount, 1, "reconnect with queued hangup requests fresh Call.status")
+  holdStatusRpc = false
+  await act(async () => { resolveStatusRpc?.() })
+  await settle()
+  assert.equal(hangupsSent.length, 1, "queued Hang up sent once after fresh post-reconnect status confirms call-a is still open")
+  assert.deepEqual(hangupsSent[0], { Call: { command: { op: "hangup", call_id: "call-a" } } })
+  // Subsequent feed delivery must NOT send a duplicate hangup.
   await pushStatus([callA])
-  assert.equal(sent.length, 1, "queued Hang up sent once on reconnect when call-a is still open")
-  assert.deepEqual(sent[0], { Call: { command: { op: "hangup", call_id: "call-a" } } })
+  assert.equal(hangupsSent.length, 1)
   await act(async () => {
     resolveHangA({ Call: { result: { event: "call", call: wireCall({ ...callA, state: "ended", ended_at_ms: 1_700_000_020_000 }), lines: [], next_seq: 0 } } })
   })
   assert.equal(host.querySelector("[data-agent-call-fullscreen='call-a']"), null, "call-a cleared after queued hangup finished")
 
-  // Case B: call-b active -> disconnect -> press Hang up -> call-b ends while offline and call-c starts -> reconnect delivers [call-c] -> queued hangup for call-b is DROPPED (0 RPCs) and call-c is untouched!
-  sent.length = 0
+  // Case B: call-b active -> disconnect -> press Hang up -> call-b ends while offline and call-c starts -> reconnect:
+  // synchronous cache replay still has stale call-b, MUST NOT send hangup; fresh status returns [call-c] -> queued hangup for call-b is DROPPED (0 hangup RPCs, no alert) and call-c is untouched!
+  hangupsSent.length = 0
   const callB = makeAgentCall("call-b")
+  serverOpenCalls = [callB]
   await pushStatus([callB])
   await setConnectivity("reconnecting")
   const hangB = host.querySelector<HTMLButtonElement>("[data-agent-call-fullscreen='call-b'] [data-choice-id='hangup']")!
@@ -3128,13 +3168,179 @@ test("Row 2259: Hang up pressed while reconnecting waits, sends once on return f
   assert.equal(hangB.getAttribute("aria-busy"), "true")
 
   const callC = makeAgentCall("call-c")
+  serverOpenCalls = [callC]
+  holdStatusRpc = true
   await setConnectivity("connected")
+  assert.equal(hangupsSent.length, 0, "stale synchronous cache containing ended call-b must NOT trigger hangup on reconnect")
+  holdStatusRpc = false
+  await act(async () => { resolveStatusRpc?.() })
   await pushStatus([callC])
-  assert.equal(sent.length, 0, "queued hangup for ended call-b must be dropped and never sent")
+  await settle()
+  assert.equal(hangupsSent.length, 0, "queued hangup for ended call-b must be dropped and never sent")
+  assert.equal(host.querySelector("[role='alert']"), null, "no error alert when stale queued hangup is dropped")
   const hangC = host.querySelector<HTMLButtonElement>("[data-agent-call-fullscreen='call-c'] [data-choice-id='hangup']")!
   assert.ok(hangC, "new call-c stays open")
   assert.equal(hangC.disabled, false, "new call-c Hang up is clean and enabled")
   assert.equal(hangC.getAttribute("aria-busy"), null, "new call-c Hang up does not inherit waiting state from call-b")
+})
+
+test("Row 2259: remote call banner offline-queued Hang up waits for fresh Call.status, survives audio_owner revert to Phone, drops if ended, and styles waiting banner Hang up", async t => {
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  const phoneId = id("phone-2259-remote")
+  let listeners = new Set<() => void>()
+  let kernelState: "connected" | "reconnecting" = "reconnecting"
+  const makeKernelsSnapshot = () => ({
+    order: [phoneId],
+    byId: {
+      [phoneId]: {
+        id: phoneId,
+        name: "Phone",
+        shared: false,
+        connectivity: kernelState === "connected" ? { state: "connected", protocol: 1066 } : { state: "reconnecting", since: Date.now() },
+        link: kernelState === "connected" ? { state: "ready" } : { state: "reconnecting" },
+        availability: { listed: true },
+      },
+    },
+  })
+  let kernelsSnapshot = makeKernelsSnapshot()
+  const kernelsStore = {
+    get: () => kernelsSnapshot,
+    subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } },
+  }
+  const setKernelState = async (next: "connected" | "reconnecting") => {
+    kernelState = next
+    kernelsSnapshot = makeKernelsSnapshot()
+    await act(async () => { for (const fn of [...listeners]) fn() })
+  }
+
+  let serverOpenCalls: Array<Record<string, unknown>> = []
+  const hangupsSent: unknown[] = []
+  let resolveStatusRpc: (() => void) | null = null
+  let holdStatusRpc = false
+  const nav = {
+    kernels: kernelsStore,
+    watchKernelFeed: () => () => {},
+    requestKernel: async (_kid: unknown, req: unknown) => {
+      const op = (req as { Call?: { command?: { op?: string } } })?.Call?.command?.op
+      if (op === "status") {
+        if (holdStatusRpc) await new Promise<void>(resolve => { resolveStatusRpc = resolve })
+        return {
+          Call: {
+            result: {
+              event: "status",
+              status: {
+                modem: { state: "watching", modem_id: "0" },
+                voice_capable: true,
+                open_calls: serverOpenCalls.map(call => ({ call, lines: [] })),
+                missed_count: 0,
+              },
+            },
+          },
+        }
+      }
+      hangupsSent.push(req)
+      return { Call: { result: { event: "call", call: { ...serverOpenCalls[0], state: "ended" }, lines: [], next_seq: 0 } } }
+    },
+  } as unknown as Navigator
+
+  const makeRemoteEntry = (callId: string, reconnecting: boolean) => ({
+    key: `${phoneId}:${callId}`,
+    kernel: kernelsSnapshot.byId[phoneId] as unknown as OutlineKernel,
+    call: {
+      call_id: callId,
+      direction: "inbound" as const,
+      number: "+15550177",
+      contact_name: "Sam",
+      state: "active" as const,
+      handler: { kind: "person" as const },
+      voice_mode: "duplex" as const,
+      audio_owner: { kind: "remote" as const, stream_id: `stream-${callId}` },
+      muted: false,
+      speaker: false,
+      started_at_ms: 1_700_000_000_000,
+      answered_at_ms: 1_700_000_002_000,
+      missed: false,
+    },
+    streamId: `stream-${callId}`,
+    reconnecting,
+  })
+
+  const renderRemote = async (callId: string, reconnecting: boolean) => {
+    const entry = makeRemoteEntry(callId, reconnecting)
+    await act(async () => {
+      root.render(
+        <IncomingCallSurface
+          entries={[]}
+          remoteCalls={[entry]}
+          remoteAudioOverride={{ kernelId: phoneId, callId, streamId: `stream-${callId}`, state: "live", muted: false, micError: null, error: null }}
+          device="desktop"
+          compact={false}
+          localKernelId={id("desktop-2259")}
+          pendingKeys={new Set()}
+          navigator={nav}
+          onAnswer={() => {}}
+          now={() => 1_700_000_010_000}
+        />,
+      )
+    })
+  }
+
+  // Case 1: Remote call banner Hang up pressed while reconnecting. On reconnect, kernel detached remote audio
+  // (audio_owner reverted to "phone") while call-r1 is STILL active on the phone, and remoteAudioController has no live session.
+  // Must NOT fire before fresh Call.status; once fresh Call.status confirms call-r1 is open, sends callHangupRequest directly!
+  serverOpenCalls = [{
+    call_id: "call-r1", direction: "inbound", number: "+15550177", contact_name: "Sam", state: "active",
+    handler: { kind: "person" }, audio_owner: { kind: "phone" },
+    started_at_ms: 1_700_000_000_000, answered_at_ms: 1_700_000_002_000, audio: { muted: false, speaker: false }, missed: false,
+  }]
+  await renderRemote("call-r1", true)
+  const hang1 = host.querySelector<HTMLButtonElement>("[data-remote-call-banner='call-r1'] [data-choice-id='hangup']")!
+  assert.ok(hang1, "remote call banner rendered")
+  assert.equal(hang1.disabled, false, "remote Hang up enabled while reconnecting")
+  // Verify desktop banner Hang up waiting ring CSS is installed in document head.
+  const headCss = [...document.head.querySelectorAll("style")].map(s => s.textContent ?? "").join("\n")
+  assert.match(headCss, /\.incoming-call-banners\s+\.center-card-actions\s*>\s*\.button-danger\[aria-busy="true"\]::after/)
+  assert.match(headCss, /\.incoming-call-banners\s+\.call-banner-actions\s*>\s*\.button-danger\[aria-busy="true"\]::after/)
+
+  holdStatusRpc = true
+  await act(async () => { hang1.click() })
+  assert.equal(hang1.getAttribute("aria-busy"), "true", "remote Hang up shows waiting state while queued")
+  assert.equal(hang1.disabled, true, "second click ignored while queued")
+  assert.equal(hangupsSent.length, 0, "no hangup RPC while offline")
+
+  // Flip connectivity to connected with stale banner still rendered: must still wait for fresh Call.status!
+  await setKernelState("connected")
+  await renderRemote("call-r1", false)
+  assert.equal(hangupsSent.length, 0, "must not fire on stale pre-disconnect banner state before fresh Call.status")
+
+  holdStatusRpc = false
+  await act(async () => { resolveStatusRpc?.() })
+  await settle()
+  assert.equal(hangupsSent.length, 1, "direct callHangupRequest sent once after fresh Call.status confirmed call-r1 is still active (even with audio_owner=phone)")
+  assert.deepEqual(hangupsSent[0], { Call: { command: { op: "hangup", call_id: "call-r1" } } })
+
+  // Case 2: Remote call-r2 ended while offline and call-r3 opened -> reconnect drops queued hangup with 0 hangup RPCs.
+  hangupsSent.length = 0
+  await setKernelState("reconnecting")
+  serverOpenCalls = [{
+    call_id: "call-r3", direction: "inbound", number: "+15550188", contact_name: "Lee", state: "active",
+    handler: { kind: "person" }, audio_owner: { kind: "phone" },
+    started_at_ms: 1_700_000_030_000, answered_at_ms: 1_700_000_032_000, audio: { muted: false, speaker: false }, missed: false,
+  }]
+  await renderRemote("call-r2", true)
+  const hang2 = host.querySelector<HTMLButtonElement>("[data-remote-call-banner='call-r2'] [data-choice-id='hangup']")!
+  await act(async () => { hang2.click() })
+  await setKernelState("connected")
+  await settle()
+  assert.equal(hangupsSent.length, 0, "queued remote hangup for already-ended call-r2 must be dropped without harming call-r3")
 })
 
 test("Row 2241: live agent call surfaces stay quiet without CallAudit.voice_fallback banner", async t => {

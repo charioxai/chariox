@@ -24,10 +24,14 @@ import { useHeadStyle, warmHeadStyle } from "../../head-style.js"
 import { useCallScreenDrawn, type CallScreenDrawn } from "./use-call-screen-drawn.js"
 import { memo, useEffect, useRef, useState, type FormEvent } from "react"
 import {
+  callHangupRequest,
   insertDictatedWords,
+  phoneStatusResource,
+  whenKernelReady,
   type CallSnapshot,
   type DictationRecorder,
   type KernelId,
+  type KernelRequest,
   type Navigator,
   type OutlineKernel,
   type PersonDocDevice,
@@ -169,6 +173,20 @@ export const incomingCallStyles = `
 .terminal-os .incoming-call-screen-head .call-banner-reconnecting { justify-self: center; }
 .terminal-os .center-view.incoming-call-banners [data-call-actions] { display: flex; align-items: center; gap: var(--density-gap); flex-wrap: wrap; }
 .terminal-os .center-view.incoming-call-banners :is(.center-card-actions, [data-call-actions]) > :is(.button-inverted, .button-danger, .button-success) { height: var(--density-row-compact); min-height: var(--density-row-compact); padding: 0 calc(var(--density-pad-inline) + var(--density-pad-block) / 4); border-radius: calc(var(--density-radius) * 0.75); }
+.terminal-os .center-view.incoming-call-banners .center-card-actions > .button-danger[aria-busy="true"],
+.terminal-os .center-view.incoming-call-banners .call-banner-actions > .button-danger[aria-busy="true"] { display: inline-flex; align-items: center; gap: calc(var(--px) * 6); opacity: 1; cursor: progress; }
+.terminal-os .center-view.incoming-call-banners .center-card-actions > .button-danger[aria-busy="true"]::after,
+.terminal-os .center-view.incoming-call-banners .call-banner-actions > .button-danger[aria-busy="true"]::after {
+  content: ""; display: inline-block; width: calc(var(--px) * 12); height: calc(var(--px) * 12); flex: 0 0 auto; border-radius: 50%;
+  border: calc(var(--px) * 1.5) solid color-mix(in srgb, currentColor 25%, transparent); border-top-color: currentColor;
+  animation: phone-control-spin calc(var(--ms) * 900) linear infinite; will-change: transform;
+}
+@media (prefers-reduced-motion: reduce) {
+  .terminal-os .center-view.incoming-call-banners .center-card-actions > .button-danger[aria-busy="true"]::after,
+  .terminal-os .center-view.incoming-call-banners .call-banner-actions > .button-danger[aria-busy="true"]::after {
+    animation: none; border-color: currentColor;
+  }
+}
 .terminal-os .center-view.incoming-call-banners .call-banner-guidance-wrap { display: grid; gap: var(--density-pad-block); }
 .terminal-os .center-view.incoming-call-banners .call-banner-guidance { display: flex; align-items: center; gap: var(--density-pad-block); padding: calc(var(--density-pad-block) * 0.75) calc(var(--density-pad-block) * 1.25) calc(var(--density-pad-block) * 0.75) var(--density-pad-inline); border: var(--rule); border-radius: calc(var(--density-radius) * 1.25); background: var(--paper); }
 .terminal-os .center-view.incoming-call-banners .call-banner-guidance[data-dictating="true"] { display: grid; grid-template-columns: minmax(0, 1fr); }
@@ -712,8 +730,16 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
   const [revealedWhyKeys, setRevealedWhyKeys] = useState<ReadonlySet<string>>(() => new Set())
   const [pendingRemoteHangups, setPendingRemoteHangups] = useState<ReadonlySet<string>>(() => new Set())
   const queuedRemoteHangupsRef = useRef<Map<string, { readonly callId: string; readonly run: () => Promise<void> }>>(new Map())
-  const remoteCallKeySummary = bannerRemoteCalls.map(entry => `${entry.key}:${entry.reconnecting ? "1" : "0"}`).join("\n")
+  const unmountedRef = useRef(false)
   useEffect(() => {
+    unmountedRef.current = false
+    return () => { unmountedRef.current = true }
+  }, [])
+  const remoteCallKeySummary = bannerRemoteCalls.map(entry => `${entry.key}:${entry.reconnecting ? "1" : "0"}`).join("\n")
+  // Prop-driven fallback for callers/tests without navigator.kernels/requestKernel; when navigator.kernels
+  // and navigator.requestKernel are present, queued remote hangups await whenKernelReady + fresh Call.status.
+  useEffect(() => {
+    if (navigator?.kernels && navigator?.requestKernel) return
     if (queuedRemoteHangupsRef.current.size === 0) return
     const byKey = new Map(bannerRemoteCalls.map(entry => [entry.key, entry]))
     const droppedKeys: string[] = []
@@ -743,7 +769,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
         return next
       })
     }
-  }, [remoteCallKeySummary, bannerRemoteCalls])
+  }, [navigator?.kernels, navigator?.requestKernel, remoteCallKeySummary, bannerRemoteCalls])
   const incomingKeys = entries.map(entry => entry.key).join("\n")
   const unavailableIncomingKeys = entries
     .filter(entry => entry.card.kind === "needs_you" && Boolean(entry.card.interaction.call?.agentUnavailable))
@@ -1177,7 +1203,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                   {!reconnecting && !canTakeOver && <small className="call-banner-note" data-agent-call-takeover-hint>{takeOverHint}</small>}
                 </span>
                 {handoverCard(entry, localCall)}
-                <div data-call-actions>
+                <div className="call-banner-actions" data-call-actions>
                   {canTakeOver && <button type="button" className="button-inverted" data-choice-id="take_over"
                     disabled={controlsDisabled} onClick={() => onAgentCallAction?.(entry, "take_over", localCall)}>Take over</button>}
                   <button type="button" className="button-danger" data-solid="true" data-choice-id="hangup"
@@ -1217,27 +1243,64 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                   ? "Muted · audio on this device"
                   : "Audio on this device"
             const remoteHangingUp = pendingRemoteHangups.has(entry.key)
-            const runRemoteHangup = () => Promise.resolve(
-              onRemoteAudioAction
-                ? onRemoteAudioAction("hangup")
-                : remoteAudioController.hangup().finally(() => onClearClaimedRemoteCall?.()),
-            )
+            const clearPendingRemote = () => {
+              if (unmountedRef.current) return
+              setPendingRemoteHangups(prev => {
+                if (!prev.has(entry.key)) return prev
+                const next = new Set(prev)
+                next.delete(entry.key)
+                return next
+              })
+            }
+            const runRemoteHangupDirect = async () => {
+              if (onRemoteAudioAction) {
+                await Promise.resolve(onRemoteAudioAction("hangup"))
+                return
+              }
+              remoteAudioController.stop()
+              onClearClaimedRemoteCall?.()
+              if (navigator?.requestKernel) {
+                await navigator.requestKernel(entry.kernel.id, callHangupRequest(entry.call.call_id)).catch(() => {})
+              } else {
+                await remoteAudioController.hangup()
+              }
+            }
             const handleAction = (action: "mute" | "unmute" | "switch_to_phone" | "hangup") => {
               if (action === "hangup") {
                 if (remoteHangingUp || queuedRemoteHangupsRef.current.has(entry.key)) return
                 setPendingRemoteHangups(prev => new Set(prev).add(entry.key))
                 if (reconnecting) {
-                  queuedRemoteHangupsRef.current.set(entry.key, { callId: entry.call.call_id, run: runRemoteHangup })
+                  if (navigator?.kernels && navigator?.requestKernel) {
+                    const kernelId = entry.kernel.id
+                    const callId = entry.call.call_id
+                    const kernelsStore = navigator.kernels
+                    const requestKernel = navigator.requestKernel
+                    queuedRemoteHangupsRef.current.set(entry.key, { callId, run: runRemoteHangupDirect })
+                    void (async () => {
+                      try {
+                        await whenKernelReady(kernelsStore, kernelId)
+                        if (unmountedRef.current) return
+                        const statusReq: KernelRequest = { Call: { command: { op: "status" } } }
+                        const response = await requestKernel(kernelId, statusReq)
+                        if (unmountedRef.current || !response || typeof response !== "object" || !("Call" in response)) return
+                        const fresh = phoneStatusResource.sanitize((response as { readonly Call: unknown }).Call)
+                        if (!fresh) return
+                        const stillOpen = fresh.open_calls.some(c => c.call_id === callId && c.state !== "ended")
+                        if (!stillOpen) return
+                        await runRemoteHangupDirect()
+                      } catch {
+                        // Drop cleanly if the link could not confirm the call after reconnect.
+                      } finally {
+                        queuedRemoteHangupsRef.current.delete(entry.key)
+                        clearPendingRemote()
+                      }
+                    })()
+                    return
+                  }
+                  queuedRemoteHangupsRef.current.set(entry.key, { callId: entry.call.call_id, run: runRemoteHangupDirect })
                   return
                 }
-                void runRemoteHangup().finally(() => {
-                  setPendingRemoteHangups(prev => {
-                    if (!prev.has(entry.key)) return prev
-                    const next = new Set(prev)
-                    next.delete(entry.key)
-                    return next
-                  })
-                })
+                void runRemoteHangupDirect().finally(clearPendingRemote)
                 return
               }
               if (onRemoteAudioAction) {

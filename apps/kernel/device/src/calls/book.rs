@@ -22,11 +22,11 @@ use super::{is_call_already_gone_error, refuse, CallService, InboundDecision};
 pub enum CallAction {
     #[default]
     None,
-    /// An action that cannot be preempted (answer, decline, outgoing setup, keypad tones).
+    /// An action that cannot be preempted (answer, outgoing setup, remote audio attach/detach).
     Exclusive,
-    /// Audio route, take-over, or hand-to-agent: a hang-up preempts it immediately.
+    /// Audio route, keypad tones, take-over, or hand-to-agent: a hang-up preempts it immediately.
     Preemptable,
-    /// Hang-up is in flight: no other action may enter or overwrite this call until hang-up finishes.
+    /// Hang-up or decline is in flight: no other action may enter or overwrite this call until it finishes.
     Ending,
 }
 

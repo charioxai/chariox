@@ -34,6 +34,8 @@ export const endlessAnimations = [
   ".phone-conversation-actions > button.button-danger::after",
   ".person-call-control::after",
   ".person-call-banner-actions > .button-danger::after",
+  ".incoming-call-banners .center-card-actions > .button-danger::after",
+  ".incoming-call-banners .call-banner-actions > .button-danger::after",
 ] as const
 
 export const lateEndlessAnimations = [

@@ -13,6 +13,7 @@ import {
   readPhoneActionResponse,
   type CallSnapshot,
   type KernelId,
+  type KernelRequest,
   type Navigator,
   type OutlineKernel,
   type PhoneStatus,
@@ -384,18 +385,43 @@ export function useActiveAgentCalls(
   const flushQueuedHangupRef = useRef<(kernelId: KernelId, status: PhoneStatus) => void>(() => {})
 
   useEffect(() => {
+    let active = true
     const ids = connectedOwnIds.split("\n").filter(Boolean) as KernelId[]
-    const stops = ids.map(kernelId =>
-      navigator.watchKernelResource(kernelId, phoneStatusResource, undefined, {}, status => {
+    const stops = ids.map(kernelId => {
+      // Synchronous cache hydration during watchKernelResource replays pre-disconnect PhoneStatus;
+      // never flush offline-queued hangups until fresh post-reconnect status arrives from the kernel.
+      let hydrating = true
+      const stop = navigator.watchKernelResource(kernelId, phoneStatusResource, undefined, {}, status => {
         setByKernel(previous => {
           const next = new Map(previous)
           next.set(kernelId, status)
           return next
         })
-        flushQueuedHangupRef.current(kernelId, status)
-      }),
-    )
+        if (!hydrating) flushQueuedHangupRef.current(kernelId, status)
+      })
+      hydrating = false
+      let hasQueued = false
+      for (const queued of queuedHangupsRef.current.values()) {
+        if (queued.kernelId === kernelId) { hasQueued = true; break }
+      }
+      if (hasQueued) {
+        const statusReq: KernelRequest = { Call: { command: { op: "status" } } }
+        void navigator.requestKernel(kernelId, statusReq).then(response => {
+          if (!active || !response || typeof response !== "object" || !("Call" in response)) return
+          try {
+            const fresh = phoneStatusResource.sanitize((response as { readonly Call: unknown }).Call)
+            if (fresh) flushQueuedHangupRef.current(kernelId, fresh)
+          } catch {
+            // Wait for the live `calls` feed snapshot if the status reply was unreadable.
+          }
+        }).catch(() => {
+          // Leave queued hang-ups intact until the live `calls` feed delivers fresh status.
+        })
+      }
+      return stop
+    })
     return () => {
+      active = false
       for (const stop of stops) stop()
     }
   }, [navigator, connectedOwnIds])
