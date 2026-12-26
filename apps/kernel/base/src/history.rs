@@ -1336,24 +1336,40 @@ impl OperationalHistoryStore {
             TURN_OUTCOME_METADATA_KEY.to_string(),
             serde_json::json!(outcome),
         );
-        let context = HistoryEventTurnContext {
-            session_id: Some(session_id.to_string()),
-            agent_id: Some(agent_id.to_string()),
-            turn_id: Some(prompt_id.to_string()),
-            prompt_id: Some(prompt_id.to_string()),
-            provider_run_id: provider_run_id.map(str::to_string),
-            ..HistoryEventTurnContext::default()
+        let settlement_event = |target_prompt_id: &str| {
+            let sequence = self.next_sequence.fetch_add(1, Ordering::Relaxed);
+            HistoryEvent::operational(
+                sequence,
+                HistoryEventKind::ProviderStatus,
+                Some(HistoryEventRole::System),
+                None,
+                metadata.clone(),
+                HistoryEventTurnContext {
+                    session_id: Some(session_id.to_string()),
+                    agent_id: Some(agent_id.to_string()),
+                    turn_id: Some(target_prompt_id.to_string()),
+                    prompt_id: Some(target_prompt_id.to_string()),
+                    provider_run_id: provider_run_id.map(str::to_string),
+                    ..HistoryEventTurnContext::default()
+                },
+            )
         };
-        let event = self.append_operational_event(
-            HistoryEventKind::ProviderStatus,
-            Some(HistoryEventRole::System),
-            None,
-            metadata,
-            context,
-        )?;
+        // A workflow output follow-up replaces the original prompt in place without settling it
+        // first, while the session outline groups the turn under the original prompt id. Settle
+        // both atomically, putting the original prompt first so the follow-up turn keeps the
+        // higher sequence for latest-settlement readers.
+        let mut events = Vec::with_capacity(2);
+        if let Some(source_prompt_id) = prompt_id
+            .strip_prefix(crate::session::WORKFLOW_OUTPUT_FOLLOW_UP_PREFIX)
+            .filter(|id| !id.is_empty())
+        {
+            events.push(settlement_event(source_prompt_id));
+        }
+        events.push(settlement_event(prompt_id));
+        self.append_many(&events)?;
         // The event is durable; the archive copy is the archive's own work.
         if archive_enabled {
-            if let Err(error) = self.enqueue_archive_events(std::slice::from_ref(&event)) {
+            if let Err(error) = self.enqueue_archive_events(&events) {
                 crate::logging::warn_with_fields(
                     "daemon.history",
                     "failed to enqueue prompt settlement history event",
