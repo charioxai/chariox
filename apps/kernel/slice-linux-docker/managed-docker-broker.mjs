@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { retireProtectedQuotaHomes } from "./protected-home-retirement.mjs"
+import { retireFailedRestoreHome, retireProtectedQuotaHomes } from "./protected-home-retirement.mjs"
 import { recordCapturedImageProof, recordFlattenedImageProof } from "./protected-image-proof.mjs"
 import { captureNeedsFlatten, flattenedImageId } from "./captured-image-depth.mjs"
 import { requireSafeHomeVolume as requireSafeManagedHomeVolume } from "./protected-home-preflight.mjs"
@@ -1894,8 +1894,17 @@ async function execute(request) {
   }
   if (request.kind === "home_restore_resolve") {
     const {archive, directory, metadata} = await inspectManagedHomeArchive(request.path)
-    try { protectedLayouts.resolveRestore(request.container, metadata.sha256) }
+    let resolved
+    try { resolved = protectedLayouts.resolveRestore(request.container, metadata.sha256) }
     finally { closeSync(archive.fd); closeSync(directory.fd) }
+    if (resolved?.failedHomeVolume && resolved.failedHomeVolume !== resolved.activeHomeVolume) {
+      retireFailedRestoreHome(
+        request.container,
+        resolved.failedHomeVolume,
+        resolved.ownerSliceId,
+        args => spawnControl("/usr/bin/docker", args, {env: dockerEnvironment(), timeout: 30_000, maxBuffer: 1024 * 1024}),
+      )
+    }
     return {status: 0, stdoutBase64: "", stderrBase64: ""}
   }
   let releaseDiskQuota = false

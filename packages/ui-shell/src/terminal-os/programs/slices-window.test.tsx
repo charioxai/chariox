@@ -169,6 +169,28 @@ test("a failed-start slice can be stopped and removed from the Slices window wit
   assert.ok(view.dom.window.document.querySelector("[data-slices-empty]") !== null, "empty placeholder renders after last slice is removed")
 })
 
+test("an unhealthy slice waiting for backup-restore rollback offers Start alongside Stop", async t => {
+  let startCalls = 0
+  const machine = {
+    slice: slice({
+      status: "unhealthy",
+      last_operation: "slice.backup.restore",
+      last_error: "interrupted backup restore rollback is pending; clear what blocks the slice (such as a taken port, archive, or Docker error), then start the slice to try the rollback again. Cause: slice `qa` cannot start because host port(s) 20001 are already in use",
+    }),
+    start: async (): Promise<unknown> => {
+      startCalls += 1
+      machine.slice = slice({ status: "running", last_operation: "start", last_error: undefined })
+      return { SliceStarted: { slice: machine.slice } }
+    },
+  }
+  const view = await openWindow(t, machine)
+  assert.ok(view.row().querySelector("[data-slice-action='start']"), "unhealthy slice must offer Start so the person can trigger rollback recovery")
+  assert.ok(view.row().querySelector("[data-slice-action='stop']"), "unhealthy slice keeps Stop for ordinary failed starts")
+  await view.start()
+  assert.equal(startCalls, 1)
+  assert.equal(view.row().dataset.sliceStatus, "running")
+})
+
 test("a refused slice removal keeps the row and explains why", async t => {
   const machine = {
     slice: slice({ status: "running" }),

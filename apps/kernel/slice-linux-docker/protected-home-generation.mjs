@@ -75,7 +75,11 @@ export function createHomeGenerationStore(root) {
       if (!record || record.phase === "resolved" || origin?.container !== container
           || origin.homeVolume !== record.oldHomeVolume || origin.containerId !== record.oldContainerId
           || origin.digest !== archiveDigest || !/^sha256:[a-f0-9]{64}$/.test(imageId)) refuse()
-      const restored = {...record, phase: "rollback-ready", failedHomeVolume: record.newHomeVolume,
+      // Keep the original failed restore volume across repeated rollback retries;
+      // a second prepareRollback already sees newHomeVolume === oldHomeVolume.
+      const failedHomeVolume = record.failedHomeVolume
+        ?? (record.newHomeVolume !== record.oldHomeVolume ? record.newHomeVolume : undefined)
+      const restored = {...record, phase: "rollback-ready", failedHomeVolume,
         newHomeVolume: record.oldHomeVolume, archiveDigest, imageId, targetOrigin: origin}
       writeProtectedLayoutReceipt(directory, container, restored)
       return restored

@@ -172,6 +172,18 @@ export function SlicesWindow({
                 {startFailure ? <span className="slices-progress slices-sub" data-slice-start-failure>{startFailure}</span> : null}
               </button>
               <div className="slices-row-actions">
+                {effectiveStatus === "unhealthy" ? (
+                  <button
+                    type="button"
+                    className="slices-button"
+                    data-slice-action="start"
+                    data-slice-target={slice.id}
+                    disabled={busy}
+                    onClick={() => { void start(slice.id) }}
+                  >
+                    Start
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   className="slices-button"

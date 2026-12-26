@@ -5,6 +5,7 @@ mod display;
 mod local_docker;
 mod model;
 mod ports;
+mod restore_recovery;
 mod store;
 mod worker_context;
 mod worker_identity;
@@ -56,6 +57,7 @@ pub use model::{
 };
 #[cfg(test)]
 use ports::LocalDockerSlicePorts;
+pub use restore_recovery::roll_back_pending_backup_restore;
 pub use store::unacknowledged_backup_restore_error;
 pub use store::{SliceAgentAttachment, SliceHostRuntimeState, SliceOperationGuard, SliceStore};
 pub use store::{
@@ -318,6 +320,44 @@ mod tests {
             previous_saved_state: None,
             started_at_ms: 45,
         }
+    }
+
+    #[test]
+    fn a_running_restore_reads_as_busy_and_a_failed_one_names_the_way_back() {
+        let store = SliceStore::default();
+        let slice = store
+            .create("kernel-1", "machine-1", create_input("restore-busy"))
+            .unwrap();
+        let restoring = store
+            .try_begin_operation(&slice.id, "slice.backup.restore")
+            .unwrap();
+        store
+            .begin_backup_restore_transactionally(
+                restore_transaction("restore-1", &slice.id),
+                |_| Ok(()),
+            )
+            .unwrap();
+        let start = || store.try_begin_operation_after_restore_recovery(&slice.id, "slice.start");
+        for refused in [
+            start().err(),
+            store.try_begin_operation(&slice.id, "slice.stop").err(),
+        ] {
+            let error = refused
+                .expect("a running restore owns the slice")
+                .to_string();
+            assert!(
+                error.contains("already has an active `slice.backup.restore`"),
+                "{error}"
+            );
+        }
+        drop(restoring);
+        let error = store
+            .try_begin_operation(&slice.id, "slice.stop")
+            .err()
+            .expect("a pending restore blocks other operations")
+            .to_string();
+        assert!(error.contains("start the slice to roll it back"), "{error}");
+        assert!(start().is_ok());
     }
 
     #[test]

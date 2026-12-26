@@ -275,98 +275,12 @@ impl DaemonApp {
         }
         let options = crate::slice::LocalDockerSliceOptions::from_config(&self.config);
         for transaction in transactions {
-            let slice = self.slices.resolve(&transaction.source_slice_id)?;
-            let recovery = crate::slice::recover_local_docker_snapshot_pause(&slice, &options)
-                .and_then(|()| {
-                    crate::slice::recover_pending_local_docker_slice_backup_restore(
-                        &slice,
-                        &options,
-                        &transaction,
-                    )
-                });
-            let generation = match recovery {
-                Ok(generation) => generation,
-                Err(error) => {
-                    // Keep the durable intent and rollback artifacts. The pending
-                    // transaction blocks this slice's operations, not other Rooms.
-                    let now_ms = crate::session::unix_epoch_ms();
-                    self.slices.set_status(
-                        &slice.id,
-                        crate::slice::SliceStatus::Unhealthy,
-                        now_ms,
-                    )?;
-                    let slice = self.slices.set_operation_diagnostics(
-                        &slice.id,
-                        "slice.backup.restore",
-                        crate::slice::SliceOperationStatus::Failed,
-                        Some(&format!(
-                            "interrupted backup restore rollback is pending; repair the archive or Docker availability, then restart the kernel to retry. Cause: {error}"
-                        )),
-                        now_ms,
-                    )?;
-                    // Durable-store errors remain fatal; only backend recovery
-                    // failures are isolated to their slice.
-                    self.durable_state.append_event(
-                        "slice.updated",
-                        Some(slice.id.clone()),
-                        serde_json::json!({ "slice": &slice }),
-                    )?;
-                    crate::logging::warn_with_fields(
-                        "slice.backup.restore",
-                        "slice rollback remains pending; kernel startup will continue",
-                        serde_json::json!({
-                            "transaction_id": transaction.id,
-                            "slice_id": slice.id,
-                            "error": slice.last_error,
-                        }),
-                    );
-                    continue;
-                }
-            };
-            let state = generation.state.clone();
-            self.durable_state.with_projection_transition_lock(|| {
-                self.slices.resolve_backup_restore_transactionally(
-                    &transaction.id,
-                    &transaction.source_slice_id,
-                    state,
-                    crate::session::unix_epoch_ms(),
-                    crate::slice::SliceBackupRestoreResolution::RolledBack,
-                    Some(
-                        "interrupted backup restore rolled back during kernel startup".to_string(),
-                    ),
-                    |slice, state, acknowledgement| {
-                        self.durable_state
-                            .append_event(
-                                "slice.backup.restore.rolled_back",
-                                Some(transaction.id.clone()),
-                                serde_json::json!({
-                                    "transaction_id": &transaction.id,
-                                    "slice": slice,
-                                    "state": state,
-                                    "acknowledgement": acknowledgement,
-                                }),
-                            )
-                            .map(|_| ())
-                    },
-                )
-            })?;
-            // Startup recovery now references the existing rollback artifacts:
-            // retain them and prior generations rather than deleting live state.
-            // Acknowledgement reconciliation releases an unreferenced rollback.
-            if generation.state.image_ref != transaction.rollback_backup.image_ref
-                || generation.state.home_archive_path
-                    != transaction.rollback_backup.home_archive_path
-            {
-                crate::slice::cleanup_replaced_saved_state_generation(&transaction, &generation);
-            }
-            crate::logging::warn_with_fields(
-                "slice.backup.restore",
-                "rolled back an interrupted slice backup restore during kernel startup",
-                serde_json::json!({
-                    "transaction_id": transaction.id,
-                    "slice_id": transaction.source_slice_id,
-                }),
-            );
+            crate::slice::roll_back_pending_backup_restore(
+                &self.slices,
+                &self.durable_state,
+                &options,
+                &transaction,
+            )?;
         }
         Ok(())
     }

@@ -470,6 +470,11 @@ pub fn run_local_docker_slice_action(
         }
         return Ok(());
     }
+    // A restore starts the container briefly. Name a taken port instead of the
+    // script's log; checking only on failure never blocks a rollback that works.
+    if action == LocalDockerSliceAction::RestoreState {
+        ensure_local_docker_slice_ports_available(record)?;
+    }
     let log = command_log_preview(&log_path);
     let message = provisioner_reason(&log).unwrap_or_else(|| {
         format!(

@@ -17,6 +17,8 @@ export function sliceFailureReason(raw: string, machineName?: string | null): st
   if (/slice image `[^`]*` is missing/i.test(raw)) return `its image is missing on ${machine}.`
   if (/slice docker provisioner not found/i.test(raw)) return `the Chariox installation on ${machine} is incomplete. Install Chariox there again.`
   if (/no space left on device/i.test(raw)) return `the disk of ${machine} is full.`
+  const ports = /host port\(s\) ([0-9, ]+) are already in use/i.exec(raw)
+  if (ports) return `port ${ports[1]} is already in use on ${machine}. Close the program using it and try again.`
   // The machine answered, so it is not the machine that was too late: the slice was.
   if (/\blocal transport `[^`]*` failed:[\s\S]*\b(?:timed out|timeout)\b/i.test(raw)) return `it took too long on ${machine}.`
   return null
