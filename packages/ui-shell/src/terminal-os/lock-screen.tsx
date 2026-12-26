@@ -715,8 +715,8 @@ export const DeviceLockScreen = memo(function DeviceLockScreen({
   const canSwipeUnlock = () => !blanked && !holdingScreen && stage === "cover" && !shellOnlyLock
 
   const scrollsMoreBelow = (target: EventTarget | null): boolean => {
-    const list = target instanceof Element ? target.closest<HTMLElement>("[data-lock-notifications]") : null
-    return list !== null && list.scrollHeight - list.clientHeight - list.scrollTop > 1
+    const scroller = target instanceof Element ? target.closest<HTMLElement>("[data-lock-notifications], .device-lock-talk-text") : null
+    return scroller !== null && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop > 1
   }
 
   const onPointerDownCapture = (event: PointerEvent<HTMLDivElement>) => {

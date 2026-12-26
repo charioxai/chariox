@@ -437,6 +437,7 @@ export const lockScreenStyles = `
   align-self: stretch;
   width: 100%;
   overflow-y: auto;
+  touch-action: pan-y;
   display: grid;
   align-content: start;
   gap: calc(var(--density-gap) * 2);
