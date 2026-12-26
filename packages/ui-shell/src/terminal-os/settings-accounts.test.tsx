@@ -137,3 +137,56 @@ test("row 2297: unconfigured OpenCode account notes free models are available in
   assert.doesNotMatch(row!.textContent!, /Sign-in required/, "OpenCode unconfigured row must not say Sign-in required")
   assert.equal(row!.querySelector('[data-action="account-sign-in"]') !== null, true, "OpenCode row still offers inline Sign in for Go/Zen")
 })
+
+test("row 2512: entry without a sign-in (unknown auth_state) shows inline Sign in button and can be removed", async t => {
+  setProviderRegistry([{ id: "antigravity", display_name: "Antigravity", backends: [], hosts_third_party_models: false }])
+  const profiles: Record<string, unknown>[] = [
+    { owner_user_id: "owner", provider: "antigravity", profile_id: "signed", label: "Alice (Work Mac)", origin: "chariox_created", is_default: true, auth_state: "authenticated", identity_summary: "alice@invented.test" },
+    { owner_user_id: "owner", provider: "antigravity", profile_id: "unsigned-entry", label: "Empty entry", origin: "chariox_created", is_default: false, auth_state: "unknown" },
+  ]
+  const sent: Record<string, unknown>[] = []
+  const registry = new ProviderAccountsRegistry({
+    kernels: createStore({ byId: { k1: { link: { state: "ready", protocol: 1080 } } } }) as never,
+    relayPublicKey: async () => "key",
+    watchKernelResource: ((_kernel: unknown, resource: { readonly name: string; readonly sanitize: (value: unknown) => unknown }, _params: unknown, _options: unknown, onValue: (value: unknown) => void) => {
+      if (resource.name === providerAccountsResource.name) onValue(resource.sanitize({ profiles }))
+      return () => {}
+    }) as never,
+    requestKernel: (async (_kernel: unknown, request: Record<string, unknown>) => {
+      sent.push(request)
+      if ("ListProviderAccountProfiles" in request) return { ProviderAccountProfilesListed: { profiles } }
+      if ("RemoveProviderAccountProfile" in request) {
+        const req = request.RemoveProviderAccountProfile as { provider: string; account_profile: string }
+        const idx = profiles.findIndex(p => p.provider === req.provider && p.profile_id === req.account_profile)
+        const [removed] = profiles.splice(idx, 1)
+        return { ProviderAccountProfileRemoved: { profile: removed } }
+      }
+      return {}
+    }) as never,
+  })
+  const host = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); registry.close(); host.remove() })
+  await act(async () => { root.render(<Accounts services={{ registry, openVault: () => {}, notify: () => {} }} kernels={[kernel]} kernel={kernel} />) })
+  await settle()
+
+  const unsignedRow = host.querySelector('[data-settings-account="unsigned-entry"]')!
+  const signInBtn = unsignedRow.querySelector<HTMLButtonElement>('[data-action="account-sign-in"]')
+  assert.equal(signInBtn !== null, true, "unknown/unsigned-in entry must show inline Sign in button")
+  assert.equal(signInBtn?.textContent, "Sign in")
+
+  await act(async () => { unsignedRow.querySelector<HTMLButtonElement>('[data-action="account-options"]')!.click() })
+  await settle()
+  const defaultOption = document.querySelector<HTMLButtonElement>('[data-account-action="default"]')
+  assert.equal(defaultOption?.disabled, true, "unsigned-in entry cannot be chosen as default")
+  const removeOption = document.querySelector<HTMLButtonElement>('[data-account-action="remove"]')!
+  await act(async () => { removeOption.click() })
+  await settle()
+  await act(async () => { document.querySelector<HTMLButtonElement>('[data-remove-account] .settings-account-remove')!.click() })
+  await settle()
+  assert.equal(
+    sent.some(req => "RemoveProviderAccountProfile" in req && (req.RemoveProviderAccountProfile as { account_profile: string }).account_profile === "unsigned-entry"),
+    true,
+    "person can remove the unsigned-in entry",
+  )
+})

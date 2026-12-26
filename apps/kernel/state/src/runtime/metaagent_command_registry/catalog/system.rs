@@ -4,6 +4,18 @@ use super::super::{MetaCommandDoc, MetaCommandPolicy};
 
 pub const COMMANDS: &[MetaCommandDoc] = &[
     MetaCommandDoc {
+        name: "provider accounts list", aliases: &[], usage: "provider accounts list [provider]", examples: &["provider accounts list", "provider accounts list antigravity"],
+        tags: &["provider", "account", "inspect"], intents: &["list provider accounts"], scope: "kernel",
+        mutates: false, policy: MetaCommandPolicy::Allow, authority: "kernel owner access", routed: true,
+        description: "List provider accounts registered on this machine with sign-in state and labels.",
+    },
+    MetaCommandDoc {
+        name: "provider accounts remove", aliases: &[], usage: "provider accounts remove <provider> <profile>", examples: &["provider accounts remove antigravity antigravity-2"],
+        tags: &["provider", "account", "remove"], intents: &["remove provider account"], scope: "kernel",
+        mutates: true, policy: MetaCommandPolicy::Allow, authority: "kernel owner access", routed: true,
+        description: "Remove a provider account registration from this machine when idle or unsigned in.",
+    },
+    MetaCommandDoc {
         name: "provider accounts copy-targets", aliases: &[], usage: "provider accounts copy-targets", examples: &[],
         tags: &["provider", "account", "copy"], intents: &["find account copy target key"], scope: "kernel",
         mutates: false, policy: MetaCommandPolicy::Allow, authority: "kernel owner access", routed: true,

@@ -528,6 +528,30 @@ impl KernelRuntimeState {
             RelayPeerResponse::ProviderAccountCopyInstalled { receipt }
                 if receipt == ProviderAccountCopyReceipt::installed(&binding) =>
             {
+                let authority_owner = self.provider_account_authority_owner_user_id(&owner);
+                let profiles = self.provider_account_profile_registry().clone();
+                let provider = receipt.provider.clone();
+                let profile_id = receipt.account_profile.clone();
+                let account_label = offer.label.clone();
+                let machine_label = offer.source_label.clone();
+                let relabeled = tokio::task::spawn_blocking(move || {
+                    profiles.apply_copied_account_labels(
+                        &authority_owner,
+                        &provider,
+                        &profile_id,
+                        Some(&account_label),
+                        Some(&machine_label),
+                    )
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false);
+                if relabeled {
+                    self.with_app_side_effect(|app| app.invalidate_provider_catalog_cache())
+                        .await;
+                    self.record_room_list_change();
+                }
                 Ok(ProviderAccountCopyOutcome::Installed(receipt))
             }
             RelayPeerResponse::ProviderAccountCopyWaiting { wait } if wait.matches(&binding) => {

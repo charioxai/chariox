@@ -35,6 +35,9 @@ impl ProviderAccountProfileRegistry {
                 if let Some(account_id) = &stored.provider_account_id {
                     identity.update(b"provider-account-id\0");
                     identity.update(account_id.as_bytes());
+                } else if let Some(account_id) = stored.resolved_antigravity_account_id() {
+                    identity.update(b"antigravity-account-id\0");
+                    identity.update(account_id.as_bytes());
                 } else if identity_label_base(profile.identity_summary.as_deref()).is_some() {
                     identity.update(b"provider-identity\0");
                     identity.update(

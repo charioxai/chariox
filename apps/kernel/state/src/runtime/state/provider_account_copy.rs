@@ -919,14 +919,38 @@ impl KernelRuntimeState {
             self.claim_account_copy_unlock(&binding, resume_after_unlock)
                 .await?;
         }
+        let source_machine_label = if config.cloud_relay.is_some() {
+            crate::managed_context::owner_authority::account_copy_peers(&config)
+                .await
+                .ok()
+                .and_then(|peers| {
+                    peers
+                        .into_iter()
+                        .find(|entry| entry.target.kernel_id == binding.source_kernel_id)
+                        .and_then(|entry| {
+                            entry
+                                .label
+                                .map(|value| value.trim().to_string())
+                                .filter(|value| !value.is_empty())
+                        })
+                })
+        } else {
+            None
+        };
         let result = tokio::task::spawn_blocking(move || {
             let _unlock = unlock;
             let _lease = lease;
             if uses_vault {
                 unlocked(&config)?;
             }
-            let installed =
-                profiles.install_account_copy(&config, &owner, &binding, &credential)?;
+            let installed = profiles.install_account_copy_with_origin_labels(
+                &config,
+                &owner,
+                &binding,
+                &credential,
+                None,
+                source_machine_label.as_deref(),
+            )?;
             if !uses_vault {
                 if let AccountCopyInstall::Fresh(receipt) = &installed {
                     // Verified copies record the services the login holds.
