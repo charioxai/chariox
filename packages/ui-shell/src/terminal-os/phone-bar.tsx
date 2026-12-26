@@ -212,8 +212,17 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
         <PhoneLocalButton data-phone-local="window-back" className="nav-row" role="menuitem" data-action="phone-back" disabled={!back} onClick={() => back && choose(back)}>Back</PhoneLocalButton>
         <PhoneLocalButton data-phone-local="window-forward" className="nav-row" role="menuitem" disabled={!navigation.forward} onClick={() => navigation.forward && choose(navigation.forward)}>Forward</PhoneLocalButton>
         <ActionControl action="window.focus"><button className="nav-row" role="menuitem" onClick={() => choose(() => setSwitcher(true))}>All windows and Desk</button></ActionControl>
-        {frame && tabsForFrame(frame).length > 1 && tab && <ActionControl action="tab.close"><button className="nav-row" role="menuitem" data-action="phone-close-tab" onClick={() => choose(() => onCloseTab(frame.id, tab.id))}>Close tab</button></ActionControl>}
-        {frame && <ActionControl action="window.close"><button className="nav-row" role="menuitem" data-action="phone-close-window" onClick={() => choose(() => onClose(frame.id))}>Close window</button></ActionControl>}
+        {frame && (() => {
+          const frameTabs = tabsForFrame(frame)
+          const label = tab && featureId(tab) === "notifications" ? "Inbox" : windowTitle(frame).trim()
+          if (frameTabs.length > 1 && tab) {
+            return <>
+              <ActionControl action="tab.close"><button className="nav-row" role="menuitem" data-action="phone-close-tab" onClick={() => choose(() => onCloseTab(frame.id, tab.id))}>{label ? `Close ${label}` : "Close tab"}</button></ActionControl>
+              <ActionControl action="window.close"><button className="nav-row" role="menuitem" data-action="phone-close-window" onClick={() => choose(() => onClose(frame.id))}>Close all {frameTabs.length} tabs</button></ActionControl>
+            </>
+          }
+          return <ActionControl action="window.close"><button className="nav-row" role="menuitem" data-action="phone-close-window" onClick={() => choose(() => onClose(frame.id))}>{label ? `Close ${label}` : "Close window"}</button></ActionControl>
+        })()}
       </> : <>
         <ActionControl action="shortcuts.open"><button className="nav-row" role="menuitem" onClick={() => choose(shortcuts)}>Shortcuts</button></ActionControl>
         {isFullscreenAvailable() && <ActionControl action="shell.fullscreen"><button className="nav-row" role="menuitem" onClick={() => choose(toggleFullscreen)}>{fullscreen ? "Exit full screen" : "Enter full screen"}</button></ActionControl>}
