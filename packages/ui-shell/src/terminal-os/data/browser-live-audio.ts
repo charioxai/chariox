@@ -4,6 +4,7 @@
 // cancellation and noise suppression with automatic gain control off (so loud echo is not pumped above speech),
 // a single speech-gated uplink leveler (lifts quiet speech toward -26 dBFS without lifting silence or downlink echo),
 // and gap-free playback of PCM frames directly to a persistent hardware audio context with a small jitter lead.
+import { reportUiError } from "../ui-error.js"
 import { UplinkVoiceLeveler } from "./uplink-voice-leveler.js"
 
 export interface LiveVoicePageTelemetry {
@@ -69,33 +70,21 @@ const DOWNLINK_ACTIVE_RMS_DB = -48
 /** Covers hardware output buffer + room reverberation tail after audible downlink playback ends. */
 const DOWNLINK_ECHO_TAIL_MS = 300
 const UPLINK_WORKLET_NAME = "chariox-live-capture"
-const UPLINK_WORKLET_SOURCE = `
-class CharioxLiveCapture extends AudioWorkletProcessor {
-  constructor() {
-    super()
-    this.buf = new Float32Array(512)
-    this.pos = 0
-  }
-  process(inputs) {
-    const ch = inputs[0] && inputs[0][0]
-    if (!ch) return true
-    let i = 0
-    while (i < ch.length) {
-      const take = Math.min(ch.length - i, 512 - this.pos)
-      this.buf.set(ch.subarray(i, i + take), this.pos)
-      this.pos += take
-      i += take
-      if (this.pos === 512) {
-        const frame = this.buf.slice()
-        this.port.postMessage(frame, [frame.buffer])
-        this.pos = 0
-      }
-    }
-    return true
+declare const __CHARIOX_LIVE_AUDIO_WORKLET_URL__: string | undefined
+
+function resolveLiveAudioWorkletUrl(): string | null {
+  const raw = typeof __CHARIOX_LIVE_AUDIO_WORKLET_URL__ === "string"
+    ? __CHARIOX_LIVE_AUDIO_WORKLET_URL__
+    : (globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__
+  if (typeof raw !== "string" || !raw) return null
+  const base = globalThis.document?.baseURI
+  if (!base) return raw
+  try {
+    return new URL(raw, base).href
+  } catch {
+    return raw
   }
 }
-registerProcessor("${UPLINK_WORKLET_NAME}", CharioxLiveCapture)
-`
 
 export function createBrowserLiveAudioDriver(): LiveAudioDriver {
   let downlinkActiveUntilMs = 0
@@ -218,13 +207,14 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
           onChunk(leveled, activeCtx.sampleRate)
         }
 
-        // Prefer audio-thread AudioWorklet capture to eliminate main-thread ScriptProcessorNode jitter;
-        // fall back cleanly when AudioWorklet or Blob module loading is unavailable.
+        // Prefer audio-thread AudioWorklet capture from our own static 'self' asset so strict
+        // script-src 'self' CSP allows addModule() without blob: URLs; log the reason before
+        // falling back to ScriptProcessorNode when AudioWorklet loading fails.
         const WorkletNodeCtor = (globalThis as { AudioWorkletNode?: typeof AudioWorkletNode }).AudioWorkletNode
-        if (activeCtx.audioWorklet && WorkletNodeCtor && typeof Blob === "function" && typeof URL?.createObjectURL === "function") {
-          const blobUrl = URL.createObjectURL(new Blob([UPLINK_WORKLET_SOURCE], { type: "application/javascript" }))
+        const workletUrl = resolveLiveAudioWorkletUrl()
+        if (activeCtx.audioWorklet && WorkletNodeCtor && workletUrl) {
           try {
-            await activeCtx.audioWorklet.addModule(blobUrl)
+            await activeCtx.audioWorklet.addModule(workletUrl)
             workletNode = new WorkletNodeCtor(activeCtx, UPLINK_WORKLET_NAME)
             workletNode.port.onmessage = event => {
               const frame = event.data
@@ -233,11 +223,16 @@ export function createBrowserLiveAudioDriver(): LiveAudioDriver {
             activeSource.connect(workletNode)
             workletNode.connect(activeGain)
             activeGain.connect(activeCtx.destination)
-          } catch {
+          } catch (error) {
+            if (workletNode) {
+              workletNode.port.onmessage = null
+              try { workletNode.disconnect() } catch { /* ignore */ }
+            }
+            reportUiError("voice.live-audio-worklet", error)
             workletNode = null
-          } finally {
-            URL.revokeObjectURL(blobUrl)
           }
+        } else if (activeCtx.audioWorklet && WorkletNodeCtor && !workletUrl) {
+          reportUiError("voice.live-audio-worklet", "Static AudioWorklet asset URL is unavailable; falling back to ScriptProcessorNode")
         }
 
         if (!workletNode) {

@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
+import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
+import { basename, join } from "node:path"
 import test from "node:test"
 import { createBrowserLiveAudioDriver } from "./browser-live-audio.js"
 
@@ -153,12 +156,13 @@ test("Row 1248: browser live audio keeps Chrome AEC+NS on with AGC off, no downl
   }
 })
 
-test("Row 1248: browser live audio prefers AudioWorklet capture when available and cleans up port/nodes on stop", async () => {
+test("Row 1248: browser live audio prefers AudioWorklet capture from a static same-origin asset (never blob:) and cleans up port/nodes on stop", async () => {
   const prevNavigator = globalThis.navigator
   const prevAudioContext = (globalThis as { AudioContext?: unknown }).AudioContext
   const prevWorkletNode = (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode
+  const prevWorkletUrl = (globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__
 
-  let workletModulesAdded = 0
+  const loadedWorkletUrls: string[] = []
   let scriptProcessorsCreated = 0
   let portOnMessage: ((ev: { data: unknown }) => void) | null = null
   let workletDisconnected = 0
@@ -177,7 +181,7 @@ test("Row 1248: browser live audio prefers AudioWorklet capture when available a
     state = "running"
     destination = {}
     audioWorklet = {
-      async addModule() { workletModulesAdded += 1 },
+      async addModule(url: string) { loadedWorkletUrls.push(url) },
     }
     resume() { return Promise.resolve() }
     close() { return Promise.resolve() }
@@ -201,13 +205,15 @@ test("Row 1248: browser live audio prefers AudioWorklet capture when available a
   })
   ;(globalThis as { AudioContext?: unknown }).AudioContext = FakeWorkletAudioContext
   ;(globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = FakeAudioWorkletNode
+  ;(globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__ = "/assets/live-audio-worklet.test.js"
 
   try {
     const driver = createBrowserLiveAudioDriver()
     const chunks: Float32Array[] = []
     const uplink = await driver.startUplink(frame => { chunks.push(frame) })
 
-    assert.equal(workletModulesAdded, 1, "AudioWorklet module must be loaded")
+    assert.deepEqual(loadedWorkletUrls, ["/assets/live-audio-worklet.test.js"], "AudioWorklet must load from static same-origin asset URL")
+    assert.equal(loadedWorkletUrls.some(url => url.startsWith("blob:")), false, "AudioWorklet must never use blob: URLs blocked by script-src 'self'")
     assert.equal(scriptProcessorsCreated, 0, "ScriptProcessorNode must not be created when AudioWorklet succeeds")
     assert.ok(portOnMessage, "worklet message handler must be registered")
 
@@ -222,5 +228,81 @@ test("Row 1248: browser live audio prefers AudioWorklet capture when available a
     Object.defineProperty(globalThis, "navigator", { configurable: true, value: prevNavigator })
     ;(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioContext
     ;(globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = prevWorkletNode
+    if (prevWorkletUrl === undefined) delete (globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__
+    else (globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__ = prevWorkletUrl
+  }
+})
+
+test("buildShellAssets emits live-audio-worklet as a static asset for standalone and hosted shells without blob URLs", async () => {
+  const source = await readFile(new URL("../../../src/terminal-os/data/browser-live-audio.ts", import.meta.url), "utf8")
+  assert.doesNotMatch(source, /URL\.createObjectURL|new Blob\(/, "browser-live-audio must not load AudioWorklet via blob: URL")
+
+  const { buildShellAssets } = await import(new URL("../../../build.mjs", import.meta.url).href)
+  for (const standalone of [false, true]) {
+    const dir = await mkdtemp(join(tmpdir(), "chariox-worklet-asset-"))
+    try {
+      const { define } = await buildShellAssets(dir, { standalone })
+      const definedUrl = JSON.parse(define.__CHARIOX_LIVE_AUDIO_WORKLET_URL__) as string
+      assert.match(definedUrl, standalone ? /^\.\/assets\/live-audio-worklet\.[0-9a-f]{16}\.js$/ : /^\/assets\/live-audio-worklet\.[0-9a-f]{16}\.js$/)
+      const emitted = await readFile(join(dir, basename(definedUrl)), "utf8")
+      assert.match(emitted, /registerProcessor\(["']chariox-live-capture["']/, "emitted worklet asset must register chariox-live-capture")
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test("browser live audio logs the failure reason before falling back to ScriptProcessorNode", async () => {
+  const prevNavigator = globalThis.navigator
+  const prevAudioContext = (globalThis as { AudioContext?: unknown }).AudioContext
+  const prevWorkletNode = (globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode
+  const prevWorkletUrl = (globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__
+  const prevConsoleError = console.error
+
+  const logged: unknown[][] = []
+  let scriptProcessorsCreated = 0
+  console.error = (...args: unknown[]) => { logged.push(args) }
+
+  class FailingWorkletAudioContext {
+    sampleRate = 48_000
+    state = "running"
+    destination = {}
+    audioWorklet = {
+      async addModule() { throw new Error("worklet fetch failed: 404") },
+    }
+    resume() { return Promise.resolve() }
+    close() { return Promise.resolve() }
+    createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} } }
+    createMediaStreamSource() { return { connect() {}, disconnect() {} } }
+    createScriptProcessor() {
+      scriptProcessorsCreated += 1
+      return { onaudioprocess: null, connect() {}, disconnect() {} }
+    }
+  }
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { mediaDevices: { async getUserMedia() { return { getTracks: () => [{ stop() {} }] } as unknown as MediaStream } } },
+  })
+  ;(globalThis as { AudioContext?: unknown }).AudioContext = FailingWorkletAudioContext
+  ;(globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = class {}
+  ;(globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__ = "/assets/live-audio-worklet.missing.js"
+
+  try {
+    const driver = createBrowserLiveAudioDriver()
+    const uplink = await driver.startUplink(() => {})
+    assert.equal(scriptProcessorsCreated, 1, "falls back to ScriptProcessorNode when addModule rejects")
+    assert.ok(
+      logged.some(args => String(args[0]).includes("voice.live-audio-worklet") && String(args[1]).includes("worklet fetch failed: 404")),
+      `fallback must log the worklet failure reason (logged: ${JSON.stringify(logged)})`,
+    )
+    uplink.stop()
+  } finally {
+    console.error = prevConsoleError
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: prevNavigator })
+    ;(globalThis as { AudioContext?: unknown }).AudioContext = prevAudioContext
+    ;(globalThis as { AudioWorkletNode?: unknown }).AudioWorkletNode = prevWorkletNode
+    if (prevWorkletUrl === undefined) delete (globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__
+    else (globalThis as { __CHARIOX_LIVE_AUDIO_WORKLET_URL__?: unknown }).__CHARIOX_LIVE_AUDIO_WORKLET_URL__ = prevWorkletUrl
   }
 })
