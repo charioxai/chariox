@@ -599,7 +599,7 @@ impl UiSurfaces {
     }
 
     /// Records a `RegisterUiSurface` refusal (e.g. decode error from an older page) on the client's open stream.
-    pub(crate) fn note_registration_refusal(
+    pub fn note_registration_refusal(
         &self,
         subscription_id: Option<&str>,
         client: &UiClient,
