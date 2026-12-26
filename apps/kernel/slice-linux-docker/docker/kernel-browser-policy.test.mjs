@@ -4,7 +4,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { blockedUrl, extensionManagementUrl, managedPolicy, writePolicyLayer } from "./kernel-browser-policy.mjs";
@@ -145,6 +145,70 @@ test("Row 2406: browser namespace bind-mounts a preserved temporary directory th
     const run = spawnSync(namespaceLauncher(), ["--user", "--map-root-user", "--mount", "--", "/bin/sh", "-c", outer, "sh", temporary, launch.command, ...launch.args], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 30000, cwd: root });
     assert.equal(run.status, 0, `${run.error ?? ""} ${run.signal ?? ""} ${run.stderr}`);
     assert.equal(run.stdout.trim(), "ok");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+// Row 2084: a sibling directory or symlink next to App storage can disappear between
+// listing and mount --rbind (or readlink) when parallel browser launches share a parent
+// directory. Skip vanished siblings without leaving phantom directories, while still
+// failing closed if mount --rbind fails on an existing directory.
+test("Row 2084: browser namespace skips a sibling folder or symlink that vanishes during launch and fails closed on real mount errors", { skip: !policyNamespaceAvailable() && "private namespaces unavailable" }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "chariox-r2084-"));
+  try {
+    const storage = path.join(root, "app-wasm-state-test"), temporary = path.join(root, "private"), layer = path.join(root, "layer");
+    const kept = path.join(root, "kept"), ephemeral = path.join(root, "ephemeral"), stillHere = path.join(root, "still-here");
+    const vanishingLink = path.join(root, "vanishing-link"), binDir = path.join(root, "bin");
+    for (const dir of [storage, temporary, layer, kept, ephemeral, stillHere, binDir]) await mkdir(dir, { recursive: true });
+    await writeFile(path.join(storage, "private-app-data"), "secret");
+    await writeFile(path.join(kept, "marker"), "kept-ok");
+    await symlink(kept, vanishingLink);
+    const probe = path.join(temporary, "probe.sh");
+    await writeFile(probe, [
+      "#!/bin/sh",
+      `cat /tmp/verified`,
+      `cat /proc/self/mountinfo`,
+    ].join("\n") + "\n");
+    await chmod(probe, 0o755);
+
+    const mountWrapper = path.join(binDir, "mount-wrapper.sh");
+    const realMount = path.join(binDir, "real-mount");
+    await writeFile(mountWrapper, [
+      "#!/bin/sh",
+      `if [ "$1" = "--rbind" ] && [ "$2" = "${ephemeral}" ]; then rmdir "${ephemeral}" 2>/dev/null || :; fi`,
+      `if [ -n "$FAIL_STILL_HERE" ] && [ "$1" = "--rbind" ] && [ "$2" = "${stillHere}" ]; then echo "mount: simulated permission error" >&2; exit 32; fi`,
+      `if [ "$1" = "--rbind" ] && [ "$2" = "${temporary}" ] && [ "$3" = "/tmp" ]; then`,
+      `  test ! -e "${storage}/private-app-data" || exit 42`,
+      `  test ! -e "${ephemeral}" || exit 43`,
+      `  test ! -L "${vanishingLink}" && test ! -e "${vanishingLink}" || exit 44`,
+      `  cat "${kept}/marker" > "${temporary}/verified"`,
+      `fi`,
+      `exec "${realMount}" "$@"`,
+    ].join("\n") + "\n");
+    await chmod(mountWrapper, 0o755);
+
+    const readlinkWrapper = path.join(binDir, "readlink");
+    await writeFile(readlinkWrapper, [
+      "#!/bin/sh",
+      `if [ "$1" = "${vanishingLink}" ]; then rm -f "${vanishingLink}"; fi`,
+      'exec /usr/bin/readlink "$@"',
+    ].join("\n") + "\n");
+    await chmod(readlinkWrapper, 0o755);
+
+    const launch = policyLaunch(layer, temporary, "/tmp/probe.sh", [], 1000, 1000, namespaceLauncher(), storage);
+    const outer = `touch "${realMount}"; /usr/bin/mount --bind /usr/bin/mount "${realMount}"; /usr/bin/mount --bind "${mountWrapper}" /usr/bin/mount; export PATH="${binDir}:$PATH"; exec "$@"`;
+
+    // Case 1: sibling directory vanishes right before mount --rbind, sibling symlink vanishes right before readlink.
+    const ok = spawnSync(namespaceLauncher(), ["--user", "--map-root-user", "--mount", "--", "/bin/sh", "-c", outer, "sh", launch.command, ...launch.args], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 30000, cwd: root });
+    assert.equal(ok.status, 0, `${ok.error ?? ""} ${ok.signal ?? ""} ${ok.stderr}`);
+    assert.match(ok.stdout, /^kept-ok/m);
+    assert.ok(ok.stdout.includes(kept), "surviving sibling folder stays mounted");
+    assert.ok(!ok.stdout.includes(ephemeral), "vanished sibling folder is not mounted");
+    assert.ok(!ok.stdout.includes(storage), "App storage stays excluded");
+
+    // Case 2: real mount --rbind error on an existing sibling directory still fails closed and reports stderr.
+    const fail = spawnSync(namespaceLauncher(), ["--user", "--map-root-user", "--mount", "--", "/bin/sh", "-c", outer, "sh", launch.command, ...launch.args], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 30000, cwd: root, env: { ...process.env, FAIL_STILL_HERE: "1" } });
+    assert.notEqual(fail.status, 0, "real mount failure on an existing directory must fail closed");
+    assert.match(fail.stderr, /simulated permission error/);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
