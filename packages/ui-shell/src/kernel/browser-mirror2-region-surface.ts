@@ -329,6 +329,7 @@ const inWindow = (doc: Document): { x: number; y: number; scale: number; top: Wi
     let frame: HTMLElement | null
     try { frame = view.frameElement as HTMLElement | null } catch { return undefined }
     if (!frame) return view.parent === view ? { x, y, scale, top: view, docs, outermost } : undefined
+    if (frame.closest?.('[data-fullscreen-rotated="90"]')) return undefined
     const outer = frame.ownerDocument.defaultView, box = frame.getBoundingClientRect(), style = outer?.getComputedStyle(frame)
     const by = frame.offsetWidth > 0 ? box.width / frame.offsetWidth : 0
     if (!outer || !style || by <= 0 || Math.abs(box.height - frame.offsetHeight * by) > 1) return undefined

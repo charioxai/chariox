@@ -3,10 +3,15 @@
 import { roomDisplayGeometry } from "../react/terminal/room-display-geometry.js"
 export type BrowserViewport = {width:number;height:number}
 export const browserMirrorViewport: BrowserViewport = {width:1280,height:800}
-export function browserInputPoint(bounds: DOMRect, clientX: number, clientY: number, viewport: BrowserViewport = browserMirrorViewport): {x:number;y:number}|null {
-  const geometry=roomDisplayGeometry(bounds,viewport,viewport)
+export function browserInputPoint(bounds: DOMRect, clientX: number, clientY: number, viewport: BrowserViewport = browserMirrorViewport, rotation: 0 | 90 = 0): {x:number;y:number}|null {
+  const effectiveBounds = rotation === 90
+    ? { x: 0, y: 0, width: bounds.height, height: bounds.width }
+    : bounds
+  const localX = rotation === 90 ? clientY - bounds.y : clientX - bounds.x
+  const localY = rotation === 90 ? bounds.x + bounds.width - clientX : clientY - bounds.y
+  const geometry=roomDisplayGeometry(effectiveBounds,viewport,viewport)
   if (!geometry) return null
-  const x=Math.floor((clientX-bounds.x-geometry.left)*viewport.width/geometry.width),y=Math.floor((clientY-bounds.y-geometry.top)*viewport.height/geometry.height)
+  const x=Math.floor((localX-geometry.left)*viewport.width/geometry.width),y=Math.floor((localY-geometry.top)*viewport.height/geometry.height)
   return x>=0&&x<viewport.width&&y>=0&&y<viewport.height ? {x,y} : null
 }
 /** A letter as the key press it is: a page that listens for keys (a shortcut, a game, a player) sees no inserted text. What

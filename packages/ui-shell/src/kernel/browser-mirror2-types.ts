@@ -91,6 +91,11 @@ export type Mirror2ContextMenuInfo = {
   readonly editable?: boolean
   readonly selection_text?: string
 }
+export type Mirror2FullscreenOrientation = 'landscape' | 'portrait' | 'any'
+export type Mirror2FullscreenState = {
+  readonly active: boolean
+  readonly orientation: Mirror2FullscreenOrientation
+}
 export type Mirror2ContextMenuRequest = {
   readonly clientX: number
   readonly clientY: number

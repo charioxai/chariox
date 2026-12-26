@@ -177,3 +177,87 @@ test('Row 2423: observer strips forged chariox-fullscreen, gates tile/frame stat
   assert.ok(forged);
   obs.dispose();
 });
+
+test('row 2424: observer emits video chariox-intrinsic dimensions on snapshot and refreshes on fullscreen', () => {
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', position: 'static',
+    overflowX: 'visible', overflowY: 'visible', transform: 'none', perspective: 'none',
+    filter: 'none', backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none',
+    contain: 'none', willChange: 'auto', contentVisibility: 'visible', mixBlendMode: 'normal',
+    fontFamily: 'sans-serif', paddingLeft: '0px', paddingTop: '0px',
+  };
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'top',
+    baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    activeElement: null, fullscreenElement: null, addEventListener() {}, removeEventListener() {},
+    getSelection: () => null, visibilityState: 'visible', childNodes: [],
+  };
+  const allNodes = [];
+  const mkEl = (tag, parent, attrs = {}, extra = {}) => {
+    const entries = Object.entries(attrs).map(([name, value]) => ({ name, value }));
+    const el = {
+      nodeType: 1, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      localName: tag, tagName: tag.toUpperCase(),
+      ownerDocument: doc, parentNode: parent,
+      get parentElement() { return this.parentNode?.nodeType === 1 ? this.parentNode : null; },
+      attributes: entries, childNodes: [], children: [],
+      style: { cssText: '' }, baseURI: 'https://example.test/',
+      scrollLeft: 0, scrollTop: 0, clientLeft: 0, clientTop: 0,
+      clientWidth: 432, clientHeight: 242, offsetWidth: 432, offsetHeight: 242,
+      videoWidth: extra.videoWidth ?? 0, videoHeight: extra.videoHeight ?? 0,
+      readyState: extra.readyState ?? 4,
+      _fs: Boolean(extra.fs), isConnected: true,
+      get firstChild() { return this.childNodes[0] ?? null; },
+      get firstElementChild() { return this.children[0] ?? null; },
+      getAttribute: n => entries.find(a => a.name === n)?.value ?? null,
+      hasAttribute: n => entries.some(a => a.name === n),
+      matches(sel) { return sel === ':fullscreen' ? this._fs : false; },
+      getBoundingClientRect() { return { x: 0, y: 0, left: 0, top: 0, width: this.offsetWidth, height: this.offsetHeight, right: this.offsetWidth, bottom: this.offsetHeight }; },
+      getClientRects() { return [this.getBoundingClientRect()]; },
+      getRootNode() { return doc; },
+    };
+    if (parent) {
+      parent.childNodes.push(el);
+      if (parent.children) parent.children.push(el);
+    }
+    allNodes.push(el);
+    return el;
+  };
+  const html = mkEl('html', null);
+  const body = mkEl('body', html);
+  doc.documentElement = html; doc.body = body; doc.childNodes = [html]; html.parentNode = doc;
+  doc.getElementsByTagName = () => allNodes;
+  const frame = mkEl('div', body, { id: 'player' });
+  const video = mkEl('video', frame, { id: 'vid' }, { videoWidth: 1280, videoHeight: 720 });
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 432, innerHeight: 784, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000 },
+    getComputedStyle: () => defaultStyle,
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout: () => {},
+  };
+  const ctx = vm.createContext(win);
+  vm.runInContext('window = globalThis; top = globalThis; document.defaultView = globalThis;', ctx);
+  vm.runInContext(mirror2ObserverExpression(), ctx);
+  const obs = ctx.__charioxMirror2.get('s2');
+  const snap = obs.snapshot([]);
+  const vidRec = snap.nodes.find(n => n.kind === 'tile' && n.tag === 'video');
+  assert.ok(vidRec, 'video tile record exists');
+  assert.equal(vidRec.attrs?.['chariox-intrinsic'], '1280x720', 'snapshot emits video natural dimensions');
+
+  // SPA video switch to portrait 720x1280 before entering fullscreen on wrapper #player.
+  video.videoWidth = 720;
+  video.videoHeight = 1280;
+  frame._fs = true;
+  doc.fullscreenElement = frame;
+  const delta = obs.drain();
+  const attrOp = (delta?.ops ?? []).find(o => o.op === 'attr' && o.id === vidRec.id && o.name === 'chariox-intrinsic');
+  assert.equal(attrOp?.value, '720x1280', 'reconcileFullscreen refreshes video chariox-intrinsic');
+  obs.dispose();
+});

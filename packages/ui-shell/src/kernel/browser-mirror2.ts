@@ -33,7 +33,7 @@ import { Mirror2InputStale, aimOf, reaim, staleMirrorInput, type Aim } from './b
 import type { HeldAction, NodeLocator, PagePoint, Pin } from './mirror-typing-hold.js'
 import { findNode, locateNode } from './mirror-locator.js'
 import { resolveMirror2ChildLists } from './browser-mirror2-child-lists.js'
-import type { Mirror2Action, Mirror2ContextMenuInfo, Mirror2ContextMenuRequest, Mirror2Form, Mirror2Op, Mirror2Packet, Mirror2Record, Mirror2Resource, Mirror2State, Mirror2Tile, Mirror2WirePacket } from './browser-mirror2-types.js'
+import type { Mirror2Action, Mirror2ContextMenuInfo, Mirror2ContextMenuRequest, Mirror2Form, Mirror2FullscreenOrientation, Mirror2FullscreenState, Mirror2Op, Mirror2Packet, Mirror2Record, Mirror2Resource, Mirror2State, Mirror2Tile, Mirror2WirePacket } from './browser-mirror2-types.js'
 export * from './browser-mirror2-types.js'
 export { mirror2SandboxCsp, validateMirror2Packet, decodeMirror2Packet } from './browser-mirror2-security.js'
 /** protocol 550 versions the v2 wire (preview, fonts, sheets, flush, completion). */
@@ -2431,8 +2431,13 @@ export class BrowserMirror2Renderer {
       const rect = this.frame.getBoundingClientRect()
       const baseW = this.doc?.documentElement?.clientWidth || rect.width || 1
       const baseH = this.doc?.documentElement?.clientHeight || rect.height || 1
-      const clientX = rect.left + cx * (rect.width > 0 ? rect.width / baseW : 1)
-      const clientY = rect.top + cy * (rect.height > 0 ? rect.height / baseH : 1)
+      const rotated90 = this.frame.closest?.('[data-fullscreen-rotated="90"]') !== null
+      const clientX = rotated90
+        ? rect.right - cy * (rect.width > 0 ? rect.width / baseH : 1)
+        : rect.left + cx * (rect.width > 0 ? rect.width / baseW : 1)
+      const clientY = rotated90
+        ? rect.top + cx * (rect.height > 0 ? rect.height / baseW : 1)
+        : rect.top + cy * (rect.height > 0 ? rect.height / baseH : 1)
       const el = hit.el as HTMLElement
       const localEditable = Boolean(
         (el.localName === 'textarea' && !(el as HTMLTextAreaElement).disabled && !(el as HTMLTextAreaElement).readOnly)
@@ -3065,6 +3070,104 @@ export class BrowserMirror2Renderer {
   private shadowScrollbars = new WeakMap<Document, CSSStyleSheet>()
   private fullscreenShownPopovers = new WeakSet<Element>()
   private fullscreenAddedPopoverAttr = new WeakSet<Element>()
+  private fullscreenDirty = false
+  private lastFullscreen: Mirror2FullscreenState = { active: false, orientation: 'any' }
+  /** Row 2424: notified when the mirrored page's active :fullscreen state or its media orientation changes. */
+  onFullscreen?: (state: Mirror2FullscreenState) => void
+  get fullscreenState(): Mirror2FullscreenState { return this.lastFullscreen }
+  private findDeepestFullscreen(doc: Document | null, depth = 0): Element | null {
+    if (!doc || depth > 16) return null
+    let fs: Element | null = doc.querySelector?.('[chariox-fullscreen]') ?? null
+    if (!fs) {
+      for (const sr of this.shadowRoots.values()) {
+        if (sr.ownerDocument !== doc) continue
+        const found = sr.querySelector?.('[chariox-fullscreen]') ?? null
+        if (found) { fs = found; break }
+      }
+    }
+    if (!fs) return null
+    while (fs && depth < 16) {
+      depth++
+      if (fs.shadowRoot) {
+        const inner: Element | null = fs.shadowRoot.querySelector?.('[chariox-fullscreen]') ?? null
+        if (inner && inner !== fs) { fs = inner; continue }
+      }
+      if (fs.localName === 'iframe') {
+        try {
+          const childDoc = (fs as HTMLIFrameElement).contentDocument
+          const inner = this.findDeepestFullscreen(childDoc, depth)
+          if (inner) return inner
+        } catch { /* cross-origin frame */ }
+      }
+      break
+    }
+    return fs
+  }
+  private detectFullscreenOrientation(root: Element): Mirror2FullscreenOrientation {
+    const mediaSize = (el: Element): [number, number] | null => {
+      const intrinsic = intrinsicSize(el.getAttribute?.('chariox-intrinsic') ?? undefined)
+      if (intrinsic) return intrinsic
+      if (el.localName === 'video') {
+        const doc = el.ownerDocument
+        const live = doc?.querySelector?.<HTMLVideoElement>('video[data-chariox-region-video]')
+        if (live && live.videoWidth > 0 && live.videoHeight > 0) return [live.videoWidth, live.videoHeight]
+      }
+      if (el.localName === 'img') {
+        const img = el as HTMLImageElement
+        if (img.naturalWidth > 0 && img.naturalHeight > 0) return [img.naturalWidth, img.naturalHeight]
+      }
+      const id = this.ids.get(el)
+      const size = id ? this.records.get(id)?.size : undefined
+      if (size && size[0] > 0 && size[1] > 0) {
+        const docW = el.ownerDocument?.documentElement?.clientWidth || 0
+        const docH = el.ownerDocument?.documentElement?.clientHeight || 0
+        // Ignore a box stretched to 100% of the viewport (e.g. object-fit: contain video filling a portrait screen).
+        if (!(docW > 0 && docH > 0 && Math.abs(size[0] - docW) <= 4 && Math.abs(size[1] - docH) <= 4)) return size
+      }
+      return null
+    }
+    let bestVideoArea = 0, bestVideo: [number, number] | null = null as [number, number] | null
+    let bestOtherArea = 0, bestOther: [number, number] | null = null as [number, number] | null
+    const visit = (el: Element, depth = 0): void => {
+      if (depth > 32) return
+      const tag = el.localName
+      if (tag === 'video') {
+        const sz = mediaSize(el)
+        if (sz && sz[0] * sz[1] > bestVideoArea) { bestVideoArea = sz[0] * sz[1]; bestVideo = sz }
+      } else if (tag === 'canvas' || tag === 'img') {
+        const sz = mediaSize(el)
+        if (sz && sz[0] * sz[1] > bestOtherArea) { bestOtherArea = sz[0] * sz[1]; bestOther = sz }
+      }
+      if (el.shadowRoot) {
+        for (const child of Array.from(el.shadowRoot.children)) visit(child, depth + 1)
+      }
+      if (tag === 'iframe') {
+        try {
+          const childRoot = (el as HTMLIFrameElement).contentDocument?.documentElement
+          if (childRoot) visit(childRoot, depth + 1)
+        } catch { /* cross-origin frame */ }
+      }
+      for (const child of Array.from(el.children)) visit(child, depth + 1)
+    }
+    visit(root)
+    const chosen = bestVideo ?? bestOther
+    if (!chosen) return 'any'
+    const [w, h] = chosen
+    if (w > h * 1.05) return 'landscape'
+    if (h > w * 1.05) return 'portrait'
+    return 'any'
+  }
+  private syncFullscreenState(force = false): void {
+    if (!force && !this.fullscreenDirty) return
+    this.fullscreenDirty = false
+    const fs = this.findDeepestFullscreen(this.doc)
+    const next: Mirror2FullscreenState = fs
+      ? { active: true, orientation: this.detectFullscreenOrientation(fs) }
+      : { active: false, orientation: 'any' }
+    if (next.active === this.lastFullscreen.active && next.orientation === this.lastFullscreen.orientation) return
+    this.lastFullscreen = next
+    this.onFullscreen?.(next)
+  }
   private shadowScrollbarSheet(doc: Document | null | undefined): CSSStyleSheet | undefined {
     if (!doc) return undefined
     let sheet = this.shadowScrollbars.get(doc)
@@ -3890,6 +3993,7 @@ export class BrowserMirror2Renderer {
       mark('apply_resources')
       const states = this.states; this.states = []
       for (const element of states) this.uaState(element)
+      this.syncFullscreenState(packet.reset || states.length > 0 || this.fullscreenDirty)
       this.targets(packet.fragment ?? null)
       if (packet.reset) {
         this.scrollAnchoring(this.doc)
@@ -4161,7 +4265,10 @@ export class BrowserMirror2Renderer {
         if (op.name === 'href' && record.res !== undefined && element.localName === 'use') this.image(op.id, element, record.res) // its sprite file + the new fragment
         if (op.name === 'chariox-sizes' && element.localName === 'img') this.image(op.id, element, record.res ?? null)
         if (op.name === 'chariox-density' && record.res !== undefined && element.localName === 'img') this.image(op.id, element, record.res)
-        if (op.name === 'chariox-intrinsic' && record.res !== undefined && element.localName === 'img' && !this.resources.has(record.res)) this.image(op.id, element, record.res)
+        if (op.name === 'chariox-intrinsic') {
+          if (record.res !== undefined && element.localName === 'img' && !this.resources.has(record.res)) this.image(op.id, element, record.res)
+          if (this.lastFullscreen.active) this.fullscreenDirty = true
+        }
         if (op.name !== 'style' && record.kind === 'tile' && this.tileUrls.has(op.id)) this.paintTile(op.id, element as HTMLElement)
         break
       }
@@ -4317,6 +4424,10 @@ export class BrowserMirror2Renderer {
     owner.defaultView?.removeEventListener('blur', this.releasePointer)
     if(options?.preserveFrame) {this.navigation.preserve();return}
     this.doc = null
+    if (this.lastFullscreen.active) {
+      this.lastFullscreen = { active: false, orientation: 'any' }
+      this.onFullscreen?.(this.lastFullscreen)
+    }
     for (const url of [...this.resources.values(), ...this.sprites.values()]) if (url.startsWith('blob:')) URL.revokeObjectURL(url)
     for (const url of this.tileUrls.values()) if (url.startsWith('blob:')) URL.revokeObjectURL(url)
     this.tileTurns.clear(); this.tileUnder.clear()
@@ -4359,7 +4470,7 @@ function mirrorTransportAction(action:Mirror2Input):Mirror2Action|null {
   if (!('modifiers' in action)) return action
   return { kind: 'key', key: mirrorChordKey(action) }
 }
-type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'pressedAt' | 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'isTextEditable' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'onMaterialize' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'typeFor' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'takeTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
+type Renderer = Pick<BrowserMirror2Renderer, 'ready' | 'apply' | 'close' | 'frame'> & Partial<Pick<BrowserMirror2Renderer, 'pressedAt' | 'holdPendingTyping' | 'pin' | 'point' | 'resolve' | 'isTextEditable' | 'settleInput' | 'bindRegions' | 'painted' | 'acceptsInput' | 'onEmptyPaint' | 'onTiming' | 'knownSheets' | 'knownFonts' | 'setInteractive' | 'readyForHandover' | 'viewportFilled' | 'holdForHandover' | 'handover' | 'requireNativeFonts' | 'documentId' | 'onInputDropped' | 'sequence' | 'rootScrollIncluded' | 'onPositionDue' | 'onMaterialize' | 'pressesLink' | 'visitedLinks' | 'frameCursor' | 'typeAheadGate' | 'typeFor' | 'seenDocument' | 'shownDocument' | 'releaseTypeAhead' | 'takeTypeAhead' | 'showHistoryPreview' | 'cancelHistoryPreview' | 'onContextMenu' | 'onFullscreen' | 'fullscreenState' | 'pasteText' | 'deleteSelection' | 'selectAll'>>
 // A failure streak that outlives this with no packet is terminal (the runtime then
 // shows protected video and retries later); shorter streaks back off.
 const FAILING_MS = 15_000

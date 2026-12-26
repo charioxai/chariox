@@ -61,6 +61,17 @@ export const phoneBrowserStyles = `
 @media (max-width: 700px) {
   .terminal-os .workspace-browser { padding: 0 0 env(safe-area-inset-bottom, 0); box-sizing: border-box; }
   .terminal-os .shell:not([data-phone-prompt-folded="true"]) .workspace-browser { padding: 0 0 var(--phone-prompt-reserve, calc(var(--px) * 64)); }
+  /* Row 2424: when a mirrored page enters fullscreen on the phone, hide phone shell chrome so the film uses the entire glass. */
+  .terminal-os[data-phone-browser-fullscreen="true"] > .phone-status-bar { display: none; }
+  .terminal-os[data-phone-browser-fullscreen="true"] .shell > :is(.phone-bar-host, .phone-controls, .prompt-bar, .dock, .phone-connectivity-notice) { display: none; }
+  .terminal-os[data-phone-browser-fullscreen="true"] .shell .window-body { padding-top: 0; }
+  .terminal-os[data-phone-browser-fullscreen="true"] .shell .window-body::after { display: none; }
+  .terminal-os[data-phone-browser-fullscreen="true"] .shell .workspace-browser,
+  .terminal-os[data-phone-browser-fullscreen="true"] .shell:not([data-phone-prompt-folded="true"]) .workspace-browser { padding: 0; }
+  .terminal-os[data-phone-browser-fullscreen="true"] .phone-browser-inline-header { display: none; }
+  .terminal-os[data-phone-browser-fullscreen="true"] .kernel-browser-window[data-phone][data-inline-header="true"] { grid-template-rows: minmax(0, 1fr); }
+  .terminal-os[data-phone-browser-fullscreen="true"] .kernel-browser-page,
+  .terminal-os[data-phone-browser-fullscreen="true"] .kernel-browser-page-surface { background: #000; }
   .terminal-os .phone-controls[data-phone-browser-url="true"] > .phone-window-title { display: none; }
   /* The field that is written in lies over the whole row; nothing under it moves. */
   .terminal-os .phone-browser-url-edit {

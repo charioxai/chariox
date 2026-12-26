@@ -13,7 +13,7 @@ import { watchElement, type Watched } from "./watched.js"
 import { onPageScreenBlanked, pageScreenIsBlanked } from "../terminal-os/page-screen-blank.js"
 import { attachBrowserMirror2, type Mirror2Packet } from "../kernel/browser-mirror2.js"
 import { Mirror2Retention } from "../kernel/browser-mirror2-retention.js"
-import type { Mirror2Action, Mirror2ContextMenuRequest } from "../kernel/browser-mirror2-types.js"
+import type { Mirror2Action, Mirror2ContextMenuRequest, Mirror2FullscreenState } from "../kernel/browser-mirror2-types.js"
 import { browserWindowDisplayMinimumProtocol, type attachBrowserDisplay, type BrowserBinding } from "./display.js"
 import { supportsBrowserLiveResize, supportsBrowserMirror2 } from "./mirror-policy.js"
 import type { UserAppKernelClient } from "../user-app-views/contract.js"
@@ -166,6 +166,8 @@ export function startBrowserPage(options: {
   onVideoMoving?(moving: boolean): void
   /** Row 662: invoked when a mirrored page right-click was not consumed by the page itself. */
   onContextMenu?(request: Mirror2ContextMenuRequest): void
+  /** Row 2424: invoked when the mirrored page's active :fullscreen state or media orientation changes. */
+  onFullscreen?(state: Mirror2FullscreenState): void
   /** Protocol 1024: pre-attached Mirror2 subscription returned inline by a foreground `open` command. */
   initialMirrorSubscription?: Record<string, unknown>
   /** Row 668: false while the kernel browser display is restarting/recovering; viewers wait until true before re-subscribing. */
@@ -544,6 +546,7 @@ export function startBrowserPage(options: {
             flushDeferredHeld()
             stopBgProbe = () => {}
             mirror2 = own
+            if (own.renderer.fullscreenState) options.onFullscreen?.(own.renderer.fullscreenState)
             // A quiet page sends no further packet: what was held goes out now.
             epoch = epochOf(promotedPacket)
             stopMirror2 = () => settle("closed")
@@ -684,6 +687,8 @@ export function startBrowserPage(options: {
       attached.renderer.seenDocument=()=>seenDocument(attached.renderer)
       attached.renderer.typeAheadGate=()=>!!transition?.holdsClick||!!heldClicks?.pending
       attached.renderer.onContextMenu=request=>{if(active&&current)options.onContextMenu?.(request)}
+      attached.renderer.onFullscreen=state=>{if(active&&current&&!bgMode)options.onFullscreen?.(state)}
+      if(!bgMode&&attached.renderer.fullscreenState?.active)options.onFullscreen?.(attached.renderer.fullscreenState)
       if (!active) { await attached.close().catch(() => {}); return {failure:"closed",painted:false,completed:false} }
       if (!bgMode) {
         mirror2=attached
@@ -710,6 +715,7 @@ export function startBrowserPage(options: {
         transition=undefined
         await bounded(Promise.allSettled(closing),teardownMs)
       } else {
+        options.onFullscreen?.({ active: false, orientation: 'any' })
         restartMirror=undefined;promotePendingMirror=undefined;previewHistory=undefined;cancelHistory=undefined;previewHistoryEpoch=undefined;epoch=undefined
         // Stop local painting in order, then wait once for all remote releases. Serial
         // unsubscribe round trips would leave the last mirror frame frozen throughout.
