@@ -22,6 +22,41 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
   const visibility = clientStorageChoiceKey(`chariox.os.v1.phone-prompt.${principal}`, ["shown", "folded"])
   const [folded, setFolded] = useState(() => storage.read(visibility) === "folded")
 
+  // Track real DOM focus of the prompt field via native focusin/focusout so modal dialogs or overlays
+  // restoring focus during React's commit phase (when synthetic events are disabled) never desync
+  // data-phone-typing or keyboard inset from document.activeElement and PhoneKeyboardHost.
+  useLayoutEffect(() => {
+    const element = bar.current
+    const doc = element?.ownerDocument
+    if (!phone || !element || !doc) return
+    const isPromptInput = (node: EventTarget | null): node is Element =>
+      Boolean(
+        node &&
+        typeof (node as Element).matches === "function" &&
+        element.contains(node as Node) &&
+        (node as Element).matches("[data-prompt-input]"),
+      )
+    const sync = () => {
+      const next = isPromptInput(doc.activeElement)
+      setFocused(prev => (prev === next ? prev : next))
+    }
+    const onFocusIn = (event: FocusEvent) => {
+      if (isPromptInput(event.target)) setFocused(prev => (prev ? prev : true))
+    }
+    const onFocusOut = (event: FocusEvent) => {
+      if (isPromptInput(event.target) && !isPromptInput(event.relatedTarget)) {
+        setFocused(prev => (prev ? false : prev))
+      }
+    }
+    sync()
+    element.addEventListener("focusin", onFocusIn)
+    element.addEventListener("focusout", onFocusOut)
+    return () => {
+      element.removeEventListener("focusin", onFocusIn)
+      element.removeEventListener("focusout", onFocusOut)
+    }
+  }, [phone])
+
   useLayoutEffect(() => {
     const shell = bar.current?.closest<HTMLElement>(".shell")
     if (!phone || !folded || !shell) return
@@ -131,7 +166,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     }
   }, [phone, focused])
 
-  return { bar, active: phone, focused, typing: phone && focused && keyboardOpen, setFocused, folded,
+  return { bar, active: phone, focused, typing: phone && focused && keyboardOpen, folded,
     fold(value: boolean) {
       setFolded(value)
       const saved = storage.write(visibility, value ? "folded" : "shown")
