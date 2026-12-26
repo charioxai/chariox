@@ -351,14 +351,17 @@ check_rpath_and_needed() {
   local soname=$1
   shift
   local file="$output/lib/$soname"
-  readelf -d "$file" | grep -q 'Library rpath: \[\$ORIGIN\]' \
+  # Capture readelf output once so grep -q cannot close a pipe early and trigger SIGPIPE under pipefail.
+  local dynamic
+  dynamic=$(readelf -d "$file")
+  grep -q 'Library rpath: \[\$ORIGIN\]' <<< "$dynamic" \
     || { echo "build-ffmpeg: $soname missing DT_RPATH=\$ORIGIN" >&2; exit 1; }
-  if readelf -d "$file" | grep -q '(RUNPATH)'; then
+  if grep -q '(RUNPATH)' <<< "$dynamic"; then
     echo "build-ffmpeg: $soname must not carry DT_RUNPATH" >&2
     exit 1
   fi
   local actual
-  actual=$(readelf -d "$file" | awk -F'[][]' '/\(NEEDED\)/{print $2}' | sort)
+  actual=$(awk -F'[][]' '/\(NEEDED\)/{print $2}' <<< "$dynamic" | sort)
   local allowed_list=""
   for allowed in "$@"; do
     allowed_list+="${allowed}"$'\n'
@@ -366,7 +369,7 @@ check_rpath_and_needed() {
   local dep
   while IFS= read -r dep; do
     [[ -n "$dep" ]] || continue
-    if ! printf '%s' "$allowed_list" | grep -Fxq "$dep"; then
+    if ! grep -Fxq "$dep" <<< "$allowed_list"; then
       echo "build-ffmpeg: unexpected DT_NEEDED '$dep' on $soname (actual: $actual)" >&2
       exit 1
     fi
