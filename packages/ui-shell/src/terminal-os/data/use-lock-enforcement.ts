@@ -84,6 +84,24 @@ export function useEnforcedScreenBlanked(outline: readonly OutlineKernel[]): boo
 }
 
 /**
+ * Row 2544: brief kernel-owned press-to-talk refusal (e.g. "Talk is already open.", "Finish the call to talk.")
+ * shown on the open screen or over an active call until the kernel clears `talk`.
+ */
+export function useEnforcedDeviceTalkNotice(outline: readonly OutlineKernel[]): string | null {
+  const holders = useHolders(deviceLockResource)
+  return useMemo(() => {
+    for (const kernel of outline) {
+      const lock = holders.find(entry => entry.kernel === kernel.id)?.data
+      const answer = lock?.enforced_for_client && lock.talk?.state === "failed"
+        ? lock.talk.answer?.trim()
+        : undefined
+      if (answer) return answer
+    }
+    return null
+  }, [outline, holders])
+}
+
+/**
  * Engages the kernel-owned device lock (row 1156) when either:
  * 1. The hardware Power key reaches the shell (`KeyboardEvent.key === "Power"`), or
  * 2. The user is idle on this device screen for `auto_lock_secs` (with or without a PIN configured). A kiosk phone's

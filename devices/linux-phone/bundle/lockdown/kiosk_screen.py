@@ -813,12 +813,22 @@ class ScreenController:
             if (
                 first_ended_at is not None
                 and 0.0 <= (at - first_ended_at) <= TALK_SECOND_PRESS_SECS
-                and self._may_talk()
             ):
                 self._power_down_at = None
                 self._power_down_screen_off = None
-                self._start_talk(now)
-                return "talk"
+                if self._may_talk():
+                    self._start_talk(now)
+                    return "talk"
+                # Row 2544: during a call, still deliver the double-press signal so the kernel
+                # shows "Finish the call to talk." without entering talking state or recording.
+                self._cancel_unlocked_blank_timer()
+                if not self.locked:
+                    self._lock_pending = False
+                    self._locked_at = None
+                self._talk(True)
+                if self.screen_off:
+                    self._wake(now, absorb_touch=True)
+                return "talk_in_call"
             self._power_down_at = at
             self._power_down_screen_off = self.screen_off
             return None
@@ -847,10 +857,10 @@ class ScreenController:
             self._blanked_by_lock_at = None
             if self.screen_off:
                 return "blank"
-            if not self.locked and self._may_talk():
-                # Row 2429: on an unlocked phone, hold blanking for the double-press window so a
-                # second press talks without locking or flashing black; a single press still locks
-                # and blanks at the latest TALK_SECOND_PRESS_SECS (0.35 s) after release.
+            if not self.locked and not self.ringing_in:
+                # Row 2429 / 2544: on an unlocked phone, hold blanking for the double-press window so a
+                # second press talks (or shows the in-call notice) without locking or flashing black;
+                # a single press still locks and blanks at the latest TALK_SECOND_PRESS_SECS (0.35 s) after release.
                 self._unlocked_blank_deadline = at + TALK_SECOND_PRESS_SECS
                 delay = TALK_SECOND_PRESS_SECS - max(0.0, now - at)
                 self._schedule_unlocked_blank(max(0.001, delay))
@@ -879,7 +889,7 @@ class ScreenController:
         if now + 1e-6 < self._unlocked_blank_deadline:
             return None
         self._unlocked_blank_deadline = None
-        if self.locked or self.screen_off or self.talking or not self._may_talk():
+        if self.locked or self.screen_off or self.talking or self.ringing_in:
             return None
         if self.pin_configured:
             self._lock_pending = True

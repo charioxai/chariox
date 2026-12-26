@@ -477,16 +477,24 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(len(talks), 2)
 
     def test_a_double_press_never_listens_during_a_call(self):
-        for ringing in (True, False):
-            with self.subTest(ringing=ringing):
-                ctrl, _events, _scheduled, _releases, talks = self._talking_controller(True)
+        for locked, ringing in ((True, True), (True, False), (False, False)):
+            with self.subTest(locked=locked, ringing=ringing):
+                ctrl, events, _scheduled, _releases, talks = self._talking_controller(locked)
                 if ringing:
                     ctrl.on_call_ringing(True, 9.0)
                 else:
                     ctrl.on_page_shows((False, True), 9.0)
-                self.assertEqual(self._press_twice(ctrl, 10.0), ("blank", None))
-                self.assertEqual(ctrl.on_power_key(0, 10.35), "wake")
-                self.assertEqual(talks, [])
+                # Row 2544: a double press during a call still delivers the press signal so the
+                # kernel shows "Finish the call to talk.", keeps/wakes the screen so the notice is
+                # visible, and never enters talking/listening state.
+                first = "pending_blank" if (not locked and not ringing) else "blank"
+                self.assertEqual(self._press_twice(ctrl, 10.0), (first, "talk_in_call"))
+                self.assertIsNone(ctrl.on_power_key(0, 10.35))
+                self.assertFalse(ctrl.talking)
+                self.assertFalse(ctrl.screen_off)
+                self.assertEqual(len(talks), 1)
+                if not locked and not ringing:
+                    self.assertEqual(events, [], "unlocked in-call double press shows notice without flashing black")
 
     def test_listening_ends_with_a_press_a_call_an_unlock_and_a_dark_screen(self):
         def listening():

@@ -52,7 +52,7 @@ export const CallScreen = memo(function CallScreen(props: ComponentProps<"dialog
 
 // A popover above a modal is still inert unless it belongs to that modal.
 // Move the portal host, not the React subtree, to keep unsent guidance and controls intact.
-function useTopLayerPopover(
+export function useTopLayerPopover(
   home: RefObject<HTMLDivElement | null>,
   panelRef: RefObject<HTMLDivElement | null>,
   host: HTMLDivElement,

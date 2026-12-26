@@ -99,6 +99,9 @@ test("only a phone that records says Listening, and each failure says what to do
     assert.ok(said.length > 0 && !said.includes("Listening"), `${state}: ${said}`)
     assert.ok(!phone.doc.title.includes(glassMarks.listens), state)
   }
+  await phone.hears("failed", "", undefined, "Talk is already open.")
+  assert.equal(phone.text("[data-lock-talk-answer]"), "Talk is already open.")
+  assert.equal(phone.doc.querySelector("[data-device-talk-notice]"), null, "lock screen shows the notice inline without duplicating the floating pill")
 })
 
 test("the level sign follows the voice and rests in silence", async t => {
@@ -342,4 +345,14 @@ test("row 2429: unlocked phone keeps focused agent over an open App, stays unloc
   await emitLock({ ...lock, talk: { state: "listening", agent: "Sol", words: "", levels: [35, 60, 45] } })
   assert.equal(shell.doc.querySelector("[data-device-lock-screen]"), null, "phone stays unlocked")
   assert.equal(shell.doc.querySelector("[data-unlocked-talk]"), null, "no floating unlocked talk card")
+  assert.equal(shell.doc.querySelector("[data-device-talk-notice]"), null, "listening does not show a refusal notice")
+
+  // Row 2544: failed talk notices ("Talk is already open.", "Finish the call to talk.") show on the open screen
+  // and clear automatically when the kernel clears lock.talk.
+  for (const notice of ["Talk is already open.", "Finish the call to talk."]) {
+    await emitLock({ ...lock, talk: { state: "failed", words: "", answer: notice } })
+    assert.equal(shell.doc.querySelector("[data-device-talk-notice]")?.textContent, notice)
+    await emitLock({ ...lock, talk: undefined })
+    assert.equal(shell.doc.querySelector("[data-device-talk-notice]"), null)
+  }
 })
