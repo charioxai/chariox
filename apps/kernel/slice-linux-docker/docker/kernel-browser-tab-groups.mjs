@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import {NativeTabState,nativeWindowChangedBinding,nativeBoundsPayload} from "./kernel-browser-native-tab-state.mjs";
 // MP-08/MP-11 (Miguel 2026-10-14 19:54Z): a built-in component extension of the
 // kernel's own Chromium groups each agent's Tabs in the native tab strip under the
@@ -224,6 +226,11 @@ globalThis.charioxTabs = {
     }
     return { codec: "opus", sample_rate_hz: 48000, channels: 2, frame_duration_us: 20000 };
   },
+  async setAudioSpeaker(target, speaker) {
+    if (!audioCaptures.has(target)) return false;
+    try { audioPort?.postMessage({ op: "speaker", target, speaker: speaker !== false }); } catch {}
+    return true;
+  },
   async stopAudioCapture(target) {
     audioCaptures.delete(target);
     try { audioPort?.postMessage({ op: "stop", target }); } catch {}
@@ -391,16 +398,22 @@ function frameHasSignal(audioData) {
 }
 
 function stopTarget(target) {
-  const cleanup = active.get(target);
-  if (!cleanup) return;
+  const entry = active.get(target);
+  if (!entry) return;
   active.delete(target);
-  cleanup();
+  entry.stop();
 }
 
 port.onMessage.addListener(async msg => {
   if (!msg || typeof msg !== "object") return;
   if (msg.op === "stop") {
     stopTarget(msg.target);
+    return;
+  }
+  if (msg.op === "speaker") {
+    if (typeof msg.target === "string") {
+      active.get(msg.target)?.setSpeaker?.(msg.speaker !== false);
+    }
     return;
   }
   if (msg.op !== "start" || typeof msg.target !== "string" || typeof msg.streamId !== "string") return;
@@ -414,23 +427,44 @@ port.onMessage.addListener(async msg => {
   let reader = null;
   let localPlaybackCtx = null;
   let localPlaybackSource = null;
+  let desiredSpeaker = msg.speaker !== false;
   let stopped = false;
+  const closeLocalPlayback = () => {
+    try { localPlaybackSource?.disconnect?.(); } catch {}
+    try { localPlaybackCtx?.close?.()?.catch?.(() => {}); } catch {}
+    localPlaybackSource = null;
+    localPlaybackCtx = null;
+  };
+  const applyLocalPlayback = enabled => {
+    desiredSpeaker = enabled !== false;
+    if (stopped || !stream) return;
+    if (!desiredSpeaker) {
+      closeLocalPlayback();
+      return;
+    }
+    if (localPlaybackCtx || typeof AudioContext === "undefined") return;
+    try {
+      localPlaybackCtx = new AudioContext();
+      localPlaybackSource = localPlaybackCtx.createMediaStreamSource(stream);
+      localPlaybackSource.connect(localPlaybackCtx.destination);
+      localPlaybackCtx.resume?.()?.catch?.(() => {});
+    } catch {
+      closeLocalPlayback();
+    }
+  };
   const finish = (notifyReason) => {
     if (stopped) return;
     stopped = true;
     active.delete(target);
     try { reader?.cancel?.()?.catch?.(() => {}); } catch {}
     try { if (encoder && encoder.state !== "closed") encoder.close(); } catch {}
-    try { localPlaybackSource?.disconnect?.(); } catch {}
-    try { localPlaybackCtx?.close?.()?.catch?.(() => {}); } catch {}
-    localPlaybackSource = null;
-    localPlaybackCtx = null;
+    closeLocalPlayback();
     try { stream?.getTracks?.().forEach(track => track.stop()); } catch {}
     if (notifyReason) {
       try { port.postMessage({ op: "ended", target, reason: notifyReason }); } catch {}
     }
   };
-  active.set(target, () => finish(null));
+  active.set(target, { stop: () => finish(null), setSpeaker: applyLocalPlayback });
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       audio: { mandatory: { chromeMediaSource: "tab", chromeMediaSourceId: msg.streamId } },
@@ -513,21 +547,9 @@ port.onMessage.addListener(async msg => {
       return true;
     };
     // tabCapture mutes the tab's default host output; route it back to AudioContext.destination
-    // so same-computer viewers keep hearing local_audio during simultaneous remote capture. Row 1764: an App's
-    // sound that a screen elsewhere hears stays off this machine's speaker.
-    if (msg.speaker !== false && typeof AudioContext !== "undefined") {
-      try {
-        localPlaybackCtx = new AudioContext();
-        localPlaybackSource = localPlaybackCtx.createMediaStreamSource(stream);
-        localPlaybackSource.connect(localPlaybackCtx.destination);
-        localPlaybackCtx.resume?.()?.catch?.(() => {});
-      } catch {
-        try { localPlaybackSource?.disconnect?.(); } catch {}
-        try { localPlaybackCtx?.close?.()?.catch?.(() => {}); } catch {}
-        localPlaybackSource = null;
-        localPlaybackCtx = null;
-      }
-    }
+    // only while a same-computer viewer watches this tab (Row 2272). Row 1764: an App's sound
+    // that a screen elsewhere hears stays off this machine's speaker.
+    applyLocalPlayback(desiredSpeaker);
     reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
     let silentCount = TRAILING_SILENT_FRAMES;
     while (!stopped) {
@@ -699,6 +721,7 @@ export class ChromeTabGroups {
   mutedTargets(){return this.evaluate("charioxTabs.mutedTargets()");}
   audibleTargets(){return this.evaluate("charioxTabs.audibleTargets()");}
   startAudioCapture(target,speaker=true){return this.evaluate(`charioxTabs.startAudioCapture(${JSON.stringify(target)},${speaker!==false})`);}
+  setAudioSpeaker(target,speaker){return this.evaluate(`charioxTabs.setAudioSpeaker(${JSON.stringify(target)},${speaker!==false})`);}
   stopAudioCapture(target){return this.evaluate(`charioxTabs.stopAudioCapture(${JSON.stringify(target)})`);}
   stopAllAudioCaptures(){return this.evaluate("charioxTabs.stopAllAudioCaptures()");}
   keepalive(target){this.keepaliveTarget=target;return this.evaluate(`charioxTabs.keepalive(${JSON.stringify(target)})`);}

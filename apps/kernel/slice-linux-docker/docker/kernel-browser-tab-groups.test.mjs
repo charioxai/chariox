@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-11: the kernel's tab-groups component extension.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -756,6 +758,35 @@ test('Row 1764 a sound that a screen elsewhere hears stays off the speaker of th
   assert.equal(h.audioContexts.length, 0);
   await h.dispatch({ op: 'stop', target: 'keep' });
   await run;
+});
+
+test('Row 2272 offscreen capture toggles host speaker playback live without interrupting remote Opus frames', async () => {
+  const audible = { planes: [new Float32Array([0.2, -0.2]), new Float32Array([0.2, -0.2])] };
+  const h = await runOffscreenCaptureHarness({ audioFrames: [audible] });
+  const run = h.dispatch({ op: 'start', target: 'tab-live', streamId: 'stream-1', sampleRate: 48_000, channels: 2, bitrate: 64_000, speaker: false });
+  await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(h.posted.filter(m => m.op === 'frame').length, 1);
+  assert.equal(h.audioContexts.length, 0, 'remote-only capture must stay silent on host speakers');
+
+  // Local viewer joins: speaker=true connects host AudioContext without restarting capture.
+  await h.dispatch({ op: 'speaker', target: 'tab-live', speaker: true });
+  assert.equal(h.audioContexts.length, 1);
+  assert.deepEqual(h.audioContexts[0].sources[0].connectedTo, [h.audioContexts[0].destination]);
+  assert.equal(h.audioContexts[0].closed, 0);
+
+  // Redundant speaker=true does not create a second AudioContext.
+  await h.dispatch({ op: 'speaker', target: 'tab-live', speaker: true });
+  assert.equal(h.audioContexts.length, 1);
+
+  // Local viewer leaves: speaker=false disconnects and closes host AudioContext while track stays alive.
+  await h.dispatch({ op: 'speaker', target: 'tab-live', speaker: false });
+  assert.equal(h.audioContexts[0].sources[0].disconnected, 1);
+  assert.equal(h.audioContexts[0].closed, 1);
+  assert.equal(h.getTrackStopped(), 0, 'silencing host speaker must not stop the captured tab track');
+
+  await h.dispatch({ op: 'stop', target: 'tab-live' });
+  await run;
+  assert.equal(h.getTrackStopped(), 1);
 });
 
 test('Row 1347 offscreen frameHasSignal checks all stereo channels (encodes right-channel-only audio and gates only all-channel silence)', async () => {
