@@ -10,8 +10,13 @@
   main > footer {
     grid-row: 5;
   }
-  #status {
+  #statusBar {
     grid-row: 4;
+    padding: 8px 16px;
+  }
+  main:has(#retry:not([hidden])) #statusBar {
+    grid-row: 2 / 5;
+    padding: 24px 16px;
   }
   nav button {
     min-width: 0;
