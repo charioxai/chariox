@@ -942,3 +942,31 @@ fn row2177_a_memory_eater_is_stopped_and_the_next_workflow_compiles() {
     .expect("the next workflow must compile at once");
     assert!(next.validation.ok);
 }
+
+#[test]
+fn row_2527_filter_round_trips_as_workflow_source() {
+    let Some(node) = find_node() else {
+        return;
+    };
+    let mut definition = minimal_definition();
+    let config = serde_json::json!({"when":{"data":{"priority":"high","__proto__":"keep"}}});
+    definition.workflow.gate = Some(
+        chariox_app_runtime::workflow_gate::when::definition(config.as_object().unwrap().clone())
+            .unwrap(),
+    );
+    let export = source_export::export_workflow_code_source_from_definition(
+        "toy",
+        &definition,
+        WorkflowCodeSourceExportFormat::Inline,
+    )
+    .unwrap();
+    assert!(export.source.contains("when"));
+    assert!(!export.source.contains("module_sha256"));
+    let compiled = compile_workflow_code_javascript(
+        node,
+        &export.source,
+        &WorkflowCodeLimitsConfig::default(),
+    )
+    .unwrap();
+    assert_eq!(compiled.definition.workflow.gate, definition.workflow.gate);
+}
