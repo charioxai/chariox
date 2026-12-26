@@ -115,6 +115,22 @@ const catalogLabels: Readonly<Record<(typeof roomCatalogViews)[number], ViewLabe
 }
 
 /** The views the kernel leaves to the Room's owner. */
+export function roomPhoneServiceLayout(shown: string, availability: {
+  readonly workbench: boolean
+  readonly terminal: boolean
+  readonly browser: boolean
+  readonly files: boolean
+}): "workbench" | "menu" | undefined {
+  if ((shown === "workflow" || shown === "workflows") && availability.workbench) return "workbench"
+  if (
+    (shown === "terminal" && availability.terminal)
+    || (shown === "browser" && availability.browser)
+    || (shown === "files" && availability.files)
+    || shown === "history"
+  ) return "menu"
+  return undefined
+}
+
 const isOwnerView = (view: (typeof roomCatalogViews)[number]): boolean => view === "browser" || view === "terminal" || view === "files" || view === "extensions"
 
 export type RoomViewActions = WorkflowActions & {
@@ -856,13 +872,12 @@ const ConnectedRoom = memo(function ConnectedRoom({ favorite, preparedWorkflows,
   const workflowRow = (
     <WorkflowNavRow listed={listedRoom ? listedRoom.workflows.length : null} create={() => { void createWorkflow() }} busy={creatingWorkflow} controller={workflows} single={tab.kind === "workflow"} active={shown === workflowView} visible={onScreen.has(workflowView)} select={() => views.select(workflowView)} />
   )
-  const phoneServiceLayout = (shown === "workflow" || shown === "workflows") && Boolean(workflows && Workbench)
-    ? "workbench"
-    : (shown === "terminal" && Boolean(terminalAllowed && roomBrowser))
-      || (shown === "browser" && Boolean(browserHost))
-      || (shown === "files" && Boolean(files && viewerOwnsRoom))
-      ? "menu"
-      : undefined
+  const phoneServiceLayout = roomPhoneServiceLayout(shown, {
+    workbench: Boolean(workflows && Workbench),
+    terminal: Boolean(terminalAllowed && roomBrowser),
+    browser: Boolean(browserHost),
+    files: Boolean(files && viewerOwnsRoom),
+  })
   return (
     <section ref={roomShell} className={`room-shell${panelCollapsed ? " inner-panel-collapsed" : ""}`} style={{ gridTemplateColumns: `${panelCollapsed ? "42px" : `min(${panelWidth}px, calc(100% - 120px))`} minmax(0, 1fr)`, "--inner-panel-width": `${panelWidth}px` } as CSSProperties} data-room-window={roomId} data-room-kernel-id={kernelId} data-room-phase={state.phase} data-phone-service-view={phoneServiceLayout ? "true" : undefined}>
       <div className="inner-panel-width-splitter" role="separator" tabIndex={0} aria-label="Resize Room panel width" aria-orientation="vertical" aria-valuemin={120} aria-valuenow={Math.round(panelWidth)} onPointerDown={event => { const startPointer = event.clientX, maximum = roomShell.current!.getBoundingClientRect().width - 180; resizePanel(event, moved => setPanelWidth(widthFromDrag({ startWidth: panelWidth, startPointer, currentPointer: moved.clientX, minimum: 120, maximum }))) }} onKeyDown={event => setPanelWidth(panelResizeKey(event, panelWidth, 120, Math.max(120, roomShell.current!.getBoundingClientRect().width - 180), 10))} />
