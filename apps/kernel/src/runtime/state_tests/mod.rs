@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 #[allow(unused_imports)]
 pub(crate) use self::app_state_ext::DaemonAppStateExt as _;
 #[allow(unused_imports)]
@@ -1200,6 +1202,9 @@ pub mod sudo {
     #[cfg(feature = "test-group-state")]
     #[cfg(test)]
     pub(crate) mod catalog_tests;
+    #[cfg(feature = "test-group-state")]
+    #[cfg(test)]
+    pub(crate) mod cloud_account_tests;
     #[cfg(feature = "test-group-state")]
     #[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
     pub(crate) mod connectivity_guard_tests;

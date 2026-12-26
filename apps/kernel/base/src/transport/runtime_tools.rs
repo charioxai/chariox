@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -6,6 +8,7 @@ mod agent_messaging_tools;
 mod agent_peek_tools;
 mod agent_run_tool;
 pub mod camera;
+pub mod cloud_account;
 mod credential_tools;
 mod extension_tools;
 mod jobs;
