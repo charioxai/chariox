@@ -18,14 +18,17 @@ const TELL_AGAIN: [Duration; 3] = [
     Duration::from_secs(60 * 60),
 ];
 
+type TriggerKey = (String, String);
+type TriggerLockMap = BTreeMap<TriggerKey, Arc<tokio::sync::Mutex<()>>>;
+
 /// Tracks per-trigger open/close generations and per-trigger Cloud serialization locks so that
 /// opening one address never blocks other Rooms or triggers, and closing shuts and persists
 /// immediately while invalidating any in-flight open.
 #[derive(Debug, Clone)]
 pub struct PublicAddressCoordinator {
-    generations: Arc<Mutex<BTreeMap<(String, String), u64>>>,
-    closed_in_cloud: Arc<Mutex<BTreeMap<(String, String), u64>>>,
-    locks: Arc<Mutex<BTreeMap<(String, String), Arc<tokio::sync::Mutex<()>>>>>,
+    generations: Arc<Mutex<BTreeMap<TriggerKey, u64>>>,
+    closed_in_cloud: Arc<Mutex<BTreeMap<TriggerKey, u64>>>,
+    locks: Arc<Mutex<TriggerLockMap>>,
     retry_delays: Arc<Mutex<[Duration; 3]>>,
 }
 

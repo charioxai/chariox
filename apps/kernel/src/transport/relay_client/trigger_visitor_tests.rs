@@ -474,52 +474,40 @@ async fn only_the_owner_or_their_agent_opens_an_address_while_room_collaborator_
     );
 
     // Owner at their own client may open and close.
-    assert_eq!(
-        ask(
-            KernelCommandSource::LocalIpc,
-            Some(KernelConnectionClass::Terminal),
-            None,
-            true,
-        )
-        .await
-        .unwrap(),
-        true
-    );
-    assert_eq!(
-        ask(
-            KernelCommandSource::LocalIpc,
-            Some(KernelConnectionClass::Terminal),
-            None,
-            false,
-        )
-        .await
-        .unwrap(),
-        false
-    );
+    assert!(ask(
+        KernelCommandSource::LocalIpc,
+        Some(KernelConnectionClass::Terminal),
+        None,
+        true,
+    )
+    .await
+    .unwrap());
+    assert!(!ask(
+        KernelCommandSource::LocalIpc,
+        Some(KernelConnectionClass::Terminal),
+        None,
+        false,
+    )
+    .await
+    .unwrap());
 
     // Rule 12: the owner's own agent may also open and close when the owner asks.
-    assert_eq!(
-        ask(
-            KernelCommandSource::LocalIpc,
-            Some(KernelConnectionClass::KernelAgent),
-            None,
-            true,
-        )
-        .await
-        .unwrap(),
-        true
-    );
-    assert_eq!(
-        ask(
-            KernelCommandSource::LocalIpc,
-            Some(KernelConnectionClass::KernelAgent),
-            None,
-            false,
-        )
-        .await
-        .unwrap(),
-        false
-    );
+    assert!(ask(
+        KernelCommandSource::LocalIpc,
+        Some(KernelConnectionClass::KernelAgent),
+        None,
+        true,
+    )
+    .await
+    .unwrap());
+    assert!(!ask(
+        KernelCommandSource::LocalIpc,
+        Some(KernelConnectionClass::KernelAgent),
+        None,
+        false,
+    )
+    .await
+    .unwrap());
 }
 
 /// Review #4674 P1: a public visitor's transcript (with or without a visitor token, and via resend)

@@ -100,7 +100,8 @@ fn a_ticket_that_says_more_than_one_address_and_one_key_is_no_ticket() {
     let identity = verify(ticket("kernel"), RelayAction::ClientConnect).unwrap();
     assert_eq!(identity.subject_kind, RelaySubjectKind::Visitor);
     assert!(identity.user_id.is_none());
-    let broken: [(&str, fn(&mut RelayTokenClaims)); 9] = [
+    type ClaimMutation = fn(&mut RelayTokenClaims);
+    let broken: [(&str, ClaimMutation); 9] = [
         ("a user", |c| c.user_id = Some("owner".into())),
         ("a paired client", |c| c.client_id = Some("terminal".into())),
         ("a device", |c| c.device_id = Some("phone".into())),
