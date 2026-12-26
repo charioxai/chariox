@@ -147,10 +147,23 @@ impl KernelRuntimeState {
         )
     }
 
+    fn is_assistant_agent_id(&self, agent_id: &str) -> bool {
+        self.owned
+            .agent_store
+            .get_agent(agent_id)
+            .is_ok_and(|agent| self.owned.is_assistant_agent(&agent))
+    }
+
     fn agent_app_binding_origin(&self) -> bool {
-        self.room_provider_origin.is_some()
-            || self.room_request_origin.is_some()
-            || self.external_command_authority.is_some()
+        self.external_command_authority.is_some()
+            || self
+                .room_provider_origin
+                .as_ref()
+                .is_some_and(|(actor_id, _)| !self.is_assistant_agent_id(actor_id))
+            || self
+                .room_request_origin
+                .as_ref()
+                .is_some_and(|(actor_id, _)| !self.is_assistant_agent_id(actor_id))
     }
 
     /// The App binding path: owner authority, the installation and publisher

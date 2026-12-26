@@ -1165,3 +1165,227 @@ fn assistant_is_still_refused_vault_unlock_and_reveal() {
         .join()
         .unwrap_or_else(|error| std::panic::resume_unwind(error));
 }
+
+#[test]
+fn assistant_grants_app_to_owner_agent_while_sitter_guest_and_external_stay_refused() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant_app_grant_parity");
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (_assistant, assistant_token, sitter_token) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    crate::durable_state::app_state::fixture_named_installation(
+                        &router.runtime_state().owned.durable_state_store,
+                        crate::session::DEFAULT_LOCAL_USER_ID,
+                        "installed",
+                    );
+
+                    let (room_id, sitter_id, target_b_id, guest_agent_token) = {
+                        let mut app = app.lock().await;
+                        let room_id = app
+                            .sessions()
+                            .list_sessions()
+                            .into_iter()
+                            .find(|session| session.assistant().is_none())
+                            .expect("sitter room")
+                            .id()
+                            .to_string();
+                        let sitter_id = app
+                            .agents()
+                            .get_session_agents(&room_id)
+                            .into_iter()
+                            .next()
+                            .expect("sitter agent")
+                            .id()
+                            .to_string();
+                        let target_b = spawn_test_agent(&mut app, &room_id, "second", "dev-stub");
+                        let target_b_id = target_b.id().to_string();
+                        let (_, invite) = app
+                            .sessions_mut()
+                            .create_session_invite(
+                                &room_id,
+                                "invite-guest-app".to_string(),
+                                crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+                                None,
+                                Some(1),
+                                crate::session::CollaborationLevel::Private,
+                            )
+                            .unwrap();
+                        app.sessions_mut()
+                            .join_session_invite(
+                                &room_id,
+                                invite.invite_id(),
+                                "guest-user".to_string(),
+                                1,
+                            )
+                            .unwrap();
+                        let mut guest_agent_req =
+                            crate::agent::CreateAgentRequest::new(room_id.clone(), "dev-stub");
+                        guest_agent_req.alias = Some("guest-agent".to_string());
+                        guest_agent_req.owner_user_id = "guest-user".to_string();
+                        guest_agent_req.works_for_a_guest = true;
+                        let guest_agent = app.spawn_agent(guest_agent_req).unwrap();
+                        let guest_agent_token = launch_test_provider(
+                            &mut app,
+                            &room_id,
+                            guest_agent.id(),
+                            "dev-stub",
+                            "dev-stub",
+                            "model",
+                        )
+                        .runtime_mcp_auth_token()
+                        .unwrap()
+                        .to_string();
+                        (room_id, sitter_id, target_b_id, guest_agent_token)
+                    };
+
+                    // 1. Assistant grants an installed App to the owner's agent in another Room.
+                    let granted = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "GrantAgentExtension": {
+                                "workspace_id": null,
+                                "agent_ref": sitter_id,
+                                "kind": "app",
+                                "name": "installed",
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant must be able to grant an installed App to the owner's agent");
+                    assert_eq!(granted["AgentExtensionGranted"]["agent"]["id"], sitter_id);
+                    assert!(
+                        router
+                            .runtime_state()
+                            .owned
+                            .agent_store
+                            .get_agent(&sitter_id)
+                            .unwrap()
+                            .has_extension_grant(crate::extension::ExtensionKind::App, "installed"),
+                        "owner's agent must now hold the App grant"
+                    );
+
+                    // 2. Ordinary Room agent stays refused for GrantAgentExtension(kind == App).
+                    let sitter_refused = kernel_request(
+                        &router,
+                        &sitter_token,
+                        serde_json::json!({
+                            "GrantAgentExtension": {
+                                "workspace_id": null,
+                                "agent_ref": target_b_id,
+                                "kind": "app",
+                                "name": "installed",
+                            }
+                        }),
+                    )
+                    .await
+                    .unwrap_err();
+                    assert!(
+                        sitter_refused.contains(
+                            "owner focus and App acquisition require a terminal decision"
+                        ),
+                        "ordinary Room agent must stay refused: {sitter_refused}"
+                    );
+
+                    // 3. Guest (invited guest terminal, uninvited guest terminal, and guest's
+                    //    Room agent) stays refused from granting an App to the owner's agent.
+                    for user in ["guest-user", "stranger-user"] {
+                        let req = LocalDaemonRequest::GrantAgentExtension(
+                            crate::local::GrantAgentExtensionRequest {
+                                workspace_id: None,
+                                agent_ref: target_b_id.clone(),
+                                kind: crate::local::ExtensionKind::App,
+                                name: "installed".to_string(),
+                                environment: None,
+                                credential: None,
+                                max_safety: None,
+                            },
+                        );
+                        let mut cmd = remote_command_for_request(&req, Some(user));
+                        cmd.caller.connection_class =
+                            Some(crate::local::KernelConnectionClass::Terminal);
+                        assert!(
+                            router.dispatch(cmd, req).await.is_err(),
+                            "{user} terminal must stay refused from granting an App to owner's agent"
+                        );
+                    }
+                    assert!(
+                        kernel_request(
+                            &router,
+                            &guest_agent_token,
+                            serde_json::json!({
+                                "GrantAgentExtension": {
+                                    "workspace_id": null,
+                                    "agent_ref": target_b_id,
+                                    "kind": "app",
+                                    "name": "installed",
+                                }
+                            }),
+                        )
+                        .await
+                        .is_err(),
+                        "guest Room agent must stay refused from granting an App"
+                    );
+
+                    // 4. Outside / external agent (even with an approved access grant) stays refused.
+                    let external_grant = router
+                        .runtime_state()
+                        .insert_access_grant_for_test(&room_id);
+                    let ext_req = LocalDaemonRequest::GrantAgentExtension(
+                        crate::local::GrantAgentExtensionRequest {
+                            workspace_id: None,
+                            agent_ref: target_b_id.clone(),
+                            kind: crate::local::ExtensionKind::App,
+                            name: "installed".to_string(),
+                            environment: None,
+                            credential: None,
+                            max_safety: None,
+                        },
+                    );
+                    let mut ext_cmd =
+                        KernelCommand::from_local_request("ext-app-grant", None, None, &ext_req);
+                    ext_cmd.caller.caller_id = external_grant;
+                    ext_cmd.caller.connection_class =
+                        Some(crate::local::KernelConnectionClass::ExternalAgent);
+                    ext_cmd.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+                    let ext_err = router
+                        .dispatch(ext_cmd, ext_req)
+                        .await
+                        .expect_err("external agent must stay refused from granting an App");
+                    assert!(
+                        ext_err.to_string().contains(
+                            "owner focus and App acquisition require a terminal decision"
+                        ),
+                        "unexpected external-agent refusal: {ext_err}"
+                    );
+                    assert!(
+                        !router
+                            .runtime_state()
+                            .owned
+                            .agent_store
+                            .get_agent(&target_b_id)
+                            .unwrap()
+                            .has_extension_grant(crate::extension::ExtensionKind::App, "installed"),
+                        "refused callers must not have granted the App to target_b"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
