@@ -146,13 +146,11 @@ fn call_agent_folder_failure_explains_the_problem_without_blame_on_the_model() {
 fn changing_call_agent_to_account_offering_no_models_explains_real_reason() {
     crate::test_support::isolated_env_test!();
     let empty_bin = crate::test_support::TestTempDir::new("row1909-no-claude");
-    let _env = crate::test_support::ScopedEnvVars::set(&[
-        ("PATH", Some(empty_bin.path().as_os_str())),
-        (
-            "CHARIOX_CLAUDE_BIN",
-            Some(empty_bin.path().join("missing-claude").as_os_str()),
-        ),
-    ]);
+    std::env::set_var("PATH", empty_bin.path());
+    std::env::set_var(
+        "CHARIOX_CLAUDE_BIN",
+        empty_bin.path().join("missing-claude"),
+    );
     let harness = LocalRouterTestHarness::with_config(phone_config());
     harness
         .dispatch(LocalDaemonRequest::Call(CallRequest {
@@ -187,13 +185,11 @@ fn changing_call_agent_to_account_offering_no_models_explains_real_reason() {
 fn first_call_agent_setup_with_account_offering_no_models_explains_real_reason() {
     crate::test_support::isolated_env_test!();
     let empty_bin = crate::test_support::TestTempDir::new("row1909-first-no-claude");
-    let _env = crate::test_support::ScopedEnvVars::set(&[
-        ("PATH", Some(empty_bin.path().as_os_str())),
-        (
-            "CHARIOX_CLAUDE_BIN",
-            Some(empty_bin.path().join("missing-claude").as_os_str()),
-        ),
-    ]);
+    std::env::set_var("PATH", empty_bin.path());
+    std::env::set_var(
+        "CHARIOX_CLAUDE_BIN",
+        empty_bin.path().join("missing-claude"),
+    );
     let harness = LocalRouterTestHarness::with_config(phone_config());
     let claude_choice = crate::calls::CallAgentChoice {
         provider: "claude-p".into(),
