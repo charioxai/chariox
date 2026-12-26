@@ -44,3 +44,42 @@ test("the page and a window beside the prompt keep its height also when only its
   told.forEach(tell => tell(true, 52)); await settled()
   assert.deepEqual([kept(".desktop"), kept(".panel")], ["52px", "52px"])
 })
+
+test("row 2535: folding the phone prompt ends typing state so ResizeObserver measures the folded Show prompt pill height without mutating .shell", async t => {
+  const previous = { observer: window.ResizeObserver, media: window.matchMedia, frame: window.requestAnimationFrame, cancel: window.cancelAnimationFrame }
+  let report: (height: number) => void = () => {}
+  window.ResizeObserver = class {
+    constructor(private readonly tell: (entries: unknown[]) => void) {}
+    observe() { report = height => this.tell([{ borderBoxSize: [{ blockSize: height, inlineSize: 120 }] }]) }
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver
+  window.matchMedia = ((media: string) => ({ matches: media.includes("max-width"), media, addEventListener() {}, removeEventListener() {} })) as unknown as typeof window.matchMedia
+  window.requestAnimationFrame = (run: FrameRequestCallback) => setTimeout(() => run(performance.now()), 0) as unknown as number
+  window.cancelAnimationFrame = id => clearTimeout(id)
+  const host = document.body.appendChild(document.createElement("div"))
+  host.className = "shell"
+  const root = createRoot(host)
+  const storage = { read: () => undefined, write: () => ({ saved: true }) } as unknown as ClientStorage
+  let controls: ReturnType<typeof usePhonePrompt> | undefined
+  const Shell = () => {
+    const phone = usePhonePrompt(storage, "person-1")
+    controls = phone
+    usePhonePromptHeight(phone.bar)
+    return <><div className="desktop" /><div className="prompt-bar" ref={phone.bar} data-phone-folded={phone.active && phone.folded} data-phone-typing={phone.typing} /></>
+  }
+  const settled = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  t.after(async () => { await act(async () => root.unmount()); host.remove(); window.ResizeObserver = previous.observer; window.matchMedia = previous.media; window.requestAnimationFrame = previous.frame; window.cancelAnimationFrame = previous.cancel })
+  await act(async () => { root.render(<Shell />) })
+  report(104); await settled()
+  assert.equal(host.querySelector<HTMLElement>(".desktop")!.style.getPropertyValue("--phone-prompt-height"), "104px")
+
+  // Focus prompt (typing=true), then fold directly: typing must clear immediately so the 44px folded pill height is measured.
+  await act(async () => { controls!.setFocused(true) })
+  assert.equal(controls!.typing, true)
+  await act(async () => { controls!.fold(true) })
+  assert.equal(controls!.typing, false, "folded prompt must not stay in typing state")
+  assert.equal(host.dataset.phonePromptFolded, undefined, "folding prompt must not mutate data-phone-prompt-folded on .shell")
+  report(44); await settled()
+  assert.equal(host.querySelector<HTMLElement>(".desktop")!.style.getPropertyValue("--phone-prompt-height"), "44px", "Desk reserves the folded Show prompt pill height")
+})
