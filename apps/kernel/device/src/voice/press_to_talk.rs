@@ -343,10 +343,24 @@ pub async fn listen<S: AsyncRead + Unpin>(
     owner: Option<Arc<dyn CallerVoiceCheck>>,
     show: impl Fn(LockTalk),
 ) -> LockTalk {
+    listen_with_noise_floor(recorder, transcriber, owner, None, show).await
+}
+
+/// Like [`listen`], optionally seeding the detector with a room noise floor measured before wake.
+pub async fn listen_with_noise_floor<S: AsyncRead + Unpin>(
+    recorder: S,
+    transcriber: Arc<dyn CallTranscriber>,
+    owner: Option<Arc<dyn CallerVoiceCheck>>,
+    initial_noise_floor_dbfs: Option<f32>,
+    show: impl Fn(LockTalk),
+) -> LockTalk {
     use LockTalkState::*;
     let started = Instant::now();
     let mut recorder = Some(recorder);
     let mut detector = BargeInDetector::for_phone_call().ending_after(PAUSE);
+    if let Some(floor) = initial_noise_floor_dbfs {
+        detector = detector.with_initial_noise_floor(floor);
+    }
     let mut heard: Vec<u8> = Vec::new();
     let mut chunk = [0u8; VAD_FRAME_BYTES];
     let (mut voiced_until, mut decoded, mut microphone_works) = (0, 0, false);

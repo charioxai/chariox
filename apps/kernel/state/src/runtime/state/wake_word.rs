@@ -305,6 +305,7 @@ impl KernelRuntimeState {
                 recorder,
                 trigger_pcm,
                 pre_roll,
+                room_noise_floor_dbfs,
                 wake_to_verified_ms,
                 used_follow_up,
             } = outcome
@@ -338,7 +339,12 @@ impl KernelRuntimeState {
                 Some(Arc::new(PrefixedVoiceCheck::new(trigger_pcm, inner))
                     as Arc<dyn CallerVoiceCheck>);
             let talk_result = match run_post_wake(
-                self.listen_on_lock_screen_from(&agent.name, stream, sentence_voice),
+                self.listen_on_lock_screen_from(
+                    &agent.name,
+                    stream,
+                    sentence_voice,
+                    room_noise_floor_dbfs,
+                ),
                 self.call_opens(),
                 &mut presses,
                 &mut talk_stops,

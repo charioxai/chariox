@@ -422,7 +422,7 @@ impl KernelRuntimeState {
         else {
             return named(LockTalk::new(LockTalkState::NoMicrophone));
         };
-        self.listen_on_lock_screen_from(agent, recorder, voice)
+        self.listen_on_lock_screen_from(agent, recorder, voice, None)
             .await
     }
 
@@ -432,8 +432,9 @@ impl KernelRuntimeState {
         agent: &str,
         recorder: S,
         voice: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
+        initial_noise_floor_dbfs: Option<f32>,
     ) -> LockTalk {
-        use crate::voice::press_to_talk::listen;
+        use crate::voice::press_to_talk::listen_with_noise_floor;
         let device = self.device_services();
         let named = |talk| LockTalk {
             agent: agent.to_owned(),
@@ -452,7 +453,10 @@ impl KernelRuntimeState {
         let locked = self.device_services_arc();
         self.load_speech(voice.clone(), move || locked.is_locked());
         let show = |talk| device.show_talk(Some(named(talk)));
-        named(listen(recorder, transcriber, voice, show).await)
+        named(
+            listen_with_noise_floor(recorder, transcriber, voice, initial_noise_floor_dbfs, show)
+                .await,
+        )
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
