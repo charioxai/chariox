@@ -1358,11 +1358,11 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const renderAgentsPanel = useCallback((controls: AgentsPanelControls) => (
     shellPrincipal
       ? <AgentsPanelUsageBridge usageState={providerUsageState} place={controls} focusedAgent={focusedAgentKey} shows={showPanel} openArchive={onPanelOpenArchive} choice={panelChoice} choiceApplied={onPanelChoiceApplied} navigator={navigator} layout={layout} openRoom={openRoomByPerson} startButton={startButton} onUsageVisible={setPanelUsageOpen}
-        assistants={assistantRows} assistantMachines={assistantMachines} selectedAssistant={panelSelectedAssistant} onOpenAssistant={openAssistant} onCreateAssistant={createAssistant} onNewRoom={onPanelNewRoom}
+        assistants={assistantRows} assistantMachines={assistantMachines} selectedAssistant={panelSelectedAssistant} onOpenAssistant={openAssistant} onCreateAssistant={createAssistant} onSetDefaultAssistant={setDefaultAssistant} onRenameAssistant={renameAssistant} onDeleteAssistant={deleteAssistant} onNewRoom={onPanelNewRoom}
         favoriteRooms={roomFavorites} toggleFavorite={onPanelToggleFavorite} pinnedProjects={pinnedProjects}
         openProject={onPanelOpenProject} toggleProjectPin={onPanelToggleProjectPin} />
       : null
-  ), [shellPrincipal, providerUsageState, focusedAgentKey, showPanel, onPanelOpenArchive, panelChoice, onPanelChoiceApplied, navigator, layout, openRoomByPerson, startButton, setPanelUsageOpen, assistantRows, assistantMachines, panelSelectedAssistant, openAssistant, createAssistant, onPanelNewRoom, roomFavorites, onPanelToggleFavorite, pinnedProjects, onPanelOpenProject, onPanelToggleProjectPin])
+  ), [shellPrincipal, providerUsageState, focusedAgentKey, showPanel, onPanelOpenArchive, panelChoice, onPanelChoiceApplied, navigator, layout, openRoomByPerson, startButton, setPanelUsageOpen, assistantRows, assistantMachines, panelSelectedAssistant, openAssistant, createAssistant, setDefaultAssistant, renameAssistant, deleteAssistant, onPanelNewRoom, roomFavorites, onPanelToggleFavorite, pinnedProjects, onPanelOpenProject, onPanelToggleProjectPin])
   const turnOnBatterySaving = useTurnOnBatterySaving(navigator, announce)
   const bannerTargetsRef = useRef({ openMessages, openPhone, openAssistantForInbox, openAccounts, openSoftwareUpdate, openRoom, actions, inboxCardState, personNotices, turnOnBatterySaving })
   bannerTargetsRef.current = { openMessages, openPhone, openAssistantForInbox, openAccounts, openSoftwareUpdate, openRoom, actions, inboxCardState, personNotices, turnOnBatterySaving }

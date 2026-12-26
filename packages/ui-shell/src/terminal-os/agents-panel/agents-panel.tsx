@@ -15,7 +15,7 @@ import { Fragment, memo, startTransition, useEffect, useLayoutEffect, useMemo, u
 import { createPortal } from "react-dom"
 import { favoriteRoomKey } from "@chariox/terminal-os-model"
 import {
-  agentsPanelView, formatElapsed, narrowFilters, noAgentsPanelFilters, personAgentKey,
+  agentsPanelView, assistantKey, formatElapsed, narrowFilters, noAgentsPanelFilters, personAgentKey,
   type AccountUsageSummary, type AgentSearchHit, type AgentsPanelChoice, type AgentsPanelChoices, type AgentsPanelGroup, type AgentsPanelProjectRef, type AgentsPanelRoomRef, type AgentsPanelRow, type AgentsPanelSection, type KernelId, type Navigator, type PersonAgentRow, type PersonAgents, type PersonAgentStatus, type PersonAssistantRow, type RoomChange,
 } from "@chariox/terminal-domain"
 import { filterAssistants, offeredAssistantMachines } from "@chariox/terminal-domain/assistants/assistant-filters"
@@ -34,6 +34,7 @@ import { useChoiceMenu } from "../use-choice-menu.js"
 import { useHalfMinuteNow } from "../minute-tick.js"
 import { useStore } from "../use-store.js"
 import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, groupLabel, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle, type RowPlace } from "./agents-panel-parts.js"
+import { AssistantRowMenu } from "./assistant-row-menu.js"
 import type { RevealHit } from "../prepared-rooms.js"
 import { installAgentsPanelStyles } from "../shell-sheets.js"
 import { useScrollIndicator, useStatusRowFlip } from "./agents-panel-motion.js"
@@ -95,6 +96,9 @@ export interface AgentsPanelProps {
   readonly selectedAssistant?: string | null
   readonly onOpenAssistant?: (row: PersonAssistantRow) => void
   readonly onCreateAssistant?: (machineId: KernelId | null) => void
+  readonly onSetDefaultAssistant?: (key: string) => void
+  readonly onRenameAssistant?: (key: string, name: string) => void
+  readonly onDeleteAssistant?: (key: string) => void
   readonly onNewRoom?: () => void
   readonly place: AgentsPanelPlace
   readonly choices: AgentsPanelChoices
@@ -128,7 +132,7 @@ export interface AgentsPanelProps {
   readonly onBack?: () => void
 }
 
-export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assistants = noAssistants, assistantMachines = noMachines, selectedAssistant = null, onOpenAssistant, onCreateAssistant, onNewRoom, place, choices, change, collapsedStatuses = [], onToggleStatus, search, onSearch, hiddenOpen: controlledHidden, onToggleHidden, selected, takeFocus, startButton, onOpen, changeRoom, onSeeArchive, favoriteRooms, toggleFavorite, openRoom, openProject, pinnedProjects, toggleProjectPin, usageSummaries, onUsageVisible, onBack }: AgentsPanelProps) {
+export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assistants = noAssistants, assistantMachines = noMachines, selectedAssistant = null, onOpenAssistant, onCreateAssistant, onSetDefaultAssistant, onRenameAssistant, onDeleteAssistant, onNewRoom, place, choices, change, collapsedStatuses = [], onToggleStatus, search, onSearch, hiddenOpen: controlledHidden, onToggleHidden, selected, takeFocus, startButton, onOpen, changeRoom, onSeeArchive, favoriteRooms, toggleFavorite, openRoom, openProject, pinnedProjects, toggleProjectPin, usageSummaries, onUsageVisible, onBack }: AgentsPanelProps) {
   const panel = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const thumbRef = useRef<HTMLDivElement>(null)
@@ -323,6 +327,12 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
     if (above >= 0) firstRows = above + Math.max(PHONE_INITIAL_ROWS, Math.ceil(window.innerHeight / PHONE_ROW_MIN_PX))
   }
   const [assistantMachineId, setAssistantMachineId] = useState<string | null>(null)
+  const [assistantMenu, setAssistantMenu] = useState<{ readonly key: string; readonly anchor: HTMLElement } | null>(null)
+  const hasAssistantActions = Boolean(onSetDefaultAssistant || onRenameAssistant || onDeleteAssistant)
+  const activeAssistantMenuRow = assistantMenu ? assistants.find(row => assistantKey(row) === assistantMenu.key) ?? null : null
+  useEffect(() => {
+    if (assistantMenu && !activeAssistantMenuRow) setAssistantMenu(null)
+  }, [assistantMenu, activeAssistantMenuRow])
   const offeredAssistantMachineChoices = useMemo(
     () => offeredAssistantMachines(assistants, assistantMachines),
     [assistants, assistantMachines],
@@ -380,6 +390,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
         machineFiltered={effectiveAssistantMachineId !== null}
         machineMenuOpen={menu?.kind === "assistants-machine"}
         selectedKey={selectedAssistant}
+        menuKey={activeAssistantMenuRow ? assistantKey(activeAssistantMenuRow) : null}
         emptyText={assistantsEmptyText}
         onMachineMenu={anchorElement => {
           setPopover(null)
@@ -387,6 +398,11 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
         }}
         onCreate={() => onCreateAssistant?.((effectiveAssistantMachineId as KernelId | null) ?? null)}
         onOpen={row => onOpenAssistant?.(row)}
+        onMenu={hasAssistantActions ? (row, anchorElement) => {
+          ensureAgentsPanelMoreStyles()
+          const rowKey = assistantKey(row)
+          setAssistantMenu(current => current && current.key === rowKey ? null : { key: rowKey, anchor: anchorElement })
+        } : undefined}
       />
       <RoomsSectionHeader count={roomAgentCount} onNewRoom={onNewRoom} />
       {/* One row, two faces: the filter button in compact, the filter chips when expanded. Same height, so the list does not move. */}
@@ -483,6 +499,7 @@ export const AgentsPanel = memo(function AgentsPanel({ navigator, agents, assist
       {menu?.kind === "project" ? <MultiChooser anchor={menu.anchor} beside={inPopover && !place.phone} label="Projects" all={filters.projects.length === 0} choices={view.offered.projects} chosen={filters.projects} choose={choose("projects")} close={() => setMenu(null)} /> : null}
       {menu?.kind === "room" ? <MultiChooser anchor={menu.anchor} beside={inPopover && !place.phone} label="Rooms" all={filters.rooms.length === 0} choices={view.offered.rooms} chosen={filters.rooms} choose={choose("rooms")} close={() => setMenu(null)} /> : null}
       {menu?.kind === "group" ? <MultiChooser anchor={menu.anchor} beside={inPopover && !place.phone} label="Group by" single choices={(["status", "room", "project", "machine"] as const).map(value => ({ value, label: groupLabel[value] }))} chosen={[group]} choose={value => { if (value) change(current => ({ ...current, group: value as AgentsPanelGroup })); setMenu(null) }} close={() => setMenu(null)} /> : null}
+      {assistantMenu && activeAssistantMenuRow ? <AssistantRowMenu key={assistantMenu.key} row={activeAssistantMenuRow} anchor={assistantMenu.anchor} onSetDefault={onSetDefaultAssistant} onRename={onRenameAssistant} onDelete={onDeleteAssistant} onClose={() => setAssistantMenu(null)} /> : null}
       {rowMenu ? <RoomAgentMenu key={personAgentKey(rowMenu.row)} navigator={navigator} target={{ kernelId: rowMenu.row.kernel_id, sessionId: rowMenu.row.room_id, agentId: rowMenu.row.agent_id }}
         agent={{ name: rowMenu.row.name }} anchor={rowMenu.anchor} hide={rowMenu.row.hidden ? undefined : () => { void navigator.prompts.hideAgent({ kernelId: rowMenu.row.kernel_id, sessionId: rowMenu.row.room_id, agentId: rowMenu.row.agent_id }, true) }} onClose={() => setRowMenu(null)} /> : null}
       {roomMenu ? <RoomSettingsMenu key={`${roomMenu.room.kernel_id}/${roomMenu.room.room_id}`} title={roomMenu.room.name} trigger={roomMenu.anchor} {...roomMenu.action ? { initialAction: roomMenu.action } : {}}

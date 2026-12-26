@@ -127,17 +127,19 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
  * The menu's Assistants section (Row 1135): sits above Room agents and their filters.
  * Its only filter is a small machine chip on the section header, beside the "+" New assistant button.
  */
-export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows, totalCount, machineLabel, machineFiltered, machineMenuOpen, selectedKey, emptyText, onMachineMenu, onCreate, onOpen, now: nowProp }: {
+export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows, totalCount, machineLabel, machineFiltered, machineMenuOpen, selectedKey, menuKey = null, emptyText, onMachineMenu, onCreate, onOpen, onMenu, now: nowProp }: {
   readonly rows: readonly PersonAssistantRow[]
   readonly totalCount: number
   readonly machineLabel: string
   readonly machineFiltered: boolean
   readonly machineMenuOpen: boolean
   readonly selectedKey: string | null
+  readonly menuKey?: string | null
   readonly emptyText: string | null
   readonly onMachineMenu?: (anchor: HTMLElement) => void
   readonly onCreate?: () => void
   readonly onOpen?: (row: PersonAssistantRow) => void
+  readonly onMenu?: (row: PersonAssistantRow, anchor: HTMLElement) => void
   readonly now?: number
 }) {
   const minuteNow = useMinuteNow(nowProp === undefined && rows.length > 0)
@@ -176,8 +178,10 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
           {rows.map(row => {
             const key = assistantKey(row), dot = assistantStatusDot(row), settled = row.last_active_ms, active = key === selectedKey
             const elapsed = dot === "idle" && settled !== null && now - settled >= 60_000 ? formatElapsed(settled, now) : null
+            const hasMenu = onMenu !== undefined
+            const menuOpen = hasMenu && menuKey === key
             return (
-              <div key={key} className="room-agent-item">
+              <div key={key} className={`room-agent-item${hasMenu ? " has-agent-menu" : ""}${menuOpen ? " menu-open" : ""}`}>
                 <button type="button" className={`inner-list-row nav-row nav-row-compact room-agent-row assistant-menu-row${active ? " active" : ""}`} data-assistant={key} data-status={dot} aria-pressed={active} onClick={() => onOpen?.(row)}>
                   <span className="room-agent-content">
                     <span className="room-agent-primary" data-idle-dot={dot === "idle" ? "true" : undefined} data-active-dot={dot !== "idle" ? "true" : undefined}>
@@ -199,6 +203,21 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
                     </span>
                   </span>
                 </button>
+                {hasMenu ? (
+                  <button
+                    type="button"
+                    className="room-agent-menu-trigger"
+                    data-action="assistant-row-menu"
+                    data-assistant-menu-for={key}
+                    aria-label={`Options for ${row.name}`}
+                    aria-haspopup="menu"
+                    aria-expanded={menuOpen}
+                    onPointerDown={event => event.stopPropagation()}
+                    onClick={event => { event.stopPropagation(); onMenu(row, event.currentTarget) }}
+                  >
+                    <Icon name="more-vertical" />
+                  </button>
+                ) : null}
               </div>
             )
           })}
