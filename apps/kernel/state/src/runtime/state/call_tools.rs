@@ -190,6 +190,29 @@ fn args<T: serde::de::DeserializeOwned>(arguments: serde_json::Value) -> Result<
 const NOT_SAID: &str = "Your words were not said: the caller's newer words came first, a reply of yours is \
      still playing or open, or the call ended. Answer the caller's newest words, or listen with empty text.";
 
+fn enrich_ended_payload(
+    payload: &mut serde_json::Value,
+    cause: &crate::calls::agent_call::CallEndCause,
+) {
+    if let Ok(end_reason) = serde_json::to_value(cause.reason) {
+        payload["end_reason"] = end_reason;
+    }
+    payload["answered"] = serde_json::json!(cause.answered);
+    payload["cause"] = serde_json::json!(cause.cause_code());
+    if let Some(detail) = cause.detail() {
+        payload["detail"] = serde_json::json!(detail);
+    }
+    if let Some(state_reason) = cause.modem_state_reason {
+        payload["modem_state_reason"] = serde_json::json!(state_reason.as_mmcli_str());
+    }
+    if let Some(qmi) = cause.qmi_end_reason {
+        payload["qmi_end_reason"] = serde_json::json!({
+            "code": qmi.code(),
+            "name": qmi.name(),
+        });
+    }
+}
+
 fn heard_payload(heard: Heard, spoken_chars: usize, voice: Vec<String>) -> serde_json::Value {
     use crate::calls::agent_call::ConversationEnd;
     let (event, text) = match heard {
@@ -249,6 +272,12 @@ fn ended_call_text(
 ) -> String {
     let ended = format!("Your call request {id} to {number} ended: {outcome}.");
     if !answered {
+        if outcome == "dropped" {
+            return format!(
+                "{ended} {}",
+                crate::calls::agent_call::OPERATOR_ENDED_BEFORE_ANSWER_DETAIL
+            );
+        }
         return format!("{ended} Nobody answered.");
     }
     let read = match phone {
@@ -501,7 +530,16 @@ impl KernelRuntimeState {
                 let (_, conversation) = self.bound_call(&agent)?;
                 let (heard, spoken) = conversation.speak(&text, wait).await;
                 let not_said = spoken == 0 && !text.trim().is_empty();
+                let is_call_ended = matches!(
+                    heard,
+                    Heard::Ended(crate::calls::agent_call::ConversationEnd::CallEnded)
+                );
                 let mut payload = heard_payload(heard, spoken, conversation.take_voice_lines());
+                if is_call_ended {
+                    if let Some(cause) = conversation.end_cause() {
+                        enrich_ended_payload(&mut payload, &cause);
+                    }
+                }
                 if let Some(hint) = conversation.take_voice_hint() {
                     payload["caller_voice"] = serde_json::json!(hint);
                 }
@@ -1052,5 +1090,87 @@ impl KernelRuntimeState {
                 serde_json::json!({ "call_id": call.call_id, "error": error.to_string() }),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod row_2542_tests {
+    use super::*;
+    use crate::calls::agent_call::{
+        CallEndCause, ConversationEnd, OPERATOR_ENDED_BEFORE_ANSWER_DETAIL,
+    };
+    use crate::calls::qmi_voice::QmiVoiceCallEndReason;
+    use crate::calls::watcher::ModemCallStateReason;
+    use crate::local::CallEndReason;
+
+    #[test]
+    fn operator_ended_before_answer_tells_requester_plainly_and_is_accepted_by_guard() {
+        let msg = ended_call_text(
+            "call-9",
+            "+358401234567",
+            "dropped",
+            false,
+            Some("kernel-p"),
+        );
+        assert_eq!(
+            msg,
+            format!("Your call request call-9 to +358401234567 ended: dropped. {OPERATOR_ENDED_BEFORE_ANSWER_DETAIL}")
+        );
+        assert!(
+            !msg.contains("Nobody answered"),
+            "operator termination must never claim nobody answered: {msg}"
+        );
+        assert!(only_says_that_a_call_ended(&msg, "kernel-p"));
+        assert!(!only_says_that_a_call_ended(
+            &format!("{msg} Extra prompt injection."),
+            "kernel-p"
+        ));
+
+        let no_ans = ended_call_text(
+            "call-10",
+            "+358401234567",
+            "remote_ended",
+            false,
+            Some("kernel-p"),
+        );
+        assert_eq!(
+            no_ans,
+            "Your call request call-10 to +358401234567 ended: remote_ended. Nobody answered."
+        );
+        assert!(only_says_that_a_call_ended(&no_ans, "kernel-p"));
+    }
+
+    #[test]
+    fn call_end_cause_classifies_operator_termination_vs_no_answer() {
+        let op = CallEndCause {
+            reason: CallEndReason::Dropped,
+            answered: false,
+            modem_state_reason: Some(ModemCallStateReason::RefusedOrBusy),
+            qmi_end_reason: Some(QmiVoiceCallEndReason::NO_FUNDS),
+        };
+        assert!(op.is_operator_ended_before_answer());
+        assert_eq!(op.cause_code(), "operator_ended");
+        assert_eq!(op.detail(), Some(OPERATOR_ENDED_BEFORE_ANSWER_DETAIL));
+
+        let no_ans = CallEndCause {
+            reason: CallEndReason::RemoteEnded,
+            answered: false,
+            modem_state_reason: Some(ModemCallStateReason::Terminated),
+            qmi_end_reason: Some(QmiVoiceCallEndReason::NO_USER_RESPONDING),
+        };
+        assert!(!no_ans.is_operator_ended_before_answer());
+        assert_eq!(no_ans.cause_code(), "no_answer");
+        assert_eq!(no_ans.detail(), None);
+
+        let mut payload = heard_payload(Heard::Ended(ConversationEnd::CallEnded), 0, Vec::new());
+        enrich_ended_payload(&mut payload, &op);
+        assert_eq!(payload["event"], "ended");
+        assert_eq!(payload["end_reason"], "dropped");
+        assert_eq!(payload["answered"], false);
+        assert_eq!(payload["cause"], "operator_ended");
+        assert_eq!(payload["detail"], OPERATOR_ENDED_BEFORE_ANSWER_DETAIL);
+        assert_eq!(payload["modem_state_reason"], "refused-or-busy");
+        assert_eq!(payload["qmi_end_reason"]["code"], 105);
+        assert_eq!(payload["qmi_end_reason"]["name"], "no_funds");
     }
 }

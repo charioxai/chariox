@@ -23,6 +23,9 @@ function callLabel(call: CallSnapshot): string {
   if (call.answered_at_ms !== undefined && call.ended_at_ms !== undefined) {
     return `${dir} · ${formatCallDuration(call.answered_at_ms, call.ended_at_ms)}`
   }
+  if (call.direction === "outbound" && call.answered_at_ms === undefined && call.end_reason === "dropped") {
+    return "Outgoing · Ended by operator"
+  }
   return dir
 }
 
@@ -227,6 +230,11 @@ export const RecentNumberInfo = memo(function RecentNumberInfo({
         <small className="phone-row-meta">{callLabel(entry)} · {formatRecentCallTimestamp(entry.started_at_ms, nowMs ?? Date.now())}</small>
         {handlerText ? <small className="phone-row-meta" data-call-detail-handler>{handlerText}</small> : null}
       </div>
+      {entry.direction === "outbound" && entry.answered_at_ms === undefined && entry.end_reason === "dropped" ? (
+        <div className="phone-detail-card" data-call-detail-end-reason>
+          <p className="phone-detail-text">The call did not go through. The operator ended it. Check the SIM's credit or try again.</p>
+        </div>
+      ) : null}
       <CallVoiceFallbackBanner voiceFallback={voiceFallback} onOpenVoiceSettings={onOpenVoiceSettings} />
       {summary || instruction ? (
         <div className="phone-detail-card">
