@@ -3796,7 +3796,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // `labels`: what its viewer read in this list, or in this option; other words there now mean another choice.
     const copyOf = number => number === copyNumber ? { nodes, parentOf } : copies.find(entry => entry.copyNumber === number);
     const above = node => node.parentNode ?? node.host ?? node.defaultView?.frameElement ?? null;
-    const labelsOf = node => (node.localName === 'select' ? [...node.options] : [node]).map(option => (option.label ?? '').replace(/\s+/g, ' ').trim());
+    const labelsOf = node => (node.localName === 'select' ? [...node.options] : [node]).map(option => (option.getAttribute?.('label') || option.text || '').replace(/\s+/g, ' ').trim());
     const asSeen = (from, id, labels = null) => {
       const old = copyOf(from), node = old?.nodes.get(id), seen = [];
       if (!node?.isConnected) return null;
