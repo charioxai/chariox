@@ -259,9 +259,7 @@ export function useMessagesData(
       setActiveThread(sent.thread)
       setMessages(prev => {
         if (selectedRef.current !== sent.thread.thread_id) return [sent.message]
-        return prev.some(m => m.message_id === sent.message.message_id)
-          ? prev.map(m => m.message_id === sent.message.message_id ? sent.message : m)
-          : [...prev, sent.message]
+        return prev.some(m => m.message_id === sent.message.message_id) ? prev : [...prev, sent.message]
       })
       setThreads(prev => [sent.thread, ...prev.filter(t => t.thread_id !== sent.thread.thread_id)])
       return sent.thread

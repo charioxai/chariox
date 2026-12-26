@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 //! Cellular SMS messaging protocol types (row 1039): threads, messages, incoming-text rules,
 //! and owner/agent parity requests over `LocalDaemonRequest::Messages`.
 //!
@@ -26,7 +24,6 @@ pub enum SmsDirection {
 #[serde(rename_all = "snake_case")]
 pub enum SmsDeliveryState {
     Sending,
-    Uncertain,
     Sent,
     Failed,
     Received,

@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 //! Durable cellular SMS threads, messages, and incoming-text rules stored in the kernel's
 //! existing SQLite `DurableKernelStateStore` (row 1039).
 //!
@@ -18,7 +16,6 @@ pub mod forget;
 mod forget_tests;
 
 pub const RECORD_MESSAGE: &str = "messages.record";
-pub const UPDATE_MESSAGE_DELIVERY: &str = "messages.delivery_updated";
 const MARK_THREAD_READ: &str = "messages.thread_read";
 const DELETE_MESSAGE: &str = "messages.message_deleted";
 const DELETE_THREAD: &str = "messages.thread_deleted";
@@ -49,24 +46,6 @@ pub struct StoredSmsRecord {
     pub modem_sms_path: Option<String>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct UpdateMessageDeliveryEvent {
-    owner_user_id: String,
-    message_id: String,
-    state: SmsDeliveryState,
-    modem_sms_path: Option<String>,
-    error_code: Option<String>,
-    error_message: Option<String>,
-}
-
-/// An outbound SMS whose final delivery outcome is not yet confirmed by the modem.
-#[derive(Debug, Clone)]
-pub struct PendingOutboundSms {
-    pub owner_user_id: String,
-    pub message: SmsMessageRecord,
-    pub modem_sms_path: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -202,32 +181,6 @@ pub fn apply_event(tx: &Transaction<'_>, kind: &str, payload: &str) -> rusqlite:
                     Some((&record.peer, record.can_reply)),
                 )?;
             }
-            Ok(())
-        }
-        UPDATE_MESSAGE_DELIVERY => {
-            let event: UpdateMessageDeliveryEvent =
-                serde_json::from_str(payload).map_err(decode)?;
-            // Only unconfirmed outbound rows may transition; once Sent or Failed, a late stale
-            // update must never overwrite the settled state.
-            tx.execute(
-                "UPDATE sms_messages
-                 SET state = ?1,
-                     modem_sms_path = COALESCE(?2, modem_sms_path),
-                     error_code = ?3,
-                     error_message = ?4
-                 WHERE owner_user_id = ?5
-                   AND message_id = ?6
-                   AND direction = 'outbound'
-                   AND state IN ('sending', 'uncertain')",
-                params![
-                    state_text(event.state),
-                    event.modem_sms_path,
-                    event.error_code,
-                    event.error_message,
-                    event.owner_user_id,
-                    event.message_id,
-                ],
-            )?;
             Ok(())
         }
         MARK_THREAD_READ => {
@@ -505,7 +458,6 @@ fn parse_direction(raw: &str) -> SmsDirection {
 fn state_text(state: SmsDeliveryState) -> &'static str {
     match state {
         SmsDeliveryState::Sending => "sending",
-        SmsDeliveryState::Uncertain => "uncertain",
         SmsDeliveryState::Sent => "sent",
         SmsDeliveryState::Failed => "failed",
         SmsDeliveryState::Received => "received",
@@ -515,7 +467,6 @@ fn state_text(state: SmsDeliveryState) -> &'static str {
 fn parse_state(raw: &str) -> SmsDeliveryState {
     match raw {
         "sending" => SmsDeliveryState::Sending,
-        "uncertain" => SmsDeliveryState::Uncertain,
         "sent" => SmsDeliveryState::Sent,
         "failed" => SmsDeliveryState::Failed,
         _ => SmsDeliveryState::Received,
@@ -571,95 +522,6 @@ impl DurableKernelStateStore {
         message.body = body;
         message.text_locked = None;
         Ok(message)
-    }
-
-    /// Transitions an unconfirmed outbound SMS (`sending` or `uncertain`) to a new delivery state.
-    /// Returns `Ok(Some(updated))` when the row existed and changed, or `Ok(None)` if it was
-    /// already settled (`sent` / `failed`) or deleted.
-    pub fn update_sms_delivery(
-        &self,
-        owner_user_id: &str,
-        message_id: &str,
-        state: SmsDeliveryState,
-        modem_sms_path: Option<String>,
-        error_code: Option<String>,
-        error_message: Option<String>,
-    ) -> Result<Option<SmsMessageRecord>, DaemonError> {
-        let before = self.get_sms_message(owner_user_id, message_id)?;
-        let Some(before) = before else {
-            return Ok(None);
-        };
-        if !matches!(
-            before.state,
-            SmsDeliveryState::Sending | SmsDeliveryState::Uncertain
-        ) {
-            return Ok(None);
-        }
-        let unchanged = before.state == state
-            && before.error_code == error_code
-            && before.error_message == error_message
-            && modem_sms_path.is_none();
-        if unchanged {
-            return Ok(None);
-        }
-        let event = UpdateMessageDeliveryEvent {
-            owner_user_id: owner_user_id.into(),
-            message_id: message_id.into(),
-            state,
-            modem_sms_path,
-            error_code,
-            error_message,
-        };
-        self.append_event(
-            UPDATE_MESSAGE_DELIVERY,
-            Some(message_id.to_string()),
-            to_payload(&event)?,
-        )?;
-        self.get_sms_message(owner_user_id, message_id)
-    }
-
-    /// Lists all outbound SMS messages for `owner_user_id` whose delivery is still unconfirmed
-    /// (`sending` or `uncertain`), preserving their `modem_sms_path` for late reconciliation.
-    pub fn list_unconfirmed_outbound_sms(
-        &self,
-        owner_user_id: &str,
-    ) -> Result<Vec<PendingOutboundSms>, DaemonError> {
-        let connection = self.lock_connection("durable_state.messages.list_unconfirmed")?;
-        let mut stmt = connection
-            .prepare(
-                "SELECT seq, message_id, thread_id, peer, direction, state, body,
-                        timestamp_ms, read_at_ms, sent_by, agent_id, session_id,
-                        error_code, error_message, sealed_body, modem_sms_path
-                 FROM sms_messages
-                 WHERE owner_user_id = ?1
-                   AND direction = 'outbound'
-                   AND state IN ('sending', 'uncertain')
-                 ORDER BY seq ASC",
-            )
-            .map_err(|_| read_error("durable_state.messages.list_unconfirmed"))?;
-        let rows = stmt
-            .query_map(params![owner_user_id], |row| {
-                let (message, sealed) = row_to_message(row)?;
-                let modem_sms_path: Option<String> = row.get(15)?;
-                Ok(((message, sealed), modem_sms_path))
-            })
-            .map_err(|_| read_error("durable_state.messages.list_unconfirmed"))?;
-        let collected = rows
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| read_error("durable_state.messages.list_unconfirmed"))?;
-        drop(stmt);
-        drop(connection);
-        let (stored, paths): (Vec<_>, Vec<_>) = collected.into_iter().unzip();
-        let opened = message_lock::open_messages(&self.text_lock, stored);
-        Ok(opened
-            .into_iter()
-            .zip(paths)
-            .map(|(message, modem_sms_path)| PendingOutboundSms {
-                owner_user_id: owner_user_id.to_string(),
-                message,
-                modem_sms_path,
-            })
-            .collect())
     }
 
     pub fn mark_sms_thread_read(

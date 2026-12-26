@@ -74,7 +74,7 @@ pub mod person_inbox;
 pub mod remote_prompt_settlements;
 pub mod usage_alerts;
 pub use decision_holders::StoredDecisionHolder;
-pub use messages::{PendingOutboundSms, StoredSmsRecord};
+pub use messages::StoredSmsRecord;
 pub use person_inbox::{
     sms_card_id, PersonInboxState, StoredNotice, APP_NOTICE_PREFIX, APP_NOTIFY_NOTICE_PREFIX,
     CALL_SUMMARY_NOTICE_PREFIX, CLOUD_MACHINE_NOTICE_PREFIX, DEVICE_NOTICE_PREFIX,

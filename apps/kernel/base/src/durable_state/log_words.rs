@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1968: the event log keeps every event for good, so what a person can delete must not be written there. A text
 //! message and a call's summary live only in their own tables; the log keeps that they came, and when.
 use std::borrow::Cow;
@@ -12,9 +10,8 @@ use super::{messages, person_inbox};
 /// The payload as the log keeps it. The tables are written from the full one, in the same transaction.
 pub fn without_words<'a>(kind: &str, payload_json: &'a str) -> Cow<'a, str> {
     let is_message = kind == messages::RECORD_MESSAGE;
-    let is_delivery = kind == messages::UPDATE_MESSAGE_DELIVERY;
     let is_notice = kind == person_inbox::NOTICE || kind == person_inbox::REPLACE_NOTICE;
-    if !is_message && !is_delivery && !is_notice {
+    if !is_message && !is_notice {
         return Cow::Borrowed(payload_json);
     }
     let Ok(Value::Object(mut payload)) = serde_json::from_str(payload_json) else {
@@ -23,8 +20,6 @@ pub fn without_words<'a>(kind: &str, payload_json: &'a str) -> Cow<'a, str> {
     if is_message {
         payload.insert("body".into(), "".into());
         payload.insert("peer".into(), "".into());
-        payload.insert("error_message".into(), Value::Null);
-    } else if is_delivery {
         payload.insert("error_message".into(), Value::Null);
     } else {
         let starts = |field: &str, prefix: &str| {

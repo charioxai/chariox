@@ -1,5 +1,3 @@
-// SPDX-FileCopyrightText: Chariox contributors
-// SPDX-License-Identifier: AGPL-3.0-only
 //! Agent parity tools for cellular SMS Messages (row 1039): owner's Room agents can read,
 //! summarise, send/reply through the person's `sms_reply_approval` card, and update incoming-SMS
 //! rules.
@@ -158,15 +156,6 @@ impl KernelRuntimeState {
             payload["status"] = serde_json::Value::String(format!(
                 "Waiting for the person to confirm on card {card_id}: nothing is sent until they tap Send. Your inbox gets an `sms_send_answered` event when they send or cancel it; do not send it again meanwhile."
             ));
-        } else if let MessagesResult::Sent { message, .. } = &result {
-            if message.state == crate::local::SmsDeliveryState::Uncertain {
-                payload["status"] = serde_json::Value::String(
-                    message
-                        .error_message
-                        .clone()
-                        .unwrap_or_else(|| crate::messages::UNCERTAIN_SMS_MESSAGE.to_string()),
-                );
-            }
         }
         Ok(RuntimeToolResult { ok: true, payload })
     }

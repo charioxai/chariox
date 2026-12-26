@@ -14,7 +14,7 @@ import type { CallTextLock } from "../phone/kernel-phone.js"
 export const messagesMinimumProtocolVersion = 1040
 
 export type SmsDirection = "inbound" | "outbound"
-export type SmsDeliveryState = "received" | "sending" | "uncertain" | "sent" | "failed"
+export type SmsDeliveryState = "received" | "sending" | "sent" | "failed"
 export type SmsSenderKind = "person" | "agent" | "peer"
 export type SmsAutoReplyMode = "off" | "ask_me" | "auto_reply"
 

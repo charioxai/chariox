@@ -2262,39 +2262,39 @@ fn messages_agent_cannot_delete_contact_opt_out_under_auto_reply_default() {
     assert!(lowered.ok);
 }
 
-fn wait_woken(
-    rig: &SendPreviewRig,
-    card_id: &str,
-) -> crate::durable_state::agent_lifecycle::InboxEvent {
-    let state = rig.harness.runtime_state();
-    let store = state.durable_state_store();
-    rig.harness.block_on_test_task(async {
-        for _ in 0..80 {
-            if let Some(event) = store
+#[test]
+fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
+    fn wait_woken(
+        rig: &SendPreviewRig,
+        card_id: &str,
+    ) -> crate::durable_state::agent_lifecycle::InboxEvent {
+        let state = rig.harness.runtime_state();
+        let store = state.durable_state_store();
+        rig.harness.block_on_test_task(async {
+            for _ in 0..80 {
+                if let Some(event) = store
+                    .agent_inbox(&rig.session, &rig.agent, 0)
+                    .unwrap()
+                    .into_iter()
+                    .find(|event| {
+                        event.kind == "sms_send_answered"
+                            && event.payload["card_id"] == card_id
+                            && event.attempted_at_ms.is_some()
+                    })
+                {
+                    return event;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            let current = store
                 .agent_inbox(&rig.session, &rig.agent, 0)
                 .unwrap()
                 .into_iter()
-                .find(|event| {
-                    event.kind == "sms_send_answered"
-                        && event.payload["card_id"] == card_id
-                        && event.attempted_at_ms.is_some()
-                })
-            {
-                return event;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-        let current = store
-            .agent_inbox(&rig.session, &rig.agent, 0)
-            .unwrap()
-            .into_iter()
-            .find(|event| event.payload["card_id"] == card_id);
-        panic!("idle agent was not woken immediately for {card_id}: {current:?}");
-    })
-}
+                .find(|event| event.payload["card_id"] == card_id);
+            panic!("idle agent was not woken immediately for {card_id}: {current:?}");
+        })
+    }
 
-#[test]
-fn messages_sms_send_preview_settlement_wakes_idle_agent_immediately() {
     // 1. Send wakes the idle agent immediately (no 30s sweep).
     {
         let rig = SendPreviewRig::new_local();
@@ -2585,62 +2585,5 @@ fn row_1968_a_read_text_waits_locked_until_the_person_opens_the_vault() {
             None,
             vec![("Are you free?".into(), None), ("At six then".into(), None)]
         )
-    );
-}
-
-#[test]
-fn messages_row2534_agent_gets_uncertain_state_and_sentence_and_can_send_again() {
-    let rig = SendPreviewRig::new_local();
-    rig.set_agent_texts(AgentSwitch::Allow);
-    let _ = rig.launch_agent(&rig.agent);
-
-    // 1. Direct agent send that becomes uncertain returns state="uncertain" and the plain sentence.
-    rig.backend.uncertain_next_send(None);
-    let first = rig
-        .tool(
-            MESSAGES_SEND,
-            serde_json::json!({ "to": "+12025550899", "body": "On my way" }),
-        )
-        .expect("uncertain send returns ok tool result");
-    assert_eq!(first.payload["kind"], "sent");
-    assert_eq!(first.payload["message"]["state"], "uncertain");
-    assert_eq!(
-        first.payload["message"]["error_message"],
-        crate::messages::UNCERTAIN_SMS_MESSAGE
-    );
-    assert_eq!(
-        first.payload["status"],
-        crate::messages::UNCERTAIN_SMS_MESSAGE
-    );
-
-    // 2. When the person asks the agent to send again, there is no block and no extra question.
-    let second = rig
-        .tool(
-            MESSAGES_SEND,
-            serde_json::json!({ "to": "+12025550899", "body": "On my way (second ask)" }),
-        )
-        .expect("second send allowed without block");
-    assert_eq!(second.payload["kind"], "sent");
-    assert_eq!(second.payload["message"]["state"], "sent");
-    assert_eq!(rig.backend.sent_messages().len(), 2);
-
-    // 3. Send-preview approval card reports status="uncertain" and the plain sentence in inbox.
-    rig.set_agent_texts(AgentSwitch::Ask);
-    rig.backend.uncertain_next_send(None);
-    let waiting = rig
-        .tool(
-            MESSAGES_SEND,
-            serde_json::json!({ "to": "+12025550899", "body": "Approved uncertain send" }),
-        )
-        .expect("held on send-preview card");
-    let card_id = waiting.payload["card_id"].as_str().unwrap().to_string();
-    rig.answer(&card_id, "send");
-    let event = wait_woken(&rig, &card_id);
-    assert_eq!(event.payload["status"], "uncertain");
-    assert!(
-        event.payload["message"]
-            .as_str()
-            .is_some_and(|m| m.contains(crate::messages::UNCERTAIN_SMS_MESSAGE)),
-        "{event:?}"
     );
 }
