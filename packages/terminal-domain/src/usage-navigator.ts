@@ -12,7 +12,7 @@ import type { KernelId } from "./platform/kernel-link.js"
 import { createStore } from "./store.js"
 import { onTurnEnd } from "./turn-end.js"
 import { accountUsageFreshness, agentUsageReference, isAccountUsageStale, providerUsageReference, validUsageAccounts, type AccountUsageFreshness, type AccountUsageSummary, type AgentUsageSnapshot, type UsageAccount, type UsageAlertRule } from "./usage-reference.js"
-import { openUsage, usageReadable, PROVIDER_ACCOUNTS_PROTOCOL, type UsageReading, type UsageTiming } from "./usage-link.js"
+import { openUsage, usageReadable, PROVIDER_ACCOUNTS_PROTOCOL, type UsageReading, type UsageRefreshOptions, type UsageTiming } from "./usage-link.js"
 import { kernelConnectivity, type KernelItem } from "./navigator/kernels-store.js"
 import { subscribeProviderRegistry } from "./launch/provider-catalog.js"
 import { providerUsageView, type ProviderUsageView } from "./usage-view.js"
@@ -78,7 +78,7 @@ export function providerUsageForNavigator(navigator: Pick<Navigator, "kernels" |
   const lastStaleRefresh = new Map<KernelId, { readonly revision: number; readonly atMs: number }>()
   const fresh = new Set<KernelId>()
   const failures = new Map<KernelId, string>()
-  let sessions = new Map<KernelId, { readonly refresh: () => void; readonly close: () => void }>()
+  let sessions = new Map<KernelId, { readonly refresh: (options?: UsageRefreshOptions) => void; readonly close: () => void }>()
   let stopKernels = () => {}, stopDirectory = () => {}, stopTurns = () => {}, stopAccounts = () => {}, stopRegistry = () => {}, active = false, menuOpen = false
   // A kernel that is still connecting, or connected and not yet answered, may still show buttons.
   const undecided = (kernel: KernelItem) => {
@@ -171,7 +171,7 @@ export function providerUsageForNavigator(navigator: Pick<Navigator, "kernels" |
       const previous = lastStaleRefresh.get(id)
       if (previous && previous.revision === revision && nowMs - previous.atMs < STALE_REFRESH_COOLDOWN_MS) continue
       lastStaleRefresh.set(id, { revision, atMs: nowMs })
-      sessions.get(id)?.refresh()
+      sessions.get(id)?.refresh({ active: true })
       triggered = true
     }
     return triggered
@@ -213,7 +213,7 @@ export function providerUsageForNavigator(navigator: Pick<Navigator, "kernels" |
     refreshIfStale,
     /** An open menu shows the numbers: read them again now and at each turn end while it stays open. */
     setMenuOpen(open: boolean) {
-      if (open && !menuOpen) for (const session of sessions.values()) session.refresh()
+      if (open && !menuOpen) for (const session of sessions.values()) session.refresh({ active: true })
       menuOpen = open
     },
     start() {

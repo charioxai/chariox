@@ -114,7 +114,7 @@ export const NewRoom = memo(function NewRoom({ navigator, storage, principal, pr
   const present = kernels.byId[kernel]
   const kernelConnected = newRoomKernelConnected(kernels, kernel)
   const [retrySeq, setRetrySeq] = useState(0)
-  useEffect(() => { if (kernel) navigator.warmLaunch(kernel as KernelId, undefined, undefined, { force: true }) }, [navigator, kernel, retrySeq])
+  useEffect(() => { if (kernel) navigator.warmLaunch(kernel as KernelId, undefined, undefined, { force: true, refresh: true }) }, [navigator, kernel, retrySeq])
   const listedLaunch = useSyncExternalStore(
     navigator.launch.subscribe,
     () => launchOf(navigator.launch.get(), kernel as KernelId),
