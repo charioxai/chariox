@@ -255,7 +255,11 @@ ${hiddenAnimationStyles.trim()}
 .terminal-os .sub-agent-footer[data-sub-agent-reason] { margin: 0; color: var(--danger); line-height: 1.35; overflow-wrap: anywhere; }
 .terminal-os .sub-agent-footer :is(.prompt-settings, .prompt-settings-full) { flex-wrap: wrap; row-gap: var(--size-2); height: auto; max-width: 100%; }
 .terminal-os .sub-agent-footer .prompt-setting:disabled { opacity: 1; cursor: var(--cursor-default); }
+.terminal-os .prompt-icon-button.prompt-stop-button,
+.terminal-os .prompt-icon-button.prompt-stop-button:hover,
+.terminal-os .prompt-icon-button.prompt-stop-button:focus-visible,
 .terminal-os .send-button[data-action="stop-turn"] { background: var(--ink); color: var(--paper); }
+.terminal-os .prompt-icon-button.prompt-stop-button .icon-stop rect,
 .terminal-os .send-button[data-action="stop-turn"] .icon-stop rect { fill: currentColor; }
 .terminal-os .agent-head .command-search.pane-find { flex: 0 1 calc(var(--px) * 220); min-width: calc(var(--px) * 120); height: calc(var(--density-row) - 2 * var(--density-pad-block) - var(--size-2)); margin: 0; padding: 0 var(--density-pad-inline); gap: var(--density-pad-block); border-radius: var(--density-radius); cursor: text; user-select: text; }
 .terminal-os .pane-find input { min-width: 0; width: 0; flex: 1 1 0; }
