@@ -855,3 +855,37 @@ test("phone batch quick Stop during or after status() handles undecodable short-
   assert.match(toast(shell), /microphone/i, "genuine DictationRecorderError from batch stop must not be swallowed")
   assert.ok(logged.text().length >= 0)
 })
+
+test("tracker #1465: prompt dictation writes text into the field and never turns an OFF speaker button on", async t => {
+  const recorder: DictationRecorder = {
+    async begin() { return { stop: async () => speech, abort() {} } },
+    async beginLive() { return { stop: async () => {}, abort() {} } },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder })
+  shell.kernel.voice.configured = true
+  shell.kernel.dictation.text = "Check the schedule"
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+
+  const muteBtn = shell.doc.querySelector<HTMLButtonElement>("[data-action='toggle-mute']")!
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "speaker starts OFF")
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+
+  const input = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.ok(input.value.trim().length > 0, "dictated words landed in the prompt field")
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "dictating into the prompt field keeps speaker OFF")
+
+  await shell.click(".send-button")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+  assert.equal(muteBtn.getAttribute("aria-pressed"), "true", "sending a dictated prompt keeps speaker OFF")
+  assert.equal(
+    shell.kernel.voiceConversations.filter(c => c.op === "read_aloud").length,
+    0,
+    "sending a dictated prompt while speaker is OFF starts no read-aloud stream",
+  )
+})

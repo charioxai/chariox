@@ -21,7 +21,7 @@ import { Fragment, lazy, memo, Suspense, useCallback, useContext, useEffect, use
 import { flushSync } from "react-dom"
 import { createRoot } from "react-dom/client"
 
-import { cloudSignedOut, createStore, deviceLockResource, localSessionRestarted, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type PersonInbox, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, assistantStatusDot, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type CallAgentRemedy, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { cloudSignedOut, createStore, deviceLockRequest, deviceLockResource, localSessionRestarted, type FilesRegistryApi, kernelRetryPolicy, navigatorOutline, personAgentKey, promptTargetKernel, resolvePromptTarget, type ClipboardPort, type DictationRecorder, type ClientStorage, type Identity, type KernelId, type LockScreenCardKind, type PersonInbox, type Navigator, type OutlineKernel, type ProviderAccountsRegistry, assistantKey, assistantStatusDot, createKernelAssistantsController, defaultAssistantOf, kernelEntryMaySupportAssistants, type AssistantsController, type CallAgentRemedy, type PersonAssistantRow } from "@chariox/terminal-domain"
 import {
   deskName, activeDesk, activeTabForFrame, bringTabForward, forgetRoomPlaces, savePanePlace, tabsForFrame, addDesk, favoriteRoomKey, arrangeRoomViewTiles, arrangeWindowTabs, closeRoomViewTile, closeRoomWindows, moveRoomView, removeRoomView, resizeRoomViews, selectRoomView, selectRoomSubAgent, setRoomSubAgents, toggleRoomViewsFullScreen, closeWindowTab, detachWindowTab, focusWindow, minimizeWindow, moveWindowTab, mostRecentlyFocused, openOrRevealRoomWindow, openRoomView, openWindow, removeDesk, retitleWindowTab, resizeSplit, setFloatRect, revealWindow, selectRoomWorkflow, setWorkflowSurface, takeRoomBrowserPage, takeRoomRevealHit, showWorkflowRun, selectWindowPromptTarget, selectWindowTab, shellPromptContext, switchDesk, switchShellMachine, isFrameVisibleOnDesk, isTabPutAway,
   loadHeadersHidden, saveHeadersHidden, loadTopBarAutoHide, saveTopBarAutoHide, type Desk, type ShellState, type WindowFrame, type WindowTab,
@@ -115,6 +115,7 @@ import { UiSurface } from "./data/ui-surface-chunk.js"
 import { Tooltip } from "./tooltip.js"
 import { ShellToasts } from "./shell-toasts.js"
 import { reportGlassIn } from "./glass-mark.js"
+import { isUnlockedTalkRunning, UnlockedTalkGlassMark, useUnlockedTalk } from "./unlocked-talk-state.js"
 import { keepLinksInKiosk, useKioskPhone, kioskWindow, openKioskLink } from "./kiosk-links.js"
 import type { ShellNotice, ShellNoticeSource } from "./shell-notice.js"
 import { reportUiError } from "./ui-error.js"
@@ -921,6 +922,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
     focusPrompt()
   }, [compact, agentsPanel, host, focusPrompt])
   const enforcedLock = useEnforcedDeviceLock(navigator, kernelChoicesOutline)
+  const unlockedTalk = useUnlockedTalk(kernelChoicesOutline)
   useDeviceAutoLock(navigator, kernelChoicesOutline, kiosk !== null)
   const screenLocked = Boolean(enforcedLock && !popouts.child)
   const [linkTool, setLinkTool] = useState(false)
@@ -1258,6 +1260,20 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
       ) : null
 
   const [topBarMenuCount, setTopBarMenuCount] = useState(0)
+  const activeUnlockedTalk = !screenLocked && !popouts.child && unlockedTalk && !incomingCallSurface ? unlockedTalk : null
+  const clearedAnsweredTalkRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (!activeUnlockedTalk || activeUnlockedTalk.talk.state !== "answered") {
+      clearedAnsweredTalkRef.current = null
+      return
+    }
+    const key = `${activeUnlockedTalk.kernelId}\0${activeUnlockedTalk.talk.words}\0${activeUnlockedTalk.talk.answer}`
+    if (clearedAnsweredTalkRef.current === key) return
+    clearedAnsweredTalkRef.current = key
+    void navigator
+      .requestKernel(activeUnlockedTalk.kernelId, deviceLockRequest({ action: "talk", on: false }) as unknown as Record<string, unknown>)
+      .catch(error => reportUiError("device.lock.talk", error))
+  }, [navigator, activeUnlockedTalk])
   const onTopBarMenuOpenChange = useCallback((open: boolean) => {
     setTopBarMenuCount(current => Math.max(0, current + (open ? 1 : -1)))
   }, [])
@@ -1494,7 +1510,9 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
         // The Prompt bar calls it only while that assistant is still the composer's recipient (a dismissed float is not).
         // Leave an already-open or edge-parked floating window where the person put it (Row 1366).
         onAssistantPromptSubmitted={onPromptAssistantSubmitted} registerCancelMachine={registerCancelMachine} openAccounts={onPromptOpenAccounts} openDictationSettings={onPromptOpenDictationSettings} dictationRecorder={dictation} voicePlayer={voicePlayer} voiceAudioDriver={voiceAudioDriver} capture={promptCapture} notes={promptNotes} request={promptRequest} notify={announce} key={session.principal} navigator={navigator} state={shown ?? session.state} storage={storage} principal={session.principal}
+        unlockedTalk={activeUnlockedTalk}
         creation={promptCreation} openRoom={onPromptOpenRoom} /> : null}
+      {session.status !== "ready" && activeUnlockedTalk && isUnlockedTalkRunning(activeUnlockedTalk.talk.state) ? <UnlockedTalkGlassMark /> : null}
       {session.status === "ready" && !popouts.child && !screenLocked ? <ShellKeys rebindRef={rebindRef} onCloseWindow={windowClose.requestClose} closingWindow={windowClose.confirmation !== null || uninstallTarget !== null} session={session} storage={storage} overlay={overlay} overlayQuery={overlayQuery} setOverlay={next => { if (next === null) setOverlayQuery(undefined); setOverlay(next) }} requestPrompt={requestPrompt} focusPrompt={focusPrompt} toggleDock={dock.toggleHidden} toggleTopBar={toggleTopBar} toggleHeaders={toggleHeaders} toggleFullscreen={fullscreen.toggle} audioSources={audibleSources} onMuteDesk={muteDeskAudio} /> : null}
       {session.status === "ready" && overlay === "workflows" ? <WorkflowWindows state={session.state} navigator={navigator} close={closeOverlay} newWorkflow={newWorkflowWindow} choose={chooseOverviewWindow} /> : null}
       {session.status === "ready" && overlay === "apps" ? <AppsLauncher kernel={selectedMachine.kernel} kept={dock.preferences.kept} badges={badges} open={openDock} initialQuery={overlayQuery} openApp={app => actions.openApp(app.id)} keep={dock.keep} remove={dock.remove}

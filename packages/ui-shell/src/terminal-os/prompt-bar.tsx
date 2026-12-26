@@ -4,7 +4,8 @@ import { PhoneSheet } from "./phone-sheet.js"
 import { workflowNodeAgentName as humanTargetName, workflowNodeDisplayName } from "./workflows/workflow-node-name.js"
 import { AgentTriggerMenu, AgentUsageMenu, DictationBanner, DictationModelMenu, DictationWaveform, NewRoomPromptSettings, PromptNotificationSourceMenu } from "./lazy-surfaces.js"
 import { useKernelRestarted } from "./kernel-unreachable.js"
-import { createWorktreeValue, promptStarting, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, localSessionRestarted, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
+import { createWorktreeValue, deviceLockRequest, promptStarting, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, localSessionRestarted, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
+import { isUnlockedTalkRunning, UnlockedTalkGlassMark, unlockedTalkLabel, unlockedTalkLevels, unlockedTalkProblemText, type UnlockedTalk } from "./unlocked-talk-state.js"
 import { createPortal, flushSync } from "react-dom"
 import { reportUiError } from "./ui-error.js"
 import { notifyPromptDraftChanged, subscribeHydratedPromptDrafts } from "./data/prompt-draft-events.js"
@@ -195,6 +196,7 @@ type PromptBarProps = {
   readonly principal: string
   readonly openRoom: (agent: AgentRef & { readonly title: string }) => Promise<void>
   readonly notify: (message: string) => void
+  readonly unlockedTalk?: UnlockedTalk | null | undefined
 }
 
 type PromptBarInnerProps = PromptBarProps & {
@@ -242,6 +244,7 @@ function samePromptBarInnerProps(prev: PromptBarInnerProps, next: PromptBarInner
     && prev.principal === next.principal
     && prev.openRoom === next.openRoom
     && prev.notify === next.notify
+    && prev.unlockedTalk === next.unlockedTalk
 }
 
 export function PromptBar(props: PromptBarProps) {
@@ -334,7 +337,7 @@ export function promptAgentsSignature(agents: ReturnType<Navigator["agents"]["ge
   return parts.join("\x1e")
 }
 
-const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
+const PromptBarInner = memo(function PromptBarInner({ machineContributions, assistants = [], assistantFocus, shellPerson, canEnsureDefaultAssistant, onEnsureDefaultAssistant, onAssistantPromptSubmitted, navigator, state, storage, principal, openRoom, creation, registerCancelMachine, request, capture, notes, notify, dictationRecorder, voicePlayer, voiceAudioDriver, openDictationSettings, openAccounts, unlockedTalk = null, deskWindowKey, manualHeights, setManualHeights }: PromptBarInnerProps) {
   const [panel, setPanel] = useState<"newRoom" | "plus" | "dictation" | "usage" | null>(null)
   // The Room just created and its first agent are known before the Navigator lists them.
   const [opening, setOpening] = useState<(AgentRef & { readonly title: string }) | null>(null)
@@ -794,8 +797,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const [plusOrigin, setPlusOrigin] = useState<"button" | "slash">("button")
   useEffect(() => { if (panel !== "plus") setPlusOrigin("button") }, [panel])
   useChoiceMenu(panel === "plus" && !triggerMenu ? plus.current : null, plusMenu, () => setPanel(null), null, "auto", plusOrigin !== "slash", false, plusOrigin === "slash" ? input.current : null)
+  const unlockedTalkRunning = Boolean(unlockedTalk && isUnlockedTalkRunning(unlockedTalk.talk.state))
+  const unlockedTalkProblem = unlockedTalk ? unlockedTalkProblemText(unlockedTalk.talk.state) : null
   const fileInput = useRef<HTMLInputElement | null>(null)
-  const phone = usePhonePrompt(storage, principal)
+  const phone = usePhonePrompt(storage, principal, unlockedTalkRunning || unlockedTalkProblem !== null)
   useFastTouchTap(plusMenu, phone.active && panel === "plus", 'button[role="menuitem"]:not(:disabled)', ".prompt-plus-menu")
   const focusWhenShown = useRef(false)
   const talkWhenShown = useRef(false)
@@ -1041,6 +1046,41 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const [voiceConversationMicMuted, setVoiceConversationMicMuted] = useState<boolean | null>(null)
   const [voiceConversationProblem, setVoiceConversationProblem] = useState<string | null>(null)
   const [dictationProblem, setDictationProblem] = useState<string | null>(null)
+  const [voiceQuestionNonce, setVoiceQuestionNonce] = useState(0)
+  const [deferReadAloudAfterDoublePress, setDeferReadAloudAfterDoublePress] = useState(false)
+  const markVoiceQuestion = useCallback(() => {
+    setVoiceQuestionNonce(n => n + 1)
+  }, [])
+  const acknowledgeVoiceQuestion = useCallback((nonce: number) => {
+    setVoiceQuestionNonce(current => (current === nonce ? 0 : current))
+  }, [])
+  const clearDoublePressReadAloudDefer = useCallback(() => {
+    setDeferReadAloudAfterDoublePress(false)
+  }, [])
+  const [stoppingUnlockedTalk, setStoppingUnlockedTalk] = useState(false)
+  const wasUnlockedTalkRunningRef = useRef(false)
+  useEffect(() => {
+    const wasRunning = wasUnlockedTalkRunningRef.current
+    wasUnlockedTalkRunningRef.current = unlockedTalkRunning
+    if (!wasRunning && unlockedTalkRunning) {
+      setDeferReadAloudAfterDoublePress(true)
+      markVoiceQuestion()
+    }
+  }, [unlockedTalkRunning, markVoiceQuestion])
+  const unlockedTalkWaveLevels = useMemo(() => unlockedTalkLevels(unlockedTalk?.talk.levels), [unlockedTalk?.talk.levels])
+  useLayoutEffect(() => {
+    setStoppingUnlockedTalk(false)
+  }, [unlockedTalk?.talk.state])
+  const stopUnlockedTalk = useCallback(() => {
+    if (!unlockedTalk || stoppingUnlockedTalk) return
+    setStoppingUnlockedTalk(true)
+    void navigator
+      .requestKernel(unlockedTalk.kernelId, deviceLockRequest({ action: "talk", on: false }) as unknown as Record<string, unknown>)
+      .catch(error => {
+        setStoppingUnlockedTalk(false)
+        reportUiError("device.lock.talk", error)
+      })
+  }, [navigator, unlockedTalk, stoppingUnlockedTalk])
   const selectedSetup = useRef(new Set<KernelId>())
   const dictationNotice = (message: string | null) => {
     setDictationProblem(message)
@@ -1296,6 +1336,9 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     const cleared = draftEdits.current.get(key) ?? 0
     const selections = skills.selections(key)
     const sentChips = skills.take(key)
+    // A typed question follows the single speaker button: if double-press deferred idle read_aloud so the kernel's
+    // press_to_talk watcher stays unblocked between presses, release that defer as the typed prompt is submitted.
+    setDeferReadAloudAfterDoublePress(false)
     // An assistant's sends leave after that machine's first prompt still waiting for its assistant: the person's order.
     const ahead = firstAhead ? [firstAhead] : [sends.current.get(key), submittedAssistant && sends.current.get(submittedAssistant.kernel_id)]
     const submitted = Promise.all(ahead).then(() => navigator.prompts.submit(target, sent.text, sent.attachments, dispatch, selections))
@@ -1938,15 +1981,17 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     event.stopPropagation()
     setPromptManualHeight(key, next === null ? null : Math.round(next))
   }
-  const showResizeHandle = (!phone.active || phoneExpanded) && dictation.phase === "idle"
+  const showResizeHandle = (!phone.active || phoneExpanded) && dictation.phase === "idle" && !unlockedTalkRunning
   const hasPromptSettings = target.kind === "newRoom" || Boolean(agent)
-  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictation.phase !== "idle" ? "true" : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
+  const promptBannerProblem = dictationProblem ?? voiceConversationProblem ?? unlockedTalkProblem
+  return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictation.phase !== "idle" ? "true" : undefined} data-unlocked-talk={unlockedTalkRunning && unlockedTalk ? unlockedTalk.talk.state : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
     onPointerDownCapture={event => {
       // Keep the keyboard and the tapped control in place until its click opens the picker or sends; mic taps collapse the phone keyboard.
       const targetEl = event.target as Element
       if (phone.active && phone.focused && targetEl.closest(".prompt-box button, .prompt-settings button") && !targetEl.closest("[data-action='toggle-microphone'], [data-action='cancel-dictation']")) event.preventDefault()
     }}>
-    {phone.active && phone.folded ? (
+    {unlockedTalkRunning ? <UnlockedTalkGlassMark /> : null}
+    {phone.active && phone.folded && !unlockedTalkRunning && !unlockedTalkProblem ? (
       <>
         {voiceConversationState ? (() => {
           const stateText = voiceConversationState === "connecting" ? "Connecting" : voiceConversationState === "listening" ? "Listening" : voiceConversationState === "thinking" ? "Thinking" : "Speaking"
@@ -1978,7 +2023,7 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       </>
     ) : null}
     <SkillPickerMenu key={`skills:${id}`} phone={phone.active} picker={skills} />
-    {dictationProblem || voiceConversationProblem ? <DictationBanner problem={dictationProblem ?? voiceConversationProblem} actionLabel={dictationProblem && dictation.canUnmuteMic ? "Unmute" : undefined} actionBusy={dictationProblem ? dictation.unmuting : undefined} onAction={dictationProblem && dictation.canUnmuteMic ? () => { void dictation.unmuteAndRetry() } : undefined} onDismiss={() => { setDictationProblem(null); setVoiceConversationProblem(null) }} /> : null}
+    {promptBannerProblem ? <DictationBanner problem={promptBannerProblem} actionLabel={dictationProblem && dictation.canUnmuteMic ? "Unmute" : undefined} actionBusy={dictationProblem ? dictation.unmuting : undefined} onAction={dictationProblem && dictation.canUnmuteMic ? () => { void dictation.unmuteAndRetry() } : undefined} onDismiss={() => { setDictationProblem(null); setVoiceConversationProblem(null); if (unlockedTalkProblem) stopUnlockedTalk() }} /> : null}
     <div
       ref={promptBox}
       className={`prompt-box${keyboardFocus ? " keyboard-focus" : ""}`}
@@ -2041,11 +2086,18 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           {target.kind === "newRoom" ? <NewRoomPromptSettings assistantMode={firstDefaultAssistantMode} phone={compact} onPhoneSheetChange={setPhoneSheetOpen} openNewRoom={openNewRoomSettings} navigator={navigator} preferred={target.kernelId ?? selectedMachine} selection={newRoomSelection} change={setNewRoomSelection} picked={onNewRoomPicked} /> : null}
           {agent ? <PromptSettings key={JSON.stringify(agent)} assistantMode={activeAssistant !== null} phone={compact} onPhoneSheetChange={setPhoneSheetOpen} machineNote={machineNote} navigator={navigator} agent={agent} route={usage?.route} workspaceLocation={listedAgent?.location ?? undefined} working={listedAgent?.working === true} kernelName={listedKernel?.name ?? agent.kernelId} /> : null}
         </div>
-        {dictation.phase !== "idle" ? <DictationWaveform phase={dictation.phase} levels={dictation.levels} /> : null}
+        {unlockedTalkRunning && unlockedTalk ? (
+          <div className="prompt-unlocked-talk-lead">
+            <span className="prompt-unlocked-talk-status" role="status" data-unlocked-talk-status>
+              {stoppingUnlockedTalk ? "Stopping…" : unlockedTalkLabel(unlockedTalk.talk.state)}
+            </span>
+            {unlockedTalk.talk.state === "listening" ? <DictationWaveform phase="listening" levels={unlockedTalkWaveLevels} /> : null}
+          </div>
+        ) : dictation.phase !== "idle" ? <DictationWaveform phase={dictation.phase} levels={dictation.levels} /> : null}
         <span className="prompt-toolbar">
           <PromptFileInput inputRef={fileInput} onFiles={onFileInput} />
-          <Suspense fallback={null}><PromptSound navigator={navigator} storage={storage} principal={principal} focusedAgent={agent} kernelId={dictationKernel} openVoiceSettings={openDictationSettings} notify={notify} player={voicePlayer} dictationRecorder={dictationRecorder} speakerBridgeRef={voiceSpeaker} isDictating={dictation.phase !== "idle"} suspended={voiceConversationActive} liveTalkSpeaker={voiceConversationSpeaker} liveTalkSpeakerControlRef={voiceConversationSpeakerControlRef} onBargeIn={handoff => { if (phone.active) input.current?.blur(); else input.current?.focus(); dictation.startFromBargeIn(handoff) }} /></Suspense>
-          <Suspense fallback={null}><PromptVoiceConversation navigator={navigator} target={agent ?? (() => { const fallback = recipientLive.defaultOn(deskMachine); return fallback?.session_id && fallback.agent_id ? { kernelId: fallback.kernel_id, sessionId: fallback.session_id, agentId: fallback.agent_id } : null })()} phone={phone.active} onBeforeStart={() => { setVoiceConversationActive(true); setVoiceConversationState("connecting"); setVoiceConversationProblem(null); voiceSpeaker.current?.stopNow(); if (dictation.phase !== "idle") cancelDictationSession() }} onActiveChange={setVoiceConversationActive} onStateChange={setVoiceConversationState} onSpeakerChange={setVoiceConversationSpeaker} speakerControlRef={voiceConversationSpeakerControlRef} onMicMutedChange={setVoiceConversationMicMuted} micMuteControlRef={voiceConversationMicMuteControlRef} onProblem={setVoiceConversationProblem} endRef={voiceConversationEndRef} notify={notify} audioDriver={voiceAudioDriver} /></Suspense>
+          <Suspense fallback={null}><PromptSound navigator={navigator} storage={storage} principal={principal} focusedAgent={agent} kernelId={dictationKernel} openVoiceSettings={openDictationSettings} notify={notify} player={voicePlayer} dictationRecorder={dictationRecorder} speakerBridgeRef={voiceSpeaker} isDictating={dictation.phase !== "idle"} suspended={voiceConversationActive || unlockedTalkRunning || deferReadAloudAfterDoublePress} liveTalkSpeaker={voiceConversationSpeaker} liveTalkSpeakerControlRef={voiceConversationSpeakerControlRef} voiceQuestionNonce={voiceQuestionNonce} onVoiceQuestionHandled={acknowledgeVoiceQuestion} onUserToggle={clearDoublePressReadAloudDefer} onSilenceUnlockedTalk={unlockedTalkRunning ? stopUnlockedTalk : undefined} onBargeIn={handoff => { if (phone.active) input.current?.blur(); else input.current?.focus(); dictation.startFromBargeIn(handoff) }} /></Suspense>
+          <Suspense fallback={null}><PromptVoiceConversation navigator={navigator} target={agent ?? (() => { const fallback = recipientLive.defaultOn(deskMachine); return fallback?.session_id && fallback.agent_id ? { kernelId: fallback.kernel_id, sessionId: fallback.session_id, agentId: fallback.agent_id } : null })()} phone={phone.active} onBeforeStart={() => { setDeferReadAloudAfterDoublePress(false); markVoiceQuestion(); setVoiceConversationActive(true); setVoiceConversationState("connecting"); setVoiceConversationProblem(null); voiceSpeaker.current?.stopNow(); if (dictation.phase !== "idle") cancelDictationSession() }} onActiveChange={setVoiceConversationActive} onStateChange={setVoiceConversationState} onSpeakerChange={setVoiceConversationSpeaker} speakerControlRef={voiceConversationSpeakerControlRef} onMicMutedChange={setVoiceConversationMicMuted} micMuteControlRef={voiceConversationMicMuteControlRef} onProblem={setVoiceConversationProblem} endRef={voiceConversationEndRef} notify={notify} audioDriver={voiceAudioDriver} /></Suspense>
           {phone.active ? <PhonePromptLayoutSlot bar={phone.bar} navigator={navigator} kernelId={dictationKernel} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} /> : null}
           {voiceConversationMicMuted !== null ? (
             <button ref={microphone} type="button" className={`prompt-icon-button${voiceConversationMicMuted ? " muted" : ""}`} data-action="toggle-microphone" data-voice-mic-muted={voiceConversationMicMuted ? "true" : "false"} data-tooltip={voiceConversationMicMuted ? "Unmute microphone" : "Mute microphone"} aria-label={voiceConversationMicMuted ? "Unmute microphone" : "Mute microphone"} aria-pressed={voiceConversationMicMuted} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={() => { voiceConversationMicMuteControlRef.current?.(!voiceConversationMicMuted) }}>
@@ -2058,7 +2110,11 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           ) : (
             <button ref={microphone} type="button" className={`prompt-icon-button${dictation.phase === "idle" ? "" : " active"}`} data-action="toggle-microphone" data-dictation-phase={dictation.phase} data-tooltip={microphoneLabel} aria-label={microphoneLabel} aria-pressed={dictation.phase === "listening"} aria-busy={dictation.phase === "transcribing" || undefined} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={beginDictation}><Icon name={dictation.phase === "listening" ? "stop" : "mic"} /></button>
           )}
-          <button type="button" className="send-button" data-action={stopMode ? "stop-turn" : "send-prompt"} data-tooltip={stopMode ? sendLabel : sendTooltip} aria-label={sendLabel} aria-busy={(stopMode ? stopTurn.stopping : flushingSend) || undefined} disabled={targetRestarted || (stopMode ? false : loading.current.has(id) || flushingSend || target.kind === "none" || (!sendText.trim() && !current.attachments.length && dictation.phase === "idle"))} onClick={() => { if (targetRestarted) return; if (stopMode) stopAsked.press(); else void send() }}><Icon name={stopMode ? "stop" : "send"} /></button>
+          {unlockedTalkRunning ? (
+            <button type="button" className="send-button" data-action="unlocked-talk-stop" data-tooltip="Stop" aria-label="Stop" disabled={stoppingUnlockedTalk} onMouseDown={event => { if (phone.active) event.preventDefault() }} onPointerDown={event => { if (phone.active) event.preventDefault() }} onClick={stopUnlockedTalk}><Icon name="stop" /></button>
+          ) : (
+            <button type="button" className="send-button" data-action={stopMode ? "stop-turn" : "send-prompt"} data-tooltip={stopMode ? sendLabel : sendTooltip} aria-label={sendLabel} aria-busy={(stopMode ? stopTurn.stopping : flushingSend) || undefined} disabled={targetRestarted || (stopMode ? false : loading.current.has(id) || flushingSend || target.kind === "none" || (!sendText.trim() && !current.attachments.length && dictation.phase === "idle"))} onClick={() => { if (targetRestarted) return; if (stopMode) stopAsked.press(); else void send() }}><Icon name={stopMode ? "stop" : "send"} /></button>
+          )}
         </span>
       </div>
     </div>
