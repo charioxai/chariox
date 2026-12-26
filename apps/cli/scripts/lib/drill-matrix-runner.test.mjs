@@ -415,7 +415,7 @@ test("refuses to write matrix reports with secret metadata", async () => {
       reportPath,
       metadata: { apiKey: "sk-this-should-not-be-written" },
     }),
-    /sensitive metadata key/,
+    /drill evidence contains credential material/,
   )
   assert.equal(await exists(reportPath), false)
   await rm(dir, { recursive: true, force: true })
