@@ -577,7 +577,6 @@ export function bootstrap() {
     if (contentReadyPosted || typeof parent?.postMessage !== 'function') return;
     void (async () => {
       await nextFrame();
-      await nextFrame();
       if (bootCallsInFlight > 0) {
         await new Promise(resolve => {
           const done = () => {
@@ -589,15 +588,13 @@ export function bootstrap() {
           bootCallWaiters.add(done);
           if (bootCallsInFlight === 0) done();
         });
+        await nextFrame();
       }
-      await nextFrame();
-      await nextFrame();
       const visualDeadline = Date.now() + 1200;
       while (!contentReadyPosted && !isVisualSettled() && Date.now() < visualDeadline) {
         await nextFrame();
       }
       if (!contentReadyPosted) {
-        await nextFrame();
         postContentReady();
       }
     })();

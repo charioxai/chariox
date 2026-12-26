@@ -722,3 +722,85 @@ test('row 1433: host visibility messages mirror onto document.hidden, document.v
     channel.port1.close(); channel.port2.close();
   }
 });
+
+test('Row 1600: scheduleContentReady reveals settled App views in 1 frame without boot calls and 1 frame after boot calls settle', async t => {
+  function mountWithFrames(initialText) {
+    const listeners = [];
+    const posted = [];
+    const rafQueue = [];
+    let rafCount = 0;
+    const parent = { postMessage: msg => posted.push(msg) };
+    const fakeBody = { innerText: initialText };
+    const sandbox = {
+      parent,
+      MessageChannel,
+      setTimeout,
+      clearTimeout,
+      innerWidth: 800,
+      innerHeight: 600,
+      requestAnimationFrame: fn => {
+        rafCount += 1;
+        rafQueue.push(fn);
+        return rafCount;
+      },
+      document: {
+        body: fakeBody,
+        elementFromPoint: () => null,
+        querySelectorAll: () => [],
+        querySelector: () => null,
+      },
+      addEventListener: (type, listener) => listeners.push([type, listener]),
+    };
+    vm.createContext(sandbox);
+    vm.runInContext('(' + bootstrap.toString() + ')();', sandbox);
+    const deliver = (source, data, ports) => { for (const [, listener] of listeners) listener({ source, data, ports }); };
+    const stepFrame = async () => {
+      const batch = rafQueue.splice(0);
+      for (const fn of batch) fn(0);
+      for (let i = 0; i < 6; i += 1) await new Promise(resolve => setImmediate(resolve));
+    };
+    return { parent, deliver, chariox: sandbox.chariox, posted, fakeBody, stepFrame, getRafCount: () => rafCount };
+  }
+
+  // 1) Settled view with no boot calls reveals after 1 frame (not 5).
+  {
+    const env = mountWithFrames('Ready content');
+    const channel = trackChannel(t);
+    env.deliver(env.parent, portMessage, [channel.port2]);
+    await env.stepFrame();
+    assert.equal(env.posted.filter(m => m?.type === 'chariox.app-view.content-ready').length, 1, 'settled view without boot calls must post content-ready on frame 1');
+    assert.equal(env.getRafCount(), 1, 'no redundant rAF waits after frame 1 when visually settled');
+  }
+
+  // 2) View with an in-flight boot call waits for it, then reveals after 1 paint frame (not 3).
+  {
+    const env = mountWithFrames('Mail');
+    const channel = trackChannel(t);
+    const seen = [];
+    channel.port1.onmessage = ev => seen.push(ev.data);
+    const bootCall = env.chariox.call('view_state', {});
+    env.deliver(env.parent, portMessage, [channel.port2]);
+    await env.stepFrame();
+    assert.equal(env.posted.filter(m => m?.type === 'chariox.app-view.content-ready').length, 0, 'must wait while boot call is in flight');
+    while (seen.length === 0) await new Promise(resolve => setTimeout(resolve, 5));
+    channel.port1.postMessage({ type: 'chariox.app-view.result', id: seen[0].id, ok: true, result: { ok: true } });
+    await bootCall;
+    for (let i = 0; i < 6; i += 1) await new Promise(resolve => setImmediate(resolve));
+    const rafsBeforePaint = env.getRafCount();
+    await env.stepFrame();
+    assert.equal(env.posted.filter(m => m?.type === 'chariox.app-view.content-ready').length, 1, 'must post content-ready after 1 post-boot paint frame');
+    assert.equal(env.getRafCount() - rafsBeforePaint, 0, 'must not schedule redundant extra frames once visually settled');
+  }
+
+  // 3) Unsettled empty view still waits frame-by-frame until content appears.
+  {
+    const env = mountWithFrames('');
+    const channel = trackChannel(t);
+    env.deliver(env.parent, portMessage, [channel.port2]);
+    await env.stepFrame();
+    assert.equal(env.posted.filter(m => m?.type === 'chariox.app-view.content-ready').length, 0, 'empty unsettled body must not post content-ready early');
+    env.fakeBody.innerText = 'Loaded';
+    await env.stepFrame();
+    assert.equal(env.posted.filter(m => m?.type === 'chariox.app-view.content-ready').length, 1, 'must post content-ready once body settles');
+  }
+});
