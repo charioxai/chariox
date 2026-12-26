@@ -1821,8 +1821,10 @@ test("MP-10: a subscription whose observer instance was evicted resyncs (reset w
 
 // MP-08/MP-10: a lazy image far below the view has no bytes yet, but it is an image: Chromium lays it out by its
 // width/height, never as its alt text. Its source travels as a key, so the viewer keeps it an image.
+// Blink's lazy-load margin reaches 8000 px when offline/slow-2g (e.g. --network none containers), so keep lazy fixtures 20000 px below.
+const LAZY_BELOW_VIEW = '<div style="height:20000px"></div>';
 test("MP-10: a lazy image that has not loaded yet still travels with its source key", () => mirrored(
-  `<p>top</p><div style="height:6000px"></div><img id="lazy" loading="lazy" src="/lazy.png" width="30" height="40" alt="A long alternative text">`, async ({ next, evaluate }) => {
+  `<p>top</p>${LAZY_BELOW_VIEW}<img id="lazy" loading="lazy" src="/lazy.png" width="30" height="40" alt="A long alternative text">`, async ({ next, evaluate }) => {
     assert.equal(await evaluate("document.getElementById('lazy').currentSrc"), "", "MP-10: the fixture image has not started loading");
     const image = (await next()).nodes.find(row => row[2] === "img");
     assert.match(image?.[4]?.res ?? "", /^r[0-9]+$/, "MP-10: the pending image has a source key");
@@ -1830,7 +1832,7 @@ test("MP-10: a lazy image that has not loaded yet still travels with its source 
 
 // MP-08/MP-10: currentSrc changes on load without a src/srcset mutation.
 for (const picture of [false, true]) test(`MP-10: a lazy ${picture ? 'picture' : 'srcset image'} updates its key to the selected resource`, () => mirrored(
-  `<p>top</p><div style="height:6000px"></div>${picture ? '<picture><source srcset="/candidate.svg">' : ''}<img id="lazy" loading="lazy" src="/fallback.svg" ${picture ? '' : 'srcset="/candidate.svg 1x, /retina.svg 2x"'} width="30" height="40" alt="lazy">${picture ? '</picture>' : ''}`, async ({ next, evaluate }) => {
+  `<p>top</p>${LAZY_BELOW_VIEW}${picture ? '<picture><source srcset="/candidate.svg">' : ''}<img id="lazy" loading="lazy" src="/fallback.svg" ${picture ? '' : 'srcset="/candidate.svg 1x, /retina.svg 2x"'} width="30" height="40" alt="lazy">${picture ? '</picture>' : ''}`, async ({ next, evaluate }) => {
     assert.equal(await evaluate("document.getElementById('lazy').currentSrc"), "");
     const snapshot = await next(), image = rows(snapshot.nodes).find(row => row.attrs?.id === 'lazy');
     let key = image.res, delivered = [...snapshot.resources];
@@ -1889,7 +1891,7 @@ test("MP-10: a srcset change at viewer density 2 sends the new density-2 candida
 // the page's candidate not drawn yet -> it travels, nothing else loads; drawn, the viewer's loading -> the page's
 // travels; the viewer's loaded (with the page's cookies) -> it travels with its density; the viewer's failed -> the page's stays.
 test("MP-10: an image the page has not drawn yet (lazy, below the view) keeps its own candidate and loads no other", () => mirrored(
-  `<div style="height:6000px"></div><img id="x" loading="lazy" src="/one.svg" srcset="/one.svg 1x, /two.svg 2x" width="30" height="40">`, async ({ next, evaluate, requested }) => {
+  `${LAZY_BELOW_VIEW}<img id="x" loading="lazy" src="/one.svg" srcset="/one.svg 1x, /two.svg 2x" width="30" height="40">`, async ({ next, evaluate, requested }) => {
     const view = imageViews(await next(), ['x']);
     for (let i = 0; i < 3; i++) view.add(await next(300));
     assert.equal(view.now()[0][2], null, 'MP-10: no density-2 candidate travels before the page draws the image');
@@ -7214,7 +7216,7 @@ test('MP-08/MP-10 Row 1449: mirrored cross-origin CSS preserves rules after @imp
 test('MP-08/MP-10/MP-11: decoded images emit chariox-intrinsic, pending/broken omit it, and replacement/error/srcset stay consistent', () => {
   const rectSvg = (w, h, fill) => ({ type: 'image/svg+xml', body: `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><rect width="${w}" height="${h}" fill="#${fill}"/></svg>` });
   return mirrored(
-    `<img id="loaded" src="/a.svg"><img id="broken" src="/missing.svg" chariox-intrinsic="888x888"><img id="retina" srcset="/one.svg 1x, /two.svg 2x" src="/one.svg"><div style="height:6000px"></div><img id="pending" loading="lazy" src="/slow.svg" chariox-intrinsic="999x999">`,
+    `<img id="loaded" src="/a.svg"><img id="broken" src="/missing.svg" chariox-intrinsic="888x888"><img id="retina" srcset="/one.svg 1x, /two.svg 2x" src="/one.svg">${LAZY_BELOW_VIEW}<img id="pending" loading="lazy" src="/slow.svg" chariox-intrinsic="999x999">`,
     async ({ next, evaluate }) => {
       const snap = await next();
       const byId = new Map(rows(snap.nodes).filter(r => r.tag === 'img' && r.attrs?.id).map(r => [r.attrs.id, r]));
