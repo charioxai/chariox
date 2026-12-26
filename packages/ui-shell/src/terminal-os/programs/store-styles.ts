@@ -408,6 +408,12 @@ const STORE_CSS = `
   flex: 1 0 100%;
   justify-items: start;
 }
+.store-detail-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--density-gap);
+}
 .store-install-progress {
   display: inline-flex;
   align-items: center;

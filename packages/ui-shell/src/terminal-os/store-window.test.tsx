@@ -19,7 +19,7 @@ const progressAnswer = (install: Record<string, unknown> | null) => ({
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 35)) })
 
-test("Store window browses, searches, inspects Details with no Uninstall button, and explains a rejected App runtime", async t => {
+test("Store window browses, searches, inspects Details (no Uninstall when not installed), and explains a rejected App runtime", async t => {
   const shell = await mount(t, {})
   const original = shell.kernel.send.bind(shell.kernel)
   const storeRequests: unknown[] = []
@@ -151,7 +151,7 @@ test("Store window browses, searches, inspects Details with no Uninstall button,
   assert.ok(shell.doc.querySelector("[data-store-detail='com.chariox.todo']") !== null)
   assert.ok(shell.doc.querySelector("[data-store-verified]") !== null)
   assert.ok(shell.doc.querySelector("[data-store-access-section]")?.textContent?.includes("Isolated App data"))
-  assert.ok(shell.doc.querySelector("[data-store-action='uninstall']") === null, "Store must never show an Uninstall button")
+  assert.ok(shell.doc.querySelector("[data-store-action='uninstall']") === null, "uninstalled App shows no Uninstall button")
   assert.ok(!shell.doc.querySelector("[data-store-detail]")!.textContent!.includes("Uninstall"))
 
   await shell.click("[data-store-action='install']")
@@ -161,6 +161,145 @@ test("Store window browses, searches, inspects Details with no Uninstall button,
   for (let i = 0; i < 50 && !shell.doc.querySelector(error); i++) await settle()
   assert.equal(shell.doc.querySelector(error)?.textContent, "This machine has no Node.js that Chariox can use. Install Node.js 22 or newer with this machine's package manager, then try again.")
   assert.equal(shell.doc.querySelectorAll("[data-store-action-error]").length, 1)
+})
+
+test("row 2428: Store App page puts Uninstall beside Open (and Update) for installed non-system Apps, opens confirmation, and refreshes back to Install", async t => {
+  const shell = await mount(t, {})
+  const original = shell.kernel.send.bind(shell.kernel)
+  let todoStatus: "installed" | "not_installed" = "installed"
+  let calStatus: "update_available" | "not_installed" = "update_available"
+  const uninstallRequests: unknown[] = []
+  const mkCatalog = () => [
+    {
+      app_id: "com.chariox.todo",
+      display_name: "Todo",
+      summary: "Tasks and checklists",
+      category: "Productivity",
+      version: "1.0.0",
+      publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+      runtime_engine: "node",
+      icon_data_url: svg("#2563eb"),
+      status: todoStatus,
+      ...(todoStatus === "installed" ? { installation_id: "inst-todo", installed_version: "1.0.0", generation: "7" } : {}),
+    },
+    {
+      app_id: "com.chariox.calendar",
+      display_name: "Calendar",
+      summary: "Events and schedules",
+      category: "Productivity",
+      version: "2.0.0",
+      publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+      runtime_engine: "node",
+      icon_data_url: svg("#16a34a"),
+      status: calStatus,
+      ...(calStatus === "update_available" ? { installation_id: "inst-cal", installed_version: "1.0.0", generation: "3" } : {}),
+    },
+    {
+      app_id: "com.chariox.mail",
+      display_name: "Mail",
+      summary: "Read and send email",
+      category: "Communication",
+      version: "1.2.0",
+      publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+      runtime_engine: "node",
+      icon_data_url: svg("#dc2626"),
+      status: "installed",
+      installation_id: "inst-mail",
+      installed_version: "1.2.0",
+      generation: "1",
+    },
+  ]
+
+  shell.kernel.send = async <T,>(request: Parameters<typeof original>[0]): Promise<T> => {
+    if ("UninstallApp" in request) {
+      const payload = request.UninstallApp as { installation_id?: string; expected_generation?: string }
+      uninstallRequests.push(payload)
+      if (payload.installation_id === "inst-todo") todoStatus = "not_installed"
+      if (payload.installation_id === "inst-cal") calStatus = "not_installed"
+      return { AppUninstalled: { installation_id: payload.installation_id, generation: payload.expected_generation ?? "7" } } as T
+    }
+    if ("Store" in request) {
+      const s = request.Store as { action?: string; app_id?: string }
+      if (s.action === "list") {
+        return {
+          Store: {
+            result: {
+              kind: "listed",
+              store_url: "https://store.example",
+              generated_at_ms: 1_800_000_000_000,
+              expires_at_ms: 1_802_592_000_000,
+              publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+              apps: mkCatalog(),
+            },
+          },
+        } as T
+      }
+      if (s.action === "get") {
+        const found = mkCatalog().find(a => a.app_id === s.app_id)
+        if (found) {
+          return {
+            Store: {
+              result: {
+                kind: "app",
+                store_url: "https://store.example",
+                app: {
+                  ...found,
+                  description: `${found.display_name} detail.`,
+                  min_kernel_protocol: 1000,
+                  required_features: [],
+                  package_bytes: 120_000,
+                  access_summary: ["Isolated App data"],
+                },
+              },
+            },
+          } as T
+        }
+      }
+      if (s.action === "progress") return progressAnswer(null) as T
+    }
+    return original<T>(request)
+  }
+
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await settle()
+
+  await shell.click("[data-desktop-builtin='store']")
+  for (let i = 0; i < 100 && !shell.doc.querySelector("[data-store-card='com.chariox.todo']"); i++) await settle()
+
+  // 1) System App (Mail) shows Open, never Uninstall
+  await shell.click("[data-store-card='com.chariox.mail']")
+  for (let i = 0; i < 50 && !shell.doc.querySelector("[data-store-detail='com.chariox.mail']"); i++) await settle()
+  assert.ok(shell.doc.querySelector("[data-store-action='open']") !== null, "system App shows Open")
+  assert.equal(shell.doc.querySelector("[data-store-action='uninstall']"), null, "system App hides Uninstall")
+  await shell.click("[data-store-back]")
+  await settle()
+
+  // 2) Installed App with update_available (Calendar) shows Uninstall beside Update
+  await shell.click("[data-store-card='com.chariox.calendar']")
+  for (let i = 0; i < 50 && !shell.doc.querySelector("[data-store-detail='com.chariox.calendar']"); i++) await settle()
+  assert.ok(shell.doc.querySelector("[data-store-action='update']") !== null, "updateable App shows Update")
+  assert.ok(shell.doc.querySelector("[data-store-action='uninstall']") !== null, "updateable App shows Uninstall beside Update")
+  await shell.click("[data-store-back]")
+  await settle()
+
+  // 3) Installed non-system App (Todo) shows Uninstall beside Open -> clicking opens shared confirm -> uninstalls & refreshes to Install
+  await shell.click("[data-store-card='com.chariox.todo']")
+  for (let i = 0; i < 50 && !shell.doc.querySelector("[data-store-detail='com.chariox.todo']"); i++) await settle()
+  assert.ok(shell.doc.querySelector("[data-store-action='open']") !== null, "installed App shows Open")
+  const uninstallBtn = shell.doc.querySelector<HTMLButtonElement>("[data-store-action='uninstall']")
+  assert.ok(uninstallBtn !== null, "installed non-system App shows Uninstall beside Open")
+  assert.equal(uninstallBtn.textContent, "Uninstall")
+
+  await shell.click("[data-store-action='uninstall']")
+  for (let i = 0; i < 50 && !shell.doc.querySelector("[data-uninstall-app-confirm='inst-todo']"); i++) await settle()
+  assert.ok(shell.doc.querySelector("[data-uninstall-app-confirm='inst-todo']") !== null, "shared UninstallAppConfirm dialog opened")
+
+  await shell.click("[data-action='confirm-uninstall-app']")
+  for (let i = 0; i < 60 && !shell.doc.querySelector("[data-store-action='install']"); i++) await settle()
+  assert.deepEqual(uninstallRequests, [{ installation_id: "inst-todo", expected_generation: "7" }])
+  assert.equal(shell.doc.querySelector("[data-uninstall-app-confirm='inst-todo']"), null, "confirm dialog closed after uninstall")
+  assert.ok(shell.doc.querySelector("[data-store-action='install']") !== null, "Store detail refreshed to Install after uninstall")
+  assert.equal(shell.doc.querySelector("[data-store-action='uninstall']"), null, "Uninstall button gone once App is removed")
 })
 
 test("Store window reads remembered catalog from shared DataStore, refreshes when desktopAppsResource changes, and scopes machine/App selections against stale responses", async t => {

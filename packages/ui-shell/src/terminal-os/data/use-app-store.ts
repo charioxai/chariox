@@ -129,6 +129,7 @@ export function useAppStore(
   navigator: Navigator,
   kernelId: KernelId | null,
   selectedAppId: string | null,
+  refreshRevision = 0,
 ) {
   const dataStore = useOptionalDataStore()
   const catalogView = useOptionalResource(storeCatalogResource, kernelId, undefined)
@@ -172,6 +173,7 @@ export function useAppStore(
   /** This page's own install requests that the kernel has not answered yet. */
   const asking = useRef<Set<string>>(new Set())
   const lastDesktopSigByKernel = useRef<Map<KernelId, string>>(new Map())
+  const lastRefreshRevisionRef = useRef(refreshRevision)
 
   const currentScope = `${kernelId ?? ""}\u0000${selectedAppId ?? ""}`
 
@@ -273,6 +275,15 @@ export function useAppStore(
     }
     void loadDetail(kernelId, selectedAppId)
   }, [kernelId, selectedAppId, loadDetail])
+
+  // Refresh Store state immediately when an App is uninstalled from the shell's confirmation dialog.
+  useEffect(() => {
+    if (refreshRevision === lastRefreshRevisionRef.current) return
+    lastRefreshRevisionRef.current = refreshRevision
+    if (!kernelId) return
+    void loadCatalog(kernelId)
+    if (selectedAppId) void loadDetail(kernelId, selectedAppId)
+  }, [refreshRevision, kernelId, selectedAppId, loadCatalog, loadDetail])
 
   // Refresh Store state automatically when another client installs or uninstalls an App on this kernel.
   useEffect(() => {
