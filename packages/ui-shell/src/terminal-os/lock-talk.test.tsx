@@ -285,3 +285,173 @@ test("Lock settings shows compact inline rows, hides record-voice once a print e
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
   assert.deepEqual(asked.at(-1), { op: "lock", action: "set_hey_phone_while_locked", on: true })
 })
+
+test("row 2429 / tracker #1465: unlocked double-press shows one-line status and Stop in Prompt bar with no floating card, keeps OnGlass listens mark, unifies speaker button, and clears on answered", async t => {
+  const realRaf = globalThis.requestAnimationFrame
+  const realCaf = globalThis.cancelAnimationFrame
+  globalThis.requestAnimationFrame = cb => setTimeout(() => cb(Date.now()), 0) as unknown as number
+  globalThis.cancelAnimationFrame = handle => clearTimeout(handle as unknown as ReturnType<typeof setTimeout>)
+  t.after(() => {
+    globalThis.requestAnimationFrame = realRaf
+    globalThis.cancelAnimationFrame = realCaf
+  })
+  const voicePlayer = { async play() {}, stop() {}, unlock() {}, async close() {} }
+  const shell = await mount(t, { compact: true, localKernelId: id("k1"), url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32", voicePlayer })
+  shell.kernel.voice.configured = true
+  const asked: Record<string, unknown>[] = []
+  let lock: Record<string, unknown> = { ...locked, locked: false, chariox_locked: false, talk_while_locked: false }
+  const send = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    const command = (request as { Device?: { command?: Record<string, unknown> } }).Device?.command
+    if (command?.op !== "lock") return send<T>(request)
+    asked.push(command)
+    if (command.action === "talk" && command.on === false) lock = { ...lock, talk: undefined }
+    return { Device: { result: { op: "lock", lock } } } as T
+  }
+  const emitLock = async (next: Record<string, unknown>) => {
+    lock = next
+    await act(async () => {
+      shell.kernel.emit({
+        event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: JSON.stringify(lock),
+        body: { snapshot: { data: { result: { op: "lock", lock } } } },
+      } as never)
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  }
+
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1065 }))
+  await shell.openRoom()
+  await shell.kernel.pushResources()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+
+  const promptBar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")
+  assert.ok(promptBar, "Prompt bar is mounted")
+  const speakerBtn = promptBar.querySelector<HTMLButtonElement>("[data-action='toggle-mute']")
+  assert.ok(speakerBtn, "speaker button is mounted in Prompt bar")
+  assert.equal(speakerBtn.getAttribute("aria-pressed"), "true", "speaker starts muted before a voice question")
+
+  // Fold the phone prompt bar first to prove unlocked double-press surfaces in the Prompt bar's own place and refolds afterwards.
+  const shellEl = promptBar.closest<HTMLElement>(".shell")
+  assert.ok(shellEl, "shell container is mounted")
+  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='prompt-plus']")!.click() })
+  await act(async () => { shell.doc.querySelector<HTMLButtonElement>("[data-action='hide-prompt']")!.click() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(promptBar.getAttribute("data-phone-folded"), "true", "prompt bar starts folded")
+  assert.equal(shellEl.dataset.phonePromptFolded, "true", "shell gives full height to Browser while prompt bar is folded")
+
+  await emitLock({ ...lock, talk: { state: "listening", agent: "Sol", words: "", levels: [35, 60, 45] } })
+  assert.equal(shell.doc.querySelector("[data-device-lock-screen]"), null, "phone stays unlocked")
+  assert.equal(shell.doc.querySelector(".unlocked-talk-panel"), null, "no floating card covers the page or App")
+  assert.equal(promptBar.getAttribute("data-phone-folded"), "false", "folded prompt bar unfolds into the single-line talk bar")
+  assert.equal(shellEl.dataset.phonePromptFolded, undefined, "shell reserves Prompt bar space during unlocked talk so nothing overlaps the Browser")
+  assert.equal(promptBar.getAttribute("data-unlocked-talk"), "listening")
+  assert.equal(promptBar.querySelector("[data-unlocked-talk-status]")?.textContent, "Listening")
+  assert.ok(shell.doc.title.includes(glassMarks.listens), "kiosk listens glass mark stays active for kiosk_screen.py")
+  assert.ok(promptBar.querySelector(".prompt-unlocked-talk-lead .dictation-waveform"), "live waveform shown inside Prompt bar while listening")
+  assert.equal(speakerBtn.getAttribute("aria-pressed"), "false", "tracker #1465: voice question turns the single speaker button ON")
+  assert.equal(shell.kernel.voiceConversations.filter(c => c.op === "read_aloud").length, 0, "browser read_aloud stays suspended during unlocked double-press so there is no double audio")
+
+  await emitLock({ ...lock, talk: { state: "thinking", agent: "Sol", words: "What is the weather?", answer: "" } })
+  assert.equal(promptBar.getAttribute("data-unlocked-talk"), "thinking")
+  assert.equal(promptBar.querySelector("[data-unlocked-talk-status]")?.textContent, "Thinking…")
+  assert.equal(speakerBtn.getAttribute("aria-pressed"), "false", "speaker stays ON while thinking")
+
+  await emitLock({ ...lock, talk: { state: "answering", agent: "Sol", words: "What is the weather?", answer: "It is clear and cold." } })
+  assert.equal(promptBar.getAttribute("data-unlocked-talk"), "answering")
+  assert.equal(promptBar.querySelector("[data-unlocked-talk-status]")?.textContent, "Speaking…")
+  assert.equal(speakerBtn.getAttribute("aria-pressed"), "false", "tracker #1465: speaker shows ON while double-press answer is spoken")
+  assert.equal(shell.doc.querySelector(".unlocked-talk-panel"), null, "answering renders no floating card over the Browser/App")
+
+  // Tracker #1465: one tap on the speaker button silences immediately and shows OFF.
+  await act(async () => { speakerBtn.click() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(speakerBtn.getAttribute("aria-pressed"), "true", "one tap on speaker button shows OFF at once")
+  assert.deepEqual(asked.at(-1), { op: "lock", action: "talk", on: false }, "tapping speaker OFF silences unlocked double-press immediately")
+  await emitLock({ ...lock, talk: undefined })
+  assert.equal(promptBar.getAttribute("data-unlocked-talk"), null, "prompt bar returns to idle once silenced")
+  assert.equal(promptBar.getAttribute("data-phone-folded"), "true", "folded prompt bar returns to folded after talk ends")
+  assert.equal(shellEl.dataset.phonePromptFolded, "true", "shell returns full height to Browser once unlocked talk ends")
+  assert.ok(!shell.doc.title.includes(glassMarks.listens), "kiosk listens glass mark drops when talk ends")
+  assert.equal(speakerBtn.getAttribute("aria-pressed"), "true", "speaker stays OFF after silencing (single state, no second switch)")
+
+  // Next double-press turns speaker ON again; Stop clears talk while speaker stays ON
+  // without opening an idle read_aloud stream that would block the kernel's next double-press.
+  await emitLock({ ...lock, talk: { state: "listening", agent: "Sol", words: "", levels: [20, 40] } })
+  assert.equal(speakerBtn.getAttribute("aria-pressed"), "false", "next voice question turns speaker button back ON")
+  await shell.click("[data-action='unlocked-talk-stop']")
+  assert.deepEqual(asked.at(-1), { op: "lock", action: "talk", on: false })
+  await emitLock({ ...lock, talk: undefined })
+  assert.equal(promptBar.getAttribute("data-unlocked-talk"), null)
+  assert.equal(speakerBtn.getAttribute("aria-pressed"), "false", "Stop keeps speaker ON")
+  assert.equal(shell.kernel.voiceConversations.filter(c => c.op === "read_aloud").length, 0, "no idle read_aloud opened after double-press so subsequent double-presses stay unblocked")
+
+  // Once spoken ("answered"), the page automatically clears talk state so it goes away by itself.
+  await emitLock({ ...lock, talk: { state: "answered", agent: "Sol", words: "What is the weather?", answer: "It is clear and cold." } })
+  assert.deepEqual(asked.at(-1), { op: "lock", action: "talk", on: false }, "answered state clears itself automatically")
+  assert.equal(promptBar.getAttribute("data-unlocked-talk"), null, "answered state shows no lingering bar or card")
+
+  // Problem states (e.g. no_microphone) surface in the prompt banner with plain wording.
+  await emitLock({ ...lock, talk: { state: "no_microphone", agent: "Sol", words: "" } })
+  assert.match(promptBar.textContent ?? "", /The microphone gives no sound\. Check that it is not muted\./)
+})
+
+test("tracker #1465: double-press defers idle read_aloud until a typed prompt is sent so subsequent double-presses stay unblocked", async t => {
+  const voicePlayer = { async play() {}, stop() {}, unlock() {}, async close() {} }
+  const shell = await mount(t, { compact: true, localKernelId: id("k1"), url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=32", voicePlayer })
+  shell.kernel.voice.configured = true
+  let lock: Record<string, unknown> = { ...locked, locked: false, chariox_locked: false, talk_while_locked: false }
+  const send = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    const command = (request as { Device?: { command?: Record<string, unknown> } }).Device?.command
+    if (command?.op !== "lock") return send<T>(request)
+    if (command.action === "talk" && command.on === false) lock = { ...lock, talk: undefined }
+    return { Device: { result: { op: "lock", lock } } } as T
+  }
+  const emitLock = async (next: Record<string, unknown>) => {
+    lock = next
+    await act(async () => {
+      shell.kernel.emit({
+        event: "kernel_resource_changed", resource: "device_area", params: { area: "lock" }, revision: JSON.stringify(lock),
+        body: { snapshot: { data: { result: { op: "lock", lock } } } },
+      } as never)
+    })
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  }
+
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1065 }))
+  await shell.openRoom()
+  await shell.kernel.pushResources()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+
+  const promptBar = shell.doc.querySelector<HTMLElement>("[data-prompt-bar]")!
+  const speakerBtn = promptBar.querySelector<HTMLButtonElement>("[data-action='toggle-mute']")!
+  assert.equal(speakerBtn.getAttribute("aria-pressed"), "true", "speaker starts OFF")
+
+  // Double-press runs and finishes while a Room is focused: speaker turns ON, but NO idle read_aloud opens on the kernel.
+  await emitLock({ ...lock, talk: { state: "listening", agent: "Sol", words: "", levels: [20, 40] } })
+  assert.equal(speakerBtn.getAttribute("aria-pressed"), "false", "double-press turns speaker ON")
+  await emitLock({ ...lock, talk: { state: "answered", agent: "Sol", words: "Hello", answer: "Hi." } })
+  await emitLock({ ...lock, talk: undefined })
+  assert.equal(speakerBtn.getAttribute("aria-pressed"), "false", "speaker stays ON after double-press ends")
+  assert.equal(
+    shell.kernel.voiceConversations.filter(c => c.op === "read_aloud").length,
+    0,
+    "no idle read_aloud opened after double-press so the kernel's next double-press stays unblocked",
+  )
+
+  // Sending a typed prompt while speaker is ON releases the defer and opens read_aloud immediately.
+  const area = promptBar.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  const setVal = Object.getOwnPropertyDescriptor(shell.doc.defaultView!.HTMLTextAreaElement.prototype, "value")!.set!
+  await act(async () => {
+    setVal.call(area, "Read this typed reply aloud")
+    area.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
+    area.dispatchEvent(new shell.doc.defaultView!.Event("change", { bubbles: true }))
+  })
+  await shell.click(".send-button")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+  assert.equal(
+    shell.kernel.voiceConversations.filter(c => c.op === "read_aloud").length,
+    1,
+    "typed prompt while speaker is ON opens read_aloud so the typed answer speaks aloud",
+  )
+})
