@@ -733,7 +733,8 @@ export class Mirror2 {
   askBehindRead(stream, world) {
     this.forgetAsked(world);
     const bodies = this.host.browser?.responseBodies;
-    if (stream.header?.snapshot_viewport_complete !== 'false') { if (stream.askedFonts) { stream.askedFonts = false; bodies?.forgetFonts(world); } return; }
+    const fontAhead = stream.resetAt > 0 && stream.issued === stream.resetAt && this.fontsDue(stream);
+    if (stream.header?.snapshot_viewport_complete !== 'false' && !fontAhead) { if (stream.askedFonts) { stream.askedFonts = false; bodies?.forgetFonts(world); } return; }
     const late = world.patience ? world.patience() + 1000 : undefined; // the read itself may be answered just before its limit
     const ask = name => this.evaluate(world, `${world.ref}.${name}()`, false, late);
     const answers = new Map(['activeFontKeys', 'loaded', 'textCodePoints'].map(name => [`${world.ref}.${name}()`, ask(name)]));
@@ -1122,6 +1123,7 @@ export class Mirror2 {
     // still keeps the previous page. A new subscription has no previous page to keep.
     // When a live native preview covers this document, yield briefly until FCP so snapshot() does not block
     // Chrome's first paint on the renderer main thread or contend with the preview's initial keyframe.
+    if (reset && !staleBudgetFallback && stream.fontRequirements === true) this.fontSubsets.warm();
     const hasPreview = this.host.compositors?.has?.(tab.tab_id) || [...(this.host.displays?.values?.() ?? [])].some(d => d.tab_id === tab.tab_id && d.tabDisplay);
     const previewHold = stream.previewDocument === tab.document_id && stream.document_id && stream.document_id !== tab.document_id && hasPreview;
     if (!staleBudgetFallback && (previewHold || stream.previewDocument !== tab.document_id && (stream.document_id && stream.document_id !== tab.document_id || !stream.document_id && world.holdInitialPaint))) {
@@ -1164,6 +1166,7 @@ export class Mirror2 {
       assertDocument();
       await this.syncScriptFonts(world, tab);
       if (reset) {
+        if (stream.fontRequirements === true) this.fontSubsets.warm();
         this.forgetAsked(world);
         // A snapshot may reuse local ids. Refuse old inputs/region leases
         // before touching the observer, including resyncs found during drain.
@@ -1314,13 +1317,13 @@ export class Mirror2 {
       const fontsAt = timestamp();
       if (!reset && !this.inputBurst(stream)) await this.refreshFonts(stream, world);
       prunedOnly = !reset && this.prunedSheetsOnly(stream, source);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : (this.bulkReady(stream) || this.initialFontsReady(stream)) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded, !this.bulkReady(stream)) : [];
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : (this.bulkReady(stream) || this.initialFontsReady(stream)) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded, !this.bulkReady(stream), !this.bulkReady(stream)) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       const expandViewportFonts = async () => {
         if (!this.canExpandViewportFonts(stream)) return false;
         await this.evaluate(world, `${world.ref}.expandFontRequirements()`).catch(() => {});
         stream.viewportFontsExpanded = true;
-        const expanded = await processDelta(await this.evaluate(world, `${world.ref}.drain()`, false, undefined, true));
+        const expanded = await processDelta(await drain());
         assertNotCancelled(signal);
         if (expanded.resync) { reset = true; source = await read(); this.register(stream, source); return true; }
         this.register(stream, expanded); source = this.merge(source, expanded);
@@ -1340,9 +1343,10 @@ export class Mirror2 {
           resources = await this.materialize(world, stream, null, source.loaded);
           if (resources.length) break;
         } else if (this.initialFontsReady(stream)) {
-          resources = await this.materialize(world, stream, 'font', source.loaded, true);
+          resources = await this.materialize(world, stream, 'font', source.loaded, true, true);
           if (resources.length) break;
         }
+        if (!this.empty(stream, source)) break;
         const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), deadline - Date.now()));
         const holdContinuation = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
         const polled = this.evaluate(world, holdContinuation ? `${world.ref}.waitDrain(${waitMs},true)` : `${world.ref}.waitDrain(${waitMs})`, true);
@@ -1357,7 +1361,7 @@ export class Mirror2 {
         if (this.empty(stream, source)) {
           if (await expandViewportFonts()) break;
           await this.refreshFonts(stream, world);
-          resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : this.initialFontsReady(stream) ? await this.materialize(world, stream, 'font', more.loaded, true) : [];
+          resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : this.initialFontsReady(stream) ? await this.materialize(world, stream, 'font', more.loaded, true, true) : [];
         }
         if (this.empty(stream, source)) await this.askWheel(stream, world);
       }
@@ -1417,7 +1421,7 @@ export class Mirror2 {
           && !this.frames.hasPendingSheets?.(stream)
           && (stream.movedAt ?? 0) <= (stream.deferredAt ?? 0)
           && Date.now() - (stream.deferredAt ?? 0) < 1500;
-        const holdPrunedForFonts = activeFontsRiding && prunedDeferredOnly;
+        const holdPrunedForFonts = activeFontsRiding && prunedDeferredOnly && !stylingDelta;
         const sheetBudget = stylingDelta && !this.recentInput(stream) ? 4 * RESOURCE_PACKET_BYTES : this.packetBytes(stream);
         if (!holdPrunedForFonts && ((this.sheetsDue(stream) && !(prunedOnly && resources.length)) || (stylingDelta && prunedPending))) {
           sheets.push(...await this.dueSheets(world, stream, replaced, stylingDelta ? sheetBudget : undefined, stylingDelta));
@@ -1555,7 +1559,6 @@ export class Mirror2 {
     if (!follows) this.layoutMoved(stream, tab, layoutKey);
     const wireBytes = this.remember(stream, sequence, wire, reset);
     if (wireBytes >= BULK_PACKET_BYTES) stream.bulkSeq = sequence;
-    if (reset && !fallback && stream.fontRequirements === true && this.fontsDue(stream)) this.fontSubsets.warm();
     if (!reset && packetAffectsRegionLayout(packet.ops)) this.regions.revalidateStreamLeases?.(stream);
     mark('serialize'); this.host.timing?.('mirror2_total', started);
     return wire;
@@ -1875,7 +1878,7 @@ export class Mirror2 {
   // A URL a stylesheet merely mentions waits until the page loads it.
   // MP-08/MP-10: the drain just taken reports the main document's count; a separate evaluate would wait for a
   // busy page's next task before the long poll re-arms.
-  async materialize(main, stream, kind, drained, shownOnly = false) {
+  async materialize(main, stream, kind, drained, shownOnly = false, viewportOnlyFonts = false) {
     const worlds = new Map([[0, main], ...[...stream.frameSlots].map(([slot, entry]) => [slot, entry.child])]);
     let counts = 0; for (const [slot, world] of worlds) counts += !slot && Number.isSafeInteger(drained) ? drained : await this.evaluate(world, `${world.ref}.loadedCount()`).catch(() => 0);
     // A waiting resource is retried once per load count, counted when it is actually attempted: a font-only credit, or a
@@ -1887,7 +1890,14 @@ export class Mirror2 {
     // A jumbo font (over two quiet packets even after subsetting, e.g. Google Symbols) follows the images too.
     const activeFontsBySlot = new Map();
     const viewportFontsBySlot = new Map();
-    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && entry.triedAt !== counts;
+    const bodies = this.host.browser?.responseBodies;
+    const isLoadedInBodies = entry => {
+      const world = worlds.get(entry.slot ?? 0);
+      if (!world || !bodies?.hasLoaded || !entry.url) return false;
+      const unhashed = entry.url.includes('#') ? entry.url.slice(0, entry.url.indexOf('#')) : entry.url;
+      return bodies.hasLoaded(world, entry.url) || (unhashed !== entry.url && bodies.hasLoaded(world, unhashed));
+    };
+    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && (entry.triedAt !== counts || isLoadedInBodies(entry));
     if (!kind || kind === 'font') {
       for (const [slot, world] of worlds) {
         const fontKeys = new Set();
@@ -1942,11 +1952,19 @@ export class Mirror2 {
     };
     // Ahead of pruned CSS (and on the post-reset active-font fast path) only what the screen shows goes:
     // viewport/active fonts (and visible images when kind is null), never jumbo or unused fonts.
+    const hasPendingViewportFonts = () => hasViewportFonts && [...worlds.keys()].some(slot => {
+      const active = activeFontsBySlot.get(slot), viewport = viewportFontsBySlot.get(slot);
+      return [...stream.resources.values()].some(entry =>
+        (entry.slot ?? 0) === slot && entry.kind === 'font' && !entry.jumbo && !entry.sent && entry.state !== 'failed' &&
+        Boolean(viewport ? viewport.has(entry.key) : (!active || active.has(entry.key)))
+      );
+    });
     const hasDueViewportFonts = hasViewportFonts && [...worlds.keys()].some(slot => dueFor(slot, 'viewport-font').length > 0);
-    if ((!hasViewportFonts || !hasDueViewportFonts) && stream.viewportFirst && !stream.viewportFontsExpanded && (stream.resetAt ?? 0) > 0) {
+    if ((!hasViewportFonts || !hasPendingViewportFonts()) && stream.viewportFirst && !stream.viewportFontsExpanded && (stream.resetAt ?? 0) > 0) {
       stream.viewportFontsPending = false;
       stream.viewportFontSeq = Math.max(stream.viewportFontSeq ?? 0, stream.resetAt);
     }
+    if (viewportOnlyFonts && !hasDueViewportFonts) return out;
     const activePasses = hasDueViewportFonts && stream.viewportFirst
       ? ['viewport-font']
       : shownOnly
@@ -1978,7 +1996,7 @@ export class Mirror2 {
         }
       } finally {
         if (pass === 'viewport-font') {
-          stream.viewportFontsPending = [...worlds.keys()].some(slot => dueFor(slot, 'viewport-font').length > 0);
+          stream.viewportFontsPending = hasPendingViewportFonts();
         }
       }
     }
@@ -2169,6 +2187,9 @@ export class Mirror2 {
     // its bytes. Ask the renderer only on the existing fallback cache miss.
     let body = await this.resourceBody(world, entry.url) ?? (unhashedUrl !== entry.url ? await this.resourceBody(world, unhashedUrl) : null);
     if (body) return body;
+    // Do not start a duplicate Network.loadNetworkResource download while Chrome's own request is still in flight.
+    const bodies = this.host.browser?.responseBodies;
+    if (bodies?.isLoading?.(world, entry.url) || (unhashedUrl !== entry.url && bodies?.isLoading?.(world, unhashedUrl))) return undefined;
     // The response index itself proves this exact frame/document fetched
     // the URL. A cache miss retains the existing Resource Timing/tree gate.
     const loadedKeys = await page.loaded(), frameMap = loadedKeys.has(entry.key) ? null : await page.frames();

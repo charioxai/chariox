@@ -165,6 +165,25 @@ export class BrowserResponseBodies {
     }
   }
   forgetFonts(world) { for (const entry of this.loaded.values()) if (entry.sessionId === world.sessionId) entry.ahead = undefined; }
+  isLoading(world, address) {
+    const documentId = world?.documentId ?? world?.frame?.loaderId;
+    if (!documentId || typeof world?.frame?.id !== 'string') return false;
+    const allowed = new Set([key(world.frame.id, documentId)]);
+    for (const child of this.sameOriginChildren(world)) allowed.add(key(child.frameId, child.loaderId));
+    for (const entry of this.requests.values()) {
+      if (entry.sessionId === world.sessionId && allowed.has(key(entry.frameId, entry.loaderId)) && entry.urls.has(address)) return true;
+    }
+    return false;
+  }
+  hasLoaded(world, address) {
+    const documentId = world?.documentId ?? world?.frame?.loaderId;
+    if (!documentId || typeof world?.frame?.id !== 'string') return false;
+    const candidates = [{ frameId: world.frame.id, loaderId: documentId }, ...this.sameOriginChildren(world)];
+    for (const candidate of candidates) {
+      if (this.loaded.has(key(world.sessionId, candidate.frameId, candidate.loaderId, address))) return true;
+    }
+    return false;
+  }
   async read(world, address, maxBytes = MAX_RESPONSE_BODY_BYTES) {
     const documentId = world.documentId ?? world.frame?.loaderId;
     if (!documentId || typeof world.frame?.id !== 'string') return null;

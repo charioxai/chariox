@@ -7985,20 +7985,36 @@ test('Row 1449: pruned first-paint full-sheet backfills yield to ready fonts and
   const ps2 = await mScroll.next(sScroll, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
   assert.equal((ps2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'post-reset scroll must flush prunedFull sheet immediately');
 
-  // 5. When active non-jumbo fonts ride on the first quiet delta packet (even alongside a hydration attr delta),
+  // 5. When active non-jumbo fonts ride on a quiet delta packet (no styling DOM delta),
   // prunedFull backfills yield by one packet so required fonts land before FIRST_FONTS_MS without bundling a huge
-  // full stylesheet into the font packet. User input (recentInput), post-reset scroll, and unused/deferred fonts
-  // never hold prunedFull back.
+  // full stylesheet into the font packet. A styling DOM delta (hydration class/children), user input (recentInput),
+  // post-reset scroll, and unused/deferred fonts flush prunedFull immediately so hydrated DOM never paints unstyled.
   const fontRes = { key: 'f1', resource_id: 'hf1', mime_type: 'font/woff2', data_base64: 'd09GMgABAAAAAA==' };
   const fontRes2 = { key: 'f2', resource_id: 'hf2', mime_type: 'font/woff2', data_base64: 'd09GMgABAAAAAQ==' };
-  const attachFontEval = (mirror, activeKeys, deltaFn) => {
+  const attachFontEval = (mirror, activeKeys, deltaFn, viewportKeys = null) => {
     mirror.evaluate = async (_w, expr) => {
-      if (expr.includes('.activeFontKeys()')) return { active: activeKeys };
+      if (expr.includes('.activeFontKeys()')) return viewportKeys ? { active: activeKeys, viewport: viewportKeys } : { active: activeKeys };
       if (expr.includes('.drain(') || expr.includes('.waitDrain(')) return deltaFn();
       return [];
     };
   };
-  let fontDeltaSeq = 0;
+  const sFontQuiet = makeStream({
+    fontRequirements: true,
+    resources: new Map([
+      ['f1', { key: 'f1', kind: 'font', url: 'https://example.test/inter.woff2', state: 'ok', sent: false, resource: fontRes }],
+    ]),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}/*pruned-full*/', prunedFull: true }],
+  });
+  const mFontQuiet = makeMirror(sFontQuiet);
+  attachFontEval(mFontQuiet, ['f1'], () => baseDelta);
+  const pfq2 = await mFontQuiet.next(sFontQuiet, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.deepEqual((pfq2.resources ?? []).map(r => r.key), ['f1'], 'pkt 2 must ship active font f1');
+  assert.equal((pfq2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), false, 'pkt 2 must not bundle prunedFull CSS on top of quiet riding active fonts');
+  assert.equal(sFontQuiet.deferredSheets.length, 1, 'prunedFull sheet stays queued for pkt 3');
+  const pfq3 = await mFontQuiet.next(sFontQuiet, { subscription_id: 's', generation: 1, after_sequence: pfq2.sequence, wait_ms: 50 }, 'owner');
+  assert.equal((pfq3.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'pkt 3 delivers prunedFull CSS immediately after active fonts');
+
+  // 5-hydration. A styling DOM delta (e.g. Next.js hydration class/children) must flush prunedFull alongside active fonts.
   const sFontDom = makeStream({
     fontRequirements: true,
     resources: new Map([
@@ -8007,15 +8023,10 @@ test('Row 1449: pruned first-paint full-sheet backfills yield to ready fonts and
     deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}/*pruned-full*/', prunedFull: true }],
   });
   const mFontDom = makeMirror(sFontDom);
-  attachFontEval(mFontDom, ['f1'], () => fontDeltaSeq++ === 0
-    ? { ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'class', value: 'hydrated' }] }
-    : baseDelta);
+  attachFontEval(mFontDom, ['f1'], () => ({ ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'class', value: 'hydrated' }] }));
   const pfd2 = await mFontDom.next(sFontDom, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
-  assert.deepEqual((pfd2.resources ?? []).map(r => r.key), ['f1'], 'pkt 2 must ship active font f1');
-  assert.equal((pfd2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), false, 'pkt 2 must not bundle prunedFull CSS on top of riding active fonts');
-  assert.equal(sFontDom.deferredSheets.length, 1, 'prunedFull sheet stays queued for pkt 3');
-  const pfd3 = await mFontDom.next(sFontDom, { subscription_id: 's', generation: 1, after_sequence: pfd2.sequence, wait_ms: 50 }, 'owner');
-  assert.equal((pfd3.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'pkt 3 delivers prunedFull CSS immediately after active fonts');
+  assert.deepEqual((pfd2.resources ?? []).map(r => r.key), ['f1'], 'pkt 2 ships active font f1 alongside hydration');
+  assert.equal((pfd2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'styling hydration delta must flush prunedFull in the same packet as active fonts');
 
   // 5a. Recent user input + styling delta must flush prunedFull immediately even if a font is unsent.
   const sFontInput = makeStream({
@@ -8061,29 +8072,48 @@ test('Row 1449: pruned first-paint full-sheet backfills yield to ready fonts and
   assert.equal((pdf2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'unused/deferred fonts must not hold prunedFull CSS');
 
   // 5d. Immediately after a bulk navigation reset (bulkSeq === resetAt, acked < resetAt),
-  // a pipelined credit pipelines active fonts without waiting for the reset ack, while
-  // unused fonts, images, prunedFull CSS, and subsequent unacked credits stay gated.
+  // a pipelined credit pipelines narrowed viewport-visible fonts without waiting for the reset ack,
+  // while non-narrowed pages, off-screen/unused fonts, images, prunedFull CSS, and subsequent unacked credits stay gated.
   const sPostReset = makeStream({
     fontRequirements: true,
+    viewportFirst: true,
     issued: 2,
     resetAt: 2,
     acked: 1,
     bulkSeq: 2,
     resources: new Map([
       ['f1', { key: 'f1', kind: 'font', url: 'https://example.test/inter.woff2', state: 'ok', sent: false, resource: fontRes }],
-      ['f2', { key: 'f2', kind: 'font', url: 'https://example.test/unused.woff2', state: 'ok', sent: false, resource: fontRes2 }],
+      ['f2', { key: 'f2', kind: 'font', url: 'https://example.test/inter-italic.woff2', state: 'ok', sent: false, resource: fontRes2 }],
       ['img1', { key: 'img1', kind: 'image', url: 'https://example.test/hero.png', state: 'ok', sent: false, resource: { key: 'img1', resource_id: 'img1', mime_type: 'image/png', data_base64: 'AAAA' } }],
     ]),
     deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}/*pruned-full*/', prunedFull: true }],
   });
   const mPostReset = makeMirror(sPostReset);
-  attachFontEval(mPostReset, ['f1'], () => baseDelta);
+  attachFontEval(mPostReset, ['f1', 'f2'], () => baseDelta, ['f1']);
   const ppr2 = await mPostReset.next(sPostReset, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
-  assert.deepEqual((ppr2.resources ?? []).map(r => r.key), ['f1'], 'only active font pipelines ahead of reset ack');
+  assert.deepEqual((ppr2.resources ?? []).map(r => r.key), ['f1'], 'only narrowed viewport font pipelines ahead of reset ack');
   assert.equal((ppr2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), false, 'prunedFull stays deferred while reset is unacked');
+  // A non-narrowed page (all active fonts already visible) waits for reset ack instead of splitting fonts from prunedFull/hydration.
+  const sPostResetUnnarrowed = makeStream({
+    fontRequirements: true,
+    viewportFirst: true,
+    issued: 2,
+    resetAt: 2,
+    acked: 1,
+    bulkSeq: 2,
+    resources: new Map([
+      ['f1', { key: 'f1', kind: 'font', url: 'https://example.test/inter.woff2', state: 'ok', sent: false, resource: fontRes }],
+    ]),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}/*pruned-full*/', prunedFull: true }],
+  });
+  const mPostResetUnnarrowed = makeMirror(sPostResetUnnarrowed);
+  attachFontEval(mPostResetUnnarrowed, ['f1'], () => ({ ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'data-tick', value: '1' }] }), ['f1']);
+  const pprUn = await mPostResetUnnarrowed.next(sPostResetUnnarrowed, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.equal((pprUn.resources ?? []).length, 0, 'non-narrowed page must not pipeline unacked fonts ahead of bulkReady');
   // A second unacked credit does not re-trigger the post-reset font fast path (initialFontSeq > resetAt).
   const sPostResetDone = makeStream({
     fontRequirements: true,
+    viewportFirst: true,
     issued: 3,
     resetAt: 2,
     acked: 1,
@@ -8094,7 +8124,7 @@ test('Row 1449: pruned first-paint full-sheet backfills yield to ready fonts and
     ]),
   });
   const mPostResetDone = makeMirror(sPostResetDone);
-  attachFontEval(mPostResetDone, ['f2'], () => ({ ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'data-tick', value: '1' }] }));
+  attachFontEval(mPostResetDone, ['f1', 'f2'], () => ({ ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'data-tick', value: '1' }] }), ['f1']);
   const ppr3 = await mPostResetDone.next(sPostResetDone, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
   assert.equal((ppr3.resources ?? []).length, 0, 'post-reset font fast path fires at most once per reset');
 });
@@ -8599,7 +8629,7 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
   };
   html2.ownerDocument = doc2; body2.ownerDocument = doc2; body2.getElementsByTagName = () => [];
   const win2 = {
-    ...win, document: doc2,
+    ...win, __charioxMirror2: undefined, document: doc2,
     get scrollX() { return 0; }, get scrollY() { return 0; },
   };
   win2.window = win2; win2.top = win2; win2.globalThis = win2; doc2.defaultView = win2;
@@ -8607,8 +8637,114 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
   const obs2 = win2.__charioxMirror2.get('vp2');
   obs2.snapshot([], { viewport_first: true });
   const readsAfterSnap = rectReads;
+  assert.ok(readsAfterSnap > 0, 'initial snapshot on complete page must scan viewport fonts');
   obs2.drain();
   obs2.drain();
   assert.equal(rectReads, readsAfterSnap, 'non-narrowed viewport_first page must auto-clear viewportFontOnly and never re-scan layout on subsequent drains');
   obs2.dispose();
+
+  // Cache key includes root.readyState: a snapshot taken while readyState === 'loading' with cached loaded fonts
+  // must re-evaluate once readyState advances to 'complete' instead of sticking on cached null.
+  doc2.readyState = 'loading';
+  const obs3 = win2.__charioxMirror2.get('vp3');
+  obs3.snapshot([], { viewport_first: true });
+  const readsWhileLoading = rectReads;
+  doc2.readyState = 'complete';
+  obs3.drain();
+  assert.ok(rectReads > readsWhileLoading, 'advancing readyState from loading to complete must invalidate viewportFontCache and re-evaluate');
+  const readsAfterComplete = rectReads;
+  obs3.drain();
+  assert.equal(rectReads, readsAfterComplete, 'after re-evaluating at complete, non-narrowed page auto-clears viewportFontOnly');
+  obs3.dispose();
+
+  // In-flight font in responseBodies.isLoading() must not trigger cached() (Network.loadNetworkResource)
+  // and must keep viewportFontsPending true until finished, then retry via hasLoaded() even if loadedCount is unchanged.
+  let loading = true, loadedInBodies = false, cachedCalls = 0;
+  const woff2Stub = Buffer.from('wOF2' + 'A'.repeat(60));
+  const flightMirror = new Mirror2({
+    host: {
+      protection: 'p', generation: 1, pageSize, scales: new Map(), tabs: new Map(),
+      browser: {
+        responseBodies: {
+          isLoading: (_w, u) => loading && u.endsWith('/r1.woff2'),
+          hasLoaded: (_w, u) => loadedInBodies && u.endsWith('/r1.woff2'),
+          read: async (_w, u) => loadedInBodies && u.endsWith('/r1.woff2') ? woff2Stub : null,
+        },
+      },
+    },
+    require: () => {}, streams: new Map(),
+  });
+  flightMirror.cached = async () => { cachedCalls++; return woff2Stub; };
+  flightMirror.evaluate = async (_, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1'] };
+    if (expr.includes('.loadedCount()')) return 5;
+    if (expr.includes('.loaded()')) return [];
+    return null;
+  };
+  flightMirror.resourceTree = async () => ({ frameTree: { frame: { id: 'F' }, resources: [{ url: 'https://example.test/r1.woff2' }] } });
+  const flightStream = {
+    issued: 1, resetAt: 1, acked: 1, bulkSeq: 1, viewportFirst: true, fontRequirements: true,
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'font', url: 'https://example.test/r1.woff2', state: 'new', sent: false, tries: 0 }],
+      ['r2', makeEntry('r2')],
+    ]),
+    frameSlots: new Map(), movedAt: 0, inputAt: 0,
+  };
+  const fp1 = await flightMirror.materialize({ ref: 'obs', sessionId: 'S', frame: { id: 'F', loaderId: 'D' } }, flightStream, null, 5, false);
+  assert.deepEqual(fp1, [], 'in-flight viewport font waits without launching duplicate cached() fetch');
+  assert.equal(cachedCalls, 0, 'in-flight resource must never call Network.loadNetworkResource');
+  assert.equal(flightStream.viewportFontsPending, true, 'waiting viewport font must keep viewportFontsPending true');
+  assert.equal(flightMirror.canExpandViewportFonts({ ...flightStream, acked: 2 }), false, 'must not expand while viewport font is still waiting');
+  loading = false; loadedInBodies = true;
+  const fp2 = await flightMirror.materialize({ ref: 'obs', sessionId: 'S', frame: { id: 'F', loaderId: 'D' } }, flightStream, null, 5, false);
+  assert.deepEqual(fp2.map(r => r.key), ['r1'], 'once responseBodies.hasLoaded becomes true, waiting font delivers immediately even with unchanged loadedCount');
+  assert.equal(flightStream.viewportFontsPending, false);
+  flightMirror.fontSubsets.close();
+
+  // Reviewer P2: expandViewportFonts in the long-poll loop honors holdContinuation (drain(true)) and breaks
+  // immediately without falling into waitDrain(500).
+  const evalCalls = [];
+  let expandedFlag = false;
+  const p2Policy = { display_masked: false, targets: [] };
+  const p2Tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const p2Stream = {
+    id: 's', tab_id: 't', scope: 'viewer', issued: 2, resetAt: 1, acked: 1, bulkSeq: 1,
+    viewportFirst: true, fontRequirements: true, viewportFontSeq: 2, viewportFontsPending: false, viewportFontsExpanded: false,
+    document_id: 'D1', policy: p2Policy, fallback: null, layoutKey: '1280x720@1',
+    header: { snapshot_complete: 'false', snapshot_viewport_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+    sentScroll: [0, 0], pageScroll: '[0,0]',
+    resources: new Map([['r1', { ...makeEntry('r1'), sent: true }]]),
+    attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', movedAt: 0, inputAt: Date.now(), deferredSheets: [],
+  };
+  const p2Host = {
+    generation: 1, pageSize, scales: new Map([['t', 1]]), protection: p2Policy,
+    browser: { connection: { isOpen: () => true, send: async () => ({ frameTree: { frame: { loaderId: 'D1' } } }) }, documentIdsByTarget: new Map([['T', 'D1']]), appTabs: { flushDrafts: async () => false } },
+    mirrorTarget: async () => p2Tab, timing: Object.assign(() => {}, { event() {} }),
+  };
+  const p2Mirror = new Mirror2({ host: p2Host, require: () => p2Stream, streams: new Map([['s', p2Stream]]) });
+  p2Stream.layoutKey = p2Mirror.layoutKey('t');
+  p2Mirror.world = async () => ({ connection: p2Host.browser.connection, sessionId: 'S1', frame: { loaderId: 'D1', url: p2Tab.url }, ref: 'obs' });
+  let syncCalls = 0;
+  p2Mirror.syncScriptFonts = async () => { if (++syncCalls === 2) p2Stream.acked = 2; }; // ack lands inside the while loop before expandViewportFonts
+  p2Mirror.tiles = async () => [];
+  p2Mirror.evaluate = async (_w, expr) => {
+    evalCalls.push(expr);
+    if (expr.includes('.expandFontRequirements()')) { expandedFlag = true; return true; }
+    if (expr.includes('.drain(')) {
+      return {
+        ops: expandedFlag ? [{ op: 'fonts', id: 'n1', required: ['h1', 'h2'] }] : [],
+        sheets: [], resources: [], changed: [], scroll: [0, 0],
+        snapshot_complete: false, snapshot_viewport_complete: true, font_failures: [],
+        focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, loaded: 1,
+      };
+    }
+    if (expr.includes('.waitDrain(')) throw new Error('must not stall in waitDrain after expandViewportFonts drained op:fonts');
+    return [];
+  };
+  const p2Pkt = await p2Mirror.packet(p2Stream, { subscription_id: 's', generation: 1, after_sequence: 1 }, 'viewer', undefined, Date.now() + 2000);
+  assert.ok(evalCalls.includes('obs.drain(true)'), 'expandViewportFonts must use drain(true) when inputBurst/holdContinuation is active');
+  assert.ok(!evalCalls.some(e => e.includes('.waitDrain(')), 'must break out of long-poll immediately after draining expanded op:fonts');
+  assert.ok((p2Pkt.ops ?? []).some(op => op.op === 'fonts' && op.required?.length === 2), 'expanded op:fonts delivered immediately');
+  p2Mirror.fontSubsets.close();
 });

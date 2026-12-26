@@ -157,3 +157,16 @@ test('the fonts a loading document has finished are asked for ahead, and a read 
  c.forgetFonts(w);await c.read(w,at('a'));assert.deepEqual(asked,['a','evicted','evicted','a'],'the bytes are not kept once the page is shown');
  for(let i=0;i<40;i++)finish(`f${i}`);asked.length=0;c.askFonts(w);assert.equal(asked.length,16,'at most 16 at a time');
 });
+
+test('isLoading and hasLoaded track in-flight vs finished requests scoped to the document and same-origin children',()=>{
+ const c=new BrowserResponseBodies(),w=world({}),otherDoc=world({},'S','F','D2');
+ const url='https://site.example/inter.woff2';
+ c.observe({method:'Network.requestWillBeSent',sessionId:'S',params:{requestId:'r1',frameId:'F',loaderId:'D',type:'Font',request:{url}}});
+ assert.equal(c.isLoading(w,url),true,'in-flight request is loading for matching document');
+ assert.equal(c.isLoading(otherDoc,url),false,'different document loader is isolated');
+ assert.equal(c.hasLoaded(w,url),false,'in-flight request is not loaded yet');
+ c.observe({method:'Network.loadingFinished',sessionId:'S',params:{requestId:'r1'}});
+ assert.equal(c.isLoading(w,url),false,'completed request is no longer loading');
+ assert.equal(c.hasLoaded(w,url),true,'completed request is marked loaded');
+ assert.equal(c.hasLoaded(otherDoc,url),false,'loaded status stays scoped to document');
+});

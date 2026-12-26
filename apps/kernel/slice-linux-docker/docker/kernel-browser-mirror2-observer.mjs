@@ -2316,12 +2316,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         if (text) addCodes(text);
       };
-      const queue = [root.body ?? root.documentElement], deadline = performance.now() + 15;
-      let scanned = 0, truncated = false;
+      const queue = [root.body ?? root.documentElement], deadline = performance.now() + 40;
+      let scanned = 0, visited = 0, truncated = false;
       const visitFontEl = el => {
-        if (++scanned > 2500 || ((scanned & 63) === 0 && performance.now() > deadline)) { truncated = true; return; }
+        if (++visited > 15000 || ((visited & 127) === 0 && performance.now() > deadline)) { truncated = true; return; }
         if (el.shadowRoot && queue.length < 64) queue.push(el.shadowRoot);
         if (SKIP_FONT_SCAN.has(el.localName?.toLowerCase())) return;
+        if (++scanned > 5000) { truncated = true; return; }
         const r = el.getBoundingClientRect();
         if (!(r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw)) return;
         let text = '';
@@ -2385,15 +2386,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!fonts) return null;
       let count = 0;
       for (const font of fonts) if (font.status === 'loaded' || font.status === 'loading') count++;
-      const status = fonts.status;
-      if (viewportFontCache && viewportFontCache.status === status && viewportFontCache.count === count) return viewportFontCache.faces;
+      const status = fonts.status, readyState = root.readyState;
+      if (viewportFontCache && viewportFontCache.status === status && viewportFontCache.count === count && viewportFontCache.readyState === readyState) return viewportFontCache.faces;
       const faces = viewportFontFaces(root);
       if (!faces) {
-        if (status === 'loaded' && root.readyState !== 'loading') clearViewportFontOnly();
-        else viewportFontCache = { status, count, faces: null };
+        if (status === 'loaded' && readyState !== 'loading') clearViewportFontOnly();
+        else viewportFontCache = { status, count, readyState, faces: null };
         return null;
       }
-      viewportFontCache = { status, count, faces };
+      viewportFontCache = { status, count, readyState, faces };
       return faces;
     };
     const expandFontRequirements = () => { clearViewportFontOnly(); return true; };
