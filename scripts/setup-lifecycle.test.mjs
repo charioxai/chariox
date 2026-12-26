@@ -20,6 +20,7 @@ import {
   pathsForHost,
   runLifecycle,
   snapshotPreExisting,
+  teardownCreatedArtifacts,
 } from "./drills/setup-lifecycle.mjs"
 import {
   chooseOfflineModelReply,
@@ -66,21 +67,62 @@ test("parseArgs validates --setup or --bundle-dir, URL scheme, --model, --leave-
   assert.throws(() => parseArgs(["--unknown", "1"]), /Invalid argument/)
 })
 
-test("assertBareHost refuses root and hosts that already have Chariox installed", () => {
+test("assertBareHost refuses root and hosts that already have Chariox installed or leftover artifacts", () => {
   assert.throws(() => assertBareHost({ uid: 0, home: "/root", exists: () => false }), /non-root user/)
   const paths = pathsForHost("/home/customer", 1000)
-  assert.throws(
-    () => assertBareHost({ uid: 1000, home: "/home/customer", exists: p => p === paths.root }),
-    /already has Chariox/,
-  )
-  assert.throws(
-    () => assertBareHost({ uid: 1000, home: "/home/customer", exists: p => p === paths.state }),
-    /already has Chariox/,
-  )
+  for (const leftover of [
+    paths.root,
+    paths.state,
+    paths.nodeDir,
+    paths.buildToolchainDir,
+    paths.providersDir,
+    paths.cliLink,
+    paths.unitFile,
+    "/etc/apparmor.d/chariox-bwrap",
+    "/usr/lib/chariox/browser",
+  ]) {
+    assert.throws(
+      () => assertBareHost({ uid: 1000, home: "/home/customer", exists: p => p === leftover }),
+      err => err.message.includes("already has Chariox") && err.message.includes(leftover),
+      `must refuse host when ${leftover} exists and name the path`,
+    )
+  }
   assert.equal(
     assertBareHost({ uid: 1000, home: "/home/customer", exists: () => false }).root,
     paths.root,
   )
+})
+
+test("teardownCreatedArtifacts removes run-created Node.js, build-toolchain, providers, and system files while keeping pre-existing ones", () => {
+  const paths = pathsForHost("/home/customer", 1000)
+  const preExisting = snapshotPreExisting(paths, p => p === "/etc/apparmor.d/chariox-bwrap")
+  const present = new Set([
+    paths.root,
+    paths.state,
+    paths.workDir,
+    paths.nodeDir,
+    paths.buildToolchainDir,
+    paths.providersDir,
+    "/etc/apparmor.d/chariox-bwrap",
+    "/usr/lib/chariox/browser",
+  ])
+  const removed = []
+  const removedSystem = []
+  teardownCreatedArtifacts({
+    paths,
+    preExisting,
+    exists: p => present.has(p),
+    remove: p => { removed.push(p); present.delete(p) },
+    removeSystem: p => { removedSystem.push(p); present.delete(p) },
+    rmdirIfEmpty: () => {},
+  })
+  assert.ok(removed.includes(paths.nodeDir))
+  assert.ok(removed.includes(paths.buildToolchainDir))
+  assert.ok(removed.includes(paths.providersDir))
+  assert.deepEqual(removedSystem, ["/usr/lib/chariox/browser"])
+  assert.equal(present.has("/etc/apparmor.d/chariox-bwrap"), true, "pre-existing host file must be preserved")
+  assert.equal(present.has(paths.nodeDir), false)
+  assert.equal(present.has(paths.providersDir), false)
 })
 
 test("findUninstallLeftovers catches every Chariox artifact, drop-in, Node.js, build-toolchain, host file, and lingering process", () => {
@@ -363,6 +405,7 @@ test("runLifecycle writes RED summary.json and returns exitCode 1 when 1-install
     runSeconds: 0,
     home,
     uid: 1000,
+    exists: p => p.startsWith(home) && pathEntryExists(p),
     createControlPlane: () => ({
       apiUrl: "http://127.0.0.1:1",
       approvals: [],
@@ -434,8 +477,8 @@ elif [[ "$cmd" == systemd-run* ]]; then
   printf '{"verdict":"%s","good":%d,"bad":%d}\\n' '${verdict}' '${verdict === "GREEN" ? 1 : 0}' '${verdict === "GREEN" ? 0 : 1}' > "${remoteRoot}/evidence/summary.json"
   : > "${remoteRoot}/run.stdout"
   : > "${remoteRoot}/run.stderr"
-elif [[ "$cmd" == "systemctl --user is-active"* ]]; then
-  exit 1
+elif [[ "$cmd" == "systemctl --user show"* ]]; then
+  printf 'inactive\\n'
 elif [[ "$cmd" == "systemctl --user reset-failed"* ]]; then
   exit 0
 elif [[ "$cmd" == cd*tar* ]]; then
@@ -478,8 +521,8 @@ elif [[ "$cmd" == cat* ]]; then
 elif [[ "$cmd" == systemd-run* ]]; then
   : > "${earlyRemote}/run.stdout"
   printf 'error: This host already has Chariox; row 2302 requires a bare host.\\n' > "${earlyRemote}/run.stderr"
-elif [[ "$cmd" == "systemctl --user is-active"* ]]; then
-  exit 1
+elif [[ "$cmd" == "systemctl --user show"* ]]; then
+  printf 'inactive\\n'
 elif [[ "$cmd" == "systemctl --user reset-failed"* ]]; then
   exit 0
 elif [[ "$cmd" == cd*tar* ]]; then
@@ -489,6 +532,9 @@ elif [[ "$cmd" == rm*-rf* ]]; then
 fi
 `)
   await chmod(earlySsh, 0o755)
+  // Seed a stale GREEN summary.json to verify the runner clears it before starting.
+  await mkdir(join(earlyOut, "evidence"), { recursive: true })
+  await writeFile(join(earlyOut, "evidence/summary.json"), JSON.stringify({ verdict: "GREEN", good: 99, bad: 0 }))
   const earlyRun = spawnSync("bash", [
     RUNNER,
     "--ssh", earlySsh,
@@ -503,6 +549,106 @@ fi
   assert.match(earlyRun.stderr, /summary\.json missing/)
   assert.match(earlyRun.stderr, /This host already has Chariox/)
 
+  // SSH failure during polling must not be mistaken for unit inactive or delete REMOTE_DIR under a running drill.
+  const dropOut = join(dir, "out-drop")
+  const dropRemote = join(dir, "remote-drop")
+  const dropCleaned = join(dir, "drop-cleaned")
+  const dropSsh = join(dir, "ssh-drop.sh")
+  await writeFile(dropSsh, `#!/usr/bin/env bash
+set -euo pipefail
+cmd="$*"
+if [[ "$cmd" == mkdir* ]]; then
+  mkdir -p "${dropRemote}/evidence"
+elif [[ "$cmd" == cat* ]]; then
+  cat > "${dropRemote}/setup-lifecycle"
+elif [[ "$cmd" == systemd-run* ]]; then
+  exit 0
+elif [[ "$cmd" == "systemctl --user show"* ]]; then
+  exit 255
+elif [[ "$cmd" == "systemctl --user stop"* ]]; then
+  exit 255
+elif [[ "$cmd" == rm*-rf* ]]; then
+  touch "${dropCleaned}"
+  rm -rf "${dropRemote}"
+fi
+`)
+  await chmod(dropSsh, 0o755)
+  const dropRun = spawnSync("bash", [
+    RUNNER,
+    "--ssh", dropSsh,
+    "--setup", "https://example.test/install.sh",
+    "--evidence", dropOut,
+    "--run-seconds", "1",
+  ], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      CHARIOX_SETUP_LIFECYCLE_BIN: fakeBin,
+      CHARIOX_SETUP_LIFECYCLE_POLL_SECONDS: "0",
+      CHARIOX_SETUP_LIFECYCLE_SSH_FAIL_LIMIT: "2",
+    },
+  })
+  assert.equal(dropRun.status, 1)
+  assert.match(dropRun.stderr, /lost SSH connection while polling/)
+  assert.equal(pathEntryExists(dropCleaned), false, "runner must not delete remote dir while unit cannot be confirmed stopped")
+
+  // Interrupted runner stops the systemd unit and waits for inactive before removing REMOTE_DIR.
+  const intOut = join(dir, "out-int")
+  const intRemote = join(dir, "remote-int")
+  const intLog = join(dir, "int-events.log")
+  const intStoppedFlag = join(dir, "int-unit-stopped")
+  const intSsh = join(dir, "ssh-int.sh")
+  await writeFile(intSsh, `#!/usr/bin/env bash
+set -euo pipefail
+cmd="$*"
+if [[ "$cmd" == mkdir* ]]; then
+  mkdir -p "${intRemote}/evidence"
+elif [[ "$cmd" == cat* ]]; then
+  cat > "${intRemote}/setup-lifecycle"
+elif [[ "$cmd" == systemd-run* ]]; then
+  echo "started" >> "${intLog}"
+elif [[ "$cmd" == "systemctl --user show"* ]]; then
+  if [[ -f "${intStoppedFlag}" ]]; then
+    printf 'inactive\\n'
+  else
+    printf 'active\\n'
+  fi
+elif [[ "$cmd" == "systemctl --user stop"* ]]; then
+  echo "stopped" >> "${intLog}"
+  touch "${intStoppedFlag}"
+elif [[ "$cmd" == "systemctl --user reset-failed"* ]]; then
+  echo "reset" >> "${intLog}"
+elif [[ "$cmd" == rm*-rf* ]]; then
+  echo "removed" >> "${intLog}"
+  rm -rf "${intRemote}"
+fi
+`)
+  await chmod(intSsh, 0o755)
+  const intRun = spawnSync("bash", [
+    "-c",
+    `bash "${RUNNER}" --ssh "${intSsh}" --setup "https://example.test/install.sh" --evidence "${intOut}" --run-seconds 1 &
+pid=$!
+for _ in $(seq 1 40); do
+  grep -qx started "${intLog}" 2>/dev/null && break
+  sleep 0.05
+done
+kill -TERM "$pid"
+wait "$pid"`,
+  ], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      CHARIOX_SETUP_LIFECYCLE_BIN: fakeBin,
+      CHARIOX_SETUP_LIFECYCLE_POLL_SECONDS: "1",
+      CHARIOX_SETUP_LIFECYCLE_STOP_WAIT_SECONDS: "5",
+    },
+  })
+  assert.notEqual(intRun.status, 0)
+  const intEvents = (await readFile(intLog, "utf8")).trim().split("\n")
+  assert.ok(intEvents.includes("stopped"), `expected unit stop on TERM, got ${intEvents.join(",")}`)
+  assert.ok(intEvents.includes("removed"), `expected remote cleanup after stop, got ${intEvents.join(",")}`)
+  assert.ok(intEvents.indexOf("stopped") < intEvents.indexOf("removed"), `unit must stop before remote dir removal: ${intEvents.join(",")}`)
+
   for (const badSsh of [join(dir, "missing-ssh.sh"), dir]) {
     const badArg = spawnSync("bash", [RUNNER, "--ssh", badSsh, "--setup", "https://example.test/install.sh", "--evidence", join(dir, "bad")], {
       encoding: "utf8",
@@ -510,4 +656,51 @@ fi
     assert.equal(badArg.status, 2)
     assert.match(badArg.stderr, /not an executable file/)
   }
+})
+
+test("runLifecycle deadline timeout runs --leave-clean teardown and writes summary.json instead of exiting abruptly", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "setup-lifecycle-deadline-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const home = join(dir, "home")
+  const bundleDir = join(dir, "bundle")
+  const evidence = join(dir, "evidence")
+  await mkdir(home, { recursive: true })
+  await mkdir(bundleDir, { recursive: true })
+  const paths = pathsForHost(home, 1000)
+
+  // Fake chariox-setup creates install artifacts (including nodeDir/providersDir) and hangs until SIGTERM.
+  const fakeSetup = join(bundleDir, "chariox-setup")
+  await writeFile(fakeSetup, `#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "${paths.root}/current/bin" "${paths.nodeDir}" "${paths.providersDir}" "${paths.state}" "${paths.workDir}"
+if [[ "\${1:-}" == "--uninstall" ]]; then
+  rm -rf "${paths.root}"
+  exit 0
+fi
+exec sleep 30
+`)
+  await chmod(fakeSetup, 0o755)
+
+  const result = await runLifecycle({
+    bundleDir,
+    evidence,
+    runSeconds: 1,
+    model: "openai/gpt-4o-mini",
+    leaveClean: true,
+    deadlineMs: 200,
+    home,
+    uid: 1000,
+    exists: p => p.startsWith(home) && pathEntryExists(p),
+    createControlPlane: () => ({ apiUrl: "http://127.0.0.1:1", approvals: [], stop() {} }),
+  })
+  assert.equal(result.verdict, "RED")
+  assert.equal(result.exitCode, 1)
+  const summary = JSON.parse(await readFile(join(evidence, "summary.json"), "utf8"))
+  assert.equal(summary.verdict, "RED")
+  const cells = JSON.parse(await readFile(join(evidence, "cells.json"), "utf8"))
+  assert.ok(cells.some(c => c.name === "the trial ends" && c.status === "bad"))
+  assert.equal(pathEntryExists(paths.root), false, "install root must be removed on deadline teardown")
+  assert.equal(pathEntryExists(paths.nodeDir), false, "run-created nodeDir must be removed on deadline teardown")
+  assert.equal(pathEntryExists(paths.providersDir), false, "run-created providersDir must be removed on deadline teardown")
+  assert.equal(pathEntryExists(paths.state), false, "state must be removed on deadline teardown")
 })

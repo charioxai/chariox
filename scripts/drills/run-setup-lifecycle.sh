@@ -105,20 +105,49 @@ if [[ -n "$MODEL" && ! "$MODEL" =~ ^[A-Za-z0-9._:/-]+$ ]]; then
 fi
 
 mkdir -p "$EVIDENCE_DIR"
+rm -f "$EVIDENCE_DIR/evidence/summary.json" "$EVIDENCE_DIR/evidence/cells.json"
 TMPD="$(mktemp -d "${TMPDIR:-/tmp}/chariox-setup-lifecycle-XXXXXX")"
 REMOTE_DIR=""
 UNIT=""
+UNIT_STARTED="0"
+UNIT_DONE="0"
+
+query_unit_state() {
+  "$SSH_HELPER" "systemctl --user show '$UNIT' -p ActiveState --value" 2>/dev/null
+}
+
+wait_unit_stopped() {
+  local limit="${CHARIOX_SETUP_LIFECYCLE_STOP_WAIT_SECONDS:-30}"
+  local waited=0
+  while [[ "$waited" -lt "$limit" ]]; do
+    local state=""
+    if state="$(query_unit_state)" && [[ "$state" == "inactive" || "$state" == "failed" ]]; then
+      UNIT_DONE="1"
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
+}
 
 cleanup() {
   rm -rf "$TMPD"
-  if [[ -n "$REMOTE_DIR" ]]; then
+  if [[ "$UNIT_STARTED" == "1" && "$UNIT_DONE" == "0" && -n "$UNIT" ]]; then
+    if "$SSH_HELPER" "systemctl --user stop '$UNIT' >/dev/null 2>&1 || true" >/dev/null 2>&1; then
+      wait_unit_stopped || true
+    fi
+  fi
+  if [[ -n "$REMOTE_DIR" && ( "$UNIT_STARTED" == "0" || "$UNIT_DONE" == "1" ) ]]; then
     "$SSH_HELPER" "rm -rf -- '$REMOTE_DIR'" >/dev/null 2>&1 || true
   fi
-  if [[ -n "$UNIT" ]]; then
+  if [[ -n "$UNIT" && "$UNIT_DONE" == "1" ]]; then
     "$SSH_HELPER" "systemctl --user reset-failed '$UNIT' >/dev/null 2>&1 || true" >/dev/null 2>&1 || true
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 BIN="${CHARIOX_SETUP_LIFECYCLE_BIN:-}"
 if [[ -z "$BIN" ]]; then
@@ -160,10 +189,35 @@ if [[ "$LEAVE_CLEAN" == "1" ]]; then
 fi
 
 "$SSH_HELPER" "systemd-run --user --unit='$UNIT' --property=StandardOutput=file:'$REMOTE_DIR/run.stdout' --property=StandardError=file:'$REMOTE_DIR/run.stderr' $REMOTE_ARGS"
+UNIT_STARTED="1"
 
 POLL_INTERVAL="${CHARIOX_SETUP_LIFECYCLE_POLL_SECONDS:-10}"
-while "$SSH_HELPER" "systemctl --user is-active -q '$UNIT'"; do
-  sleep "$POLL_INTERVAL"
+POLL_FAIL_LIMIT="${CHARIOX_SETUP_LIFECYCLE_SSH_FAIL_LIMIT:-6}"
+POLL_FAILS=0
+while true; do
+  set +e
+  STATE="$(query_unit_state)"
+  POLL_RC=$?
+  set -e
+  if [[ "$POLL_RC" -ne 0 || -z "$STATE" ]]; then
+    POLL_FAILS=$((POLL_FAILS + 1))
+    if [[ "$POLL_FAILS" -ge "$POLL_FAIL_LIMIT" ]]; then
+      printf 'run-setup-lifecycle: lost SSH connection while polling %s (%d consecutive failures)\n' "$UNIT" "$POLL_FAILS" >&2
+      exit 1
+    fi
+    sleep "$POLL_INTERVAL"
+    continue
+  fi
+  POLL_FAILS=0
+  case "$STATE" in
+    inactive|failed)
+      UNIT_DONE="1"
+      break
+      ;;
+    *)
+      sleep "$POLL_INTERVAL"
+      ;;
+  esac
 done
 
 "$SSH_HELPER" "cd '$REMOTE_DIR' && tar czf - evidence run.stdout run.stderr" | tar --no-same-owner -xzf - -C "$EVIDENCE_DIR"

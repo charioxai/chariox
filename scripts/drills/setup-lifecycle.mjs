@@ -17,7 +17,7 @@
 
 import { execFileSync, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { accessSync, appendFileSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { accessSync, appendFileSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmdirSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, userInfo } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -156,10 +156,100 @@ export function assertBareHost({ uid, home, exists = pathEntryExists }) {
     throw new Error("Run setup-lifecycle as an ordinary non-root user with systemd --user, like a customer.")
   }
   const paths = pathsForHost(home, uid)
-  if (exists(paths.root) || exists(paths.state)) {
-    throw new Error(`This host already has Chariox (${paths.root} or ${paths.state}); row 2302 requires a bare host.`)
+  const mustBeAbsent = [
+    paths.root,
+    paths.lock,
+    paths.state,
+    paths.nodeDir,
+    paths.buildToolchainDir,
+    paths.providersDir,
+    paths.cliLink,
+    paths.setupLink,
+    paths.unitFile,
+    paths.wantsLink,
+    ...SYSTEM_ARTIFACTS,
+  ]
+  const found = mustBeAbsent.filter(target => exists(target))
+  if (found.length > 0) {
+    throw new Error(`This host already has Chariox (${found.join(", ")}); row 2302 requires a bare host.`)
   }
   return paths
+}
+
+function removeSystemArtifact(path) {
+  try {
+    rmSync(path, { recursive: true, force: true })
+  } catch (error) {
+    if (error && (error.code === "EACCES" || error.code === "EPERM")) {
+      execFileSync("sudo", ["-n", "rm", "-rf", "--", path], { stdio: "ignore" })
+      return
+    }
+    throw error
+  }
+}
+
+function removeIfEmptyDir(path) {
+  try {
+    if (pathEntryExists(path) && lstatSync(path).isDirectory() && readdirSync(path).length === 0) {
+      rmdirSync(path)
+    }
+  } catch {
+    // Best-effort cleanup of empty parent directories.
+  }
+}
+
+export function teardownCreatedArtifacts({
+  paths,
+  preExisting,
+  exists = pathEntryExists,
+  remove = target => rmSync(target, { recursive: true, force: true }),
+  removeSystem = removeSystemArtifact,
+  rmdirIfEmpty = removeIfEmptyDir,
+  onWarn = () => {},
+}) {
+  const ownTargets = [
+    paths.root,
+    paths.lock,
+    paths.cliLink,
+    paths.setupLink,
+    paths.unitFile,
+    paths.wantsLink,
+    paths.dropIns,
+    paths.foreignDropInDir,
+    paths.state,
+    paths.workDir,
+  ]
+  for (const target of ownTargets) {
+    if (!exists(target)) continue
+    try {
+      remove(target)
+    } catch (error) {
+      onWarn(`cleanup failed for ${target}: ${error.message}`)
+    }
+  }
+  const conditionalUserTargets = [
+    [!preExisting.nodeDir, paths.nodeDir],
+    [!preExisting.buildToolchainDir, paths.buildToolchainDir],
+    [!preExisting.providersDir, paths.providersDir],
+  ]
+  for (const [shouldRemove, target] of conditionalUserTargets) {
+    if (!shouldRemove || !exists(target)) continue
+    try {
+      remove(target)
+    } catch (error) {
+      onWarn(`cleanup failed for ${target}: ${error.message}`)
+    }
+  }
+  for (const sysPath of SYSTEM_ARTIFACTS) {
+    if (preExisting.system?.[sysPath] || !exists(sysPath)) continue
+    try {
+      removeSystem(sysPath)
+    } catch (error) {
+      onWarn(`cleanup failed for ${sysPath}: ${error.message}`)
+    }
+  }
+  rmdirIfEmpty(paths.machinesDir)
+  rmdirIfEmpty(paths.shareRoot)
 }
 
 export function snapshotPreExisting(paths, exists = pathEntryExists) {
@@ -292,14 +382,16 @@ export async function runLifecycle({
   runSeconds,
   model = null,
   leaveClean = false,
+  deadlineMs = 25 * 60_000,
   home = homedir(),
   uid = userInfo().uid,
+  exists = pathEntryExists,
   createControlPlane = createLoopbackControlPlane,
   createBundleServer = createLoopbackBundleServer,
   createModelServer = createLoopbackModelServer,
 }) {
-  const paths = assertBareHost({ uid, home })
-  const preExisting = snapshotPreExisting(paths)
+  const paths = assertBareHost({ uid, home, exists })
+  const preExisting = snapshotPreExisting(paths, exists)
   mkdirSync(evidence, { recursive: true })
 
   const cells = []
@@ -319,17 +411,30 @@ export async function runLifecycle({
   const systemctl = (...args) => execFileSync("systemctl", ["--user", ...args], { encoding: "utf8" }).trim()
   const property = name => systemctl("show", DEFAULT_SERVICE, `--property=${name}`, "--value")
 
+  const runAbort = new AbortController()
+  const sleep = async ms => {
+    if (runAbort.signal.aborted) throw runAbort.signal.reason
+    try {
+      await delay(ms, undefined, { signal: runAbort.signal })
+    } catch (error) {
+      if (runAbort.signal.aborted) throw runAbort.signal.reason
+      throw error
+    }
+  }
+
   async function until(check, what, seconds) {
     const end = Date.now() + seconds * 1000
     let last
     while (Date.now() < end) {
+      if (runAbort.signal.aborted) throw runAbort.signal.reason
       try {
         const value = await check()
         if (value) return value
       } catch (error) {
+        if (runAbort.signal.aborted) throw runAbort.signal.reason
         last = error
       }
-      await delay(500)
+      await sleep(500)
     }
     throw new Error(`${what}: not within ${seconds} s${last ? ` (${last.message})` : ""}`)
   }
@@ -339,7 +444,13 @@ export async function runLifecycle({
   const modelServer = model ? null : await createModelServer()
   const activeModel = model ?? modelServer.model
 
-  async function setup(label, ...args) {
+  async function setup(label, ...rest) {
+    const lastArg = rest.at(-1)
+    const allowAfterAbort = Boolean(lastArg && typeof lastArg === "object" && lastArg.allowAfterAbort)
+    const args = allowAfterAbort ? rest.slice(0, -1) : rest
+    if (!allowAfterAbort && runAbort.signal.aborted) {
+      throw runAbort.signal.reason
+    }
     const started = Date.now()
     let displayCmd
     let child
@@ -357,10 +468,51 @@ export async function runLifecycle({
     for (const stream of [child.stdout, child.stderr]) {
       stream.on("data", chunk => { text += chunk })
     }
-    const code = await new Promise(done => child.once("close", done))
+    const onAbort = () => {
+      try {
+        child.kill("SIGTERM")
+      } catch {
+        // Child already exited.
+      }
+    }
+    if (!allowAfterAbort) {
+      runAbort.signal.addEventListener("abort", onAbort, { once: true })
+    }
+    let code = null
+    try {
+      code = await new Promise(done => {
+        let settled = false
+        let graceTimer = null
+        const finish = exitCode => {
+          if (settled) return
+          settled = true
+          if (graceTimer) clearTimeout(graceTimer)
+          done(exitCode)
+        }
+        const onGraceAbort = () => {
+          graceTimer = setTimeout(() => finish(null), 5_000)
+        }
+        if (!allowAfterAbort) {
+          runAbort.signal.addEventListener("abort", onGraceAbort, { once: true })
+        }
+        child.once("close", exitCode => {
+          if (!allowAfterAbort) {
+            runAbort.signal.removeEventListener("abort", onGraceAbort)
+          }
+          finish(exitCode)
+        })
+      })
+    } finally {
+      if (!allowAfterAbort) {
+        runAbort.signal.removeEventListener("abort", onAbort)
+      }
+    }
     const seconds = Number(((Date.now() - started) / 1000).toFixed(1))
     timings[label] = seconds
     writeFileSync(join(evidence, `${label}.txt`), `$ ${displayCmd}\n${text}\n[ended with ${code} after ${seconds} s]\n`)
+    if (!allowAfterAbort && runAbort.signal.aborted) {
+      throw runAbort.signal.reason
+    }
     const last = text.trim().split("\n").filter(Boolean).at(-1) ?? ""
     return { good: code === 0, text, seconds, detail: `${seconds} s, "${last}"` }
   }
@@ -514,13 +666,20 @@ export async function runLifecycle({
     error => cell(`${when}: the kernel has set its own MemoryMin`, false, error.message),
   )
 
+  const deadlineMinutes = Math.max(1, Math.round(deadlineMs / 60_000))
   const deadline = setTimeout(() => {
-    cell("the trial ends", false, "not within 25 minutes")
-    controlPlane.stop()
-    bundleServer?.stop()
-    modelServer?.stop()
-    process.exit(1)
-  }, 25 * 60_000)
+    if (!runAbort.signal.aborted) {
+      runAbort.abort(new Error(`not within ${deadlineMinutes} minutes`))
+    }
+  }, deadlineMs)
+  const onSigTerm = () => {
+    if (!runAbort.signal.aborted) runAbort.abort(new Error("stopped by SIGTERM"))
+  }
+  const onSigInt = () => {
+    if (!runAbort.signal.aborted) runAbort.abort(new Error("stopped by SIGINT"))
+  }
+  process.on("SIGTERM", onSigTerm)
+  process.on("SIGINT", onSigInt)
 
   let installedVersion = null
   let installedKernelHash = null
@@ -539,7 +698,7 @@ export async function runLifecycle({
       rememberedPromptId = initial.newest.prompt_id
       await setsItsMemory("after the install")
       while (Date.now() - since < runSeconds * 1000) {
-        await delay(20_000)
+        await sleep(20_000)
         await talk("Answer with OK only.")
       }
       timings.activeRunSeconds = Math.round((Date.now() - since) / 1000)
@@ -596,8 +755,15 @@ export async function runLifecycle({
       }
     }
   } catch (error) {
-    cell("the trial runs to its end", false, error.stack?.split("\n").slice(0, 2).join(" ") ?? String(error))
+    if (runAbort.signal.aborted) {
+      cell("the trial ends", false, runAbort.signal.reason?.message ?? String(error))
+    } else {
+      cell("the trial runs to its end", false, error.stack?.split("\n").slice(0, 2).join(" ") ?? String(error))
+    }
   } finally {
+    clearTimeout(deadline)
+    process.off("SIGTERM", onSigTerm)
+    process.off("SIGINT", onSigInt)
     if (leaveClean) {
       if (pathEntryExists(paths.foreignDropInDir)) {
         rmSync(paths.foreignDropInDir, { recursive: true, force: true })
@@ -608,7 +774,7 @@ export async function runLifecycle({
         }
       }
       if (pathEntryExists(paths.root)) {
-        const cleaned = await setup("6-cleanup-uninstall", "--uninstall").catch(error => {
+        const cleaned = await setup("6-cleanup-uninstall", "--uninstall", { allowAfterAbort: true }).catch(error => {
           say(`cleanup uninstall warning: ${error.message}`)
           return { good: false }
         })
@@ -618,9 +784,6 @@ export async function runLifecycle({
           } catch (error) {
             say(`cleanup disable skipped: ${error.message}`)
           }
-          for (const target of [paths.root, paths.lock, paths.cliLink, paths.setupLink, paths.unitFile, paths.wantsLink, paths.dropIns]) {
-            rmSync(target, { recursive: true, force: true })
-          }
           try {
             systemctl("daemon-reload")
           } catch (error) {
@@ -628,10 +791,13 @@ export async function runLifecycle({
           }
         }
       }
-      rmSync(paths.state, { recursive: true, force: true })
-      rmSync(paths.workDir, { recursive: true, force: true })
+      teardownCreatedArtifacts({ paths, preExisting, exists, onWarn: say })
+      try {
+        systemctl("daemon-reload")
+      } catch (error) {
+        say(`cleanup daemon-reload skipped: ${error.message}`)
+      }
     }
-    clearTimeout(deadline)
     controlPlane.stop()
     bundleServer?.stop()
     modelServer?.stop()
