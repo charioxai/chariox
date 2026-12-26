@@ -1513,6 +1513,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           hidden={Boolean(enforcedLock || popouts.child)}
           compact={compact}
           targets={bannerTargets}
+          storage={storage}
         />
       ) : null}
       {asksAboutTalk && !incomingCallSurface && localKernelId && session.status === "ready" ? <Suspense fallback={null}><LazyTalkQuestion navigator={navigator} kernelId={localKernelId} /></Suspense> : null}

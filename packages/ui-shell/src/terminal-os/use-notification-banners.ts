@@ -10,6 +10,7 @@ import { useNotificationPreferences } from "./data/use-notification-preferences.
 import type { InboxEntry } from "./data/use-person-inbox.js"
 import { useHolders } from "./data/use-resource.js"
 import { deferredChunk } from "./deferred-chunk.js"
+import { retainActiveTalkAudioChannel } from "./talk-audio-state.js"
 
 type NotificationBanners = typeof import("./notification-banner.js")
 export type InboxSnapshot = { readonly entries: readonly InboxEntry[]; readonly loadedKernels: ReadonlySet<KernelId>; readonly doNotDisturb: boolean; readonly quietKernels: ReadonlySet<KernelId>; readonly preferences?: NotificationDeliveryPreferences }
@@ -35,6 +36,7 @@ export function useNotificationBanners(entries: readonly InboxEntry[], loadedKer
   const doNotDisturb = deviceKernel !== null && quietKernels.has(deviceKernel)
   const waiting = useRef<InboxSnapshot[]>([])
   const ready = typeof banners === "object"
+  useEffect(() => retainActiveTalkAudioChannel(storage), [storage])
   useEffect(() => {
     if (ready) return
     if (waiting.current.at(-1)?.loadedKernels.size) void notificationBanners.load().catch(() => {})

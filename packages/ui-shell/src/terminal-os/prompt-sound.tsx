@@ -26,6 +26,7 @@ import {
 
 import { browserVoicePlayer, type VoicePlayer } from "@chariox/ui-web-platform/browser-voice-player"
 import { useScreenLocked } from "./screen-lock-context.js"
+import { claimActiveTalkAudio } from "./talk-audio-state.js"
 import { reportUiError } from "./ui-error.js"
 import type { BargeInHandoff, VoicePlaybackBridge } from "./use-dictation.js"
 import { VoiceModelMenu } from "./voice-model-menu.js"
@@ -173,6 +174,11 @@ const PromptSound = memo(function PromptSound({
     speakerRef.current?.setMuted(effectivelyMuted)
     if (effectivelyMuted) setMenuKernel(null)
   }, [muted, screenLocked, suspended])
+
+  useEffect(() => {
+    if (!speaking) return
+    return claimActiveTalkAudio(storage)
+  }, [speaking, storage])
 
   // Conversation-mode barge-in: while the agent is speaking aloud and barge-in is enabled,
   // watch live microphone PCM and immediately stop playback + hand off to streaming dictation on speech onset.

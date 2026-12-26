@@ -32,6 +32,7 @@ import {
 } from "@chariox/terminal-domain/voice"
 import { createBrowserLiveAudioDriver, type LiveAudioDriver } from "./browser-live-audio.js"
 import { useScreenLocked } from "../screen-lock-context.js"
+import { claimActiveTalkAudio } from "../talk-audio-state.js"
 
 /** The newest caption lines the pill shows. */
 const SHOWN_CAPTIONS = 2
@@ -87,6 +88,7 @@ interface Session {
   downlink: ReturnType<LiveAudioDriver["startDownlink"]> | null
   stopFeed: (() => void) | null
   stopUplink: (() => void) | null
+  releaseTalkAudio: (() => void) | null
 }
 
 export function useVoiceConversation(
@@ -109,6 +111,8 @@ export function useVoiceConversation(
   const teardown = useCallback((session: Session, reason: string | null) => {
     if (session.closed) return
     session.closed = true
+    session.releaseTalkAudio?.()
+    session.releaseTalkAudio = null
     session.stopUplink?.()
     session.stopFeed?.()
     session.downlink?.stop()
@@ -149,27 +153,37 @@ export function useVoiceConversation(
     if (earlier) teardown(earlier, null)
     const generation = ++openGenerationRef.current
     setEnded(null)
+    let pendingClaim: (() => void) | null = listens ? claimActiveTalkAudio() : null
+    const releasePending = () => {
+      pendingClaim?.()
+      pendingClaim = null
+    }
     let view: VoiceConversationView | undefined
     try {
       view = readVoiceConversationResponse(await navigator.requestKernel(kernelId, listens ? voiceConversationStartRequest(agent) : voiceReadAloudRequest(agent)))
     } catch (error) {
+      releasePending()
       if (!mountedRef.current || openGenerationRef.current !== generation) return
       if (screenLockedRef.current || deviceLockRefusal(error).code === "device_locked") return
       setEnded(error instanceof Error ? error.message : "The conversation could not start.")
       return
     }
     if (!mountedRef.current || openGenerationRef.current !== generation || screenLockedRef.current) {
+      releasePending()
       if (view) void navigator.requestKernel(kernelId, voiceConversationEndRequest(view.conversation_id)).catch(() => {})
       return
     }
     if (!view) {
+      releasePending()
       setEnded("The machine did not start the conversation.")
       return
     }
     const session: Session = {
       kernelId, conversationId: view.conversation_id, closed: false, micMuted: false, speaker: view.speaker,
       nextSeq: 0, inFlight: 0, pending: new Float32Array(0), downlink: null, stopFeed: null, stopUplink: null,
+      releaseTalkAudio: pendingClaim,
     }
+    pendingClaim = null
     sessionRef.current = session
     setActive({ kernelId, view, state: view.state, captions: [], micMuted: false, speaker: view.speaker, micError: null })
     const update = (change: (current: ActiveVoiceConversation) => ActiveVoiceConversation) =>
