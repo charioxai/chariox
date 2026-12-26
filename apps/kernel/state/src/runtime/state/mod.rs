@@ -680,6 +680,7 @@ pub struct KernelRuntimeOwnedState {
     /// Set when the kernel starts to stop (a restart or a hot reload): a card that ends from then on
     /// ended because of the stop, not because the owner or the clock decided.
     pub kernel_stopping: Arc<std::sync::atomic::AtomicBool>,
+    pub cloud_account_sign_in: Arc<cloud_account_sign_in::CloudAccountSignInState>,
     pub browser_region_cards: Arc<std::sync::Mutex<BTreeSet<String>>>,
     pub handoff_claims: Arc<std::sync::Mutex<BTreeSet<String>>>,
     pub git_turn_snapshots: crate::git_observer::GitTurnSnapshotStore,
@@ -975,6 +976,7 @@ pub use runtime_interaction_owned_state::{
 pub mod account_join_state;
 pub mod browser_input_log;
 pub mod browser_region_card;
+pub mod cloud_account_sign_in;
 pub mod disk_pressure;
 pub mod disk_usage;
 pub mod in_flight_reads;
@@ -1806,6 +1808,7 @@ impl KernelRuntimeState {
                 pending_interactions: PendingInteractionStore::shared(),
                 provider_decisions_closed: tokio::sync::watch::channel(false).0,
                 kernel_stopping: Arc::default(),
+                cloud_account_sign_in: Arc::default(),
                 browser_region_cards: Arc::default(),
                 handoff_claims: Arc::default(),
                 git_turn_snapshots: crate::git_observer::GitTurnSnapshotStore::default(),

@@ -1,0 +1,376 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Row 2207: on-demand `chariox.cloud_account` agent tool for checking,
+//! connecting, cancelling sign-in, or signing out this machine's Chariox Cloud
+//! account without a confirmation card. The sign-in approval at the Cloud page
+//! stays with the person.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::CommandRouter;
+use crate::boundary_helpers::paired_cloud_origin;
+use crate::error::DaemonError;
+use crate::local::{
+    CloudRelayLoginPollStatus, CloudRelayLoginStart, ConnectCloudRelayRequest, LocalDaemonRequest,
+    LocalDaemonResponse, LogoutCloudRelayRequest, PollCloudRelayLoginRequest,
+    StartCloudRelayLoginRequest,
+};
+use crate::runtime::cloud_relay_connection_executor::execute_connect_cloud_relay_request;
+use crate::runtime::cloud_relay_control::active_cloud_profile;
+use crate::runtime::cloud_relay_login_executor::execute_poll_cloud_relay_login_request;
+use crate::runtime::self_host_terminal_grants;
+use crate::transport::runtime_tools::cloud_account::{parse_action, CloudAccountAction};
+use crate::transport::runtime_tools::RuntimeToolResult;
+
+fn tool_error(code: &str, message: impl Into<String>) -> DaemonError {
+    DaemonError::MachineRequest {
+        code: code.into(),
+        message: message.into(),
+    }
+}
+
+fn now_epoch_ms() -> i64 {
+    i64::try_from(crate::session::unix_epoch_ms()).unwrap_or(i64::MAX)
+}
+
+fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
+    chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
+fn configured_cloud_origin(config: &crate::config::DaemonConfig) -> Option<String> {
+    match config.cloud_relay.as_ref() {
+        Some(profile) => {
+            paired_cloud_origin(&profile.api_url).or_else(|| config.cloud_sign_in_origin.clone())
+        }
+        None if self_host_terminal_grants::required(config) => None,
+        None => config.cloud_sign_in_origin.clone(),
+    }
+}
+
+impl CommandRouter {
+    pub(super) async fn dispatch_cloud_account_tool(
+        &self,
+        auth_token: &str,
+        arguments: Value,
+    ) -> Result<RuntimeToolResult, DaemonError> {
+        if self
+            .runtime_state
+            .token_belongs_to_a_visitors_agent(auth_token)
+        {
+            return Err(DaemonError::LocalTransport {
+                operation: "runtime_tools.call",
+                message: "an agent that answers a visitor has no tools of this computer".into(),
+            });
+        }
+        let run = self.runtime_mcp_catalog_run(auth_token).ok_or_else(|| {
+            tool_error(
+                "cloud_account_owner_only",
+                "Only a running agent of this machine's owner can manage its Cloud account.",
+            )
+        })?;
+        let reach = self
+            .runtime_state
+            .reach_caller_for_run(run.id())
+            .map_err(|_| {
+                tool_error(
+                    "cloud_account_owner_only",
+                    "Only a running agent of this machine's owner can manage its Cloud account.",
+                )
+            })?;
+        if let Some(agent_id) = run.agent_instance_id() {
+            self.runtime_state
+                .refuse_during_completion_check(run.session_id(), agent_id)?;
+        }
+        self.runtime_state
+            .clear_satisfied_runtime_catalog_continuation_for_tool(
+                auth_token,
+                crate::transport::runtime_tools::cloud_account::NAME,
+            );
+        let action = parse_action(arguments)?;
+        let sign_in_state = self.runtime_state.cloud_account_sign_in().clone();
+
+        match action {
+            CloudAccountAction::Status => {
+                let config = self.config_projection.snapshot();
+                if let Some(profile) = active_cloud_profile(&config) {
+                    sign_in_state.clear_on_signed_in();
+                    return Ok(RuntimeToolResult {
+                        ok: true,
+                        payload: json!({
+                            "status": "signed_in",
+                            "email": profile.email,
+                            "api_url": profile.api_url,
+                            "connected": profile.token_expires_at_ms.is_some(),
+                        }),
+                    });
+                }
+                if let Some(pending) = sign_in_state.active_pending(now_epoch_ms()) {
+                    return Ok(RuntimeToolResult {
+                        ok: true,
+                        payload: json!({
+                            "status": "waiting",
+                            "user_code": pending.user_code,
+                            "verification_url": pending.verification_url,
+                            "expires_at": pending.expires_at,
+                            "api_url": pending.api_url,
+                        }),
+                    });
+                }
+                let mut payload = json!({
+                    "status": "signed_out",
+                    "cloud_origin": configured_cloud_origin(&config),
+                });
+                if let Some(problem) = sign_in_state.last_problem() {
+                    payload["problem"] = json!(problem);
+                }
+                Ok(RuntimeToolResult { ok: true, payload })
+            }
+            CloudAccountAction::Connect => {
+                let _guard = sign_in_state.start_lock().lock().await;
+                let config = self.config_projection.snapshot();
+                if self_host_terminal_grants::required(&config) {
+                    return Err(tool_error(
+                        "private_relay_configured",
+                        "This machine uses a private relay; remove it before signing in to Chariox Cloud.",
+                    ));
+                }
+                if let Some(profile) = active_cloud_profile(&config) {
+                    sign_in_state.clear_on_signed_in();
+                    let mut connected = profile.token_expires_at_ms.is_some();
+                    if !connected {
+                        self.dispatch_as_owner_agent(
+                            &reach,
+                            LocalDaemonRequest::ConnectCloudRelay(ConnectCloudRelayRequest),
+                        )
+                        .await?;
+                        connected = true;
+                    }
+                    return Ok(RuntimeToolResult {
+                        ok: true,
+                        payload: json!({
+                            "status": "signed_in",
+                            "email": profile.email,
+                            "api_url": profile.api_url,
+                            "connected": connected,
+                        }),
+                    });
+                }
+                if let Some(pending) = sign_in_state.active_pending(now_epoch_ms()) {
+                    return Ok(RuntimeToolResult {
+                        ok: true,
+                        payload: json!({
+                            "status": "waiting",
+                            "user_code": pending.user_code,
+                            "verification_url": pending.verification_url,
+                            "expires_at": pending.expires_at,
+                            "api_url": pending.api_url,
+                        }),
+                    });
+                }
+                let api_url = configured_cloud_origin(&config).ok_or_else(|| {
+                    tool_error(
+                        "cloud_origin_missing",
+                        "No Cloud address is set on this kernel; set CHARIOX_CLOUD_API_URL and restart it.",
+                    )
+                })?;
+                let started_value = self
+                    .dispatch_as_owner_agent(
+                        &reach,
+                        LocalDaemonRequest::StartCloudRelayLogin(StartCloudRelayLoginRequest {
+                            api_url: api_url.clone(),
+                            client_id: None,
+                            client_alias: None,
+                            machine_id: None,
+                        }),
+                    )
+                    .await?;
+                let started: LocalDaemonResponse =
+                    serde_json::from_value(started_value).map_err(|_| {
+                        tool_error(
+                            "cloud_sign_in_failed",
+                            "Unexpected response while starting Chariox Cloud sign-in.",
+                        )
+                    })?;
+                let LocalDaemonResponse::CloudRelayLoginStarted { login } = started else {
+                    return Err(tool_error(
+                        "cloud_sign_in_failed",
+                        "Unexpected response while starting Chariox Cloud sign-in.",
+                    ));
+                };
+                if paired_cloud_origin(&login.verification_url).is_none() {
+                    return Err(tool_error(
+                        "invalid_verification_url",
+                        "Chariox Cloud returned an invalid approval URL.",
+                    ));
+                }
+                let expires_at_ms = parse_rfc3339_ms(&login.expires_at);
+                let attempt_id = sign_in_state.begin_attempt(
+                    login.api_url.clone(),
+                    login.user_code.clone(),
+                    login.verification_url.clone(),
+                    login.expires_at.clone(),
+                    expires_at_ms,
+                );
+                let router = self.clone();
+                let poller = tokio::spawn(async move {
+                    poll_cloud_sign_in_until_done(router, attempt_id, login, expires_at_ms).await;
+                });
+                sign_in_state.attach_poller(attempt_id, poller.abort_handle());
+                let snapshot = sign_in_state
+                    .active_pending(now_epoch_ms())
+                    .ok_or_else(|| {
+                        tool_error(
+                            "cloud_sign_in_expired",
+                            "The code expired before sign-in could wait for approval.",
+                        )
+                    })?;
+                Ok(RuntimeToolResult {
+                    ok: true,
+                    payload: json!({
+                        "status": "waiting",
+                        "user_code": snapshot.user_code,
+                        "verification_url": snapshot.verification_url,
+                        "expires_at": snapshot.expires_at,
+                        "api_url": snapshot.api_url,
+                    }),
+                })
+            }
+            CloudAccountAction::Cancel => {
+                let _guard = sign_in_state.start_lock().lock().await;
+                if !sign_in_state.cancel() {
+                    return Err(tool_error(
+                        "not_signing_in",
+                        "No Cloud sign-in is in progress.",
+                    ));
+                }
+                Ok(RuntimeToolResult {
+                    ok: true,
+                    payload: json!({
+                        "status": "signed_out",
+                        "cancelled": true,
+                    }),
+                })
+            }
+            CloudAccountAction::SignOut => {
+                let _guard = sign_in_state.start_lock().lock().await;
+                let _ = sign_in_state.cancel();
+                let config = self.config_projection.snapshot();
+                let Some(profile) = config.cloud_relay.as_ref() else {
+                    return Err(tool_error(
+                        "not_signed_in",
+                        "This machine is not signed in to Cloud.",
+                    ));
+                };
+                let email = profile.email.clone();
+                self.dispatch_as_owner_agent(
+                    &reach,
+                    LocalDaemonRequest::LogoutCloudRelay(LogoutCloudRelayRequest {
+                        revoke_client: false,
+                        revoke_machine: false,
+                    }),
+                )
+                .await?;
+                sign_in_state.clear_on_signed_in();
+                Ok(RuntimeToolResult {
+                    ok: true,
+                    payload: json!({
+                        "status": "signed_out",
+                        "signed_out": true,
+                        "email": email,
+                    }),
+                })
+            }
+        }
+    }
+}
+
+async fn poll_cloud_sign_in_until_done(
+    router: CommandRouter,
+    attempt_id: u64,
+    login: CloudRelayLoginStart,
+    expires_at_ms: Option<i64>,
+) {
+    let sign_in_state = router.runtime_state.cloud_account_sign_in().clone();
+    let mut interval_seconds = login.interval_seconds.max(1);
+    loop {
+        tokio::time::sleep(Duration::from_secs(interval_seconds)).await;
+        if router.runtime_state.is_shutting_down() || !sign_in_state.is_attempt_active(attempt_id) {
+            return;
+        }
+        if expires_at_ms.is_some_and(|exp| now_epoch_ms() >= exp) {
+            sign_in_state.finish_attempt(
+                attempt_id,
+                Some("The code expired. Connect again to get a new one.".into()),
+            );
+            return;
+        }
+        let poll_result = execute_poll_cloud_relay_login_request(
+            &router.runtime_state,
+            &router.config_projection,
+            PollCloudRelayLoginRequest {
+                api_url: login.api_url.clone(),
+                device_code: login.device_code.clone(),
+                supports_access_denied: Some(true),
+            },
+        )
+        .await;
+        if router.runtime_state.is_shutting_down() || !sign_in_state.is_attempt_active(attempt_id) {
+            return;
+        }
+        match poll_result {
+            Ok(LocalDaemonResponse::CloudRelayLoginPolled { result }) => match result.status {
+                CloudRelayLoginPollStatus::Approved => {
+                    if let Err(error) = execute_connect_cloud_relay_request(
+                        &router.runtime_state,
+                        &router.config_projection,
+                        &router.provider_catalog_projection,
+                        Arc::clone(&router.relay_state),
+                        ConnectCloudRelayRequest,
+                    )
+                    .await
+                    {
+                        tracing::warn!(
+                            ?error,
+                            "Cloud sign-in approved but initial relay connection failed; background connector will retry"
+                        );
+                    }
+                    sign_in_state.finish_attempt(attempt_id, None);
+                    return;
+                }
+                CloudRelayLoginPollStatus::AccessDenied => {
+                    sign_in_state
+                        .finish_attempt(attempt_id, Some("The sign-in was denied.".into()));
+                    return;
+                }
+                CloudRelayLoginPollStatus::ExpiredToken => {
+                    sign_in_state.finish_attempt(
+                        attempt_id,
+                        Some("The code expired. Connect again to get a new one.".into()),
+                    );
+                    return;
+                }
+                CloudRelayLoginPollStatus::AuthorizationPending => {
+                    if let Some(next_interval) = result.interval_seconds {
+                        interval_seconds = next_interval.max(1);
+                    }
+                }
+            },
+            Ok(_) => {
+                sign_in_state.finish_attempt(
+                    attempt_id,
+                    Some("Unexpected response while waiting for Cloud approval.".into()),
+                );
+                return;
+            }
+            Err(error) => {
+                sign_in_state.finish_attempt(attempt_id, Some(error.to_string()));
+                return;
+            }
+        }
+    }
+}

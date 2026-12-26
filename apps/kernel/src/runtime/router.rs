@@ -30,6 +30,7 @@ mod account_kernels;
 pub(crate) mod agent_turn_bridge;
 mod caller_identity_bridge;
 mod card_action;
+mod cloud_account_tool;
 mod cloud_relay_bridge;
 mod composition;
 mod dispatch;
