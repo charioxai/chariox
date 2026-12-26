@@ -100,6 +100,11 @@ struct ActiveCallAudio {
     pre_call_source_muted: Option<bool>,
     /// The card has the call's own switches: the bridge moves the call, not the card's profile.
     moves_itself: bool,
+    /// True once `on_call_active` has observed this call reach `Active`.
+    active: bool,
+    /// Speaker output was switched while the call was still dialling/ringing (before `Active`),
+    /// so `on_call_active` must reopen the voice path (`hw:0,6`) to drop any stale CVS handle.
+    speaker_changed_before_active: bool,
     /// The agent's voice for the person, while an agent talks.
     person: Option<Arc<PersonCallOutput>>,
 }
@@ -729,6 +734,8 @@ impl CallAudioBridge for DspCallBridge {
             daemon_muted: false,
             pre_call_source_muted,
             moves_itself,
+            active: false,
+            speaker_changed_before_active: false,
             person: None,
         });
         Ok(BridgeHandle {
@@ -825,10 +832,25 @@ impl CallAudioBridge for DspCallBridge {
 
     fn on_call_active(&self, call_id: &str) -> Result<(), DaemonError> {
         validate_call_id(call_id)?;
-        let active = self.lock();
-        let Some(current) = active.as_ref().filter(|current| current.call_id == call_id) else {
+        let mut active = self.lock();
+        let Some(current) = active.as_mut().filter(|current| current.call_id == call_id) else {
             return Ok(());
         };
+        current.active = true;
+        let reopen_needed = std::mem::take(&mut current.speaker_changed_before_active);
+        if reopen_needed {
+            let started = std::time::Instant::now();
+            self.reopen_voice()?;
+            crate::logging::info_with_fields(
+                "calls.audio",
+                "reopened voice path at pick-up after pre-active speaker change",
+                serde_json::json!({
+                    "modem_call_id": call_id,
+                    "speaker": current.route.speaker,
+                    "gap_ms": started.elapsed().as_millis() as u64,
+                }),
+            );
+        }
         self.rearm_in_call_switches(call_id)?;
         if current.audio_use == CallAudioUse::KernelVoice {
             let wanted = if current.route.muted { OFF } else { ON };
@@ -847,6 +869,44 @@ impl CallAudioBridge for DspCallBridge {
             }
         }
         Ok(())
+    }
+
+    fn recover_silent_uplink(&self, call_id: &str) -> Result<bool, DaemonError> {
+        validate_call_id(call_id)?;
+        let active = self.lock();
+        let Some(current) = active.as_ref().filter(|current| {
+            current.call_id == call_id
+                && current.audio_use == CallAudioUse::KernelVoice
+                && !current.route.muted
+        }) else {
+            return Ok(false);
+        };
+        let started = std::time::Instant::now();
+        self.reopen_voice()?;
+        self.rearm_in_call_switches(call_id)?;
+        self.mixer.set(PLAYBACK_MIXER, ON)?;
+        if self.mixer.read()?.get(PLAYBACK_MIXER).map(String::as_str) != Some(ON) {
+            crate::logging::warn_with_fields(
+                "calls.audio",
+                "in-call playback mixer did not confirm after silent uplink reopen",
+                serde_json::json!({ "modem_call_id": call_id }),
+            );
+            return Err(super::refuse(
+                "calls_audio_incall_unverified",
+                "The phone could not confirm the in-call playback mixer.",
+                true,
+            ));
+        }
+        crate::logging::info_with_fields(
+            "calls.audio",
+            "reopened voice path after silent uplink",
+            serde_json::json!({
+                "modem_call_id": call_id,
+                "speaker": current.route.speaker,
+                "gap_ms": started.elapsed().as_millis() as u64,
+            }),
+        );
+        Ok(true)
     }
 
     fn uplink_proof_device(&self, call_id: &str) -> Option<(String, String)> {
@@ -1071,6 +1131,9 @@ impl CallAudioBridge for DspCallBridge {
         }
         current.route = CallAudioRoute { muted, speaker };
         current.daemon_muted = daemon_muted;
+        if switching && !current.active {
+            current.speaker_changed_before_active = true;
+        }
         if switching && current.moves_itself {
             self.output.follow(speaker);
         }

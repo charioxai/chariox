@@ -367,6 +367,8 @@ struct ConversationState {
     agent_failed: Option<String>,
     /// The kernel follows the agent's turns on this call (row 1273).
     watched: bool,
+    /// True once bounded silent-uplink recovery attempts were exhausted ("the other side cannot hear").
+    uplink_silent: bool,
 }
 
 /// One agent call's meeting point of the voice loop, the agent's tools and the person.
@@ -837,6 +839,32 @@ impl AgentConversation {
 
     pub fn note(&self, text: &str) {
         self.push_line(LineSpeaker::Note, text);
+    }
+
+    /// Shared cancellation flag flipped when the call ends or is handed over.
+    pub fn cancelled_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancel)
+    }
+
+    /// Records that the agent's outbound audio is not reaching the cellular uplink after bounded
+    /// recovery attempts, surfacing the state once in the call transcript.
+    pub fn mark_uplink_silent(&self, message: &str) {
+        let newly_silent = {
+            let mut state = self.lock();
+            if state.uplink_silent {
+                false
+            } else {
+                state.uplink_silent = true;
+                true
+            }
+        };
+        if newly_silent {
+            self.note(message);
+        }
+    }
+
+    pub fn is_uplink_silent(&self) -> bool {
+        self.lock().uplink_silent
     }
 
     /// Guidance the person gave while the call rang: in the transcript, and in the agent's prompt.

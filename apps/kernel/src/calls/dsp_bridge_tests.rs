@@ -2678,7 +2678,7 @@ fn reopen_before_active_then_active_rearms_in_call_playback_and_record_and_verif
     let (owner, listener) = VoiceOwner::bind(&phone);
     phone.socket = Some(owner.path.clone());
     let profile = phone.dir.path().join("card.profile");
-    let served = VoiceOwner::serve(listener, profile, vec![Some(b"1")]);
+    let served = VoiceOwner::serve(listener, profile, vec![Some(b"1"), Some(b"1")]);
     let mut bridge =
         DspCallBridge::with_binaries(phone.bin("amixer"), phone.bin("busctl"), phone.bin("pactl"));
     bridge.voice_socket = phone.socket.clone();
@@ -2721,7 +2721,7 @@ fn reopen_before_active_then_active_rearms_in_call_playback_and_record_and_verif
     assert_eq!(phone.mixer()[PLAYBACK_MIXER], "on");
 
     bridge.stop_bridge("1").unwrap();
-    assert_eq!(served.join().unwrap().len(), 1);
+    assert_eq!(served.join().unwrap().len(), 2);
 }
 
 #[test]
@@ -2833,7 +2833,7 @@ fn on_call_active_rearms_before_first_reply_frame_without_cutting_first_word() {
     let (owner, listener) = VoiceOwner::bind(&phone);
     phone.socket = Some(owner.path.clone());
     let profile = phone.dir.path().join("card.profile");
-    let served = VoiceOwner::serve(listener, profile, vec![Some(b"1")]);
+    let served = VoiceOwner::serve(listener, profile, vec![Some(b"1"), Some(b"1")]);
     let mut bridge =
         DspCallBridge::with_binaries(phone.bin("amixer"), phone.bin("busctl"), phone.bin("pactl"));
     bridge.voice_socket = phone.socket.clone();
@@ -2898,5 +2898,740 @@ fn on_call_active_rearms_before_first_reply_frame_without_cutting_first_word() {
     );
 
     bridge.stop_bridge("1").unwrap();
-    assert_eq!(served.join().unwrap().len(), 1);
+    assert_eq!(served.join().unwrap().len(), 2);
+}
+
+/// Fake `arecord` for `hw:0,4` (`VOICE_RECORD_TX`) in [`Q6VoiceDriverBench`]: emits 16 kHz mono
+/// s16le frames every 10 ms whose amplitude follows `hw04.loud` (`1` = audible uplink, `0` = silent).
+const ARECORD_UPLINK_BENCH: &str = r#"#!/usr/bin/python3
+import os, sys, time
+flag = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hw04.loud")
+loud = (2000).to_bytes(2, "little", signed=True) * 320
+quiet = b"\x00" * 640
+try:
+    while True:
+        is_loud = False
+        try:
+            with open(flag, "r") as fh:
+                is_loud = fh.read().strip() == "1"
+        except OSError:
+            pass
+        sys.stdout.buffer.write(loud if is_loud else quiet)
+        sys.stdout.buffer.flush()
+        time.sleep(0.01)
+except (BrokenPipeError, KeyboardInterrupt):
+    sys.exit(0)
+"#;
+
+/// Test bench modelling our reading of call-audio patch 0004 (`q6voice.c:165-226, 338-355`) and
+/// patch 0002 (`q6afe.c`) — NOT a playback of a phone recording:
+/// - The modem owns the cellular voice stream (`network_gen`); the kernel attaches a passive CVS
+///   control handle (`runtime->sessions[Q6VOICE_SERVICE_CVS]`) once per `hw:0,6` open.
+/// - Toggling `VoiceMMode1 Incall Playback Switch` (`off -> on`) keeps the existing CVS handle
+///   (`if (!cvs)` in `q6voice_path_incall_update`) and NEVER updates `attached_gen`.
+/// - Only closing and reopening `hw:0,6` (`reopen_voice()` -> `q6voice_path_destroy()`) frees a
+///   stale CVS handle and re-attaches `attached_gen` to `network_gen`.
+/// - `VOICE_PLAYBACK_TX` (`AFE_PSEUDOPORT_TIMING_MODE_TIMER`) still drains `aplay` frames without
+///   error when `attached_gen != network_gen`, while `VOICE_RECORD_TX` (`hw:0,4`) and the far end
+///   hear silence.
+struct Q6VoiceDriverBench {
+    dir: std::path::PathBuf,
+    network_gen: std::sync::atomic::AtomicU64,
+    attached_gen: std::sync::atomic::AtomicU64,
+    reopen_count: std::sync::atomic::AtomicUsize,
+    force_dead_uplink: std::sync::atomic::AtomicBool,
+    reopen_delay_ms: std::sync::atomic::AtomicU64,
+    reopen_block:
+        std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+    reopen_gaps_ms: std::sync::Mutex<Vec<u64>>,
+    stats: std::sync::Mutex<BenchStats>,
+}
+
+#[derive(Default, Clone, Debug)]
+struct BenchStats {
+    total_audible_frames: usize,
+    far_end_audible_frames: usize,
+    first_frame_reached_far_end: Option<bool>,
+    post_reset_audible_frames: usize,
+    post_reset_far_end_frames: usize,
+    reset_marked: bool,
+    reset_at: Option<std::time::Instant>,
+    recovered_after_reset_ms: Option<u64>,
+}
+
+impl Q6VoiceDriverBench {
+    fn new(phone: &Phone) -> Arc<Self> {
+        let arecord = phone.dir.path().join("arecord");
+        std::fs::write(&arecord, ARECORD_UPLINK_BENCH).unwrap();
+        std::fs::set_permissions(&arecord, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(phone.dir.path().join("hw04.loud"), "0").unwrap();
+        Arc::new(Self {
+            dir: phone.dir.path().to_path_buf(),
+            network_gen: std::sync::atomic::AtomicU64::new(0),
+            attached_gen: std::sync::atomic::AtomicU64::new(0),
+            reopen_count: std::sync::atomic::AtomicUsize::new(0),
+            force_dead_uplink: std::sync::atomic::AtomicBool::new(false),
+            reopen_delay_ms: std::sync::atomic::AtomicU64::new(0),
+            reopen_block: std::sync::Mutex::new(None),
+            reopen_gaps_ms: std::sync::Mutex::new(Vec::new()),
+            stats: std::sync::Mutex::new(BenchStats::default()),
+        })
+    }
+
+    fn network_reset_voice_path(&self) {
+        self.network_gen.fetch_add(1, Ordering::SeqCst);
+        let _ = std::fs::write(self.dir.join("hw04.loud"), "0");
+        let mut stats = self.stats.lock().unwrap();
+        stats.reset_marked = true;
+        stats.reset_at = Some(std::time::Instant::now());
+        stats.post_reset_audible_frames = 0;
+        stats.post_reset_far_end_frames = 0;
+        stats.recovered_after_reset_ms = None;
+    }
+
+    fn is_uplink_live(&self) -> bool {
+        if self.force_dead_uplink.load(Ordering::SeqCst) {
+            return false;
+        }
+        if self.attached_gen.load(Ordering::SeqCst) != self.network_gen.load(Ordering::SeqCst) {
+            return false;
+        }
+        let table = std::fs::read_to_string(self.dir.join("controls.tsv")).unwrap_or_default();
+        let control = |target: &str| {
+            table.lines().find_map(|line| {
+                let mut parts = line.split('\t');
+                let name = parts.next()?;
+                let _kind = parts.next()?;
+                let val = parts.next()?;
+                (name == target).then(|| val.to_string())
+            })
+        };
+        control("VoiceMMode1 Incall Playback Switch").as_deref() == Some("on")
+            && control(PLAYBACK_MIXER).as_deref() == Some("on")
+            && control(MIC_MUX).as_deref() == Some("0")
+    }
+
+    fn serve_reopens(
+        self: &Arc<Self>,
+        listener: std::os::unix::net::UnixListener,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::{BufRead, Write};
+        let bench = Arc::clone(self);
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        client.set_nonblocking(false).unwrap();
+                        let mut request = String::new();
+                        let _ = std::io::BufReader::new(&client).read_line(&mut request);
+                        if !request.starts_with("reopen ") {
+                            let _ = (&client).write_all(b"0");
+                            continue;
+                        }
+                        let started = std::time::Instant::now();
+                        if let Some((entered, release)) = bench.reopen_block.lock().unwrap().take()
+                        {
+                            let _ = entered.send(());
+                            let _ = release.recv_timeout(std::time::Duration::from_secs(10));
+                        }
+                        let delay_ms = bench.reopen_delay_ms.load(Ordering::SeqCst);
+                        if delay_ms > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                        }
+                        // Closing and reopening hw:0,6 frees the stale CVS handle (q6voice_path_destroy)
+                        // and attaches to the network's current voice session generation.
+                        let gen = bench.network_gen.load(Ordering::SeqCst);
+                        bench.attached_gen.store(gen, Ordering::SeqCst);
+                        bench.reopen_count.fetch_add(1, Ordering::SeqCst);
+                        bench
+                            .reopen_gaps_ms
+                            .lock()
+                            .unwrap()
+                            .push(started.elapsed().as_millis() as u64);
+                        let _ = (&client).write_all(b"1");
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    }
+
+    fn sink(
+        self: &Arc<Self>,
+        inner: Arc<super::agent_loop::BufferCallAudioSink>,
+    ) -> Arc<dyn super::agent_loop::CallAudioSink> {
+        Arc::new(BenchUplinkSink {
+            bench: Arc::clone(self),
+            inner,
+        })
+    }
+
+    fn stats(&self) -> BenchStats {
+        self.stats.lock().unwrap().clone()
+    }
+}
+
+struct BenchUplinkSink {
+    bench: Arc<Q6VoiceDriverBench>,
+    inner: Arc<super::agent_loop::BufferCallAudioSink>,
+}
+
+impl super::agent_loop::CallAudioSink for BenchUplinkSink {
+    fn write_16khz_pcm(&self, pcm_16khz_s16le: &[u8]) -> Result<(), DaemonError> {
+        self.inner.write_16khz_pcm(pcm_16khz_s16le)?;
+        let peak = pcm_16khz_s16le
+            .chunks_exact(2)
+            .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        if peak < 200 {
+            return Ok(());
+        }
+        let live = self.bench.is_uplink_live();
+        let _ = std::fs::write(
+            self.bench.dir.join("hw04.loud"),
+            if live { "1" } else { "0" },
+        );
+        let mut stats = self.bench.stats.lock().unwrap();
+        stats.total_audible_frames += 1;
+        if stats.first_frame_reached_far_end.is_none() {
+            stats.first_frame_reached_far_end = Some(live);
+        }
+        if live {
+            stats.far_end_audible_frames += 1;
+        }
+        if stats.reset_marked {
+            stats.post_reset_audible_frames += 1;
+            if live {
+                stats.post_reset_far_end_frames += 1;
+                if stats.recovered_after_reset_ms.is_none() {
+                    if let Some(at) = stats.reset_at {
+                        stats.recovered_after_reset_ms = Some(at.elapsed().as_millis() as u64);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn stop_playback(&self) -> Result<(), DaemonError> {
+        let _ = std::fs::write(self.bench.dir.join("hw04.loud"), "0");
+        self.inner.stop_playback()
+    }
+
+    fn silence_line(&self) -> Result<(), DaemonError> {
+        let _ = std::fs::write(self.bench.dir.join("hw04.loud"), "0");
+        self.inner.silence_line()
+    }
+
+    fn finish_turn_playback(&self) -> Result<(), DaemonError> {
+        let _ = std::fs::write(self.bench.dir.join("hw04.loud"), "0");
+        self.inner.finish_turn_playback()
+    }
+
+    fn warm_playback(&self) -> Result<(), DaemonError> {
+        self.inner.warm_playback()
+    }
+
+    fn reset_finished_playback(&self) -> Result<(), DaemonError> {
+        self.inner.reset_finished_playback()
+    }
+
+    fn underrun_count(&self) -> u64 {
+        self.inner.underrun_count()
+    }
+
+    fn spawn_count(&self) -> u64 {
+        self.inner.spawn_count()
+    }
+}
+
+fn bench_binding(opening: Option<&str>) -> agent_book::AgentBinding {
+    agent_book::AgentBinding {
+        owner_id: "owner-1".into(),
+        live_voice: Default::default(),
+        session_id: "room-1".into(),
+        agent_id: "agent-1".into(),
+        instruction: "Take a message.".into(),
+        opening: opening.map(str::to_owned),
+        context: Default::default(),
+        system_prompt_additions: None,
+    }
+}
+
+fn bench_agent_bridge(phone: &Phone) -> DspCallBridge {
+    let mut bridge = agent_bridge(phone);
+    bridge.players = AlsaCallBridge::with_binaries(phone.bin("arecord"), phone.bin("aplay"))
+        .with_sound_service_player(phone.bin("pacat"));
+    bridge
+}
+
+/// Row 2563 (fault A): speaker is switched ON before pick-up; at pick-up the network sets up the
+/// voice path once more (modelling our reading of `0004 q6voice.c`, not a phone recording).
+/// Must fail on 326033dd6463 (no post-pickup action) AND on J1b c411232b6cf8 (switch cycle alone
+/// does not free a stale CVS handle), and pass when `on_call_active` reopens `hw:0,6` and re-arms
+/// in-call switches before the first reply frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_2563_speaker_before_pickup_network_reset_at_pickup_reaches_far_end() {
+    let mut phone = phone_with_two_outputs("r2563-reset-at-pickup");
+    let before = phone.mixer();
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let bench = Q6VoiceDriverBench::new(&phone);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = bench.serve_reopens(listener, Arc::clone(&stop));
+
+    let bridge = Arc::new(bench_agent_bridge(&phone));
+    let service = CallService::with_test_bridge(
+        phone.dir.path().join("calls"),
+        Arc::new(LoopbackCallBridge::new()),
+        bridge.clone(),
+    );
+    let (modem, _) = service.test_parts();
+    service
+        .test_voice()
+        .set_sink_override(bench.sink(service.test_voice().sink.clone()));
+    service.watch_modem().await;
+
+    let PlaceOutcome::Placed(placed) = service
+        .place_for_agent("+14155550199", bench_binding(None), person())
+        .await
+        .unwrap()
+    else {
+        panic!("expected placed outgoing call");
+    };
+    let id = placed.call_id;
+    let dialled = modem.list_calls("0").await.unwrap().remove(0);
+
+    // Speaker pressed ON while dialling (before pick-up).
+    service.set_audio_route(&id, false, true).await.unwrap();
+    assert_eq!(bench.reopen_count.load(Ordering::SeqCst), 1);
+
+    // Network sets up a fresh voice session at pick-up (rendering the pre-pickup CVS handle stale).
+    bench.network_reset_voice_path();
+    modem.remote_answer("0", &dialled.id).unwrap();
+    service.reconcile(600).await.unwrap();
+
+    let voice = service.test_voice();
+    let conversation = service.conversation(&id).unwrap();
+    wait_until("disclosure finished", || {
+        !voice.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+
+    let stats = bench.stats();
+    assert_eq!(
+        stats.first_frame_reached_far_end,
+        Some(true),
+        "first word must reach far end without cut (stats={stats:?}, reopens={})",
+        bench.reopen_count.load(Ordering::SeqCst)
+    );
+    assert!(
+        stats.far_end_audible_frames >= 15,
+        "expected far end to hear disclosure after pick-up reopen, got {stats:?}"
+    );
+    assert!(
+        bench.reopen_count.load(Ordering::SeqCst) >= 2,
+        "expected post-pickup reopen_voice() after pre-pickup speaker change"
+    );
+
+    service.hangup(&id, person()).await.unwrap();
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    assert_eq!(phone.mixer(), before);
+}
+
+/// Row 2563 (fault B): speaker is switched ON before pick-up; up to 500 ms AFTER pick-up the
+/// network sets up the voice path once more while written sound stops going out (modelling our
+/// reading of `0004 q6voice.c`, not a phone recording). Must fail on 326033dd6463 and J1b
+/// c411232b6cf8, and pass once the closed loop reopens `hw:0,6` after 0.3 s of silent `hw:0,4`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_2563_network_reset_after_pickup_within_500ms_recovers_uplink() {
+    let mut phone = phone_with_two_outputs("r2563-reset-post-pickup");
+    let before = phone.mixer();
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let bench = Q6VoiceDriverBench::new(&phone);
+    bench.reopen_delay_ms.store(30, Ordering::SeqCst);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = bench.serve_reopens(listener, Arc::clone(&stop));
+
+    let bridge = Arc::new(bench_agent_bridge(&phone));
+    let service = CallService::with_test_bridge(
+        phone.dir.path().join("calls"),
+        Arc::new(LoopbackCallBridge::new()),
+        bridge.clone(),
+    );
+    let (modem, _) = service.test_parts();
+    service
+        .test_voice()
+        .set_sink_override(bench.sink(service.test_voice().sink.clone()));
+    service.watch_modem().await;
+
+    let logs = crate::logging::capture::start();
+    let PlaceOutcome::Placed(placed) = service
+        .place_for_agent("+14155550199", bench_binding(None), person())
+        .await
+        .unwrap()
+    else {
+        panic!("expected placed outgoing call");
+    };
+    let id = placed.call_id;
+    let dialled = modem.list_calls("0").await.unwrap().remove(0);
+
+    service.set_audio_route(&id, false, true).await.unwrap();
+    modem.remote_answer("0", &dialled.id).unwrap();
+    service.reconcile(600).await.unwrap();
+
+    let voice = service.test_voice();
+    let conversation = service.conversation(&id).unwrap();
+    wait_until("disclosure finished", || {
+        !voice.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+
+    // Within 500 ms after pick-up, the network sets up the voice path once more -> uplink goes silent.
+    tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+    let reopens_before_reset = bench.reopen_count.load(Ordering::SeqCst);
+    bench.network_reset_voice_path();
+    // Let hw:0,4 freshness window clear so UplinkLevelTap reflects the post-reset silence.
+    tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+
+    voice.caller_says("Hello?");
+    assert!(matches!(
+        conversation.speak("", true).await.0,
+        agent_call::Heard::Reply(_)
+    ));
+    let (_, taken) = conversation
+        .speak(
+            "Sentence one checks the line. Sentence two keeps talking. Sentence three confirms recovery. Sentence four finishes clearly.",
+            false,
+        )
+        .await;
+    assert!(taken > 0);
+    wait_until("reply finished", || !conversation.is_agent_speaking());
+
+    let stats = bench.stats();
+    let records = logs.records();
+    let reopen_logs: Vec<&String> = records
+        .iter()
+        .filter(|line| line.starts_with("calls.audio reopened voice path after silent uplink "))
+        .collect();
+    assert!(
+        !reopen_logs.is_empty() && reopen_logs[0].contains("\"gap_ms\":"),
+        "expected measured gap_ms log after closed-loop reopen, got: {records:?}"
+    );
+    eprintln!(
+        "ROW2563_MEASURED_GAP reopen_gaps_ms={:?} recovered_after_reset_ms={:?} reopen_log={}",
+        bench.reopen_gaps_ms.lock().unwrap(),
+        stats.recovered_after_reset_ms,
+        reopen_logs[0]
+    );
+    assert!(
+        bench.reopen_count.load(Ordering::SeqCst) > reopens_before_reset,
+        "closed loop must reopen voice path after 0.3 s silent hw:0,4 (stats={stats:?})"
+    );
+    assert!(
+        stats.post_reset_far_end_frames >= 15,
+        "far end must hear agent again after closed-loop reopen (stats={stats:?})"
+    );
+
+    service.hangup(&id, person()).await.unwrap();
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    assert_eq!(phone.mixer(), before);
+}
+
+/// Row 2563 controls: speaker OFF, speaker pressed AFTER pick-up, and pre-pickup speaker ON when
+/// the network does not set up the voice path again (American test line) must stay green on
+/// 326033dd6463, J1b c411232b6cf8, and the repaired branch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_2563_controls_speaker_off_speaker_after_pickup_and_no_reset_stay_green() {
+    for case in ["speaker_off", "speaker_after_pickup", "pre_pickup_no_reset"] {
+        let mut phone = phone_with_two_outputs(&format!("r2563-ctrl-{case}"));
+        let before = phone.mixer();
+        let (owner, listener) = VoiceOwner::bind(&phone);
+        phone.socket = Some(owner.path.clone());
+        let bench = Q6VoiceDriverBench::new(&phone);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = bench.serve_reopens(listener, Arc::clone(&stop));
+
+        let bridge = Arc::new(bench_agent_bridge(&phone));
+        let service = CallService::with_test_bridge(
+            phone.dir.path().join("calls"),
+            Arc::new(LoopbackCallBridge::new()),
+            bridge.clone(),
+        );
+        let (modem, _) = service.test_parts();
+        service
+            .test_voice()
+            .set_sink_override(bench.sink(service.test_voice().sink.clone()));
+        service.watch_modem().await;
+
+        let PlaceOutcome::Placed(placed) = service
+            .place_for_agent("+14155550199", bench_binding(None), person())
+            .await
+            .unwrap()
+        else {
+            panic!("{case}: expected placed outgoing call");
+        };
+        let id = placed.call_id;
+        let dialled = modem.list_calls("0").await.unwrap().remove(0);
+
+        if case == "pre_pickup_no_reset" {
+            service.set_audio_route(&id, false, true).await.unwrap();
+        }
+        modem.remote_answer("0", &dialled.id).unwrap();
+        service.reconcile(600).await.unwrap();
+
+        let voice = service.test_voice();
+        let conversation = service.conversation(&id).unwrap();
+        wait_until(&format!("{case}: disclosure finished"), || {
+            !voice.spoken().is_empty() && !conversation.is_agent_speaking()
+        });
+
+        let stats = bench.stats();
+        assert_eq!(
+            stats.first_frame_reached_far_end,
+            Some(true),
+            "{case}: first frame must reach far end, got {stats:?}"
+        );
+        assert!(
+            stats.far_end_audible_frames >= 15,
+            "{case}: disclosure must reach far end, got {stats:?}"
+        );
+
+        if case == "speaker_after_pickup" {
+            let before_press = stats.far_end_audible_frames;
+            service.set_audio_route(&id, false, true).await.unwrap();
+            voice.caller_says("Can you hear me?");
+            assert!(matches!(
+                conversation.speak("", true).await.0,
+                agent_call::Heard::Reply(_)
+            ));
+            let (_, taken) = conversation
+                .speak("Yes, loud and clear on speaker.", false)
+                .await;
+            assert!(taken > 0);
+            wait_until("after-pickup reply finished", || {
+                !conversation.is_agent_speaking()
+            });
+            let after_stats = bench.stats();
+            assert!(
+                after_stats.far_end_audible_frames >= before_press + 15,
+                "{case}: expected loud far end after post-pickup speaker press, got {after_stats:?}"
+            );
+        }
+
+        service.hangup(&id, person()).await.unwrap();
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert_eq!(phone.mixer(), before, "{case}");
+    }
+}
+
+/// Row 2563 (2b): when `hw:0,4` stays silent despite reopening, closed-loop recovery stops after
+/// `MAX_UPLINK_RECOVERY_ATTEMPTS` (no endless loop), logs one clear `"the other side cannot hear"`
+/// line, and records that state on the call conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_2563_bounded_closed_loop_exhaustion_sets_other_side_cannot_hear_without_endless_loop()
+{
+    use super::uplink_proof::{MAX_UPLINK_RECOVERY_ATTEMPTS, OTHER_SIDE_CANNOT_HEAR};
+
+    let mut phone = phone_with_two_outputs("r2563-bounded-dead");
+    let before = phone.mixer();
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let bench = Q6VoiceDriverBench::new(&phone);
+    bench.force_dead_uplink.store(true, Ordering::SeqCst);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = bench.serve_reopens(listener, Arc::clone(&stop));
+
+    let bridge = Arc::new(bench_agent_bridge(&phone));
+    let service = CallService::with_test_bridge(
+        phone.dir.path().join("calls"),
+        Arc::new(LoopbackCallBridge::new()),
+        bridge.clone(),
+    );
+    let (modem, _) = service.test_parts();
+    service
+        .test_voice()
+        .set_sink_override(bench.sink(service.test_voice().sink.clone()));
+    service.watch_modem().await;
+
+    let logs = crate::logging::capture::start();
+    let PlaceOutcome::Placed(placed) = service
+        .place_for_agent(
+            "+14155550199",
+            bench_binding(Some(
+                "First check sentence. Second check sentence. Third check sentence. Fourth check sentence. Fifth check sentence. Sixth check sentence.",
+            )),
+            person(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected placed outgoing call");
+    };
+    let id = placed.call_id;
+    let dialled = modem.list_calls("0").await.unwrap().remove(0);
+
+    modem.remote_answer("0", &dialled.id).unwrap();
+    service.reconcile(600).await.unwrap();
+
+    let voice = service.test_voice();
+    let conversation = service.conversation(&id).unwrap();
+    wait_until("disclosure finished", || {
+        !voice.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    // Speak one more turn to verify no endless retries after the bound is hit.
+    voice.caller_says("Still there?");
+    assert!(matches!(
+        conversation.speak("", true).await.0,
+        agent_call::Heard::Reply(_)
+    ));
+    let (_, taken) = conversation
+        .speak(
+            "Extra sentence one. Extra sentence two. Extra sentence three. Extra sentence four.",
+            false,
+        )
+        .await;
+    assert!(taken > 0);
+    wait_until("second reply finished", || {
+        !conversation.is_agent_speaking()
+    });
+
+    assert_eq!(
+        bench.reopen_count.load(Ordering::SeqCst),
+        MAX_UPLINK_RECOVERY_ATTEMPTS as usize,
+        "closed-loop recovery must stop strictly at MAX_UPLINK_RECOVERY_ATTEMPTS"
+    );
+    assert!(
+        conversation.is_uplink_silent(),
+        "conversation must record the silent-uplink state"
+    );
+    let notes: Vec<String> = conversation
+        .lines_after(0)
+        .into_iter()
+        .filter(|line| line.speaker == crate::local::CallTranscriptSpeaker::Note)
+        .map(|line| line.text)
+        .collect();
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|note| note.as_str() == OTHER_SIDE_CANNOT_HEAR)
+            .count(),
+        1,
+        "expected exactly one '{OTHER_SIDE_CANNOT_HEAR}' state note, got {notes:?}"
+    );
+    let records = logs.records();
+    let dead_logs: Vec<&String> = records
+        .iter()
+        .filter(|line| line.starts_with(&format!("calls.audio {OTHER_SIDE_CANNOT_HEAR} ")))
+        .collect();
+    assert_eq!(
+        dead_logs.len(),
+        1,
+        "expected exactly one '{OTHER_SIDE_CANNOT_HEAR}' warning log, got {dead_logs:?}"
+    );
+
+    service.hangup(&id, person()).await.unwrap();
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+    assert_eq!(phone.mixer(), before);
+}
+
+/// Row 2563 (2d): hang-up returns immediately and restores mixer state cleanly even when pressed
+/// right in the middle of (a) `on_call_active`'s pick-up reopen or (b) closed-loop reopen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn row_2563_hangup_works_immediately_during_pickup_reopen_and_closed_loop_reopen() {
+    for stage in ["pickup_reopen", "closed_loop_reopen"] {
+        let mut phone = phone_with_two_outputs(&format!("r2563-hangup-{stage}"));
+        let before = phone.mixer();
+        let (owner, listener) = VoiceOwner::bind(&phone);
+        phone.socket = Some(owner.path.clone());
+        let bench = Q6VoiceDriverBench::new(&phone);
+        if stage == "closed_loop_reopen" {
+            bench.force_dead_uplink.store(true, Ordering::SeqCst);
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let server = bench.serve_reopens(listener, Arc::clone(&stop));
+
+        let bridge = Arc::new(bench_agent_bridge(&phone));
+        let service = CallService::with_test_bridge(
+            phone.dir.path().join("calls"),
+            Arc::new(LoopbackCallBridge::new()),
+            bridge.clone(),
+        );
+        let (modem, _) = service.test_parts();
+        service
+            .test_voice()
+            .set_sink_override(bench.sink(service.test_voice().sink.clone()));
+        service.watch_modem().await;
+
+        let PlaceOutcome::Placed(placed) = service
+            .place_for_agent(
+                "+14155550199",
+                bench_binding(Some(
+                    "Sentence one for hangup test. Sentence two for hangup test. Sentence three for hangup test.",
+                )),
+                person(),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("{stage}: expected placed outgoing call");
+        };
+        let id = placed.call_id;
+        let dialled = modem.list_calls("0").await.unwrap().remove(0);
+
+        if stage == "pickup_reopen" {
+            service.set_audio_route(&id, false, true).await.unwrap();
+        }
+
+        // Arm a deterministic barrier inside VoiceOwner so we know reopen_voice() is mid-flight.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *bench.reopen_block.lock().unwrap() = Some((entered_tx, release_rx));
+
+        modem.remote_answer("0", &dialled.id).unwrap();
+        let reconcile_service = Arc::clone(&service);
+        let reconcile_task = tokio::spawn(async move { reconcile_service.reconcile(600).await });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or_else(|_| panic!("{stage}: reopen_voice() did not enter barrier"));
+
+        // Press hang-up while reopen_voice() is blocked mid-flight: must return immediately!
+        let hangup_started = std::time::Instant::now();
+        let ended = service.hangup(&id, person()).await.unwrap();
+        let hangup_ms = hangup_started.elapsed().as_millis();
+        assert!(
+            matches!(
+                ended.state,
+                crate::local::CallState::Ended {
+                    reason: crate::local::CallEndReason::HungUp
+                }
+            ),
+            "{stage}: expected HungUp state, got {:?}",
+            ended.state
+        );
+        assert!(
+            hangup_ms < 500,
+            "{stage}: hang-up blocked for {hangup_ms} ms while reopen_voice() was in flight"
+        );
+
+        // Release the blocked reopen and verify clean teardown restores every mixer control.
+        let _ = release_tx.send(());
+        let _ = reconcile_task.await.unwrap();
+        service.audio_settled().await;
+        wait_until(&format!("{stage}: mixer restored"), || {
+            phone.mixer() == before
+        });
+        stop.store(true, Ordering::Release);
+        server.join().unwrap();
+        assert_eq!(phone.mixer(), before, "{stage}: mixer not restored");
+    }
 }
