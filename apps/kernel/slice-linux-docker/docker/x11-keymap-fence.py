@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 """MP-08/MP-10/MP-11: await the focused client's native keymap response.
 
 Observe only keyboard-map requests/replies on the private owned X11 display. Never
@@ -9,14 +11,17 @@ import struct
 import sys
 import threading
 import secrets
+
+# Row 2315: load native-x11 first so the kernel's private python-xlib 0.33 bundle is on sys.path
+# before importing Xlib.ext.res.
+spec = importlib.util.spec_from_file_location('native_x11', Path(__file__).with_name('native-x11.py'))
+x11 = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(x11)
+
 import Xlib.threaded
 from Xlib import X, display
 from Xlib.protocol import event
 from Xlib.ext import record, res
-
-spec = importlib.util.spec_from_file_location('native_x11', Path(__file__).with_name('native-x11.py'))
-x11 = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(x11)
 
 
 def recorded_messages(value, order):

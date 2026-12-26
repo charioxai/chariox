@@ -67,6 +67,7 @@ const native = [
   { name: 'Rust standard library', version: 'of the pinned toolchain', licence: 'MIT OR Apache-2.0', source: 'https://github.com/rust-lang/rust', file: 'rust-std.txt' },
   { name: 'libwebp', version: 'of the build system', licence: 'BSD-3-Clause', source: 'https://github.com/webmproject/libwebp', file: 'libwebp.txt' },
   { name: 'libyuv', version: `${libyuv.version}, commit ${libyuv.revision}`, licence: libyuv.license, source: 'https://chromium.googlesource.com/libyuv/libyuv', file: 'libyuv.txt' },
+  { name: 'python-xlib, for the Linux Browser keyboard helper', version: '0.33 (Debian 0.33-5, pure Python 3)', licence: 'LGPL-2.1-or-later', source: 'https://github.com/python-xlib/python-xlib', file: 'python-xlib.txt' },
 ].map(({ file, ...entry }) => ({ ...entry, authors: [], texts: [storedText(file)] }))
 
 function rustPackages() {

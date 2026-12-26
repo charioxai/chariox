@@ -32,7 +32,6 @@ async function machine(t, { manager = "apt-get", sudo = true, restricted = true,
   }
   const host = {
     invoke, uid: 1001, user: "kim", path: bin, profiles, terminal: () => true, restricted: async () => restricted,
-    release: async () => 'ID=ubuntu\nVERSION_ID="24.04"\n',
     notice: message => notices.push(message),
     elevate: async argv => { elevated.push(argv); if (code === 0) { now.sandbox = true; now.linger = true } return code },
     ...overrides,
@@ -237,17 +236,14 @@ test("whatever happens to the Browser, Chariox itself still gets installed, with
     assert.match(m.notices[0], says)
   }
 })
-test("a system that is too old for the Browser is told so in one sentence, before any password or download", async t => {
-  const release = (id, version) => async () => `NAME="x"\nID=${id}\nVERSION_ID="${version}"\n`
-  for (const [id, version, old] of [["ubuntu", "22.04", true], ["debian", "11", true], ["ubuntu", "24.04", false], ["ubuntu", "26.04", false], ["debian", "12", false], ["debian", "13", false]]) {
-    const m = await machine(t, { state: { sandbox: true, linger: true }, browser: { files, platform: "linux-x64" }, browserReady: async () => false, release: release(id, version) })
-    await prepareHost(m.host); await prepareHost(m.host)
-    assert.equal(m.elevated.length, old ? 0 : 1, `${id} ${version}`)
-    if (!old) continue
-    assert.deepEqual(m.notices, ["The Browser needs a newer system, Ubuntu 24.04 or Debian 13 for example, so it will not start on this one. Everything else works."])
-    const only = await machine(t, { browser: { files, platform: "linux-x64" }, browserReady: async () => false, release: release(id, version) })
-    assert.equal(await prepareBrowser(only.host), false)
-    assert.deepEqual(only.elevated, [])
+test("Row 2315: Ubuntu 22.04 and Debian 11 are not refused for the Browser now that the kernel bundles python-xlib", async t => {
+  for (const [id, version] of [["ubuntu", "22.04"], ["debian", "11"], ["ubuntu", "24.04"], ["debian", "12"]]) {
+    const m = await machine(t, { state: { sandbox: true, linger: true }, browser: { files, platform: "linux-x64" }, browserReady: async () => false })
+    await prepareHost(m.host)
+    assert.equal(m.elevated.length, 1, `${id} ${version}`)
+    const only = await machine(t, { browser: { files, platform: "linux-x64" }, browserReady: async () => false })
+    assert.equal(await prepareBrowser(only.host), true, `${id} ${version}`)
+    assert.equal(only.elevated.length, 1, `${id} ${version}`)
   }
 })
 test("the sentence before the password reads well with one, two and all reasons", async t => {

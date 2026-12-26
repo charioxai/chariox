@@ -73,36 +73,48 @@ test('--check finds ldconfig for a user whose PATH has no sbin folder', async ()
   }
 })
 
-// Row 2295: Ubuntu 22.04 has python3-xlib 0.29. Xlib and xtest load there, but not Xlib.ext.res, and without it
-// the kernel's keyboard helper, and with it every start of the Browser, fails.
+// Row 2315: the kernel bundles its own python-xlib 0.33 (python-xlib.zip), so Ubuntu 22.04 / Debian 11
+// (system python3-xlib 0.29 without Xlib.ext.res) are ready as long as PIL, gi and pyatspi load.
 const probe = /-c '([^']+)' >\/dev\/null/.exec(readFileSync(script, 'utf8'))[1]
-test('a system whose python3-xlib is too old for the kernel helpers is not called ready, also after the installation', async () => {
-  for (const [old, status] of [[true, 1], [false, 0]]) {
+test('a system with Ubuntu 22.04 python3-xlib 0.29 (no Xlib.ext.res) is ready, while missing system PIL/gi/pyatspi still fails', async () => {
+  for (const [missingSystem, status] of [[false, 0], [true, 1]]) {
     const f = await fixture({ desktop: true, libraries: true })
     try {
       const lib = join(f.root, 'python')
-      for (const name of ['Xlib/__init__', 'Xlib/X', 'Xlib/XK', 'Xlib/display', 'Xlib/error', 'Xlib/threaded', 'Xlib/protocol/__init__', 'Xlib/protocol/event', 'Xlib/ext/__init__', 'Xlib/ext/record', 'Xlib/ext/xtest', ...(old ? [] : ['Xlib/ext/res']), 'PIL/__init__', 'PIL/Image', 'gi/__init__', 'gi/repository/__init__', 'gi/repository/GLib', 'gi/repository/Gio', 'pyatspi']) {
+      for (const name of ['Xlib/__init__', 'Xlib/ext/__init__', 'PIL/__init__', 'PIL/Image', 'gi/__init__', 'gi/repository/__init__', 'gi/repository/GLib', 'gi/repository/Gio', ...(missingSystem ? [] : ['pyatspi'])]) {
         await mkdir(dirname(join(lib, name)), { recursive: true }); await writeFile(join(lib, `${name}.py`), '')
       }
       await writeFile(join(f.root, 'usr/bin/python3'), `#!/bin/sh\nfor code; do :; done\nexec /usr/bin/python3 -I -S -B -c 'import sys; sys.path.insert(0, "${lib}"); exec(sys.argv[1])' "$code"\n`)
       assert.equal(run(f, '--check').status, status)
       const installed = run(f)
       assert.equal(installed.status, status, installed.stderr)
-      if (old) assert.match(installed.stderr, /^This system's packages are too old for the Browser \(ImportError: cannot import name 'res' from 'Xlib\.ext'.*\)\.$/m)
+      if (missingSystem) assert.match(installed.stderr, /^This system's packages are too old for the Browser \(ModuleNotFoundError: No module named 'pyatspi'\)\.$/m)
     } finally { await rm(f.root, { recursive: true, force: true }) }
   }
 })
-test('the look at Python imports everything that the kernel helpers import from the system', () => {
+test('the look at Python covers every system import and the bundled python-xlib.zip covers every Xlib helper import', () => {
   const repository = resolve(dirname(script), '../..'), docker = join(repository, 'apps/kernel/slice-linux-docker/docker')
-  const helpers = [...new Set(readFileSync(join(repository, 'apps/kernel/state/src/runtime/kernel_browser_assets.rs'), 'utf8').match(/[a-z0-9_-]+\.py(?=")/g))]
+  const assets = readFileSync(join(repository, 'apps/kernel/state/src/runtime/kernel_browser_assets.rs'), 'utf8')
+  const helpers = [...new Set(assets.match(/[a-z0-9_-]+\.py(?=")/g))]
   assert.ok(helpers.includes('x11-keymap-fence.py') && helpers.includes('native-computer.py'), helpers.join())
+  assert.ok(assets.includes('"python-xlib.zip"'), 'kernel_browser_assets.rs must embed python-xlib.zip')
   const names = code => spawnSync('/usr/bin/python3', ['-I', '-c', `import ast, sys
 for n in ast.walk(ast.parse(sys.stdin.read())):
     if isinstance(n, ast.Import): print(*(a.name for a in n.names), sep="\\n")
     if isinstance(n, ast.ImportFrom) and n.module: print(*(n.module + "." + a.name for a in n.names), sep="\\n")`], { input: code, encoding: 'utf8' }).stdout.split('\n').filter(name => /^(Xlib|PIL|gi|pyatspi)\b/.test(name))
   const looked = names(probe), needed = new Set(helpers.flatMap(name => names(readFileSync(join(docker, name), 'utf8'))))
-  assert.ok(needed.has('Xlib.ext.res'))
-  assert.deepEqual([...needed].filter(name => name !== 'Xlib' && !looked.includes(name)), [])
+  const xlibNeeded = [...needed].filter(name => name === 'Xlib' || name.startsWith('Xlib.'))
+  const systemNeeded = [...needed].filter(name => !(name === 'Xlib' || name.startsWith('Xlib.')))
+  assert.ok(xlibNeeded.includes('Xlib.ext.res'))
+  assert.deepEqual(systemNeeded.filter(name => !looked.includes(name)), [])
+  const zipPath = join(docker, 'python-xlib.zip')
+  const zipImport = spawnSync('/usr/bin/python3', ['-I', '-S', '-B', '-c', `import importlib, sys
+sys.path.insert(0, sys.argv[1])
+for name in sys.argv[2:]:
+    mod = importlib.import_module(name)
+    assert sys.argv[1] in getattr(mod, '__file__', ''), f'{name} did not load from {sys.argv[1]}: {getattr(mod, "__file__", None)}'
+`, zipPath, ...xlibNeeded], { encoding: 'utf8' })
+  assert.equal(zipImport.status, 0, zipImport.stderr)
 })
 
 test('a fresh server image with the desktop tools but no Chromium libraries and empty APT lists installs them (t64 names resolved after update)', async () => {

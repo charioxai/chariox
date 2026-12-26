@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # MP-08/MP-10/MP-11: the native keyboard channel uses /usr/bin/python3; the kernel's
 # owned desktop (linux-owned-desktop.mjs) needs these system executables; the pinned
 # kernel Chromium (kernel-browser-chromium.lock.json) needs its own shared libraries,
@@ -26,10 +28,11 @@ probe() {
   [[ -r $root/etc/at-spi2/accessibility.conf || -r $root/usr/share/defaults/at-spi2/accessibility.conf ]] || return 1
   probe_python
 }
-# Exactly what the kernel's own helpers import from the system; a test compares the two. Ubuntu 22.04's
-# python3-xlib 0.29 has no Xlib.ext.res, and then the kernel cannot start the Browser.
+# System Python modules that the kernel's helpers import from apt; a test compares the two.
+# Row 2315: python-xlib 0.33 is bundled inside the kernel's private browser assets, so older
+# system python3-xlib (0.29 on Ubuntu 22.04 and Debian 11, without Xlib.ext.res) no longer blocks it.
 probe_python() {
-  "$python" -I -B -c 'import Xlib.threaded, pyatspi; from Xlib import X, XK, display, error; from Xlib.ext import record, res, xtest; from Xlib.protocol import event; from PIL import Image; from gi.repository import GLib, Gio' >/dev/null 2>"${python_said:-/dev/null}"
+  "$python" -I -B -c 'import pyatspi; from PIL import Image; from gi.repository import GLib, Gio' >/dev/null 2>"${python_said:-/dev/null}"
 }
 probe_libraries() {
   local cache; cache=$("$ldconfig" -p 2>/dev/null) || return 1
