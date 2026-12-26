@@ -5,10 +5,8 @@
 // through `extensions.machines.renderWindow`.
 import { memo, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react"
 import { useScreenBlanked } from "../screen-lock-context.js"
-import { kernelRemovalActivity, offlineMachines, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { offlineMachines, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { cachedViewMarks } from "../../platform/os-view-cache-window.js"
-import { kernelRemovalIdentityText, kernelRemovalWarning } from "../../ui/kernel-removal-copy.js"
-import { Overlay } from "../overlay.js"
 import { reportUiError } from "../ui-error.js"
 import { useCompact } from "../use-compact.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
@@ -26,10 +24,6 @@ import { useProcessSamples } from "./use-process-samples.js"
 import { ActionControl } from "../action-control.js"
 import { useRelayRefusal } from "../data/use-relay-refusal.js"
 import { LocalDeviceKernelContext } from "../use-dictation.js"
-
-type Confirmation =
-  | { readonly kind: "own"; readonly row: OfflineRow }
-  | { readonly kind: "kernels"; readonly label: string; readonly kernels: readonly OutlineKernel[]; readonly key: string }
 
 const noopSubscribe = () => () => {}
 
@@ -52,11 +46,10 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
   useFastTouchTap(viewRef, Boolean(compact && active), ".view-tab, [data-phone-machine-open], .machines-disclosure", ".inventory-table-scroll")
   const feed = useProcessSamples(navigator, outline, active)
   const [busy, setBusy] = useState<ReadonlySet<string>>(new Set())
-  const [confirm, setConfirm] = useState<Confirmation | null>(null)
   const treeOrder = useRef(new TreeOrder()), rowOrder = useRef(new RowOrder())
 
   const perform = async (id: string, action: () => Promise<void>) => {
-    setBusy(before => new Set([...before, id])); setConfirm(null)
+    setBusy(before => new Set([...before, id]))
     try { await action() }
     catch (error) { reportUiError("machines.action", error); notify("Could not change this machine. Try again.") }
     finally { setBusy(before => { const next = new Set(before); next.delete(id); return next }) }
@@ -65,11 +58,10 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
     const result = await navigator.forgetMachine(row.machineId)
     if (!result.changed) throw new Error(result.reason)
   })
-  const removeKernels = (label: string, nodes: readonly MachineNode[], key: string) => {
+  const removeKernels = (nodes: readonly MachineNode[], key: string) => {
     const kernels = nodes.flatMap(node => outline.filter(kernel => kernel.id === node.kernelId))
     if (kernels.length === 0) return
-    if (nodes.some(node => node.removable === "confirm")) setConfirm({ kind: "kernels", label, kernels, key })
-    else void forgetKernels(kernels, key)
+    void forgetKernels(kernels, key)
   }
   const forgetKernels = (kernels: readonly OutlineKernel[], key: string) => perform(key, async () => {
     for (const kernel of kernels) {
@@ -78,7 +70,7 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
     }
   })
   const onAction = (row: MachineRow, action: RowAction) => {
-    if (action === "remove") removeKernels(row.name, row.node.children, row.id)
+    if (action === "remove") removeKernels(row.node.children, row.id)
   }
 
   const up = outline.filter(kernel => kernel.availability.machineUp)
@@ -121,31 +113,14 @@ export const MachinesWindow = memo(function MachinesWindow({ navigator, outline,
           navigator={navigator}
           busy={busy}
           onAction={onAction}
-          onRemove={row => setConfirm({ kind: "own", row })}
-          onRemoveKernel={node => removeKernels(node.label, [node], node.id)}
+          onRemove={row => void removeOffline(row)}
+          onRemoveKernel={node => removeKernels([node], node.id)}
           notify={notify}
         />
         {rows.length === 0 && offline.length === 0 && <div className="placeholder-view"><strong>No machines</strong></div>}
       </div>
       {relayRefusal && <p className="machines-no-remote" role="status" data-machines-no-remote><strong>This device has no remote connection.</strong> {relayRefusal}</p>}
       <RemovedKernels navigator={navigator} notify={notify} />
-      {confirm && (
-        <Overlay label="Confirm action" className="app-popup" layer="app-popup-layer" deferFocus={compact ? "after-transition" : false} onClose={() => setConfirm(null)}>
-          <div className="app-popup-body">
-            {confirm.kind === "kernels" ? <KernelsQuestion confirm={confirm} /> : <p>{`Remove ${confirm.row.name}?`}</p>}
-            <div className="dialog-actions">
-              <ActionControl action="machine.action"><button type="button" className="button-secondary" data-autofocus onClick={() => setConfirm(null)}>Cancel</button></ActionControl>
-              <ActionControl action="machine.action"><button type="button" className="button-danger" data-solid="true" data-action="confirm-action" onClick={() => void (confirm.kind === "own" ? removeOffline(confirm.row) : forgetKernels(confirm.kernels, confirm.key))}>Remove</button></ActionControl>
-            </div>
-          </div>
-        </Overlay>
-      )}
     </div>
   )
-})
-
-const KernelsQuestion = memo(function KernelsQuestion({ confirm }: { readonly confirm: { readonly label: string; readonly kernels: readonly OutlineKernel[] } }) {
-  const now = Date.now(), [only] = confirm.kernels
-  if (confirm.kernels.length !== 1 || !only) return <p>{`Remove ${confirm.label}? Its ${confirm.kernels.length} instances are removed from this machine list.`}</p>
-  return <><p>{kernelRemovalWarning(only.name, kernelRemovalActivity(only, now), only.roomList.state === "ready") ?? `Remove ${only.name}?`}</p><p>{kernelRemovalIdentityText(only.id, false, only.heartbeatAt ?? null, now)}</p></>
 })

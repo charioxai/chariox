@@ -861,6 +861,15 @@ impl KernelRuntimeOwnedState {
                 provider_termination,
                 failure,
             );
+        if settlement_status == crate::git_observer::CompletedTurnSettlementStatus::Completed {
+            self.voice
+                .replies()
+                .publish_turn_complete(session_id, agent_id);
+        } else {
+            self.voice
+                .replies()
+                .publish_turn_cancelled(session_id, agent_id);
+        }
     }
 }
 

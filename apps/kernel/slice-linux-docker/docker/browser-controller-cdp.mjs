@@ -1435,6 +1435,7 @@ export class BrowserCdpClient {
         skipDocumentCheck: recoveringCrashed || rawRequest?.anyDocument === true,
         reportLoadError: rawRequest?.reportLoadError === true,
         getDocumentHttpStatus: (loaderId) => this.documentHttpStatusFor(targetId, loaderId),
+        timeoutMs: rawRequest?.timeout_ms,
       });
       if (recoveringCrashed) this.rendererRecovery.forget(targetId);
       this.documentIdsByTarget.set(targetId, result.document_id);
@@ -1959,7 +1960,17 @@ export class BrowserCdpClient {
       }
     }
     // Without a commit before it (a download, an empty answer, a stop) the page that was there stays.
-    if (message?.method === "Page.frameStoppedLoading") this.arrivingTargets.delete(message.params?.frameId);
+    if (message?.method === "Page.frameStoppedLoading") {
+      const frameId = message.params?.frameId;
+      const wasArriving = this.arrivingTargets.delete(frameId);
+      const targetId = this.targetsBySession.get(message.sessionId);
+      const left = wasArriving && targetId && frameId === targetId ? this.suspendedPageFrames.get(targetId) : null;
+      if (left && left.frame.id === frameId && !this.pageFramesByTarget.has(targetId)) {
+        this.suspendedPageFrames.delete(targetId);
+        this.pageFramesByTarget.set(targetId, left);
+        this.onFrameStoppedLoading?.(targetId);
+      }
+    }
     if (message?.method === "Page.navigatedWithinDocument") {
       // A history traversal inside the document starts navigating but never commits one: the record it retired is still current.
       const targetId = this.targetsBySession.get(message.sessionId);

@@ -234,7 +234,7 @@ export class FakeKernel implements KernelLink {
   /** A listed Room nobody works in yet (a shared Room before its first agent). */
   emptyRoom: { readonly id: string; readonly alias: string; readonly pinned?: boolean } | null = null
   /** Kernel dictation: the model state, what a transcription answers and the audio the kernel received, and a gate that holds transcriptions until it resolves. */
-  dictation: { configured: boolean; keyState: "not_required" | "locked" | "missing" | "saved"; service: "local" | "openai" | "elevenlabs"; failure: string | null; partialFailure: string | null; partialTexts: string[]; partialCalls: number; model: "not_downloaded" | "downloading" | "ready" | "failed"; receivedBytes: number; reason: string; text: string; audioBytes: number; transcribeGate: Promise<void> | null; statusGate: Promise<void> | null } = { configured: true, keyState: "missing", service: "local", failure: null, partialFailure: null, partialTexts: [], partialCalls: 0, model: "ready", receivedBytes: 0, reason: "", text: "", audioBytes: 0, transcribeGate: null, statusGate: null }
+  dictation: { configured: boolean; keyState: "not_required" | "locked" | "missing" | "saved"; service: "local" | "openai" | "elevenlabs"; languages: string[]; autoDetect: boolean; languagesChosen: boolean; setLanguagesFailure: string | null; failure: string | null; partialFailure: string | null; partialTexts: string[]; partialCalls: number; model: "not_downloaded" | "downloading" | "ready" | "failed"; receivedBytes: number; reason: string; text: string; audioBytes: number; transcribeGate: Promise<void> | null; statusGate: Promise<void> | null } = { configured: true, keyState: "missing", service: "local", languages: [], autoDetect: true, languagesChosen: false, setLanguagesFailure: null, failure: null, partialFailure: null, partialTexts: [], partialCalls: 0, model: "ready", receivedBytes: 0, reason: "", text: "", audioBytes: 0, transcribeGate: null, statusGate: null }
   /** The better speech model a phone offers (row 1974); null on a machine with one model. */
   betterDictation: { state: "not_downloaded" | "downloading" | "ready" | "failed"; inUse: boolean; smallReady: boolean; onWifi: boolean } | null = null
   /** Kernel voice (P1 Speak): model state, spoken audio bytes, chunk size, and gates for testing mute/cancel. */
@@ -340,6 +340,10 @@ export class FakeKernel implements KernelLink {
   /** The `archived_rooms` feed's Rooms (local 1030); `RestoreSession` takes one out, or is refused with `restoreRefusal`. */
   archivedRooms: readonly { readonly id: string; readonly alias: string; readonly project_id: string | null; readonly archived_at_ms: number | null }[] = []
   restoreRefusal: string | null = null
+  /** Sessions answered for `ListSessions` (Row 1998 kernel-wide Addresses list); `UpdateAgentTrigger` updates enabled or throws `addressUpdateRefusal`. */
+  listedSessions: Record<string, unknown>[] = []
+  listSessionsGate: Promise<void> | null = null
+  addressUpdateRefusal: string | null = null
   /** How many `ListNotificationSubscriptions` reads the kernel still refuses before it answers. */
   refuseSubscriptionLists = 0
   /** The kernel's copy of the person document and the person's files; a kernel without one does not know SyncPersonDoc. */
@@ -706,6 +710,28 @@ export class FakeKernel implements KernelLink {
       this.archivedRooms = this.archivedRooms.filter(each => each.id !== roomId)
       return { SessionRestored: { session: { id: roomId, status: "Parked", alias: room?.alias ?? roomId } } } as T
     }
+    if ("ListSessions" in request) {
+      if (request.ListSessions !== null) throw new Error("invalid type: expected unit struct ListSessionsRequest (null)")
+      if (this.listSessionsGate) await this.listSessionsGate
+      return { SessionsListed: { sessions: this.listedSessions } } as T
+    }
+    if ("UpdateAgentTrigger" in request) {
+      if (this.addressUpdateRefusal) throw new KernelRefusal(this.addressUpdateRefusal)
+      const update = request.UpdateAgentTrigger as { session_id: string; trigger_id: string; enabled?: boolean }
+      let updatedTrigger: Record<string, unknown> | undefined
+      if (typeof update.enabled === "boolean") {
+        for (const session of this.listedSessions) {
+          if (session.id !== update.session_id || !Array.isArray(session.agent_triggers)) continue
+          for (const trigger of session.agent_triggers as Record<string, unknown>[]) {
+            if (trigger.id === update.trigger_id) {
+              trigger.enabled = update.enabled
+              updatedTrigger = { ...trigger }
+            }
+          }
+        }
+      }
+      return { AgentTriggerUpdated: { ...(updatedTrigger ? { trigger: updatedTrigger } : {}) } } as T
+    }
     if ("AcknowledgeAgentOutputSeen" in request) { this.unread = false; return {} as T }
     if ("Assistants" in request) return this.answerAssistants(request.Assistants as Record<string, unknown>) as T
     if ("RegisterUiSurface" in request) return { UiSurfaceRegistered: { surface_id: "uis-1" } } as T
@@ -784,10 +810,16 @@ export class FakeKernel implements KernelLink {
   }
   private async answerDictation(command: Record<string, unknown>) {
     const state = this.dictation, better = this.betterDictation
-    const status = () => ({ Dictation: { result: { event: "status", status: { configured: state.configured, key_state: state.service === "local" ? "not_required" : state.keyState, service: state.service, vault_key: state.service === "local" ? null : `dictation-user-${state.service}`, model_id: "whisper-base-q5_1", model_size_bytes: 59_707_625, languages: ["en"], auto_detect: false, languages_chosen: false, model: state.model === "downloading" ? { state: "downloading", received_bytes: state.receivedBytes, total_bytes: 59_707_625 } : state.model === "failed" ? { state: "failed", reason: state.reason } : { state: state.model }, ...(better ? { better: { model_id: "parakeet-tdt-0.6b-v3-int8", size_bytes: 706_242_788, free_bytes_needed: 1_972_000_000, memory_bytes: 1_140_000_000, in_use: better.inUse, small_model_ready: better.smallReady, model: better.state === "downloading" ? { state: "downloading", received_bytes: 176_560_697, total_bytes: 706_242_788 } : better.state === "failed" ? { state: "failed", reason: "The download stopped for a call. Start it again to go on." } : { state: better.state } } } : {}) } } } })
+    const status = () => ({ Dictation: { result: { event: "status", status: { configured: state.configured, key_state: state.service === "local" ? "not_required" : state.keyState, service: state.service, vault_key: state.service === "local" ? null : `dictation-user-${state.service}`, model_id: "whisper-base-q5_1", model_size_bytes: 59_707_625, languages: state.languages, auto_detect: state.autoDetect, languages_chosen: state.languagesChosen, model: state.model === "downloading" ? { state: "downloading", received_bytes: state.receivedBytes, total_bytes: 59_707_625 } : state.model === "failed" ? { state: "failed", reason: state.reason } : { state: state.model }, ...(better ? { better: { model_id: "parakeet-tdt-0.6b-v3-int8", size_bytes: 706_242_788, free_bytes_needed: 1_972_000_000, memory_bytes: 1_140_000_000, in_use: better.inUse, small_model_ready: better.smallReady, model: better.state === "downloading" ? { state: "downloading", received_bytes: 176_560_697, total_bytes: 706_242_788 } : better.state === "failed" ? { state: "failed", reason: "The download stopped for a call. Start it again to go on." } : { state: better.state } } } : {}) } } } })
     switch (command.op) {
       case "set_service": state.configured = true; state.service = command.service as typeof state.service; return status()
       case "clear_service": state.configured = false; state.service = "local"; return status()
+      case "set_languages":
+        if (state.setLanguagesFailure) throw new KernelRefusal(state.setLanguagesFailure)
+        state.languages = Array.isArray(command.languages) ? command.languages.map(String) : []
+        state.autoDetect = command.auto_detect === true
+        state.languagesChosen = true
+        return status()
       case "download_better_model":
         if (!better!.onWifi && command.mobile_data !== true) throw new KernelRefusal("This phone is not on Wi-Fi. (code=dictation_mobile_data)")
         better!.state = "downloading"

@@ -128,13 +128,13 @@ export function resolveTargetDir({
   }
 }
 
-// Runs a child with inherited stdio and resolves with its exit status. SIGINT and SIGTERM sent
-// to this process are forwarded to the child, so the caller still gets to clean up after it.
+// Runs a child with inherited stdio and resolves with its exit status. SIGINT, SIGTERM and SIGHUP
+// sent to this process are forwarded to the child, so the caller still gets to clean up after it.
 // (spawnSync would block the event loop, and a signal would end this process before any cleanup.)
 export function spawnForwardingSignals(command, args, options) {
   return new Promise(resolve => {
     const child = spawnChild(command, args, options)
-    const forwarders = ['SIGINT', 'SIGTERM'].map(signal => {
+    const forwarders = ['SIGINT', 'SIGTERM', 'SIGHUP'].map(signal => {
       const forward = () => { child.kill(signal) }
       process.on(signal, forward)
       return [signal, forward]
@@ -161,9 +161,26 @@ export async function runProtocolConformance({
 } = {}) {
   const { clean, cargoArgs } = parseConformanceArgs(argv)
   const resolved = resolveTargetDir({ cwd, env, clean, runGit, createTempDir })
-  const childEnv = { ...env }
+  const childEnv = {
+    ...env,
+    CARGO_PROFILE_DEV_DEBUG: '0',
+    CARGO_PROFILE_TEST_DEBUG: '0',
+    CARGO_INCREMENTAL: '0',
+  }
   if (resolved.targetDir) {
     childEnv.CARGO_TARGET_DIR = resolved.targetDir
+  }
+
+  let cleaned = false
+  const cleanupOnce = () => {
+    if (cleaned) return
+    cleaned = true
+    if (resolved.cleanup && resolved.targetDir) {
+      removeDir(resolved.targetDir)
+    }
+  }
+  if (resolved.cleanup && resolved.targetDir) {
+    process.once('exit', cleanupOnce)
   }
 
   try {
@@ -182,9 +199,8 @@ export async function runProtocolConformance({
     }
     return result.status ?? 1
   } finally {
-    if (resolved.cleanup && resolved.targetDir) {
-      removeDir(resolved.targetDir)
-    }
+    process.off('exit', cleanupOnce)
+    cleanupOnce()
   }
 }
 

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The kernel gateway of the LOCAL kernel (External Agents v2).
 //!
 //! An external agent holding a local grant names a kernel on a request frame;
@@ -381,20 +383,13 @@ impl KernelGateway {
         let mut envelope = serde_json::json!({"command_id": command_id, "request": request});
         if gateway_ready {
             let own = self.config.snapshot();
-            envelope["on_behalf_of"] = serde_json::to_value(OnBehalfOf {
-                origin_name: Some(names::own_name(&own)),
-                origin_kernel: own.daemon_id,
-                grant_id: origin.grant_id.clone(),
-                harness: origin.harness.clone(),
-                assistant: self.runtime_state.reach_is_assistant(&origin.grant_id),
-                person_asked: matches!(
-                    request,
-                    LocalDaemonRequest::Call(_)
-                        | LocalDaemonRequest::GetPersonInbox(_)
-                        | LocalDaemonRequest::ListInboxCards(_)
-                ) && directory::reads_person_asked(&kernel)
-                    && self.runtime_state.reach_person_asked(&origin.grant_id),
-            })
+            envelope["on_behalf_of"] = serde_json::to_value(on_behalf_of_for_forward(
+                &own,
+                origin,
+                request,
+                &kernel,
+                &self.runtime_state,
+            ))
             .expect("on_behalf_of serializes");
         }
         let plaintext = serde_json::to_vec(&envelope).expect("envelope serializes");
@@ -847,5 +842,29 @@ pub mod machine_binding_tests {
                 "control_plane_binding_invalid"
             );
         }
+    }
+}
+
+pub fn on_behalf_of_for_forward(
+    own: &crate::config::DaemonConfig,
+    origin: &Origin,
+    request: &LocalDaemonRequest,
+    kernel: &chariox_relay::protocol::RelayKernelPresence,
+    runtime_state: &KernelRuntimeState,
+) -> OnBehalfOf {
+    OnBehalfOf {
+        origin_name: Some(names::own_name(own)),
+        origin_kernel: own.daemon_id.clone(),
+        grant_id: origin.grant_id.clone(),
+        harness: origin.harness.clone(),
+        assistant: runtime_state.reach_is_assistant(&origin.grant_id),
+        person_asked: matches!(
+            request,
+            LocalDaemonRequest::Call(_)
+                | LocalDaemonRequest::GetPersonInbox(_)
+                | LocalDaemonRequest::ListInboxCards(_)
+                | LocalDaemonRequest::SetAppAgentRule(_)
+        ) && directory::reads_person_asked(kernel)
+            && runtime_state.reach_person_asked(&origin.grant_id),
     }
 }

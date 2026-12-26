@@ -763,3 +763,201 @@ async fn voice_dictation_languages_follow_the_persons_language_list() {
         "{refused}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn row_2416_failed_start_slice_can_be_stopped_and_removed_without_provisioner() {
+    use std::os::unix::fs::PermissionsExt;
+
+    crate::test_support::isolated_env_test!();
+    let f = fixture("slices-row-2416");
+
+    let bin = f.root.join("bin");
+    let docker = bin.join("docker");
+    let missing_provisioner = f.root.join("missing-provisioner.sh");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        &docker,
+        r##"#!/bin/sh
+case "$1 $2" in
+  "info --format")
+    printf '17179869184\n'
+    exit 0
+    ;;
+  "info"|"info ") exit 0 ;;
+  "ps --format") exit 0 ;;
+  "inspect --format")
+    printf 'Error response from daemon: No such object: %s\n' "$4" >&2
+    exit 1
+    ;;
+  "container inspect")
+    printf 'Error response from daemon: No such container: %s\n' "$5" >&2
+    exit 1
+    ;;
+  "volume inspect")
+    printf 'Error response from daemon: get %s: no such volume\n' "$3" >&2
+    exit 1
+    ;;
+  *)
+    exit 0
+    ;;
+esac
+"##,
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    struct RestoreEnv(Vec<(&'static str, Option<std::ffi::OsString>)>);
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            for (name, previous) in self.0.drain(..) {
+                match previous {
+                    Some(val) => std::env::set_var(name, val),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+    let previous_path = std::env::var_os("PATH");
+    let _restore = RestoreEnv(
+        [
+            "PATH",
+            "CHARIOX_SLICE_DOCKER_PROVISIONER",
+            "CHARIOX_SLICE_DOCKER_BROKER_SOCKET",
+            "CHARIOX_SLICE_DOCKER_BROKER_FD",
+            "CHARIOX_SLICE_DOCKER_BROKER_REQUIRED",
+        ]
+        .into_iter()
+        .map(|name| (name, std::env::var_os(name)))
+        .collect(),
+    );
+    let mut joined_path = bin.as_os_str().to_os_string();
+    if let Some(existing) = previous_path {
+        joined_path.push(":");
+        joined_path.push(existing);
+    }
+    std::env::set_var("PATH", joined_path);
+    std::env::set_var("CHARIOX_SLICE_DOCKER_PROVISIONER", &missing_provisioner);
+    std::env::remove_var("CHARIOX_SLICE_DOCKER_BROKER_SOCKET");
+    std::env::remove_var("CHARIOX_SLICE_DOCKER_BROKER_FD");
+    std::env::remove_var("CHARIOX_SLICE_DOCKER_BROKER_REQUIRED");
+
+    let create_slice = |name: &str| {
+        LocalDaemonRequest::CreateSlice(CreateSliceRequest {
+            source_slice_ref: None,
+            name: name.into(),
+            backend: SliceBackendKind::LocalDocker,
+            os: "linux".into(),
+            display_mode: SliceDisplayMode::Headless,
+            display_backend: SliceDisplayBackend::default(),
+            workspace_id: Some(f.workspace.to_string_lossy().into_owned()),
+            worktree_id: Some(f.workspace.to_string_lossy().into_owned()),
+            workspace_mount: None,
+            development: None,
+            worker_kernel_ref: None,
+            display_url: None,
+            provider_auth: Vec::new(),
+            from_saved_state: None,
+            base: None,
+        })
+    };
+
+    let person_slice_id = match f
+        .person_request(create_slice("r2416-person"))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::SliceCreated { slice } => slice.id,
+        other => panic!("expected SliceCreated, got {other:?}"),
+    };
+    let start_err = f
+        .person_request(LocalDaemonRequest::StartSlice(SliceRefRequest {
+            slice_ref: person_slice_id.clone(),
+            interactive: false,
+        }))
+        .await
+        .expect_err("start must fail when provisioner is absent");
+    assert!(
+        start_err
+            .to_string()
+            .contains("slice Docker provisioner not found"),
+        "{start_err}"
+    );
+    match f
+        .person_request(LocalDaemonRequest::GetSlice(SliceRefRequest {
+            slice_ref: person_slice_id.clone(),
+            interactive: false,
+        }))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::Slice { slice } => {
+            assert_eq!(slice.status, crate::slice::SliceStatus::Unhealthy);
+        }
+        other => panic!("expected Slice, got {other:?}"),
+    }
+
+    // Person can stop the failed-start slice without the provisioner script.
+    match f
+        .person_request(LocalDaemonRequest::StopSlice(SliceRefRequest {
+            slice_ref: person_slice_id.clone(),
+            interactive: false,
+        }))
+        .await
+        .expect("stop should succeed without provisioner when nothing exists to stop")
+    {
+        LocalDaemonResponse::SliceStopped { slice } => {
+            assert_eq!(slice.status, crate::slice::SliceStatus::Stopped);
+        }
+        other => panic!("expected SliceStopped, got {other:?}"),
+    }
+
+    // Person can remove the slice without the provisioner script or a confirmation card.
+    match f
+        .person_request(LocalDaemonRequest::DeleteSlice(SliceRefRequest {
+            slice_ref: person_slice_id.clone(),
+            interactive: false,
+        }))
+        .await
+        .expect("delete should succeed without provisioner when nothing exists to destroy")
+    {
+        LocalDaemonResponse::SliceDeleted { slice } => assert_eq!(slice.id, person_slice_id),
+        other => panic!("expected SliceDeleted, got {other:?}"),
+    }
+
+    // Agent can also remove a failed-start Unhealthy slice directly via `slices` without a confirmation card.
+    let agent_slice_id = match f.person_request(create_slice("r2416-agent")).await.unwrap() {
+        LocalDaemonResponse::SliceCreated { slice } => slice.id,
+        other => panic!("expected SliceCreated, got {other:?}"),
+    };
+    let _ = f
+        .person_request(LocalDaemonRequest::StartSlice(SliceRefRequest {
+            slice_ref: agent_slice_id.clone(),
+            interactive: false,
+        }))
+        .await
+        .expect_err("start must fail when provisioner is absent");
+
+    let removed = f
+        .run(
+            "slices",
+            serde_json::json!({ "action": "delete", "slice_ref": agent_slice_id }),
+        )
+        .await
+        .expect("agent should remove failed-start slice directly without a confirmation card");
+    assert!(removed.ok, "{:?}", removed.payload);
+    assert_eq!(
+        removed.payload["SliceDeleted"]["slice"]["id"],
+        agent_slice_id
+    );
+    match f
+        .person_request(LocalDaemonRequest::ListSlices(ListSlicesRequest))
+        .await
+        .unwrap()
+    {
+        LocalDaemonResponse::SlicesListed { slices, .. } => {
+            assert!(slices.is_empty(), "both slices must be gone: {slices:?}");
+        }
+        other => panic!("expected SlicesListed, got {other:?}"),
+    }
+}

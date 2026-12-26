@@ -144,6 +144,9 @@ pub enum KernelBrowserCommand {
         /// End earlier long polls and drain freshly after acknowledged preview input.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         flush: Option<bool>,
+        /// Protocol 1102: materialize all scroll-gated deferred mirror2 subtrees on demand (Find / Select-All / cross-band selection).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        materialize: Option<bool>,
     },
     MirrorClose {
         subscription_id: String,

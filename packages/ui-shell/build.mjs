@@ -89,6 +89,7 @@ export async function buildShellAssets(dir, { standalone = false } = {}) {
     __CHARIOX_CODE_HIGHLIGHTER_URL__: moduleUrl(await renderer(dir, "highlighter", "markdown/code-highlighter-chunk.ts")),
     __CHARIOX_MERMAID_RENDERER_URL__: moduleUrl(await renderer(dir, "mermaid", "markdown/mermaid-renderer-chunk.ts")),
     __CHARIOX_TERMINAL_EMULATOR_URL__: moduleUrl(await renderer(dir, "emulator", "terminal-os/room-terminal-emulator-chunk.ts")),
+    __CHARIOX_LIVE_AUDIO_WORKLET_URL__: JSON.stringify(pageUrl(await renderer(dir, "live-audio-worklet", "terminal-os/data/live-audio-capture-worklet.ts"))),
   }
   if (standalone) Object.assign(define, {
     __CHARIOX_LANDSCAPE_BASE__: JSON.stringify("./assets/landscapes/"),

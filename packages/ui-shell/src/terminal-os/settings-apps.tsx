@@ -113,7 +113,7 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
       <InstalledAppIcon icon={app.icon ?? null} compact />
       <span className="settings-app-identity">
         <span className="settings-kernel-name">{name}</span>
-        {hasRules || subtitle ? <small className="settings-app-meta">{[hasRules ? agentGroupsSummary(app.agentGroups) : "", subtitle].filter(Boolean).join(" · ")}</small> : null}
+        {hasRules || subtitle ? <small className="settings-app-meta">{[hasRules ? agentGroupsSummary(app.agentGroups, app.appId) : "", subtitle].filter(Boolean).join(" · ")}</small> : null}
       </span>
       {hasRules && !app.admissionPaused ? null : <small className="nav-row-count" data-settings-app-state>{state}</small>}
       {hasRules || canOpen || canUninstall ? <span className="status-row-actions">

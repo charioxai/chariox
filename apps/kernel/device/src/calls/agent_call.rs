@@ -947,8 +947,8 @@ impl AgentConversation {
     }
 
     /// Compares the caller's voice with the owner's from now on.
-    pub fn watch_caller_voice(&self, check: Arc<dyn CallerVoiceCheck>, owner: &str) {
-        self.lock().voice_watch = Some(CallerVoiceWatch::new(check, owner.to_owned()));
+    pub fn watch_caller_voice(&self, check: Arc<dyn CallerVoiceCheck>, owner: Option<&str>) {
+        self.lock().voice_watch = Some(CallerVoiceWatch::new(check, owner.map(str::to_owned)));
     }
 
     /// One frame of the caller's side. A comparison runs beside the call; no reply waits for it.

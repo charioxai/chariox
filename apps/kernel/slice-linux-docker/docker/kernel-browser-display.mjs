@@ -365,14 +365,14 @@ export class DisplayStream {
       if(Number.isSafeInteger(this.encoder?.chainSequence))this.encoder.chainSequence+=frames;
       this.keyReason=undefined;
       this.refiner?.invalidate();
-      this.exact=false;this.compositorSerial=null;this.compositorCommittedSerial=null;this.repair=null;this.repairSerial=null;
+      this.exact=false;this.deliveredExact=null;this.compositorSerial=null;this.compositorCommittedSerial=null;this.repair=null;this.repairSerial=null;
     }else this.invalidate(true,'lease');
     return frames;
   }
   endLease(){if(this.leased||this.leaseTimer)this.keyReason='lease_end';clearInterval(this.leaseTimer);this.leaseTimer=null;this.encoder?.nativeRetireState?.(this.encoder.nativeSession);}
   // `reencode` false: the frame in hand is itself an independent key, so the producer's chain already restarts with it.
   // `reason` labels the key this forces (frame_out timing).
-  invalidate(reencode=true,reason='invalidated') { if(this.leased||this.leaseTimer)this.endLease();this.motionActive=false;this.shiftHold=false;this.compositorSerial=null;this.compositorCommittedSerial=null;this.previous = null; this.exact = false; this.repair = null;this.repairSerial=null; this.capture?.invalidate();this.refiner?.invalidate();if(reencode){this.producer?.invalidate();this.keyReason=reason;} }
+  invalidate(reencode=true,reason='invalidated') { if(this.leased||this.leaseTimer)this.endLease();this.motionActive=false;this.shiftHold=false;this.compositorSerial=null;this.compositorCommittedSerial=null;this.previous = null; this.exact = false; this.deliveredExact = null; this.repair = null;this.repairSerial=null; this.capture?.invalidate();this.refiner?.invalidate();if(reencode){this.producer?.invalidate();this.keyReason=reason;} }
   async frame(source, documentId, afterSequence, validate = async () => true, currentBinding = () => true, leaseCurrent = currentBinding) {
     const codec={};
     const epoch=this.deliveryEpoch??0;
@@ -414,7 +414,10 @@ export class DisplayStream {
     const same = current.signature ? this.previous?.signature === current.signature : Boolean(this.previous?.pixels && this.previous.pixels.equals(current.pixels));
     // Taken packets have already advanced the persistent codec reference chain.
     // Only suppress duplicates before encoding; every encoded dependency ships.
-    if (same && (this.exact || source.motion) && !source.encoded && !source.native_tiles) return null;
+    if (same && (this.exact || source.motion) && !source.encoded && !source.native_tiles) {
+      if (this.exact && !this.repair && source.refinerExact) this.deliveredExact = source.refinerExact;
+      return null;
+    }
     // Private crop metadata comes only from the protected native capture. The
     // cached frame is cloned unchanged outside it; full verification has no hint.
     const clip = source.dirty_clip;
@@ -562,6 +565,7 @@ export class DisplayStream {
     // certifies only its damaged pixels; idle native verification still repairs
     // the untouched raster before the whole frame becomes exact.
     this.exact = source.native_tiles ? wasExact : !['video','stripes'].includes(payload.kind) && !this.repair; this.sequence++;
+    this.deliveredExact = this.exact && !this.repair ? (source.refinerExact ?? null) : null;
     if(this.exact&&!wasExact)this.shiftHold=false;
     if(packet.reveal===true)this.revealNext=false;
     if(!['video','stripes'].includes(payload.kind))this.producer?.retireUnsent(source.refinement_serial??source.serial,'exact_frame');
@@ -587,11 +591,12 @@ export class DisplayStream {
   get silent() { return this.parked || Boolean(this.filmResting); }
   rest(resting) { const was = this.silent; this.filmResting = Boolean(resting); this.settle(was); }
   park(parked, watch = false) {
-    const was = this.silent, standby = this.standbyOpen === true, armed = standby && this.standbyArmed();
+    const was = this.silent, wasParked = this.parked, standby = this.standbyOpen === true, armed = standby && this.standbyArmed();
     this[watch ? 'watchParked' : 'viewParked'] = Boolean(parked);
     if (this.parked) this.film?.end('parked');
     if (watch && parked) this.endStandby(); // nobody watches: nothing is kept current
     this.settle(was, watch, standby, armed);
+    if (this.parked !== wasParked) this.onParkChanged?.(this.parked);
   }
   settle(was, watch = false, standby = false, armed = false) {
     if (this.silent === was) return;
@@ -609,7 +614,7 @@ export class DisplayStream {
       else if (standby) { this.producer.lastSerial = -1; this.producer.offer(this.producer.source.sample()); }
       else this.producer.dropPending();
       this.refiner?.invalidate();
-      this.exact = false; this.compositorSerial = null; this.compositorCommittedSerial = null;
+      this.exact = false; this.deliveredExact = null; this.compositorSerial = null; this.compositorCommittedSerial = null;
     } else this.invalidate(true,'park');
     this.regionSource?.park?.(this.silent);
     if (this.parked && !watch && this.keepsChain) this.requestStandby(STANDBY_CATCH_UP, STANDBY_DELAY_MS);

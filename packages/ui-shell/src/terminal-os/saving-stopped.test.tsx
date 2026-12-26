@@ -155,7 +155,7 @@ test("row 2135 an agent's row in the list shows the attention dot of its machine
   const row = (kernel_id: string, machine: string, unreachable = false) => ({ kernel_id, room_id: "r1", agent_id: `a-${machine}`, name: "agent-1", provider: "codex", status: "idle", worktree: null, machine, project: null, room_name: "Room", activity_line: null, last_said: null, last_active_ms: null, hidden: false, unreachable }) as never
   const where = { machine: "", room: "Room", project: null } as never
   await act(async () => root.render(<NotSavingContext.Provider value={new Set(["k1", "k3"])}>{[row("k1", "studio"), row("k2", "attic"), row("k3", "cellar", true)].map((each, index) => <AgentRow key={index} row={each} where={where} chip active={false} menuOpen={false} />)}</NotSavingContext.Provider>))
-  assert.deepEqual([...host.querySelectorAll(".kernel-status-dot")].map(dot => dot.getAttribute("aria-label")), ["Machine studio can no longer save", "Machine attic reachable", "Machine cellar unreachable"])
+  assert.deepEqual([...host.querySelectorAll(".kernel-status-dot")].map(dot => dot.getAttribute("aria-label")), ["Machine studio can no longer save", "Machine attic reachable", "Machine cellar Offline"])
   assert.deepEqual([...host.querySelectorAll(".kernel-status-dot")].map(dot => dot.className), ["kernel-status-dot waiting", "kernel-status-dot reachable", "kernel-status-dot unreachable"])
 })
 
@@ -193,4 +193,40 @@ test("row 2135 a skipped Chariox is offered again while its machine can no longe
   assert.deepEqual(left(["k1"]), ["chariox-1"])
   assert.deepEqual(left([]), [])
   assert.equal(withoutSkipped(lines, new Map([["chariox-1", "0.9.8"]]), new Set()).length, 3, "a newer release than the skipped one shows")
+})
+
+test("row 2162 on a phone and desktop, the Prompt bar does not say Loading… or draw a dead configuration button when its Room cannot be opened", async t => {
+  const phoneShell = await mount(t, { compact: true, shell: arrangement([]), beforeStart: ({ kernel }) => { kernel.attachRefusal = refusal } })
+  await act(async () => { phoneShell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await phoneShell.openRoom()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(phoneShell.doc.querySelectorAll("[data-saving-stopped]").length, 1)
+  const phonePrompt = phoneShell.doc.querySelector(".prompt-bar")
+  assert.ok(phonePrompt, "prompt bar is drawn")
+  assert.doesNotMatch(phonePrompt!.textContent ?? "", /Loading…/, "phone prompt bar must not say Loading… once the Room cannot be opened")
+  assert.equal(phonePrompt!.querySelector("[data-phone-model-trigger]"), null, "phone model trigger hides instead of staying disabled on Loading…")
+
+  const desktopShell = await mount(t, { shell: arrangement([]), beforeStart: ({ kernel }) => { kernel.attachRefusal = refusal } })
+  await act(async () => { desktopShell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await desktopShell.openRoom()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  const desktopPrompt = desktopShell.doc.querySelector(".prompt-bar")
+  assert.ok(desktopPrompt, "desktop prompt bar is drawn")
+  assert.doesNotMatch(desktopPrompt!.textContent ?? "", /Loading…/)
+  assert.equal(desktopPrompt!.querySelector("[data-prompt-configuration-menu]"), null, "desktop prompt bar must not render a dead empty configuration button when settings could not be read")
+})
+
+test("row 2162 on a phone, the Prompt bar shows Loading… while reading and switches to the model once a Room opens normally", async t => {
+  let releaseAttach!: () => void
+  const gate = new Promise<void>(resolve => { releaseAttach = resolve })
+  const shell = await mount(t, { compact: true, shell: arrangement([]), beforeStart: ({ kernel }) => { kernel.attachGate = gate } })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1041 }) })
+  await shell.openRoom()
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.match(shell.doc.querySelector("[data-phone-model-trigger]")?.textContent ?? "", /Loading…/, "still says Loading… while genuinely reading")
+  await act(async () => { releaseAttach(); await new Promise(resolve => setTimeout(resolve, 80)) })
+  const trigger = shell.doc.querySelector<HTMLButtonElement>("[data-phone-model-trigger]")
+  assert.ok(trigger, "model trigger stays shown once the Room opens")
+  assert.equal(trigger!.disabled, false)
+  assert.doesNotMatch(trigger!.textContent ?? "", /Loading…/)
 })

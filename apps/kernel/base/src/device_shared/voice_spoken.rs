@@ -14,7 +14,32 @@ pub struct SpokenSummary {
 }
 
 /// Extracts concise spoken prose from a raw Markdown reply.
+/// Returns a short fallback when the reply contains only code, diffs, logs, or formatting.
 pub fn prepare_spoken_text(raw: &str, max_chars: usize) -> SpokenSummary {
+    if raw.trim().is_empty() {
+        return SpokenSummary {
+            text: String::new(),
+            truncated: false,
+        };
+    }
+    if max_chars == 0 {
+        return SpokenSummary {
+            text: String::new(),
+            truncated: true,
+        };
+    }
+
+    let prose = prepare_spoken_prose(raw, max_chars);
+    if prose.text.is_empty() {
+        return truncate_to_budget(CODE_ONLY_FALLBACK, max_chars, true);
+    }
+    prose
+}
+
+/// Extracts concise spoken prose from a Markdown reply or streaming sentence, returning empty text
+/// when the chunk contains only code, diffs, tables, horizontal rules, or raw logs (never fabricates
+/// a fallback sentence mid-stream).
+pub fn prepare_spoken_prose(raw: &str, max_chars: usize) -> SpokenSummary {
     if raw.trim().is_empty() {
         return SpokenSummary {
             text: String::new(),
@@ -87,7 +112,10 @@ pub fn prepare_spoken_text(raw: &str, max_chars: usize) -> SpokenSummary {
 
     let joined = join_segments(&segments);
     if joined.is_empty() {
-        return truncate_to_budget(CODE_ONLY_FALLBACK, max_chars, true);
+        return SpokenSummary {
+            text: String::new(),
+            truncated: false,
+        };
     }
     truncate_to_budget(&joined, max_chars, false)
 }

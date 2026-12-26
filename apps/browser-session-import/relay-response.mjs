@@ -1,4 +1,4 @@
-import {decryptRelayPayload} from '../../packages/kernel-client/src/browser-relay-crypto.ts';
+import {decryptRelayPayload} from '../../packages/kernel-client/dist/browser-relay-crypto.js';
 
 export async function decryptBrowserImportResponse(privateKey, payload, kernelPublicKey, requestNonce) {
   try {

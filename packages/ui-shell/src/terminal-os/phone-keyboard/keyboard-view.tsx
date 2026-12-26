@@ -12,6 +12,7 @@ import {
   getBrowserKeyboardTarget,
   getCurrentMirrorKeyboardTarget,
   setPhoneKeyboardActive,
+  setPhoneKeyboardDictateActive,
   setPhoneKeyboardVisible,
   subscribeBrowserHardwareKey,
   subscribeBrowserKeyboardFocus,
@@ -195,8 +196,8 @@ const KeyboardKeyRows = memo(function KeyboardKeyRows({
               <div
                 key={key.id}
                 className="phone-inapp-kbd-key"
-                role={icon || enterCompactIcon ? "img" : undefined}
-                aria-label={icon ? keyIconLabels[icon] : isEnter && label.length > 1 ? label : undefined}
+                role={icon || enterCompactIcon || (key.action === "dictate" && !(standalone || isBrowserTarget)) ? "img" : undefined}
+                aria-label={icon ? keyIconLabels[icon] : key.action === "dictate" && !(standalone || isBrowserTarget) ? "Dictate" : isEnter && label.length > 1 ? label : undefined}
                 data-key-id={key.id}
                 data-key-action={key.action}
                 data-key-value={key.value}
@@ -404,29 +405,39 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
   // Keep prompt bar (for prompt focus) or .shell (for window/browser/terminal inputs) synchronized without mutating .shell on prompt typing.
   useLayoutEffect(() => {
     const shown = Boolean(visible && activeTarget)
+    const ownsDictate = Boolean(shown && activeTarget?.kind === "browser" && activeTarget.target.dictate)
     setPhoneKeyboardVisible(shown)
+    setPhoneKeyboardDictateActive(ownsDictate)
     if (shown && activeTarget) {
       const promptBar = activeTarget.kind === "field" ? activeTarget.field.closest<HTMLElement>(".prompt-bar") : null
       if (promptBar) {
         applyShellInset(promptBar, "prompt")
         return () => {
           setPhoneKeyboardVisible(false)
+          setPhoneKeyboardDictateActive(false)
           applyShellInset(promptBar, null)
         }
       }
       const container = insetContainer()
-      if (!container) return () => setPhoneKeyboardVisible(false)
+      if (!container) return () => {
+        setPhoneKeyboardVisible(false)
+        setPhoneKeyboardDictateActive(false)
+      }
       const scope = activeTarget.kind === "browser"
         ? activeTarget.target.element.closest("[data-room-terminal-screen]") ? "terminal" : "browser"
         : "window"
       applyShellInset(container, scope)
       return () => {
         setPhoneKeyboardVisible(false)
+        setPhoneKeyboardDictateActive(false)
         applyShellInset(container, null)
       }
     }
     applyShellInset(insetTargetRef.current, null)
-    return () => setPhoneKeyboardVisible(false)
+    return () => {
+      setPhoneKeyboardVisible(false)
+      setPhoneKeyboardDictateActive(false)
+    }
   }, [visible, activeTarget, applyShellInset, insetContainer])
 
   // Cache key elements per layout mode/lang so pointerdown avoids querySelector on every tap.
@@ -939,8 +950,13 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
         break
       }
       case "dictate": {
-        if (standalone || target?.kind === "browser") {
+        if (standalone) {
           commitCharacter("@", true)
+          break
+        }
+        if (target?.kind === "browser") {
+          if (target.target.dictate) target.target.dictate()
+          else commitCharacter("@", true)
           break
         }
         const doc = rootRef.current?.ownerDocument
@@ -1357,7 +1373,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
           shift={shift}
           enterLabel={enterLabel}
           standalone={standalone}
-          isBrowserTarget={activeTarget?.kind === "browser"}
+          isBrowserTarget={activeTarget?.kind === "browser" && !activeTarget.target.dictate}
         />
       </div>
     </div>
