@@ -58,8 +58,7 @@ export function createSheetDrag(getTargets: () => SheetDragTargets, onDismiss: (
 
   const clearInline = (sheet: HTMLElement, scrim: HTMLElement | null) => {
     const shade = shadeOf(sheet, scrim)
-    shade?.style.removeProperty("transition")
-    shade?.style.removeProperty("background-color")
+    if (shade) delete shade.dataset.sheetDismissing
     sheet.style.removeProperty("transition")
     sheet.style.removeProperty("transform")
     delete sheet.dataset.sheetDragging
@@ -147,8 +146,7 @@ export function createSheetDrag(getTargets: () => SheetDragTargets, onDismiss: (
       }
       const shade = shadeOf(sheet, scrim)
       if (shade) {
-        shade.style.transition = `background-color ${OUT_MS}ms linear`
-        shade.style.backgroundColor = "transparent"
+        shade.dataset.sheetDismissing = ""
       }
       return
     }

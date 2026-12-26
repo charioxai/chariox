@@ -69,7 +69,7 @@ export const promptBarStyles = `
 .terminal-os .voice-pill-row { display: flex; align-items: center; justify-content: space-between; gap: var(--density-gap); min-width: 0; }
 .terminal-os .voice-pill-identity { display: flex; align-items: center; gap: var(--density-gap); min-width: 0; flex: 1 1 auto; }
 .terminal-os .voice-pill-dot { width: var(--density-gap); height: var(--density-gap); border-radius: 50%; flex: 0 0 auto; background: var(--accent); opacity: 0.9; transform: scale(1); }
-.terminal-os .voice-pill[data-voice-state="listening"] .voice-pill-dot, .terminal-os .voice-pill[data-voice-state="speaking"] .voice-pill-dot { animation: voice-pill-pulse calc(var(--desk-slide-duration) * 5) ease-in-out infinite; }
+.terminal-os .voice-pill[data-voice-state="listening"] .voice-pill-dot, .terminal-os .voice-pill[data-voice-state="speaking"] .voice-pill-dot { will-change: transform, opacity; animation: voice-pill-pulse calc(var(--desk-slide-duration) * 5) ease-in-out infinite; }
 @keyframes voice-pill-pulse { 0%, 100% { opacity: 0.95; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.82); } }
 .terminal-os .voice-pill-agent { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .voice-pill-state, .terminal-os .voice-pill-mode { color: var(--muted); flex: 0 0 auto; white-space: nowrap; }

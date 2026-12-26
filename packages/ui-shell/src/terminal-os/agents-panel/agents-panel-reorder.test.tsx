@@ -3,10 +3,13 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { JSDOM } from "jsdom"
-import { act } from "react"
+import { act, useRef } from "react"
 import { agentsSearchParams, agentsSearchResource, noAgentsPanelFilters, type AgentSearchHit, type AgentsPanelChoices, type DataStore, type KernelId, type Navigator, type PersonAgentRow, type PersonAgents, type PersonAgentStatus } from "@chariox/terminal-domain"
 import { DataProvider } from "../data/data-context.js"
 import { AgentsPanel } from "./agents-panel.js"
+import { useScrollIndicator } from "./agents-panel-motion.js"
+import { agentsPanelStyles } from "./agents-panel-styles.js"
+import { agentsPanelMoreStyles } from "./agents-panel-more-styles.js"
 
 class StubResizeObserver {
   observe() {}
@@ -356,4 +359,94 @@ test("Row 1717: with conversation search active, each agent moves or fades toget
     assert.ok(w1Match.entering && w1Match.opacity === "0", `${label}: Worker1 search-match line must fade in with Worker1`)
     assert.equal(w1Match.dy, w1Row.dy, `${label}: Worker1 search-match line must share Worker1's vertical offset`)
   }
+})
+
+test("row 2476: useScrollIndicator coalesces within one animation frame without stepping, skips redundant writes, and promotes thumb + off-screen rows", async t => {
+  const prevWindow = globalThis.window
+  const prevDocument = globalThis.document
+  const dom = new JSDOM("<!doctype html><html><body></body></html>")
+  const rafQueue: Array<(ts: number) => void> = []
+  let nextRaf = 1
+  const win = dom.window as unknown as {
+    requestAnimationFrame: (cb: (ts: number) => void) => number
+    cancelAnimationFrame: (id: number) => void
+  }
+  win.requestAnimationFrame = cb => { rafQueue.push(cb); return nextRaf++ }
+  win.cancelAnimationFrame = () => {}
+  Object.assign(globalThis, { window: dom.window, document: dom.window.document, IS_REACT_ACT_ENVIRONMENT: true })
+  t.after(() => {
+    Object.assign(globalThis, { window: prevWindow, document: prevDocument })
+    dom.window.close()
+  })
+  const host = dom.window.document.createElement("div")
+  dom.window.document.body.append(host)
+  const { createRoot } = await import("react-dom/client")
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }) })
+
+  let onScroll!: () => void
+  function Harness() {
+    const listRef = useRef<HTMLDivElement>(null)
+    const thumbRef = useRef<HTMLDivElement>(null)
+    onScroll = useScrollIndicator(listRef, thumbRef)
+    return (
+      <div>
+        <div ref={listRef} className="test-list" />
+        <div ref={thumbRef} className="test-thumb" />
+      </div>
+    )
+  }
+  await act(async () => { root.render(<Harness />) })
+  const listEl = host.querySelector<HTMLElement>(".test-list")!
+  const thumbEl = host.querySelector<HTMLElement>(".test-thumb")!
+  assert.ok(listEl && thumbEl)
+
+  let scrollTop = 0
+  let scrollHeight = 400
+  Object.defineProperties(listEl, {
+    clientHeight: { get: () => 400 },
+    scrollHeight: { get: () => scrollHeight },
+    scrollTop: { get: () => scrollTop, set: v => { scrollTop = v } },
+  })
+  let heightWrites = 0
+  let transformWrites = 0
+  let curHeight = ""
+  let curTransform = ""
+  Object.defineProperties(thumbEl.style, {
+    height: { get: () => curHeight, set: v => { heightWrites += 1; curHeight = v } },
+    transform: { get: () => curTransform, set: v => { transformWrites += 1; curTransform = v } },
+  })
+
+  // Unscrollable list must not show thumb or write styles.
+  onScroll()
+  assert.equal(heightWrites, 0)
+  assert.equal(transformWrites, 0)
+  assert.equal(thumbEl.dataset.scrolling, undefined)
+
+  // Leading scroll shows thumb immediately; further events in the same frame coalesce to the next rAF at full frame rate.
+  scrollHeight = 2000
+  scrollTop = 100
+  onScroll()
+  assert.equal(heightWrites, 1, "leading scroll writes thumb height once")
+  assert.equal(transformWrites, 1, "leading scroll writes thumb transform immediately")
+  assert.equal(thumbEl.dataset.scrolling, "true")
+
+  scrollTop = 300
+  onScroll()
+  scrollTop = 600
+  onScroll()
+  assert.equal(rafQueue.length, 1, "multiple scroll events in one frame schedule a single rAF")
+  assert.equal(transformWrites, 1, "in-frame burst waits for rAF")
+  rafQueue.shift()!(16)
+  assert.equal(heightWrites, 1, "unchanged thumb height is not rewritten")
+  assert.equal(transformWrites, 2, "rAF flushes latest scroll position at full frame rate without waiting for a timer")
+  assert.match(curTransform, /translate3d\(0, \d+px, 0\)/)
+
+  // Scrolling to the same rounded pixel position skips redundant transform writes.
+  onScroll()
+  rafQueue.shift()!(32)
+  assert.equal(transformWrites, 2, "unchanged thumb top skips redundant transform write")
+
+  assert.match(agentsPanelStyles, /\.agents-scroll-thumb\[data-scrolling="true"\]\s*\{[^}]*will-change:\s*transform,\s*opacity/)
+  assert.match(agentsPanelMoreStyles, /\.agents-scroll-thumb\[data-scrolling="true"\]\s*\{[^}]*will-change:\s*transform,\s*opacity/)
 })
