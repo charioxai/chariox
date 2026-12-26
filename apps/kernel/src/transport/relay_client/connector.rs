@@ -514,6 +514,78 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn reauthenticate_dynamic_relay_and_resume_slice_activation(
+    router: &Arc<CommandRouter>,
+    state: &Arc<RwLock<RelayClientState>>,
+    daemon_id: &str,
+    relay_url: &str,
+    active_relay_token: &mut String,
+    registration_template: &chariox_relay::protocol::DaemonRegistration,
+    outgoing_tx: &RelayOutgoingSender,
+    reconnect_gate: &RelayReconnectGate,
+    presence: Option<&CloudPresencePublisher>,
+    slice_activation: &mut ManagedSliceActivationConfirmation,
+    phase: &'static str,
+) {
+    let config = router.relay_config_snapshot();
+    let continuity =
+        dynamic_relay_heartbeat_registration(relay_url, active_relay_token, &config, || {
+            std::future::ready(registration_template.clone())
+        })
+        .await;
+    let reconnect_reason = match continuity {
+        Ok(None) => None,
+        Ok(Some(registration)) => {
+            let reauthentication = RelayEnvelope::DaemonHeartbeat {
+                daemon_id: daemon_id.to_string(),
+                registration: Some(registration),
+            };
+            if send_outgoing_envelope(outgoing_tx, reauthentication).is_err() {
+                Some("relay reauthentication send failed")
+            } else {
+                crate::logging::info_with_fields(
+                    "daemon.relay_client",
+                    "relay socket reauthentication queued",
+                    serde_json::json!({
+                        "relay_url": relay_url,
+                        "phase": phase,
+                    }),
+                );
+                if let Some(presence) = presence {
+                    presence.publish(true, "relay reauthenticated");
+                }
+                state
+                    .read()
+                    .await
+                    .peer_direct
+                    .notify_relay_identity_refreshed();
+                None
+            }
+        }
+        Err(reason) => Some(reason),
+    };
+    if let Some(reason) = reconnect_reason {
+        crate::logging::warn_with_fields(
+            "daemon.relay_client",
+            "relay socket reconnect requested",
+            serde_json::json!({
+                "relay_url": relay_url,
+                "reason": reason,
+                "phase": phase,
+            }),
+        );
+        let _ = reconnect_gate.request_reconnect(outgoing_tx, reason);
+        return;
+    }
+    if socket_has_current_token(
+        router.relay_config_snapshot().relay_token.as_deref(),
+        active_relay_token,
+    ) {
+        slice_activation.resume_pending(router, state).await;
+    }
+}
+
 /// A burst of inbound chunks may briefly outrun the writer; wait for it rather
 /// than dropping a socket that is carrying a long transfer.
 async fn queue_transport_receipt(tx: &mpsc::Sender<String>, receipt: String) -> bool {
@@ -1338,7 +1410,7 @@ async fn run_daemon_relay_connector_inner(
                         &active_relay_token,
                     )
                 {
-                    slice_activation.resume_pending(&router, &state);
+                    slice_activation.resume_pending(&router, &state).await;
                 }
                 if replayed_display_tunnel_count > 0 {
                     crate::logging::info_with_fields(
@@ -1362,6 +1434,7 @@ async fn run_daemon_relay_connector_inner(
                 // machine name reaches the relay and Cloud without waiting for the next heartbeat.
                 let mut published_machine_name = router.machine_name();
                 let mut config_change_sequence = router.config_change_sequence();
+                let slice_activation_notify = state.read().await.managed_slice_activation_notify();
                 let refresh_remote_inventory = owns_remote_inventory(&router, &static_relay);
                 if refresh_remote_inventory {
                     router.remote_relay_inventory_link_up();
@@ -1545,59 +1618,20 @@ async fn run_daemon_relay_connector_inner(
                                     relay_url.clone(),
                                 ));
                             }
-                            let config = router.relay_config_snapshot();
-                            let continuity = dynamic_relay_heartbeat_registration(
+                            reauthenticate_dynamic_relay_and_resume_slice_activation(
+                                &router,
+                                &state,
+                                &daemon_id,
                                 &relay_url,
                                 &mut active_relay_token,
-                                &config,
-                                || std::future::ready(registration_template.clone()),
+                                &registration_template,
+                                &outgoing_tx,
+                                &reconnect_gate,
+                                presence,
+                                &mut slice_activation,
+                                "token_refresh",
                             )
                             .await;
-                            let reconnect_reason = match continuity {
-                                Ok(None) => None,
-                                Ok(Some(registration)) => {
-                                    let reauthentication = RelayEnvelope::DaemonHeartbeat {
-                                        daemon_id: daemon_id.clone(),
-                                        registration: Some(registration),
-                                    };
-                                    if send_outgoing_envelope(&outgoing_tx, reauthentication)
-                                        .is_err()
-                                    {
-                                        Some("relay reauthentication send failed")
-                                    } else {
-                                        crate::logging::info_with_fields(
-                                            "daemon.relay_client",
-                                            "relay socket reauthentication queued",
-                                            serde_json::json!({
-                                                "relay_url": relay_url,
-                                                "phase": "token_refresh",
-                                            }),
-                                        );
-                                        if let Some(presence) = presence {
-                                            presence.publish(true, "relay reauthenticated");
-                                        }
-                                        state
-                                            .read()
-                                            .await
-                                            .peer_direct
-                                            .notify_relay_identity_refreshed();
-                                        None
-                                    }
-                                }
-                                Err(reason) => Some(reason),
-                            };
-                            if let Some(reason) = reconnect_reason {
-                                crate::logging::warn_with_fields(
-                                    "daemon.relay_client",
-                                    "relay socket reconnect requested",
-                                    serde_json::json!({
-                                        "relay_url": relay_url,
-                                        "reason": reason,
-                                        "phase": "token_refresh",
-                                    }),
-                                );
-                                let _ = reconnect_gate.request_reconnect(&outgoing_tx, reason);
-                            }
                         }
                         _ = router.wait_for_config_change_after(config_change_sequence) => {
                             config_change_sequence = router.config_change_sequence();
@@ -1611,6 +1645,38 @@ async fn run_daemon_relay_connector_inner(
                                     (router.relay_registration(), accounts, current_machine_name)
                                 });
                             }
+                            if static_relay.is_none() {
+                                reauthenticate_dynamic_relay_and_resume_slice_activation(
+                                    &router,
+                                    &state,
+                                    &daemon_id,
+                                    &relay_url,
+                                    &mut active_relay_token,
+                                    &registration_template,
+                                    &outgoing_tx,
+                                    &reconnect_gate,
+                                    presence,
+                                    &mut slice_activation,
+                                    "config_change",
+                                )
+                                .await;
+                            }
+                        }
+                        _ = slice_activation_notify.notified(), if static_relay.is_none() => {
+                            reauthenticate_dynamic_relay_and_resume_slice_activation(
+                                &router,
+                                &state,
+                                &daemon_id,
+                                &relay_url,
+                                &mut active_relay_token,
+                                &registration_template,
+                                &outgoing_tx,
+                                &reconnect_gate,
+                                presence,
+                                &mut slice_activation,
+                                "slice_activation_staged",
+                            )
+                            .await;
                         }
                         Some(refreshed) = registration_refresh.join_next(), if !registration_refresh.is_empty() => {
                             match refreshed {
@@ -1789,7 +1855,7 @@ async fn run_daemon_relay_connector_inner(
                                     &active_relay_token,
                                 )
                             {
-                                slice_activation.resume_pending(&router, &state);
+                                slice_activation.resume_pending(&router, &state).await;
                             }
                             if should_start_leased_projection_pump(
                                 leased_projection_pump_task.as_ref(),
