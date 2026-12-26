@@ -4,6 +4,7 @@
 //! with an error.
 use super::{app_approved_operations::ApprovedOperations, state::Acting};
 use crate::local::AppHostAction;
+use crate::runtime::bounded_process::AsyncChildOwner;
 use chariox_app_runtime::{
     app_catalog::{Actor, CallerContext},
     app_outbox::EventCatalog,
@@ -177,7 +178,7 @@ async fn write_host_clipboard(text: &str) -> Result<(), RemoteError> {
                 stdin.shutdown().await?;
                 drop(stdin);
             }
-            child.wait().await
+            AsyncChildOwner::supervised_wait(&mut child).await
         })
         .await;
         match outcome {
@@ -185,7 +186,6 @@ async fn write_host_clipboard(text: &str) -> Result<(), RemoteError> {
             Ok(Ok(_)) => continue,
             Ok(Err(_)) | Err(_) => {
                 let _ = child.kill().await;
-                let _ = child.wait().await;
                 continue;
             }
         }
@@ -227,7 +227,12 @@ async fn open_host_link(url: &str) -> Result<(), RemoteError> {
             });
         }
     };
-    match tokio::time::timeout(OPEN_LINK_STARTUP_WAIT, child.wait()).await {
+    match tokio::time::timeout(
+        OPEN_LINK_STARTUP_WAIT,
+        AsyncChildOwner::supervised_wait(&mut child),
+    )
+    .await
+    {
         Ok(Ok(status)) if status.success() => Ok(()),
         Ok(Ok(_)) | Ok(Err(_)) => Err(RemoteError {
             code: "LINK_NOT_OPENED".into(),
@@ -238,7 +243,7 @@ async fn open_host_link(url: &str) -> Result<(), RemoteError> {
         // close; detach reaping once the opener has started cleanly.
         Err(_) => {
             tokio::spawn(async move {
-                let _ = child.wait().await;
+                let _ = AsyncChildOwner::supervised_wait(&mut child).await;
             });
             Ok(())
         }
