@@ -1017,7 +1017,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // Loaded resource URLs: a PerformanceObserver still sees entries once the page's
     // Resource Timing buffer is full (250 by default, or whatever the page set).
-    let viewportFontOnly = false, viewportFontScroll = [0, 0], viewportFontCache = null;
+    let viewportFontOnly = false, viewportFontScroll = [0, 0], viewportFontCache = null, viewportFilledKnown = false, viewportFontCodes = null;
     const timed = new Set();
     const timing = new PerformanceObserver(list => {
       let fontLoaded = false;
@@ -2300,10 +2300,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     const styleKind = raw => { const s = String(raw || '').trim().toLowerCase(); return s.startsWith('italic') || s.startsWith('oblique') ? 'italic' : 'normal'; };
     const viewportFilled = root => {
-      if (root?.readyState !== 'loading') return true;
+      if (root?.readyState !== 'loading' || (root === document && viewportFilledKnown)) return true;
       const vh = root.defaultView?.innerHeight || 0;
       const box = (root.body ?? root.documentElement)?.getBoundingClientRect?.();
-      return Boolean(vh > 0 && box && box.bottom >= vh);
+      const ok = Boolean(vh > 0 && box && box.bottom >= vh);
+      if (ok && root === document) viewportFilledKnown = true;
+      return ok;
     };
     const viewportFontFaces = root => {
       const view = root?.defaultView;
@@ -2330,7 +2332,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         if (text) addCodes(text);
       };
-      const queue = [root.body ?? root.documentElement], deadline = performance.now() + 40;
+      const queue = [root.body ?? root.documentElement], deadline = performance.now() + 80;
       let scanned = 0, visited = 0, truncated = false;
       const visitFontEl = el => {
         if (++visited > 15000 || ((visited & 127) === 0 && performance.now() > deadline)) { truncated = true; return; }
@@ -2365,6 +2367,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         if (truncated) break;
       }
+      if (vpCodes.size && root === document) viewportFontCodes = vpCodes;
       if (truncated || !specs.size) return null;
       const matched = new Set();
       for (const [fam, wantList] of specs) {
@@ -2446,7 +2449,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const resetTargets = () => { targets = new Set(); return true; };
     // Full snapshot: forget every id. Resource keys stay stable per document.
     const snapshot = (known = [], options = {}) => {
-      retained = new Set(known); viewportFirst = options.viewport_first === true; viewportFontOnly = viewportFirst; viewportFontCache = null; viewportFontScroll = [scrollX, scrollY]; cachedScroll = [scrollX, scrollY]; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
+      retained = new Set(known); viewportFirst = options.viewport_first === true; viewportFontOnly = viewportFirst; viewportFontCache = null; viewportFilledKnown = false; viewportFontCodes = null; viewportFontScroll = [scrollX, scrollY]; cachedScroll = [scrollX, scrollY]; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
       observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
       clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
       valueStale = [];
@@ -2467,7 +2470,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // by time after 256 visits, with the same byte/document bounds.
       const root = idOf(document), out = withAdoptedPass(() => chunk(1024, 1024));
       adoptedDirty = false;
-      return packRepeatedSheets({ root, copy: copyNumber, nodes: out, ops: gutterOps(fontOps([], true, false)), ...take(), ...header(), document_mode: documentMode() });
+      const ops = gutterOps(fontOps([], true, false));
+      const snapFonts = fontFaceDescriptors.size ? activeFontKeys() : null;
+      return packRepeatedSheets({ root, copy: copyNumber, nodes: out, ops, ...(snapFonts?.active?.length ? { active_fonts: snapFonts } : {}), ...(viewportFontCodes?.size ? { viewport_codes: [...viewportFontCodes] } : {}), ...take(), ...header(), document_mode: documentMode() });
     };
     const svgImageKey = node => { const href = node.getAttribute('href') ?? node.getAttribute('xlink:href'); return href && !href.startsWith('#') ? resource(href, node.baseURI, 'image') : null; };
     // Protocol 501: `<use href="sprite.svg#icon">` names a symbol in another document (no fragment: nothing).

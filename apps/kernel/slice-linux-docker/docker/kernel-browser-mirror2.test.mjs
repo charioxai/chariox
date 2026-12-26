@@ -8665,9 +8665,15 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
   assert.equal(kUnfilled.loading, true, 'unfilled loading document must signal loading: true so materialize does not disarm viewport narrowing');
   assert.equal(kUnfilled.viewport.length, 3, 'unfilled loading document must not prematurely narrow');
   loadingBottom = 1600;
+  let loadRectReads = 0;
+  body.getBoundingClientRect = () => { loadRectReads++; return { x: 0, y: 0, width: 768, height: loadingBottom, top: 0, left: 0, right: 768, bottom: loadingBottom }; };
   const kFilledLoading = obsLoad.activeFontKeys();
   assert.equal(kFilledLoading.loading, undefined, 'filled streaming SSR document must narrow immediately while readyState is still loading');
   assert.deepEqual([...kFilledLoading.viewport], [loadFontKeys[0]], 'filled streaming SSR document narrows to viewport-visible Latin face only');
+  const readsAfterFilled = loadRectReads;
+  obsLoad.activeFontKeys();
+  obsLoad.drain();
+  assert.equal(loadRectReads, readsAfterFilled, 'once viewportFilled is true during loading, cached checks must not re-read body.getBoundingClientRect');
   doc.readyState = 'complete';
   obsLoad.dispose();
 
@@ -8913,7 +8919,9 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
   phMirror.tiles = async () => [];
   let phOps = [];
   let phWaitDrains = 0;
+  const phEvalExprs = [];
   phMirror.evaluate = async (_w, expr) => {
+    phEvalExprs.push(expr);
     if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1'] };
     if (expr.includes('.loadedCount()')) return 5;
     if (expr.includes('.loaded()')) return [];
@@ -8928,6 +8936,8 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
   };
   const phPkt1 = await phMirror.packet(prunedHoldStream, { subscription_id: 'ph', generation: 1, after_sequence: 2 }, 'viewer', undefined, Date.now() + 2000);
   assert.equal(phWaitDrains, 1, 'empty drain with held prunedFull must park in waitDrain instead of spinning empty packets');
+  assert.ok(phEvalExprs.includes('obs.drain()'), 'held prunedFull must not pass holdBulk=true to drain() and starve unfinished continuations');
+  assert.ok(phEvalExprs.some(e => /^obs\.waitDrain\(\d+\)$/.test(e)), 'held prunedFull must not pass holdBulk=true to waitDrain() and starve unfinished continuations');
   assert.equal((phPkt1.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), false, 'prunedFull CSS must stay held while viewportFontsPending is true on non-styling deltas');
   assert.equal(prunedHoldStream.deferredSheets.length, 1, 'prunedFull stays queued until viewport font arrives');
   phOps = [{ op: 'attr', id: 'n2', name: 'class', value: 'hydrated' }];
@@ -8990,4 +9000,48 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
   assert.deepEqual(activeWoke, ['aws'], 'non-narrowed stream must wake on font completion via activeFontsPending');
   assert.deepEqual((awPkt.resources ?? []).map(r => r.key), ['r1'], 'non-narrowed woken packet delivers active font immediately');
   awMirror.fontSubsets.close();
+
+  // Zero-main-thread post-reset font fast path: when reset cached resetFonts (active_fonts + code points)
+  // and responseBodies already holds the viewport font, seq=2 ships it with zero Runtime.evaluate calls.
+  const fastEvalCalls = [];
+  const ffStream = {
+    id: 'ff', wire: 2, tab_id: 't', scope: 'viewer', issued: 2, resetAt: 2, acked: 1, bulkSeq: 2,
+    viewportFirst: true, fontRequirements: true, viewportFontSeq: 0, viewportFontsPending: false, activeFontsPending: false, viewportFontsExpanded: false,
+    document_id: 'D1', policy: wPolicy, fallback: null, world: wWorld,
+    header: { snapshot_complete: 'false', snapshot_viewport_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+    sentScroll: [0, 0], pageScroll: '[0,0]', loadedCount: -1,
+    resetFonts: { activeFonts: { active: ['r1', 'r2'], viewport: ['r1'] }, codePoints: [65, 66, 67] },
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'font', url: 'https://example.test/r1.woff2', state: 'new', sent: false, tries: 0 }],
+      ['r2', { key: 'r2', kind: 'font', url: 'https://example.test/r2.woff2', state: 'new', sent: false, tries: 0 }],
+    ]),
+    attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', movedAt: 0, inputAt: 0, deferredAt: Date.now(),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}', prunedFull: true }],
+  };
+  const ffHost = {
+    generation: 1, pageSize, scales: new Map([['t', 1]]), protection: wPolicy,
+    browser: {
+      connection: wWorld.connection, documentIdsByTarget: new Map([['T', 'D1']]), appTabs: { flushDrafts: async () => false },
+      responseBodies: {
+        isLoading: () => false,
+        hasLoaded: (_w, u) => u.endsWith('/r1.woff2'),
+        read: async (_w, u) => u.endsWith('/r1.woff2') ? woff2Stub : null,
+      },
+    },
+    mirrorTarget: async () => wTab, timing: Object.assign(() => {}, { event() {} }),
+  };
+  const ffMirror = new Mirror2({ host: ffHost, require: () => ffStream, streams: new Map([['ff', ffStream]]) });
+  ffStream.layoutKey = ffMirror.layoutKey('t');
+  ffMirror.world = async () => wWorld;
+  ffMirror.syncScriptFonts = async () => {};
+  ffMirror.tiles = async () => { throw new Error('fast-path font packet must not run tiles()'); };
+  ffMirror.evaluate = async (_w, expr) => { fastEvalCalls.push(expr); throw new Error(`unexpected main-thread evaluate on fast path: ${expr}`); };
+  const ffPkt = await ffMirror.packet(ffStream, { subscription_id: 'ff', generation: 1, after_sequence: 1 }, 'viewer', undefined, Date.now() + 2000);
+  assert.deepEqual(fastEvalCalls, [], 'fast-path font packet must not block on any Chrome main-thread Runtime.evaluate');
+  assert.deepEqual((ffPkt.resources ?? []).map(r => r.key), ['r1'], 'fast-path delivers ready viewport font immediately without waiting for drain()');
+  assert.equal(ffStream.resetFonts, null, 'resetFonts seed is consumed once');
+  assert.equal(ffStream.fontsDirty, true, 'fontsDirty is armed so refreshFonts verifies full textCodePoints on the next drain');
+  assert.equal(ffStream.deferredSheets.length, 1, 'deferredSheets remain untouched during fast-path font packet');
+  ffMirror.fontSubsets.close();
 });
