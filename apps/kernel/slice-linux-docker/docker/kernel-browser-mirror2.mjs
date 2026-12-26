@@ -1594,6 +1594,25 @@ export class Mirror2 {
         let snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
         this.host.timing?.('mirror2_snapshot', snapshotAt);
         if (snap.resync) return snap;
+        // Wait briefly (at most once per document) when render-blocking <link rel="stylesheet"> elements have not
+        // loaded yet so the viewer never paints unstyled DOM and triggers a FOUC layout shift once CSS arrives.
+        if (snap.blocking_sheets && !command.flush && stream.waitedBlockingSheetsFor !== tab.document_id) {
+          stream.waitedBlockingSheetsFor = tab.document_id;
+          const waitMs = Math.min(1500, Math.max(0, Math.floor(patience() - 500)));
+          if (waitMs > 0) {
+            const waited = this.evaluate(world, `${world.ref}.waitBlockingSheets(${waitMs})`, true, waitMs + 1000).catch(() => false);
+            const ready = moveWatch ? await Promise.race([waited, moveWatch.promise.then(() => MOVED)]) : await waited;
+            if (ready === MOVED) { waited.catch(() => {}); assertDocument(); }
+            assertNotCancelled(signal);
+            assertDocument();
+            // Always re-snapshot after waiting (both on load and on budget expiry) so we never ship a stale
+            // pre-wait snapshot or stale snapshot_viewport_complete:false once BLOCKING_SHEET_HOLD_MS has elapsed.
+            world.sheetReads = null;
+            this.prefetchSheets(world);
+            snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
+            if (snap.resync) return snap;
+          }
+        }
         // Wait briefly (at most once per document) when a loaded stylesheet still has pending @import
         // sub-sheets so the viewer does not paint unstyled layout and shift once imported CSS arrives.
         if (snap.pending_imports && !command.flush && stream.waitedPendingImportsFor !== tab.document_id) {
