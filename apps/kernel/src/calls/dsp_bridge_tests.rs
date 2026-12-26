@@ -2684,13 +2684,11 @@ fn reopen_before_active_then_active_rearms_in_call_playback_and_record_and_verif
     bridge.voice_socket = phone.socket.clone();
 
     // 1. Outgoing agent call starts while dialling (speaker OFF).
-    let _handle = bridge
-        .start_bridge("call-1", CallAudioUse::KernelVoice)
-        .unwrap();
+    let _handle = bridge.start_bridge("1", CallAudioUse::KernelVoice).unwrap();
     let log_after_start = phone.log("amixer.log").len();
 
     // 2. Speaker pressed ON before active: reopens voice stream and re-arms all in-call switches.
-    bridge.set_audio_route("call-1", false, true).unwrap();
+    bridge.set_audio_route("1", false, true).unwrap();
     let reopen_writes = phone.log("amixer.log")[log_after_start..].to_vec();
     for switch in IN_CALL_SWITCHES {
         let off_pos = reopen_writes
@@ -2706,7 +2704,7 @@ fn reopen_before_active_then_active_rearms_in_call_playback_and_record_and_verif
 
     // 3. Call becomes active: on_call_active cycles all in-call switches off->on again and verifies readback.
     let log_before_active = phone.log("amixer.log").len();
-    bridge.on_call_active("call-1").unwrap();
+    bridge.on_call_active("1").unwrap();
     let active_writes = phone.log("amixer.log")[log_before_active..].to_vec();
     for switch in IN_CALL_SWITCHES {
         let off_pos = active_writes
@@ -2722,7 +2720,7 @@ fn reopen_before_active_then_active_rearms_in_call_playback_and_record_and_verif
     }
     assert_eq!(phone.mixer()[PLAYBACK_MIXER], "on");
 
-    bridge.stop_bridge("call-1").unwrap();
+    bridge.stop_bridge("1").unwrap();
     assert_eq!(served.join().unwrap().len(), 1);
 }
 
@@ -2750,21 +2748,19 @@ fn silent_uplink_for_300ms_logs_warning_with_position_and_does_not_auto_rearm_or
         phone.bin("busctl"),
         phone.bin("pactl"),
     ));
-    let _handle = bridge
-        .start_bridge("call-1", CallAudioUse::KernelVoice)
-        .unwrap();
+    let _handle = bridge.start_bridge("1", CallAudioUse::KernelVoice).unwrap();
     let log_before = phone.log("amixer.log").len();
 
     let inner = Arc::new(BufferCallAudioSink::new());
     let route_bridge = Arc::clone(&bridge);
     let sink = UplinkProofSink::new(
         "call-test-1".to_string(),
-        "call-1".to_string(),
+        "1".to_string(),
         16_000,
         1,
         Arc::clone(&inner) as Arc<dyn CallAudioSink>,
         Box::new(SilentTap),
-        Arc::new(move || route_bridge.audio_route("call-1").unwrap_or_default()),
+        Arc::new(move || route_bridge.audio_route("1").unwrap_or_default()),
     );
 
     // Build one 20 ms audible frame (16 kHz mono s16le = 320 samples = 640 bytes, peak 4000).
@@ -2811,7 +2807,7 @@ fn silent_uplink_for_300ms_logs_warning_with_position_and_does_not_auto_rearm_or
     );
     // Every reply frame was forwarded untouched.
     assert_eq!(inner.chunks().len(), 40);
-    bridge.stop_bridge("call-1").unwrap();
+    bridge.stop_bridge("1").unwrap();
 }
 
 #[test]
@@ -2841,19 +2837,17 @@ fn on_call_active_rearms_before_first_reply_frame_without_cutting_first_word() {
         DspCallBridge::with_binaries(phone.bin("amixer"), phone.bin("busctl"), phone.bin("pactl"));
     bridge.voice_socket = phone.socket.clone();
 
-    let _handle = bridge
-        .start_bridge("call-1", CallAudioUse::KernelVoice)
-        .unwrap();
+    let _handle = bridge.start_bridge("1", CallAudioUse::KernelVoice).unwrap();
     // Speaker switched ON while dialling, then call reaches Active -> on_call_active finishes
     // BEFORE the first reply frame is written to the sink.
-    bridge.set_audio_route("call-1", false, true).unwrap();
-    bridge.on_call_active("call-1").unwrap();
+    bridge.set_audio_route("1", false, true).unwrap();
+    bridge.on_call_active("1").unwrap();
     let mixer_writes_at_active = phone.log("amixer.log").len();
 
     let inner = Arc::new(BufferCallAudioSink::new());
     let sink = UplinkProofSink::new(
         "call-test-2".to_string(),
-        "call-1".to_string(),
+        "1".to_string(),
         16_000,
         1,
         Arc::clone(&inner) as Arc<dyn CallAudioSink>,
@@ -2882,6 +2876,6 @@ fn on_call_active_rearms_before_first_reply_frame_without_cutting_first_word() {
         "expected uplink confirmation log with player position on first word: {records:?}"
     );
 
-    bridge.stop_bridge("call-1").unwrap();
+    bridge.stop_bridge("1").unwrap();
     assert_eq!(served.join().unwrap().len(), 1);
 }
