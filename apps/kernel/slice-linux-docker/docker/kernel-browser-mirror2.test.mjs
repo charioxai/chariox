@@ -9034,3 +9034,56 @@ test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Ru
   mirror.adoptLeavingPushed(stream, { scroll: [0, 300], ops: [{ op: 'scroll', id: 'n1', scroll: [0, 50] }] });
   assert.deepEqual(ended, [null, 'n1'], 'adoptLeavingPushed must end direct leases on both root and container scroll');
 });
+
+test('drain resync document_mode rebuilds a reset packet carrying the settled document_mode', async () => {
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const connection = { isOpen: () => true, send: async () => ({}), subscribe: () => () => {} };
+  const host = {
+    generation: 1,
+    protection: 'p1',
+    tabs: new Map([['t', tab]]),
+    scales: new Map([['t', 1]]),
+    pageSize: () => ({ width: 800, height: 600 }),
+    viewport: () => ({ css_width: 800, css_height: 600, device_scale_factor: 1 }),
+    displayTarget: async () => tab,
+    browser: {
+      connection,
+      documentIdsByTarget: new Map([['T', 'D1']]),
+      sessionsByTarget: new Map([['T', 'S1']]),
+      resolvePageTarget: async () => ({ connection, sessionId: 'S1' }),
+    },
+  };
+  const service = { host, streams: new Map(), require: id => service.streams.get(id) };
+  const mirror = new Mirror2(service);
+  const stream = mirror.stream({ id: 's', scope: 'owner', audience: 'owner', tab_id: 't', expires: Date.now() + 60_000, policy: 'p1', initialDocument: 'D1' });
+  stream.document_id = 'D1';
+  stream.issued = 1;
+  stream.resetAt = 1;
+  stream.acked = 1;
+  stream.layoutKey = mirror.layoutKey('t');
+  stream.world = { connection, sessionId: 'S1', ref: 'obs', frame: { loaderId: 'D1', url: 'https://example.test/' } };
+  stream.header = { snapshot_complete: 'false', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' };
+  service.streams.set('s', stream);
+  mirror.world = async () => stream.world;
+  mirror.syncScriptFonts = async () => {};
+  mirror.protectTargets = async () => {};
+  mirror.prefetchSheets = () => {};
+  mirror.askWheelBackground = () => {};
+  mirror.sheetOps = async () => [];
+  mirror.markClosedHosts = async () => false;
+  mirror.frames.attach = async () => ({ records: [], ops: [], sheetOps: [], resources: [], opaque: [] });
+  mirror.tiles = async () => [];
+  mirror.evaluate = async (_world, expression) => {
+    if (expression.includes('.drain(')) return { resync: 'document_mode' };
+    return {};
+  };
+  mirror.snapshotOnce = async () => ({
+    root: 'n1', copy: 2,
+    nodes: [{ id: 'n1', parent: null, kind: 'document', document_mode: 'quirks' }],
+    ops: [], sheets: [], resources: [], scroll: [0, 0], focused: null, focus_visible: false,
+    selection: null, fragment: null, snapshot_complete: true, document_mode: 'quirks',
+  });
+  const packet = await mirror.build(stream, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 0 }, 'owner', undefined, Date.now(), 0);
+  assert.equal(packet.reset, true, 'document_mode resync must emit a reset packet');
+  assert.equal(packet.document_mode, 'quirks', 'reset packet after document_mode resync must carry quirks');
+});

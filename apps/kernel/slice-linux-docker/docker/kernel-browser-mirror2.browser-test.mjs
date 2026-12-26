@@ -33,6 +33,7 @@ async function mirrored(html, run, routes = {}, initialOptions = {}, environment
   const server = createServer((request, response) => {
     requested.push(request.url);
     const port = String(server.address().port), spec = routes[request.url];
+    if (typeof spec === "function" && spec.length >= 2) { spec(request, response, port); return; }
     const own = typeof spec === "function" ? spec(request) : spec;
     // A route with `cookie` answers `denied` to a request without that cookie (an image behind the page's sign-in);
     // one with `referer` answers `denied` to a request whose Referer is not that path (an image only its own page may load).
@@ -179,6 +180,25 @@ test("MP-10: a reset carries the page's document mode, so the viewer frame lays 
       assert.equal(packet.reset, true); assert.equal(packet.document_mode, mode, doctype || "no doctype");
       assert.equal((await next(300)).document_mode, undefined, "a delta keeps the reset's mode");
     }, { "/": { type: "text/html", body: doctype + table } });
+});
+test("MP-10: a streaming page whose document mode changes from initial CSS1Compat to quirks or limited-quirks after an early snapshot resyncs with its final mode", async () => {
+  for (const [doctype, mode] of [["", "quirks"], ['<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">', "limited-quirks"]])
+    await mirrored("", async ({ next }) => {
+      let seenMode;
+      for (let i = 0; i < 8; i++) {
+        const packet = await next(i ? 600 : 0);
+        if (packet.reset) seenMode = packet.document_mode;
+        if (seenMode === mode && packet.snapshot_complete) break;
+      }
+      assert.equal(seenMode, mode, `streaming ${mode} page must resync to document_mode=${mode}`);
+    }, {
+      "/": (_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        // Leading whitespace commits the navigation while Chromium's parser is still in initial CSS1Compat mode.
+        res.write(" ");
+        setTimeout(() => { res.end(`${doctype}<html><body><video width="100" height="100"></video><div>settled</div></body></html>`); }, 350);
+      },
+    });
 });
 test("MP-08/MP-10: the kernel reports the cursor the page shows at a point (for a page shown as video)", () => mirrored(
   `<body style="margin:0;font:16px/20px sans-serif"><a href="/x" style="position:absolute;left:0;top:0;width:200px;height:20px;display:block">link</a>

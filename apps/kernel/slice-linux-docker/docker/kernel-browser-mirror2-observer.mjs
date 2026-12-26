@@ -619,6 +619,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       : /^-\/\/W3C\/\/DTD XHTML 1\.0 (Frameset|Transitional)\/\//i.test(doc.doctype?.publicId ?? '')
         || !!doc.doctype?.systemId && /^-\/\/W3C\/\/DTD HTML 4\.01 (Frameset|Transitional)\/\//i.test(doc.doctype.publicId) ? 'limited-quirks' : 'no-quirks';
     const fragments = new Map(), fragmentOf = doc => { const hash = doc.location?.hash ?? ''; return hash.length > 1 ? hash.slice(1, 2049) : null; };
+    let snapshotDocumentMode = 'no-quirks';
+    const rootDocumentModes = new Map();
+    const childDocumentModeChanged = () => {
+      for (const [id, root] of roots) {
+        if (root.nodeType === 9 && root !== document && rootDocumentModes.has(id) && documentMode(root) !== rootDocumentModes.get(id)) return true;
+      }
+      return false;
+    };
     // Hosts of closed shadow roots (found by the kernel's trusted DOMSnapshot pass):
     // this world cannot read their content, so they are opaque regions.
     const closedHosts = new WeakSet();
@@ -1231,7 +1239,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const forget = id => {
       const node = nodes.get(id);
       for (const child of kids.get(id) ?? []) forget(child);
-      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); intrinsicOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); scrolledIds.delete(id); stateNodes.delete(id); sentStates.delete(id); sentWaapi.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); gutters.delete(id); reportedRequirements.delete(id); pendingAbsentRoots.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
+      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); intrinsicOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); scrolledIds.delete(id); stateNodes.delete(id); sentStates.delete(id); sentWaapi.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); gutters.delete(id); reportedRequirements.delete(id); pendingAbsentRoots.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id); rootDocumentModes.delete(id);
       if (node) ids.delete(node);
     };
     // Mirrored form controls: property writes (value, checked, selectedIndex) make no mutation record.
@@ -1878,7 +1886,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         record.kind = type === 9 ? 'document' : 'shadow'; collectClocks(node);
         const sheets = adopted(node); if (sheets.length) record.adopted = sheets;
         // Protocol 981: a frame document's own mode (the viewer builds frame documents in no-quirks mode unless told).
-        if (type === 9) { const mode = documentMode(node); if (mode !== 'no-quirks') record.document_mode = mode; }
+        if (type === 9) { const mode = documentMode(node); rootDocumentModes.set(id, mode); if (mode !== 'no-quirks') record.document_mode = mode; }
         if (type === 9 && node !== document) { const fragment = fragmentOf(node); fragments.set(id, fragment); if (fragment) record.fragment = fragment; }
         spend(32); remember(record, node);
         walk.then = { node, id, kind: record.kind, depth, root: true }; return record;
@@ -2508,7 +2516,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // The producer fences the old epoch before calling snapshot. Reclaim the
       // local id range without walking the previous (possibly huge) document.
       ids = new WeakMap(); clocks = new WeakMap(); serial = 0;
-      gutters.clear(); reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); keepCopy(); kids.clear(); kindOf.clear(); resOf.clear(); densityOf.clear(); intrinsicOf.clear(); cssKeys.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); scrolledIds.clear(); stateNodes.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear();
+      gutters.clear(); reportedRequirements.clear(); absentKeys.clear(); absentOf.clear(); keepCopy(); kids.clear(); kindOf.clear(); resOf.clear(); densityOf.clear(); intrinsicOf.clear(); cssKeys.clear(); formNodes.clear(); controlShapes.clear(); imageNodes.clear(); scrolledIds.clear(); stateNodes.clear(); shapes.clear(); styleNodes.clear(); roots.clear(); pendingHosts.clear(); closedTodo.clear(); rootSignatures.clear(); foreign.clear(); opaque.clear(); fragments.clear(); rootDocumentModes.clear();
       pendingSheets = []; fullSheets.clear(); hostIterator = null; budget = { nodes: 0, bytes: 0 };
       if (collectWaapi(true).running) armWaapiTimer();
       newResources = [...urlKeys.values()].map(({ key, kind, url }) => ({ key, url, kind }));
@@ -2524,7 +2532,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (continuation && deferral?.walked) armQuietLookahead();
       adoptedDirty = false;
       const boxes = collectBoxes(out.map(record => record.id));
-      return packRepeatedSheets({ root, copy: copyNumber, nodes: out, ops: gutterOps(fontOps([], true, false)), ...(boxes ? { boxes } : {}), ...take(), ...header(), document_mode: documentMode() });
+      snapshotDocumentMode = documentMode();
+      return packRepeatedSheets({ root, copy: copyNumber, nodes: out, ops: gutterOps(fontOps([], true, false)), ...(boxes ? { boxes } : {}), ...take(), ...header(), document_mode: snapshotDocumentMode });
     };
     const svgImageKey = node => { const href = node.getAttribute('href') ?? node.getAttribute('xlink:href'); return href && !href.startsWith('#') ? resource(href, node.baseURI, 'image') : null; };
     // Protocol 501: `<use href="sprite.svg#icon">` names a symbol in another document (no fragment: nothing).
@@ -2613,6 +2622,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       clearTimeout(pushTimer); pushTimer = 0;
       if (!snapshotted) return { resync: 'evicted' }; // a new instance for a running subscription
       if (overflow) return { resync: 'overflow' };
+      // A streaming page whose parser starts in CSS1Compat before its first tag/doctype arrives can switch
+      // to quirks or limited-quirks after an early snapshot; resync so the viewer rebuilds its frame in that mode.
+      if (documentMode() !== snapshotDocumentMode) return { resync: 'document_mode' };
       if (!progressive && document.getElementsByTagName('*').length > 10000) return { resync: 'growing' };
       markValuesStale();
       waapiDirty = false;
@@ -2694,6 +2706,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (denied(name.toLowerCase())) continue; // never travels (the viewer's own src/handlers stay)
           ops.push({ op: 'attr', id, name, value: Object.hasOwn(attrs, name) ? attrs[name] : null });
           if (name.toLowerCase() === 'style') { const w = waapiByNode.get(node); if (w) sentWaapi.set(id, w); else sentWaapi.delete(id); }
+        }
+      }
+      for (const [id, root] of roots) {
+        if (root.nodeType === 9 && root !== document && rootDocumentModes.has(id) && documentMode(root) !== rootDocumentModes.get(id)) {
+          const owner = root.defaultView?.frameElement;
+          if (owner) dirty.frames.add(owner);
         }
       }
       for (const node of dirty.replace) replaceNode(node);
@@ -4046,7 +4064,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return continuation.hasInBand?.() ?? true;
     };
     // Credit long-poll: resolves on the next page change (or the bound).
-    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
+    const changed = (holdBulk = false) => documentMode() !== snapshotDocumentMode || childDocumentModeChanged() || guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
     // Credit long-poll. The delta is taken in the wake microtask, right after our
     // capture-phase listener or MutationObserver callback, so an echo does not
     // wait for the page's own handlers to finish their task. A change flagged
