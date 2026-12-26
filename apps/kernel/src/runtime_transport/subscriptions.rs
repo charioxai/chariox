@@ -1309,7 +1309,7 @@ async fn row1625_machine_rename_pushes_relay_status_and_remote_machines_without_
         machine_name_dir.path().join("machine-name"),
     );
     let mut config = crate::config::DaemonConfig::for_tests();
-    config.machine_name_for_tests = None;
+    config.machine_name_for_tests = Some("Host-OS".to_string());
     let app = Arc::new(tokio::sync::Mutex::new(
         crate::app::DaemonApp::bootstrap(config).unwrap(),
     ));
@@ -1397,6 +1397,29 @@ async fn row1625_machine_rename_pushes_relay_status_and_remote_machines_without_
         renamed_twice.machine_alias.as_deref(),
         Some("Studio Desk 2")
     );
+
+    // Resetting the name must also push RelayStatusChanged immediately with the OS name.
+    router.runtime_state().set_machine_name(None).await.unwrap();
+    let reset = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = outgoing_rx.recv().await {
+            if let KernelOutgoingFrame::Event { event, .. } = frame {
+                if let KernelEvent::RelayStatusChanged { status } = *event {
+                    if !status.machine_name_chosen
+                        && status.machine_alias.as_deref() == Some("Host-OS")
+                    {
+                        return status;
+                    }
+                }
+            }
+        }
+        panic!("subscription closed before reset RelayStatusChanged arrived");
+    })
+    .await
+    .expect(
+        "machine name reset must push RelayStatusChanged immediately without waiting for heartbeat",
+    );
+    assert_eq!(reset.machine_alias.as_deref(), Some("Host-OS"));
+    assert!(!reset.machine_name_chosen);
 
     loop_task.abort();
 }

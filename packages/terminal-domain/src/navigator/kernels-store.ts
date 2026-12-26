@@ -135,48 +135,44 @@ function nextSuperseded(previous: readonly string[] | undefined, current: string
   return [...seen]
 }
 
-/** The kernel took a new name for its machine: every list shows it now, ahead of the directory's own check-in. */
-export function applyKernelRenamed(state: KernelsState, id: KernelId, to: string): KernelsState {
+/** The kernel took a new name: every list shows it now, ahead of the directory's own check-in, without renaming sibling kernels on the same computer. */
+export function applyKernelRenamed(
+  state: KernelsState,
+  id: KernelId,
+  to: string,
+  options?: { readonly reset?: boolean },
+): KernelsState {
   const trimmed = to.trim()
   if (!trimmed) return state
   const kernel = state.byId[id]
   if (!kernel) return state
-  const nextMachineName = kernel.machineName !== null || kernel.machineId ? trimmed : null
-  const oldName = kernel.name
-  const oldMachineName = kernel.machineName
-  let changed = kernel.name !== trimmed || kernel.machineName !== nextMachineName
-  const byId: Record<string, KernelItem> = { ...state.byId }
-  if (changed) {
-    const from = nextSuperseded(kernel.renamed?.from, kernel.name, trimmed)
-    const fromMachine = nextSuperseded(kernel.renamed?.fromMachine, kernel.machineName, trimmed)
-    byId[id] = {
-      ...kernel,
-      name: trimmed,
-      machineName: nextMachineName,
-      renamed: { to: trimmed, from, ...(fromMachine.length ? { fromMachine } : {}) },
-    }
+  const hasSibling = Boolean(kernel.machineId)
+    && state.order.some(otherId => otherId !== id && state.byId[otherId]?.machineId === kernel.machineId)
+  const nextMachineName = hasSibling
+    ? kernel.machineName
+    : (kernel.machineName !== null || kernel.machineId ? trimmed : null)
+  const changed = kernel.name !== trimmed || kernel.machineName !== nextMachineName || Boolean(options?.reset && kernel.renamed)
+  if (!changed) return state
+  const from = options?.reset
+    ? (kernel.name !== trimmed ? [kernel.name] : [])
+    : nextSuperseded(kernel.renamed?.from, kernel.name, trimmed)
+  const fromMachine = options?.reset
+    ? []
+    : nextSuperseded(kernel.renamed?.fromMachine, kernel.machineName, nextMachineName ?? trimmed)
+  return {
+    ...state,
+    byId: {
+      ...state.byId,
+      [id]: {
+        ...kernel,
+        name: trimmed,
+        machineName: nextMachineName,
+        ...(from.length || fromMachine.length
+          ? { renamed: { to: trimmed, from, ...(fromMachine.length ? { fromMachine } : {}) } }
+          : { renamed: undefined }),
+      },
+    },
   }
-  if (kernel.machineId) {
-    for (const siblingId of state.order) {
-      if (siblingId === id) continue
-      const sibling = byId[siblingId]
-      if (!sibling || sibling.machineId !== kernel.machineId) continue
-      const tracksMachine = sibling.machineName === null || sibling.name === sibling.machineName || sibling.name === oldMachineName || sibling.name === oldName
-      const siblingName = tracksMachine ? trimmed : sibling.name
-      const siblingMachineName = trimmed
-      if (sibling.name === siblingName && sibling.machineName === siblingMachineName) continue
-      changed = true
-      const from = tracksMachine ? nextSuperseded(sibling.renamed?.from, sibling.name, trimmed) : (sibling.renamed?.from ?? [])
-      const fromMachine = nextSuperseded(sibling.renamed?.fromMachine, sibling.machineName, trimmed)
-      byId[siblingId] = {
-        ...sibling,
-        name: siblingName,
-        machineName: siblingMachineName,
-        renamed: { to: siblingName, from, ...(fromMachine.length ? { fromMachine } : {}) },
-      }
-    }
-  }
-  return changed ? { ...state, byId } : state
 }
 
 /** Applies a machine name reported by a kernel's own status or machine list without overwriting distinct per-kernel display names. */
@@ -185,11 +181,24 @@ export function applyObservedMachineName(
   id: KernelId,
   reported: string,
   priorMachineNames: readonly string[] = [],
+  options?: { readonly chosen?: boolean; readonly authoritative?: boolean },
 ): KernelsState {
   const trimmed = reported.trim()
   if (!trimmed) return state
   const item = state.byId[id]
   if (!item) return state
+  if (options?.authoritative) {
+    if (options.chosen === true) {
+      return applyKernelRenamed(state, id, trimmed)
+    }
+    if (options.chosen === false) {
+      if (priorMachineNames.length > 0) {
+        return applyKernelRenamed(state, id, trimmed, { reset: true })
+      }
+      // Initial report of an unchosen OS name must not clobber a Cloud-disambiguated ordinal (e.g. "host-2").
+      return state
+    }
+  }
   const hadPriorRename = priorMachineNames.length > 0
   const machineNameKnown = item.machineName !== null
   if (!hadPriorRename && !machineNameKnown) {
@@ -221,11 +230,18 @@ export function applyObservedMachineName(
 /** Applies machine names reported by another connected kernel's `remote_machines_changed` / `ListRemoteMachines` without letting a stale list revert a newer rename. */
 export function applyMachineNames(state: KernelsState, machines: MachinesState, acceptTransitions = false): KernelsState {
   if (machines.phase !== "known") return state
+  const knownPerMachine = new Map<string, number>()
+  for (const id of state.order) {
+    const mid = state.byId[id]?.machineId
+    if (mid) knownPerMachine.set(mid, (knownPerMachine.get(mid) ?? 0) + 1)
+  }
   let next = state
   for (const id of state.order) {
     const item = next.byId[id]
     if (!item) continue
-    const reported = machineDisplayName(machines, id, item.machineId)
+    const explicitKernelName = machines.kernelNames.get(id) ?? null
+    if (explicitKernelName === null && item.machineId && (knownPerMachine.get(item.machineId) ?? 0) > 1) continue
+    const reported = explicitKernelName ?? machineDisplayName(machines, id, item.machineId)
     if (!reported) continue
     const transitionedFrom = acceptTransitions ? machineTransitionedFrom(machines, id, item.machineId) : null
     const freshTransition = transitionedFrom !== null
@@ -233,14 +249,16 @@ export function applyMachineNames(state: KernelsState, machines: MachinesState, 
       && (transitionedFrom === item.name || transitionedFrom === item.machineName)
     // Cloud disambiguates offline machines that share a hostname (e.g. "mac (A1B2)" vs "mac (C3D4)");
     // ListRemoteMachines.offline_machines only carries the raw hostname, so never clobber an offline Cloud machineName without a live rename transition.
-    const fromOfflineOnly = !machines.kernelNames.has(id) && (!item.machineId || !(item.machineId in machines.listed))
+    const fromOfflineOnly = explicitKernelName === null && (!item.machineId || !(item.machineId in machines.listed))
     if (!freshTransition && fromOfflineOnly && item.issuer === "cloud" && item.presence === "offline" && item.machineName !== null) continue
     if (
       !freshTransition
       && item.renamed
       && (item.renamed.from.includes(reported) || item.renamed.fromMachine?.includes(reported))
     ) continue
-    const priorNames = item.machineId ? machines.renamedFrom[item.machineId] ?? [] : []
+    const priorNames = explicitKernelName !== null
+      ? (transitionedFrom ? [transitionedFrom] : [])
+      : (item.machineId ? machines.renamedFrom[item.machineId] ?? [] : [])
     next = applyObservedMachineName(next, id, reported, priorNames)
   }
   return next
@@ -453,6 +471,7 @@ export const kernelAvailability = (kernel: KernelStatus): KernelAvailability => 
 export interface KernelChoice {
   readonly id: KernelId
   readonly name: string
+  readonly machineId?: string | null
   readonly machineName: string | null
   readonly lastSeenAt: number | null
   readonly connectivity: KernelConnectivity
@@ -461,7 +480,7 @@ export interface KernelChoice {
 }
 
 export const kernelChoice = (kernel: KernelItem): KernelChoice => ({
-  id: kernel.id, name: kernel.name, machineName: kernel.machineName, lastSeenAt: kernel.lastSeenAt,
+  id: kernel.id, name: kernel.name, ...(kernel.machineId ? { machineId: kernel.machineId } : {}), machineName: kernel.machineName, lastSeenAt: kernel.lastSeenAt,
   connectivity: kernelConnectivity(kernel), machinePresence: kernel.machinePresence, availability: kernelAvailability(kernel),
 })
 

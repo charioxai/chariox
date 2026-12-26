@@ -847,13 +847,14 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
     connection.launch.hear(event)
     if (machinesFrom === kernelId) connection.machines.hear(event)
     if (event.event === "relay_status_changed") {
-      const status = (event as { readonly status?: { readonly machine_alias?: unknown; readonly os_machine_name?: unknown } }).status
+      const status = (event as { readonly status?: { readonly machine_alias?: unknown; readonly os_machine_name?: unknown; readonly machine_name_chosen?: unknown } }).status
       const name = [status?.machine_alias, status?.os_machine_name].find((value): value is string => typeof value === "string" && Boolean(value.trim()))?.trim()
+      const chosen = typeof status?.machine_name_chosen === "boolean" ? status.machine_name_chosen : undefined
       if (name) {
         const prior = lastRelayMachineName.get(kernelId)
         lastRelayMachineName.set(kernelId, name)
         const priors = prior && prior !== name ? [prior] : []
-        updateKernels(state => applyObservedMachineName(state, kernelId, name, priors))
+        updateKernels(state => applyObservedMachineName(state, kernelId, name, priors, { chosen, authoritative: true }))
       }
       return
     }

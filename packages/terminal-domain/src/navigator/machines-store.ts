@@ -131,8 +131,13 @@ export function applyMachines(from: KernelId, payload: MachinesPayload, previous
       || (typeof machine.display_name === "string" && machine.display_name.trim())
       || ""
     if (!label) continue
-    names[machine.machine_id] = label
-    for (const kernel of machine.kernels ?? []) kernelNames.set(kernel.kernel_id as KernelId, label)
+    const machineKernels = machine.kernels ?? []
+    if (machineKernels.length === 1) {
+      // Keep a live kernel's name keyed only to its own kernel ID so a stopped sibling on the same computer never inherits it.
+      kernelNames.set(machineKernels[0]!.kernel_id as KernelId, label)
+    } else if (machineKernels.length === 0) {
+      names[machine.machine_id] = label
+    }
   }
   const previousNames = previous.phase === "known" ? previous.names : {}
   const previousKernelNames = previous.phase === "known" ? previous.kernelNames : new Map<KernelId, string>()
@@ -178,13 +183,19 @@ export function applyMachines(from: KernelId, payload: MachinesPayload, previous
 /** The display name reported in the machine list for one kernel or its physical machine; null when unreported. */
 export function machineDisplayName(state: MachinesState, kernelId: KernelId, machineId?: string | null): string | null {
   if (state.phase !== "known") return null
-  return state.kernelNames.get(kernelId) ?? (machineId ? state.names[machineId] ?? null : null)
+  const explicit = state.kernelNames.get(kernelId)
+  if (explicit !== undefined) return explicit
+  if (machineId && state.inventoried.has(machineId)) return null
+  return machineId ? state.names[machineId] ?? null : null
 }
 
 /** The immediately prior display name when the latest inventory observed a name transition for this kernel/machine; null when unchanged. */
 export function machineTransitionedFrom(state: MachinesState, kernelId: KernelId, machineId?: string | null): string | null {
   if (state.phase !== "known") return null
-  return state.kernelTransitionedFrom.get(kernelId) ?? (machineId ? state.transitionedFrom[machineId] ?? null : null)
+  const explicit = state.kernelTransitionedFrom.get(kernelId)
+  if (explicit !== undefined) return explicit
+  if (state.kernelNames.has(kernelId) || (machineId && state.inventoried.has(machineId))) return null
+  return machineId ? state.transitionedFrom[machineId] ?? null : null
 }
 
 /** The protocol of each live kernel the answering kernel lists; empty until one has answered. */

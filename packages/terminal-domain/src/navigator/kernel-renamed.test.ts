@@ -25,37 +25,37 @@ test("row 1032: a renamed machine shows its new name at once; the directory's ol
   assert.equal(elsewhere.byId["mac"]?.name, "Renamed elsewhere", "a later change by someone else shows")
 })
 
-test("row 1625: applyKernelRenamed updates machineName and siblings, and survives two renames in a row against stale directory reads", () => {
+test("row 2436: applyKernelRenamed updates only the target kernel (leaving siblings untouched) and survives two renames in a row against stale directory reads", () => {
   const initial = applyDirectory(noKernels, [
     entry("mac-1", { displayName: "Mac", machineId: "m-mac", machineName: "Mac" }),
-    entry("mac-2", { displayName: "Mac", machineId: "m-mac", machineName: "Mac" }),
+    entry("mac-2", { displayName: "Mac-2", machineId: "m-mac", machineName: "Mac-2" }),
     entry("mac-custom", { displayName: "Reviewer", machineId: "m-mac", machineName: "Mac" }),
   ])
   const first = applyKernelRenamed(initial, kernelId("mac-1"), "Studio")
   assert.equal(first.byId["mac-1"]?.name, "Studio")
-  assert.equal(first.byId["mac-1"]?.machineName, "Studio")
-  assert.equal(first.byId["mac-2"]?.name, "Studio")
-  assert.equal(first.byId["mac-2"]?.machineName, "Studio")
+  assert.equal(first.byId["mac-2"]?.name, "Mac-2", "sibling kernel on the same computer keeps its own name")
+  assert.equal(first.byId["mac-2"]?.machineName, "Mac-2", "sibling kernel machineName is not overwritten")
   assert.equal(first.byId["mac-custom"]?.name, "Reviewer", "distinct kernel alias stays")
-  assert.equal(first.byId["mac-custom"]?.machineName, "Studio", "shared physical machine name updates")
+  assert.equal(first.byId["mac-custom"]?.machineName, "Mac", "sibling kernel machineName stays")
 
   const second = applyKernelRenamed(first, kernelId("mac-1"), "Lab")
   assert.equal(second.byId["mac-1"]?.name, "Lab")
-  assert.equal(second.byId["mac-1"]?.machineName, "Lab")
+  assert.equal(second.byId["mac-2"]?.name, "Mac-2")
 
   // Stale directory reporting either the original name OR the intermediate first rename must not revert the second rename.
   const staleOriginal = applyDirectory(second, [entry("mac-1", { displayName: "Mac", machineId: "m-mac", machineName: "Mac" })])
   assert.equal(staleOriginal.byId["mac-1"]?.name, "Lab")
-  assert.equal(staleOriginal.byId["mac-1"]?.machineName, "Lab")
 
   const staleIntermediate = applyDirectory(staleOriginal, [entry("mac-1", { displayName: "Studio", machineId: "m-mac", machineName: "Studio" })])
   assert.equal(staleIntermediate.byId["mac-1"]?.name, "Lab")
-  assert.equal(staleIntermediate.byId["mac-1"]?.machineName, "Lab")
 
   // Renaming back to an earlier name works cleanly.
-  const backToOriginal = applyKernelRenamed(staleIntermediate, kernelId("mac-1"), "Mac")
+  const backToOriginal = applyKernelRenamed(staleIntermediate, kernelId("mac-1"), "Mac", { reset: true })
   assert.equal(backToOriginal.byId["mac-1"]?.name, "Mac")
-  assert.equal(backToOriginal.byId["mac-1"]?.machineName, "Mac")
+  // After a reset, a Cloud directory returning an ordinal name (e.g. Mac-2) is accepted without reload.
+  const directoryOrdinal = applyDirectory(backToOriginal, [entry("mac-1", { displayName: "Mac", machineId: "m-mac", machineName: "Mac" })])
+  assert.equal(directoryOrdinal.byId["mac-1"]?.name, "Mac")
+  assert.equal(directoryOrdinal.byId["mac-1"]?.renamed, undefined)
 })
 
 test("row 1625: live Navigator propagates machine renames without polling across same machine, another machine, offline-during-rename, and two renames in a row", async () => {
@@ -294,4 +294,125 @@ test("row 2256: offline_machines raw hostnames do not overwrite Cloud's disambig
   const after = applyMachineNames(dir, machines, true)
   assert.equal(after.byId["a-1"]?.machineName, "mac (A1B2)")
   assert.equal(after.byId["b-1"]?.machineName, "mac (C3D4)")
+})
+
+test("row 2436: single live kernel rename in ListRemoteMachines does not rename a stopped sibling on the same computer across directory refresh", () => {
+  const kA = kernelId("k-a")
+  const kB = kernelId("k-b")
+  const dirEntries = [
+    entry("k-a", { displayName: "ns3042610", machineId: "m-shared", machineName: "ns3042610", presence: "online" }),
+    entry("k-b", { displayName: "ns3042610", machineId: "m-shared", machineName: "ns3042610", presence: "offline" }),
+  ]
+  const initial = applyDirectory(noKernels, dirEntries, 1000)
+
+  // Live inventory only sees running sibling k-a after k-a was renamed to Studio; k-b is stopped.
+  const firstInventory = applyMachines(kernelId("observer"), {
+    machines: [{
+      machine_id: "m-shared",
+      display_name: "ns3042610",
+      machine_alias: "ns3042610",
+      presence: "online",
+      kernels: [{ kernel_id: "k-a", local_protocol: 1103 }],
+    }],
+    offline_machines: [],
+  })
+  const renamedInventory = applyMachines(kernelId("observer"), {
+    machines: [{
+      machine_id: "m-shared",
+      display_name: "Studio",
+      machine_alias: "Studio",
+      presence: "online",
+      kernels: [{ kernel_id: "k-a", local_protocol: 1103 }],
+    }],
+    offline_machines: [],
+  }, firstInventory)
+
+  const afterInventory = applyMachineNames(applyMachineNames(initial, firstInventory, true), renamedInventory, true)
+  assert.equal(afterInventory.byId[kA]?.name, "Studio")
+  assert.equal(afterInventory.byId[kA]?.machineName, "ns3042610", "shared computer machineName stays untouched when a sibling exists")
+  assert.equal(afterInventory.byId[kB]?.name, "ns3042610", "stopped sibling k-b must not take live sibling k-a's new name")
+  assert.equal(afterInventory.byId[kB]?.machineName, "ns3042610")
+
+  // A fresh directory reading followed by reapplying the inventory (as updateKernels does) must keep k-a = Studio and k-b = ns3042610.
+  const refreshedDir = applyDirectory(afterInventory, [
+    entry("k-a", { displayName: "Studio", machineId: "m-shared", machineName: "ns3042610", presence: "online" }),
+    entry("k-b", { displayName: "ns3042610", machineId: "m-shared", machineName: "ns3042610", presence: "offline" }),
+  ], 2000)
+  const afterRefresh = applyMachineNames(refreshedDir, renamedInventory, false)
+  assert.equal(afterRefresh.byId[kA]?.name, "Studio")
+  assert.equal(afterRefresh.byId[kB]?.name, "ns3042610", "directory refresh + updateKernels must keep stopped sibling k-b unchanged")
+  assert.equal(afterRefresh.byId[kB]?.machineName, "ns3042610")
+})
+
+test("row 2436: live Navigator keeps sibling kernels on one computer independent across rename and reset without reload", async () => {
+  const directory = new FakeDirectory()
+  directory.entries = [
+    entry("kernel-aaaa1111", { displayName: "ns3042610", machineId: "m-b3", machineName: "ns3042610" }),
+    entry("kernel-bbbb2222", { displayName: "ns3042610-2", machineId: "m-b3", machineName: "ns3042610-2" }),
+  ]
+  const links = new Map<string, FakeLink>()
+  const timers = manualTimers()
+  const data = createDataStore({ principal: "owner", persistence: null })
+  const navigator = startNavigator({
+    directory,
+    data,
+    schedule: timers.schedule,
+    openKernelLink(id) {
+      const link = new FakeLink(id)
+      link.answer = request => "GetRoomListSnapshot" in request ? reply(snapshot([])) : {}
+      links.set(id, link)
+      return link
+    },
+  })
+  try {
+    await settle()
+    const a = links.get("kernel-aaaa1111")!
+    const b = links.get("kernel-bbbb2222")!
+    a.setStatus({ state: "ready", protocol: 1103 })
+    b.setStatus({ state: "ready", protocol: 1103 })
+    await settle()
+
+    // Initial unchosen relay_status_changed on b must not clobber Cloud's -2 ordinal.
+    b.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "kernel-bbbb2222", machine_id: "m-b3", machine_alias: "ns3042610", os_machine_name: "ns3042610", machine_name_chosen: false },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["kernel-bbbb2222"]?.name, "ns3042610-2")
+
+    // Renaming kernel A updates ONLY kernel A; kernel B keeps ns3042610-2.
+    a.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "kernel-aaaa1111", machine_id: "m-b3", machine_alias: "asst-test-r2-kernel", os_machine_name: "ns3042610", machine_name_chosen: true },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["kernel-aaaa1111"]?.name, "asst-test-r2-kernel")
+    assert.equal(navigator.kernels.get().byId["kernel-bbbb2222"]?.name, "ns3042610-2")
+
+    // Peer remote_machines_changed listing 2 kernels on m-b3 must not stamp one alias across both siblings.
+    a.emit({
+      event: "remote_machines_changed",
+      machines: [{ machine_id: "m-b3", machine_alias: "asst-test-r2-kernel", display_name: "asst-test-r2-kernel", presence: "online", kernels: [{ kernel_id: "kernel-aaaa1111", local_protocol: 1103 }, { kernel_id: "kernel-bbbb2222", local_protocol: 1103 }] }],
+      offline_machines: [],
+    } as never)
+    assert.equal(navigator.kernels.get().byId["kernel-aaaa1111"]?.name, "asst-test-r2-kernel")
+    assert.equal(navigator.kernels.get().byId["kernel-bbbb2222"]?.name, "ns3042610-2")
+
+    // Resetting kernel A updates kernel A back to ns3042610 immediately without reload and accepts Cloud directory updates.
+    a.emit({
+      event: "relay_status_changed",
+      status: { daemon_id: "kernel-aaaa1111", machine_id: "m-b3", machine_alias: "ns3042610", os_machine_name: "ns3042610", machine_name_chosen: false },
+    } as never)
+    assert.equal(navigator.kernels.get().byId["kernel-aaaa1111"]?.name, "ns3042610")
+    assert.equal(navigator.kernels.get().byId["kernel-bbbb2222"]?.name, "ns3042610-2")
+
+    directory.entries = [
+      entry("kernel-aaaa1111", { displayName: "ns3042610", machineId: "m-b3", machineName: "ns3042610" }),
+      entry("kernel-bbbb2222", { displayName: "ns3042610-2", machineId: "m-b3", machineName: "ns3042610-2" }),
+    ]
+    directory.changed()
+    await settle()
+    assert.equal(navigator.kernels.get().byId["kernel-aaaa1111"]?.name, "ns3042610")
+    assert.equal(navigator.kernels.get().byId["kernel-bbbb2222"]?.name, "ns3042610-2")
+  } finally {
+    await navigator.close()
+  }
 })
