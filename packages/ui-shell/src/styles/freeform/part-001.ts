@@ -25,7 +25,7 @@ var(--panel);}
 .freeform-agent-output strong,
 .freeform-user-prompt strong {color: var(--text);font-weight: 700;}
 .freeform-reasoning-output {color: var(--muted);}
-.freeform-status-output {color: var(--muted);}
+.freeform-status-output {color: var(--muted);container-type: inline-size;}
 .freeform-error-output {color: var(--danger);}
 .freeform-collapsible-output {white-space: normal;}
 .freeform-blob-header {display: grid;grid-template-columns: auto minmax(0, 1fr) calc(var(--px)*16);width: 100%;min-width: 0;align-items: baseline;gap: var(--tooltip-pad-inline);border: 0;padding: 0;color: inherit;background: transparent;font: inherit;line-height: 1.22;text-align: left;cursor: var(--cursor-pointer);}
@@ -43,6 +43,7 @@ var(--panel);}
 @media (prefers-reduced-motion: reduce) {.freeform-blob-title[data-running="true"] {animation: none;will-change: auto;opacity: .75;color: var(--muted);}}
 .freeform-blob-action {min-width: 0;overflow: hidden;color: var(--muted);text-overflow: ellipsis;white-space: nowrap;}
 .freeform-status-output > .freeform-blob-header > .freeform-blob-action {overflow: visible;text-overflow: clip;white-space: normal;overflow-wrap: break-word;}
+@container (max-width: 18em) {.freeform-status-output > .freeform-blob-header {grid-template-columns: minmax(0, 1fr) calc(var(--px)*16);row-gap: var(--density-pad-block);}.freeform-status-output > .freeform-blob-header[data-tool-icon] {grid-template-columns: calc(var(--px)*14) minmax(0, 1fr) calc(var(--px)*16);}.freeform-status-output > .freeform-blob-header > .freeform-blob-title {grid-row: 1;grid-column: 1;}.freeform-status-output > .freeform-blob-header[data-tool-icon] > .freeform-blob-title {grid-column: 2;}.freeform-status-output > .freeform-blob-header > .freeform-blob-chevron {grid-row: 1;grid-column: -2 / -1;}.freeform-status-output > .freeform-blob-header > .freeform-blob-action {grid-row: 2;grid-column: 1 / -1;overflow-wrap: anywhere;}}
 .freeform-blob-chevron {display: inline-grid;width: calc(var(--px)*16);height: calc(var(--px)*16);place-items: center;color: var(--text);}
 .freeform-blob-chevron svg {width: var(--ap-gap);height: var(--ap-gap);transition: transform calc(var(--ms)*130) ease;}
 .freeform-blob-header[aria-expanded="true"] .freeform-blob-chevron svg {transform: rotate(90deg);}
