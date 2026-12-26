@@ -1019,3 +1019,26 @@ async fn row2567_talk_gemini_sets_no_interruption_ignores_interrupted_and_preser
         .await
         .unwrap();
 }
+
+#[test]
+fn row2505_conversation_instructions_keep_simple_questions_on_voice_and_preserve_no_barge_in() {
+    let instructions = super::conversation_instructions("Sol");
+    assert!(
+        instructions.contains("Answer simple questions")
+            && instructions.contains("without calling any tool"),
+        "simple questions must stay on live voice without handing over: {instructions}"
+    );
+    assert!(
+        instructions.contains("person's language")
+            && instructions.contains("without claiming any result"),
+        "handover must announce briefly in the person's language without claiming a result: {instructions}"
+    );
+    assert!(
+        !instructions.contains("asks for anything"),
+        "must not tell the voice to hand over every question: {instructions}"
+    );
+    assert!(
+        !instructions.contains("stop when the person talks"),
+        "must preserve #4661 no-barge-in instruction: {instructions}"
+    );
+}

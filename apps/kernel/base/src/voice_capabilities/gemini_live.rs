@@ -95,7 +95,7 @@ impl GeminiLiveCodec {
                 "tools": [{
                     "functionDeclarations": [{
                         "name": DUPLEX_AGENT_TOOL_NAME,
-                        "description": "Ask the supervising Chariox agent to inspect files, run commands, check context, or make a decision.",
+                        "description": "Ask the supervising Chariox agent to inspect files, run commands, check context, apps, or personal plans, or make a decision. Do not call this for simple questions or general knowledge you can answer yourself.",
                         "parameters": {
                             "type": "OBJECT",
                             "properties": {

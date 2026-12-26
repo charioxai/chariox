@@ -13,7 +13,8 @@ use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
 use super::duplex::{
-    AgentToolInvoker, BoxFuture, DuplexAction, DuplexMark, TurnEnd, DUPLEX_AGENT_TOOL_NAME,
+    AgentToolInvoker, BoxFuture, DuplexAction, DuplexMark, ToolInvocationOutcome, TurnEnd,
+    DUPLEX_AGENT_TOOL_NAME,
 };
 use super::gemini_live::GEMINI_LIVE_OUTPUT_SAMPLE_RATE_HZ;
 use super::manager::{
@@ -122,6 +123,7 @@ fn base_request(
         invoker,
         turn_end: TurnEnd::Certain,
         interrupt_response: true,
+        stream_handover_speech: false,
     }
 }
 
@@ -1235,5 +1237,501 @@ async fn manager_slow_agent_tool_does_not_block_caller_barge_in() {
     tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .unwrap()
+        .unwrap();
+}
+
+struct StreamingTestInvoker {
+    sentences: Vec<String>,
+    release_tail: Arc<Notify>,
+    fail_after_first: bool,
+}
+
+impl AgentToolInvoker for StreamingTestInvoker {
+    fn invoke_agent<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _agent_id: &'a str,
+        _prompt: &'a str,
+    ) -> BoxFuture<'a, Result<String, DaemonError>> {
+        let joined = self.sentences.join(" ");
+        Box::pin(async move { Ok(joined) })
+    }
+
+    fn invoke_agent_streaming<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _agent_id: &'a str,
+        _prompt: &'a str,
+        on_sentence: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> BoxFuture<'a, Result<ToolInvocationOutcome, DaemonError>> {
+        let sentences = self.sentences.clone();
+        let release_tail = Arc::clone(&self.release_tail);
+        let fail_after_first = self.fail_after_first;
+        Box::pin(async move {
+            if let Some(first) = sentences.first() {
+                let _ = on_sentence.send(first.clone());
+            }
+            release_tail.notified().await;
+            if fail_after_first {
+                return Err(DaemonError::RelayTransport {
+                    operation: "voice_conversation",
+                    code: "agent_failed".to_owned(),
+                    message: "The staging host timed out.".to_owned(),
+                    retryable: true,
+                });
+            }
+            for s in sentences.iter().skip(1) {
+                let _ = on_sentence.send(s.clone());
+            }
+            Ok(ToolInvocationOutcome {
+                reply: sentences.join(" "),
+                streamed_all: true,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn talk_silent_handover_speaks_ack_streams_sentences_in_order_and_never_repeats() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}");
+    let release_tail = Arc::new(Notify::new());
+    let release_for_server = Arc::clone(&release_tail);
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let update = next_ws_json(&mut ws).await;
+        assert_eq!(update["type"], "session.update");
+        let tool_desc = update["session"]["tools"][0]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            tool_desc.contains("Do not call this for simple questions"),
+            "tool description must keep simple questions on live voice: {tool_desc}"
+        );
+
+        // 1. Silent tool call (no audio deltas before function_call_arguments.done).
+        ws.send(Message::Text(
+            json!({ "type": "response.created" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": "fc_stream_1",
+                "name": DUPLEX_AGENT_TOOL_NAME,
+                "arguments": r#"{"prompt":"Check the staging server status."}"#,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        // Expect immediate out-of-band handover ack OR sentence 1 (in order) BEFORE tail is released.
+        let mut oob_instructions = Vec::new();
+        for _ in 0..2 {
+            let frame = tokio::time::timeout(Duration::from_secs(5), next_ws_json(&mut ws))
+                .await
+                .expect("must receive out-of-band speech before agent finishes");
+            assert_eq!(frame["type"], "response.create");
+            assert_eq!(frame["response"]["conversation"], "none");
+            assert_eq!(frame["response"]["output_modalities"], json!(["audio"]));
+            let instr = frame["response"]["instructions"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            oob_instructions.push(instr);
+            ws.send(Message::Text(
+                json!({ "type": "response.created" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({ "type": "response.done" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+            if oob_instructions
+                .last()
+                .is_some_and(|s| s.contains("Staging is healthy."))
+            {
+                break;
+            }
+        }
+        assert!(
+            oob_instructions
+                .iter()
+                .any(|s| s.contains("Staging is healthy.")),
+            "sentence 1 must be spoken before agent finishes: {oob_instructions:?}"
+        );
+        if oob_instructions.len() == 2 {
+            assert!(
+                oob_instructions[0].contains("same language")
+                    && oob_instructions[0].contains("Claim no result"),
+                "handover ack must match person's language and claim no result: {}",
+                oob_instructions[0]
+            );
+        }
+
+        // Now let the agent emit sentence 2 and finish.
+        release_for_server.notify_one();
+
+        let mut saw_sentence2 = false;
+        let mut saw_tool_item = false;
+        while !saw_sentence2 || !saw_tool_item {
+            let frame = tokio::time::timeout(Duration::from_secs(5), next_ws_json(&mut ws))
+                .await
+                .expect("expected sentence 2 and tool output item");
+            match frame["type"].as_str().unwrap() {
+                "response.create" => {
+                    assert_eq!(frame["response"]["conversation"], "none");
+                    let instr = frame["response"]["instructions"].as_str().unwrap();
+                    assert!(
+                        instr.contains("Memory is steady."),
+                        "unexpected extra response.create: {frame}"
+                    );
+                    saw_sentence2 = true;
+                    ws.send(Message::Text(
+                        json!({ "type": "response.created" }).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                    ws.send(Message::Text(
+                        json!({ "type": "response.done" }).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+                "conversation.item.create" => {
+                    assert_eq!(frame["item"]["type"], "function_call_output");
+                    assert_eq!(frame["item"]["call_id"], "fc_stream_1");
+                    saw_tool_item = true;
+                }
+                other => panic!("unexpected frame {other}: {frame}"),
+            }
+        }
+
+        // Verify NO duplicate in-band response.create arrives after function_call_output.
+        let extra = tokio::time::timeout(Duration::from_millis(200), ws.next()).await;
+        assert!(
+            extra.is_err(),
+            "must not emit duplicate response.create after streamed sentences: {extra:?}"
+        );
+
+        // 2. Spoken handover: if the live voice already emitted audio before ToolCall, no extra ack is queued.
+        ws.send(Message::Text(
+            json!({ "type": "response.created" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({
+                "type": "response.output_audio.delta",
+                "delta": base64::engine::general_purpose::STANDARD.encode([0u8; 40]),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": "fc_spoken_2",
+                "name": DUPLEX_AGENT_TOOL_NAME,
+                "arguments": r#"{"prompt":"Check disk space."}"#,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(5), next_ws_json(&mut ws))
+            .await
+            .unwrap();
+        assert_eq!(next["type"], "response.create");
+        let instr = next["response"]["instructions"].as_str().unwrap();
+        assert!(
+            instr.contains("Staging is healthy.") && !instr.contains("Claim no result"),
+            "must not emit handover ack when live voice already spoke before calling the tool: {instr}"
+        );
+        ws.send(Message::Text(
+            json!({ "type": "response.created" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        release_for_server.notify_one();
+    });
+
+    let invoker = Arc::new(StreamingTestInvoker {
+        sentences: vec![
+            "Staging is healthy.".to_owned(),
+            "Memory is steady.".to_owned(),
+        ],
+        release_tail: Arc::clone(&release_tail),
+        fail_after_first: false,
+    });
+    let manager = DuplexSessionManager::with_test_config(static_resolver(), Some(ws_url), 2, 4);
+    let mut req = base_request(OWNER_A, "openai", None, invoker);
+    req.interrupt_response = false;
+    req.stream_handover_speech = true;
+    let started = manager.start_session(req).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap();
+    manager
+        .stop_session(OWNER_A, &started.summary.session_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn talk_error_after_sentence_one_is_spoken_aloud() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}");
+    let release_tail = Arc::new(Notify::new());
+    let release_for_server = Arc::clone(&release_tail);
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = next_ws_json(&mut ws).await;
+
+        ws.send(Message::Text(
+            json!({ "type": "response.created" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({
+                "type": "response.output_audio.delta",
+                "delta": base64::engine::general_purpose::STANDARD.encode([0u8; 40]),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": "fc_err_1",
+                "name": DUPLEX_AGENT_TOOL_NAME,
+                "arguments": r#"{"prompt":"Check staging."}"#,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        let s1 = next_ws_json(&mut ws).await;
+        assert_eq!(s1["type"], "response.create");
+        assert!(s1["response"]["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Checking the staging logs."));
+        ws.send(Message::Text(
+            json!({ "type": "response.created" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        release_for_server.notify_one();
+
+        let mut saw_error_spoken = false;
+        let mut saw_tool_item = false;
+        while !saw_error_spoken || !saw_tool_item {
+            let frame = tokio::time::timeout(Duration::from_secs(5), next_ws_json(&mut ws))
+                .await
+                .unwrap();
+            match frame["type"].as_str().unwrap() {
+                "response.create" => {
+                    let instr = frame["response"]["instructions"].as_str().unwrap();
+                    assert!(
+                        instr.contains("The staging host timed out."),
+                        "error after sentence 1 must be spoken aloud: {instr}"
+                    );
+                    saw_error_spoken = true;
+                    ws.send(Message::Text(
+                        json!({ "type": "response.created" }).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                    ws.send(Message::Text(
+                        json!({ "type": "response.done" }).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                }
+                "conversation.item.create" => {
+                    assert_eq!(frame["item"]["type"], "function_call_output");
+                    saw_tool_item = true;
+                }
+                other => panic!("unexpected frame {other}: {frame}"),
+            }
+        }
+    });
+
+    let invoker = Arc::new(StreamingTestInvoker {
+        sentences: vec!["Checking the staging logs.".to_owned()],
+        release_tail: Arc::clone(&release_tail),
+        fail_after_first: true,
+    });
+    let manager = DuplexSessionManager::with_test_config(static_resolver(), Some(ws_url), 2, 4);
+    let mut req = base_request(OWNER_A, "openai", None, invoker);
+    req.interrupt_response = false;
+    req.stream_handover_speech = true;
+    let started = manager.start_session(req).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap();
+    manager
+        .stop_session(OWNER_A, &started.summary.session_id)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn talk_mute_cancels_active_and_queued_streamed_speech_immediately() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let ws_url = format!("ws://{addr}");
+    let release_tail = Arc::new(Notify::new());
+    let release_for_server = Arc::clone(&release_tail);
+    let s1_started = Arc::new(Notify::new());
+    let s1_started_server = Arc::clone(&s1_started);
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = next_ws_json(&mut ws).await;
+
+        ws.send(Message::Text(
+            json!({ "type": "response.created" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({
+                "type": "response.output_audio.delta",
+                "delta": base64::engine::general_purpose::STANDARD.encode([0u8; 40]),
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({
+                "type": "response.function_call_arguments.done",
+                "call_id": "fc_mute_1",
+                "name": DUPLEX_AGENT_TOOL_NAME,
+                "arguments": r#"{"prompt":"Check staging."}"#,
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        let s1 = next_ws_json(&mut ws).await;
+        assert_eq!(s1["type"], "response.create");
+        ws.send(Message::Text(
+            json!({ "type": "response.created" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+        // Signal caller to press Mute while sentence 1 is speaking and before sentence 2 arrives.
+        s1_started_server.notify_one();
+
+        let cancel = tokio::time::timeout(Duration::from_secs(5), next_ws_json(&mut ws))
+            .await
+            .expect("mute must immediately send response.cancel");
+        assert_eq!(cancel["type"], "response.cancel");
+        ws.send(Message::Text(
+            json!({ "type": "response.done" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+
+        // Release sentence 2 + tool completion: sentence 2 must NOT be spoken, only function_call_output sent.
+        release_for_server.notify_one();
+        let item = tokio::time::timeout(Duration::from_secs(5), next_ws_json(&mut ws))
+            .await
+            .expect("function_call_output must still close the tool call");
+        assert_eq!(item["type"], "conversation.item.create");
+        assert_eq!(item["item"]["type"], "function_call_output");
+
+        let extra = tokio::time::timeout(Duration::from_millis(200), ws.next()).await;
+        assert!(
+            extra.is_err(),
+            "muted call must never send sentence 2 or response.create: {extra:?}"
+        );
+    });
+
+    let invoker = Arc::new(StreamingTestInvoker {
+        sentences: vec![
+            "First sentence.".to_owned(),
+            "Second sentence that must stay silent after mute.".to_owned(),
+        ],
+        release_tail: Arc::clone(&release_tail),
+        fail_after_first: false,
+    });
+    let manager = DuplexSessionManager::with_test_config(static_resolver(), Some(ws_url), 2, 4);
+    let mut req = base_request(OWNER_A, "openai", None, invoker);
+    req.interrupt_response = false;
+    req.stream_handover_speech = true;
+    let started = manager.start_session(req).await.unwrap();
+
+    s1_started.notified().await;
+    manager.cancel_speech(OWNER_A, &started.summary.session_id);
+
+    tokio::time::timeout(Duration::from_secs(10), server)
+        .await
+        .unwrap()
+        .unwrap();
+    manager
+        .stop_session(OWNER_A, &started.summary.session_id)
+        .await
         .unwrap();
 }

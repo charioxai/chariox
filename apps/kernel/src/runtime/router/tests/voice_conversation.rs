@@ -817,3 +817,30 @@ fn live_voice_captions_mirror_into_agent_pane_and_settle_cleanly() {
         "spoken agent caption must populate turn summary"
     );
 }
+
+#[test]
+fn voice_conversation_captions_do_not_echo_onto_agent_reply_stream() {
+    let harness = LocalRouterTestHarness::new();
+    let (session_id, agent_id) = owners_room(&harness);
+    let state = harness.runtime_state();
+    let mut replies = state
+        .voice_service()
+        .replies()
+        .listen(&session_id, &agent_id);
+
+    state.record_voice_conversation_caption(
+        &session_id,
+        &agent_id,
+        "vc-no-echo-1",
+        "voice:vc-no-echo-1:t1",
+        1,
+        crate::local::VoiceCaptionSpeaker::Voice,
+        "One moment, I am asking your agent.",
+        "One moment, I am asking your agent.",
+    );
+
+    assert!(
+        replies.try_recv().is_err(),
+        "voice captions must never be echoed back onto voice.replies() (would cause a speech feedback loop)"
+    );
+}

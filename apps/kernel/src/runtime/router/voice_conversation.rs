@@ -18,8 +18,11 @@ use crate::runtime::command::KernelCommand;
 use crate::runtime::state::PromptAnswer;
 use crate::session::PromptSubmissionOutcome;
 use crate::voice::conversation::{conversation_error, NewConversation, NewReadAloud};
+use crate::voice::replies::{ReplySignal, SentenceSplitter};
+use crate::voice::spoken::{prepare_spoken_prose, DEFAULT_MAX_SPOKEN_CHARS};
 use crate::voice_capabilities::{
-    AgentPromptHandler, AgentToolInvocation, LiveVoiceMode, LiveVoicePick, SpokenAgentToolBridge,
+    AgentToolInvoker, BoxFuture, LiveVoiceMode, LiveVoicePick, ToolInvocationOutcome,
+    EMPTY_AGENT_REPLY_FALLBACK,
 };
 
 /// How long the live model waits for one agent turn before it tells the person the agent is still working.
@@ -178,28 +181,11 @@ impl CommandRouter {
                 "The conversation could not join the agent's Room. Press Talk again.",
             ));
         };
-        let asker = Arc::new(PromptTheAgent {
+        let invoker: Arc<dyn AgentToolInvoker> = Arc::new(PromptTheAgent {
             router: self.clone(),
             command: command.clone(),
             attachment_id: attachment.id().to_owned(),
         });
-        let handler: AgentPromptHandler = Arc::new(move |invocation: AgentToolInvocation| {
-            let asker = Arc::clone(&asker);
-            Box::pin(async move {
-                asker
-                    .ask(
-                        &invocation.room_session_id,
-                        &invocation.agent_id,
-                        &invocation.prompt,
-                    )
-                    .await
-            })
-        });
-        // The bridge keeps code, diffs and logs out of what is read aloud; `ask` ends its own wait first.
-        let invoker = Arc::new(
-            SpokenAgentToolBridge::new(handler)
-                .with_timeout(AGENT_ANSWER_TIMEOUT + Duration::from_secs(5)),
-        );
         let voice_service = self.runtime_state.voice_service();
         let from_device_screen =
             self.is_device_screen_caller(&command.caller, command.same_computer);
@@ -395,15 +381,76 @@ impl Drop for PromptTheAgent {
     }
 }
 
+fn spoken_answer_or_fallback(raw: &str) -> String {
+    let spoken = prepare_spoken_prose(raw, DEFAULT_MAX_SPOKEN_CHARS).text;
+    if spoken.trim().is_empty() {
+        EMPTY_AGENT_REPLY_FALLBACK.to_owned()
+    } else {
+        spoken
+    }
+}
+
+fn emit_spoken_sentences(
+    sentences: Vec<String>,
+    on_sentence: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    streamed_count: &mut usize,
+) {
+    let Some(sender) = on_sentence else {
+        return;
+    };
+    for sentence in sentences {
+        let prose = prepare_spoken_prose(&sentence, DEFAULT_MAX_SPOKEN_CHARS);
+        let text = prose.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        if sender.send(text.to_owned()).is_ok() {
+            *streamed_count += 1;
+        }
+    }
+}
+
+impl AgentToolInvoker for PromptTheAgent {
+    fn invoke_agent<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: &'a str,
+        prompt: &'a str,
+    ) -> BoxFuture<'a, Result<String, DaemonError>> {
+        Box::pin(async move {
+            Ok(self
+                .ask_streaming(session_id, agent_id, prompt, None)
+                .await?
+                .reply)
+        })
+    }
+
+    fn invoke_agent_streaming<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: &'a str,
+        prompt: &'a str,
+        on_sentence: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> BoxFuture<'a, Result<ToolInvocationOutcome, DaemonError>> {
+        Box::pin(async move {
+            self.ask_streaming(session_id, agent_id, prompt, Some(on_sentence))
+                .await
+        })
+    }
+}
+
 impl PromptTheAgent {
-    async fn ask(
+    async fn ask_streaming(
         &self,
         session_id: &str,
         agent_id: &str,
         prompt: &str,
-    ) -> Result<String, DaemonError> {
+        on_sentence: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    ) -> Result<ToolInvocationOutcome, DaemonError> {
         let state = self.router.runtime_state();
-        // Subscribe before submitting so the completion of a fast turn cannot be missed.
+        // Subscribe to both live reply chunks and durable settlement before submitting so neither
+        // early sentences nor a fast completion can be missed.
+        let mut replies = state.voice_service().replies().listen(session_id, agent_id);
         let mut appended = state.durable_state_store().subscribe_appended_events();
         let submitted = self
             .router
@@ -418,13 +465,15 @@ impl PromptTheAgent {
                 }),
             )
             .await?;
-        let prompt_id = match submitted {
+        let (prompt_id, mut began) = match submitted {
             LocalDaemonResponse::PromptSubmitted {
-                outcome:
-                    PromptSubmissionOutcome::Started { prompt }
-                    | PromptSubmissionOutcome::Queued { prompt },
+                outcome: PromptSubmissionOutcome::Started { prompt },
                 ..
-            } => prompt.id().to_owned(),
+            } => (prompt.id().to_owned(), true),
+            LocalDaemonResponse::PromptSubmitted {
+                outcome: PromptSubmissionOutcome::Queued { prompt },
+                ..
+            } => (prompt.id().to_owned(), false),
             _ => {
                 return Err(conversation_error(
                     "voice_conversation_prompt_refused",
@@ -432,33 +481,156 @@ impl PromptTheAgent {
                 ))
             }
         };
+        let mut splitter = SentenceSplitter::starting_early();
+        let mut streamed_count = 0usize;
         let deadline = tokio::time::Instant::now() + AGENT_ANSWER_TIMEOUT;
         loop {
             match state.completed_prompt_answer(session_id, agent_id, &prompt_id)? {
-                PromptAnswer::Answered(text) => return Ok(text),
+                PromptAnswer::Answered(text) => {
+                    while let Ok(piece) = replies.try_recv() {
+                        if piece
+                            .merge_key
+                            .as_deref()
+                            .is_some_and(|key| key.starts_with("voice:"))
+                        {
+                            continue;
+                        }
+                        began = began || state.is_prompt_active(session_id, agent_id, &prompt_id);
+                        if began {
+                            match piece.signal {
+                                ReplySignal::Chunk => emit_spoken_sentences(
+                                    splitter.push(&piece),
+                                    on_sentence.as_ref(),
+                                    &mut streamed_count,
+                                ),
+                                ReplySignal::TurnComplete => emit_spoken_sentences(
+                                    splitter.finish_turn(),
+                                    on_sentence.as_ref(),
+                                    &mut streamed_count,
+                                ),
+                                ReplySignal::TurnCancelled => splitter.clear_unsaid(),
+                            }
+                        }
+                    }
+                    let tail = splitter.finish_turn();
+                    if streamed_count > 0 {
+                        emit_spoken_sentences(tail, on_sentence.as_ref(), &mut streamed_count);
+                    }
+                    return Ok(ToolInvocationOutcome {
+                        reply: spoken_answer_or_fallback(&text),
+                        streamed_all: streamed_count > 0,
+                    });
+                }
                 PromptAnswer::EndedWithoutAnswer { last_words } => {
-                    return Ok(match last_words {
-                        Some(words) => format!("The agent stopped before answering: {words}"),
+                    while let Ok(piece) = replies.try_recv() {
+                        if began {
+                            match piece.signal {
+                                ReplySignal::Chunk => emit_spoken_sentences(
+                                    splitter.push(&piece),
+                                    on_sentence.as_ref(),
+                                    &mut streamed_count,
+                                ),
+                                ReplySignal::TurnComplete => emit_spoken_sentences(
+                                    splitter.finish_turn(),
+                                    on_sentence.as_ref(),
+                                    &mut streamed_count,
+                                ),
+                                ReplySignal::TurnCancelled => splitter.clear_unsaid(),
+                            }
+                        }
+                    }
+                    if streamed_count > 0 {
+                        emit_spoken_sentences(
+                            splitter.finish_turn(),
+                            on_sentence.as_ref(),
+                            &mut streamed_count,
+                        );
+                    }
+                    let msg = match last_words {
+                        Some(words) => {
+                            let spoken =
+                                prepare_spoken_prose(&words, DEFAULT_MAX_SPOKEN_CHARS).text;
+                            if spoken.trim().is_empty() {
+                                "The agent stopped without an answer.".to_owned()
+                            } else {
+                                format!("The agent stopped before answering: {spoken}")
+                            }
+                        }
                         None => "The agent stopped without an answer.".to_owned(),
-                    })
+                    };
+                    if streamed_count > 0 {
+                        if let Some(sender) = on_sentence.as_ref() {
+                            let _ = sender.send(msg.clone());
+                        }
+                        return Ok(ToolInvocationOutcome {
+                            reply: msg,
+                            streamed_all: true,
+                        });
+                    }
+                    return Ok(ToolInvocationOutcome {
+                        reply: msg,
+                        streamed_all: false,
+                    });
                 }
                 PromptAnswer::Pending => {}
             }
-            // Any durable write may be the settlement of this turn; check again after each.
-            match tokio::time::timeout_at(deadline, appended.recv()).await {
-                Err(_) => {
-                    return Ok(
-                        "The agent is still working on it; the answer will be in its pane."
-                            .to_owned(),
-                    )
+
+            tokio::select! {
+                biased;
+                piece = replies.recv(), if on_sentence.is_some() => match piece {
+                    Ok(piece) => {
+                        if piece
+                            .merge_key
+                            .as_deref()
+                            .is_some_and(|key| key.starts_with("voice:"))
+                        {
+                            continue;
+                        }
+                        began = began || state.is_prompt_active(session_id, agent_id, &prompt_id);
+                        if began {
+                            match piece.signal {
+                                ReplySignal::Chunk => emit_spoken_sentences(
+                                    splitter.push(&piece),
+                                    on_sentence.as_ref(),
+                                    &mut streamed_count,
+                                ),
+                                ReplySignal::TurnComplete => emit_spoken_sentences(
+                                    splitter.finish_turn(),
+                                    on_sentence.as_ref(),
+                                    &mut streamed_count,
+                                ),
+                                ReplySignal::TurnCancelled => splitter.clear_unsaid(),
+                            }
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                },
+                appended_res = tokio::time::timeout_at(deadline, appended.recv()) => match appended_res {
+                    Err(_) => {
+                        let msg = "The agent is still working on it; the answer will be in its pane.".to_owned();
+                        if streamed_count > 0 {
+                            if let Some(sender) = on_sentence.as_ref() {
+                                let _ = sender.send(msg.clone());
+                            }
+                            return Ok(ToolInvocationOutcome {
+                                reply: msg,
+                                streamed_all: true,
+                            });
+                        }
+                        return Ok(ToolInvocationOutcome {
+                            reply: msg,
+                            streamed_all: false,
+                        });
+                    }
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                        return Err(conversation_error(
+                            "voice_conversation_kernel_stopping",
+                            "The kernel is stopping.",
+                        ))
+                    }
+                    Ok(_) => {}
                 }
-                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
-                    return Err(conversation_error(
-                        "voice_conversation_kernel_stopping",
-                        "The kernel is stopping.",
-                    ))
-                }
-                Ok(_) => {}
             }
         }
     }

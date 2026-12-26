@@ -615,14 +615,17 @@ impl KernelRuntimeOwnedState {
             if let (crate::terminal::TerminalOutputKind::ProviderOutput, Some(agent)) =
                 (&output.kind, agent_id.as_deref())
             {
-                // Row 1248: read aloud as it is written (structured providers' replies come this way).
-                self.voice.replies().publish(
-                    session_id,
-                    agent,
-                    output.merge_key.as_deref(),
-                    &delta_bytes,
-                    false,
-                );
+                // Never echo live voice conversation captions back onto the agent reply stream.
+                if !output.provider_run_id.starts_with("voice:") {
+                    // Row 1248: read aloud as it is written (structured providers' replies come this way).
+                    self.voice.replies().publish(
+                        session_id,
+                        agent,
+                        output.merge_key.as_deref(),
+                        &delta_bytes,
+                        false,
+                    );
+                }
             }
             let prompt_metadata = match output.prompt {
                 Some(prompt) => prompt,

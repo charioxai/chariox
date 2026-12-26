@@ -5,7 +5,7 @@
 //! using the owner's uncached Vault API key, enforces per-owner and global
 //! capacity limits, isolates sessions strictly by owner, and strips code/diffs/
 //! logs from agent answers before returning them to the speech front.
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -225,6 +225,10 @@ pub struct StartDuplexSessionRequest {
     /// Whether detected speech or noise interrupts an in-progress spoken reply (`true` for Calls;
     /// `false` for Talk so noise and voices never cut off the agent).
     pub interrupt_response: bool,
+    /// When `true` (Talk), speak an immediate short handover sentence if the live voice invokes
+    /// `ask_chariox_agent` silently and stream the agent's answer sentences as soon as each arrives.
+    /// Calls keep this `false`.
+    pub stream_handover_speech: bool,
 }
 
 impl fmt::Debug for StartDuplexSessionRequest {
@@ -238,6 +242,7 @@ impl fmt::Debug for StartDuplexSessionRequest {
             .field("has_vault", &self.vault.is_some())
             .field("turn_end", &self.turn_end)
             .field("interrupt_response", &self.interrupt_response)
+            .field("stream_handover_speech", &self.stream_handover_speech)
             .finish_non_exhaustive()
     }
 }
@@ -256,6 +261,8 @@ enum SessionCommand {
     BargeIn {
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
+    /// Stops any active spoken response and drops queued out-of-band sentences (e.g. Mute).
+    CancelSpeech,
     RequestResponse {
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
@@ -269,6 +276,18 @@ struct ToolCompletion {
     call_id: String,
     prompt: String,
     output: String,
+    streamed_all: bool,
+}
+
+struct ToolProgress {
+    call_id: String,
+    sentence: String,
+}
+
+struct OutOfBandUtterance {
+    call_id: String,
+    instructions: String,
+    is_answer_sentence: bool,
 }
 
 struct ManagedSession {
@@ -527,6 +546,7 @@ impl DuplexSessionManager {
 
         let turn_end = front.turn_end(request.turn_end);
         let interrupt_response = request.interrupt_response;
+        let stream_handover_speech = request.stream_handover_speech;
         let (transport, endpoint_overridden) = self
             .connect_transport(
                 front,
@@ -576,6 +596,7 @@ impl DuplexSessionManager {
                 weak_state,
                 HeldReply::new(turn_end == TurnEnd::Early),
                 interrupt_response,
+                stream_handover_speech,
             ));
             ManagedSession {
                 summary: summary_for_entry,
@@ -701,6 +722,14 @@ impl DuplexSessionManager {
             .await
             .map_err(|_| session_unknown())?;
         reply_rx.await.map_err(|_| session_unknown())?
+    }
+
+    /// Stops any active spoken reply and drops queued handover/streamed sentences (best-effort,
+    /// non-blocking, used by Mute so playback stops immediately).
+    pub fn cancel_speech(&self, owner_id: &str, session_id: &str) {
+        if let Ok(cmd_tx) = self.owner_command_tx(owner_id, session_id) {
+            let _ = cmd_tx.try_send(SessionCommand::CancelSpeech);
+        }
     }
 
     /// Triggers a spoken reply for an already-committed user turn (`response.create` on OpenAI).
@@ -1014,17 +1043,93 @@ async fn run_duplex_session(
     manager_state: Weak<Mutex<ManagerState>>,
     mut held: HeldReply,
     interrupt_response: bool,
+    stream_handover_speech: bool,
 ) {
     let (tool_tx, mut tool_rx) = mpsc::channel::<ToolCompletion>(SESSION_TOOL_RESULT_BUFFER);
+    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<ToolProgress>();
     let mut tool_tasks: JoinSet<()> = JoinSet::new();
     let mut response_active = false;
+    let mut response_emitted_audio = false;
+    let mut out_of_band_in_flight = false;
     let mut interrupted = false;
     let mut lines = TranscriptLines::default();
+    let mut active_tool_calls: HashSet<String> = HashSet::new();
+    let mut muted_calls: HashSet<String> = HashSet::new();
+    let mut out_of_band_queue: VecDeque<OutOfBandUtterance> = VecDeque::new();
+    let mut pending_tool_completions: VecDeque<ToolCompletion> = VecDeque::new();
+    let mut pending_response_request = false;
     // A released reply's events, handled before anything newer from the service.
     let mut released: VecDeque<DuplexEvent> = VecDeque::new();
     let send = |action: DuplexAction| {
         let _ = actions_tx.send(action);
     };
+
+    macro_rules! flush_out_of_band_and_completions {
+        () => {
+            if !response_active && !out_of_band_in_flight {
+                if let Some(next) = out_of_band_queue.pop_front() {
+                    match uplink.speak_out_of_band(&next.instructions).await {
+                        Ok(true) => {
+                            out_of_band_in_flight = true;
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            tool_tasks.abort_all();
+                            let _ = uplink.close().await;
+                            lines.flush_all().into_iter().for_each(send);
+                            send(DuplexAction::Closed {
+                                reason: Some(
+                                    "Could not speak handover update on live voice.".to_owned(),
+                                ),
+                            });
+                            break;
+                        }
+                    }
+                } else if let Some(pending) = pending_tool_completions.pop_front() {
+                    let send_res = if muted_calls.contains(&pending.call_id) {
+                        uplink
+                            .send_tool_result_only(&pending.call_id, &pending.output)
+                            .await
+                    } else {
+                        uplink
+                            .send_tool_result(&pending.call_id, &pending.output)
+                            .await
+                    };
+                    if send_res.is_ok() {
+                        if !muted_calls.contains(&pending.call_id) {
+                            out_of_band_in_flight = true;
+                        }
+                        send(DuplexAction::AgentToolCompleted {
+                            call_id: pending.call_id,
+                            prompt: pending.prompt,
+                            reply: pending.output,
+                        });
+                    } else {
+                        tool_tasks.abort_all();
+                        let _ = uplink.close().await;
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Closed {
+                            reason: Some("Could not send the reply to live voice.".to_owned()),
+                        });
+                        break;
+                    }
+                } else if pending_response_request {
+                    pending_response_request = false;
+                    if uplink.request_response().await.is_ok() {
+                        out_of_band_in_flight = true;
+                    } else {
+                        tool_tasks.abort_all();
+                        let _ = uplink.close().await;
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Closed {
+                            reason: Some("Could not ask live voice to answer.".to_owned()),
+                        });
+                        break;
+                    }
+                }
+            }
+        };
+    }
 
     loop {
         tokio::select! {
@@ -1052,16 +1157,53 @@ async fn run_duplex_session(
                         let _ = reply.send(result);
                     }
                     Some(SessionCommand::BargeIn { reply }) => {
+                        for call_id in &active_tool_calls {
+                            muted_calls.insert(call_id.clone());
+                        }
+                        out_of_band_queue.clear();
+                        pending_response_request = false;
                         let result = uplink.cancel_response().await;
                         if result.is_ok() {
                             interrupted = true;
                             response_active = false;
+                            out_of_band_in_flight = false;
                             send(DuplexAction::StopPlayback);
                         }
                         let _ = reply.send(result);
                     }
+                    Some(SessionCommand::CancelSpeech) => {
+                        for call_id in &active_tool_calls {
+                            muted_calls.insert(call_id.clone());
+                        }
+                        out_of_band_queue.clear();
+                        pending_response_request = false;
+                        while let Some(pending) = pending_tool_completions.pop_front() {
+                            let _ = uplink
+                                .send_tool_result_only(&pending.call_id, &pending.output)
+                                .await;
+                            send(DuplexAction::AgentToolCompleted {
+                                call_id: pending.call_id,
+                                prompt: pending.prompt,
+                                reply: pending.output,
+                            });
+                        }
+                        if response_active || out_of_band_in_flight {
+                            let _ = uplink.cancel_response().await;
+                            interrupted = true;
+                            response_active = false;
+                            out_of_band_in_flight = false;
+                        }
+                        send(DuplexAction::StopPlayback);
+                    }
                     Some(SessionCommand::RequestResponse { reply }) => {
-                        let result = uplink.request_response().await;
+                        let result = if out_of_band_in_flight
+                            || !out_of_band_queue.is_empty()
+                            || pending_response_request
+                        {
+                            Ok(())
+                        } else {
+                            uplink.request_response().await
+                        };
                         let _ = reply.send(result);
                     }
                     Some(SessionCommand::ReleaseReply) => released.extend(held.release()),
@@ -1083,28 +1225,109 @@ async fn run_duplex_session(
                 }
             }
 
+            Some(progress) = progress_rx.recv() => {
+                if !muted_calls.contains(&progress.call_id) {
+                    out_of_band_queue.retain(|item| {
+                        item.call_id != progress.call_id || item.is_answer_sentence
+                    });
+                    out_of_band_queue.push_back(OutOfBandUtterance {
+                        call_id: progress.call_id,
+                        instructions: streamed_sentence_instructions(&progress.sentence),
+                        is_answer_sentence: true,
+                    });
+                    flush_out_of_band_and_completions!();
+                }
+            }
+
             Some(completion) = tool_rx.recv() => {
                 while tool_tasks.try_join_next().is_some() {}
-                let send_res = uplink
-                    .send_tool_result(&completion.call_id, &completion.output)
-                    .await;
-                if send_res.is_ok() {
-                    send(DuplexAction::AgentToolCompleted {
-                        call_id: completion.call_id,
-                        prompt: completion.prompt,
-                        reply: completion.output,
-                    });
+                while let Ok(progress) = progress_rx.try_recv() {
+                    if !muted_calls.contains(&progress.call_id) {
+                        out_of_band_queue.retain(|item| {
+                            item.call_id != progress.call_id || item.is_answer_sentence
+                        });
+                        out_of_band_queue.push_back(OutOfBandUtterance {
+                            call_id: progress.call_id,
+                            instructions: streamed_sentence_instructions(&progress.sentence),
+                            is_answer_sentence: true,
+                        });
+                    }
+                }
+                active_tool_calls.remove(&completion.call_id);
+                let is_muted = muted_calls.remove(&completion.call_id);
+                if completion.streamed_all || is_muted {
+                    let send_res = uplink
+                        .send_tool_result_only(&completion.call_id, &completion.output)
+                        .await;
+                    if send_res.is_ok() {
+                        send(DuplexAction::AgentToolCompleted {
+                            call_id: completion.call_id,
+                            prompt: completion.prompt,
+                            reply: completion.output,
+                        });
+                        flush_out_of_band_and_completions!();
+                    } else {
+                        tool_tasks.abort_all();
+                        let _ = uplink.close().await;
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Closed {
+                            reason: Some(
+                                "Could not send the reply to live voice."
+                                    .to_owned(),
+                            ),
+                        });
+                        break;
+                    }
+                } else if response_active || out_of_band_in_flight || !out_of_band_queue.is_empty() {
+                    if uplink.supports_out_of_band() {
+                        let send_res = uplink
+                            .send_tool_result_only(&completion.call_id, &completion.output)
+                            .await;
+                        if send_res.is_ok() {
+                            pending_response_request = true;
+                            send(DuplexAction::AgentToolCompleted {
+                                call_id: completion.call_id,
+                                prompt: completion.prompt,
+                                reply: completion.output,
+                            });
+                            flush_out_of_band_and_completions!();
+                        } else {
+                            tool_tasks.abort_all();
+                            let _ = uplink.close().await;
+                            lines.flush_all().into_iter().for_each(send);
+                            send(DuplexAction::Closed {
+                                reason: Some(
+                                    "Could not send the reply to live voice.".to_owned(),
+                                ),
+                            });
+                            break;
+                        }
+                    } else {
+                        pending_tool_completions.push_back(completion);
+                        flush_out_of_band_and_completions!();
+                    }
                 } else {
-                    tool_tasks.abort_all();
-                    let _ = uplink.close().await;
-                    lines.flush_all().into_iter().for_each(send);
-                    send(DuplexAction::Closed {
-                        reason: Some(
-                            "Could not send the reply to live voice."
-                                .to_owned(),
-                        ),
-                    });
-                    break;
+                    let send_res = uplink
+                        .send_tool_result(&completion.call_id, &completion.output)
+                        .await;
+                    if send_res.is_ok() {
+                        send(DuplexAction::AgentToolCompleted {
+                            call_id: completion.call_id,
+                            prompt: completion.prompt,
+                            reply: completion.output,
+                        });
+                    } else {
+                        tool_tasks.abort_all();
+                        let _ = uplink.close().await;
+                        lines.flush_all().into_iter().for_each(send);
+                        send(DuplexAction::Closed {
+                            reason: Some(
+                                "Could not send the reply to live voice."
+                                    .to_owned(),
+                            ),
+                        });
+                        break;
+                    }
                 }
             }
 
@@ -1135,6 +1358,7 @@ async fn run_duplex_session(
                 match event_res {
                     Ok(Some(DuplexEvent::ResponseStarted)) => {
                         response_active = true;
+                        response_emitted_audio = false;
                         interrupted = false;
                         // A reply starts once the caller's turn is over, so their line is complete.
                         lines.flush(USER_ROLE).into_iter().for_each(send);
@@ -1142,9 +1366,12 @@ async fn run_duplex_session(
                     }
                     Ok(Some(DuplexEvent::ResponseFinished(_))) => {
                         response_active = false;
+                        response_emitted_audio = false;
+                        out_of_band_in_flight = false;
                         interrupted = false;
                         lines.flush_all().into_iter().for_each(send);
                         send(DuplexAction::Mark(DuplexMark::ResponseFinished));
+                        flush_out_of_band_and_completions!();
                     }
                     // Only a reply that may have to be dropped needs its items.
                     Ok(Some(DuplexEvent::ReplyItem { .. })) => {}
@@ -1152,11 +1379,16 @@ async fn run_duplex_session(
                         if code == "response_cancel_not_active" {
                             interrupted = false;
                             response_active = false;
+                            out_of_band_in_flight = false;
+                            flush_out_of_band_and_completions!();
+                        } else if code == "conversation_already_has_active_response" {
+                            out_of_band_in_flight = false;
                         }
                     }
                     Ok(Some(DuplexEvent::AudioDelta { pcm, sample_rate_hz })) => {
                         if !interrupted {
                             response_active = true;
+                            response_emitted_audio = true;
                             send(DuplexAction::PlayAudio { pcm, sample_rate_hz });
                         }
                     }
@@ -1213,23 +1445,40 @@ async fn run_duplex_session(
                         send(DuplexAction::Mark(DuplexMark::CallerSpeechStopped));
                     }
                     Ok(Some(DuplexEvent::ToolCall(call))) => {
-                        if let Err(()) = dispatch_tool_call(
+                        let spoke_before_tool = response_emitted_audio;
+                        let stream_this_call = stream_handover_speech && uplink.supports_out_of_band();
+                        match dispatch_tool_call(
                             call,
                             &room_session_id,
                             &agent_id,
                             &uplink,
                             &invoker,
                             &tool_tx,
+                            stream_this_call.then_some(&progress_tx),
                             &mut tool_tasks,
                             &actions_tx,
                         ).await {
-                            tool_tasks.abort_all();
-                            let _ = uplink.close().await;
-                            lines.flush_all().into_iter().for_each(send);
-                            send(DuplexAction::Closed {
-                                reason: Some("Live voice connection was interrupted.".to_owned()),
-                            });
-                            break;
+                            Ok(Some((call_id, prompt))) => {
+                                active_tool_calls.insert(call_id.clone());
+                                if stream_this_call && !spoke_before_tool {
+                                    out_of_band_queue.push_back(OutOfBandUtterance {
+                                        call_id,
+                                        instructions: handover_ack_instructions(&prompt),
+                                        is_answer_sentence: false,
+                                    });
+                                    flush_out_of_band_and_completions!();
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(()) => {
+                                tool_tasks.abort_all();
+                                let _ = uplink.close().await;
+                                lines.flush_all().into_iter().for_each(send);
+                                send(DuplexAction::Closed {
+                                    reason: Some("Live voice connection was interrupted.".to_owned()),
+                                });
+                                break;
+                            }
                         }
                     }
                     Ok(Some(DuplexEvent::SessionClosed { reason })) => {
@@ -1357,6 +1606,23 @@ fn transcript_line(role: String, text: &str) -> Option<DuplexAction> {
     })
 }
 
+fn handover_ack_instructions(prompt: &str) -> String {
+    let excerpt = truncate_tool_output(prompt, 160);
+    format!(
+        "Say only one very short natural sentence in the same language as the person's request below \
+         to let them know you are asking their agent (for example in English: 'One moment, I am asking \
+         your agent.' or the natural equivalent in their language). Claim no result and add nothing \
+         else. Request: {excerpt}"
+    )
+}
+
+fn streamed_sentence_instructions(sentence: &str) -> String {
+    format!(
+        "Say only the following sentence naturally, with nothing added before or after: {}",
+        sentence.trim()
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_tool_call(
     call: DuplexToolCall,
@@ -1365,9 +1631,10 @@ async fn dispatch_tool_call(
     uplink: &DuplexUplink,
     invoker: &Arc<dyn AgentToolInvoker>,
     tool_tx: &mpsc::Sender<ToolCompletion>,
+    progress_tx: Option<&mpsc::UnboundedSender<ToolProgress>>,
     tool_tasks: &mut JoinSet<()>,
     actions_tx: &broadcast::Sender<DuplexAction>,
-) -> Result<(), ()> {
+) -> Result<Option<(String, String)>, ()> {
     if call.name != DUPLEX_AGENT_TOOL_NAME {
         let refusal = format!(
             "Tool '{}' is unavailable. Use '{DUPLEX_AGENT_TOOL_NAME}' to ask the Chariox agent.",
@@ -1382,7 +1649,7 @@ async fn dispatch_tool_call(
             prompt: String::new(),
             reply: refusal,
         });
-        return Ok(());
+        return Ok(None);
     }
 
     let prompt = match parse_agent_tool_prompt(&call.arguments_json) {
@@ -1398,7 +1665,7 @@ async fn dispatch_tool_call(
                 prompt: String::new(),
                 reply,
             });
-            return Ok(());
+            return Ok(None);
         }
     };
 
@@ -1406,24 +1673,72 @@ async fn dispatch_tool_call(
     let room_session_id = room_session_id.to_owned();
     let agent_id = agent_id.to_owned();
     let call_id = call.call_id;
+    let prompt_for_ack = prompt.clone();
+    let call_id_for_ack = call_id.clone();
     let tool_tx = tool_tx.clone();
+    let progress_tx = progress_tx.cloned();
     tool_tasks.spawn(async move {
-        let output = match invoker
-            .invoke_agent(&room_session_id, &agent_id, &prompt)
-            .await
-        {
-            Ok(reply) => truncate_tool_output(&reply, MAX_TOOL_OUTPUT_CHARS),
-            Err(err) => user_facing_error_message(&err),
+        let (output, streamed_all) = if let Some(progress_tx) = progress_tx {
+            let (sentence_tx, mut sentence_rx) = mpsc::unbounded_channel::<String>();
+            let call_id_for_progress = call_id.clone();
+            let progress_tx_for_err = progress_tx.clone();
+            let forwarder = tokio::spawn(async move {
+                let mut forwarded = 0usize;
+                while let Some(sentence) = sentence_rx.recv().await {
+                    let trimmed = sentence.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    forwarded += 1;
+                    let _ = progress_tx.send(ToolProgress {
+                        call_id: call_id_for_progress.clone(),
+                        sentence: trimmed.to_owned(),
+                    });
+                }
+                forwarded
+            });
+            let result = invoker
+                .invoke_agent_streaming(&room_session_id, &agent_id, &prompt, sentence_tx)
+                .await;
+            let forwarded = forwarder.await.unwrap_or(0);
+            match result {
+                Ok(outcome) => (
+                    truncate_tool_output(&outcome.reply, MAX_TOOL_OUTPUT_CHARS),
+                    outcome.streamed_all && forwarded > 0,
+                ),
+                Err(err) => {
+                    let msg = user_facing_error_message(&err);
+                    if forwarded > 0 {
+                        let _ = progress_tx_for_err.send(ToolProgress {
+                            call_id: call_id.clone(),
+                            sentence: msg.clone(),
+                        });
+                        (msg, true)
+                    } else {
+                        (msg, false)
+                    }
+                }
+            }
+        } else {
+            let output = match invoker
+                .invoke_agent(&room_session_id, &agent_id, &prompt)
+                .await
+            {
+                Ok(reply) => truncate_tool_output(&reply, MAX_TOOL_OUTPUT_CHARS),
+                Err(err) => user_facing_error_message(&err),
+            };
+            (output, false)
         };
         let _ = tool_tx
             .send(ToolCompletion {
                 call_id,
                 prompt,
                 output,
+                streamed_all,
             })
             .await;
     });
-    Ok(())
+    Ok(Some((call_id_for_ack, prompt_for_ack)))
 }
 
 fn user_facing_error_message(error: &DaemonError) -> String {

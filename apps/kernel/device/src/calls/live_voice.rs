@@ -352,6 +352,7 @@ impl LiveVoiceKit {
                     TurnEnd::Certain
                 },
                 interrupt_response: true,
+                stream_handover_speech: false,
             })
             .await?;
         Ok(LiveCall {

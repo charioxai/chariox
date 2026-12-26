@@ -179,6 +179,7 @@ impl LiveVoiceKit {
                 invoker: Arc::new(NoTools),
                 turn_end: TurnEnd::Certain,
                 interrupt_response: true,
+                stream_handover_speech: false,
             })
             .await
             .map_err(|error| reason(&error))?;

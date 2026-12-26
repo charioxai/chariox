@@ -22,7 +22,7 @@ use crate::local::{
     VoiceConversationState, VoiceConversationTarget, VoiceConversationView,
     VOICE_CONVERSATION_INPUT_RATE_HZ, VOICE_CONVERSATION_MAX_FRAME_BYTES,
 };
-use crate::voice_capabilities::duplex::{AgentToolInvoker, DuplexAction};
+use crate::voice_capabilities::duplex::{AgentToolInvoker, DuplexAction, ToolInvocationOutcome};
 use crate::voice_capabilities::{
     DuplexMark, DuplexSessionManager, StartDuplexSessionRequest, TurnEnd,
 };
@@ -44,10 +44,12 @@ pub fn unwatched_grace() -> Duration {
 pub fn conversation_instructions(agent_name: &str) -> String {
     format!(
         "You are the voice of {agent_name}, the person's Chariox agent, in a live spoken conversation with the \
-         person you work for. Keep replies short and natural. You do not do the work \
-         yourself: whenever the person asks for anything, or asks about files, code, commands, tools, plans or \
-         facts, say in a few words that you are on it and call ask_chariox_agent with their request in their own \
-         words. Then tell them the answer briefly. Never read code, diffs, logs or long lists aloud: summarize them."
+         person you work for. Keep replies short and natural. Answer simple questions, general knowledge, and \
+         quick conversation directly yourself without calling any tool. Only call ask_chariox_agent when the \
+         person asks to check or act on their machine, workspace, files, code, commands, tools, apps, messages, \
+         calls, calendar, or personal plans: before calling it, say in a few words in the person's language that \
+         you are asking {agent_name} (without claiming any result), and pass their request in their own words. \
+         Then tell them the answer briefly. Never read code, diffs, logs or long lists aloud: summarize them."
     )
 }
 
@@ -308,6 +310,7 @@ impl VoiceConversations {
                 }),
                 turn_end: TurnEnd::Certain,
                 interrupt_response: false,
+                stream_handover_speech: true,
             })
             .await?;
         if started.summary.endpoint_overridden {
@@ -592,6 +595,9 @@ impl VoiceConversations {
         let conversation = self.owned(owner_id, conversation_id)?;
         conversation.shared.speaker.store(speaker, Ordering::SeqCst);
         if !speaker {
+            if let Engine::Live { session_id, .. } = &conversation.engine {
+                self.sessions.cancel_speech(owner_id, session_id);
+            }
             let _ = conversation
                 .shared
                 .feed
@@ -736,7 +742,61 @@ fn end_when_device_locks(
     Some(handle.abort_handle())
 }
 
-/// Shows "thinking" while the agent works on a request the live model passed to it.
+/// Delay before the first soft waiting chime while the agent is still thinking with no sentence yet.
+const WAITING_CHIME_FIRST_DELAY: Duration = Duration::from_millis(4500);
+/// Interval between subsequent soft waiting chimes until the first sentence arrives.
+const WAITING_CHIME_INTERVAL: Duration = Duration::from_secs(5);
+const WAITING_CHIME_RATE_HZ: u32 = 24_000;
+
+/// Synthesizes a quiet, short warm tone (120 ms, 24 kHz PCM16LE) so the person hears a gentle
+/// sound of life during a long handover wait without colliding with spoken replies.
+fn waiting_chime_pcm_base64() -> String {
+    let samples = (WAITING_CHIME_RATE_HZ as usize * 120) / 1000;
+    let mut pcm = Vec::with_capacity(samples * 2);
+    for i in 0..samples {
+        let t = i as f32 / WAITING_CHIME_RATE_HZ as f32;
+        let progress = i as f32 / samples as f32;
+        let envelope = (std::f32::consts::PI * progress).sin();
+        let wave = (2.0 * std::f32::consts::PI * 523.25 * t).sin() * 0.65
+            + (2.0 * std::f32::consts::PI * 659.25 * t).sin() * 0.35;
+        let sample = (wave * envelope * 1600.0).clamp(-32767.0, 32767.0) as i16;
+        pcm.extend_from_slice(&sample.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(pcm)
+}
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn spawn_waiting_chime(shared: Arc<Shared>) -> Option<AbortOnDrop> {
+    let runtime = tokio::runtime::Handle::try_current().ok()?;
+    let handle = runtime.spawn(async move {
+        let chime = waiting_chime_pcm_base64();
+        tokio::time::sleep(WAITING_CHIME_FIRST_DELAY).await;
+        loop {
+            if shared.speaker.load(Ordering::SeqCst)
+                && shared.view().state == VoiceConversationState::Thinking
+            {
+                let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
+                let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
+                    seq,
+                    sample_rate_hz: WAITING_CHIME_RATE_HZ,
+                    pcm_base64: chime.clone(),
+                });
+            }
+            tokio::time::sleep(WAITING_CHIME_INTERVAL).await;
+        }
+    });
+    Some(AbortOnDrop(handle.abort_handle()))
+}
+
+/// Shows "thinking" while the agent works on a request the live model passed to it, and plays a
+/// gentle sound-of-life chime during long waits before the first answer sentence streams.
 struct ThinkingInvoker {
     inner: Arc<dyn AgentToolInvoker>,
     shared: Arc<Shared>,
@@ -751,8 +811,52 @@ impl AgentToolInvoker for ThinkingInvoker {
     ) -> BoxFuture<'a, Result<String, DaemonError>> {
         Box::pin(async move {
             self.shared.set_state(VoiceConversationState::Thinking);
+            let _chime = spawn_waiting_chime(Arc::clone(&self.shared));
             let answer = self.inner.invoke_agent(session_id, agent_id, prompt).await;
-            self.shared.set_state(VoiceConversationState::Listening);
+            if self.shared.view().state == VoiceConversationState::Thinking {
+                self.shared.set_state(VoiceConversationState::Listening);
+            }
+            answer
+        })
+    }
+
+    fn invoke_agent_streaming<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: &'a str,
+        prompt: &'a str,
+        on_sentence: tokio::sync::mpsc::UnboundedSender<String>,
+    ) -> BoxFuture<'a, Result<ToolInvocationOutcome, DaemonError>> {
+        Box::pin(async move {
+            self.shared.set_state(VoiceConversationState::Thinking);
+            let chime = Arc::new(Mutex::new(spawn_waiting_chime(Arc::clone(&self.shared))));
+            let (inner_tx, mut inner_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let chime_for_forwarder = Arc::clone(&chime);
+            let shared_for_forwarder = Arc::clone(&self.shared);
+            let forwarder = tokio::spawn(async move {
+                while let Some(sentence) = inner_rx.recv().await {
+                    // Stop the waiting chime as soon as the first real answer sentence arrives.
+                    let _ = chime_for_forwarder
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if shared_for_forwarder.view().state == VoiceConversationState::Thinking {
+                        shared_for_forwarder.set_state(VoiceConversationState::Speaking);
+                    }
+                    if on_sentence.send(sentence).is_err() {
+                        break;
+                    }
+                }
+            });
+            let answer = self
+                .inner
+                .invoke_agent_streaming(session_id, agent_id, prompt, inner_tx)
+                .await;
+            let _ = forwarder.await;
+            let _ = chime.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if self.shared.view().state == VoiceConversationState::Thinking {
+                self.shared.set_state(VoiceConversationState::Listening);
+            }
             answer
         })
     }
