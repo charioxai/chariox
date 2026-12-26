@@ -137,6 +137,9 @@ export function useDeviceAutoLock(
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Power") {
+        // Row 2429: on a kiosk phone, kiosk_screen.py and the kernel evdev watcher own Power so a
+        // double press can talk without locking; never lock immediately on press-1 keydown here.
+        if (kiosk) return
         event.preventDefault()
         engageLock()
         return
@@ -158,5 +161,5 @@ export function useDeviceAutoLock(
       document.removeEventListener("touchstart", onActivity)
       document.removeEventListener("wheel", onActivity)
     }
-  }, [navigator, store, targetKernelId, autoLockSecs])
+  }, [navigator, store, targetKernelId, autoLockSecs, kiosk])
 }
