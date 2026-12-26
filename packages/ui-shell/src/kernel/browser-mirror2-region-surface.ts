@@ -4,8 +4,8 @@ import type { Mirror2RegionGeometry, Mirror2RegionSurface } from './browser-mirr
 import { FILM_BELOW_ATTRIBUTE, FILM_KEY_COLOUR, type FilmHole, type FilmSpot } from './browser-mirror2-film-below.js'
 import {regionVideoWriter} from './browser-mirror2-region-video.js'
 import {browserDisplayTiming} from '@chariox/kernel-transport/browser-room-display-timing'
-import { withoutLayersFilter } from './browser-mirror2-region-layers.js'
-import { ancestorClipRect, dropLayersFilter, putLayersFilter, rootRect, type RegionClipBounds } from './browser-mirror2-region-composite.js'
+import { clearLayersOver, syncLayersOver } from './browser-mirror2-region-layers.js'
+import { ancestorClipRect, rootRect, type RegionClipBounds } from './browser-mirror2-region-composite.js'
 import { keepTileInkLayout, paddingOrigin, registerTileInkPositionGuard, tileInkSlot } from './browser-mirror2-tile-ink.js'
 
 // A composited patch that just closed keeps its last frame for a moment: a retire and reopen (a fade, a scroll, a
@@ -150,7 +150,7 @@ export function hideViewerControls(media: Element): void {
   media.append(style)
 }
 /** The viewer's own nodes in a mirrored container (a composited patch, its held frame): not page children. */
-export const isRegionOverlay = (node: Node) => (node as Element).hasAttribute?.('data-chariox-region-video') === true || (node as Element).hasAttribute?.('data-chariox-region-held') === true || (node as Element).hasAttribute?.('data-chariox-region-backdrop') === true
+export const isRegionOverlay = (node: Node) => (node as Element).hasAttribute?.('data-chariox-region-video') === true || (node as Element).hasAttribute?.('data-chariox-region-held') === true || (node as Element).hasAttribute?.('data-chariox-region-backdrop') === true || (node as Element).hasAttribute?.('data-chariox-region-layers') === true
 const PATCH_STYLE_ENTRIES: ReadonlyArray<readonly [string, string]> = [
   ['all', 'initial'],
   ['position', 'absolute'],
@@ -427,21 +427,89 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (wantCrisp) video.style.setProperty('image-rendering', 'pixelated', 'important')
     else restoreImageRendering(video)
   }
-  // Inside the page the mirrored layers above the video are drawn over it again: a picture that already holds them loses their share.
-  let layersAt = -Infinity, layersTimer: ReturnType<typeof setTimeout> | undefined
-  const takeLayersOut = (layered: boolean | undefined) => {
+  // Inside the page the mirrored layers above the video are drawn over it again: clear their background over the video rect
+  // (falling back to a video filter only when a cover cannot be cleared), and re-check only on DOM/layout/geometry changes
+  // instead of hit-testing on every video frame (row 2226).
+  let layersDirty = true, lastLayered: boolean | undefined, lastLayerGeomKey = '', hasLayerCutout = false
+  let layersRafId: number | undefined, layersWatching = false, layersWatchOff = () => {}
+  const scheduleLayersCheck = (immediate = false) => {
+    if (closed || !originalVideo) return
+    layersDirty = true
+    if (immediate && video.readyState >= 2) {
+      applyLayers(lastLayered)
+      return
+    }
+    if (layersRafId !== undefined) return
+    const view = originalVideo.ownerDocument.defaultView ?? owner.defaultView
+    const raf = view?.requestAnimationFrame?.bind(view) ?? globalThis.requestAnimationFrame
+    if (typeof raf !== 'function') {
+      if (video.readyState >= 2) applyLayers(lastLayered)
+      return
+    }
+    let pending = true
+    const handle = raf(() => {
+      pending = false
+      layersRafId = undefined
+      if (!closed && layersDirty && video.readyState >= 2) applyLayers(lastLayered)
+    })
+    if (pending) layersRafId = handle
+  }
+  const watchLayers = () => {
+    if (layersWatching || !originalVideo) return
+    layersWatching = true
+    const cleanups: Array<() => void> = []
+    const rootNode = originalVideo.getRootNode?.()
+    const targetDoc = originalVideo.ownerDocument
+    const onScrollOrResize = () => scheduleLayersCheck(hasLayerCutout)
+    targetDoc.addEventListener?.('scroll', onScrollOrResize, { capture: true, passive: true })
+    cleanups.push(() => targetDoc.removeEventListener?.('scroll', onScrollOrResize, true))
+    targetDoc.defaultView?.addEventListener?.('resize', onScrollOrResize, { passive: true })
+    cleanups.push(() => targetDoc.defaultView?.removeEventListener?.('resize', onScrollOrResize))
+    const MO = targetDoc.defaultView?.MutationObserver ?? owner.defaultView?.MutationObserver ?? globalThis.MutationObserver
+    if (typeof MO === 'function') {
+      try {
+        const mo = new MO(records => {
+          const relevant = records.some(record => {
+            if (record.type === 'attributes') return !isRegionOverlay(record.target)
+            return [...record.addedNodes, ...record.removedNodes].some(node => !isRegionOverlay(node))
+          })
+          if (relevant) scheduleLayersCheck(false)
+        })
+        if (targetDoc.documentElement) mo.observe(targetDoc.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] })
+        if (rootNode && rootNode !== targetDoc && rootNode.nodeType === 11) mo.observe(rootNode, { subtree: true, childList: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] })
+        cleanups.push(() => mo.disconnect())
+      } catch { /* fake node */ }
+    }
+    const onLoadedData = () => { if (!closed && layersDirty) applyLayers(lastLayered) }
+    originalVideo.addEventListener?.('loadeddata', onLoadedData)
+    cleanups.push(() => originalVideo.removeEventListener?.('loadeddata', onLoadedData))
+    layersWatchOff = () => {
+      layersWatching = false
+      if (layersRafId !== undefined) {
+        const view = originalVideo.ownerDocument.defaultView ?? owner.defaultView
+        ;(view?.cancelAnimationFrame?.bind(view) ?? globalThis.cancelAnimationFrame)?.(layersRafId)
+        layersRafId = undefined
+      }
+      for (const fn of cleanups) fn()
+      layersWatchOff = () => {}
+    }
+  }
+  const takeLayersOut = (g: Mirror2RegionGeometry) => {
     if (closed || overlay || !originalVideo?.style?.getPropertyValue) return
-    clearTimeout(layersTimer); layersTimer = undefined
-    // Once more after the last picture: a layer can come or go in the page a moment after it, and one picture alone can come before the video shows it.
-    if (layered) layersTimer = setTimeout(() => { layersAt = -Infinity; applyLayers(true) }, 250)
-    if (video.readyState >= 2 && performance.now() - layersAt >= 120) applyLayers(layered)
+    const layered = g.layered
+    const geomKey = `${g.x},${g.y},${g.width},${g.height},${g.scale}`
+    if (layered !== lastLayered || geomKey !== lastLayerGeomKey) {
+      lastLayered = layered
+      lastLayerGeomKey = geomKey
+      layersDirty = true
+    }
+    if (layered && !layersWatching) watchLayers()
+    if (layersDirty && video.readyState >= 2) applyLayers(layered)
   }
   const applyLayers = (layered: boolean | undefined) => {
-    if (closed || video.readyState < 2) return
-    layersAt = performance.now()
-    const next = layered ? withoutLayersFilter(originalVideo!) : null
-    if (next) putLayersFilter(originalVideo!, driver, next)
-    else dropLayersFilter(originalVideo!)
+    if (closed || video.readyState < 2 || !originalVideo) return
+    layersDirty = false
+    hasLayerCutout = syncLayersOver(originalVideo, driver, layered)
   }
   if (overlay) {
     // The patch is a child of the mirror's root document at the element's on-screen rect, never of the transformed element.
@@ -648,7 +716,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   }
   const close = (preserveFrame = false) => {
     if (closed) return
-    closed = true; wakeAckWaiters(); off(); placeWatchOff(); hole?.close(); clearTimeout(layersTimer)
+    closed = true; wakeAckWaiters(); off(); placeWatchOff(); hole?.close(); layersWatchOff()
     if (workerCallback !== undefined) video.cancelVideoFrameCallback?.(workerCallback)
     workerCallback = undefined
     const holdDirectVideo = Boolean(holdVideoStill && originalVideo && stream && element.isConnected)
@@ -706,8 +774,8 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (originalVideo) {
       Object.assign(originalVideo, previous)
       if (crispRendering) { crispRendering = false; restoreImageRendering(originalVideo) }
-      // The picture that stays in a retiring mirror keeps its filter too.
-      if (!preserveFrame) dropLayersFilter(originalVideo, driver)
+      // The picture that stays in a retiring mirror keeps its cover hole or filter too.
+      if (!preserveFrame) clearLayersOver(originalVideo, driver)
     }
     if (video !== element) video.remove()
     lastVideoFrame = undefined; lastSnapshot = undefined
@@ -799,7 +867,7 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
         lastOffsetX = g.x * g.scale
         lastOffsetY = g.y * g.scale
       }
-      takeLayersOut(g.layered)
+      takeLayersOut(g)
       syncImageRendering(presentation?.exact ?? (presentation?.writtenAt === undefined && presentation?.videoFrame === undefined), g.scale)
       if (workerTrack) {
         if (!overlay && !fitsUnclippedVideo(g, width, height)) {
