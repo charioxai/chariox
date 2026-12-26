@@ -48,6 +48,7 @@ The feed column names the subscription that supplies new data. A dash means the 
 | `files.home` | kernel | persist | kernel-poll | — | files, room |
 | `files.transfers` | kernel | persist | kernel-poll | — | files, room |
 | `kernel_access.grants` | kernel | memory | kernel-poll | — | settings |
+| `kernel.addresses` | kernel | memory | kernel-request | — | settings |
 | `kernel.app_installations` | kernel | memory | kernel-feed | app_installations | app-view, settings |
 | `kernel.apps` | kernel | persist | kernel-feed | app_installations | sidebar |
 | `kernel.slices` | kernel | persist | kernel-request | — | settings, room |

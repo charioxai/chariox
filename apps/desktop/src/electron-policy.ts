@@ -17,6 +17,91 @@ export const ELECTRON_ERR_ABORTED = -3
 export const ELECTRON_ERR_CONNECTION_REFUSED = -102
 export const LOAD_ERROR_RETRY_PREFIX = "https://retry.chariox.invalid/"
 
+export const DESKTOP_FULLSCREEN_CHANNELS = Object.freeze({
+  get: "chariox:desktop-fullscreen:get",
+  set: "chariox:desktop-fullscreen:set",
+  changed: "chariox:desktop-fullscreen:changed",
+})
+
+export interface DesktopFullscreenWindow {
+  isDestroyed(): boolean
+  isFullScreen(): boolean
+  setFullScreen(flag: boolean): void
+  once(event: "enter-full-screen" | "leave-full-screen" | "closed", listener: () => void): void
+  removeListener(event: "enter-full-screen" | "leave-full-screen" | "closed", listener: () => void): void
+}
+
+/**
+ * Only the top-level main frame on a trusted Chariox app origin may read or toggle native window full screen.
+ * Opaque srcdoc App views, subframes, sign-in hosts, and untrusted origins are always denied.
+ */
+export function authorizeDesktopFullscreenSender(
+  policy: ElectronSecurityPolicy,
+  sender: {
+    readonly isMainFrame: boolean
+    readonly senderUrl: string | null | undefined
+    readonly topLevelUrl: string | null | undefined
+  },
+): boolean {
+  if (!sender.isMainFrame) return false
+  return policy.evaluatePermission("fullscreen", sender.senderUrl, sender.topLevelUrl)
+}
+
+/**
+ * Transitions a native Electron window into or out of full screen without requiring a browser user gesture,
+ * settling on the window's enter/leave event (or promptly if the window is already in the requested state).
+ */
+export function applyDesktopFullscreen(
+  win: DesktopFullscreenWindow,
+  wanted: boolean,
+  timeoutMs: number = 2_000,
+): Promise<boolean> {
+  if (win.isDestroyed()) {
+    return Promise.reject(new Error("The window is closed"))
+  }
+  const target = Boolean(wanted)
+  if (win.isFullScreen() === target) {
+    return Promise.resolve(target)
+  }
+  const eventName = target ? "enter-full-screen" : "leave-full-screen"
+  return new Promise<boolean>((resolve, reject) => {
+    let settled = false
+    const cleanup = () => {
+      clearTimeout(timer)
+      win.removeListener(eventName, onTransition)
+      win.removeListener("closed", onClosed)
+    }
+    const finish = (value: boolean) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(value)
+    }
+    const onTransition = () => { finish(win.isDestroyed() ? false : win.isFullScreen()) }
+    const onClosed = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error("The window closed before changing full-screen state"))
+    }
+    const timer = setTimeout(() => { finish(win.isDestroyed() ? false : win.isFullScreen()) }, timeoutMs)
+    win.once(eventName, onTransition)
+    win.once("closed", onClosed)
+    try {
+      win.setFullScreen(target)
+      if (!win.isDestroyed() && win.isFullScreen() === target) {
+        finish(target)
+      }
+    } catch (error) {
+      if (!settled) {
+        settled = true
+        cleanup()
+        reject(error instanceof Error ? error : new Error(String(error)))
+      }
+    }
+  })
+}
+
 export type ElectronLaunchMode = "auto" | "local" | "cloud"
 
 export interface ElectronLaunchOptions {

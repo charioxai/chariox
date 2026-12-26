@@ -95,7 +95,7 @@ const languageValueOf = (status: Pick<DictationStatus, "languages" | "autoDetect
 const languageLabelOf = (codes: readonly string[], autoDetect: boolean): string => {
   if (autoDetect) return "Detect any language"
   const normalized = codes.map(code => code.trim().toLowerCase()).filter(Boolean)
-  if (normalized.length === 0) return "English"
+  if (normalized.length === 0) return "Detect any language"
   return normalized.map(code => languageNames[code] ?? code.toUpperCase()).join(" + ")
 }
 
@@ -219,7 +219,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
     failureMessage: "Couldn’t change dictation languages",
     failureDetails: () => ({
       machineName: kernel.name,
-      revertedTo: languageLabelOf(statusRef.current?.languages ?? ["en"], Boolean(statusRef.current?.autoDetect)),
+      revertedTo: languageLabelOf(statusRef.current?.languages ?? [], Boolean(statusRef.current?.autoDetect)),
     }),
   })
   const dictationKeyId = useId()
@@ -272,7 +272,7 @@ const KernelSettings = memo(function KernelSettings({ root, dictation, vaults, k
   const languageValue = languageValueOf(activeStatus)
   const languageOptions = languageOptionsFor(activeStatus)
   const selectLanguages = (value: string) => {
-    const current = activeStatus?.languages.length ? activeStatus.languages : ["en"]
+    const current = activeStatus?.languages ?? []
     if (value === "auto") {
       void chooseLanguages.run({ languages: current, autoDetect: true })
       return

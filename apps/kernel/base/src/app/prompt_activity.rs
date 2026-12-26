@@ -45,15 +45,17 @@ impl ActivePromptState {
         self.settlement_requested = true;
     }
 
-    pub fn observe_provider_tool(&mut self, merge_key: Option<&str>, bytes: &[u8]) {
+    /// Updates tracked tool state from a provider tool event. Returns `true`
+    /// when a tool call newly opened so callers can wake a backed-off resource watch.
+    pub fn observe_provider_tool(&mut self, merge_key: Option<&str>, bytes: &[u8]) -> bool {
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
-            return;
+            return false;
         };
         let Some(record) = value.as_object() else {
-            return;
+            return false;
         };
         let Some(status) = provider_tool_record_status(record) else {
-            return;
+            return false;
         };
         let id = ["id", "call_id", "tool_call_id"]
             .into_iter()
@@ -61,13 +63,15 @@ impl ActivePromptState {
             .or(merge_key)
             .filter(|id| !id.is_empty());
         let Some(id) = id else {
-            return;
+            return false;
         };
+        let mut newly_opened = false;
         match provider_tool_phase(&status) {
             Some(ProviderToolPhase::Open) => {
                 // Any new foreground tool step means the provider resumed turn progress, so
                 // synthetic ephemeral background entries from earlier steps no longer hold open.
                 self.clear_ephemeral_background_tools();
+                newly_opened = !self.active_tools.contains_key(id);
                 self.active_tool_started_at_ms
                     .entry(id.to_string())
                     .or_insert_with(crate::session::unix_epoch_ms);
@@ -119,6 +123,7 @@ impl ActivePromptState {
                 self.active_background_tools.remove(id);
             }
         }
+        newly_opened
     }
 
     fn take_failed_provider_tools(
@@ -379,8 +384,14 @@ impl ActiveTurnStore {
             (turn, replaced)
         };
         for replaced_turn in replaced {
+            crate::runtime::process_resources::set_open_tools_for_key(
+                &replaced_turn.provider_run_id,
+                false,
+                false,
+            );
             record_active_turn_clear(replaced_turn);
         }
+        crate::runtime::process_resources::wake_for_key(&turn.provider_run_id);
         record_active_turn_event(&turn, "active_turn_start", turn.settlement_requested);
     }
 
@@ -481,6 +492,7 @@ impl ActiveTurnStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(provider_run_id);
+        crate::runtime::process_resources::set_open_tools_for_key(provider_run_id, false, false);
         if let Some(turn) = removed {
             record_active_turn_clear(turn);
         }
@@ -520,6 +532,11 @@ impl ActiveTurnStore {
         };
         let removed_count = removed.len();
         for turn in removed {
+            crate::runtime::process_resources::set_open_tools_for_key(
+                &turn.provider_run_id,
+                false,
+                false,
+            );
             record_active_turn_clear(turn);
         }
         removed_count

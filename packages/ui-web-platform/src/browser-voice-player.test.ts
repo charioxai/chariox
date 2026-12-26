@@ -23,8 +23,10 @@ class FakeAudioContext implements VoiceAudioContext {
   destination = { kind: "destination" }
   state: "running" | "suspended" | "closed" = "running"
   resumed = 0
+  suspended = 0
   closed = 0
   resumeGate: Promise<void> | null = null
+  suspendGate: Promise<void> | null = null
   readonly buffers: { channels: number; length: number; sampleRate: number; data: Float32Array; duration: number }[] = []
   readonly sources: {
     buffer: VoiceAudioBuffer | null
@@ -39,6 +41,12 @@ class FakeAudioContext implements VoiceAudioContext {
     this.resumed++
     if (this.resumeGate) await this.resumeGate
     this.state = "running"
+  }
+
+  async suspend(): Promise<void> {
+    this.suspended++
+    if (this.suspendGate) await this.suspendGate
+    this.state = "suspended"
   }
 
   async close(): Promise<void> {
@@ -137,6 +145,7 @@ test("stop() halts active playback immediately and cancels playback waiting on r
   assert.ok(elapsedMs < 20, `stop took ${elapsedMs}ms`)
   assert.equal(ctx.sources[0]!.stoppedAt, 0)
   assert.equal(ctx.sources[0]!.disconnected, true)
+  assert.equal(ctx.suspended, 1, "stop() suspends running AudioContext so PipeWire sink-input corks immediately")
 
   // If stop() runs while waiting for a suspended AudioContext to resume, no source starts.
   let releaseResume = () => {}
@@ -148,6 +157,23 @@ test("stop() halts active playback immediately and cancels playback waiting on r
   releaseResume()
   await p2
   assert.equal(ctx.sources.length, 1, "stopped playback does not create a new source after resume")
+
+  // If play() runs while stop()'s async suspend() is still in flight, play() waits for suspend() and resumes before starting.
+  ctx.state = "running"
+  ctx.resumeGate = null
+  let releaseSuspend = () => {}
+  ctx.suspendGate = new Promise<void>(resolve => { releaseSuspend = resolve })
+  player.stop()
+  assert.equal(ctx.state, "running", "suspend() is still in flight")
+  const p3 = player.play(pcm16([900, 900]), 24000)
+  await Promise.resolve()
+  assert.equal(ctx.sources.length, 1, "source must not start until in-flight suspend settles and resumes")
+  releaseSuspend()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(ctx.state, "running")
+  assert.equal(ctx.sources.length, 2)
+  ctx.sources[1]!.onended?.()
+  await p3
   await player.close()
 })
 

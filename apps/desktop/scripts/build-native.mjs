@@ -4,7 +4,7 @@
 // On Linux, Desktop also has a pure-Node `/proc/self/fd/<dirFd>/<name>` fallback if no C compiler is present;
 // on macOS, the native binary is required and compiled with `cc`.
 import { execFileSync } from "node:child_process"
-import { chmodSync, mkdirSync } from "node:fs"
+import { chmodSync, copyFileSync, mkdirSync } from "node:fs"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -14,6 +14,7 @@ const distDir = join(desktopRoot, "dist")
 const outPath = join(distDir, "chariox-openat-pack")
 
 mkdirSync(distDir, { recursive: true })
+copyFileSync(join(desktopRoot, "src", "electron-preload.cjs"), join(distDir, "electron-preload.cjs"))
 
 const compiler = process.env.CC || "cc"
 try {

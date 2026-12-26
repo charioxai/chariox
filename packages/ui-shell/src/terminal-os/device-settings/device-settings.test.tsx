@@ -43,8 +43,8 @@ await decodeWindowResources()
 const flush = () => act(async () => { await new Promise(done => setTimeout(done, 30)) })
 
 // With no connected or previously known lock-capable machine, Settings omits Lock screen.
-// Settings lists Archived Rooms after Dictation; it is local to the visit, so it is not a stored section.
-const shownSettingsSections = settingsSections.flatMap(id => id === "dictation" ? [id, "archived"] : [id])
+// Settings lists Archived Rooms and Addresses after Dictation; neither is a stored section.
+const shownSettingsSections = settingsSections.flatMap(id => id === "dictation" ? [id, "archived", "addresses"] : [id])
 const sectionsBeforeLock = shownSettingsSections.filter(id => id !== "lock")
 
 const laptopAreas: readonly DeviceAreaStatus[] = [
@@ -525,7 +525,7 @@ test("C1041-1 & C1041-2: sidebar shows no machine name/label + names-only rows, 
   assert.equal(sectionButtons.some(el => el.querySelector(".nav-row-count") !== null), false, "sidebar rows carry names only, never inline values")
   assert.deepEqual(
     sectionButtons.map(el => el.textContent),
-    ["Wi-Fi", "Mobile", "Bluetooth", "Sound", "Display", "Battery", "Location", "About", "Appearance", "Notifications", "Machines", "Lock screen", "Software Update", "Apps", "Accounts", "Voice", "Archived Rooms", "Extensions", "Skills", "Slices"],
+    ["Wi-Fi", "Mobile", "Bluetooth", "Sound", "Display", "Battery", "Location", "About", "Appearance", "Notifications", "Machines", "Lock screen", "Software Update", "Apps", "Accounts", "Voice", "Archived Rooms", "Addresses", "Extensions", "Skills", "Slices"],
   )
 
   // Wi-Fi links cleanly into row 1040 slot

@@ -3,7 +3,7 @@
     "MP-08",
     "MP-10"
   ],
-  "local_protocol": 1100,
+  "local_protocol": 1103,
   "peer_protocol": 481,
   "allocation": "Local 1092 (relay peer unchanged): additive child_splice (a changed long list of children travels as the changed stretch)",
   "subscribe": {

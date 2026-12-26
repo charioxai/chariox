@@ -44,17 +44,54 @@ impl KernelRuntimeState {
         (tools, granted)
     }
 
+    /// Whether an active App binding takes effect immediately in the current turn
+    /// for this agent (either `dev-stub` or a run with `chariox.tools.find`).
+    pub fn agent_can_use_app_tools_immediately(&self, agent: &crate::agent::AgentInstance) -> bool {
+        if !crate::provider::provider_runtime_catalog_requires_reload(agent.provider()) {
+            return true;
+        }
+        let Some(run) = self
+            .owned
+            .provider_store
+            .get_run_for_agent(agent.session_id(), agent.id())
+        else {
+            return false;
+        };
+        let agents_config = self.owned.config_projection.snapshot().user_config.agents;
+        crate::provider::provider_run_supports_on_demand_tool_find(&run, &agents_config)
+    }
+
     /// What catalog-change detection compares.
     pub fn runtime_catalog_signature(
         &self,
         token: &str,
     ) -> Vec<(String, String, serde_json::Value)> {
-        let provider = self
-            .provider_run_for_auth_token(token)
+        let run = self.provider_run_for_auth_token(token);
+        let provider = run
+            .as_ref()
             .map(|run| run.provider().to_owned())
             .unwrap_or_default();
-        let mut tools = self.runtime_catalog_listing(token);
-        tools.retain(|tool| arms_catalog_reload(&tool.0, &provider));
+        let immediate_app_tools = run.as_ref().is_some_and(|run| {
+            let agents_config = self.owned.config_projection.snapshot().user_config.agents;
+            crate::provider::provider_run_supports_on_demand_tool_find(run, &agents_config)
+        });
+        let (mut specs, _granted) = if immediate_app_tools {
+            // Runs with `chariox.tools.find` reach App tools and App view tools
+            // on demand in the same turn, so App catalog changes never arm an
+            // idle provider reload.
+            self.runtime_tool_catalog_without_apps_for_auth_token(token)
+        } else {
+            self.runtime_tool_catalog_for_current_grants(token)
+        };
+        if immediate_app_tools {
+            specs.retain(|tool| !tool.name.starts_with("chariox.app_view_"));
+        }
+        let mut tools: Vec<_> = specs
+            .into_iter()
+            .filter(|tool| arms_catalog_reload(&tool.name, &provider))
+            .map(|tool| (tool.name, tool.description, tool.input_schema))
+            .collect();
+        tools.sort_by(|a, b| a.0.cmp(&b.0));
         tools
     }
 

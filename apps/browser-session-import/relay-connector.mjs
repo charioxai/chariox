@@ -1,5 +1,5 @@
-import {encryptRelayPayload} from '../../packages/kernel-client/src/browser-relay-crypto.ts';
-import {browserImportConsentMinimumProtocolVersion,browserImportDeliveryMinimumProtocolVersion} from '../../packages/kernel-client/src/browser-import-requests.ts';
+import {encryptRelayPayload} from '../../packages/kernel-client/dist/browser-relay-crypto.js';
+import {browserImportConsentMinimumProtocolVersion,browserImportDeliveryMinimumProtocolVersion} from '../../packages/kernel-client/dist/browser-import-requests.js';
 import {decryptBrowserImportResponse} from './relay-response.mjs';
 import {snapshotImportRequest} from './relay-request-metadata.mjs';
 

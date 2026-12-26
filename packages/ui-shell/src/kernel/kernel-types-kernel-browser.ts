@@ -23,7 +23,7 @@ export type KernelBrowserOpenMirror = {
 }
 export type KernelBrowserCommand =
   | { op: "mirror_subscribe"; tab_id: string; generation: number; device_scale_factor: 1 | 2; wire?: 2; navigation_preview?: true; font_requirements?: true; font_absent?: true; viewport_first?: true; visited_links?: true; layout_delta?: true; child_splice?: true; layout_width?: number; layout_height?: number; inline_initial_packet?: true; known_sheets?: string[]; known_fonts?: string[] }
-  | { op: "mirror_next"; subscription_id: string; generation: number; after_sequence: number; drift_nodes: string[]; known_sheets?: string[]; known_fonts?: string[]; wait_ms?: number; resend?: true; flush?: true }
+  | { op: "mirror_next"; subscription_id: string; generation: number; after_sequence: number; drift_nodes: string[]; known_sheets?: string[]; known_fonts?: string[]; wait_ms?: number; resend?: true; flush?: true; materialize?: true }
   | { op: "mirror_close"; subscription_id: string; generation: number }
   | { op: "mirror_input"; tab_id: string; generation: number; document_id: string; subscription_id: string; sequence: number; action: KernelBrowserMirrorAction }
   | { op: "display_capture" | "display_takeover" | "display_release"; tab_id: string; generation: number }

@@ -7777,8 +7777,8 @@ test('Row 1449: author attribute mutation activating an initially pruned selecto
   );
 });
 
-// Row 1768: Chrome answers nothing for a page that is on its way to a slow next one. What was typed meanwhile was parked, counted
-// as typed for its viewer and dropped with the old page. It is refused at once now: its viewer keeps it and brings it again.
+// Rows 1667 & 1768: plain Chrome keeps the current page usable while a slow next page loads. Clicks, focus, keys and
+// text go live to the still-shown document via Input.* and never leak into the next document when it commits.
 const leavingPage = '<a id="go" href="/slow">go on</a><input id="f" autofocus>';
 const beginLeaving = async ({ next, evaluate, requested }) => {
   const snapshot = await next(), [field] = elements(snapshot).find(([, tag]) => tag === "input");
@@ -7787,11 +7787,11 @@ const beginLeaving = async ({ next, evaluate, requested }) => {
   return { snapshot, field };
 };
 const timed = async work => { const at = performance.now(); const outcome = await work.then(() => "taken", error => hostFailureMessage(error)); return { outcome, ms: performance.now() - at }; };
-test("Row 1768: while a slow next page loads typing is refused at once, a passing pointer costs nothing and a new address goes at once", () => mirrored(leavingPage, async context => {
+test("Row 1768: while a slow next page loads clicks and typing go live to the shown page, a passing pointer costs nothing and a new address goes at once", () => mirrored(leavingPage, async context => {
   const { snapshot, field } = await beginLeaving(context), { input, host, tab_id, generation } = context;
-  for (const action of [{ kind: "text", node_id: field, text: "Z" }, { kind: "key", key: "Enter" }, { kind: "click", node_id: field, x: 5, y: 5 }]) {
+  for (const action of [{ kind: "click", node_id: field, x: 5, y: 5 }, { kind: "text", node_id: field, text: "Z" }, { kind: "key", key: "Enter" }]) {
     const { outcome, ms } = await timed(input(snapshot.sequence, action));
-    assert.match(outcome, /mirror_policy_stale/, `${action.kind}: the viewer reads that it reached no page`); assert.ok(ms < 1500, `${action.kind} was answered in ${ms} ms`);
+    assert.equal(outcome, "taken", `${action.kind}: delivered live to the still-shown document`); assert.ok(ms < 1500, `${action.kind} was answered in ${ms} ms`);
   }
   const move = await timed(input(snapshot.sequence, { kind: "move", node_id: field, x: 5, y: 5 }));
   assert.equal(move.outcome, "taken"); assert.ok(move.ms < 1500, `a move was answered in ${move.ms} ms`);
@@ -7802,18 +7802,23 @@ test("Row 1768: while a slow next page loads typing is refused at once, a passin
   assert.ok(performance.now() - at < 3000, `the new address was there after ${performance.now() - at} ms`);
   assert.equal(await context.evaluate("document.querySelector('input').value"), "", "nothing leaks into the next page by itself");
 }, { "/slow": { type: "text/html", body: "<!doctype html><title>next</title><input autofocus>", delay_ms: 30000 }, "/elsewhere": { type: "text/html", body: "<!doctype html><title>elsewhere</title><input autofocus>" } }));
-test("Row 1768: after a load that comes to nothing the page that stays takes the repeated typing once, and so after a second one", () => mirrored(leavingPage, async context => {
+test("Row 1768: typing while a load comes to nothing lands live on the page that stays, and so during a second one", () => mirrored(leavingPage, async context => {
   const { snapshot, field } = await beginLeaving(context), { input, evaluate, requested } = context;
-  const repeat = async text => { let refusals = 0; for (let i = 0; i < 60; i++) { const { outcome } = await timed(input(snapshot.sequence, { kind: "text", node_id: field, text })); if (outcome === "taken") return refusals; refusals++; await settle(250); } return -1; };
-  assert.ok(await repeat("Z") > 0, "refused while the page may still go away, then taken");
+  const first = await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "Z" }));
+  assert.equal(first.outcome, "taken"); assert.ok(first.ms < 1500, `first text took ${first.ms} ms`);
+  for (let i = 0; i < 100 && await evaluate("document.querySelector('#f').value").catch(() => "") !== "Z"; i++) await settle(50);
   assert.equal(await evaluate("document.querySelector('#f').value"), "Z");
   requested.length = 0; await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 200 && !requested.includes("/slow"); i++) await settle(10);
-  assert.ok(await repeat("q") > 0); assert.equal(await evaluate("document.querySelector('#f').value"), "Zq");
+  const second = await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "q" }));
+  assert.equal(second.outcome, "taken"); assert.ok(second.ms < 1500, `second text took ${second.ms} ms`);
+  for (let i = 0; i < 100 && await evaluate("document.querySelector('#f').value").catch(() => "") !== "Zq"; i++) await settle(50);
+  assert.equal(await evaluate("document.querySelector('#f').value"), "Zq");
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 4000 } }));
 test("Row 1768: a page that stayed after a load that came to nothing and is busy for 8 s later keeps typing, each letter once", () => mirrored(leavingPage, async context => {
   const { snapshot, field } = await beginLeaving(context), { input, evaluate, host } = context, type = text => timed(input(snapshot.sequence, { kind: "text", node_id: field, text }));
-  for (let i = 0; i < 40 && (await type("a")).outcome !== "taken"; i++) await settle(250);
-  assert.equal(await evaluate("document.querySelector('#f').value"), "a", "the page that stays takes typing again");
+  assert.equal((await type("a")).outcome, "taken");
+  for (let i = 0; i < 100 && await evaluate("document.querySelector('#f').value").catch(() => "") !== "a"; i++) await settle(50);
+  assert.equal(await evaluate("document.querySelector('#f').value"), "a", "the page that stays takes typing live");
   await evaluate("setTimeout(() => { for (const end = Date.now() + 8000; Date.now() < end;); }, 0)"); await settle(100);
   const first = await type("b"), second = await type("c");
   assert.deepEqual([first.outcome, second.outcome], ["taken", "taken"], "kept for the page, not refused again and again"); assert.ok(second.ms < 1500, `the letter behind it waited ${second.ms} ms`);
@@ -7822,7 +7827,7 @@ test("Row 1768: a page that stayed after a load that came to nothing and is busy
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 2000 } }));
 test("Row 1768: a closed connection does not count as a page that is being left", () => mirrored(leavingPage, async context => {
   await beginLeaving(context);
-  const { host, tab_id } = context, command = { tab_id, document_id: host.tabs.get(tab_id).document_id, input: { kind: "mirror", action: { kind: "text", text: "Z" } } };
+  const { host, tab_id } = context, command = { tab_id, document_id: host.tabs.get(tab_id).document_id, input: { kind: "mirror", action: { kind: "scroll_to", node_id: null, x: 0, y: 100 } } };
   assert.equal(await host.leaving(command), true);
   const { connection } = host.browser; host.browser.connection = { isOpen: () => false };
   try { assert.equal(await host.leaving(command), false); } finally { host.browser.connection = connection; }
@@ -7834,7 +7839,7 @@ test("Row 1835: scrolling a page that is being left is answered at once and hold
   const { snapshot, field } = await beginLeaving(context), { input, host, tab_id, generation } = context;
   for (const y of [100, 200, 300]) { const { outcome, ms } = await timed(input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y })); assert.equal(outcome, "taken"); assert.ok(ms < 1500, `a scroll was answered in ${ms} ms`); }
   assert.equal(held(host), 1, "only the newest place waits");
-  assert.match((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "Z" }))).outcome, /mirror_policy_stale/, "typing still goes back to its viewer");
+  assert.equal((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "Z" }))).outcome, "taken", "typing goes live to the still-shown document");
   const at = performance.now(), origin = new URL(host.tabs.get(tab_id).url).origin;
   await host.request({ op: "navigate", tab_id, generation, url: `${origin}/elsewhere` });
   for (let i = 0; i < 200 && await context.evaluate("location.pathname").catch(() => "") !== "/elsewhere"; i++) await settle(20);
@@ -7947,7 +7952,7 @@ test("Row 1870: what was scrolled and chosen while a next page took 12 s and did
   let resets = 0; const until = performance.now() + 25000;
   while (performance.now() < until && await Promise.race([evaluate(chosen), settle(500)]) !== '[500,2,"2026-01-02",""]') { const packet = await next(100).catch(() => null); if (packet?.reset) resets++; await settle(100); }
   assert.equal(await evaluate(chosen), '[500,2,"2026-01-02",""]'); assert.equal(host.busyInputs.parked("adapter"), 0);
-  assert.ok(resets > 0 || snapshot.sequence < [...host.mirror.streams.values()][0].resetAt, "the copy was rebuilt meanwhile");
+  assert.equal(resets, 0, "the copy stayed live without a timeout reset");
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 12000 } }));
 
 test("Row 1835: after a load that comes to nothing the page that stays stands where it was scrolled to, and so after a second one", () => mirrored(tallLeavingPage, async context => {

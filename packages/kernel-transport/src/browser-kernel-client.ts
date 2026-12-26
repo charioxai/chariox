@@ -441,8 +441,7 @@ export class BrowserKernelClient {
       receivingRemainingMs: lane => this.socketLifecycle.receivingResponseRemainingGraceMs(
         lane, lane === "inventory_event" ? relayRequestProgressGraceMs : undefined,
       ),
-      isActive: (lane) => this.subscriptionController.directory.values()
-        .some((subscription) => subscriptionSocketLane(subscription) === lane)
+      isActive: (lane) => this.hasBoundSubscriptionOnLane(lane)
         && this.reconnectController.canRecoverLane(lane),
       onTimeout: (lane, watchKey) => this.handleHeartbeatTimeout(lane, watchKey),
       logTransport: (level, event, fields) => this.logTransport(level, event, fields),
@@ -476,7 +475,7 @@ export class BrowserKernelClient {
       this.reconnectController.linkRestored()
       this.controlReplaySupervisor.linkRestored()
       if (this.socketLifecycle.isCurrentOpen("control")) this.controlLiveness.probeNow()
-      if (this.reconnectController.canRecoverLane("event") && this.socketLifecycle.isCurrentOpen("event") && this.lastEventLaneInboundAtMs > 0) {
+      if (this.hasBoundSubscriptionOnLane("event") && this.reconnectController.canRecoverLane("event") && this.socketLifecycle.isCurrentOpen("event") && this.lastEventLaneInboundAtMs > 0) {
         const quietMs = Date.now() - this.lastEventLaneInboundAtMs
         if (quietMs >= heartbeatWatchdogTimeoutMs("event")) this.handleHeartbeatTimeout("event", "event")
         else if (quietMs >= eventLaneWakeStaleMs) this.heartbeatWatchdog.tighten("event", eventLaneWakeCheckMs)
@@ -493,7 +492,7 @@ export class BrowserKernelClient {
   }
 
   private checkInventoryLaneFreshness(preserveFullInterval: boolean): void {
-    if (!this.reconnectController.canRecoverLane("inventory_event") || !this.socketLifecycle.isCurrentOpen("inventory_event") || this.lastInventoryLaneInboundAtMs === null) {
+    if (!this.hasBoundSubscriptionOnLane("inventory_event") || !this.reconnectController.canRecoverLane("inventory_event") || !this.socketLifecycle.isCurrentOpen("inventory_event") || this.lastInventoryLaneInboundAtMs === null) {
       return
     }
     const quietMs = Math.max(0, Date.now() - this.lastInventoryLaneInboundAtMs)
@@ -573,17 +572,6 @@ export class BrowserKernelClient {
   /** Since when the event stream is closed with no kernel event after it; undefined while the stream flows. */
   eventLinkLostSinceMs(): number | undefined {
     return this.eventLinkLostAtMs
-  }
-
-  /** Which kernel process answers this connection: its Linux process identity from the kernel's status, or null when the kernel names none.
-   * A different value than before is a restarted kernel; a lost or slow answer is not. A hot reload keeps the Linux PID, so its reload epoch distinguishes it. */
-  async kernelProcess(): Promise<string | null> {
-    const response = await this.send<{ RelayStatus?: { status?: { runtime_process_identity?: { pid?: unknown; linux_boot_id?: unknown; start_time_ticks?: unknown } | null } } }>({ RelayStatus: null }, { timeoutMs: 8000, retryOnTimeout: false })
-    const identity = response?.RelayStatus?.status?.runtime_process_identity
-    if (!identity || typeof identity.pid !== "number" || typeof identity.linux_boot_id !== "string" || typeof identity.start_time_ticks !== "string") return null
-    const base = `${identity.pid}:${identity.linux_boot_id}:${identity.start_time_ticks}`
-    const reload = this.targetPace.reloadEpoch()
-    return reload > 0 ? `${base}:reload:${reload}` : base
   }
 
   /** Fires whenever any client of this kernel in the page hears a hot-reload close frame. */
@@ -1936,7 +1924,9 @@ export class BrowserKernelClient {
     if (event.event === "transport_closed" && event.recoverable === true) this.eventLinkLostAtMs ??= Date.now()
     else if (event.event === "transport_resumed" || fromKernel) this.eventLinkLostAtMs = undefined
     if (event.event === "passkey_prompts_changed") this.passkeyFeedCapabilityKey = this.currentCommandEnvelopeCapabilityKey()
-    if (isDeviceUnlockedResourceEvent(event)) this.reconnectController.linkRestored()
+    const deviceLock = deviceLockStateFromResourceEvent(event)
+    if (deviceLock === "unlocked") this.reconnectController.noteDeviceUnlocked()
+    else if (deviceLock === "locked_enforced") this.reconnectController.noteDeviceLocked()
     // Any inbound event (heartbeat included) proves the stream is alive.
     if (lane && context) {
       if (lane === "event" && fromKernel) this.lastEventLaneInboundAtMs = Date.now()
@@ -1961,18 +1951,40 @@ export class BrowserKernelClient {
 
   /**
    * The lane's heartbeat is shared by its subscriptions, so one subscription whose kernel task ended alone
-   * leaves the lane looking alive: the kernel says so and the lane resumes every subscription from its cursor.
+   * leaves the lane looking alive: recover only that subscription on the open socket so live siblings
+   * (such as `kernel_resources` while the device screen is locked) stay uninterrupted.
    */
   private handleSubscriptionEnded(
     lane: Extract<KernelSocketLane, "event" | "inventory_event">,
     subscription: KernelSubscriptionState,
   ): void {
-    if (!this.reconnectController.canRecoverLane(lane)) return
-    this.recoverEventLane(lane, "kernel subscription ended", "relay_event_subscription_ended", {
+    if (!this.socketLifecycle.isOpen(lane) || !this.reconnectController.canRecoverLane(lane)) return
+    this.logTransport("warn", "relay_event_subscription_ended", {
       sessionId: subscription.sessionId,
       attachmentId: subscription.attachmentId,
       scope: subscription.scope,
-    }, true)
+      lane,
+      target: this.safeRelayTarget(),
+    })
+    this.reconnectController.handleSubscriptionEnded({
+      lane,
+      subscription,
+      message: "kernel subscription ended",
+      recoverable: true,
+      diagnostic: { code: 4000, reason: "kernel subscription ended", wasClean: false },
+    })
+    if (!this.hasBoundSubscriptionOnLane(lane)) {
+      this.heartbeatWatchdog.stopLane(lane)
+    }
+  }
+
+  private hasBoundSubscriptionOnLane(lane: EventLane): boolean {
+    const values = this.subscriptionController.directory.values()
+    for (let i = 0; i < values.length; i++) {
+      const subscription = values[i]!
+      if (subscriptionSocketLane(subscription) === lane && subscription.relayKeypair !== null) return true
+    }
+    return false
   }
 
   private recoverEventLane(
@@ -2056,20 +2068,22 @@ function isKernelRequestTimeout(error: unknown): boolean {
   return error instanceof Error && error.message === "kernel request timed out"
 }
 
-function isDeviceUnlockedResourceEvent(event: KernelEvent): boolean {
-  if (event.event !== "kernel_resource_changed" || event.resource !== "device_area") return false
+function deviceLockStateFromResourceEvent(event: KernelEvent): "locked_enforced" | "unlocked" | null {
+  if (event.event !== "kernel_resource_changed" || event.resource !== "device_area") return null
   const body = event.body as {
     readonly snapshot?: {
       readonly data?: {
         readonly result?: {
           readonly op?: unknown
-          readonly lock?: { readonly locked?: unknown }
+          readonly lock?: { readonly locked?: unknown; readonly enforced_for_client?: unknown }
         }
       }
     }
   } | undefined
   const result = body?.snapshot?.data?.result
-  return result?.op === "lock" && result.lock?.locked === false
+  if (result?.op !== "lock" || typeof result.lock?.locked !== "boolean") return null
+  if (!result.lock.locked) return "unlocked"
+  return result.lock.enforced_for_client === true ? "locked_enforced" : null
 }
 
 function isUnsupportedCommandEnvelopeError(

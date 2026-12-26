@@ -1165,3 +1165,247 @@ fn assistant_is_still_refused_vault_unlock_and_reveal() {
         .join()
         .unwrap_or_else(|error| std::panic::resume_unwind(error));
 }
+
+#[test]
+fn assistant_focuses_and_cycles_agents_while_sitter_guest_and_external_stay_refused() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant_focus_parity");
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (_assistant, assistant_token, sitter_token) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    let (room_id, agent_a_id, agent_b_id, guest_agent_token) = {
+                        let mut app = app.lock().await;
+                        let room_id = app
+                            .sessions()
+                            .list_sessions()
+                            .into_iter()
+                            .find(|session| session.assistant().is_none())
+                            .expect("sitter room")
+                            .id()
+                            .to_string();
+                        let agent_a_id = app
+                            .agents()
+                            .get_session_agents(&room_id)
+                            .into_iter()
+                            .next()
+                            .expect("first agent")
+                            .id()
+                            .to_string();
+                        let agent_b = spawn_test_agent(&mut app, &room_id, "second", "dev-stub");
+                        let agent_b_id = agent_b.id().to_string();
+                        let (_, invite) = app
+                            .sessions_mut()
+                            .create_session_invite(
+                                &room_id,
+                                "invite-guest-focus".to_string(),
+                                crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+                                None,
+                                Some(1),
+                                crate::session::CollaborationLevel::Private,
+                            )
+                            .unwrap();
+                        app.sessions_mut()
+                            .join_session_invite(
+                                &room_id,
+                                invite.invite_id(),
+                                "guest-user".to_string(),
+                                1,
+                            )
+                            .unwrap();
+                        let mut guest_agent_req =
+                            crate::agent::CreateAgentRequest::new(room_id.clone(), "dev-stub");
+                        guest_agent_req.alias = Some("guest-agent".to_string());
+                        guest_agent_req.owner_user_id = "guest-user".to_string();
+                        guest_agent_req.works_for_a_guest = true;
+                        let guest_agent = app.spawn_agent(guest_agent_req).unwrap();
+                        let guest_agent_token = launch_test_provider(
+                            &mut app,
+                            &room_id,
+                            guest_agent.id(),
+                            "dev-stub",
+                            "dev-stub",
+                            "model",
+                        )
+                        .runtime_mcp_auth_token()
+                        .unwrap()
+                        .to_string();
+                        (room_id, agent_a_id, agent_b_id, guest_agent_token)
+                    };
+
+                    // 1. Assistant focuses agent_b and cycles focus in the owner's Room.
+                    let focused = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "FocusAgent": {
+                                "session_id": room_id,
+                                "agent_id": agent_b_id,
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant must be able to focus an agent in the owner's Room");
+                    assert_eq!(focused["AgentFocused"]["agent"]["id"], agent_b_id);
+                    assert_eq!(
+                        router
+                            .runtime_state()
+                            .session_snapshot(&room_id)
+                            .await
+                            .unwrap()
+                            .focused_agent_id(),
+                        Some(agent_b_id.as_str())
+                    );
+
+                    let cycled = kernel_request(
+                        &router,
+                        &assistant_token,
+                        serde_json::json!({
+                            "CycleAgentFocus": {
+                                "session_id": room_id,
+                            }
+                        }),
+                    )
+                    .await
+                    .expect("Assistant must be able to cycle agent focus in the owner's Room");
+                    let cycled_id = cycled["AgentFocusCycled"]["agent"]["id"]
+                        .as_str()
+                        .expect("cycled agent id")
+                        .to_string();
+                    assert_ne!(cycled_id, agent_b_id);
+                    assert_eq!(
+                        router
+                            .runtime_state()
+                            .session_snapshot(&room_id)
+                            .await
+                            .unwrap()
+                            .focused_agent_id(),
+                        Some(cycled_id.as_str())
+                    );
+
+                    // 2. Ordinary Room agent stays refused for FocusAgent and CycleAgentFocus.
+                    for req in [
+                        serde_json::json!({
+                            "FocusAgent": { "session_id": room_id, "agent_id": agent_a_id }
+                        }),
+                        serde_json::json!({
+                            "CycleAgentFocus": { "session_id": room_id }
+                        }),
+                    ] {
+                        let refused = kernel_request(&router, &sitter_token, req.clone())
+                            .await
+                            .unwrap_err();
+                        assert!(
+                            refused.contains(
+                                "owner focus and App acquisition require a terminal decision"
+                            ),
+                            "ordinary Room agent must stay refused for {req}: {refused}"
+                        );
+                    }
+
+                    // 3. Guest (invited guest terminal targeting owner's agent, uninvited guest
+                    //    terminal, and guest's Room agent) stays refused.
+                    let guest_focus_req = LocalDaemonRequest::FocusAgent(FocusAgentRequest {
+                        session_id: room_id.clone(),
+                        agent_id: agent_b_id.clone(),
+                    });
+                    let mut guest_cmd =
+                        remote_command_for_request(&guest_focus_req, Some("guest-user"));
+                    guest_cmd.caller.connection_class =
+                        Some(crate::local::KernelConnectionClass::Terminal);
+                    assert!(
+                        router.dispatch(guest_cmd, guest_focus_req).await.is_err(),
+                        "guest terminal must stay refused from focusing the owner's agent"
+                    );
+                    let stranger_cycle_req =
+                        LocalDaemonRequest::CycleAgentFocus(CycleAgentFocusRequest {
+                            session_id: room_id.clone(),
+                        });
+                    let mut stranger_cycle_cmd =
+                        remote_command_for_request(&stranger_cycle_req, Some("stranger-user"));
+                    stranger_cycle_cmd.caller.connection_class =
+                        Some(crate::local::KernelConnectionClass::Terminal);
+                    assert!(
+                        router
+                            .dispatch(stranger_cycle_cmd, stranger_cycle_req)
+                            .await
+                            .is_err(),
+                        "uninvited guest terminal must stay refused from cycling the owner's room focus"
+                    );
+                    for req in [
+                        serde_json::json!({
+                            "FocusAgent": { "session_id": room_id, "agent_id": agent_b_id }
+                        }),
+                        serde_json::json!({
+                            "CycleAgentFocus": { "session_id": room_id }
+                        }),
+                    ] {
+                        assert!(
+                            kernel_request(&router, &guest_agent_token, req.clone())
+                                .await
+                                .is_err(),
+                            "guest agent must stay refused for {req}"
+                        );
+                    }
+
+                    // 4. Outside / external agent (even with an approved access grant) stays refused.
+                    let external_grant = router
+                        .runtime_state()
+                        .insert_access_grant_for_test(&room_id);
+                    for req in [
+                        LocalDaemonRequest::FocusAgent(FocusAgentRequest {
+                            session_id: room_id.clone(),
+                            agent_id: agent_b_id.clone(),
+                        }),
+                        LocalDaemonRequest::CycleAgentFocus(CycleAgentFocusRequest {
+                            session_id: room_id.clone(),
+                        }),
+                    ] {
+                        let mut ext_cmd =
+                            KernelCommand::from_local_request("ext-focus", None, None, &req);
+                        ext_cmd.caller.caller_id = external_grant.clone();
+                        ext_cmd.caller.connection_class =
+                            Some(crate::local::KernelConnectionClass::ExternalAgent);
+                        ext_cmd.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+                        let err = router
+                            .dispatch(ext_cmd, req)
+                            .await
+                            .expect_err("external agent must stay refused from changing focus");
+                        assert!(
+                            err.to_string().contains(
+                                "owner focus and App acquisition require a terminal decision"
+                            ),
+                            "unexpected external-agent refusal: {err}"
+                        );
+                    }
+
+                    // Focus remains what the Assistant set.
+                    assert_eq!(
+                        router
+                            .runtime_state()
+                            .session_snapshot(&room_id)
+                            .await
+                            .unwrap()
+                            .focused_agent_id(),
+                        Some(cycled_id.as_str())
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}

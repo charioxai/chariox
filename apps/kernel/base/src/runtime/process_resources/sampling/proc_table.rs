@@ -326,6 +326,7 @@ fn row(pid: u32, stat: &str, clock: &Clock) -> Option<(Row, u64)> {
             .checked_mul(1000)?
             .checked_div(lived)
             .unwrap_or(0),
+        cpu_time_ms: Some(user.saturating_add(system).saturating_mul(1000) / clock.hertz),
         age_ms: lived.checked_mul(1000)? / clock.hertz,
         birth: start.to_string(),
         sampled_at_ms: clock.sampled_at_ms,
@@ -354,6 +355,7 @@ mod tests {
                 row.command.as_str(),
                 row.rss,
                 row.cpu,
+                row.cpu_time_ms,
                 row.age_ms,
                 row.birth.as_str(),
                 row.sampled_at_ms,
@@ -365,6 +367,7 @@ mod tests {
                 "tmux: server (1)",
                 300 * 4096,
                 150,
+                Some(3_000),
                 20_000,
                 "1000",
                 7,

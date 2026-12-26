@@ -6,11 +6,12 @@ use crate::session::RuntimeSession;
 pub fn assistant_view_of(room: &RuntimeSession, machine_alias: &str) -> Option<AssistantView> {
     let assistant = room.assistant()?;
     let agent = room.agents().first()?;
-    let waiting = !room.active_interactions().is_empty();
     let working = room
         .prompt_states()
         .get(agent.id())
         .is_some_and(|state| state.active_prompt().is_some());
+    let waiting =
+        !room.active_interactions().is_empty() || (!working && room.agent_is_waiting(agent.id()));
     Some(AssistantView {
         assistant_id: assistant.assistant_id.clone(),
         name: assistant.name.clone(),
@@ -34,4 +35,83 @@ pub fn assistant_view_of(room: &RuntimeSession, machine_alias: &str) -> Option<A
         },
         created_at_ms: room.created_at_ms(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::assistant_view_of;
+    use crate::agent::{AgentInstance, GridPosition};
+    use crate::local::AssistantActivity;
+    use crate::session::{ProjectId, RuntimeSession, SessionAssistant};
+
+    fn assistant_room_with_agent() -> RuntimeSession {
+        let mut room = RuntimeSession::new(
+            "asst-room-1",
+            ProjectId::test(),
+            None,
+            "workspace",
+            "worktree",
+            "machine",
+            "daemon",
+        );
+        room.set_assistant(Some(SessionAssistant {
+            assistant_id: "asst-1".into(),
+            name: "Assistant".into(),
+            default_since_ms: Some(1),
+        }));
+        room.set_agents(vec![AgentInstance::new(
+            "agent-asst",
+            "agent-asst",
+            "asst-room-1",
+            None,
+            "claude",
+            None,
+            None,
+            None,
+            GridPosition::new(0, 0, 1, 1),
+        )]);
+        room
+    }
+
+    #[test]
+    fn assistant_waiting_on_durable_wake_reports_waiting_activity() {
+        let mut room = assistant_room_with_agent();
+        assert_eq!(
+            assistant_view_of(&room, "mac").unwrap().activity,
+            AssistantActivity::Idle
+        );
+
+        room.set_agent_wakes(vec![serde_json::from_value(serde_json::json!({
+            "id": "wake-timer-1",
+            "task_id": "task-1",
+            "room_id": "asst-room-1",
+            "agent_id": "agent-asst",
+            "registration_id": "reg-1",
+            "kind": "timer",
+            "label": "wait timer",
+            "state": "scheduled",
+            "created_at_ms": 1,
+            "verified_at_ms": 1,
+            "next_due_ms": 9_999_999,
+            "interval_ms": null,
+            "command": [],
+            "match_text": null,
+            "matched_at_ms": null,
+            "pid": null,
+            "exit_code": null,
+            "fire_count": 0,
+            "missed_fires": 0,
+            "last_fired_at_ms": null,
+            "last_sequence": null,
+            "last_delivery": null,
+            "last_delivered_at_ms": null,
+            "last_acknowledged_at_ms": null,
+            "alerted_sequence": null,
+        }))
+        .unwrap()]);
+        assert_eq!(
+            assistant_view_of(&room, "mac").unwrap().activity,
+            AssistantActivity::Waiting
+        );
+    }
 }

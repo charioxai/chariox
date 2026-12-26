@@ -80,7 +80,7 @@ try {
         try { await readSecret("Cancel test: "); throw new Error("cancellation did not reject") }
         catch (error) { if (error.message !== "secret input cancelled") throw error }
       } else if (command === "credential") await handlers.handleCredentialCommand({ kind: "credential", args: ["set", "synthetic"] })
-      else if (command === "setup") await handlers.handleProviderCommand({ kind: "provider", value: "setup-token claude" })
+      else if (command === "setup") await handlers.handleProviderCommand({ kind: "provider", value: "setup-token claude --paste" })
       else if (command === "login" || command === "run") {
         if (command === "run") await handlers.handleProviderCommand({ kind: "provider", value: "setup-token claude --run" })
         await handlers.handleProviderCommand({ kind: "provider", value: "login-input fixture-login" })

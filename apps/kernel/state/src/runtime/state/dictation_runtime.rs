@@ -121,16 +121,25 @@ impl KernelRuntimeState {
             .snapshot()
             .user_config
             .credential_vault;
+        let wants_hints = needs_resolution
+            && (provider == crate::local::DictationProvider::Openai
+                || (self.owned.dictation.model_ready() && !self.owned.dictation.uses_parakeet()));
+        let hints = if wants_hints {
+            self.dictation_name_hints(owner).await
+        } else {
+            Vec::new()
+        };
         let done = self
             .owned
             .dictation
-            .handle_with_resolution(
+            .handle_with_resolution_and_hints(
                 owner,
                 command,
                 Some(config),
                 provider,
                 auto_selected,
                 from_device_screen,
+                hints,
             )
             .await;
         if let (Some(mobile_data), Ok(_)) = (watched, &done) {
@@ -138,6 +147,104 @@ impl KernelRuntimeState {
             tokio::spawn(async move { state.watch_better_download(mobile_data).await });
         }
         done
+    }
+
+    /// Collects bounded, sanitized vocabulary names for `owner` at dictation time:
+    /// Chariox, installed Apps, most recently used agents/Assistants and Rooms, and Contacts
+    /// (names only; never numbers, mail addresses or logs).
+    pub async fn dictation_name_hints(&self, owner: &str) -> Vec<String> {
+        let store = self.durable_state_store().clone();
+        let owner_owned = owner.to_owned();
+        let apps = tokio::task::spawn_blocking(move || {
+            let mut names = Vec::new();
+            let mut cursor: Option<String> = None;
+            loop {
+                #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+                let page = store.list_app_installations_without_copies(
+                    &owner_owned,
+                    cursor.as_deref(),
+                    100,
+                );
+                #[cfg(not(any(
+                    target_os = "macos",
+                    all(target_os = "linux", target_env = "gnu")
+                )))]
+                let page = store.list_app_installations(&owner_owned, cursor.as_deref(), 100);
+                let Ok(page) = page else {
+                    break;
+                };
+                for inst in page.installations {
+                    if let Some(display_name) =
+                        inst.active.and_then(|active| active.release.display_name)
+                    {
+                        names.push(display_name);
+                    }
+                }
+                match page.next_cursor {
+                    Some(next) => cursor = Some(next),
+                    None => break,
+                }
+            }
+            names.sort();
+            names
+        })
+        .await
+        .unwrap_or_default();
+
+        let mut agent_entries: Vec<(u64, String)> = self
+            .list_agents()
+            .into_iter()
+            .filter(|agent| self.same_owner(agent.owner_user_id(), owner) && !agent.archived())
+            .filter_map(|agent| {
+                let name = agent.alias()?.to_owned();
+                let recency = agent
+                    .last_prompt_sent_at_ms()
+                    .unwrap_or(0)
+                    .max(agent.last_activity_at_ms());
+                Some((recency, name))
+            })
+            .collect();
+
+        let mut room_entries: Vec<(u64, String)> = Vec::new();
+        for session in self.list_sessions_for_read() {
+            if !self.acts_for_room_owner(&session, owner)
+                || session.status() == crate::session::SessionStatus::Ended
+            {
+                continue;
+            }
+            let recency = session
+                .last_prompt_sent_at_ms()
+                .unwrap_or(0)
+                .max(session.last_used_at_ms().unwrap_or(0))
+                .max(session.last_activity_at_ms());
+            if let Some(assistant) = session.assistant() {
+                agent_entries.push((recency, assistant.name.clone()));
+            }
+            if let Some(alias) = session.alias() {
+                room_entries.push((recency, alias.to_owned()));
+            }
+        }
+        agent_entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        room_entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let contacts = self
+            .contacts_for_names()
+            .await
+            .map(|shown| {
+                shown
+                    .people()
+                    .iter()
+                    .map(|person| person.details.name.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        crate::dictation::hints::collect_names(crate::dictation::hints::DictationNameSources {
+            apps,
+            agents: agent_entries.into_iter().map(|(_, name)| name).collect(),
+            rooms: room_entries.into_iter().map(|(_, name)| name).collect(),
+            contacts,
+        })
     }
 
     /// Ends the download when the phone leaves Wi-Fi, if the person did not agree to mobile data, and when a call needs

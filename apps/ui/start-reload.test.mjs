@@ -42,7 +42,7 @@ const hurry = page => page.addInitScript(() => {
 })
 
 let browser
-test.describe("row 1623", { concurrency: 4, skip }, () => {
+test.describe("row 1623", { concurrency: 1, skip }, () => {
 test.before(async () => { browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-dev-shm-usage"] }) })
 test.after(() => browser?.close())
 

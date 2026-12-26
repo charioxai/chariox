@@ -167,6 +167,12 @@ impl Submissions {
             .collect();
     }
 
+    /// Whether a submitted terminal line is queued or currently running.
+    pub fn line_active(&mut self, now: Instant) -> bool {
+        self.expire(now);
+        self.running.is_some() || !self.queued.is_empty()
+    }
+
     /// Whether the command whose top process is `pid`, in process group
     /// `group`, first seen now, may wait: a job of the shell's table is its
     /// line's; otherwise it is what the running line launched, or, with the

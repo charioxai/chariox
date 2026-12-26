@@ -193,6 +193,11 @@ const INTERVAL: Duration = Duration::from_millis(250);
 const IDLE_BACKOFF_TICKS: u8 = 8;
 /// Slowest cadence for a steady workload with no pressure, holds, or disk writes.
 const IDLE_MAX_INTERVAL: Duration = Duration::from_secs(15);
+/// Slowest cadence while a provider run has an open tool call (for example a
+/// `sleep 60 && build` command or a tool awaiting approval): still slows down
+/// from 4 Hz while quiet, yet detects a late-starting heavy child well within
+/// the 5 s runaway horizon.
+const OPEN_TOOL_MAX_INTERVAL: Duration = Duration::from_secs(1);
 /// A measurement this old counts without a second look.
 const FRESH_SAMPLE_MS: u64 = 5_000;
 /// A quiet workload is measured again only after `IDLE_MAX_INTERVAL`; until then,
@@ -204,15 +209,21 @@ const IDLE_MAX_BACKOFF_SHIFT: u8 = 6;
 const IDLE_RESIDENT_DELTA: u64 = MIB;
 /// Per-command written-bytes change below which a tick counts as steady.
 const IDLE_WRITE_DELTA: u64 = 64 * 1024;
+/// Per-process CPU rate (millicores; 100 = 10% of one core) at or above which
+/// a tick counts as active rather than steady.
+const IDLE_CPU_MILLICORES: u64 = 100;
 
+#[cfg(test)]
 fn watch_interval(quiet_ticks: u8) -> Duration {
+    watch_interval_capped(quiet_ticks, IDLE_MAX_INTERVAL)
+}
+
+fn watch_interval_capped(quiet_ticks: u8, max_interval: Duration) -> Duration {
     if quiet_ticks < IDLE_BACKOFF_TICKS {
         return INTERVAL;
     }
     let shift = u32::from((quiet_ticks - IDLE_BACKOFF_TICKS + 1).min(IDLE_MAX_BACKOFF_SHIFT));
-    INTERVAL
-        .saturating_mul(1u32 << shift)
-        .min(IDLE_MAX_INTERVAL)
+    INTERVAL.saturating_mul(1u32 << shift).min(max_interval)
 }
 /// Minimum span between two samples before dividing resident or write growth
 /// by elapsed time, preventing control wakeups from amplifying a single chunk.
@@ -980,6 +991,8 @@ impl PreparedDomain {
         let mut previous = std::collections::BTreeMap::<u32, Rates>::new();
         // Resident bytes of each process at the last sample, and when.
         let mut last_resident = (0u64, std::collections::BTreeMap::<u32, u64>::new());
+        // Cumulative CPU time (ms) of each process at the last sample, and when (Linux).
+        let mut last_cpu = (0u64, std::collections::BTreeMap::<u32, u64>::new());
         let mut write_growth_cache =
             std::collections::BTreeMap::<u32, disk_use::WriteGrowth>::new();
         // Per command: its written bytes over the last two seconds.
@@ -994,7 +1007,12 @@ impl PreparedDomain {
         let worker = std::thread::Builder::new()
             .name("chariox-process-resources".into())
             .spawn(move || 'watch: loop {
-                let sample_result = if quiet_ticks >= IDLE_BACKOFF_TICKS {
+                let open_tools_active = !watched
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .open_tool_keys
+                    .is_empty();
+                let sample_result = if quiet_ticks >= IDLE_BACKOFF_TICKS && !open_tools_active {
                     tree.sample_idle()
                 } else {
                     tree.sample()
@@ -1153,13 +1171,32 @@ impl PreparedDomain {
                                 command.writes.abs_diff(before.writes) < IDLE_WRITE_DELTA
                             })
                     });
+                let cpu_elapsed_ms = sampled_at.saturating_sub(last_cpu.0);
+                let cpu_quiet = samples.iter().all(|sample| {
+                    if let Some(now_cpu_ms) = tree.cpu_time_ms(sample.pid) {
+                        if cpu_elapsed_ms < RATE_MIN_MS {
+                            return true;
+                        }
+                        let Some(&before_cpu_ms) = last_cpu.1.get(&sample.pid) else {
+                            return false;
+                        };
+                        let millicores = now_cpu_ms
+                            .saturating_sub(before_cpu_ms)
+                            .saturating_mul(1000)
+                            / cpu_elapsed_ms;
+                        millicores < IDLE_CPU_MILLICORES
+                    } else {
+                        sample.cpu_millis < IDLE_CPU_MILLICORES
+                    }
+                });
                 let tick_steady = !released
                     && leftover.is_none()
                     && !oom_killed
                     && stopped.is_empty()
                     && disk_writes.is_empty()
                     && same_processes
-                    && commands_quiet;
+                    && commands_quiet
+                    && cpu_quiet;
                 if sampled_at.saturating_sub(last_resident.0) >= RATE_MIN_MS
                     || last_resident.0 == 0
                 {
@@ -1168,6 +1205,18 @@ impl PreparedDomain {
                         samples
                             .iter()
                             .map(|sample| (sample.pid, sample.resident_set_bytes))
+                            .collect(),
+                    );
+                }
+                if sampled_at.saturating_sub(last_cpu.0) >= RATE_MIN_MS || last_cpu.0 == 0 {
+                    last_cpu = (
+                        sampled_at,
+                        samples
+                            .iter()
+                            .filter_map(|sample| {
+                                tree.cpu_time_ms(sample.pid)
+                                    .map(|cpu_ms| (sample.pid, cpu_ms))
+                            })
                             .collect(),
                     );
                 }
@@ -1216,13 +1265,21 @@ impl PreparedDomain {
                             drop(admission::release_unprotected(std::slice::from_ref(&watched), protection.memory, true, protection.disk));
                             admit(&tree, &watched);
                         }
-                        let holds_idle = {
-                            let observation = watched.lock().unwrap_or_else(|e| e.into_inner());
-                            observation.frozen.is_empty()
-                                && observation
-                                    .admission
-                                    .values()
-                                    .all(|entry| entry.wait.is_none())
+                        let (holds_idle, has_open_tools) = {
+                            let mut observation = watched.lock().unwrap_or_else(|e| e.into_inner());
+                            let line_active = observation
+                                .submissions
+                                .line_active(std::time::Instant::now());
+                            let open_tools = !observation.open_tool_keys.is_empty();
+                            (
+                                !line_active
+                                    && observation.frozen.is_empty()
+                                    && observation
+                                        .admission
+                                        .values()
+                                        .all(|entry| entry.wait.is_none()),
+                                open_tools,
+                            )
                         };
                         if tick_steady && holds_idle && !self.pool.is_busy_for_idle_backoff() {
                             quiet_ticks = quiet_ticks
@@ -1231,7 +1288,12 @@ impl PreparedDomain {
                         } else {
                             quiet_ticks = 0;
                         }
-                        (ended, watch_interval(quiet_ticks))
+                        let max_interval = if has_open_tools {
+                            OPEN_TOOL_MAX_INTERVAL
+                        } else {
+                            IDLE_MAX_INTERVAL
+                        };
+                        (ended, watch_interval_capped(quiet_ticks, max_interval))
                     }
                     // The kernel is short of descriptors or memory for a
                     // moment, which says nothing of the tree: leave it and
@@ -1286,7 +1348,8 @@ impl PreparedDomain {
                 // Keep the normal sampling cadence when handling control
                 // commands (e.g. Apply resuming a paused command) so a
                 // millisecond-later sample cannot spike measured_growth.
-                let mut next_sample = std::time::Instant::now() + tick_interval;
+                let sample_done = std::time::Instant::now();
+                let mut next_sample = sample_done + tick_interval;
                 loop {
                     let remaining =
                         next_sample.saturating_duration_since(std::time::Instant::now());
@@ -1471,6 +1534,10 @@ impl PreparedDomain {
                         let protection = self.pool.protection();
                         drop(admission::release_unprotected(std::slice::from_ref(&watched), protection.memory, true, protection.disk));
                         admit(&tree, &watched);
+                    }
+                    Ok(WatchCommand::Wake) => {
+                        quiet_ticks = 0;
+                        next_sample = next_sample.min(sample_done + INTERVAL);
                     }
                     Err(mpsc::RecvTimeoutError::Timeout) => break,
                     _ => {
@@ -1869,6 +1936,8 @@ struct Observation {
     frozen: std::collections::BTreeMap<u32, (u64, String)>,
     /// Workloads their owner started again by hand: never held again.
     exempt: std::collections::BTreeSet<u32>,
+    /// Keys bound to this domain that currently have at least one open provider tool call.
+    open_tool_keys: std::collections::BTreeSet<String>,
 }
 impl Observation {
     fn resident(&self) -> u64 {
@@ -2410,18 +2479,49 @@ impl ProcessDomain {
         });
     }
     pub fn bind_key(&self, key: &str) {
-        let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
-        registry.retain(|_, state| state.strong_count() > 0);
-        registry.insert(key.to_string(), Arc::downgrade(&self.state));
+        let wake = {
+            let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
+            let open_tool_keys = open_tool_keys().lock().unwrap_or_else(|e| e.into_inner());
+            registry.retain(|_, state| state.strong_count() > 0);
+            let previous = registry
+                .insert(key.to_string(), Arc::downgrade(&self.state))
+                .and_then(|old| old.upgrade())
+                .filter(|old| !Arc::ptr_eq(old, &self.state));
+            let has_open_tools = open_tool_keys.contains(key);
+            drop(registry);
+            if let Some(old) = previous {
+                old.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .open_tool_keys
+                    .remove(key);
+            }
+            if has_open_tools {
+                let mut observation = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                observation.open_tool_keys.insert(key.to_string());
+                observation.control.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(control) = wake {
+            let _ = control.send(WatchCommand::Wake);
+        }
     }
     pub fn unbind_key(&self, key: &str) {
         let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let _open_tool_keys = open_tool_keys().lock().unwrap_or_else(|e| e.into_inner());
         if registry
             .get(key)
             .is_some_and(|state| state.ptr_eq(&Arc::downgrade(&self.state)))
         {
             registry.remove(key);
         }
+        drop(registry);
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .open_tool_keys
+            .remove(key);
     }
 }
 impl Drop for ProcessDomain {
@@ -2452,6 +2552,62 @@ fn registry(
         Mutex<std::collections::BTreeMap<String, std::sync::Weak<Mutex<Observation>>>>,
     > = std::sync::OnceLock::new();
     REGISTRY.get_or_init(Mutex::default)
+}
+
+/// Keys with at least one open provider tool call, kept across domain spawns or
+/// replacements so `bind_key` preserves the capped backoff window.
+/// Lock order: always acquire `registry()` before `open_tool_keys()`, then `Observation`.
+fn open_tool_keys() -> &'static Mutex<std::collections::BTreeSet<String>> {
+    static OPEN_TOOL_KEYS: std::sync::OnceLock<Mutex<std::collections::BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    OPEN_TOOL_KEYS.get_or_init(Mutex::default)
+}
+
+/// Records whether `key` currently has any open provider tool call. While open,
+/// backoff is capped at `OPEN_TOOL_MAX_INTERVAL` (1 s) instead of 15 s so a
+/// heavy child that starts late inside the tool is noticed well within the 5 s
+/// runaway horizon; when `wake` is `true` (e.g. a newly opened tool), any
+/// backed-off watch also wakes immediately.
+pub fn set_open_tools_for_key(key: &str, has_open_tools: bool, wake: bool) {
+    let control = {
+        let registry = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let mut open_tool_keys = open_tool_keys().lock().unwrap_or_else(|e| e.into_inner());
+        if has_open_tools {
+            open_tool_keys.insert(key.to_owned());
+        } else {
+            open_tool_keys.remove(key);
+        }
+        let state = registry.get(key).and_then(std::sync::Weak::upgrade);
+        drop(registry);
+        state.and_then(|state| {
+            let mut observation = state.lock().unwrap_or_else(|e| e.into_inner());
+            if has_open_tools {
+                observation.open_tool_keys.insert(key.to_owned());
+            } else {
+                observation.open_tool_keys.remove(key);
+            }
+            wake.then(|| observation.control.clone()).flatten()
+        })
+    };
+    if let Some(control) = control {
+        let _ = control.send(WatchCommand::Wake);
+    }
+}
+
+/// Wakes a backed-off watch bound to `key` so the next sample runs at full
+/// cadence without pinning an idle workload at 4 Hz if no process work follows.
+pub fn wake_for_key(key: &str) {
+    let Some(state) = observation_for_key(key) else {
+        return;
+    };
+    let control = state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .control
+        .clone();
+    if let Some(control) = control {
+        let _ = control.send(WatchCommand::Wake);
+    }
 }
 /// The process table reads of the watch of `root` fail with `errno`, or
 /// work again (none). A failure that is no shortage stops the watch, as a
@@ -2624,16 +2780,33 @@ pub fn submit_line_for_key(key: &str, holdable: bool) {
     };
     // Read outside the lock: the sampler waits for it.
     let alive = root.map(sampling::live_groups).unwrap_or_default();
-    state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .submissions
-        .submit(holdable, std::time::Instant::now(), &alive);
+    let control = {
+        let mut observation = state.lock().unwrap_or_else(|e| e.into_inner());
+        observation
+            .submissions
+            .submit(holdable, std::time::Instant::now(), &alive);
+        observation.control.clone()
+    };
+    if let Some(control) = control {
+        let _ = control.send(WatchCommand::Wake);
+    }
 }
 
 /// The shell of the terminal bound to `key` started the next accepted line.
 pub fn line_started_for_key(key: &str) {
-    with_submissions_for_key(key, |lines| lines.line_started(std::time::Instant::now()));
+    let Some(state) = observation_for_key(key) else {
+        return;
+    };
+    let control = {
+        let mut observation = state.lock().unwrap_or_else(|e| e.into_inner());
+        observation
+            .submissions
+            .line_started(std::time::Instant::now());
+        observation.control.clone()
+    };
+    if let Some(control) = control {
+        let _ = control.send(WatchCommand::Wake);
+    }
 }
 
 /// The shell is back at its prompt; `jobs` are the process groups of its job

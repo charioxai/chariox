@@ -54,7 +54,7 @@ const script = [
   '  case $storage in "$e"/*) copy "$e" "$2${e#"$1"}";; *) /usr/bin/mount --rbind "$e" "$2${e#"$1"}";; esac',
   'done; }',
   'copy "" "$new"; mkdir "$new/.old"; "$pivot" "$new" "$new/.old"; cd /; /usr/bin/umount -l /.old; rmdir /.old; rmdir "$temporary/.root" || :; umask "$mask"',
-  '/usr/bin/mount -t overlay overlay -o "lowerdir=$layer:/etc" /etc; /usr/bin/mount --bind "$temporary" /tmp; export TMPDIR=/tmp; exec "$launcher" --user --map-user="$uid" --map-group="$gid" -- "$@"',
+  '/usr/bin/mount -t overlay overlay -o "lowerdir=$layer:/etc" /etc; /usr/bin/mount --rbind "$temporary" /tmp; export TMPDIR=/tmp; exec "$launcher" --user --map-user="$uid" --map-group="$gid" -- "$@"',
 ].join("\n");
 function requireStorageRoot(storage) {
   if (typeof storage !== "string" || !storage.startsWith("/") || storage === "/" || storage.includes("\0") || storage.split("/").some(part => part === "." || part === "..")) throw new Error("MP-11: missing or invalid WASM App storage root");

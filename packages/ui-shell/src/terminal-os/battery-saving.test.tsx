@@ -6,6 +6,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
 import { id, mount, type FakeKernel } from "./shell-test-support.js"
+import { batteryModeStyles } from "./battery-mode.js"
 
 const url = "https://app.test/terminal?kiosk=1&top_inset=32&machine=k1"
 const entries = [{ kernelId: id("k1"), machineId: "machine-1", displayName: "Phone", issuer: "cloud", presence: "online" }] as const
@@ -107,4 +108,16 @@ test("another screen that shows the phone's machine is not asked and counts noth
   const banner = await shown(doc, "[data-notification-banner]")
   assert.match(banner.textContent ?? "", /The SIM card needs its PIN/)
   assert.doesNotMatch(doc.body.textContent ?? "", /battery saving/i)
+})
+
+test("battery-saving styles throttle the current live-talk button and speaking wave selectors", () => {
+  assert.equal(batteryModeStyles.includes(".voice-pill-dot"), false)
+  assert.equal(
+    batteryModeStyles.includes('.prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state]'),
+    true,
+  )
+  assert.equal(
+    batteryModeStyles.includes('.prompt-icon-button[data-action="toggle-voice-conversation"][data-voice-state="speaking"] .voice-bar'),
+    true,
+  )
 })

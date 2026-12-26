@@ -140,8 +140,8 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   const current = controller.current
   // Track an in-flight New tab click so the old Tab's URL never snaps back while open() runs
   // and typing during open() transfers to the incoming Tab instead of being overwritten by google.com.
-  const [openingFrom, setOpeningFrom] = useState<{ tabId: string | null } | null>(null)
-  const openingFromRef = useRef<{ tabId: string | null } | null>(null)
+  const [openingFrom, setOpeningFrom] = useState<{ tabId: string | null; tabs: readonly string[] } | null>(null)
+  const openingFromRef = useRef<{ tabId: string | null; tabs: readonly string[] } | null>(null)
   const awaitingNewTab = openingFrom !== null && (current?.tab.tab_id ?? null) === openingFrom.tabId
   // An address being typed belongs to the Tab it was typed in: another Tab shown never inherits it.
   const editing = editingTab !== null && (editingTab.tabId === null || editingTab.tabId === current?.tab.tab_id)
@@ -289,8 +289,9 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   // many Tabs scroll in the strip; the shown one is kept in view.
   const strip = useRef<HTMLDivElement>(null)
   const panelId = useId()
-  useEffect(() => { strip.current?.querySelector("[data-selected]")?.scrollIntoView({ block: "nearest", inline: "nearest" }) }, [current?.tab.tab_id, open])
+  useEffect(() => { strip.current?.querySelector("[data-selected]")?.scrollIntoView({ block: "nearest", inline: "nearest" }) }, [current?.tab.tab_id, awaitingNewTab, open])
   const tabs = controller.closing.size === 0 ? controller.tabs : controller.tabs.filter(tab => !controller.closing.has(tab.tab_id))
+  const comingTab = awaitingNewTab && tabs.length > 0 && tabs.every(tab => openingFrom.tabs.includes(tab.tab_id))
   // (BROWSER-UX-14): with a kernel band (519), Chrome's own tab strip and
   // omnibox replace the client-built ones. The band subscription is held by one Tab per
   // window epoch (it survives that Tab's close); the kernel routes its input to the active Tab.
@@ -360,9 +361,9 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   }
   const currentKey = current ? viewKey(current) : null
   const shownKey = shown ? viewKey(shown) : null
-  // Row 2253: while suspended (phone off-screen, locked, or dark), keep ONLY the single foreground page that was
-  // already mounted and painted when suspension began; never mount a different tab while suspended, and drop
-  // unmounted background tabs from paintedKeys so switching to them later shows loading until they repaint.
+  // Row 2253: while suspended (phone off-screen, locked, or dark), keep the pages that were already mounted and painted when
+  // suspension began, without a stream; never mount a tab while suspended. Row 2285: the tabs behind the shown one are kept
+  // too: dropped, each of them would be copied in full, all at the same moment, when the person comes back to one of them.
   const suspendedKeyRef = useRef<string | null>(null)
   const suspendedControllerRef = useRef(controller)
   if (suspendedControllerRef.current !== controller) {
@@ -376,9 +377,10 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
   }
   const suspendedKept = suspendSurfaces && suspendedKeyRef.current && shown && shownKey === suspendedKeyRef.current ? shown : null
   // One stable DOM order (moving an iframe reloads it): oldest attachment first.
+  const oldestFirst = (a: BrowserView, b: BrowserView) => (a.attachmentRevision ?? 0) - (b.attachmentRevision ?? 0)
   const layers = suspendSurfaces
-    ? (suspendedKept ? [suspendedKept] : [])
-    : [...front, ...background].sort((a, b) => (a.attachmentRevision ?? 0) - (b.attachmentRevision ?? 0))
+    ? [...(suspendedKept ? [suspendedKept] : []), ...background.filter(view => paintedKeys.current.has(viewKey(view)))].sort(oldestFirst)
+    : [...front, ...background].sort(oldestFirst)
   const mountedKeys = new Set(layers.map(viewKey))
   for (const key of paintedKeys.current) {
     if (!mountedKeys.has(key)) paintedKeys.current.delete(key)
@@ -459,11 +461,25 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     )
   }
   const openNewTab = () => {
+    if (controller.busy || controller.homeOpening) return
     cancelPendingClaim()
-    const from = { tabId: controller.current?.tab.tab_id ?? null }
+    const from = { tabId: controller.current?.tab.tab_id ?? null, tabs: tabs.map(tab => tab.tab_id) }
     openingFromRef.current = from; setOpeningFrom(from)
     setEditing(false); setSubmitted(null); setUrl(""); selectNewTabAddress.current = true
-    void controller.open().then(() => address.current?.focus())
+    void controller.open().then(
+      () => {
+        if (openingFromRef.current === from && (controller.current?.tab.tab_id ?? null) === from.tabId) {
+          openingFromRef.current = null; setOpeningFrom(null); selectNewTabAddress.current = false
+          return
+        }
+        address.current?.focus()
+      },
+      () => {
+        if (openingFromRef.current === from) {
+          openingFromRef.current = null; setOpeningFrom(null); selectNewTabAddress.current = false
+        }
+      },
+    )
   }
   const closeTab = (tabId?: string) => {
     if (!tabId || pendingClaim.current?.tabId === tabId) cancelPendingClaim()
@@ -534,9 +550,8 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
     {phone ? null : native ? (embedded ? null : <div className="kernel-browser-sessionbar">{session}</div>) : <><div className="kernel-browser-tabstrip">
       <div className="kernel-browser-tabs" role="tablist" aria-label="Browser tabs" ref={strip} onKeyDown={event => tabStripKey(event, tab => { closeTab(tab) })}
         onWheel={event => { if (!event.deltaX) event.currentTarget.scrollLeft += event.deltaY }}>
-        {opening && !tabs.length ? <div className="kernel-browser-tab" data-selected><button type="button" role="tab" aria-selected aria-busy disabled>New Tab</button></div> : null}
         {tabs.map(tab => {
-          const selected = current?.tab.tab_id === tab.tab_id, label = tabLabel(tab)
+          const selected = !comingTab && current?.tab.tab_id === tab.tab_id, label = tabLabel(tab)
           const tabAgent = controller.agentIn(tab.tab_id)
           const tabAgentLine = tabAgent ? agentLine?.(tabAgent) : undefined
           const agentName = tabAgentLine?.name ?? tabAgent?.display_label
@@ -566,7 +581,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
               if (fromId && fromId !== tab.tab_id) controller.moveTab(fromId, tab.tab_id, place)
             }}
             onDragEnd={() => { setDraggingTabId(null); setDropTarget(null) }}>
-            <button type="button" role="tab" id={`${panelId}-${tab.tab_id}`} aria-selected={selected} aria-controls={selected ? panelId : undefined} tabIndex={(current ? selected : tab === tabs[0]) ? 0 : -1} data-tab-id={tab.tab_id} title={agentName ? `${label} (${agentName}) — ${tab.url}` : `${label} — ${tab.url}`} onClick={() => { activateTab(tab.tab_id) }}
+            <button type="button" role="tab" id={`${panelId}-${tab.tab_id}`} aria-selected={selected} aria-controls={selected ? panelId : undefined} tabIndex={(current ? current.tab.tab_id === tab.tab_id : tab === tabs[0]) ? 0 : -1} data-tab-id={tab.tab_id} title={agentName ? `${label} (${agentName}) — ${tab.url}` : `${label} — ${tab.url}`} onClick={() => { activateTab(tab.tab_id) }}
               onPointerEnter={selected ? undefined : () => { clearTimeout(hoverWarm.current); hoverWarm.current = setTimeout(() => controller.prewarm(tab.tab_id), HOVER_WARM_MS) }} onPointerLeave={() => clearTimeout(hoverWarm.current)}>
               {headerAvailable && tab.favicon_png_base64 ? <img className="kernel-browser-tab-icon" src={`data:image/png;base64,${tab.favicon_png_base64}`} width={16} height={16} alt="" /> : <IconWorld className="kernel-browser-tab-icon" size={16} aria-hidden="true" />}
               <span className="kernel-browser-tab-title">{label}</span>
@@ -580,6 +595,7 @@ export function KernelBrowserModal({ controller, open, suspendSurfaces = false, 
             <button type="button" className="kernel-browser-tab-close" draggable={false} aria-label={`Close tab ${label}`} aria-hidden="true" tabIndex={-1} title="Close tab" onMouseDown={event => event.stopPropagation()} onDragStart={event => { event.preventDefault(); event.stopPropagation() }} onClick={() => { closeTab(tab.tab_id) }}>×</button>
           </div>
         })}
+        {(opening && !tabs.length) || comingTab ? <div className="kernel-browser-tab" data-selected data-opening-tab><button type="button" role="tab" aria-selected aria-busy disabled><IconWorld className="kernel-browser-tab-icon" size={16} aria-hidden="true" /><span className="kernel-browser-tab-title">New Tab</span></button></div> : null}
       </div>
       <button type="button" className="kernel-browser-new-tab" aria-label="New tab" title="New tab" disabled={controller.busy || controller.homeOpening} onClick={openNewTab}>+</button>
     </div>

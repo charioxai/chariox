@@ -3,6 +3,7 @@
 import { memo, type HTMLAttributes } from "react"
 import type { RoomAgent } from "@chariox/terminal-domain"
 
-export const AgentDot = memo(function AgentDot({ status, ...attributes }: { readonly status: RoomAgent["status"] } & HTMLAttributes<HTMLSpanElement>) {
-  return <span className={`agent-dot ${status}`} aria-hidden="true" {...attributes}>{status === "error" ? "E" : ""}</span>
+export const AgentDot = memo(function AgentDot({ status, label, ...attributes }: { readonly status: RoomAgent["status"]; readonly label?: boolean } & HTMLAttributes<HTMLSpanElement>) {
+  const worded = Boolean(label && status === "error")
+  return <span className={`agent-dot ${status}${worded ? " agent-dot-labeled" : ""}`} aria-hidden="true" {...attributes}>{worded ? "Error" : ""}</span>
 })
