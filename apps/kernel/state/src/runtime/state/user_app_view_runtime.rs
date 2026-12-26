@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Owner-scoped native user-domain App views over shared request transport.
 use super::{
     app_view_runtime::{origin_label, view_assets},
@@ -1305,6 +1307,29 @@ impl KernelRuntimeState {
         )
     }
 
+    /// The assistant behind `caller`, when an assistant sent a request through its run's reach.
+    pub fn assistant_caller_for(
+        &self,
+        caller: &crate::runtime::command::KernelCaller,
+    ) -> Option<(
+        crate::runtime::state::reach::ReachCaller,
+        crate::agent::AgentInstance,
+    )> {
+        if caller.metaagent_id.is_some()
+            || caller.connection_class != Some(crate::local::KernelConnectionClass::KernelAgent)
+            || !caller
+                .caller_id
+                .starts_with(crate::runtime::state::reach::REACH_PREFIX)
+        {
+            return None;
+        }
+        let reach = self.reach_for_id(&caller.caller_id)?;
+        let agent = self.owned.agent_store.get_agent(&reach.agent_id).ok()?;
+        self.owned
+            .is_assistant_agent(&agent)
+            .then_some((reach, agent))
+    }
+
     /// The assistant behind `command`, when an assistant sent it through its run's reach.
     pub fn assistant_caller(
         &self,
@@ -1313,11 +1338,7 @@ impl KernelRuntimeState {
         crate::runtime::state::reach::ReachCaller,
         crate::agent::AgentInstance,
     )> {
-        let reach = self.reach_for_id(&command.reach_caller_id()?)?;
-        let agent = self.owned.agent_store.get_agent(&reach.agent_id).ok()?;
-        self.owned
-            .is_assistant_agent(&agent)
-            .then_some((reach, agent))
+        self.assistant_caller_for(&command.caller)
     }
 
     /// Names the Assistant that originated `command`, or `None` when the person acted directly.
