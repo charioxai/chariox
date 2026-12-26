@@ -2041,7 +2041,9 @@ async fn row_2224_place_for_agent_with_no_credit_and_no_local_voice_refuses_befo
         other => panic!("expected call_no_voice_ready, got {other:?}"),
     }
 
-    let modem_calls = phone.modem.list_calls("0").await.unwrap();
+    let modem_calls = super::modem::ModemBackend::list_calls(phone.modem.as_ref(), "0")
+        .await
+        .unwrap();
     assert!(
         modem_calls.is_empty(),
         "modem must never dial when neither live nor local voice can speak: {modem_calls:?}"

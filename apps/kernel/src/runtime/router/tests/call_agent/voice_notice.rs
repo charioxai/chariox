@@ -76,8 +76,11 @@ fn row_1965_a_person_who_never_set_up_a_live_voice_is_not_told_on_every_call() {
 fn row_2224_no_voice_blocks_ringing_card_and_refuses_answer_and_place_without_false_notice() {
     crate::test_support::isolated_env_test!();
     let rig = Rig::new("call-agent-2224-no-voice");
-    let calls = rig.harness.runtime_state().calls();
-    calls.test_voice().set_cascade_ready(false);
+    rig.harness
+        .runtime_state()
+        .calls()
+        .test_voice()
+        .set_cascade_ready(false);
 
     // 1. Live voice off (Standard) + no local voice: status is Unavailable, ringing card omits
     //    `agent_answers`, and direct Answer/Place refuse before accepting/dialing.
