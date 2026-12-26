@@ -124,26 +124,6 @@ impl KernelRuntimeState {
         self.owned.device.handle(command).await
     }
 
-    /// Whether `caller` is one of this kernel owner's own Chariox agents (locally or forwarded
-    /// from another kernel of the owner), and not an outside agent or acting on a guest's turn.
-    pub fn is_owners_own_agent(&self, caller: &KernelCommand) -> bool {
-        let user = crate::runtime::command::command_caller_user_id(caller);
-        if !self.acts_for_kernel_owner(&user) {
-            return false;
-        }
-        match &caller.forwarded_for_agent {
-            Some(crate::runtime::command::ForwardedAgent::InChariox { .. }) => true,
-            Some(crate::runtime::command::ForwardedAgent::OutsideChariox) => false,
-            None => {
-                caller.caller.connection_class == Some(KernelConnectionClass::KernelAgent)
-                    && !self
-                        .agent_behind(caller)
-                        .or_else(|| caller.caller.metaagent_id.clone())
-                        .is_some_and(|agent_id| self.agent_sends_for_a_guest(&agent_id))
-            }
-        }
-    }
-
     fn is_owner_terminal_or_own_agent(&self, caller: &KernelCommand) -> bool {
         let user = crate::runtime::command::command_caller_user_id(caller);
         (caller.forwarded_for_agent.is_none()
