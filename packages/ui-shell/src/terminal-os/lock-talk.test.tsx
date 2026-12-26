@@ -307,3 +307,60 @@ test("row 2429: unlocked phone keeps focused agent over an open App, renders com
   await emitLock({ ...lock, talk: undefined })
   assert.equal(shell.doc.querySelector("[data-unlocked-talk]"), null, "panel disappears once ended")
 })
+
+test("Row 2501: unlocked Nothing heard. clears on the next press or touch opening something else, without blocking it", async t => {
+  const shell = await mount(t, { compact: true, localKernelId: id("k1"), url: "http://127.0.0.1:44123/terminal?local_ui=1&kiosk=1&top_inset=28" })
+  const asked: Record<string, unknown>[] = []
+  const lock: Record<string, unknown> = { ...locked, locked: false, chariox_locked: false }
+  const send = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async function<T>(request: Parameters<typeof send>[0]): Promise<T> {
+    const command = (request as { Device?: { command?: Record<string, unknown> } }).Device?.command
+    if (command?.op !== "lock") return send<T>(request)
+    asked.push(command)
+    return { Device: { result: { op: "lock", lock } } } as T
+  }
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1094 }))
+  const emitLock = async (next: Record<string, unknown>) => {
+    await act(async () => {
+      shell.kernel.emit({
+        event: "kernel_resource_changed",
+        resource: "device_area",
+        params: { area: "lock" },
+        revision: JSON.stringify(next),
+        body: { snapshot: { data: { result: { op: "lock", lock: next } } } },
+      } as never)
+    })
+  }
+  const talkStops = () => asked.filter(c => c.action === "talk" && c.on === false).length
+
+  // Non-nothing_heard states (e.g. answered) stay visible when the user presses elsewhere to scroll/read.
+  const win = shell.doc.defaultView!
+  await emitLock({ ...lock, talk: { state: "answered", agent: "Sol", words: "Time?", answer: "Noon." } })
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk='answered']")), true)
+  await act(async () => { shell.doc.body.dispatchEvent(new win.Event("pointerdown", { bubbles: true })) })
+  assert.equal(talkStops(), 0, "answered panel must not dismiss on unrelated pointerdown")
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk='answered']")), true)
+
+  // When nobody spoke, "Nothing heard." clears on the next press (pointerdown + click deduplicated to one talk:false).
+  await emitLock({ ...lock, talk: { state: "nothing_heard", agent: "Sol", words: "" } })
+  assert.equal(shell.doc.querySelector("[data-unlocked-talk-status]")?.textContent, "Nothing heard.")
+  await act(async () => {
+    shell.doc.body.dispatchEvent(new win.Event("pointerdown", { bubbles: true }))
+    shell.doc.body.dispatchEvent(new win.MouseEvent("click", { bubbles: true }))
+  })
+  assert.equal(talkStops(), 1, "pointerdown + click from one press must clear Nothing heard. exactly once")
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk]")), false, "Nothing heard. must clear immediately on the press")
+  await emitLock({ ...lock, talk: undefined })
+
+  // Any touch that opens something else (e.g. a dock app) clears Nothing heard. AND still opens the tapped item.
+  await emitLock({ ...lock, talk: { state: "nothing_heard", agent: "Sol", words: "" } })
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk='nothing_heard']")), true)
+  const dockTarget = shell.doc.querySelector<HTMLElement>("[data-dock-item='browser'], [data-dock-item='files'], [data-dock-item='settings']")
+  assert.equal(Boolean(dockTarget), true, "dock target must exist")
+  let clickedTarget = false
+  dockTarget!.addEventListener("click", () => { clickedTarget = true }, { once: true })
+  await shell.click("[data-dock-item='browser'], [data-dock-item='files'], [data-dock-item='settings']")
+  assert.equal(talkStops(), 2, "touching another control must clear Nothing heard.")
+  assert.equal(clickedTarget, true, "clearing Nothing heard. must not swallow the touch that opens something else")
+  assert.equal(Boolean(shell.doc.querySelector("[data-unlocked-talk]")), false, "Nothing heard. disappears immediately")
+})

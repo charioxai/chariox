@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 2429: compact non-destructive talk panel over an unlocked phone's open App or Browser.
-import { memo, useLayoutEffect, useMemo, useRef, useState } from "react"
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { IconMicrophone, IconPlayerStop, IconX } from "@tabler/icons-react"
 import { deviceLockRequest, type KernelId, type LockTalk, type Navigator } from "@chariox/terminal-domain"
 
@@ -166,12 +166,15 @@ export const UnlockedTalkPanel = memo(function UnlockedTalkPanel({
   useHeadStyle("unlocked-talk", unlockedTalkStyles)
 
   const [stopping, setStopping] = useState(false)
+  const stoppingRef = useRef(false)
+  const panelRef = useRef<HTMLElement>(null)
   const textRef = useRef<HTMLDivElement>(null)
   const running = isTalkRunning(talk.state)
   const listening = talk.state === "listening"
   const levels = useMemo(() => (talk.levels?.length ? talk.levels.map(level => level / 100) : restingLevels), [talk.levels])
 
   useLayoutEffect(() => {
+    stoppingRef.current = false
     setStopping(false)
   }, [talk.state])
 
@@ -180,20 +183,43 @@ export const UnlockedTalkPanel = memo(function UnlockedTalkPanel({
   }, [talk.answer])
 
   const onDismiss = () => {
-    if (stopping) return
+    if (stoppingRef.current) return
+    stoppingRef.current = true
     setStopping(true)
     void navigator
       .requestKernel(kernelId, deviceLockRequest({ action: "talk", on: false }) as unknown as Record<string, unknown>)
       .catch(error => {
+        stoppingRef.current = false
         setStopping(false)
         reportUiError("device.lock.talk", error)
       })
   }
 
+  const dismissRef = useRef(onDismiss)
+  dismissRef.current = onDismiss
+
+  // Row 2501: once nobody spoke, the next press or any touch opening something else clears "Nothing heard." without swallowing it.
+  useEffect(() => {
+    if (talk.state !== "nothing_heard" || stopping) return
+    const doc = panelRef.current?.ownerDocument ?? document
+    const clear = () => dismissRef.current()
+    doc.addEventListener("pointerdown", clear, true)
+    doc.addEventListener("click", clear, true)
+    doc.addEventListener("keydown", clear, true)
+    return () => {
+      doc.removeEventListener("pointerdown", clear, true)
+      doc.removeEventListener("click", clear, true)
+      doc.removeEventListener("keydown", clear, true)
+    }
+  }, [talk.state, stopping])
+
+  if (talk.state === "nothing_heard" && stopping) return null
+
   const hasText = Boolean(talk.words || talk.answer)
 
   return (
     <section
+      ref={panelRef}
       className="unlocked-talk-panel"
       role="region"
       aria-label={talk.agent ? `Talk to ${talk.agent}` : "Voice talk"}
