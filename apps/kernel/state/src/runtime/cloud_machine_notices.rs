@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::error::DaemonError;
 use crate::local::{ControlPlaneRequest, ControlPlaneResponse};
 use crate::runtime::person_inbox::cloud_machine::needs_watching;
+use crate::runtime::projection::DaemonConfigProjectionStore;
 use crate::runtime::state::KernelRuntimeState;
 
 /// How often the owner's machines are read while one can report an event (Miguel 11-25 03:0xZ: ok).
@@ -15,18 +16,17 @@ const READ_INTERVAL: Duration = Duration::from_secs(30);
 /// A failed read waits twice as long each time, up to this.
 const MAX_FAILURE_DELAY: Duration = Duration::from_secs(300);
 
-use chariox_kernel_base::boundary_helpers::CLOUD_MACHINE_NOTICES_WAKE as WAKE;
-
-/// The kernel's Cloud enrollment changed (linked, re-linked, unlinked): the owner's machines are
-/// read again, or the watcher goes back to waiting when there is no enrollment.
-pub use chariox_kernel_base::boundary_helpers::enrollment_changed;
-
 /// A request through this kernel that can change the owner's machines. Held for the length of the
 /// request; the owner's machines are read after it ends.
-pub struct MachinesMayHaveChanged;
+pub struct MachinesMayHaveChanged {
+    config_projection: DaemonConfigProjectionStore,
+}
 
 /// Reads of the machine list, a machine or a job change nothing and wake nothing.
-pub fn after(request: &ControlPlaneRequest) -> Option<MachinesMayHaveChanged> {
+pub fn after(
+    state: &KernelRuntimeState,
+    request: &ControlPlaneRequest,
+) -> Option<MachinesMayHaveChanged> {
     use ControlPlaneRequest::*;
     matches!(
         request,
@@ -38,12 +38,14 @@ pub fn after(request: &ControlPlaneRequest) -> Option<MachinesMayHaveChanged> {
             | StartSavedState { .. }
             | DeleteSavedState { .. }
     )
-    .then_some(MachinesMayHaveChanged)
+    .then(|| MachinesMayHaveChanged {
+        config_projection: state.owned.config_projection.clone(),
+    })
 }
 
 impl Drop for MachinesMayHaveChanged {
     fn drop(&mut self) {
-        WAKE.notify_one();
+        self.config_projection.wake_cloud_machine_notices();
     }
 }
 
@@ -57,6 +59,10 @@ impl KernelRuntimeState {
     pub async fn run_cloud_machine_notices(&self) {
         let mut failures = 0u32;
         loop {
+            let generation = self
+                .owned
+                .config_projection
+                .cloud_machine_notices_generation();
             match crate::runtime::cpu_attribution::instrument_future(
                 crate::runtime::cpu_attribution::CpuSubsystem::Pollers,
                 self.read_cloud_machines(),
@@ -65,11 +71,15 @@ impl KernelRuntimeState {
             {
                 Ok(Watch::Poll) => {
                     failures = 0;
-                    self.wait_or_machine_request(READ_INTERVAL).await;
+                    self.wait_or_machine_request(generation, READ_INTERVAL)
+                        .await;
                 }
                 Ok(Watch::Idle) => {
                     failures = 0;
-                    WAKE.notified().await;
+                    self.owned
+                        .config_projection
+                        .wait_for_cloud_machine_notices_wake(generation)
+                        .await;
                 }
                 Err(error) => {
                     failures = failures.saturating_add(1);
@@ -80,16 +90,20 @@ impl KernelRuntimeState {
                             serde_json::json!({ "error": error.to_string() }),
                         );
                     }
-                    self.wait_or_machine_request(failure_delay(failures)).await;
+                    self.wait_or_machine_request(generation, failure_delay(failures))
+                        .await;
                 }
             }
         }
     }
 
-    async fn wait_or_machine_request(&self, delay: Duration) {
+    async fn wait_or_machine_request(&self, seen_generation: u64, delay: Duration) {
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
-            _ = WAKE.notified() => {}
+            _ = self
+                .owned
+                .config_projection
+                .wait_for_cloud_machine_notices_wake(seen_generation) => {}
         }
     }
 
@@ -148,5 +162,38 @@ mod tests {
     fn failed_reads_wait_longer_each_time_up_to_the_cap() {
         let waits: Vec<_> = (1..=6).map(|n| failure_delay(n).as_secs()).collect();
         assert_eq!(waits, [30, 60, 120, 240, 300, 300]);
+    }
+
+    #[tokio::test]
+    async fn enrollment_wake_is_scoped_to_each_kernel_and_survives_in_flight_read() {
+        let kernel_a = DaemonConfigProjectionStore::new(crate::config::DaemonConfig::for_tests());
+        let kernel_b = DaemonConfigProjectionStore::new(crate::config::DaemonConfig::for_tests());
+
+        let gen_a = kernel_a.cloud_machine_notices_generation();
+        let gen_b = kernel_b.cloud_machine_notices_generation();
+
+        // A wake on kernel_b must not wake kernel_a or steal its permit.
+        kernel_b.wake_cloud_machine_notices();
+        assert_eq!(kernel_a.cloud_machine_notices_generation(), gen_a);
+        assert_ne!(kernel_b.cloud_machine_notices_generation(), gen_b);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(50),
+                kernel_a.wait_for_cloud_machine_notices_wake(gen_a),
+            )
+            .await
+            .is_err(),
+            "kernel_b's wake must not wake kernel_a"
+        );
+
+        // An enrollment change arriving while kernel_a's read is in flight (after gen_a was
+        // sampled and before wait_for_cloud_machine_notices_wake is entered) is never lost.
+        kernel_a.wake_cloud_machine_notices();
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            kernel_a.wait_for_cloud_machine_notices_wake(gen_a),
+        )
+        .await
+        .expect("kernel_a must wake immediately when its generation already advanced");
     }
 }

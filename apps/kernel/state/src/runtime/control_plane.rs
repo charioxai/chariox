@@ -190,7 +190,7 @@ pub async fn execute(
     gateway: &crate::runtime::kernel_gateway::KernelGateway,
     request: &ControlPlaneRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let _machines_read_after = crate::runtime::cloud_machine_notices::after(request);
+    let _machines_read_after = crate::runtime::cloud_machine_notices::after(state, request);
     let mut request = request;
     let replayed: ControlPlaneRequest;
     let capabilities = matches!(request, ControlPlaneRequest::Capabilities {});

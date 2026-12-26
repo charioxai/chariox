@@ -30,6 +30,7 @@ impl KernelRuntimeState {
     ) -> Result<Vec<crate::terminal::TerminalOutputRecord>, DaemonError> {
         let owned = &self.owned;
         let mut records = Vec::new();
+        let mut published_closing_output = false;
         for finished in owned
             .provider_store
             .drain_finished_structured_output_poll_jobs_for_run(provider_run_id)
@@ -65,6 +66,12 @@ impl KernelRuntimeState {
                 )
                 .await?,
             );
+            published_closing_output = true;
+        }
+        // Closing batches carry only chunks, so publish_prepared_owned_structured_output_batch
+        // does not flush on prompt/terminal settlement. Flush before the ended run stops polling.
+        if published_closing_output {
+            self.flush_provider_history(provider_run_id).await?;
         }
         records.extend(
             owned
