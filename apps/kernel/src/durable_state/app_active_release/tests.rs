@@ -220,3 +220,380 @@ fn active_release_metadata_cache_verifies_once_and_invalidates_on_upgrade_trust_
     );
     assert_eq!(store.active_release_cache.cached_entry_count(), 0);
 }
+
+fn signed_v2_contract_fixture(
+    version: &str,
+    contract_version: u32,
+) -> (Vec<u8>, chariox_app_package::TrustedPublisher) {
+    use chariox_app_package::v2::{
+        ActionDoes, AgentActionGroup, Build, ManifestV2, RequiredFeature, RuntimeV2,
+    };
+    use chariox_app_package::{Capabilities, Limits, Publisher, TrustedPublisher, Ui};
+    use ed25519_dalek::SigningKey;
+    use std::collections::BTreeMap;
+
+    let key = SigningKey::from_bytes(&[91u8; 32]);
+    let publisher = TrustedPublisher {
+        publisher_id: "com.example.row2350".into(),
+        key_id: "k1".into(),
+        public_key: key.verifying_key(),
+    };
+    let manifest = ManifestV2 {
+        schema: "chariox.app.v2".into(),
+        app_id: "com.example.row2350.notes".into(),
+        version: version.into(),
+        display_name: Some("Legacy Notes".into()),
+        icon: None,
+        publisher: Publisher {
+            id: publisher.publisher_id.clone(),
+            key_id: publisher.key_id.clone(),
+            name: "Row 2350 Publisher".into(),
+        },
+        app_contract_version: contract_version,
+        resource_policy: "chariox.app.resources.v1".into(),
+        world: None,
+        broker_contract: Some("1.1.0".into()),
+        required_features: vec![RequiredFeature::NodeV8],
+        runtime: RuntimeV2::Node {
+            entry: "runtime/index.mjs".into(),
+        },
+        build: Build {
+            language: "javascript".into(),
+            toolchain: "node-lts@24".into(),
+            sdk_version: "0.1.0".into(),
+        },
+        ui: Some(Ui {
+            entry: "ui/index.html".into(),
+            agent_panel: None,
+            links: Default::default(),
+            window_mode: Default::default(),
+        }),
+        tools: Some("schemas/tools.json".into()),
+        events: None,
+        actions: None,
+        ui_actions: None,
+        agent_actions: vec![AgentActionGroup {
+            id: "all".into(),
+            name: "Use Notes".into(),
+            does: ActionDoes::Read,
+            labels: Default::default(),
+            per: Vec::new(),
+            actions: vec!["ping".into()],
+        }],
+        capabilities: Capabilities::default(),
+        migrations: None,
+        idempotent_tools: vec!["ping".into()],
+    };
+    let tools = serde_json::json!({
+        "tools": [{
+            "name": "ping",
+            "description": "Ping",
+            "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} },
+            "outputSchema": { "type": "object", "additionalProperties": false, "properties": { "ok": { "type": "boolean" } }, "required": ["ok"] }
+        }]
+    });
+    let files = BTreeMap::from([
+        (
+            "runtime/index.mjs".into(),
+            b"export default { register(r) { r.tool('ping'); }, async callTool() { return '{\"ok\":true}'; }, async deliverEvent() { return 'null'; }, async lifecycle() { return null; }, async deliverWake() {} };".to_vec(),
+        ),
+        (
+            "ui/index.html".into(),
+            b"<!doctype html><main>Legacy Notes</main>".to_vec(),
+        ),
+        (
+            "schemas/tools.json".into(),
+            serde_json::to_vec(&tools).unwrap(),
+        ),
+    ]);
+    let bytes = chariox_app_package::v2::pack(&manifest, &files, &key, &[], &Limits::default())
+        .expect("pack v2 fixture");
+    (bytes, publisher)
+}
+
+#[test]
+fn row_2350_old_contract_active_release_reports_needs_update_and_caches_until_upgraded() {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = crate::test_temp_dir::TestTempDir::new("row-2350-old-contract");
+    let db_path = scratch.path().join("kernel.sqlite");
+    let store = DurableKernelStateStore::open_owned(db_path.clone()).unwrap();
+
+    // 1. Install a valid contract-3 package at generation 1, then replace its stored
+    // archive and SQLite active digest with a signed contract-2 package (exact state
+    // left on disk after a kernel switches from contract 2 to contract 3).
+    let (v3_bytes, publisher) =
+        signed_v2_contract_fixture("1.0.0", chariox_app_package::v2::APP_CONTRACT_VERSION_V2);
+    let verified_v3 = verify(
+        &v3_bytes,
+        &VerificationPolicy::new(
+            crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+            vec![publisher.clone()],
+        ),
+    )
+    .unwrap();
+    ReleaseStore::open_or_create(store.path())
+        .unwrap()
+        .stage(
+            &verified_v3,
+            &v3_bytes,
+            StageBudget {
+                max_stage_bytes: 2 * 1024 * 1024,
+                reserved_bytes: 2 * 1024 * 1024,
+                host_reserve_bytes: 2 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+    store
+        .mutate_app_publisher(
+            "alice",
+            AppPublisherMutation::Enroll {
+                publisher: publisher.clone(),
+                expected_revision: 0,
+                decision: TrustDecision {
+                    decision_id: "enroll-2350".into(),
+                    authority_ref: "kernel-test".into(),
+                },
+                now_ms: 1,
+            },
+        )
+        .unwrap();
+    let trust = store
+        .trusted_app_publisher("alice", &publisher.publisher_id, &publisher.key_id)
+        .unwrap();
+    let candidate_v1 = VerifiedInstallCandidate::from_verified(&verified_v3, &trust).unwrap();
+    let AppRegistryOutcome::Update(staged_v1) = store
+        .mutate_verified_app_installation(
+            "alice",
+            AppVerifiedInstallationMutation::CreateAndStage {
+                installation_id: "old-notes".into(),
+                candidate: candidate_v1,
+                now_ms: 2,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected staged first install");
+    };
+    store
+        .mutate_app_installation(
+            "alice",
+            AppRegistryMutation::Decide {
+                token: staged_v1.token.clone(),
+                decision: CapabilityDecision::Approved {
+                    approval: CapabilityApproval {
+                        decision_id: "approve-v1".into(),
+                        authority_ref: "kernel-test".into(),
+                    },
+                },
+                now_ms: 3,
+            },
+        )
+        .unwrap();
+    store
+        .mutate_app_installation(
+            "alice",
+            AppRegistryMutation::Quiesce {
+                token: staged_v1.token.clone(),
+                now_ms: 4,
+            },
+        )
+        .unwrap();
+    store
+        .mutate_app_installation(
+            "alice",
+            AppRegistryMutation::MarkPrepared {
+                token: staged_v1.token.clone(),
+                now_ms: 5,
+            },
+        )
+        .unwrap();
+    store
+        .mutate_verified_app_installation(
+            "alice",
+            AppVerifiedInstallationMutation::Commit {
+                token: staged_v1.token,
+                now_ms: 6,
+            },
+        )
+        .unwrap();
+
+    // Plant the signed contract-2 archive into the release store and point generation 1 at it.
+    let (v2_bytes, _) = signed_v2_contract_fixture("1.0.0", 2);
+    let v2_hex = format!("{:x}", Sha256::digest(&v2_bytes));
+    let v2_digest = format!("sha256:{v2_hex}");
+    let releases_dir = db_path.parent().unwrap().join(format!(
+        "app-releases-{:x}",
+        Sha256::digest(db_path.file_name().unwrap().as_encoded_bytes())
+    ));
+    let entry_dir = releases_dir.join(&v2_hex);
+    std::fs::create_dir_all(&entry_dir).unwrap();
+    let archive_path = entry_dir.join("envelope.cxapp");
+    std::fs::write(&archive_path, &v2_bytes).unwrap();
+    std::fs::set_permissions(&archive_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    std::fs::set_permissions(&entry_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let active_json: String = conn
+            .query_row(
+                "SELECT active_json FROM app_installations WHERE installation_id = 'old-notes'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut active_val: serde_json::Value = serde_json::from_str(&active_json).unwrap();
+        active_val["release"]["package_digest"] = serde_json::Value::String(v2_digest.clone());
+        conn.execute(
+            "UPDATE app_installations SET active_json = ?1 WHERE installation_id = 'old-notes'",
+            [serde_json::to_string(&active_val).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE app_installation_stage_trust SET package_digest = ?1 WHERE installation_id = 'old-notes' AND generation = 1",
+            [&v2_digest],
+        )
+        .unwrap();
+        let update_json: String = conn
+            .query_row(
+                "SELECT record_json FROM app_installation_updates WHERE installation_id = 'old-notes' AND generation = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut update_val: serde_json::Value = serde_json::from_str(&update_json).unwrap();
+        update_val["release"]["package_digest"] = serde_json::Value::String(v2_digest.clone());
+        conn.execute(
+            "UPDATE app_installation_updates SET record_json = ?1 WHERE installation_id = 'old-notes' AND generation = 1",
+            [serde_json::to_string(&update_val).unwrap()],
+        )
+        .unwrap();
+    }
+
+    // 2. Active release verification distinguishes IncompatibleContract and maps to AppUpdateRequired.
+    let active = store.active_app_release("alice", "old-notes").unwrap();
+    assert_eq!(
+        active.verify().err(),
+        Some(ActiveReleaseError::IncompatibleContract)
+    );
+    assert_eq!(
+        crate::local::AppRequestErrorCode::from(ActiveReleaseError::IncompatibleContract),
+        crate::local::AppRequestErrorCode::AppUpdateRequired
+    );
+    assert_eq!(
+        store
+            .app_view_release_without_files("alice", "old-notes")
+            .unwrap_err(),
+        crate::durable_state::app_view_assets::AppViewAssetsError::Release(
+            ActiveReleaseError::IncompatibleContract
+        )
+    );
+
+    // 3. Projection reports needs_update=true and caches the IncompatibleContract check.
+    assert_eq!(store.active_release_verify_count(), 0);
+    for _ in 0..4 {
+        assert!(store.active_app_needs_update("alice", "old-notes"));
+        let inst = store.get_app_installation("alice", "old-notes").unwrap();
+        let projected = crate::runtime::app_control::projection::installation_with_events(
+            &store, "alice", inst,
+        );
+        assert!(projected.needs_update, "projection must flag needs_update");
+    }
+    assert_eq!(
+        store.active_release_verify_count(),
+        1,
+        "IncompatibleContract result must be cached across ListAppInstallations polls"
+    );
+
+    // 4. Upgrading to a contract-3 package (v1.1.0) immediately clears needs_update.
+    let (v3_new_bytes, _) =
+        signed_v2_contract_fixture("1.1.0", chariox_app_package::v2::APP_CONTRACT_VERSION_V2);
+    let verified_new = verify(
+        &v3_new_bytes,
+        &VerificationPolicy::new(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION, vec![publisher]),
+    )
+    .unwrap();
+    ReleaseStore::open_or_create(store.path())
+        .unwrap()
+        .stage(
+            &verified_new,
+            &v3_new_bytes,
+            StageBudget {
+                max_stage_bytes: 2 * 1024 * 1024,
+                reserved_bytes: 2 * 1024 * 1024,
+                host_reserve_bytes: 2 * 1024 * 1024,
+            },
+        )
+        .unwrap();
+    let candidate_v2 = VerifiedInstallCandidate::from_verified(&verified_new, &trust).unwrap();
+    let AppRegistryOutcome::Update(staged_v2) = store
+        .mutate_verified_app_installation(
+            "alice",
+            AppVerifiedInstallationMutation::Stage {
+                installation_id: "old-notes".into(),
+                expected_generation: 1,
+                candidate: candidate_v2,
+                now_ms: 10,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected staged update");
+    };
+    store
+        .mutate_app_installation(
+            "alice",
+            AppRegistryMutation::Decide {
+                token: staged_v2.token.clone(),
+                decision: CapabilityDecision::Approved {
+                    approval: CapabilityApproval {
+                        decision_id: "approve-v2".into(),
+                        authority_ref: "kernel-test".into(),
+                    },
+                },
+                now_ms: 11,
+            },
+        )
+        .unwrap();
+    store
+        .mutate_app_installation(
+            "alice",
+            AppRegistryMutation::Quiesce {
+                token: staged_v2.token.clone(),
+                now_ms: 12,
+            },
+        )
+        .unwrap();
+    store
+        .mutate_app_installation(
+            "alice",
+            AppRegistryMutation::MarkPrepared {
+                token: staged_v2.token.clone(),
+                now_ms: 13,
+            },
+        )
+        .unwrap();
+    store
+        .mutate_verified_app_installation(
+            "alice",
+            AppVerifiedInstallationMutation::Commit {
+                token: staged_v2.token,
+                now_ms: 14,
+            },
+        )
+        .unwrap();
+
+    assert!(!store.active_app_needs_update("alice", "old-notes"));
+    let inst = store.get_app_installation("alice", "old-notes").unwrap();
+    let projected =
+        crate::runtime::app_control::projection::installation_with_events(&store, "alice", inst);
+    assert!(!projected.needs_update);
+    assert!(store
+        .app_view_release_without_files("alice", "old-notes")
+        .is_ok());
+    assert_eq!(store.active_release_verify_count(), 2);
+
+    // Restore directory write bit so TestTempDir cleanup removes the planted entry cleanly.
+    let _ = std::fs::set_permissions(&entry_dir, std::fs::Permissions::from_mode(0o700));
+    let _ = std::fs::set_permissions(&archive_path, std::fs::Permissions::from_mode(0o600));
+}

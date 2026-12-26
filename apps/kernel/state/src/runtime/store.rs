@@ -1057,6 +1057,8 @@ struct InstalledAppInfo {
     installation_id: String,
     version: String,
     generation: u64,
+    package_digest: String,
+    pending_update: bool,
 }
 
 fn collect_release_installations(
@@ -1074,6 +1076,8 @@ fn collect_release_installations(
                     installation_id: inst.installation_id,
                     version: active.release.version,
                     generation: inst.generation,
+                    package_digest: active.release.package_digest,
+                    pending_update: inst.pending_generation.is_some(),
                 },
             );
         }
@@ -1132,6 +1136,164 @@ fn store_upload_request_id(request_id: &str, package_digest: &str) -> String {
     hasher.update(package_digest.as_bytes());
     let digest = format!("{:x}", hasher.finalize());
     format!("store-upload-{}", &digest[..32])
+}
+
+fn auto_update_request_id(installation_id: &str, generation: u64, package_digest: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(installation_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(generation.to_string().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(package_digest.as_bytes());
+    let digest = format!("{:x}", hasher.finalize());
+    format!("store-contract-update-{}", &digest[..32])
+}
+
+async fn resolve_verified_catalog(
+    config: &DaemonConfig,
+) -> Result<Option<(String, SignedCatalogV1, TrustedPublisher)>, DaemonError> {
+    let store_config = &config.user_config.store;
+    if let Some(LinkedCloudStore { registry, assumed }) = linked_cloud_store(config)? {
+        match fetch_verified_catalog(registry).await {
+            // This Cloud has no Store of its own.
+            Err(DaemonError::LocalTransport { message, .. })
+                if assumed && message == CATALOG_NOT_FOUND_MESSAGE => {}
+            fetched => return Ok(Some(fetched?)),
+        }
+    }
+    let Some(registry) = resolve_store(store_config)? else {
+        return Ok(None);
+    };
+    Ok(Some(fetch_verified_catalog(registry).await?))
+}
+
+/// Automatically updates any installed Release-channel App whose active release
+/// targets an older App contract (`IncompatibleContract`) when a newer compatible
+/// release is published in the configured Store. Makes zero network requests when
+/// every installed App is already compatible.
+pub async fn auto_update_incompatible_apps(
+    config: &DaemonConfig,
+    runtime: &KernelRuntimeState,
+    owner: &str,
+) {
+    let Ok(installed) = load_installed_map(runtime, owner).await else {
+        return;
+    };
+    if installed.is_empty() {
+        return;
+    }
+    let check_store = runtime.durable_state_store().clone();
+    let check_owner = owner.to_owned();
+    let incompatible: Vec<(String, InstalledAppInfo)> = tokio::task::spawn_blocking(move || {
+        installed
+            .into_iter()
+            .filter(|(_, info)| {
+                !info.pending_update
+                    && check_store.active_app_needs_update(&check_owner, &info.installation_id)
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default();
+    if incompatible.is_empty() {
+        return;
+    }
+    let (store_url, catalog, verified_key) = match resolve_verified_catalog(config).await {
+        Ok(Some(fetched)) => fetched,
+        Ok(None) => return,
+        Err(error) => {
+            crate::logging::warn_with_fields(
+                "app.store.auto_update",
+                "Skipping automatic Store update check for incompatible Apps",
+                serde_json::json!({ "owner": owner, "error": error.to_string() }),
+            );
+            return;
+        }
+    };
+    for (app_id, info) in incompatible {
+        let Some(entry) = catalog.apps.iter().find(|entry| {
+            entry.app_id == app_id
+                && entry.version != info.version
+                && entry.package_sha256 != info.package_digest
+                && entry.min_kernel_protocol <= crate::local::LOCAL_DAEMON_PROTOCOL_VERSION
+        }) else {
+            continue;
+        };
+        let request_id = auto_update_request_id(
+            &info.installation_id,
+            info.generation,
+            &entry.package_sha256,
+        );
+        let lookup_store = runtime.durable_state_store().clone();
+        let lookup_owner = owner.to_owned();
+        let lookup_req_id = request_id.clone();
+        let already_started = tokio::task::spawn_blocking(move || {
+            matches!(
+                lookup_store.first_app_install_status(&lookup_owner, &lookup_req_id),
+                Ok(_)
+            )
+        })
+        .await
+        .unwrap_or(false);
+        if already_started {
+            continue;
+        }
+        let package_url = match resolve_package_url(&store_url, &entry.package_url) {
+            Ok(url) => url,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "app.store.auto_update",
+                    "Skipping incompatible App auto-update due to invalid package URL",
+                    serde_json::json!({ "owner": owner, "app_id": app_id, "error": error.to_string() }),
+                );
+                continue;
+            }
+        };
+        let install = StoreInstall {
+            owner: owner.to_owned(),
+            package_url,
+            package_sha256: entry.package_sha256.clone(),
+            package_bytes: entry.package_bytes,
+            verified_key: verified_key.clone(),
+            existing: Some(info),
+            request_id: request_id.clone(),
+            target_session: String::new(),
+        };
+        let run = runtime.app_control().store_installs().begin(
+            owner,
+            &app_id,
+            &entry.version,
+            &request_id,
+        );
+        match install.run(runtime, &run).await {
+            Ok(_) => run.handed_over(),
+            Err(DaemonError::LocalTransport { operation, message }) => {
+                run.failed(operation);
+                crate::logging::warn_with_fields(
+                    "app.store.auto_update",
+                    "Automatic Store update failed for incompatible App",
+                    serde_json::json!({
+                        "owner": owner,
+                        "app_id": app_id,
+                        "code": operation,
+                        "error": message,
+                    }),
+                );
+            }
+            Err(error) => {
+                run.failed("store_install_failed");
+                crate::logging::warn_with_fields(
+                    "app.store.auto_update",
+                    "Automatic Store update failed for incompatible App",
+                    serde_json::json!({
+                        "owner": owner,
+                        "app_id": app_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
+    }
 }
 
 fn join_status(
@@ -1262,31 +1424,12 @@ pub async fn execute(
             result: StoreResponse::Progress { installs },
         });
     }
-    let store_config = &config.user_config.store;
-    let mut linked_catalog = None;
-    if let Some(LinkedCloudStore { registry, assumed }) = linked_cloud_store(config)? {
-        linked_catalog = match fetch_verified_catalog(registry).await {
-            // This Cloud has no Store of its own.
-            Err(DaemonError::LocalTransport { message, .. })
-                if assumed && message == CATALOG_NOT_FOUND_MESSAGE =>
-            {
-                None
-            }
-            fetched => Some(fetched?),
-        };
-    }
-    let (store_url, catalog, verified_key) = match linked_catalog {
-        Some(fetched) => fetched,
-        None => {
-            let Some(registry) = resolve_store(store_config)? else {
-                return Ok(LocalDaemonResponse::Store {
-                    result: StoreResponse::NotConfigured {
-                        message: STORE_NOT_CONFIGURED_MESSAGE.into(),
-                    },
-                });
-            };
-            fetch_verified_catalog(registry).await?
-        }
+    let Some((store_url, catalog, verified_key)) = resolve_verified_catalog(config).await? else {
+        return Ok(LocalDaemonResponse::Store {
+            result: StoreResponse::NotConfigured {
+                message: STORE_NOT_CONFIGURED_MESSAGE.into(),
+            },
+        });
     };
     let installed = load_installed_map(runtime, &owner).await?;
 
@@ -3429,5 +3572,382 @@ pub mod tests {
             Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
             None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
         }
+    }
+
+    #[tokio::test]
+    async fn row_2350_auto_update_incompatible_apps_updates_old_contract_from_store_and_skips_compatible(
+    ) {
+        use crate::durable_state::app_installation_staging::AppVerifiedInstallationMutation;
+        use crate::durable_state::apps::{AppRegistryMutation, AppRegistryOutcome};
+        use chariox_app_package::v2::{
+            ActionDoes, AgentActionGroup, Build, ManifestV2, RequiredFeature, RuntimeV2,
+        };
+        use chariox_app_package::{
+            verify_app, Capabilities, Limits, Publisher, Ui, VerificationPolicy,
+        };
+        use chariox_app_runtime::installation::{
+            CapabilityApproval, CapabilityDecision, VerifiedInstallCandidate,
+        };
+        use chariox_app_runtime::release_store::{ReleaseStore, StageBudget};
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicUsize;
+
+        let _guard = crate::env_lock::lock();
+        let previous = std::env::var_os("CHARIOX_STORE_URL");
+        unsafe { std::env::remove_var("CHARIOX_STORE_URL") };
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        let signing = SigningKey::from_bytes(&[97u8; 32]);
+        let publisher = TrustedPublisher {
+            publisher_id: "com.example.row2350store".into(),
+            key_id: "store-k1".into(),
+            public_key: signing.verifying_key(),
+        };
+        let pub_b64 =
+            base64::engine::general_purpose::STANDARD.encode(signing.verifying_key().to_bytes());
+        let pack_app = |version: &str, contract_version: u32| -> Vec<u8> {
+            let manifest = ManifestV2 {
+                schema: "chariox.app.v2".into(),
+                app_id: "com.example.row2350store.board".into(),
+                version: version.into(),
+                display_name: Some("Store Board".into()),
+                icon: None,
+                publisher: Publisher {
+                    id: publisher.publisher_id.clone(),
+                    key_id: publisher.key_id.clone(),
+                    name: "Row 2350 Store Publisher".into(),
+                },
+                app_contract_version: contract_version,
+                resource_policy: "chariox.app.resources.v1".into(),
+                world: None,
+                broker_contract: Some("1.1.0".into()),
+                required_features: vec![RequiredFeature::NodeV8],
+                runtime: RuntimeV2::Node {
+                    entry: "runtime/index.mjs".into(),
+                },
+                build: Build {
+                    language: "javascript".into(),
+                    toolchain: "node-lts@24".into(),
+                    sdk_version: "0.1.0".into(),
+                },
+                ui: Some(Ui {
+                    entry: "ui/index.html".into(),
+                    agent_panel: None,
+                    links: Default::default(),
+                    window_mode: Default::default(),
+                }),
+                tools: Some("schemas/tools.json".into()),
+                events: None,
+                actions: None,
+                ui_actions: None,
+                agent_actions: vec![AgentActionGroup {
+                    id: "all".into(),
+                    name: "Use Board".into(),
+                    does: ActionDoes::Read,
+                    labels: Default::default(),
+                    per: Vec::new(),
+                    actions: vec!["ping".into()],
+                }],
+                capabilities: Capabilities::default(),
+                migrations: None,
+                idempotent_tools: vec!["ping".into()],
+            };
+            let tools = serde_json::json!({
+                "tools": [{
+                    "name": "ping",
+                    "description": "Ping",
+                    "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} },
+                    "outputSchema": { "type": "object", "additionalProperties": false, "properties": { "ok": { "type": "boolean" } }, "required": ["ok"] }
+                }]
+            });
+            let files = BTreeMap::from([
+                (
+                    "runtime/index.mjs".into(),
+                    b"export default { register(r) { r.tool('ping'); }, async callTool() { return '{\"ok\":true}'; }, async deliverEvent() { return 'null'; }, async lifecycle() { return null; }, async deliverWake() {} };".to_vec(),
+                ),
+                (
+                    "ui/index.html".into(),
+                    b"<!doctype html><main>Store Board</main>".to_vec(),
+                ),
+                (
+                    "schemas/tools.json".into(),
+                    serde_json::to_vec(&tools).unwrap(),
+                ),
+            ]);
+            chariox_app_package::v2::pack(&manifest, &files, &signing, &[], &Limits::default())
+                .expect("pack store fixture")
+        };
+
+        let v3_initial = pack_app("1.0.0", chariox_app_package::v2::APP_CONTRACT_VERSION_V2);
+        let v2_old = pack_app("1.0.0", 2);
+        let v3_update = pack_app("1.1.0", chariox_app_package::v2::APP_CONTRACT_VERSION_V2);
+        let v3_update_sha = format!("sha256:{:x}", Sha256::digest(&v3_update));
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = Arc::clone(&hits);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let now_ms = crate::session::unix_epoch_ms();
+        let catalog = serde_json::json!({
+            "schema": STORE_CATALOG_SCHEMA,
+            "generated_at_ms": now_ms.saturating_sub(1_000),
+            "expires_at_ms": now_ms.saturating_add(3_600_000),
+            "publisher": {
+                "id": publisher.publisher_id,
+                "name": "Row 2350 Store Publisher",
+                "key_id": publisher.key_id
+            },
+            "apps": [{
+                "app_id": "com.example.row2350store.board",
+                "display_name": "Store Board",
+                "summary": "Updated board",
+                "description": "Updated board",
+                "category": "Productivity",
+                "version": "1.1.0",
+                "publisher": {
+                    "id": publisher.publisher_id,
+                    "name": "Row 2350 Store Publisher",
+                    "key_id": publisher.key_id
+                },
+                "min_kernel_protocol": 1000,
+                "required_features": ["node_v8"],
+                "runtime_engine": "node",
+                "package_url": "/v1/packages/com.example.row2350store.board/1.1.0/board.chariox-app",
+                "package_sha256": v3_update_sha,
+                "package_bytes": v3_update.len() as u64
+            }]
+        });
+        let catalog_bytes = serde_json::to_vec(&catalog).unwrap();
+        let sig_text = base64::engine::general_purpose::STANDARD
+            .encode(signing.sign(&catalog_bytes).to_bytes());
+        let pkg_bytes = v3_update.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("");
+                if line.starts_with("GET /v1/catalog.json") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        catalog_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&catalog_bytes);
+                } else if line.starts_with("GET /v1/catalog.sig") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        sig_text.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(sig_text.as_bytes());
+                } else if line.starts_with(
+                    "GET /v1/packages/com.example.row2350store.board/1.1.0/board.chariox-app",
+                ) {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        pkg_bytes.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(&pkg_bytes);
+                }
+            }
+        });
+
+        let mut config = DaemonConfig::for_tests();
+        config.user_config.store = UserStoreConfig {
+            url: Some(format!("http://{addr}")),
+            publisher_id: Some(publisher.publisher_id.clone()),
+            key_id: Some(publisher.key_id.clone()),
+            public_key_base64: Some(pub_b64),
+        };
+        let runtime = build_store_test_runtime(&config);
+        let store = runtime.durable_state_store().clone();
+
+        // Install a compatible contract-3 release at generation 1.
+        let verified_initial = verify_app(
+            &v3_initial,
+            &VerificationPolicy::new(
+                crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+                vec![publisher.clone()],
+            ),
+        )
+        .unwrap();
+        ReleaseStore::open_or_create(store.path())
+            .unwrap()
+            .stage(
+                &verified_initial,
+                &v3_initial,
+                StageBudget {
+                    max_stage_bytes: 2 * 1024 * 1024,
+                    reserved_bytes: 2 * 1024 * 1024,
+                    host_reserve_bytes: 2 * 1024 * 1024,
+                },
+            )
+            .unwrap();
+        store
+            .mutate_app_publisher(
+                "alice",
+                AppPublisherMutation::Enroll {
+                    publisher: publisher.clone(),
+                    expected_revision: 0,
+                    decision: TrustDecision {
+                        decision_id: "enroll-store-2350".into(),
+                        authority_ref: "kernel-test".into(),
+                    },
+                    now_ms: 1,
+                },
+            )
+            .unwrap();
+        let trust = store
+            .trusted_app_publisher("alice", &publisher.publisher_id, &publisher.key_id)
+            .unwrap();
+        let candidate = VerifiedInstallCandidate::from_verified(&verified_initial, &trust).unwrap();
+        let AppRegistryOutcome::Update(staged) = store
+            .mutate_verified_app_installation(
+                "alice",
+                AppVerifiedInstallationMutation::CreateAndStage {
+                    installation_id: "store-board".into(),
+                    candidate,
+                    now_ms: 2,
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected staged first install");
+        };
+        store
+            .mutate_app_installation(
+                "alice",
+                AppRegistryMutation::Decide {
+                    token: staged.token.clone(),
+                    decision: CapabilityDecision::Approved {
+                        approval: CapabilityApproval {
+                            decision_id: "approve-store-v1".into(),
+                            authority_ref: "kernel-test".into(),
+                        },
+                    },
+                    now_ms: 3,
+                },
+            )
+            .unwrap();
+        store
+            .mutate_app_installation(
+                "alice",
+                AppRegistryMutation::Quiesce {
+                    token: staged.token.clone(),
+                    now_ms: 4,
+                },
+            )
+            .unwrap();
+        store
+            .mutate_app_installation(
+                "alice",
+                AppRegistryMutation::MarkPrepared {
+                    token: staged.token.clone(),
+                    now_ms: 5,
+                },
+            )
+            .unwrap();
+        store
+            .mutate_verified_app_installation(
+                "alice",
+                AppVerifiedInstallationMutation::Commit {
+                    token: staged.token,
+                    now_ms: 6,
+                },
+            )
+            .unwrap();
+
+        // 1. Compatible installed App: auto-update makes ZERO Store HTTP calls.
+        auto_update_incompatible_apps(&config, &runtime, "alice").await;
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "compatible Apps must not query the Store on startup"
+        );
+
+        // 2. Replace stored archive with signed contract-2 package (post-upgrade state).
+        let v2_hex = format!("{:x}", Sha256::digest(&v2_old));
+        let v2_digest = format!("sha256:{v2_hex}");
+        let db_path = store.path().to_path_buf();
+        let releases_dir = db_path.parent().unwrap().join(format!(
+            "app-releases-{:x}",
+            Sha256::digest(db_path.file_name().unwrap().as_encoded_bytes())
+        ));
+        let entry_dir = releases_dir.join(&v2_hex);
+        std::fs::create_dir_all(&entry_dir).unwrap();
+        let archive_path = entry_dir.join("envelope.cxapp");
+        std::fs::write(&archive_path, &v2_old).unwrap();
+        std::fs::set_permissions(&archive_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::set_permissions(&entry_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            let active_json: String = conn
+                .query_row(
+                    "SELECT active_json FROM app_installations WHERE installation_id = 'store-board'",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut active_val: serde_json::Value = serde_json::from_str(&active_json).unwrap();
+            active_val["release"]["package_digest"] = serde_json::Value::String(v2_digest.clone());
+            conn.execute(
+                "UPDATE app_installations SET active_json = ?1 WHERE installation_id = 'store-board'",
+                [serde_json::to_string(&active_val).unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE app_installation_stage_trust SET package_digest = ?1 WHERE installation_id = 'store-board' AND generation = 1",
+                [&v2_digest],
+            )
+            .unwrap();
+            let update_json: String = conn
+                .query_row(
+                    "SELECT record_json FROM app_installation_updates WHERE installation_id = 'store-board' AND generation = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            let mut update_val: serde_json::Value = serde_json::from_str(&update_json).unwrap();
+            update_val["release"]["package_digest"] = serde_json::Value::String(v2_digest.clone());
+            conn.execute(
+                "UPDATE app_installation_updates SET record_json = ?1 WHERE installation_id = 'store-board' AND generation = 1",
+                [serde_json::to_string(&update_val).unwrap()],
+            )
+            .unwrap();
+        }
+        assert!(store.active_app_needs_update("alice", "store-board"));
+
+        // 3. auto_update_incompatible_apps fetches catalog + v1.1.0 package and starts BeginAppUpdate.
+        auto_update_incompatible_apps(&config, &runtime, "alice").await;
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        let req_id = auto_update_request_id("store-board", 1, &v3_update_sha);
+        let op = store.first_app_install_status("alice", &req_id).unwrap();
+        assert_eq!(op.package_digest, v3_update_sha);
+        assert_eq!(op.token.installation_id, "store-board");
+        assert_eq!(op.token.base_generation, 1);
+
+        // 4. Re-running auto_update_incompatible_apps is idempotent (does not re-download).
+        auto_update_incompatible_apps(&config, &runtime, "alice").await;
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        let _ = std::fs::set_permissions(&entry_dir, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::set_permissions(&archive_path, std::fs::Permissions::from_mode(0o600));
+        *catalog_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        match previous {
+            Some(val) => unsafe { std::env::set_var("CHARIOX_STORE_URL", val) },
+            None => unsafe { std::env::remove_var("CHARIOX_STORE_URL") },
+        }
+        let _ = server.join();
     }
 }

@@ -280,14 +280,22 @@ pub(crate) async fn execute_connect_cloud_relay_request(
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let builtin_store = runtime_state.durable_state_store().clone();
             let builtin_control = runtime_state.app_control().clone();
+            let builtin_runtime = runtime_state.clone();
+            let builtin_config = config_projection.snapshot();
             let builtin_owner = runtime_state.kernel_owner_user_id();
             let builtin_rt = handle.clone();
             handle.spawn(async move {
                 crate::runtime::builtin_apps::ensure_builtin_apps_installed(
                     builtin_store,
                     builtin_control,
-                    builtin_owner,
+                    builtin_owner.clone(),
                     builtin_rt,
+                )
+                .await;
+                crate::runtime::store::auto_update_incompatible_apps(
+                    &builtin_config,
+                    &builtin_runtime,
+                    &builtin_owner,
                 )
                 .await;
             });

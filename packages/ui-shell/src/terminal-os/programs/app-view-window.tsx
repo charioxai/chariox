@@ -7,7 +7,8 @@ import { heldViewLink, type ClientStorage, type DictationRecorder, type KernelId
 import type { ShellState, WindowTab } from "@chariox/terminal-os-model"
 
 import { mountAppView, type AppViewTheme, type MountedAppView } from "@chariox/app-view-host/client.mjs"
-import { formatAppViewUpdateNeededMessage, type AppViewLoadProgress } from "../../user-app-views/native-app-view.js"
+import { formatAppUpdateRequiredMessage, formatAppViewUpdateNeededMessage, type AppViewLoadProgress } from "../../user-app-views/native-app-view.js"
+import { useAppContractUpdate } from "../data/use-app-contract-update.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { appViewThemeOf } from "../theme-paint.js"
 import type { AppNavigationRequest } from "../app-deep-links.js"
@@ -1026,9 +1027,20 @@ export const AppViewWindow = memo(function AppViewWindow({
   const kernelEntry = navigator.kernels?.get?.()?.byId?.[kernelId]
   const machineLabel = kernelEntry?.machineName?.trim() || kernelEntry?.name?.trim() || null
   const isUpdateNeeded = failure?.kind === "needs-update"
-  const failureMessage = isUpdateNeeded
-    ? formatAppViewUpdateNeededMessage(machineLabel, title)
-    : `Could not open ${title}. Try again.`
+  const isAppUpdateNeeded = failure?.kind === "app-needs-update"
+  const appUpdate = useAppContractUpdate({
+    navigator,
+    kernelId,
+    appId,
+    onUpdated: () => sessionRef.current?.retry(),
+  })
+  const failureMessage = isAppUpdateNeeded
+    ? (appUpdate.updating
+      ? `Updating ${title}…`
+      : appUpdate.error ?? formatAppUpdateRequiredMessage(title))
+    : isUpdateNeeded
+      ? formatAppViewUpdateNeededMessage(machineLabel, title)
+      : `Could not open ${title}. Try again.`
   const appIconNode = appIcon
     ? <span className="app-view-placeholder-icon" data-app-view-icon="image"><AppIconArtwork src={appIcon} /></span>
     : <span className="app-view-placeholder-icon" data-app-view-icon="fallback"><InstalledAppIcon icon={null} /></span>
@@ -1172,7 +1184,17 @@ export const AppViewWindow = memo(function AppViewWindow({
               data-app-view-failed
               data-app-view-failure-kind={failure?.kind ?? "failed"}
             >
-              {isUpdateNeeded ? (
+              {isAppUpdateNeeded ? (
+                <button
+                  type="button"
+                  className="button-inverted"
+                  data-action="update-app"
+                  disabled={appUpdate.updating || !appId}
+                  onClick={appUpdate.startUpdate}
+                >
+                  {appUpdate.updating ? "Updating…" : "Update"}
+                </button>
+              ) : isUpdateNeeded ? (
                 <button
                   type="button"
                   className="button-inverted"

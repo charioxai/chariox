@@ -59,6 +59,7 @@ fn app_dev_register_snapshot_and_default_source() {
             pending_generation: Some("2".into()),
             admission_paused: false,
             data_kept: true,
+            needs_update: false,
         },
     };
     for request in &requests {
@@ -80,6 +81,6 @@ fn app_dev_register_snapshot_and_default_source() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "1fcbbc63154697a089816528a455bcf1875cebfaf38b17f79537c46f14ed5442"
+        "d4c37bf3e81912d2ffbb86bd793861b4edae5fa142131f3f938c02785bd436f5"
     );
 }

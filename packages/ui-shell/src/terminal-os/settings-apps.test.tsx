@@ -256,3 +256,121 @@ test("row 1867: the Apps page says which built-in Apps the machine could not add
   answer = { installations: [], builtin_apps_missing: null }
   assert.equal(await show(), null, "nothing is said once the Apps are there")
 })
+
+test("row 2350: Settings > Apps marks an old-contract App as needing an update and offers Update", async t => {
+  const kernelId = "k-2350" as KernelId
+  const kernel = {
+    id: kernelId,
+    name: "studio",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1101 },
+    availability: { listed: true, machineUp: true },
+    roomList: { state: "ready" },
+    projects: [],
+  } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  const sanitized = appInstallationsResource.sanitize({
+    installations: [
+      {
+        channel: "release",
+        dev_room_id: null,
+        installation_id: "inst-old-ui",
+        app_id: "com.example.old-ui",
+        generation: "1",
+        active_release: {
+          version: "1.0.0",
+          publisher_id: "com.example",
+          package_digest: `sha256:${"a".repeat(64)}`,
+          schema_version: 1,
+          display_name: "Legacy Board",
+          has_view: true,
+        },
+        display_name: "Legacy Board",
+        has_view: true,
+        pending_generation: null,
+        admission_paused: false,
+        data_kept: false,
+        needs_update: true,
+        events: [],
+        agent_groups: [],
+      },
+      {
+        channel: "release",
+        dev_room_id: null,
+        installation_id: "inst-old-bg",
+        app_id: "com.example.old-bg",
+        generation: "1",
+        active_release: {
+          version: "1.0.0",
+          publisher_id: "com.example",
+          package_digest: `sha256:${"b".repeat(64)}`,
+          schema_version: 1,
+          display_name: "Legacy Worker",
+          has_view: false,
+        },
+        display_name: "Legacy Worker",
+        has_view: false,
+        pending_generation: null,
+        admission_paused: false,
+        data_kept: false,
+        needs_update: true,
+        events: [],
+        agent_groups: [],
+      },
+    ],
+  })
+  assert.ok(sanitized)
+  store.put(appInstallationsResource, kernelId, undefined, sanitized)
+
+  const storeRequests: Record<string, unknown>[] = []
+  const navigator = {
+    watchKernelResource: () => () => {},
+    requestKernel: async (_id: KernelId, req: Record<string, unknown>) => {
+      if ("Store" in req) {
+        storeRequests.push(req)
+        return {
+          Store: {
+            result: {
+              kind: "install_started",
+              operation: {
+                request_id: "req-1",
+                phase: "committed",
+                installation_id: "inst-old-ui",
+                generation: "2",
+                interaction_id: null,
+                failure: null,
+              },
+            },
+          },
+        }
+      }
+      throw Error("unknown variant")
+    },
+  } as unknown as Navigator
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={undefined} navigator={navigator} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+
+  const uiRow = container.querySelector("[data-settings-installed-app='inst-old-ui']")
+  const bgRow = container.querySelector("[data-settings-installed-app='inst-old-bg']")
+  assert.equal(uiRow?.querySelector("[data-settings-app-state]")?.textContent, "Needs an update")
+  assert.equal(bgRow?.querySelector("[data-settings-app-state]")?.textContent, "Background · Needs an update")
+  assert.equal(uiRow?.querySelector("button[data-action='open-installed-app']"), null, "incompatible App cannot be opened")
+  const updateBtn = uiRow?.querySelector<HTMLButtonElement>("button[data-action='update-installed-app']")
+  assert.ok(updateBtn, "incompatible App offers an Update button on its row")
+  await act(async () => { updateBtn.click() })
+  assert.equal(storeRequests.length, 1)
+  assert.equal((storeRequests[0] as { Store: { action: string; app_id: string } }).Store.action, "install")
+  assert.equal((storeRequests[0] as { Store: { action: string; app_id: string } }).Store.app_id, "com.example.old-ui")
+})

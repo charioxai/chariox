@@ -6,7 +6,6 @@ use super::app_wake_pump_runtime::{
     after_delivery, page_wants_rerun, Settle, DELIVERY_TIMEOUT, PAGE, START_WAIT_MS,
 };
 use super::KernelRuntimeState;
-use crate::durable_state::app_active_release::ActiveReleaseError;
 use crate::durable_state::app_inbox::{AppInboxOperation, AppInboxOutcome};
 use crate::local::{
     AppInboxRouteSummary, AppRequestErrorCode, CreateAppInboxRouteRequest, LocalDaemonRequest,
@@ -748,15 +747,7 @@ impl KernelRuntimeState {
         })
         .await
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
-        .map_err(|error| match error {
-            ActiveReleaseError::NotActive => AppRequestErrorCode::NotFound,
-            ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid => {
-                AppRequestErrorCode::Conflict
-            }
-            ActiveReleaseError::Unavailable | ActiveReleaseError::Storage => {
-                AppRequestErrorCode::StorageUnavailable
-            }
-        })
+        .map_err(AppRequestErrorCode::from)
     }
 }
 

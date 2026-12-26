@@ -21,6 +21,7 @@ impl AppViewAssetsError {
             Self::Inactive { data_kept: false } => "This App has no active release or retained data. Check /app status <installation-id> for a pending installation; otherwise install the package again with /app install <package>.",
             Self::NoView => "This App has no view and runs in the background.",
             Self::Release(ActiveReleaseError::Untrusted) => "The App publisher is no longer trusted. Review publisher trust before opening it.",
+            Self::Release(ActiveReleaseError::IncompatibleContract) => "This App needs an update to run on this version of Chariox.",
             Self::Release(ActiveReleaseError::Invalid) => "The App's stored release failed verification. Reinstall a valid signed package before opening it.",
             Self::Release(ActiveReleaseError::Unavailable) => "The App is installed, but its stored package is unavailable. Reinstall the package with /app update <installation-id> <package> before opening it.",
             Self::Release(ActiveReleaseError::NotActive) => "The App's active release has no usable trust binding. Review /app status <installation-id> and reinstall the signed package.",

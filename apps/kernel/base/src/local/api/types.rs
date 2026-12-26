@@ -1014,4 +1014,5 @@ pub use workspace::*;
 ///   brings what several accounts of one person made on this kernel together, after an approval by each of them.
 ///
 /// Local 1100 (row 2214, relay peer unchanged): CallPolicy drops outbound_requires_confirmation and outbound_allowed_numbers.
-pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1100;
+/// Local 1101 (row 2350, relay peer unchanged): AppInstallationSummary adds `needs_update`, and AppRequestErrorCode adds `app_update_required` for installed Apps on an older App contract.
+pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1101;

@@ -21,6 +21,22 @@ export function formatAppViewUpdateNeededMessage(
   return `${subject} needs a Chariox update to open ${app}.`
 }
 
+/** Product-wording update message for an installed App whose contract is older than this Chariox version. */
+export function formatAppUpdateRequiredMessage(appTitle?: string | null): string {
+  const app = appTitle?.trim() || "This App"
+  return `${app} needs an update to open on this version of Chariox.`
+}
+
+/** Raised when the kernel refuses to open an App because its active release uses an older App contract. */
+export class AppViewAppUpdateRequiredError extends Error {
+  readonly code = "APP_UPDATE_REQUIRED"
+
+  constructor() {
+    super(formatAppUpdateRequiredMessage(null))
+    this.name = "AppViewAppUpdateRequiredError"
+  }
+}
+
 /** Raised when a pre-1038 machine omits `ClientAppViewTier` from `ClientAppView.Opened`. */
 export class AppViewMachineUpdateRequiredError extends Error {
   readonly code = "MACHINE_UPDATE_REQUIRED"
@@ -553,7 +569,11 @@ export async function openNativeAppView(
   admit: (tier: AppViewTier) => void = () => {},
   onProgress?: (progress: AppViewLoadProgress) => void,
 ): Promise<NativeAppView> {
-  const opened = (await link.send<Opened>({ OpenUserAppView: { installation_id: installationId, host: "client_native" } })).UserAppViewOpened?.view
+  const openReply = await link.send<Opened & { readonly AppRequestFailed?: { readonly code?: unknown } }>({ OpenUserAppView: { installation_id: installationId, host: "client_native" } })
+  if (openReply?.AppRequestFailed?.code === "app_update_required") {
+    throw new AppViewAppUpdateRequiredError()
+  }
+  const opened = openReply.UserAppViewOpened?.view
   if (typeof opened?.view_id !== "string" || typeof opened.generation !== "string") throw new Error("The machine opened the App without a view")
   const viewId = opened.view_id
   let ended = false, stopRenewing = () => {}
@@ -567,6 +587,10 @@ export async function openNativeAppView(
     const delivery = await loadClientAppView({
       rpc: async (request: unknown) => {
         const reply = await link.send<Record<string, unknown>>(request as Record<string, unknown>)
+        const failed = reply?.AppRequestFailed as { readonly code?: unknown } | undefined
+        if (failed?.code === "app_update_required") {
+          throw new AppViewAppUpdateRequiredError()
+        }
         if (
           request && typeof request === "object" && "ClientAppView" in request
           && (request as { readonly ClientAppView?: Record<string, unknown> }).ClientAppView?.Open !== undefined

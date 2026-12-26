@@ -9,6 +9,7 @@ import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host
 import { AgentTextsSetting } from "./agent-texts-setting.js"
 import { AppAgentRulesPopup, agentGroupsSummary } from "./app-agent-rules-popup.js"
 import { useAppAgentPermissions } from "./data/use-app-agent-permissions.js"
+import { useAppContractUpdate } from "./data/use-app-contract-update.js"
 import { useResource } from "./data/use-resource.js"
 import { DictationMenu } from "./dictation-menu.js"
 import { InstalledAppIcon } from "./dock.js"
@@ -25,6 +26,10 @@ export type UninstallAppRequest = UninstallAppTarget
 
 function appStateLabel(app: AppInstallationRecord, system: boolean): string {
   if (!app.hasActiveRelease) return app.dataKept ? "Data kept" : "Inactive"
+  if (app.needsUpdate) {
+    const prefix = app.hasView === false ? "Background · " : ""
+    return `${prefix}Needs an update`
+  }
   if (system) return app.admissionPaused ? "System app · Paused" : "System app"
   const prefix = app.hasView === false ? "Background · " : ""
   return `${prefix}${app.admissionPaused ? "Paused" : "Running"}`
@@ -90,12 +95,15 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
   const moreRef = useRef<HTMLButtonElement | null>(null)
   const name = appRowName(app)
   const system = isSystemAppId(app.appId)
+  const needsUpdate = app.needsUpdate === true
   const state = appStateLabel(app, system)
   // What follows a plus names the build; a person needs only the version.
   const subtitle = app.version ? `v${app.version.split("+", 1)[0]}` : null
-  const canOpen = Boolean(openApp && app.hasView !== false && app.hasActiveRelease && !app.admissionPaused)
+  const canUpdate = Boolean(navigator && app.hasActiveRelease && needsUpdate)
+  const appUpdate = useAppContractUpdate({ navigator, kernelId: kernel.id, appId: app.appId })
+  const canOpen = Boolean(openApp && app.hasView !== false && app.hasActiveRelease && !app.admissionPaused && !needsUpdate)
   const canUninstall = Boolean(onUninstallApp && !system && (app.hasActiveRelease || app.dataKept))
-  const hasRules = Boolean(navigator && app.hasActiveRelease && app.agentGroups.length > 0)
+  const hasRules = Boolean(navigator && app.hasActiveRelease && !needsUpdate && app.agentGroups.length > 0)
   const triggerUninstall = () => {
     setMenuOpen(false)
     onUninstallApp?.({
@@ -115,11 +123,12 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
         <span className="settings-kernel-name">{name}</span>
         {hasRules || subtitle ? <small className="settings-app-meta">{[hasRules ? agentGroupsSummary(app.agentGroups) : "", subtitle].filter(Boolean).join(" · ")}</small> : null}
       </span>
-      {hasRules && !app.admissionPaused ? null : <small className="nav-row-count" data-settings-app-state>{state}</small>}
-      {hasRules || canOpen || canUninstall ? <span className="status-row-actions">
+      {hasRules && !app.admissionPaused && !needsUpdate ? null : <small className="nav-row-count" data-settings-app-state>{state}</small>}
+      {hasRules || canUpdate || canOpen || canUninstall ? <span className="status-row-actions">
         {hasRules ? <button type="button" className="button-secondary settings-app-action" data-action="app-agent-rules" aria-haspopup="dialog" aria-label={`What agents may do in ${name}`} onClick={() => setRulesOpen(true)}>Agents</button> : null}
+        {canUpdate ? <button type="button" className="button-secondary settings-app-action" data-action="update-installed-app" disabled={appUpdate.updating} aria-label={`Update ${name}`} onClick={appUpdate.startUpdate}>{appUpdate.updating ? "Updating…" : "Update"}</button> : null}
         {canOpen ? <button type="button" className="button-secondary settings-app-action" data-action="open-installed-app" aria-label={`Open ${name}`} onClick={() => openApp!(kernel.id, { installationId: app.installationId, name, ...(app.windowMode ? { windowMode: app.windowMode } : {}) })}>Open</button> : null}
-        {canOpen && canUninstall ? <button ref={moreRef} type="button" className="button-secondary settings-app-action settings-app-more" data-action="app-row-menu" data-installation-id={app.installationId} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`More actions for ${name}`} onClick={() => setMenuOpen(open => !open)}><Icon name="more-vertical" /></button>
+        {(canOpen || canUpdate) && canUninstall ? <button ref={moreRef} type="button" className="button-secondary settings-app-action settings-app-more" data-action="app-row-menu" data-installation-id={app.installationId} aria-haspopup="menu" aria-expanded={menuOpen} aria-label={`More actions for ${name}`} onClick={() => setMenuOpen(open => !open)}><Icon name="more-vertical" /></button>
           : canUninstall ? <button type="button" className="button-danger settings-app-action" data-action="uninstall-app" data-installation-id={app.installationId} aria-label={`Uninstall ${name} from ${kernel.name}`} onClick={triggerUninstall}>Uninstall</button> : null}
         {menuOpen && moreRef.current ? (
           <DictationMenu trigger={moreRef.current} label={`${name} actions`} className="settings-app-uninstall-menu" below close={() => setMenuOpen(false)}>
@@ -128,6 +137,7 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
         ) : null}
       </span> : null}
     </div>
+    {needsUpdate && appUpdate.error ? <p className="settings-accounts-note" data-settings-app-update-error={app.installationId}>{appUpdate.error}</p> : null}
     {app.hasActiveRelease ? <AppAgentPermissions navigator={navigator} kernel={kernel} installationId={app.installationId} name={name} /> : null}
     {rulesOpen && navigator && hasRules ? <AppAgentRulesPopup navigator={navigator} kernelId={kernel.id} app={app} name={name} onClose={() => setRulesOpen(false)} /> : null}
   </>)

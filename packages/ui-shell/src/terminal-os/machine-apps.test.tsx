@@ -499,3 +499,69 @@ test("the desktop clock follows the selected machine and clears the previous age
   assert.ok(shell.doc.querySelector("[data-app-view-window][data-installation-id=dates]"))
   assert.ok(second.requests.every(request => !("OpenUserAppView" in request)))
 })
+
+test("row 2350: opening an App with an old contract says it needs an update, offers Update, and retries after updating", async t => {
+  const errors = captureUiErrors(t)
+  const shell = await mount(t)
+  scriptApps(shell.kernel, () => [todo])
+  const original = shell.kernel.send.bind(shell.kernel)
+  let updated = false
+  const storeInstalls: string[] = []
+  shell.kernel.send = async <T,>(request: Record<string, unknown>): Promise<T> => {
+    if ("OpenUserAppView" in request) {
+      if (!updated) {
+        return { AppRequestFailed: { code: "app_update_required" } } as T
+      }
+      return {
+        UserAppViewOpened: {
+          view: {
+            view_id: "user-app-0123456789abcdef0123456789abcdef",
+            installation_id: "inst-todo",
+            generation: "2",
+            origin: "https://app.a0123456789abcdef01234567.invalid",
+            browser: null,
+          },
+          frontend: null,
+        },
+      } as T
+    }
+    if ("Store" in request) {
+      const storeReq = request.Store as { readonly action?: string; readonly app_id?: string; readonly request_id?: string }
+      if (storeReq.action === "install" && storeReq.app_id) {
+        storeInstalls.push(storeReq.app_id)
+        updated = true
+        return {
+          Store: {
+            result: {
+              kind: "install_started",
+              operation: {
+                request_id: storeReq.request_id ?? "req-1",
+                phase: "committed",
+                installation_id: "inst-todo",
+                generation: "2",
+                interaction_id: null,
+                failure: null,
+              },
+            },
+          },
+        } as T
+      }
+    }
+    return original<T>(request)
+  }
+  await ready(shell)
+  await shell.click(".desktop-app-tile[data-desktop-app='inst-todo']")
+  await settle()
+  await settle()
+  const failed = shell.doc.querySelector("[data-app-view-failed][data-app-view-failure-kind='app-needs-update']")
+  assert.ok(failed, "old-contract App shows app-needs-update placeholder")
+  assert.match(failed.textContent ?? "", /Todo needs an update to open on this version of Chariox\./)
+  const updateBtn = failed.querySelector<HTMLButtonElement>("button[data-action='update-app']")
+  assert.ok(updateBtn, "App window offers Update button")
+  await act(async () => { updateBtn.click() })
+  await settle()
+  await settle()
+  assert.deepEqual(storeInstalls, ["com.chariox.todo"], "Update button triggers Store install/update for the App")
+  assert.equal(shell.doc.querySelector("[data-app-view-failed][data-app-view-failure-kind='app-needs-update']"), null, "window retries opening after update commits")
+  assert.ok(errors.scopes().every(scope => scope === "app-view.open"), "only the expected open failure is logged")
+})
