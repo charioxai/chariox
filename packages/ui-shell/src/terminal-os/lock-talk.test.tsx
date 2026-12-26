@@ -99,9 +99,14 @@ test("only a phone that records says Listening, and each failure says what to do
     assert.ok(said.length > 0 && !said.includes("Listening"), `${state}: ${said}`)
     assert.ok(!phone.doc.title.includes(glassMarks.listens), state)
   }
-  await phone.hears("failed", "", undefined, "Talk is already open.")
-  assert.equal(phone.text("[data-lock-talk-answer]"), "Talk is already open.")
-  assert.equal(phone.doc.querySelector("[data-device-talk-notice]"), null, "lock screen shows the notice inline without duplicating the floating pill")
+  for (const notice of ["Talk is already open.", "Finish the call to talk."]) {
+    await phone.hears("failed", "", undefined, notice)
+    assert.equal(phone.text(".device-lock-talk-status"), notice, "locked notice shows only the true line")
+    assert.equal(phone.text("[data-lock-talk-answer]"), "", "notice is not duplicated below the status")
+    assert.doesNotMatch(phone.doc.body.textContent ?? "", /That did not work\./, "must not contradict the notice with 'That did not work.'")
+    assert.equal(phone.doc.querySelector("[data-action='lock-talk-again']"), null, "must not offer 'Talk again' when Talk or a call is already open")
+    assert.equal(phone.doc.querySelector("[data-device-talk-notice]"), null, "lock screen shows the notice inline without duplicating the floating pill")
+  }
 })
 
 test("the level sign follows the voice and rests in silence", async t => {
