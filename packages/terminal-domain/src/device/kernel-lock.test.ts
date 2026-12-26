@@ -203,7 +203,7 @@ test("LockState.sound (protocol 1073) reaches the lock screen as sent, and only 
   for (const wrong of [undefined, null, "One", { title: " ", playing: true }, { title: "One" }]) assert.equal(heard(wrong), null)
 })
 
-test("LockState hey_phone_while_locked and hey_phone_status parse cleanly (protocol 1101)", async () => {
+test("LockState hey_phone_while_locked and hey_phone_status parse cleanly (protocol 1103)", async () => {
   const base = { pin_configured: true, locked: true, chariox_locked: true, shell_locked: false, screen_blanked: false, failed_attempts: 0, enforced_for_client: true }
   const parsed = deviceLockStateOf({
     Device: {

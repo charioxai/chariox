@@ -253,7 +253,7 @@ test("Lock settings shows compact inline rows, hides record-voice once a print e
     }
     return send<T>(request)
   }
-  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1101 }))
+  await act(async () => shell.kernel.setStatus({ state: "ready", protocol: 1103 }))
   await shell.openRoom()
   await shell.kernel.pushResources()
   await act(async () => {

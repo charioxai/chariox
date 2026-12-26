@@ -917,13 +917,10 @@ impl DictationService {
                 return Ok(heard);
             }
             let key = read_provider_key(&owner_owned, provider, vault.as_ref())?;
-            match service.services.transcribe_with_hints(
-                provider,
-                &key,
-                &pcm,
-                &language,
-                &hints,
-            ) {
+            match service
+                .services
+                .transcribe_with_hints(provider, &key, &pcm, &language, &hints)
+            {
                 Ok(text) => Ok(Transcription {
                     text,
                     language: language.label(),

@@ -29,9 +29,9 @@ export function kernelTalksWhileLocked(kernel: OutlineKernel): boolean {
   return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1065
 }
 
-/** Local 1101: opt-in "Hey phone" wake word while locked. */
+/** Local 1103: opt-in "Hey phone" wake word while locked. */
 export function kernelSupportsHeyPhoneWhileLocked(kernel: OutlineKernel): boolean {
-  return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1101
+  return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= 1103
 }
 
 /** True only when the kernel is connected and explicitly speaks an older protocol below 1040. */
