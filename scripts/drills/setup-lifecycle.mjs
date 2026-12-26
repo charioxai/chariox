@@ -2,29 +2,40 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 2302: fixed landing check for Chariox Setup on a bare Linux host where Chariox
-// has really run for several minutes with an active agent in a Room:
-//   install -> run with one agent -> --repair -> foreign override refusal -> --uninstall -> clean reinstall.
-// Real systemd --user, real kernel, real Setup from its install.sh URL. Only Cloud/relay are local
-// loopback stand-ins so the check runs unattended without interactive sign-in.
+// has really run with an active agent in a Room:
+//   install -> slice-build-context check -> run with one agent -> --repair -> foreign override
+//   refusal -> --uninstall -> leftover/user-data audit -> clean reinstall -> optional bare teardown.
+// Real systemd --user, real kernel, real Setup (from --setup install.sh URL or --bundle-dir local
+// candidate bundle). Cloud, relay, and model default to local 127.0.0.1 stand-ins so the check
+// runs unattended with zero staging access, zero release keys, and zero external model flakiness.
 //
 // Build one zero-dependency executable (keeps the target host bare, without Node/Bun):
 //   bun build --compile scripts/drills/setup-lifecycle.mjs --outfile /tmp/setup-lifecycle
 // Run on a bare host as an ordinary user with systemd --user (refuses root or existing installs):
-//   setup-lifecycle --setup https://.../install.sh --evidence DIR [--run-seconds 180]
+//   setup-lifecycle (--setup URL | --bundle-dir DIR) --evidence DIR [--run-seconds 180] [--model PROVIDER/MODEL] [--leave-clean]
 // Exits 0 on GREEN and 1 on RED; writes trial.log, cells.json, summary.json, and per-step logs in DIR.
 
 import { execFileSync, spawn } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { accessSync, appendFileSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import { homedir, userInfo } from "node:os"
 import { join, resolve } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath } from "node:url"
-import { createLoopbackControlPlane } from "./setup-lifecycle-cloud.test-support.mjs"
+import {
+  createLoopbackBundleServer,
+  createLoopbackControlPlane,
+  createLoopbackModelServer,
+} from "./setup-lifecycle-cloud.test-support.mjs"
 
 export const DEFAULT_RUN_SECONDS = 180
 export const DEFAULT_SERVICE = "chariox-machine-local.service"
 export const DEFAULT_PORT = 55139
+
+const SLICE_PROVISIONER_RELATIVES = [
+  "share/chariox/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh",
+  "usr/lib/chariox/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh",
+]
 
 const SYSTEM_ARTIFACTS = [
   "/etc/apparmor.d/chariox-bwrap",
@@ -33,38 +44,55 @@ const SYSTEM_ARTIFACTS = [
   "/var/lib/chariox-local-install/setup-browser",
 ]
 
+const USAGE = "Usage: setup-lifecycle (--setup URL | --bundle-dir DIR) --evidence DIR [--run-seconds 180] [--model PROVIDER/MODEL] [--leave-clean]"
+
 export function parseArgs(argv) {
   if (argv.includes("--help") || argv.includes("-h")) {
     return { help: true }
   }
   const flags = new Map()
-  for (let i = 0; i < argv.length; i += 2) {
+  let leaveClean = false
+  for (let i = 0; i < argv.length; i++) {
     const flag = argv[i]
+    if (flag === "--leave-clean") {
+      leaveClean = true
+      continue
+    }
     const value = argv[i + 1]
-    if (!/^--(setup|evidence|run-seconds)$/.test(flag) || !value || value.startsWith("--")) {
-      throw new Error(`Invalid argument: ${flag ?? "(missing)"}. Usage: setup-lifecycle --setup URL --evidence DIR [--run-seconds 180]`)
+    if (!/^--(setup|bundle-dir|evidence|run-seconds|model)$/.test(flag) || !value || value.startsWith("--")) {
+      throw new Error(`Invalid argument: ${flag ?? "(missing)"}. ${USAGE}`)
     }
     flags.set(flag, value)
+    i += 1
   }
-  const setupUrl = flags.get("--setup")
+  const setupUrl = flags.get("--setup") ?? null
+  const bundleDir = flags.get("--bundle-dir") ?? null
   const evidence = flags.get("--evidence")
-  if (!setupUrl) throw new Error("--setup is required")
-  if (!evidence) throw new Error("--evidence is required")
-  let parsedUrl
-  try {
-    parsedUrl = new URL(setupUrl)
-  } catch (error) {
-    throw new Error(`--setup must be a valid URL: ${error.message}`)
+  const model = flags.get("--model") ?? null
+  if (setupUrl && bundleDir) {
+    throw new Error("Pass either --setup or --bundle-dir, not both")
   }
-  if (!["http:", "https:"].includes(parsedUrl.protocol)) {
-    throw new Error(`--setup must use http:// or https://, got ${parsedUrl.protocol}`)
+  if (!setupUrl && !bundleDir) {
+    throw new Error("--setup or --bundle-dir is required")
+  }
+  if (!evidence) throw new Error("--evidence is required")
+  if (setupUrl) {
+    let parsedUrl
+    try {
+      parsedUrl = new URL(setupUrl)
+    } catch (error) {
+      throw new Error(`--setup must be a valid URL: ${error.message}`)
+    }
+    if (!["http:", "https:"].includes(parsedUrl.protocol)) {
+      throw new Error(`--setup must use http:// or https://, got ${parsedUrl.protocol}`)
+    }
   }
   const rawSeconds = flags.get("--run-seconds")
   const runSeconds = rawSeconds === undefined ? DEFAULT_RUN_SECONDS : Number(rawSeconds)
   if (!Number.isFinite(runSeconds) || runSeconds < 0) {
     throw new Error(`--run-seconds must be a non-negative number, got ${rawSeconds}`)
   }
-  return { help: false, setupUrl, evidence, runSeconds }
+  return { help: false, setupUrl, bundleDir, evidence, runSeconds, model, leaveClean }
 }
 
 export function pathsForHost(home, uid, service = DEFAULT_SERVICE) {
@@ -76,6 +104,7 @@ export function pathsForHost(home, uid, service = DEFAULT_SERVICE) {
     lock: join(machinesDir, ".local.lock"),
     nodeDir: join(home, ".local/share/chariox/node"),
     providersDir: join(home, ".local/share/chariox/providers"),
+    buildToolchainDir: join(home, ".local/share/chariox/build-toolchain"),
     shareRoot: join(home, ".local/share/chariox"),
     state: join(home, ".chariox/dev/machines/local"),
     workDir: join(home, "trial-project"),
@@ -101,6 +130,27 @@ export function pathEntryExists(path) {
   }
 }
 
+function isExecutableFile(path) {
+  try {
+    if (!lstatSync(path).isFile()) return false
+    accessSync(path, constants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function findInstalledSliceProvisioner(installRoot, { checkExecutable = isExecutableFile } = {}) {
+  const current = join(installRoot, "current")
+  const checked = SLICE_PROVISIONER_RELATIVES.map(rel => join(current, rel))
+  for (const candidate of checked) {
+    if (checkExecutable(candidate)) {
+      return { found: true, path: candidate, checked }
+    }
+  }
+  return { found: false, path: null, checked }
+}
+
 export function assertBareHost({ uid, home, exists = pathEntryExists }) {
   if (uid === 0) {
     throw new Error("Run setup-lifecycle as an ordinary non-root user with systemd --user, like a customer.")
@@ -116,6 +166,7 @@ export function snapshotPreExisting(paths, exists = pathEntryExists) {
   return {
     nodeDir: exists(paths.nodeDir),
     providersDir: exists(paths.providersDir),
+    buildToolchainDir: exists(paths.buildToolchainDir),
     system: Object.fromEntries(SYSTEM_ARTIFACTS.map(path => [path, exists(path)])),
   }
 }
@@ -151,6 +202,9 @@ export function findUninstallLeftovers({
   if (!preExisting.nodeDir && exists(paths.nodeDir)) {
     leftovers.push(`Setup-installed Node.js still exists: ${paths.nodeDir}`)
   }
+  if (!preExisting.buildToolchainDir && exists(paths.buildToolchainDir)) {
+    leftovers.push(`Setup-installed build toolchain still exists: ${paths.buildToolchainDir}`)
+  }
   for (const sysPath of SYSTEM_ARTIFACTS) {
     if (!preExisting.system?.[sysPath] && exists(sysPath)) {
       leftovers.push(`Setup-installed host artifact still exists: ${sysPath}`)
@@ -185,6 +239,39 @@ export function findUserDataLoss({
   return missing
 }
 
+export async function fetchAllTurns(rpc, sessionId, agentId, { pageSize = 20, maxPages = 50 } = {}) {
+  const byId = new Map()
+  let cursor = undefined
+  for (let page = 0; page < maxPages; page++) {
+    const request = {
+      session_id: sessionId,
+      agent_ids: [agentId],
+      latest_prompt_count: pageSize,
+      include_prefetched_content: true,
+    }
+    if (cursor !== undefined) request.cursor = cursor
+    const response = await rpc({ GetSessionHistoryOutline: request })
+    const entry = response?.SessionHistoryOutline?.agents?.[0]
+    const pageTurns = entry?.turns ?? []
+    for (const turn of pageTurns) {
+      if (turn?.prompt_id && !byId.has(turn.prompt_id)) {
+        byId.set(turn.prompt_id, turn)
+      }
+    }
+    const next = entry?.next_cursor ?? null
+    if (!next || pageTurns.length === 0) break
+    if (cursor !== undefined && JSON.stringify(next) === JSON.stringify(cursor)) break
+    cursor = next
+  }
+  return [...byId.values()]
+}
+
+export function formatCellReport(cells, summary) {
+  const lines = cells.map(entry => `${entry.status === "good" ? "PASS" : "FAIL"} ${entry.name}${entry.detail ? `: ${entry.detail}` : ""}`)
+  lines.push(`TOTAL: ${summary.good}/${cells.length} good, ${summary.bad} bad (${summary.verdict})`)
+  return `${lines.join("\n")}\n`
+}
+
 function listOwnCharioxProcesses(installRoot) {
   let out = ""
   try {
@@ -199,12 +286,17 @@ function listOwnCharioxProcesses(installRoot) {
 }
 
 export async function runLifecycle({
-  setupUrl,
+  setupUrl = null,
+  bundleDir = null,
   evidence,
   runSeconds,
+  model = null,
+  leaveClean = false,
   home = homedir(),
   uid = userInfo().uid,
   createControlPlane = createLoopbackControlPlane,
+  createBundleServer = createLoopbackBundleServer,
+  createModelServer = createLoopbackModelServer,
 }) {
   const paths = assertBareHost({ uid, home })
   const preExisting = snapshotPreExisting(paths)
@@ -243,20 +335,32 @@ export async function runLifecycle({
   }
 
   const controlPlane = createControlPlane()
+  const bundleServer = bundleDir ? await createBundleServer(bundleDir) : null
+  const modelServer = model ? null : await createModelServer()
+  const activeModel = model ?? modelServer.model
 
   async function setup(label, ...args) {
-    const line = `curl -fsSL '${setupUrl}' | sh -s -- ${[...args, "--api-url", controlPlane.apiUrl].join(" ")}`
-    say(`$ ${line}`)
-    const child = spawn("bash", ["-o", "pipefail", "-c", line], { stdio: ["ignore", "pipe", "pipe"] })
+    const started = Date.now()
+    let displayCmd
+    let child
+    if (bundleServer) {
+      const cliArgs = [...args, "--release-base", bundleServer.releaseBase, "--api-url", controlPlane.apiUrl]
+      displayCmd = `${bundleServer.setupBin} ${cliArgs.join(" ")}`
+      say(`$ ${displayCmd}`)
+      child = spawn(bundleServer.setupBin, cliArgs, { stdio: ["ignore", "pipe", "pipe"] })
+    } else {
+      displayCmd = `curl -fsSL '${setupUrl}' | sh -s -- ${[...args, "--api-url", controlPlane.apiUrl].join(" ")}`
+      say(`$ ${displayCmd}`)
+      child = spawn("bash", ["-o", "pipefail", "-c", displayCmd], { stdio: ["ignore", "pipe", "pipe"] })
+    }
     let text = ""
     for (const stream of [child.stdout, child.stderr]) {
       stream.on("data", chunk => { text += chunk })
     }
-    const started = Date.now()
     const code = await new Promise(done => child.once("close", done))
     const seconds = Number(((Date.now() - started) / 1000).toFixed(1))
     timings[label] = seconds
-    writeFileSync(join(evidence, `${label}.txt`), `$ ${line}\n${text}\n[ended with ${code} after ${seconds} s]\n`)
+    writeFileSync(join(evidence, `${label}.txt`), `$ ${displayCmd}\n${text}\n[ended with ${code} after ${seconds} s]\n`)
     const last = text.trim().split("\n").filter(Boolean).at(-1) ?? ""
     return { good: code === 0, text, seconds, detail: `${seconds} s, "${last}"` }
   }
@@ -300,15 +404,27 @@ export async function runLifecycle({
   async function openRoom() {
     mkdirSync(paths.workDir, { recursive: true })
     writeFileSync(join(paths.workDir, "user-note.txt"), "kept by person\n")
+    if (modelServer) {
+      writeFileSync(join(paths.workDir, "opencode.json"), `${JSON.stringify({
+        $schema: "https://opencode.ai/config.json",
+        provider: {
+          openai: {
+            options: { baseURL: modelServer.baseUrl, apiKey: "trial-local" },
+            models: {
+              "gpt-4o-mini": { name: "GPT-4o mini" },
+            },
+          },
+        },
+      }, null, 2)}\n`)
+    }
     const profile = (await rpc({ GetProviderAccountProfile: { provider: "opencode", account_profile: "default" } }))
       .ProviderAccountProfile.profile.profile_id
-    const model = "opencode/big-pickle"
     const made = (await rpc({
       CreateSession: {
         workspace_id: paths.workDir,
         worktree_id: paths.workDir,
         alias: "trial",
-        agent_defaults: { provider: "opencode", account_profile: profile, model, effort: null, permission_level: "yolo" },
+        agent_defaults: { provider: "opencode", account_profile: profile, model: activeModel, effort: null, permission_level: "yolo" },
       },
     })).SessionCreated
     room = made.session.id
@@ -320,27 +436,26 @@ export async function runLifecycle({
         adapter_key: "opencode",
         provider: "opencode",
         account_profile: profile,
-        model,
+        model: activeModel,
         variant: null,
         native_tui: false,
       },
     })
   }
 
-  const maxPromptCount = Math.max(200, Math.ceil(runSeconds / 5) + 40)
-  const turns = async () => (
+  const latestTurns = async () => (
     (await rpc({
       GetSessionHistoryOutline: {
         session_id: room,
         agent_ids: [agent],
-        latest_prompt_count: maxPromptCount,
+        latest_prompt_count: 20,
         include_prefetched_content: true,
       },
     })).SessionHistoryOutline.agents[0]?.turns ?? []
   )
 
   async function talk(text) {
-    const beforeIds = new Set((await turns()).map(turn => turn.prompt_id))
+    const beforeIds = new Set((await latestTurns()).map(turn => turn.prompt_id))
     const attachment = (await rpc({
       AttachToSession: { session_id: room, client_id: "trial-person", capability_level: "FullTerminal" },
     })).SessionAttached.attachment.id
@@ -349,27 +464,45 @@ export async function runLifecycle({
     })
     const asked = Date.now()
     const all = await until(async () => {
-      const now = await turns()
+      const now = await latestTurns()
       return now.some(turn => !beforeIds.has(turn.prompt_id))
         && now.every(turn => ["completed", "failed", "cancelled"].includes(turn.lifecycle))
         && now
     }, "the agent's answer", 240)
-    if (all.at(-1).lifecycle !== "completed") {
-      throw new Error(`the agent's turn ended ${all.at(-1).lifecycle}: ${JSON.stringify(all.at(-1)).slice(-600)}`)
+    const added = all.filter(turn => !beforeIds.has(turn.prompt_id))
+    const newest = added.at(-1) ?? all.at(-1)
+    if (newest.lifecycle !== "completed") {
+      throw new Error(`the agent's turn ended ${newest.lifecycle}: ${JSON.stringify(newest).slice(-600)}`)
     }
-    say(`turn ${all.length} ended after ${Math.round((Date.now() - asked) / 1000)} s`)
-    return all
+    say(`turn ${newest.prompt_id} ended after ${Math.round((Date.now() - asked) / 1000)} s`)
+    return { newest, added, latest: all }
   }
 
   const word = `kiwi-${randomBytes(3).toString("hex")}`
+  let rememberedPromptId = null
   async function roomIsThere(when) {
     const rooms = (await rpc({ ListSessions: null })).SessionsListed.sessions
-    const old = await turns()
+    const all = await fetchAllTurns(rpc, room, agent)
+    const rememberedTurn = rememberedPromptId
+      ? all.find(turn => turn.prompt_id === rememberedPromptId)
+      : all.find(turn => JSON.stringify(turn).includes(word))
     cell(`${when}: the Room is there`, rooms.some(entry => entry.id === room))
-    cell(`${when}: the conversation is there`, JSON.stringify(old).includes(word), `${old.length} turns`)
-    const replies = (await talk("Which word did I ask you to remember? Answer with that word only."))
-      .filter(turn => !old.some(was => was.prompt_id === turn.prompt_id))
-    cell(`${when}: the agent goes on and knows the word`, JSON.stringify(replies).includes(word))
+    cell(
+      `${when}: the conversation is there`,
+      Boolean(rememberedTurn && JSON.stringify(rememberedTurn).includes(word)),
+      `${all.length} turns`,
+    )
+    const { added } = await talk("Which word did I ask you to remember? Answer with that word only.")
+    cell(`${when}: the agent goes on and knows the word`, JSON.stringify(added).includes(word))
+  }
+
+  function checkSliceContext(when) {
+    const found = findInstalledSliceProvisioner(paths.root)
+    cell(
+      `${when}: slice-build-context provisioner is installed`,
+      found.found,
+      found.found ? found.path : `missing (${found.checked.join(" | ")})`,
+    )
   }
 
   const setsItsMemory = when => until(() => existsSync(paths.ownDropIn), "the kernel sets its MemoryMin", 60).then(
@@ -384,6 +517,8 @@ export async function runLifecycle({
   const deadline = setTimeout(() => {
     cell("the trial ends", false, "not within 25 minutes")
     controlPlane.stop()
+    bundleServer?.stop()
+    modelServer?.stop()
     process.exit(1)
   }, 25 * 60_000)
 
@@ -392,6 +527,7 @@ export async function runLifecycle({
   try {
     const installed = await setup("1-install")
     if (cell("Chariox installs", installed.good, installed.detail)) {
+      checkSliceContext("after the install")
       const first = await running()
       const since = Date.now()
       installedVersion = version()
@@ -399,17 +535,19 @@ export async function runLifecycle({
       say(`runs: version ${installedVersion}, kernel ${installedKernelHash}`)
 
       await openRoom()
-      await talk(`Remember this word: ${word}. Answer with OK only.`)
+      const initial = await talk(`Remember this word: ${word}. Answer with OK only.`)
+      rememberedPromptId = initial.newest.prompt_id
       await setsItsMemory("after the install")
       while (Date.now() - since < runSeconds * 1000) {
         await delay(20_000)
         await talk("Answer with OK only.")
       }
       timings.activeRunSeconds = Math.round((Date.now() - since) / 1000)
-      say(`has run ${timings.activeRunSeconds} s with a Room in use, ${(await turns()).length} turns`)
+      say(`has run ${timings.activeRunSeconds} s with a Room in use, ${(await fetchAllTurns(rpc, room, agent)).length} turns`)
 
       const repaired = await setup("2-repair", "--repair")
       cell("--repair works while Chariox runs", repaired.good, repaired.detail)
+      checkSliceContext("after the repair")
       const fixed = await running()
       cell("after the repair: the same machine and kernel", fixed.kernel === first.kernel && fixed.machine === first.machine)
       await roomIsThere("after the repair")
@@ -450,6 +588,7 @@ export async function runLifecycle({
 
       const again = await setup("5-install-again")
       if (cell("a new install works afterwards", again.good, again.detail)) {
+        checkSliceContext("after the new install")
         const back = await running()
         cell("after the new install: the same machine and kernel", back.kernel === first.kernel && back.machine === first.machine)
         await roomIsThere("after the new install")
@@ -459,24 +598,63 @@ export async function runLifecycle({
   } catch (error) {
     cell("the trial runs to its end", false, error.stack?.split("\n").slice(0, 2).join(" ") ?? String(error))
   } finally {
+    if (leaveClean) {
+      if (pathEntryExists(paths.foreignDropInDir)) {
+        rmSync(paths.foreignDropInDir, { recursive: true, force: true })
+        try {
+          systemctl("daemon-reload")
+        } catch (error) {
+          say(`cleanup daemon-reload skipped: ${error.message}`)
+        }
+      }
+      if (pathEntryExists(paths.root)) {
+        const cleaned = await setup("6-cleanup-uninstall", "--uninstall").catch(error => {
+          say(`cleanup uninstall warning: ${error.message}`)
+          return { good: false }
+        })
+        if (!cleaned.good) {
+          try {
+            systemctl("disable", "--now", DEFAULT_SERVICE)
+          } catch (error) {
+            say(`cleanup disable skipped: ${error.message}`)
+          }
+          for (const target of [paths.root, paths.lock, paths.cliLink, paths.setupLink, paths.unitFile, paths.wantsLink, paths.dropIns]) {
+            rmSync(target, { recursive: true, force: true })
+          }
+          try {
+            systemctl("daemon-reload")
+          } catch (error) {
+            say(`cleanup daemon-reload skipped: ${error.message}`)
+          }
+        }
+      }
+      rmSync(paths.state, { recursive: true, force: true })
+      rmSync(paths.workDir, { recursive: true, force: true })
+    }
     clearTimeout(deadline)
     controlPlane.stop()
+    bundleServer?.stop()
+    modelServer?.stop()
   }
 
   timings.totalSeconds = Number(((Date.now() - startedAll) / 1000).toFixed(1))
   const bad = cells.filter(entry => entry.status === "bad")
   const verdict = bad.length ? "RED" : "GREEN"
-  writeFileSync(join(evidence, "summary.json"), `${JSON.stringify({
+  const summary = {
     verdict,
     good: cells.length - bad.length,
     bad: bad.length,
     setupUrl,
+    bundleDir,
+    model: activeModel,
     version: installedVersion,
     kernelHash: installedKernelHash,
     timings,
-  }, null, 2)}\n`)
-  say(`${verdict}: ${cells.length - bad.length} good, ${bad.length} bad in ${timings.totalSeconds} s${bad.length ? ` (${bad.map(entry => entry.name).join("; ")})` : ""}`)
-  return { verdict, good: cells.length - bad.length, bad: bad.length, exitCode: bad.length ? 1 : 0 }
+  }
+  writeFileSync(join(evidence, "summary.json"), `${JSON.stringify(summary, null, 2)}\n`)
+  say(`${verdict}: ${summary.good} good, ${summary.bad} bad in ${timings.totalSeconds} s${bad.length ? ` (${bad.map(entry => entry.name).join("; ")})` : ""}`)
+  process.stdout.write(formatCellReport(cells, summary))
+  return { verdict, good: summary.good, bad: summary.bad, exitCode: bad.length ? 1 : 0 }
 }
 
 const isEntrypoint = Boolean(import.meta.main)
@@ -485,7 +663,7 @@ const isEntrypoint = Boolean(import.meta.main)
 if (isEntrypoint) {
   const parsed = parseArgs(process.argv.slice(2))
   if (parsed.help) {
-    console.log("Usage: setup-lifecycle --setup URL --evidence DIR [--run-seconds 180]")
+    console.log(USAGE)
     process.exit(0)
   }
   const result = await runLifecycle(parsed)
