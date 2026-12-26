@@ -97,33 +97,19 @@ impl CommandRouter {
                     || async move { execute_prompt_settings_request(&command, request).await },
                 )
             }
-            request @ (LocalDaemonRequest::ListSlices(_)
-            | LocalDaemonRequest::CreateSlice(_)
-            | LocalDaemonRequest::GetSlice(_)
-            | LocalDaemonRequest::StartSlice(_)
-            | LocalDaemonRequest::StopSlice(_)
-            | LocalDaemonRequest::DeleteSlice(_)
-            | LocalDaemonRequest::ImportSliceProviderAuth(_)
-            | LocalDaemonRequest::RemoveSliceProviderAuth(_)
-            | LocalDaemonRequest::StartSliceProviderLogin(_)
-            | LocalDaemonRequest::GetSliceDisplayEndpoint(_)
-            | LocalDaemonRequest::GetSliceLogs(_)
-            | LocalDaemonRequest::ListSliceAudit(_)
-            | LocalDaemonRequest::SaveSliceState(_)
-            | LocalDaemonRequest::GetSliceStateStatus(_)
-            | LocalDaemonRequest::ResetSliceState(_)
-            | LocalDaemonRequest::CreateSliceBackup(_)
-            | LocalDaemonRequest::RestoreSliceBackup(_)) => boxed_handler(|| async move {
-                execute_slice_request(
-                    &self.runtime_state,
-                    &self.config_projection,
-                    Some(Arc::clone(&self.relay_state)),
-                    &command.caller,
-                    self.managed_kernel_registration.as_ref(),
-                    request,
-                )
-                .await
-            }),
+            request if super::slice_authorization::is_slice_request(&request) => {
+                boxed_handler(|| async move {
+                    execute_slice_request(
+                        &self.runtime_state,
+                        &self.config_projection,
+                        Some(Arc::clone(&self.relay_state)),
+                        &command.caller,
+                        self.managed_kernel_registration.as_ref(),
+                        request,
+                    )
+                    .await
+                })
+            }
             request @ LocalDaemonRequest::DeleteKernel(_) => boxed_handler(|| async move {
                 execute_kernel_lifecycle_request(
                     &self.config_projection,

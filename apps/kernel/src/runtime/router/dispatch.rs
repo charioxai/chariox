@@ -432,6 +432,11 @@ impl CommandRouter {
                 return result;
             }
         };
+        if let Err(error) = self.authorize_slice_request(&command, &request) {
+            let result = Err(error);
+            log_command_completed(&command_trace, &result);
+            return result;
+        }
         let view_user_id =
             request_room_member_user_id(&self.runtime_state, &command, &request, &caller_user_id);
         if !notify_resource_changes

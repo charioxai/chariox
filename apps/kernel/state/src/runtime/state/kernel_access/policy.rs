@@ -52,7 +52,10 @@ impl KernelRuntimeState {
             return Err(Refusal::HumanOnly.error());
         }
         let owner = self.grant_owner(grant_id)?;
-        if grant_restricted_request(grant_id, request) || is_messages_rule_write(request) {
+        if grant_restricted_request(grant_id, request)
+            || is_messages_rule_write(request)
+            || is_external_slice_auth_request(grant_id, request)
+        {
             self.audit_human_only_denial(grant_id, &owner);
             return Err(Refusal::HumanOnly.error());
         }
@@ -107,7 +110,9 @@ impl KernelRuntimeState {
         } else {
             self.grant_owner(grant_id)?
         };
-        if grant_restricted_request(grant_id, request) {
+        if grant_restricted_request(grant_id, request)
+            || is_external_slice_auth_request(grant_id, request)
+        {
             self.audit_human_only_denial(grant_id, &owner);
             return Err(Refusal::HumanOnly.error());
         }
@@ -674,6 +679,20 @@ fn provider_updates_need_only_the_owners_authority() {
             "the owner's agent is refused {request:?}"
         );
     }
+}
+
+/// External agents (`ExternalAgent` grants, neither `reach:` nor `sudo:`) cannot perform slice
+/// provider authentication operations; checking this before dispatch avoids any slice-existence oracle.
+fn is_external_slice_auth_request(grant_id: &str, request: &LocalDaemonRequest) -> bool {
+    let owners_agent =
+        grant_id.starts_with(super::reach::REACH_PREFIX) || grant_id.starts_with("sudo:");
+    !owners_agent
+        && matches!(
+            request,
+            LocalDaemonRequest::StartSliceProviderLogin(_)
+                | LocalDaemonRequest::ImportSliceProviderAuth(_)
+                | LocalDaemonRequest::RemoveSliceProviderAuth(_)
+        )
 }
 
 /// These operations must run on the kernel that holds their authority.
