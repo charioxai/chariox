@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard as StdMutexGuard, OnceLock, Weak};
 
 use tokio::sync::oneshot;
@@ -29,9 +30,38 @@ pub struct PendingMcpContinuation {
     pub armed_provider_output_chars: usize,
 }
 
+/// Active provider reload / continuation handoff currently executing for an agent
+/// after its loader turn ended and before the continuation prompt is dispatched.
+#[derive(Debug, Clone)]
+pub struct InFlightMcpContinuation {
+    pub session_id: String,
+    pub source_prompt_id: Option<String>,
+    pub started_at_ms: u64,
+}
+
+/// RAII guard that keeps an agent's in-flight catalog continuation visible in
+/// activity projections until the reload finishes, skips, or errors out.
+pub struct InFlightMcpContinuationGuard {
+    in_flight: Arc<StdMutex<BTreeMap<String, InFlightMcpContinuation>>>,
+    generation: Arc<AtomicU64>,
+    agent_id: String,
+}
+
+impl Drop for InFlightMcpContinuationGuard {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.agent_id);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct PendingMcpContinuationStore {
     pub inner: Arc<StdMutex<BTreeMap<String, PendingMcpContinuation>>>,
+    pub in_flight: Arc<StdMutex<BTreeMap<String, InFlightMcpContinuation>>>,
+    pub generation: Arc<AtomicU64>,
     pub pollers: PendingPollers,
 }
 
@@ -47,6 +77,111 @@ impl PendingMcpContinuationStore {
         self.inner
             .lock()
             .expect("pending MCP continuation mutex poisoned")
+    }
+
+    pub fn note_changed(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Atomically moves a pending continuation into the in-flight reload map so
+    /// runtime activity stays `Working` with zero gap across the provider restart.
+    pub fn take_into_in_flight(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        now_ms: u64,
+    ) -> Option<(PendingMcpContinuation, InFlightMcpContinuationGuard)> {
+        let mut pending = self.write();
+        let continuation = pending.get(agent_id)?;
+        if continuation.session_id != session_id {
+            return None;
+        }
+        let continuation = pending.remove(agent_id)?;
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(
+                agent_id.to_string(),
+                InFlightMcpContinuation {
+                    session_id: continuation.session_id.clone(),
+                    source_prompt_id: continuation.source_prompt_id.clone(),
+                    started_at_ms: now_ms,
+                },
+            );
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        Some((
+            continuation,
+            InFlightMcpContinuationGuard {
+                in_flight: Arc::clone(&self.in_flight),
+                generation: Arc::clone(&self.generation),
+                agent_id: agent_id.to_string(),
+            },
+        ))
+    }
+
+    /// Agents in `session_id` that have either a pending or in-flight catalog
+    /// continuation reload, mapped to `(source_prompt_id, started_at_ms)`.
+    pub fn active_for_session(
+        &self,
+        session_id: &str,
+        now_ms: u64,
+    ) -> BTreeMap<String, (Option<String>, u64)> {
+        let mut active = BTreeMap::new();
+        {
+            let pending = self.write();
+            for (agent_id, item) in pending.iter() {
+                if item.session_id == session_id {
+                    active.insert(agent_id.clone(), (item.source_prompt_id.clone(), now_ms));
+                }
+            }
+        }
+        {
+            let in_flight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (agent_id, item) in in_flight.iter() {
+                if item.session_id == session_id {
+                    active.insert(
+                        agent_id.clone(),
+                        (item.source_prompt_id.clone(), item.started_at_ms),
+                    );
+                }
+            }
+        }
+        active
+    }
+
+    /// All `session_id -> {agent_id}` pairs currently holding a pending or
+    /// in-flight catalog continuation reload.
+    pub fn active_agents_by_session(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut by_session: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        {
+            let pending = self.write();
+            for (agent_id, item) in pending.iter() {
+                by_session
+                    .entry(item.session_id.clone())
+                    .or_default()
+                    .insert(agent_id.clone());
+            }
+        }
+        {
+            let in_flight = self
+                .in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (agent_id, item) in in_flight.iter() {
+                by_session
+                    .entry(item.session_id.clone())
+                    .or_default()
+                    .insert(agent_id.clone());
+            }
+        }
+        by_session
     }
 }
 
@@ -359,5 +494,65 @@ impl PendingInteractionStore {
         for id in abandoned {
             pending.remove(&id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_2468_pending_and_in_flight_mcp_continuation_stays_active_until_guard_drops() {
+        let store = PendingMcpContinuationStore::default();
+        assert!(store.active_for_session("s1", 1000).is_empty());
+        assert!(store.active_agents_by_session().is_empty());
+        let g0 = store.generation();
+
+        store.write().insert(
+            "a1".into(),
+            PendingMcpContinuation {
+                session_id: "s1".into(),
+                agent_id: "a1".into(),
+                source_prompt_id: Some("p-1".into()),
+                mcp_name: "runtime tool catalog".into(),
+                previous_prompt: "Check Mail".into(),
+                reload_reason: super::super::ProviderReloadReason::RuntimeToolCatalog,
+                added_runtime_tools: Default::default(),
+                armed_provider_tool_keys: Default::default(),
+                armed_provider_output_chars: 0,
+            },
+        );
+        store.note_changed();
+        assert!(store.generation() > g0);
+        assert_eq!(
+            store.active_for_session("s1", 1500).get("a1"),
+            Some(&(Some("p-1".to_string()), 1500))
+        );
+        assert!(store
+            .active_agents_by_session()
+            .get("s1")
+            .is_some_and(|set| set.contains("a1")));
+
+        let g1 = store.generation();
+        let (taken, guard) = store
+            .take_into_in_flight("s1", "a1", 2000)
+            .expect("continuation should move atomically into in_flight");
+        assert_eq!(taken.source_prompt_id.as_deref(), Some("p-1"));
+        assert!(store.write().is_empty());
+        assert!(store.generation() > g1);
+        assert_eq!(
+            store.active_for_session("s1", 2500).get("a1"),
+            Some(&(Some("p-1".to_string()), 2000))
+        );
+        assert!(store
+            .active_agents_by_session()
+            .get("s1")
+            .is_some_and(|set| set.contains("a1")));
+
+        let g2 = store.generation();
+        drop(guard);
+        assert!(store.generation() > g2);
+        assert!(store.active_for_session("s1", 3000).is_empty());
+        assert!(store.active_agents_by_session().is_empty());
     }
 }

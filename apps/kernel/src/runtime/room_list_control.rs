@@ -163,8 +163,24 @@ async fn projected_room_list_full_snapshot(
         );
     let runtime_projects = runtime_state.list_room_list_projects(caller_user_id);
     let slices = runtime_state.list_slices();
-    let (runtime_sessions, external_working_agents, session_revision, external_working_generation) =
-        session_projection.room_list_snapshot();
+    let (
+        runtime_sessions,
+        mut external_working_agents,
+        session_revision,
+        external_working_generation,
+    ) = session_projection.room_list_snapshot();
+    let continuation_agents = runtime_state
+        .owned
+        .pending_mcp_continuations
+        .active_agents_by_session();
+    let external_working_generation = external_working_generation
+        .wrapping_add(runtime_state.owned.pending_mcp_continuations.generation());
+    for (session_id, agent_ids) in continuation_agents {
+        external_working_agents
+            .entry(session_id)
+            .or_default()
+            .extend(agent_ids);
+    }
     let runtime_sessions = runtime_sessions.unwrap_or_else(|| Arc::from([]));
     let caller = RoomListCaller::new(caller_user_id, &config_projection);
     let mut snapshot = build_room_list_snapshot_from_cached_shared(
