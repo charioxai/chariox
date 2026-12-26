@@ -1347,7 +1347,7 @@ pub(crate) async fn run_kernel_resource_feed<E, F>(
                 } else if let Some(watch) = app_sound_watches.into_iter().next() {
                     let keep_existing = app_sound_watch
                         .as_ref()
-                        .is_some_and(|existing| existing.matches_authorized(&feed.router, &update.caller, update.same_computer));
+                        .is_some_and(|existing| existing.matches_authorized(&feed.router, &update.caller, update.same_computer, &watch));
                     if !keep_existing {
                         app_sound_watch = None;
                         match app_sound::start(Arc::clone(&feed.router), &update.caller, update.same_computer, &watch, app_sound_events.clone()) {

@@ -4005,3 +4005,129 @@ async fn row_1764_the_locked_screen_of_this_device_shows_and_pauses_what_plays_h
     assert_eq!(unlocked["locked"], false);
     assert!(unlocked.get("sound").is_none(), "{unlocked}");
 }
+
+#[tokio::test]
+async fn row_2121_a_cloud_page_that_reloads_with_a_new_key_keeps_its_music_and_another_tab_does_not(
+) {
+    let (kernel, _files, play) = kernel_with_a_song();
+    let runtime = kernel.router.runtime_state();
+    let me = crate::session::DEFAULT_LOCAL_USER_ID;
+
+    let app_sound_tab = |tab: &str| KernelResourceWatch {
+        params: json!({ "tab": tab }),
+        ..watch("app_sound", None)
+    };
+    async fn next_sound_event(events: &mut mpsc::UnboundedReceiver<KernelEvent>) -> (Value, Value) {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(10), events.recv())
+                .await
+                .expect("a kernel_resource_changed event in time")
+                .expect("the feed is running");
+            if let KernelEvent::KernelResourceChanged {
+                resource,
+                params,
+                body,
+                ..
+            } = event
+            {
+                assert_eq!(resource, "app_sound");
+                return (params, serde_json::to_value(body).unwrap());
+            }
+        }
+    }
+
+    // Invalid params are refused cleanly.
+    let (bad_feed, _bad_events) = kernel.feed();
+    for bad in [
+        json!({ "extra": true }),
+        json!({ "tab": "" }),
+        json!({ "tab": "bad tab!" }),
+        json!({ "tab": 42 }),
+        json!({ "tab": "a".repeat(129) }),
+    ] {
+        let refused = submit_watch_set(
+            &bad_feed,
+            vec![KernelResourceWatch {
+                params: bad.clone(),
+                ..watch("app_sound", None)
+            }],
+            owner(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused.len(), 1, "expected refusal for {bad}");
+        assert_eq!(refused[0].code, "app_sound_watch_refused");
+    }
+
+    let mut tab1_before = owner();
+    tab1_before.client_id = Some("cloud-page-1".into());
+    let mut tab2 = owner();
+    tab2.client_id = Some("cloud-page-other".into());
+
+    let (tab2_feed, mut tab2_events) = kernel.feed();
+    let refused = submit_watch_set(&tab2_feed, vec![app_sound_tab("tab-beta")], tab2)
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (params, body) = next_sound_event(&mut tab2_events).await;
+    assert_eq!(params, json!({ "tab": "tab-beta" }));
+    assert_eq!(body["snapshot"]["data"]["kind"], "idle");
+
+    let (tab1_old_feed, mut tab1_old_events) = kernel.feed();
+    let refused = submit_watch_set(
+        &tab1_old_feed,
+        vec![app_sound_tab("tab-alpha")],
+        tab1_before.clone(),
+    )
+    .await
+    .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (params, body) = next_sound_event(&mut tab1_old_events).await;
+    assert_eq!(params, json!({ "tab": "tab-alpha" }));
+    assert_eq!(body["snapshot"]["data"]["kind"], "idle");
+
+    let request = LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest);
+    runtime.note_sound_place(&KernelCommand::from_local_request_with_caller(
+        "cloud-page-1-used",
+        KernelCommandSource::RelayClient,
+        tab1_before,
+        None,
+        None,
+        &request,
+    ));
+    let play = serde_json::from_value(play).unwrap();
+    let status = runtime.app_sound(me, "music", play).await.unwrap();
+    assert_eq!(status["state"], "playing", "{status}");
+
+    let (params, frame) = next_sound_event(&mut tab1_old_events).await;
+    assert_eq!(params, json!({ "tab": "tab-alpha" }));
+    assert_eq!(frame["snapshot"]["data"]["kind"], "frame");
+    assert_eq!(frame["snapshot"]["data"]["data_base64"], "T3B1cw==");
+
+    // Cloud page reloads: old feed drops and a new keypair connects with the same tab id.
+    drop(tab1_old_feed);
+    drop(tab1_old_events);
+
+    let mut tab1_after = owner();
+    tab1_after.client_id = Some("cloud-page-2".into());
+    let (tab1_new_feed, mut tab1_new_events) = kernel.feed();
+    let refused = submit_watch_set(&tab1_new_feed, vec![app_sound_tab("tab-alpha")], tab1_after)
+        .await
+        .unwrap();
+    assert!(refused.is_empty(), "{refused:?}");
+    let (params, initial) = next_sound_event(&mut tab1_new_events).await;
+    assert_eq!(params, json!({ "tab": "tab-alpha" }));
+    assert_eq!(initial["snapshot"]["data"]["kind"], "idle");
+    let (params, frame) = next_sound_event(&mut tab1_new_events).await;
+    assert_eq!(params, json!({ "tab": "tab-alpha" }));
+    assert_eq!(frame["snapshot"]["data"]["kind"], "frame");
+    assert_eq!(frame["snapshot"]["data"]["data_base64"], "T3B1cw==");
+
+    // Another tab never gets the frames.
+    while let Ok(event) = tab2_events.try_recv() {
+        assert!(
+            !matches!(event, KernelEvent::KernelResourceChanged { .. }),
+            "another tab stays silent: {event:?}"
+        );
+    }
+}

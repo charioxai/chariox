@@ -324,6 +324,9 @@ struct Inner {
 struct Listener {
     id: u64,
     place: Place,
+    /// Optional per-tab name (from `sessionStorage`) so a reloaded Cloud page with a fresh
+    /// connection id keeps its sound on the new connection instead of timing out.
+    tab: Option<String>,
     /// False once it went away: it counts for a moment longer, as it may only load again.
     open: bool,
 }
@@ -449,21 +452,83 @@ impl AppSounds {
             .map_or_else(|| at(None), |listener| listener.place.clone())
     }
 
-    /// A screen elsewhere can play from now on, until `leaves`.
-    pub fn listens(&self, place: Place) -> u64 {
+    /// A screen elsewhere can play from now on, until `leaves`. When the same tab of the same
+    /// person connects again after reload with a fresh connection id (as a Cloud page does), what
+    /// played on that tab moves to the new connection instead of pausing after grace. If another
+    /// still-open connection already holds that tab id, the newcomer does not steal playback while
+    /// the original stays open; if the original feed is in the middle of tearing down for a
+    /// reload, `leaves` hands playback over as soon as it closes.
+    pub fn listens(&self, place: Place, tab: Option<String>) -> u64 {
         let id = next_run();
-        self.lock().listeners.push(Listener {
-            id,
-            place,
-            open: true,
-        });
+        {
+            let mut inner = self.lock();
+            if let (Some(tab_id), Some(_)) = (tab.as_deref(), place.screen.as_ref()) {
+                let already_open_elsewhere = inner.listeners.iter().any(|existing| {
+                    existing.open
+                        && existing.place.person == place.person
+                        && existing.tab.as_deref() == Some(tab_id)
+                        && existing.place != place
+                });
+                if !already_open_elsewhere {
+                    let previous: Vec<Place> = inner
+                        .listeners
+                        .iter()
+                        .filter(|existing| {
+                            !existing.open
+                                && existing.place.person == place.person
+                                && existing.tab.as_deref() == Some(tab_id)
+                                && existing.place != place
+                        })
+                        .map(|existing| existing.place.clone())
+                        .collect();
+                    move_place(&mut inner, &previous, &place);
+                }
+            }
+            inner.listeners.push(Listener {
+                id,
+                place,
+                tab,
+                open: true,
+            });
+        }
         self.changed();
         id
     }
 
     pub fn leaves(&self, id: u64) {
-        for listener in &mut self.lock().listeners {
-            listener.open &= listener.id != id;
+        {
+            let mut inner = self.lock();
+            let mut left = None;
+            for listener in &mut inner.listeners {
+                if listener.id == id {
+                    listener.open = false;
+                    left = Some((listener.place.clone(), listener.tab.clone()));
+                }
+            }
+            if let Some((old_place, Some(tab_id))) = left {
+                if old_place.screen.is_some() {
+                    let still_open_same_place = inner
+                        .listeners
+                        .iter()
+                        .any(|listener| listener.open && listener.place == old_place);
+                    if !still_open_same_place {
+                        let replacement = inner
+                            .listeners
+                            .iter()
+                            .rev()
+                            .find(|listener| {
+                                listener.open
+                                    && listener.place.person == old_place.person
+                                    && listener.tab.as_deref() == Some(tab_id.as_str())
+                                    && listener.place != old_place
+                            })
+                            .map(|listener| listener.place.clone());
+                        if let Some(replacement) = replacement {
+                            move_place(&mut inner, &[old_place], &replacement);
+                        }
+                    }
+                }
+            }
         }
         self.changed();
     }
@@ -900,6 +965,24 @@ impl Drop for Press {
 pub struct CallChange {
     pub pause: Vec<(String, u64)>,
     pub start: Vec<(String, u64)>,
+}
+
+fn move_place(inner: &mut Inner, from: &[Place], to: &Place) {
+    if from.is_empty() {
+        return;
+    }
+    for session in inner.sessions.values_mut() {
+        if from.contains(&session.place) {
+            session.place = to.clone();
+        }
+    }
+    if inner
+        .used
+        .get(&to.person)
+        .is_some_and(|used| from.iter().any(|old| old.screen == *used))
+    {
+        inner.used.insert(to.person.clone(), to.screen.clone());
+    }
 }
 
 fn follow(session: &mut Session, told: HostSound) -> Next {
