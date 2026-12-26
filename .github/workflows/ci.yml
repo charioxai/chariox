@@ -595,6 +595,22 @@ jobs:
         env:
           RUST_MIN_STACK: 16777216
 
+      - name: Set up pnpm for Setup enrollment drill
+        if: matrix.suite == 'workspace' && matrix.part == 'tests'
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.0
+
+      - name: Setup enrollment drill
+        if: matrix.suite == 'workspace' && matrix.part == 'tests'
+        # Row 2200: exercise real Setup device/ticket enrollment and relay registration
+        # against the chariox-kernel binary built by the kernel integration tests above.
+        run: |
+          pnpm install --frozen-lockfile --ignore-scripts --filter @chariox/kernel-client
+          kernel_bin="$(realpath -e "${CARGO_TARGET_DIR:-target}/debug/chariox-kernel")"
+          test -x "$kernel_bin"
+          CHARIOX_BYOM_DRILL_KERNEL="$kernel_bin" scripts/ci/delegated.sh node --test apps/setup/enrollment-drill.test.mjs
+
       - name: Native display worker
         if: ${{ !cancelled() && matrix.suite == 'display' }}
         # MP-08/MP-10/MP-11 (#933 review 8): the Linux kernel's XShm/x264
