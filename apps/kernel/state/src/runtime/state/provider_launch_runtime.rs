@@ -615,13 +615,6 @@ impl KernelRuntimeState {
                 .provider_runtime_lanes
                 .acquire(started.provider_run_id())
                 .await;
-            if let Ok(run) = state
-                .owned
-                .provider_store
-                .get_run(started.provider_run_id())
-            {
-                state.owned.tell_opencode_is_being_prepared(&run);
-            }
             let handshake = started.handshake(state.owned.provider_store.spawn_gate(), task_cancel);
             let binding = tokio::task::spawn_blocking(handshake)
                 .await
@@ -844,7 +837,6 @@ impl KernelRuntimeState {
         run: &crate::provider::RuntimeProviderRun,
         credentials: &crate::provider::ProviderCredentialEnvironment,
     ) -> Result<Option<crate::provider::ProviderRuntimeBinding>, DaemonError> {
-        self.owned.tell_opencode_is_being_prepared(run);
         self.owned
             .provider_store
             .initialize_runtime_binding_with_credentials(run, credentials)

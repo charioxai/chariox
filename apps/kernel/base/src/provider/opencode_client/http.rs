@@ -129,29 +129,6 @@ impl OpenCodeClient {
             .map_err(|error| error.into_daemon_error(self, method, path))
     }
 
-    /// Whether the server's process is still there, also while it answers nothing.
-    pub fn check_listening(&self) -> Result<(), DaemonError> {
-        let address = self.base_url.trim_start_matches("http://");
-        match TcpStream::connect(address) {
-            Err(error) if error.kind() == ErrorKind::ConnectionRefused => {
-                Err(self.protocol_error("connect", error.to_string()))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    /// Makes the server begin the work behind `path`, and leaves when it has not answered in time.
-    pub fn ask_without_answer(&self, path: &str, wait: Duration) {
-        if let Err(error) = self.send_request_once("GET", path, None, wait, "") {
-            crate::logging::debug_with_fields(
-                "daemon.provider.opencode",
-                "opencode did not answer yet",
-                serde_json::json!({"provider_run_id": self.provider_run_id,
-                    "error": error.to_string()}),
-            );
-        }
-    }
-
     pub fn send_request_once(
         &self,
         method: &'static str,

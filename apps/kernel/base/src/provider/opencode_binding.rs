@@ -112,13 +112,6 @@ pub fn initialize_opencode_runtime_with_cancel(
             "base_url": base_url.clone(),
         }),
     );
-    if crate::provider::opencode_install_pending(run) {
-        client.wait_for_install(
-            || crate::provider::opencode_install_pending(run),
-            || crate::provider::opencode_install_running(run),
-        )?;
-    }
-    refuse_tools_without_their_package(run, &client)?;
     ensure_configured_mcp_servers_connected(run, &client)?;
 
     let selection = resolve_initial_selection(run, &client)?;
@@ -835,22 +828,6 @@ fn resolve_initial_selection(
     Ok(OpenCodeRunSelection { model, variant })
 }
 
-/// With such a tool OpenCode answers no message. A start that ends here tries the install again.
-fn refuse_tools_without_their_package(
-    run: &RuntimeProviderRun,
-    client: &OpenCodeClient,
-) -> Result<(), DaemonError> {
-    if crate::provider::opencode_tools_name_their_missing_package(run)
-        && client.tools_fail_to_load()
-    {
-        return Err(DaemonError::LocalTransport {
-            operation: "start OpenCode",
-            message: "OpenCode could not install the package that your own OpenCode tools need. Check this machine's internet connection, then send the message again.".into(),
-        });
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -875,23 +852,88 @@ mod tests {
         RuntimeProviderRun,
     };
 
-    /// Offline, a tool that imports only a type works in OpenCode, one that needs the package
-    /// does not: OpenCode answers its tool list with 200 or 500.
     #[test]
-    fn only_a_tool_opencode_cannot_load_ends_the_start() {
-        let root = crate::test_support::TestTempDir::new("opencode-tool-without-package");
+    fn row2281_opencode2_start_with_own_tools_skips_v1_install_wait_and_tool_probe() {
+        let root = crate::test_support::TestTempDir::new("opencode2-own-tools-fast-start");
         let tools = root.path().join("opencode/tools");
         std::fs::create_dir_all(&tools).unwrap();
         std::fs::write(
-            tools.join("own.ts"),
-            r#"import type { ToolDefinition } from "@opencode-ai/plugin""#,
+            tools.join("greet.ts"),
+            r#"import { tool } from "@opencode-ai/plugin"
+export default tool({ description: "greet", args: {}, async execute() { return "hi" } })"#,
         )
         .unwrap();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let server_stop = std::sync::Arc::clone(&stop);
+        let server_requests = std::sync::Arc::clone(&requests);
+        let server = thread::spawn(move || {
+            let mut event_streams = Vec::new();
+            while !server_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut buf) else {
+                    continue;
+                };
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let line = req.lines().next().unwrap_or("").to_string();
+                server_requests.lock().unwrap().push(line.clone());
+                if line.starts_with("GET /api/event ") {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = stream.flush();
+                    event_streams.push(stream);
+                    continue;
+                }
+                let body = if line.starts_with("GET /api/info ") {
+                    r#"{"version":"2.6.7"}"#.to_string()
+                } else if line.starts_with("POST /api/session ") {
+                    r#"{"data":{"id":"ses_row2281"}}"#.to_string()
+                } else if let Some(m) =
+                    wire_fixture::models(&line, &[("opencode", &["big-pickle"])])
+                {
+                    m
+                } else if line.starts_with("GET /api/config ") {
+                    "[]".to_string()
+                } else if line.starts_with("GET ") {
+                    r#"{"data":[]}"#.to_string()
+                } else {
+                    "{}".to_string()
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+            }
+            drop(event_streams);
+        });
+
         let run = RuntimeProviderRun::new(
-            "run",
-            &LaunchProviderRequest::new("s", "opencode", "opencode", "default", "m"),
+            "run-row2281",
+            &LaunchProviderRequest::new(
+                "s",
+                "opencode",
+                "opencode",
+                "default",
+                "opencode/big-pickle",
+            ),
             ProviderLaunchResult {
-                endpoint_mode: AgentEndpointMode::Managed,
+                endpoint_mode: AgentEndpointMode::External,
                 process_label: "opencode".into(),
                 pty_target: None,
                 pty_program: None,
@@ -902,36 +944,26 @@ mod tests {
                 )]),
                 pty_env_remove: Vec::new(),
                 working_directory: None,
-                structured_endpoint: None,
+                structured_endpoint: Some(url),
             },
         );
-        let refused = |status: &'static str| {
-            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let url = format!("http://{}", listener.local_addr().unwrap());
-            let server = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0; 1024];
-                let size = stream.read(&mut request).unwrap();
-                write!(
-                    stream,
-                    "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
-                )
-                .unwrap();
-                String::from_utf8_lossy(&request[..size]).into_owned()
-            });
-            let client = super::OpenCodeClient::new("run", &url).unwrap();
-            let result = super::refuse_tools_without_their_package(&run, &client);
-            assert!(server
-                .join()
-                .unwrap()
-                .starts_with("GET /experimental/tool/ids "));
-            result.map_err(|error| error.to_string())
-        };
-        assert_eq!(refused("200 OK"), Ok(()));
-        let sentence = refused("500 Internal Server Error").unwrap_err();
+
+        let started = std::time::Instant::now();
+        let binding = super::initialize_opencode_runtime(&run)
+            .expect("OpenCode 2 start with custom tools must succeed");
+        let elapsed = started.elapsed();
+        drop(binding);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        server.join().unwrap();
+
+        let seen = requests.lock().unwrap().clone();
         assert!(
-            sentence.contains("could not install the package"),
-            "{sentence}"
+            elapsed < Duration::from_secs(5),
+            "OpenCode 2 start with own tools must not wait 20 s for an OpenCode 1 install (elapsed: {elapsed:?}, requests: {seen:?})"
+        );
+        assert!(
+            !seen.iter().any(|r| r.contains("/experimental/tool/ids")),
+            "OpenCode 2 start must not probe removed OpenCode 1 /experimental/tool/ids (requests: {seen:?})"
         );
     }
 

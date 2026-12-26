@@ -542,8 +542,6 @@ struct PtyProcess {
     resources: crate::runtime::process_resources::ProcessDomain,
     agent: Option<PtyAgent>,
     discovery_config: Option<crate::provider::OpenCodeDiscoveryConfigDirectory>,
-    /// Outlives the child: the fields of a process drop after it ended.
-    opencode_notes: Option<crate::provider::SettingsFolderNotes>,
     child: Box<dyn Child + Send + Sync>,
     master: Box<dyn MasterPty + Send>,
     input_writer: PtyInputWriter,
@@ -884,12 +882,6 @@ impl PtyManager {
         #[cfg(unix)]
         if let Some(handover) = crate::hot_reload::adopting_pty(run.id()) {
             self.adopt(process_key.clone(), &handover)?;
-            if let Some(process) = self.processes.get_mut(&process_key) {
-                process.opencode_notes = crate::provider::hold_opencode_settings_folders(
-                    run,
-                    &run.process_environment(),
-                );
-            }
             return Ok(());
         }
 
@@ -953,11 +945,9 @@ impl PtyManager {
             }),
         };
 
-        let opencode_notes = crate::provider::hold_opencode_settings_folders(run, &request.env);
         self.spawn_with_credentials(request, credentials, false)?;
         if let Some(process) = self.processes.get_mut(&process_key) {
             process.discovery_config = discovery_config;
-            process.opencode_notes = opencode_notes;
         }
         Ok(())
     }
@@ -1241,7 +1231,6 @@ impl PtyManager {
             process_key.clone(),
             PtyProcess {
                 discovery_config: None,
-                opencode_notes: None,
                 child,
                 resources,
                 agent,
