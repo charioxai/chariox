@@ -102,7 +102,8 @@ const copyTyping=(value:KernelBrowserInput):TypingAction|null=>{
 // A Notes selection barrier waits this long for retained input to reach the live mirror.
 const SELECTION_DRAIN_MS=8000
 function displayLayout(container:HTMLElement):{layout_width?:number;layout_height?:number} {
-  const window=container.ownerDocument?.defaultView,box=container.getBoundingClientRect?.(),width=Math.round(box?.width??0),height=Math.round(box?.height??0)
+  // As laid out, not as drawn: a window that opens is drawn smaller than it is.
+  const window=container.ownerDocument?.defaultView,width=container.offsetWidth??0,height=container.offsetHeight??0
   return window&&window.innerWidth<CANONICAL_PAGE_WIDTH&&width>=320&&height>=200&&width<CANONICAL_PAGE_WIDTH?{layout_width:width,layout_height:height}:{}
 }
 function layoutChanged(a:ReturnType<typeof displayLayout>,b:ReturnType<typeof displayLayout>):boolean {
