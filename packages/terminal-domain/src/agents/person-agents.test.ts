@@ -4,7 +4,8 @@ import assert from "node:assert/strict"
 import test from "node:test"
 
 import { applySnapshot as applyAgents, noAgents } from "../navigator/agents-store.js"
-import { applyDirectory, applyLinkStatus, noKernels } from "../navigator/kernels-store.js"
+import { advanceConnectivity, applyDirectory, applyLinkStatus, kernelConnectivity, noKernels } from "../navigator/kernels-store.js"
+import { noAssistants, personAssistantRows } from "../navigator/assistants-store.js"
 import { navigatorOutline } from "../navigator/outline.js"
 import { applySnapshot as applyRooms, noRooms } from "../navigator/rooms-store.js"
 import { entry, kernelId, snapshot } from "../navigator/test-support.js"
@@ -201,4 +202,35 @@ test("Row 1396: waiting_on from Room list carries into PersonAgentRow and format
   assert.equal(byId("a-prov").waiting_on, null)
   assert.equal(byId("a-work").status, "working")
   assert.equal(byId("a-work").waiting_on, null, "working turn never shows a waiting_on line")
+})
+
+test("Row 2363: personAgents and personAssistantRows carry kernelConnectivity while a machine is reconnecting", () => {
+  let kernels = applyDirectory(noKernels, [entry("mac", { displayName: "Mac" }), entry("b3", { displayName: "b3" })], now)
+  kernels = applyLinkStatus(kernels, mac, { state: "ready", protocol: 1100 }, now)
+  kernels = applyLinkStatus(kernels, b3, { state: "ready", protocol: 1100 }, now)
+  kernels = applyLinkStatus(kernels, b3, { state: "reconnecting", reason: "connection lost" }, now + 5_000)
+  kernels = advanceConnectivity(kernels, now + 15_000)
+  const rooms = applyRooms(applyRooms(noRooms, mac, macList), b3, b3List)
+  const agents = applyAgents(applyAgents(noAgents, mac, macList), b3, b3List)
+  const outline = navigatorOutline(kernels, rooms, agents)
+
+  const expectedB3 = kernelConnectivity(kernels.byId[b3]!)
+  assert.equal(expectedB3.state, "reconnecting")
+
+  const { rows: agentRows } = personAgents({ outline, kernels, inboxes: new Map() })
+  const b3Agent = agentRows.find(row => row.kernel_id === b3)!
+  const macAgent = agentRows.find(row => row.kernel_id === mac)!
+  assert.deepEqual((b3Agent as { connectivity?: unknown }).connectivity, expectedB3)
+  assert.equal((macAgent as { connectivity?: { state: string } }).connectivity?.state, "connected")
+
+  const assistants = {
+    ...noAssistants,
+    [mac]: [{ assistant_id: "asst-mac", name: "Alpha", provider: "codex", is_default: true, thread: { session_id: "s1", agent_id: "a1" }, created_at_ms: now }],
+    [b3]: [{ assistant_id: "asst-b3", name: "Beta", provider: "codex", is_default: true, thread: { session_id: "s2", agent_id: "a2" }, created_at_ms: now }],
+  }
+  const assistantRows = personAssistantRows(assistants, kernels)
+  const b3Asst = assistantRows.find(row => row.kernel_id === b3)!
+  const macAsst = assistantRows.find(row => row.kernel_id === mac)!
+  assert.deepEqual((b3Asst as { connectivity?: unknown }).connectivity, expectedB3)
+  assert.equal((macAsst as { connectivity?: { state: string } }).connectivity?.state, "connected")
 })

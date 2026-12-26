@@ -7,7 +7,8 @@ import { assistantKey, assistantStatusDot, formatElapsed, personAgentKey, waitin
 import { AgentDot } from "../agent-dot.js"
 import { ActionControl } from "../action-control.js"
 import { Icon } from "../icon.js"
-import { MachineReach } from "../kernel-status.js"
+import { KernelStatus, rowConnectivity } from "../kernel-status.js"
+import { MachineName } from "../machine-name.js"
 import { useMinuteNow } from "../minute-tick.js"
 import { hasProviderIcon, ProviderIcon } from "../provider-icon.js"
 
@@ -111,8 +112,8 @@ export const AgentRow = memo(function AgentRow({ row, where, chip, active, colum
             {row.worktree ? <span className="room-agent-worktree"><Icon name={row.worktree.kind === "branch" ? "branch" : "folder"} /><span>{row.worktree.label}</span></span> : <span />}
             <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
           </span>
-          {chip ? <span className="room-agent-route agents-route"><MachineReach kernelId={row.kernel_id} name={row.machine} unreachable={row.unreachable} />
-            <span>{where.machine ?? where.room}</span>{where.machine && where.room ? <small>· {where.room}</small> : null}</span> : null}
+          {chip ? <span className="room-agent-route agents-route"><KernelStatus kernelId={row.kernel_id} name={row.machine} connectivity={rowConnectivity(row)} />
+            <MachineName name={where.machine ?? where.room ?? ""} />{where.machine && where.room ? <small>· {where.room}</small> : null}</span> : null}
         </span>
         {columns}
       </button></ActionControl>
@@ -156,7 +157,7 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
             aria-expanded={machineMenuOpen}
             onClick={event => onMachineMenu?.(event.currentTarget)}
           >
-            <span className="assistants-machine-chip-value">{machineLabel}</span>
+            <MachineName name={machineLabel} className="assistants-machine-chip-value" />
             <Icon name="chevron" />
           </button>
           <button
@@ -192,8 +193,8 @@ export const AssistantsMenuSection = memo(function AssistantsMenuSection({ rows,
                     </span>
                     <span className="room-agent-secondary">
                       <span className="room-agent-route agents-route">
-                        <MachineReach kernelId={row.kernel_id} name={row.machine} unreachable={row.unreachable} />
-                        <span>{row.machine}</span>
+                        <KernelStatus kernelId={row.kernel_id} name={row.machine} connectivity={rowConnectivity(row)} />
+                        <MachineName name={row.machine} />
                       </span>
                       <span className="room-agent-provider" role="img" aria-label={row.provider}><ProviderIcon provider={row.provider} /></span>
                     </span>

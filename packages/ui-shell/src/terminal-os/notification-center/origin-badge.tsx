@@ -6,6 +6,7 @@ import { BUILTIN_MAIL_APP_ID, BUILTIN_MESSAGES_APP_ID, BUILTIN_PHONE_APP_ID, typ
 import { AppIconArtwork } from "../app-icon.js"
 import { Icon } from "../icon.js"
 import { KernelStatusOf } from "../kernel-status.js"
+import { MachineName } from "../machine-name.js"
 
 export function originIconName(origin: PersonInboxCardOriginInfo): string {
   switch (origin.kind) {
@@ -54,16 +55,18 @@ export const OriginBadge = memo(function OriginBadge({ origin, machineName, kern
   const label = originSourceLabel(origin, roomTitle)
   return (
     <span className="center-origin-badge" data-origin-kind={origin.kind} data-origin-app-id={origin.appId ?? undefined}>
-      {origin.kind === "app" && appIcon
-        ? <AppIconArtwork src={appIcon} className="center-origin-icon center-origin-app-icon" />
-        : <Icon name={icon} className="center-origin-icon" />}
-      <span className="center-origin-label">{label}</span>
+      <span className="center-origin-head">
+        {origin.kind === "app" && appIcon
+          ? <AppIconArtwork src={appIcon} className="center-origin-icon center-origin-app-icon" />
+          : <Icon name={icon} className="center-origin-icon" />}
+        <span className="center-origin-label">{label}</span>
+      </span>
       {showMachine && machineName ? (
         <>
           {" "}
           <span className="center-origin-machine-wrap">
             {kernelId && kernelsById ? <KernelStatusOf kernels={{ byId: kernelsById }} id={kernelId} name={machineName} /> : null}
-            <span className="center-origin-machine">{machineName}</span>
+            <MachineName name={machineName} className="center-origin-machine" />
           </span>
         </>
       ) : null}
