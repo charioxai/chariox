@@ -264,10 +264,13 @@ impl KernelRuntimeOwnedState {
                         let recipients = self
                             .attachment_store
                             .list_session_attachment_ids(&finished.session_id);
-                        self.record_notice(
+                        self.record_notice_with_kind(
                             &finished.session_id,
                             Some(&finished.provider_run_id),
                             recipients,
+                            receipt
+                                .notice_kind
+                                .unwrap_or(crate::history::RuntimeNoticeKind::Status),
                             notice,
                         );
                     }

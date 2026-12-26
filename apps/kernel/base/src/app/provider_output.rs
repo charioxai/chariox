@@ -965,11 +965,26 @@ impl<'a> ProviderOutputPumpContext<'a> {
         self.app
             .update_provider_run_projection(provider_run.clone());
         let terminal_sink = ProviderOutputFanout::new(self.app);
+        let notice_kind = if poll_result.terminal_failure.is_some() {
+            crate::history::RuntimeNoticeKind::Error
+        } else {
+            crate::history::RuntimeNoticeKind::Status
+        };
         for notice in &poll_result.notices {
-            terminal_sink.record_notice(
+            terminal_sink.record_notice_with_kind(
                 session_id,
                 Some(provider_run_id),
                 recipient_attachment_ids.clone(),
+                notice_kind,
+                notice.to_string(),
+            );
+        }
+        for notice in &poll_result.internal_notices {
+            terminal_sink.record_notice_with_kind(
+                session_id,
+                Some(provider_run_id),
+                recipient_attachment_ids.clone(),
+                crate::history::RuntimeNoticeKind::Internal,
                 notice.to_string(),
             );
         }

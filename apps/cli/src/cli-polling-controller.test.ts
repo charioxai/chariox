@@ -230,7 +230,7 @@ function createHarness(options: {
   nextSession?: RuntimeSession
   providerRun?: RuntimeProviderRun | null
   pumpTerminalOutput?: () => Promise<TerminalOutputRecord[]>
-  pollRuntimeNotices?: () => Promise<{ notice_kind?: "status" | "error" | "workflow_note" | "internal"; message: string }[]>
+  pollRuntimeNotices?: () => Promise<{ notice_kind?: "status" | "error" | "internal"; message: string }[]>
   shouldRefreshAgentPanesForSessionChange?: (session: RuntimeSession) => boolean
   tryGetProviderRun?: (providerRunId: string) => Promise<RuntimeProviderRun | null>
   getWorkspaceLiveSyncStatus?: (sessionId: string) => Promise<WorkspaceLiveSyncStatus>

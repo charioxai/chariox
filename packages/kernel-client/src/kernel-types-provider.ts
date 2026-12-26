@@ -297,7 +297,7 @@ export type CaptureScreenshotResult = {
 }
 
 export type RuntimeNoticeRecord = {
-  notice_kind?: "status" | "error" | "workflow_note" | "internal"
+  notice_kind?: "status" | "error" | "internal"
   message: string
 }
 

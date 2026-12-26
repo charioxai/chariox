@@ -1282,3 +1282,25 @@ test("row325 turn-less agent and room notices hydrate before turns in sequence o
   )
   assert.deepEqual(deferred.map((entry) => entry.entry_index), [3])
 })
+
+test("row 2174: session history transcript hydration skips internal notices and preserves status/error notices", () => {
+  const entries = hydrateSessionHistoryTranscriptEntries([
+    pageEntry(1, "notice", "Attachment att-1 requested cancellation of active prompt p-1.", {
+      notice_kind: "internal",
+    }),
+    pageEntry(2, "notice", "A message from agent-1 is waiting for worker, which you stopped.", {
+      notice_kind: "status",
+    }),
+    pageEntry(3, "notice", "Prompt dispatch failed after acknowledgement: timeout", {
+      notice_kind: "error",
+    }),
+  ])
+
+  assert.deepEqual(
+    entries.map((entry) => ({ role: entry.role, text: entry.text })),
+    [
+      { role: "notice", text: "A message from agent-1 is waiting for worker, which you stopped." },
+      { role: "notice", text: "Prompt dispatch failed after acknowledgement: timeout" },
+    ],
+  )
+})

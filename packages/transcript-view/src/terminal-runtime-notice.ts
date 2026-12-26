@@ -1,4 +1,4 @@
-export type RuntimeNoticeKind = "status" | "error" | "workflow_note" | "internal"
+export type RuntimeNoticeKind = "status" | "error" | "internal"
 
 export type TerminalRuntimeNoticeEffect = "failure" | "info"
 
@@ -15,12 +15,9 @@ export function terminalRuntimeNoticeShouldRenderInAgentPane(
 
 export function terminalRuntimeNoticeEntryRole(
   noticeKind?: RuntimeNoticeKind,
-): "assistant" | "error" | "status" {
+): "error" | "status" {
   if (noticeKind === "error") {
     return "error"
-  }
-  if (noticeKind === "workflow_note") {
-    return "assistant"
   }
   return "status"
 }

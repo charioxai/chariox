@@ -38,8 +38,6 @@ pub enum RuntimeNoticeKind {
     Status,
     /// Shown to the person in the agent pane as an error/alert.
     Error,
-    /// Shown to the person in the agent pane as an assistant-level workflow note.
-    WorkflowNote,
     /// Internal kernel, attachment, or task-transition telemetry; kept in history and logs
     /// rather than drawn in the agent conversation pane.
     Internal,

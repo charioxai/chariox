@@ -76,7 +76,7 @@ pub fn schedule_workflow_dispatches(
     dispatches: &[WorkflowDispatch],
 ) {
     for dispatch in dispatches {
-        app.record_notice(
+        app.record_internal_notice(
             session_id,
             None,
             app.attachments().list_session_attachment_ids(session_id),
@@ -97,7 +97,7 @@ pub fn schedule_workflow_dispatches(
         ) {
             Ok(prompt) => prompt,
             Err(error) => {
-                app.record_notice(
+                app.record_error_notice(
                     session_id,
                     None,
                     app.attachments().list_session_attachment_ids(session_id),
@@ -119,7 +119,7 @@ pub fn schedule_workflow_dispatches(
             dispatch.node_run.node_id(),
             &prompt,
         ) {
-            app.record_notice(
+            app.record_error_notice(
                 session_id,
                 None,
                 app.attachments().list_session_attachment_ids(session_id),
@@ -472,7 +472,7 @@ fn handle_workflow_prompt_submission_outcome(
             }
         }
         PromptSubmissionOutcome::Queued { .. } => {
-            app.record_notice(
+            app.record_internal_notice(
                 session_id,
                 None,
                 app.attachments().list_session_attachment_ids(session_id),
@@ -519,7 +519,7 @@ fn fail_workflow_node_after_schedule_error(
             workflow,
             endpoint,
         })) => {
-            app.record_notice(
+            app.record_internal_notice(
                 session_id,
                 None,
                 app.attachments().list_session_attachment_ids(session_id),
@@ -537,7 +537,7 @@ fn fail_workflow_node_after_schedule_error(
         )) => {}
         Ok(None) => {}
         Err(error) => {
-            app.record_notice(
+            app.record_error_notice(
                 session_id,
                 None,
                 app.attachments().list_session_attachment_ids(session_id),

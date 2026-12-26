@@ -5,7 +5,7 @@ import type { RuntimeNoticeKind, SessionHistoryNoticeReason } from "@chariox/ker
 export type TerminalRuntimeNoticeEffect = "failure" | "info"
 
 export function parseRuntimeNoticeKind(value: unknown): RuntimeNoticeKind | undefined {
-  return value === "status" || value === "error" || value === "workflow_note" || value === "internal"
+  return value === "status" || value === "error" || value === "internal"
     ? value
     : undefined
 }
@@ -34,12 +34,9 @@ export function terminalRuntimeNoticeText(message: string): string {
 
 export function terminalRuntimeNoticeEntryRole(
   noticeKind?: RuntimeNoticeKind,
-): "assistant" | "error" | "status" {
+): "error" | "status" {
   if (noticeKind === "error") {
     return "error"
-  }
-  if (noticeKind === "workflow_note") {
-    return "assistant"
   }
   return "status"
 }

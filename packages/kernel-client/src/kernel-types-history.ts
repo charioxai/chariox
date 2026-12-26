@@ -11,7 +11,7 @@ export type SessionHistoryPageEntry = {
   entry: SessionHistoryEntry
 }
 
-export type RuntimeNoticeKind = "status" | "error" | "workflow_note" | "internal"
+export type RuntimeNoticeKind = "status" | "error" | "internal"
 
 export type SessionHistoryNoticeReason = "agent_deadline_reached" | "steer_unconfirmed" | "prompt_unconfirmed"
 

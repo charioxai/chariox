@@ -315,7 +315,7 @@ impl KernelRuntimeState {
                 "live sync mode is unchanged; choose `workspace sync managed` or `workspace sync tracked` to start syncing this session"
             }
         };
-        self.owned.record_notice(
+        self.owned.record_internal_notice(
             session_id,
             None,
             Vec::new(),

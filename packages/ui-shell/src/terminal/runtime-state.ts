@@ -87,7 +87,7 @@ export type TerminalOutputRole = Exclude<FreeformTranscriptRole, "agent"> | "ass
 export type TerminalOutputEntry = {
   readonly key: string
   readonly role: TerminalOutputRole
-  readonly noticeKind?: "status" | "error" | "workflow_note" | "internal"
+  readonly noticeKind?: "status" | "error" | "internal"
   readonly noticeReason?: "agent_deadline_reached" | "steer_unconfirmed" | "prompt_unconfirmed"
   readonly agentId: string | null
   turnId?: string

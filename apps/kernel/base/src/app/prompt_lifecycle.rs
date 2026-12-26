@@ -546,7 +546,7 @@ impl DaemonApp {
                 );
                 let _ =
                     crate::app::KernelSessionReadService::new(self).session_snapshot(&session_id);
-                self.record_notice(
+                self.record_error_notice(
                     &session_id,
                     Some(&provider_run_id),
                     self.attachments.list_session_attachment_ids(&session_id),
@@ -704,7 +704,7 @@ impl DaemonApp {
             return Ok(());
         }
         if let Err(error) = result {
-            self.record_notice(
+            self.record_error_notice(
                 &session_id,
                 Some(&provider_run_id),
                 self.attachments.list_session_attachment_ids(&session_id),
@@ -747,11 +747,14 @@ impl DaemonApp {
             ) {
                 Ok(Some(receipt)) => {
                     if let Some(notice) = receipt.notice {
-                        self.record_notice(
+                        self.record_notice_with_kind(
                             &finished.session_id,
                             Some(&finished.provider_run_id),
                             self.attachments
                                 .list_session_attachment_ids(&finished.session_id),
+                            receipt
+                                .notice_kind
+                                .unwrap_or(crate::history::RuntimeNoticeKind::Status),
                             notice,
                         );
                     }

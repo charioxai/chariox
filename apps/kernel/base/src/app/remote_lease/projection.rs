@@ -493,6 +493,7 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .into_iter()
             // The leased agents of one Room share a backing session, so each one's attachment
             // gets the notices of all of them.
+            .filter(|record| record.notice_kind != crate::history::RuntimeNoticeKind::Internal)
             .filter(|record| {
                 record
                     .agent_id

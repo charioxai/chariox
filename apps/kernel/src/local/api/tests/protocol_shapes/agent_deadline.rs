@@ -115,7 +115,6 @@ fn row2174_notice_kind_and_delivery_reasons_survive_operational_history_and_wire
     let cases = [
         (RuntimeNoticeKind::Status, None, "status", None),
         (RuntimeNoticeKind::Error, None, "error", None),
-        (RuntimeNoticeKind::WorkflowNote, None, "workflow_note", None),
         (RuntimeNoticeKind::Internal, None, "internal", None),
         (
             RuntimeNoticeKind::Status,
