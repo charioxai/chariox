@@ -1175,7 +1175,9 @@ async fn row2058_stop_during_opencode_catalog_fetch_before_server_start_answers_
     };
     std::env::set_var("CHARIOX_OPENCODE_BIN", &fake_opencode);
 
-    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
     let (session, agent) = crate::app::KernelSessionService::new(&mut app)
         .create_session(worktree.session_request().with_agent_defaults(
             crate::session::SessionAgentDefaults {
@@ -1251,12 +1253,13 @@ async fn row2058_stop_during_opencode_catalog_fetch_before_server_start_answers_
             .await
             .expect("Stop must not wait behind the OpenCode catalog fetch")
             .expect("Stop before server start must succeed");
-    assert!(
-        matches!(
-            stop_response,
-            crate::local::LocalDaemonResponse::NothingToStop { .. }
-        ),
-        "unexpected Stop response before server start: {stop_response:?}"
+    let crate::local::LocalDaemonResponse::AgentTaskUpdated { task, .. } = &stop_response else {
+        panic!("expected AgentTaskUpdated (AgentWorkUpdated) when stopping during pre-start preparation, got: {stop_response:?}");
+    };
+    assert_eq!(
+        task.state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Cancelled,
+        "early Stop must cancel the admitted task rather than reporting NothingToStop"
     );
 
     let submit_result = tokio::time::timeout(Duration::from_secs(2), submit)
@@ -1273,6 +1276,17 @@ async fn row2058_stop_during_opencode_catalog_fetch_before_server_start_answers_
         );
     };
     assert_eq!(prompt.target_agent_id(), agent_id);
+    assert_eq!(task.prompt_id, prompt.id());
+    assert_eq!(
+        runtime
+            .owned
+            .durable_state_store
+            .agent_task(prompt.id())
+            .unwrap()
+            .expect("cancelled task stays recorded")
+            .state,
+        crate::durable_state::agent_lifecycle::ExecutionState::Cancelled
+    );
     assert!(
         runtime
             .owned
@@ -1294,6 +1308,85 @@ async fn row2058_stop_during_opencode_catalog_fetch_before_server_start_answers_
     // Release the background catalog probe so its stub script exits before TestWorktree drops.
     let _ = std::fs::write(&release_marker, "release");
     tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2058_pre_start_error_withdraws_admitted_agent_task() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row2058-pre-start-err");
+    let failing_bin = worktree.path().join("missing-opencode");
+    struct RestoreEnv {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+    let _restore = RestoreEnv {
+        key: "CHARIOX_OPENCODE_BIN",
+        previous: std::env::var_os("CHARIOX_OPENCODE_BIN"),
+    };
+    std::env::set_var("CHARIOX_OPENCODE_BIN", &failing_bin);
+    let mut config = crate::config::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request().with_agent_defaults(
+            crate::session::SessionAgentDefaults {
+                provider: "opencode".into(),
+                account_profile: Some("default".into()),
+                model: Some("opencode/big-pickle".into()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row2058-err-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let router = Arc::new(
+        crate::runtime::router::CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(app)),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        ),
+    );
+    let submit_req =
+        crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            session_id: session.id().to_string(),
+            attachment_id: attachment.id().to_string(),
+            target_agent_id: Some(agent.id().to_string()),
+            prompt: "fails before server start".into(),
+            attachments: Vec::new(),
+        });
+    let cmd = crate::runtime::command::KernelCommand::from_local_request(
+        "row2058-err-submit",
+        None,
+        None,
+        &submit_req,
+    );
+    let err = tokio::time::timeout(Duration::from_secs(10), router.dispatch(cmd, submit_req))
+        .await
+        .expect("missing OpenCode binary must fail promptly")
+        .expect_err("missing OpenCode binary must fail prompt submission");
+    assert!(!err.to_string().is_empty());
+    let tasks = router
+        .runtime_state()
+        .owned
+        .durable_state_store
+        .agent_tasks(Some(session.id()), Some(agent.id()))
+        .unwrap();
+    assert!(
+        tasks.is_empty(),
+        "failed pre-start preparation must withdraw its admitted agent task (A02): {tasks:?}"
+    );
 }
 
 #[test]
