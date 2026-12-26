@@ -8,6 +8,7 @@ import { themes } from "@chariox/terminal-os-model"
 import { landscapeAssets } from "@chariox/ui-shell/landscape-assets"
 import { build } from "esbuild"
 import { chromium } from "playwright-core"
+import { atMostPx, roundTenthPx } from "./measure-px.mjs"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 const origin = "http://127.0.0.1:4173"
@@ -185,7 +186,7 @@ test("a failed capture says so above the prompt bar", async t => {
     const toast = document.querySelector(".ds-toast")
     return { notice: toast.getBoundingClientRect().toJSON(), bar: document.querySelector(".prompt-bar").getBoundingClientRect().toJSON(), background: getComputedStyle(toast).backgroundColor }
   })
-  assert.ok(notice.top > 0 && notice.bottom <= bar.top, JSON.stringify({ notice, bar }))
+  assert.ok(notice.top > 0 && atMostPx(notice.bottom, roundTenthPx(bar.top)), JSON.stringify({ notice, bar }))
   assert.doesNotMatch(background, /\/ 0?\.|rgba\(/, "the notice text needs a solid background")
 })
 

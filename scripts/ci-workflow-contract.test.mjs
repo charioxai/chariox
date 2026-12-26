@@ -482,3 +482,43 @@ test("Cut 2 CI contract fails when any test group or kernel crate is forgotten o
     assert.throws(() => assertKernelSplitCiContract(mutated), label)
   }
 })
+
+test("node CI job runs workspace tests with --no-bail and fails non-zero listing all failing packages", async t => {
+  const nodeJobStart = workflow.indexOf("\n  node:\n")
+  const nextJobStart = workflow.indexOf("\n  python:\n", nodeJobStart + 1)
+  assert.ok(nodeJobStart >= 0 && nextJobStart > nodeJobStart, "node job block must exist in ci.yml")
+  const nodeJob = workflow.slice(nodeJobStart, nextJobStart)
+  assert.match(nodeJob, /node --test scripts\/\*\.test\.mjs scripts\/checks\/\*\.test\.mjs scripts\/drills\/live-drill-record\.test\.mjs/)
+  assert.match(nodeJob, /pnpm run test:review-regressions/)
+  assert.match(nodeJob, /pnpm run test:slice-provisioner/)
+  assert.match(nodeJob, /pnpm -r --no-bail --workspace-concurrency=1 run test/)
+
+  const root = await mkdtemp(join(tmpdir(), "pnpm-no-bail-proof-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await writeFile(join(root, "pnpm-workspace.yaml"), 'packages:\n  - "pkgs/*"\n')
+  await writeFile(join(root, "package.json"), JSON.stringify({ name: "proof-root", private: true, packageManager: "pnpm@9.15.0" }))
+  const writePkg = async (name, exitCode) => {
+    const dir = join(root, "pkgs", name)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, "package.json"), JSON.stringify({
+      name: `@proof/${name}`,
+      version: "1.0.0",
+      scripts: { test: `node -e "console.log('ran ${name}'); process.exit(${exitCode})"` },
+    }))
+  }
+  await writePkg("first-red", 1)
+  await writePkg("middle-green", 0)
+  await writePkg("second-red", 1)
+
+  const red = spawnSync("pnpm", ["-r", "--no-bail", "--workspace-concurrency=1", "run", "test"], { cwd: root, encoding: "utf8" })
+  const redOut = `${red.stdout}\n${red.stderr}`
+  assert.notEqual(red.status, 0, `expected non-zero exit when two packages fail:\n${redOut}`)
+  assert.match(redOut, /@proof\/first-red/, "first failing package must be listed")
+  assert.match(redOut, /@proof\/second-red/, "second failing package must be listed")
+  assert.match(redOut, /ran middle-green/, "green package between failures must still run")
+
+  await writePkg("first-red", 0)
+  await writePkg("second-red", 0)
+  const green = spawnSync("pnpm", ["-r", "--no-bail", "--workspace-concurrency=1", "run", "test"], { cwd: root, encoding: "utf8" })
+  assert.equal(green.status, 0, `expected exit 0 when all packages pass:\n${green.stdout}\n${green.stderr}`)
+})

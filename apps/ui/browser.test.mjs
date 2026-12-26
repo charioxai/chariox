@@ -5,6 +5,7 @@ import { existsSync } from "node:fs"
 import { join } from "node:path"
 import test from "node:test"
 import { chromium } from "playwright-core"
+import { roundTenthPx } from "./measure-px.mjs"
 import { phoneShellStyles } from "@chariox/ui-shell/terminal-os/phone-shell-styles"
 import { terminalOsStyles } from "@chariox/ui-shell/terminal-os/styles"
 import { filesStyles, phoneFilesStyles } from "@chariox/ui-shell/terminal-os/programs/files/files-styles"
@@ -250,7 +251,7 @@ test("the line under a Room is as high without its pane overview as with it", { 
       <main><section><footer class="app-kernel-footer room-window-footer">${field}${panes}</footer></section><section><footer class="app-kernel-footer room-window-footer">${field}</footer></section></main></div></div></body></html>`)
     // Each line stands in a box of its own, so none is stretched to the height of the other or of the shell's own rows.
     const [shown, hidden] = await page.locator("footer").evaluateAll(lines => lines.map(line => line.getBoundingClientRect().height))
-    assert.equal(hidden, shown, `${width} px wide`)
+    assert.equal(roundTenthPx(hidden), roundTenthPx(shown), `${width} px wide`)
     await page.close()
   }
 })

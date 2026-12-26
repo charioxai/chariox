@@ -110,7 +110,10 @@ fn client_protocol_conformance_gate_covers_required_surfaces_and_axes() {
             "test \"$(claude --version)\" = \"2.1.296 (Claude Code)\"",
             "cargo test --locked -p chariox-kernel --no-default-features --features test-group-surface client_protocol_conformance",
             "cargo test --workspace",
-            "pnpm test",
+            "node --test scripts/*.test.mjs scripts/checks/*.test.mjs scripts/drills/live-drill-record.test.mjs",
+            "pnpm run test:review-regressions",
+            "pnpm run test:slice-provisioner",
+            "pnpm -r --no-bail --workspace-concurrency=1 run test",
         ],
         &mut failures,
     );
