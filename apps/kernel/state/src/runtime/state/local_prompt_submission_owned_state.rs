@@ -186,8 +186,9 @@ impl KernelRuntimeOwnedState {
                     .get_run_for_agent(&session_id, &target_agent_id)
                     .map(|run| run.id().to_string());
                 if let Some(id) = candidate.as_deref() {
-                    if self.provider_store.provider_child_exited_while_idle(id) {
-                        self.end_runs_whose_idle_process_exited(Some(id));
+                    if self.provider_store.provider_child_exited_while_idle(id)
+                        && !self.end_runs_whose_idle_process_exited(Some(id)).is_empty()
+                    {
                         None
                     } else {
                         candidate

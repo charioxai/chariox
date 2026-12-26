@@ -8,8 +8,8 @@
 use super::*;
 
 impl KernelRuntimeOwnedState {
-    /// Ends every Running Claude or Antigravity run (or `only` that one) whose process exited
-    /// while no turn ran, so the next prompt starts one fresh run from the agent's present
+    /// Ends every Running or Parked Claude or Antigravity run (or `only` that one) whose process
+    /// exited while no turn ran, so the next prompt starts one fresh run from the agent's present
     /// account/profile instead of failing on or restarting the dead child with frozen args.
     pub fn end_runs_whose_idle_process_exited(&self, only: Option<&str>) -> Vec<String> {
         let mut ended = Vec::new();
@@ -25,7 +25,11 @@ impl KernelRuntimeOwnedState {
             let Ok(run) = self.provider_store.get_run(&run_id) else {
                 continue;
             };
-            if run.state() != crate::provider::ProviderRunState::Running {
+            if !matches!(
+                run.state(),
+                crate::provider::ProviderRunState::Running
+                    | crate::provider::ProviderRunState::Parked
+            ) {
                 continue;
             }
             match self
