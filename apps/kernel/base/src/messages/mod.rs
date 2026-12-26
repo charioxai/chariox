@@ -21,12 +21,16 @@ use crate::local::{
 };
 use crate::session::unix_epoch_ms;
 use normalize::{normalize_e164, normalize_inbound_peer, thread_id_for_peer};
-use sms_backend::{ModemSmsItem, ModemSmsStatus, SmsBackend, SmsSignal};
+use sms_backend::{ModemSmsItem, ModemSmsSendOutcome, ModemSmsStatus, SmsBackend, SmsSignal};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
+
+pub(crate) const SMS_SEND_UNCERTAIN_CODE: &str = "messages_send_uncertain";
+pub(crate) const SMS_SEND_UNCERTAIN_MESSAGE: &str =
+    "The network hasn't confirmed the text yet, so check Messages before sending it again.";
 
 pub fn refuse(code: &str, message: impl Into<String>, retryable: bool) -> DaemonError {
     DaemonError::RelayTransport {
@@ -376,7 +380,7 @@ impl MessagesService {
         let message_id = format!("sms-{}", Uuid::new_v4().simple());
 
         match self.backend.send_sms(&peer, &body).await {
-            Ok(modem_sms_path) => {
+            Ok(ModemSmsSendOutcome::Sent { modem_sms_path }) => {
                 let message = self.store.record_sms_message(StoredSmsRecord {
                     message_id,
                     thread_id: thread_id.clone(),
@@ -407,6 +411,32 @@ impl MessagesService {
                         )
                     })?;
                 Ok((message, thread))
+            }
+            Ok(ModemSmsSendOutcome::Uncertain { modem_sms_path }) => {
+                self.store.record_sms_message(StoredSmsRecord {
+                    message_id,
+                    thread_id: thread_id.clone(),
+                    owner_user_id: owner_user_id.to_string(),
+                    peer,
+                    can_reply: true,
+                    direction: SmsDirection::Outbound,
+                    state: SmsDeliveryState::Sending,
+                    body,
+                    timestamp_ms: now_ms,
+                    read_at_ms: Some(now_ms),
+                    sent_by,
+                    agent_id,
+                    session_id,
+                    modem_sms_path: Some(modem_sms_path),
+                    error_code: Some(SMS_SEND_UNCERTAIN_CODE.to_string()),
+                    error_message: Some(SMS_SEND_UNCERTAIN_MESSAGE.to_string()),
+                })?;
+                self.bump_revision();
+                Err(refuse(
+                    SMS_SEND_UNCERTAIN_CODE,
+                    SMS_SEND_UNCERTAIN_MESSAGE,
+                    false,
+                ))
             }
             Err(error) => {
                 let (code, msg) = match &error {

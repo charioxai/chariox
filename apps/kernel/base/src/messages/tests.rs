@@ -193,6 +193,64 @@ async fn failed_send_is_persisted_for_inline_retry() {
 }
 
 #[tokio::test]
+async fn uncertain_send_persists_sending_not_retryable_and_does_not_block_next_send() {
+    let (_dir, store) = test_store();
+    let backend = Arc::new(MockSmsBackend::capable("Qualcomm SDM845"));
+    backend.uncertain_next_send();
+    let service = MessagesService::new(backend.clone(), store);
+
+    let err = service
+        .send_message(
+            "owner-1",
+            "+15550000101",
+            "Did this go through?",
+            SmsSenderKind::Person,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            DaemonError::RelayTransport {
+                code,
+                message,
+                retryable: false,
+                ..
+            } if code == SMS_SEND_UNCERTAIN_CODE && message == SMS_SEND_UNCERTAIN_MESSAGE
+        ),
+        "expected non-retryable messages_send_uncertain error, got: {err:?}"
+    );
+
+    let (threads, _) = service.list_threads("owner-1", None, None).unwrap();
+    assert_eq!(threads.len(), 1);
+    let (_, msgs) = service
+        .get_thread("owner-1", &threads[0].thread_id, None, None)
+        .unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0].state, SmsDeliveryState::Sending);
+    assert_eq!(msgs[0].error_code.as_deref(), Some(SMS_SEND_UNCERTAIN_CODE));
+    assert_eq!(
+        msgs[0].error_message.as_deref(),
+        Some(SMS_SEND_UNCERTAIN_MESSAGE)
+    );
+
+    let (next, _) = service
+        .send_message(
+            "owner-1",
+            "+358400000202",
+            "Next text still works",
+            SmsSenderKind::Person,
+            None,
+            None,
+        )
+        .await
+        .expect("subsequent SMS to another number must succeed");
+    assert_eq!(next.state, SmsDeliveryState::Sent);
+}
+
+#[tokio::test]
 async fn modem_restart_reusing_an_object_path_keeps_new_messages() {
     let (_dir, store) = test_store();
     for (timestamp, body) in [(1000, "first"), (1000, "second"), (2000, "second")] {

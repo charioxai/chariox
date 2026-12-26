@@ -60,6 +60,16 @@ pub enum SmsSignal {
     Modem,
 }
 
+/// Outcome of submitting an outbound SMS to the cellular modem.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModemSmsSendOutcome {
+    /// ModemManager confirmed the text was handed off to the network.
+    Sent { modem_sms_path: String },
+    /// ModemManager did not confirm or explicitly reject transmission in time;
+    /// the carrier may still have accepted the text, so callers must not auto-retry.
+    Uncertain { modem_sms_path: String },
+}
+
 pub trait SmsBackend: Send + Sync {
     /// Non-blocking hint for whether this backend is known to have cellular SMS hardware.
     fn sms_capable_hint(&self) -> bool {
@@ -67,7 +77,7 @@ pub trait SmsBackend: Send + Sync {
     }
     fn status(&self) -> SmsFuture<'_, ModemSmsStatus>;
     fn list_received(&self) -> SmsFuture<'_, Vec<ModemSmsItem>>;
-    fn send_sms(&self, number: &str, text: &str) -> SmsFuture<'_, String>;
+    fn send_sms(&self, number: &str, text: &str) -> SmsFuture<'_, ModemSmsSendOutcome>;
     fn delete_sms(&self, dbus_path: &str) -> SmsFuture<'_, ()>;
     /// The signals of this machine's modem, also of one that is not there yet. `None` on a machine
     /// that has nothing to follow. The stream ends when what it follows hangs up.
@@ -92,7 +102,7 @@ impl SmsBackend for UnsupportedSmsBackend {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    fn send_sms(&self, _number: &str, _text: &str) -> SmsFuture<'_, String> {
+    fn send_sms(&self, _number: &str, _text: &str) -> SmsFuture<'_, ModemSmsSendOutcome> {
         Box::pin(async {
             Err(super::refuse(
                 "messages_unavailable",
@@ -126,6 +136,7 @@ struct MockSmsState {
     deleted_paths: Vec<String>,
     sent: Vec<(String, String, String)>,
     fail_next_send: Option<String>,
+    uncertain_next_send: bool,
     signals_tx: Option<mpsc::Sender<SmsSignal>>,
     silence: Option<std::time::Duration>,
 }
@@ -151,6 +162,13 @@ impl MockSmsBackend {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fail_next_send = Some(reason.into());
+    }
+
+    pub fn uncertain_next_send(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .uncertain_next_send = true;
     }
 
     /// Leaves each question about the modem open, for this long or until the modem answers again.
@@ -252,7 +270,7 @@ impl SmsBackend for MockSmsBackend {
         })
     }
 
-    fn send_sms(&self, number: &str, text: &str) -> SmsFuture<'_, String> {
+    fn send_sms(&self, number: &str, text: &str) -> SmsFuture<'_, ModemSmsSendOutcome> {
         let inner = Arc::clone(&self.inner);
         let number = number.to_string();
         let text = text.to_string();
@@ -272,8 +290,16 @@ impl SmsBackend for MockSmsBackend {
             }
             guard.next_id += 1;
             let path = format!("/org/freedesktop/ModemManager1/SMS/{}", guard.next_id);
+            if guard.uncertain_next_send {
+                guard.uncertain_next_send = false;
+                return Ok(ModemSmsSendOutcome::Uncertain {
+                    modem_sms_path: path,
+                });
+            }
             guard.sent.push((path.clone(), number, text));
-            Ok(path)
+            Ok(ModemSmsSendOutcome::Sent {
+                modem_sms_path: path,
+            })
         })
     }
 
@@ -309,6 +335,7 @@ pub mod linux_dbus {
     use futures_util::StreamExt as _;
     use std::collections::HashMap;
     use std::time::Duration;
+    use zbus::proxy::CacheProperties;
     use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
     use zbus::{Connection, MatchRule, MessageStream};
 
@@ -319,7 +346,12 @@ pub mod linux_dbus {
     const OBJECT_MANAGER_IFACE: &str = "org.freedesktop.DBus.ObjectManager";
     const MODEM_PATH_PREFIX: &str = "/org/freedesktop/ModemManager1/Modem/";
     const SMS_STATE_RECEIVED: u32 = 3;
+    const SMS_STATE_SENT: u32 = 5;
     const DBUS_TIMEOUT: Duration = Duration::from_secs(20);
+    /// 3GPP TR1M (SMS-SUBMIT acknowledgement wait) can take up to 35-45 s.
+    const SMS_SEND_TIMEOUT: Duration = Duration::from_secs(45);
+    const SMS_STATE_POLL_INTERVAL: Duration = Duration::from_millis(250);
+    const SMS_STATE_READ_TIMEOUT: Duration = Duration::from_secs(2);
     /// A modem that has just started may not have the times of its stored texts yet.
     const ASK_TIME_AGAIN_AFTER: Duration = Duration::from_secs(2);
 
@@ -370,6 +402,8 @@ pub mod linux_dbus {
         address: Option<String>,
         #[cfg(all(any(test, feature = "test-support"), not(chariox_device_unsupported)))]
         connect_count: std::sync::atomic::AtomicU64,
+        #[cfg(all(any(test, feature = "test-support"), not(chariox_device_unsupported)))]
+        send_timeout: Option<Duration>,
     }
 
     impl ZbusModemSmsBackend {
@@ -379,7 +413,22 @@ pub mod linux_dbus {
                 system_bus: tokio::sync::Mutex::new(None),
                 address: Some(address.into()),
                 connect_count: std::sync::atomic::AtomicU64::new(0),
+                send_timeout: None,
             }
+        }
+
+        #[cfg(all(any(test, feature = "test-support"), not(chariox_device_unsupported)))]
+        pub fn with_send_timeout(mut self, timeout: Duration) -> Self {
+            self.send_timeout = Some(timeout);
+            self
+        }
+
+        fn send_timeout(&self) -> Duration {
+            #[cfg(all(any(test, feature = "test-support"), not(chariox_device_unsupported)))]
+            if let Some(timeout) = self.send_timeout {
+                return timeout;
+            }
+            SMS_SEND_TIMEOUT
         }
 
         #[cfg(all(any(test, feature = "test-support"), not(chariox_device_unsupported)))]
@@ -539,6 +588,49 @@ pub mod linux_dbus {
                 }
             }
         }
+        async fn delete_outbound_slot(
+            messaging: &ModemMessagingProxy<'_>,
+            sms_path: &OwnedObjectPath,
+        ) {
+            let _ =
+                tokio::time::timeout(Duration::from_secs(5), messaging.delete(&sms_path.as_ref()))
+                    .await;
+        }
+
+        /// Reconciles an outbound SMS whose `Send` reply was lost or timed out by reading
+        /// `ModemManager1.Sms.State` directly. Never deletes the modem slot unless ModemManager
+        /// confirms `Sent` (`5`), so an in-flight transmission is neither disturbed nor retried.
+        async fn reconcile_uncertain_send(
+            messaging: &ModemMessagingProxy<'_>,
+            sms: &ModemSmsProxy<'_>,
+            sms_path: &OwnedObjectPath,
+            poll_until: Option<tokio::time::Instant>,
+        ) -> ModemSmsSendOutcome {
+            loop {
+                match tokio::time::timeout(SMS_STATE_READ_TIMEOUT, sms.state()).await {
+                    Ok(Ok(SMS_STATE_SENT)) => {
+                        Self::delete_outbound_slot(messaging, sms_path).await;
+                        return ModemSmsSendOutcome::Sent {
+                            modem_sms_path: sms_path.as_str().to_string(),
+                        };
+                    }
+                    Ok(Err(error)) if !unanswered(&error) => break,
+                    _ if sms.inner().connection().is_closed() => break,
+                    _ => {}
+                }
+                let Some(deadline) = poll_until else {
+                    break;
+                };
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                tokio::time::sleep(SMS_STATE_POLL_INTERVAL.min(deadline - now)).await;
+            }
+            ModemSmsSendOutcome::Uncertain {
+                modem_sms_path: sms_path.as_str().to_string(),
+            }
+        }
     }
 
     /// Whether a call ended without an answer, unlike one the bus or ModemManager refused.
@@ -552,8 +644,31 @@ pub mod linux_dbus {
                     | "org.freedesktop.DBus.Error.TimedOut"
                     | "org.freedesktop.DBus.Error.Disconnected"
             ),
+            // zbus wraps standard org.freedesktop.DBus.Error.* responses on property reads in FDO.
+            zbus::Error::FDO(fdo) => matches!(
+                zbus::DBusError::name(fdo.as_ref()).as_str(),
+                "org.freedesktop.DBus.Error.NoReply"
+                    | "org.freedesktop.DBus.Error.Timeout"
+                    | "org.freedesktop.DBus.Error.TimedOut"
+                    | "org.freedesktop.DBus.Error.Disconnected"
+            ),
             _ => false,
         }
+    }
+
+    /// Whether ModemManager reported a network/core timeout where the SMS-SUBMIT may already have
+    /// been accepted without an acknowledgement reaching the phone.
+    fn is_modem_timeout(error: &zbus::Error) -> bool {
+        matches!(
+            error,
+            zbus::Error::MethodError(name, ..)
+                if matches!(
+                    name.as_str(),
+                    "org.freedesktop.ModemManager1.Error.Core.Timeout"
+                        | "org.freedesktop.ModemManager1.Error.Message.NetworkTimeout"
+                        | "org.freedesktop.ModemManager1.Error.MobileEquipment.NetworkTimeout"
+                )
+        )
     }
 
     fn signals_from<'m>(
@@ -727,9 +842,10 @@ pub mod linux_dbus {
             })
         }
 
-        fn send_sms(&self, number: &str, text: &str) -> SmsFuture<'_, String> {
+        fn send_sms(&self, number: &str, text: &str) -> SmsFuture<'_, ModemSmsSendOutcome> {
             let number = number.to_string();
             let text = text.to_string();
+            let send_timeout = self.send_timeout();
             Box::pin(async move {
                 let bus = self.system_bus().await?;
                 let Some((modem_path, _)) = Self::find_messaging_modem(&bus).await? else {
@@ -785,6 +901,7 @@ pub mod linux_dbus {
                             true,
                         )
                     })?
+                    .cache_properties(CacheProperties::No)
                     .build()
                     .await
                     .map_err(|_| {
@@ -794,34 +911,36 @@ pub mod linux_dbus {
                             true,
                         )
                     })?;
-                let send_res = tokio::time::timeout(DBUS_TIMEOUT, sms.send()).await;
-                match send_res {
+                let deadline = tokio::time::Instant::now() + send_timeout;
+                match tokio::time::timeout_at(deadline, sms.send()).await {
                     Ok(Ok(())) => {
                         // Clean up the outbound modem slot after transmission so SIM/ME storage stays free.
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            messaging.delete(&sms_path.as_ref()),
-                        )
-                        .await;
-                        Ok(sms_path.as_str().to_string())
+                        Self::delete_outbound_slot(&messaging, &sms_path).await;
+                        Ok(ModemSmsSendOutcome::Sent {
+                            modem_sms_path: sms_path.as_str().to_string(),
+                        })
+                    }
+                    Ok(Err(error)) if unanswered(&error) => Ok(Self::reconcile_uncertain_send(
+                        &messaging,
+                        &sms,
+                        &sms_path,
+                        Some(deadline),
+                    )
+                    .await),
+                    Err(_) => {
+                        Ok(Self::reconcile_uncertain_send(&messaging, &sms, &sms_path, None).await)
+                    }
+                    Ok(Err(error)) if is_modem_timeout(&error) => {
+                        Ok(Self::reconcile_uncertain_send(&messaging, &sms, &sms_path, None).await)
                     }
                     Ok(Err(_)) => {
-                        let _ = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            messaging.delete(&sms_path.as_ref()),
-                        )
-                        .await;
+                        Self::delete_outbound_slot(&messaging, &sms_path).await;
                         Err(super::super::refuse(
                             "messages_send_failed",
                             "The cellular network rejected or could not send the SMS.",
                             true,
                         ))
                     }
-                    Err(_) => Err(super::super::refuse(
-                        "messages_send_timeout",
-                        "Timed out waiting for the modem to send the SMS.",
-                        true,
-                    )),
                 }
             })
         }

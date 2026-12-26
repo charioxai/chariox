@@ -6,7 +6,7 @@ use serde_json::json;
 
 use crate::error::DaemonError;
 use crate::messages::sms_backend::{
-    ModemSmsItem, ModemSmsStatus, SmsBackend, SmsFuture, SmsSignal,
+    ModemSmsItem, ModemSmsSendOutcome, ModemSmsStatus, SmsBackend, SmsFuture, SmsSignal,
 };
 
 use super::client::PackClient;
@@ -59,14 +59,16 @@ impl SmsBackend for SocketSmsBackend {
         })
     }
 
-    fn send_sms(&self, number: &str, text: &str) -> SmsFuture<'_, String> {
+    fn send_sms(&self, number: &str, text: &str) -> SmsFuture<'_, ModemSmsSendOutcome> {
         let params = json!(sms::SendParams {
             number: number.into(),
             text: text.into(),
         });
         Box::pin(async move {
             let sent: sms::Sent = self.client.call_async(sms::SEND, params).await?;
-            Ok(sent.handle)
+            Ok(ModemSmsSendOutcome::Sent {
+                modem_sms_path: sent.handle,
+            })
         })
     }
 
