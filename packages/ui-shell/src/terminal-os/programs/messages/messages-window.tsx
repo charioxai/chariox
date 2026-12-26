@@ -685,6 +685,14 @@ const KernelMessagesWindow = memo(function KernelMessagesWindow({
                         {msg.sent_by === "agent" && (
                           <span className="messages-bubble-meta" data-agent-attribution>Sent by Agent</span>
                         )}
+                        {msg.state === "sending" ? (
+                          <span className="messages-bubble-meta" data-sending-message>Sending…</span>
+                        ) : null}
+                        {msg.state === "uncertain" ? (
+                          <div className="messages-uncertain-row" data-uncertain-message>
+                            <span>{msg.error_message || "Not confirmed yet. It may still arrive."}</span>
+                          </div>
+                        ) : null}
                         {msg.state === "failed" ? (
                           <div className="messages-failed-row" data-failed-message>
                             <span>{msg.error_message || "Not delivered."}</span>

@@ -47,8 +47,10 @@ export const messagesProgramStyles = `
 .terminal-os .messages-bubble:focus-visible, .terminal-os .messages-bubble[data-menu-open] { outline: calc(var(--px) * 2) solid var(--pane-focus-border); outline-offset: calc(var(--px) * 2); }
 .terminal-os .messages-bubble-wrap[data-direction="inbound"] .messages-bubble { background: var(--panel); border: var(--rule); color: var(--ink); }
 .terminal-os .messages-bubble-wrap[data-direction="outbound"] .messages-bubble { background: var(--ink); color: var(--paper); }
+.terminal-os .messages-bubble-wrap[data-state="uncertain"] .messages-bubble { background: var(--panel); border: var(--rule); color: var(--ink); }
 .terminal-os .messages-bubble-wrap[data-state="failed"] .messages-bubble { background: color-mix(in srgb, var(--danger) 10%, var(--panel)); border: var(--px) solid color-mix(in srgb, var(--danger) 36%, var(--line)); color: var(--ink); }
 .terminal-os .messages-bubble-meta { display: flex; align-items: center; gap: var(--density-gap); margin-top: calc(var(--px) * 3); color: var(--muted); }
+.terminal-os .messages-uncertain-row { display: flex; align-items: center; gap: var(--density-gap); margin-top: var(--density-pad-block); color: var(--muted); }
 .terminal-os .messages-failed-row { display: flex; align-items: center; gap: var(--density-gap); margin-top: var(--density-pad-block); color: var(--danger); }
 .terminal-os .messages-composer { display: flex; align-items: flex-end; gap: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) * 2); border-top: var(--rule); background: var(--panel); flex: none; }
 .terminal-os .messages-compose-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--density-gap); }

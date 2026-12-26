@@ -446,3 +446,105 @@ test("row 1968: a text locked with the Vault says so, and a text on the screen s
     cleanup()
   }
 })
+
+// Row 2534: an uncertain send says so without offering Retry, and updates live when the modem confirms it.
+test("an uncertain outbound SMS shows one plain sentence without Retry and updates to sent on revision bump", async () => {
+  const { root, rootEl, cleanup } = setupDom()
+  const baseThread: SmsThreadSummary = {
+    thread_id: "t-2534",
+    peer: "+15550002534",
+    contact_name: "Sam",
+    can_reply: true,
+    last_message_preview: "Checking in",
+    last_message_at_ms: 1_798_000_000_000,
+    unread_count: 0,
+    last_message_direction: "outbound",
+  }
+  let stored: SmsMessageRecord[] = [
+    {
+      seq: 1,
+      message_id: "sms-uncertain-1",
+      thread_id: "t-2534",
+      peer: "+15550002534",
+      direction: "outbound",
+      state: "uncertain",
+      body: "Checking in",
+      timestamp_ms: 1_798_000_000_000,
+      read_at_ms: 1_798_000_000_000,
+      sent_by: "person",
+      error_code: "messages_send_uncertain",
+      error_message: "Not confirmed yet. It may still arrive.",
+    },
+  ]
+  const sendCalls: string[] = []
+  const rules = { default_rule: { mode: "off", instruction: "" }, contact_rules: [], default_agent: null }
+  const client = {
+    kernelId: phoneKernel.id,
+    status: async () => ({ sms_capable: true, unread_count: 0, threads_revision: 1, rules }),
+    listThreads: async () => ({ threads: [baseThread], unread_count: 0 }),
+    getThread: async () => ({ thread: baseThread, messages: stored }),
+    send: async (_to: string, body: string) => {
+      sendCalls.push(body)
+      const msg: SmsMessageRecord = {
+        seq: 2,
+        message_id: "sms-uncertain-2",
+        thread_id: "t-2534",
+        peer: "+15550002534",
+        direction: "outbound",
+        state: "uncertain",
+        body,
+        timestamp_ms: 1_798_000_001_000,
+        read_at_ms: 1_798_000_001_000,
+        sent_by: "person",
+        error_code: "messages_send_uncertain",
+        error_message: "Not confirmed yet. It may still arrive.",
+      }
+      stored = [...stored, msg]
+      return { message: msg, thread: { ...baseThread, last_message_preview: body } }
+    },
+  } as unknown as KernelMessagesClient
+  let push: (status: unknown) => void = () => {}
+  const navigator = {
+    watchKernelResource: (_kernel: unknown, _resource: unknown, _params: unknown, _options: unknown, next: (status: unknown) => void) => {
+      push = next
+      return () => {}
+    },
+  } as never
+  try {
+    await act(async () => {
+      root.render(
+        <DataProvider store={createDataStore({ principal: "person-1", persistence: null })}>
+          <MessagesWindow navigator={navigator} client={client} initial={phoneKernel.id} initialThreadId="t-2534" kernels={[phoneKernel]} />
+        </DataProvider>,
+      )
+    })
+    const uncertainRow = rootEl.querySelector("[data-message-id='sms-uncertain-1'] [data-uncertain-message]")
+    assert.equal(uncertainRow?.textContent, "Not confirmed yet. It may still arrive.")
+    assert.equal(rootEl.querySelector("[data-message-id='sms-uncertain-1'] [data-action='messages-retry']"), null)
+    assert.equal(rootEl.querySelector("[data-messages-error]"), null)
+
+    // Sending another text that becomes uncertain clears the composer and shows no error bar or Retry.
+    const input = rootEl.querySelector<HTMLInputElement>("[data-messages-reply-input]")!
+    const view = rootEl.ownerDocument.defaultView!
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(view.HTMLInputElement.prototype, "value")!.set!.call(input, "Second note")
+      input.dispatchEvent(new view.Event("input", { bubbles: true }))
+    })
+    await act(async () => {
+      rootEl.querySelector<HTMLButtonElement>("[data-action='messages-reply-send']")!.click()
+    })
+    assert.equal(input.value, "")
+    assert.deepEqual(sendCalls, ["Second note"])
+    assert.equal(rootEl.querySelector("[data-messages-error]"), null)
+    assert.equal(rootEl.querySelector("[data-action='messages-retry']"), null)
+
+    // Modem later confirms delivery -> feed revision bump transitions bubble to sent.
+    stored = stored.map(m => ({ ...m, state: "sent", error_code: undefined, error_message: undefined }))
+    await act(async () => push({ sms_capable: true, unread_count: 0, threads_revision: 1, rules }))
+    await act(async () => push({ sms_capable: true, unread_count: 0, threads_revision: 2, rules }))
+    assert.equal(rootEl.querySelector("[data-uncertain-message]"), null)
+    assert.equal(rootEl.querySelector("[data-message-id='sms-uncertain-1']")?.getAttribute("data-state"), "sent")
+  } finally {
+    cleanup()
+  }
+})
