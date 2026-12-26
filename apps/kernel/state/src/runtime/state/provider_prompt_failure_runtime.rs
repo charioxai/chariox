@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Provider prompt failure forwarding, local settlement, and substitute reruns.
 
 use super::owned::OwnedPromptCompletion;
@@ -716,9 +718,6 @@ impl KernelRuntimeState {
             };
             if started_next.is_some() {
                 owned.agent_store.clear_local_prompt_error(&agent_id)?;
-                owned
-                    .agent_store
-                    .set_agent_state(&agent_id, crate::agent::AgentState::Working)?;
                 let _ = owned.session_snapshot(session_id)?;
             } else {
                 // Failing a queued workflow prompt on an exhausted account releases
