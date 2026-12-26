@@ -10,7 +10,7 @@ fn machine_billed_cost_1041_snapshot_and_hash() {
     let bytes = include_bytes!("machine-billed-cost-1041.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "3ed922b2eb460bfdd380cb9236100c4888f6ef5c67d9e6ed443aee49fc6c63c1"
+        "230902e6e7968b2737ccb82ab0a51aaaf5580b8e25d563e6a467d48a6649f346"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

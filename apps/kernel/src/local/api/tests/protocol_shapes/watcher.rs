@@ -10,7 +10,7 @@ fn watcher_1012_449_snapshot_and_hash() {
     let bytes = include_bytes!("watcher-1012.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "b75df4905930f0f0cb9fd677e4015f1b509c96e4df0fc02fb8c51fbc0a0fa132"
+        "e385e675b8683c2e5a3e10d12bd40a7b7e9a88bf3c85867fba740d0dd891c0da"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);
