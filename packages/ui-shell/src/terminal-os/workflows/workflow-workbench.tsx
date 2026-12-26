@@ -53,6 +53,7 @@ import { Icon } from "../icon.js"
 import { RoomExtensions } from "../room-extensions.js"
 import { useStore } from "../use-store.js"
 import { nextEndpointAlias, workflowAlias } from "./workflow-alias.js"
+import { workflowNodeAgentName, workflowNodeDisplayName } from "./workflow-node-name.js"
 import { useWorkflowCommands, type WorkflowInspectorTab } from "./workflow-commands.js"
 import { projectWorkflowGraph } from "./workflow-graph.js"
 import { WorkflowMemberPicker } from "./workflow-member-picker.js"
@@ -722,7 +723,7 @@ const WorkflowWorkbench = memo(function WorkflowWorkbench({ controller, navigato
   const starting = state.starting?.has(workflow.id) === true
   const status = latestRun?.status?.toLowerCase() === "paused" ? "paused" : latestRun || starting ? "running" : "idle"
   const endpoint = workflow.endpoints?.[0]
-  const inspectorTitle = inspector?.type === "node_extensions" ? ["Node extensions", `for ${agent?.alias || agent?.id || "Agent"}`] : inspector?.type === "node" ? ["Node", `${node?.public_label || node?.id || ""} (${node?.id || ""})`] : inspector?.type === "workflow" ? ["Workflow", workflow.alias || workflow.id] : inspector?.type === "edge" ? ["Edge", inspector.id] : inspector?.type === "endpoint" ? ["Entry point", inspector.id.slice("endpoint:".length)] : ["Exit", inspector?.id.slice("exit:".length)]
+  const inspectorTitle = inspector?.type === "node_extensions" ? ["Node extensions", `for ${workflowNodeAgentName(agent?.alias, agent?.id) || "Agent"}`] : inspector?.type === "node" ? ["Node", workflowNodeDisplayName(node, agent?.alias, "Agent")] : inspector?.type === "workflow" ? ["Workflow", workflow.alias || workflow.id] : inspector?.type === "edge" ? ["Edge", inspector.id] : inspector?.type === "endpoint" ? ["Entry point", inspector.id.slice("endpoint:".length)] : ["Exit", inspector?.id.slice("exit:".length)]
   const workflowReady = surface !== "canvas" || graph.nodes.length === 0 || canvasReady
   return <><div ref={workbenchRef} className="workflow-workbench" data-workflow-workbench={workflow.id} data-workflow-ready={workflowReady}>
     <header className="workflow-command-bar">

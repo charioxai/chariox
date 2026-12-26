@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { PhoneSheet } from "./phone-sheet.js"
+import { workflowNodeAgentName as humanTargetName, workflowNodeDisplayName } from "./workflows/workflow-node-name.js"
 import { AgentTriggerMenu, AgentUsageMenu, DictationBanner, DictationModelMenu, DictationWaveform, NewRoomPromptSettings, PromptNotificationSourceMenu } from "./lazy-surfaces.js"
 import { useKernelRestarted } from "./kernel-unreachable.js"
 import { createWorktreeValue, promptStarting, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, localSessionRestarted, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
@@ -103,13 +104,10 @@ const workflowSendFailureNotice = async (kernelName: string, cause: PromptFailur
 
 const INITIAL_ASSISTANT_DRAFT_ID = JSON.stringify(["assistant", "initial"])
 
-// Raw kernel-generated IDs (for example agent-4b8c9e12...) should never surface as a human prompt-bar target name.
-const rawKernelIdPattern = /^(?:agent|session|room)-[0-9a-f]{8,}(?:-[0-9a-f]+)*$/i
-const isRawKernelId = (value: string | null | undefined): boolean => typeof value === "string" && rawKernelIdPattern.test(value.trim())
-const humanTargetName = (value: string | null | undefined): string => {
-  const trimmed = value?.trim() ?? ""
-  return trimmed && !isRawKernelId(trimmed) ? trimmed : ""
-}
+const workflowNodeTargetName = (
+  node: { readonly id: string; readonly name: string; readonly agentId: string | null } | null,
+  agentName: string | null | undefined,
+): string => (node ? workflowNodeDisplayName(node, agentName, "selected node") : "selected node")
 const matchesAssistantAgent = (row: Pick<PersonAssistantRow, "kernel_id" | "session_id" | "agent_id">, agent: AgentRef): boolean =>
   row.kernel_id === agent.kernelId && row.session_id === agent.sessionId && row.agent_id === agent.agentId
 
@@ -385,6 +383,8 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const priorRecipient = recipientState.current.recipient
   if (priorRecipient.kind === "shell" && priorRecipient.pin && (priorRecipient.pin.kind === "agent" || priorRecipient.pin.kind === "roomDefault")) {
     addWatchedRoom(priorRecipient.pin.agent.kernelId, priorRecipient.pin.agent.sessionId)
+  } else if (priorRecipient.kind === "shell" && priorRecipient.pin?.kind === "workflowNode") {
+    addWatchedRoom(priorRecipient.pin.node.kernelId, priorRecipient.pin.node.sessionId)
   } else if (priorRecipient.kind === "assistant") {
     const priorRow = assistants.find(candidate => assistantKey(candidate) === priorRecipient.key)
     addWatchedRoom(priorRow?.kernel_id, priorRow?.session_id)
@@ -665,17 +665,20 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     },
   )
   const nodeRoomPhase = node ? roomsOf(rooms, node.kernelId).phase.state : null
-  const [nodeLabel, setNodeLabel] = useState<{ readonly key: string; readonly name: string } | null>(null)
+  const [nodeLabel, setNodeLabel] = useState<{ readonly key: string; readonly id: string; readonly name: string; readonly agentId: string | null } | null>(null)
   useEffect(() => {
     if (!node || !node.workflowId || !nodeKey) return
     let current = true
     void navigator.prompts.workflowNodes(node, node.workflowId).then(nodes => {
       const chosen = nodes.find(candidate => candidate.id === node.nodeId)
-      if (current && chosen) setNodeLabel({ key: nodeKey, name: chosen.name === chosen.id ? "selected node" : chosen.name })
+      if (current && chosen) setNodeLabel({ key: nodeKey, id: chosen.id, name: chosen.name, agentId: chosen.agentId })
     }, error => { if (current && !isKernelAwayMessage(error instanceof Error ? error.message : String(error))) reportUiError("prompt-bar.workflow-nodes", error) })
     return () => { current = false }
   }, [navigator, nodeKey, nodeRoomPhase, away?.state, nodeConfiguration])
-  const name = agentDisplayName || (node ? nodeLabel?.key === nodeKey ? nodeLabel.name : "selected node" : "")
+  const nodeAgent = node && nodeLabel?.key === nodeKey && nodeLabel.agentId
+    ? agentsOfRoom(agents, node.kernelId, node.sessionId).find(a => a.id === nodeLabel.agentId)
+    : undefined
+  const name = agentDisplayName || (node ? workflowNodeTargetName(nodeLabel?.key === nodeKey ? nodeLabel : null, nodeAgent?.name) : "")
   useEffect(() => { if (panel !== "plus") setTriggerMenu(null) }, [panel])
   useEffect(() => { if (opening && agents[opening.kernelId]?.[opening.sessionId]) setOpening(null) }, [agents, opening])
   const sendFirstPrompt = useRef(false)
