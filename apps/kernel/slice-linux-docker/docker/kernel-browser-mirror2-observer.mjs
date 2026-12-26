@@ -2314,7 +2314,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!(vw > 0 && vh > 0)) return null;
       const loadedFaces = [];
       for (const font of root.fonts) if (font.status === 'loaded' || font.status === 'loading') loadedFaces.push(font);
-      if (loadedFaces.length <= 1) return null;
+      if (!loadedFaces.length) return null;
       const loadedFamilies = new Set(loadedFaces.map(f => String(f.family || '').replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase()));
       const specs = new Map();
       const vpCodes = new Set();
@@ -2347,12 +2347,13 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           text = (secretElement(el) || el.type === 'password' ? '\u2022' : (el.value || '')) + (el.placeholder || '');
         }
         if (text) recordStyle(view.getComputedStyle(el), text);
-        for (const pseudo of ['::before', '::after']) {
+        const pseudos = el.localName === 'li' || el.localName === 'summary' ? ['::before', '::after', '::marker'] : ['::before', '::after'];
+        for (const pseudo of pseudos) {
           const pcs = view.getComputedStyle(el, pseudo);
           const content = pcs?.content;
-          if (content && (content.startsWith('"') || content.startsWith("'")) && content.length > 2) {
-            recordStyle(pcs, content.slice(1, -1));
-          }
+          if (!content || content === 'none' || content === 'normal' || content === '""' || content === "''") continue;
+          const quoted = (content.startsWith('"') || content.startsWith("'")) && content.length > 2;
+          recordStyle(pcs, quoted ? content.slice(1, -1) : content);
         }
       };
       for (let q = 0; q < queue.length; q++) {
@@ -2367,8 +2368,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         if (truncated) break;
       }
-      if (vpCodes.size && root === document) viewportFontCodes = vpCodes;
-      if (truncated || !specs.size) return null;
+      if (root === document) viewportFontCodes = truncated ? null : vpCodes;
+      if (truncated || loadedFaces.length <= 1 || !specs.size) return null;
       const matched = new Set();
       for (const [fam, wantList] of specs) {
         const famFaces = loadedFaces.filter(f => String(f.family || '').replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase() === fam);
@@ -2472,7 +2473,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       adoptedDirty = false;
       const ops = gutterOps(fontOps([], true, false));
       const snapFonts = fontFaceDescriptors.size ? activeFontKeys() : null;
-      return packRepeatedSheets({ root, copy: copyNumber, nodes: out, ops, ...(snapFonts?.active?.length ? { active_fonts: snapFonts } : {}), ...(viewportFontCodes?.size ? { viewport_codes: [...viewportFontCodes] } : {}), ...take(), ...header(), document_mode: documentMode() });
+      return packRepeatedSheets({ root, copy: copyNumber, nodes: out, ops, ...(snapFonts?.active?.length ? { active_fonts: snapFonts } : {}), ...(viewportFontCodes !== null ? { viewport_codes: [...viewportFontCodes] } : {}), ...take(), ...header(), document_mode: documentMode() });
     };
     const svgImageKey = node => { const href = node.getAttribute('href') ?? node.getAttribute('xlink:href'); return href && !href.startsWith('#') ? resource(href, node.baseURI, 'image') : null; };
     // Protocol 501: `<use href="sprite.svg#icon">` names a symbol in another document (no fragment: nothing).
@@ -4030,7 +4031,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (inActive) keys.push(key);
         if (inViewport) viewportKeys.push(key);
       }
-      return { active: keys, viewport: narrowed && viewportKeys.length ? viewportKeys : keys, ...(loading ? { loading: true } : {}) };
+      return { active: keys, viewport: narrowed && viewportKeys.length ? viewportKeys : keys, ...(loading ? { loading: true } : {}), ...(viewportFontCodes !== null ? { viewport_codes: [...viewportFontCodes] } : {}) };
     };
     const loaded = () => { const names = new Set([...timed, ...resourceEntries().map(entry => entry.name)]); for (const img of resourceImages()) if (img.complete && img.naturalWidth && img.currentSrc) { names.add(img.currentSrc); try { names.add(new URL(imageSource(img), img.baseURI).href); } catch {} }
       const files = new Set([...names].map(unhashed)), keys = [];

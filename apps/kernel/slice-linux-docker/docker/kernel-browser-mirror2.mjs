@@ -762,13 +762,13 @@ export class Mirror2 {
     this.forgetAsked(world);
     const bodies = this.host.browser?.responseBodies;
     const fontAhead = stream.resetAt > 0 && stream.issued === stream.resetAt && this.fontsDue(stream);
-    if (stream.header?.snapshot_viewport_complete !== 'false' && !fontAhead) { if (stream.askedFonts) { stream.askedFonts = false; bodies?.forgetFonts(world); } return; }
+    if (stream.header?.snapshot_viewport_complete !== 'false' && !fontAhead) { if (stream.askedFonts) { stream.askedFonts = false; bodies?.forgetFonts?.(world); } return; }
     if (typeof world.connection?.send !== 'function') return;
     const late = world.patience ? world.patience() + 1000 : undefined; // the read itself may be answered just before its limit
     const ask = name => this.evaluate(world, `${world.ref}.${name}()`, false, late);
     const answers = new Map(['activeFontKeys', 'loaded', 'textCodePoints'].map(name => [`${world.ref}.${name}()`, ask(name)]));
     const asked = { answers, closed: askClosedCandidates(world, late), tree: this.resourceTree(world, late), full: Array.from({ length: stream.fullPending ?? 0 }, () => ask('fullSheet')) };
-    if (bodies) { stream.askedFonts = true; bodies.askFonts(world); }
+    if (bodies?.askFonts) { stream.askedFonts = true; bodies.askFonts(world); }
     for (const answer of [...answers.values(), asked.closed.reply, asked.tree, ...asked.full]) answer.catch(() => {}); // reported where it is used
     world.asked = asked;
   }
@@ -1243,7 +1243,8 @@ export class Mirror2 {
         world.resetActiveFonts = null; world.resetSheetFonts = null;
         const projected = this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...(frames.sheetOps ?? []), ...sheetOps]), resources: [...snap.resources, ...sheetFonts, ...(frames.resources ?? [])] });
         if (resetActiveFonts) projected.resetActiveFonts = resetActiveFonts;
-        if (snap.viewport_codes) projected.viewport_codes = snap.viewport_codes;
+        const resetViewportCodes = Array.isArray(resetActiveFonts?.viewport_codes) ? resetActiveFonts.viewport_codes : Array.isArray(snap.viewport_codes) ? snap.viewport_codes : null;
+        if (resetViewportCodes) projected.viewport_codes = resetViewportCodes;
         return projected;
       }
       return processDelta(await drain());
@@ -1260,7 +1261,7 @@ export class Mirror2 {
         delta = this.merge(delta, more);
       }
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
-      const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
+      const holdBulk = !this.bulkReady(stream) || this.sheetsReady(stream) || this.inputBurst(stream);
       const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];
       const scrollKey = JSON.stringify(delta.scroll);
       if (scrollKey !== stream.pageScroll) {
@@ -1323,6 +1324,7 @@ export class Mirror2 {
     try {
       const fastFontSeed = !reset && stream.resetFonts && !stream.resetFonts.activeFonts?.loading && stream.issued === stream.resetAt
         && stream.fontRequirements === true
+        && (stream.layoutKey === undefined || stream.layoutKey === layoutKey)
         && this.fontsDue(stream) && !this.recentInput(stream)
         && (this.bulkReady(stream) || this.initialFontsReady(stream))
         ? stream.resetFonts : null;
@@ -1535,7 +1537,7 @@ export class Mirror2 {
     const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && this.tilesDue(stream);
     const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
     const extraResourceBytes = Math.max(0, resources.reduce((n, r) => n + (r.data_base64?.length ?? 0), 0) - RESOURCE_PACKET_BYTES);
-    if (!fallback && !fastFonts) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill, Math.max(0, STILL_PACKET_BYTES - extraResourceBytes));
+    if (!fallback && (!fastFonts || sized)) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill, Math.max(0, STILL_PACKET_BYTES - extraResourceBytes));
     mark('tiles');
     if (await this.host.browser.appTabs?.flushDrafts(tab.target_id)) await this.host.sampleLane(tab).run('sample', () => this.host.save());
     // The page session's navigation events arrive in order with the replies above: a cached document equal to the
@@ -1614,7 +1616,7 @@ export class Mirror2 {
     if (reset && stream.snapshotCopy !== undefined) stream.copies = [...(stream.copies ?? []), { sequence, copy: stream.snapshotCopy, introduced: stream.introduced, identity: stream.identity, lists: stream.lists }].slice(-3);
     if (reset) {
       stream.resetAt = sequence; stream.bulkSeq = 0; stream.viewportFontSeq = 0; stream.viewportFontsPending = false; stream.activeFontsPending = false; stream.viewportFontsExpanded = false; stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear();
-      stream.resetFonts = !fallback && stream.fontRequirements === true && source?.resetActiveFonts?.active?.length
+      stream.resetFonts = !fallback && stream.fontRequirements === true && source?.resetActiveFonts?.active?.length && Array.isArray(source.viewport_codes)
         ? { activeFonts: source.resetActiveFonts, codePoints: collectSnapshotCodePoints(source) }
         : null;
       if (stream.resetFonts && this.fontsDue(stream)) {

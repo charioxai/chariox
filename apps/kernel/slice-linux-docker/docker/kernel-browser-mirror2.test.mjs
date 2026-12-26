@@ -9043,5 +9043,88 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
   assert.equal(ffStream.resetFonts, null, 'resetFonts seed is consumed once');
   assert.equal(ffStream.fontsDirty, true, 'fontsDirty is armed so refreshFonts verifies full textCodePoints on the next drain');
   assert.equal(ffStream.deferredSheets.length, 1, 'deferredSheets remain untouched during fast-path font packet');
+  // Single loaded web font (e.g., an icon font rendered via ::before private-use glyphs):
+  // snapshot() still collects on-screen generated content into viewport_codes so fastFontSeed never strips icons,
+  // while a truncated viewport scan omits viewport_codes so the fast path does not run with partial code points.
+  const iconFace = { family: 'IconFont', style: 'normal', weight: '400', stretch: 'normal', unicodeRange: 'U+0-10FFFF', status: 'loaded' };
+  const iconEl = {
+    nodeType: 1, localName: 'i', tagName: 'I', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], children: [],
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 10, bottom: 30, left: 10, right: 30, width: 20, height: 20 }),
+  };
+  let iconScanElements = [iconEl];
+  const iconBody = {
+    nodeType: 1, localName: 'body', tagName: 'BODY', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [iconEl], children: [iconEl],
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 0, bottom: 900, left: 0, right: 768, width: 768, height: 900 }),
+    getElementsByTagName: () => iconScanElements,
+  };
+  const iconDoc = {
+    nodeType: 9, readyState: 'complete', title: '', baseURI: 'https://example.test/', URL: 'https://example.test/',
+    compatMode: 'CSS1Compat', documentElement: iconBody, body: iconBody, head: null,
+    styleSheets: [], adoptedStyleSheets: [], activeElement: null, childNodes: [iconBody],
+    fonts: Object.assign([iconFace], { status: 'loaded', addEventListener() {}, removeEventListener() {} }),
+    getSelection: () => null, addEventListener() {}, removeEventListener() {},
+    querySelectorAll: () => [], getElementsByTagName: () => iconScanElements,
+  };
+  iconEl.ownerDocument = iconDoc; iconBody.ownerDocument = iconDoc;
+  const iconWin = {
+    document: iconDoc, innerWidth: 768, innerHeight: 842, scrollX: 0, scrollY: 0, devicePixelRatio: 2,
+    location: { href: 'https://example.test/' },
+    performance: { now: () => 0, getEntriesByType: () => [] },
+    MutationObserver: class { observe() {} disconnect() {} }, PerformanceObserver: class { observe() {} disconnect() {} },
+    CSSStyleSheet: class { replaceSync(t) { this.cssRules = t.trim() ? [{ type: 1, cssText: t }] : []; } },
+    AbortController, TextEncoder, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, URL,
+    getComputedStyle: (el, pseudo) => pseudo === '::before' && el === iconEl
+      ? { fontFamily: 'IconFont', fontWeight: '400', fontStyle: 'normal', visibility: 'visible', content: '"\uf002"' }
+      : pseudo
+        ? { content: 'none' }
+        : { display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal' },
+    addEventListener() {}, removeEventListener() {}, setTimeout: () => 0, clearTimeout() {},
+  };
+  iconWin.window = iconWin; iconWin.top = iconWin; iconWin.globalThis = iconWin; iconDoc.defaultView = iconWin;
+  vm.runInNewContext(mirror2ObserverExpression(), iconWin);
+  const iconObs = iconWin.__charioxMirror2.get('icon1');
+  const iconSnap = iconObs.snapshot([], { viewport_first: true });
+  assert.ok(Array.isArray(iconSnap.viewport_codes), 'single-face page still emits complete viewport_codes');
+  assert.ok(iconSnap.viewport_codes.includes(0xf002), 'single-face ::before private-use icon glyph is captured in viewport_codes');
+  // Truncated scan (>5000 elements) must omit viewport_codes so fastFontSeed falls back to full textCodePoints().
+  iconScanElements = Array.from({ length: 5005 }, () => iconEl);
+  const truncSnap = iconObs.snapshot([], { viewport_first: true });
+  assert.equal(truncSnap.viewport_codes, undefined, 'truncated viewport scan omits viewport_codes to avoid partial icon subsetting');
+  iconObs.dispose();
+  // Layout change between reset and seq=2 bypasses fastFontSeed so tiles() re-captures opaque regions at the new size.
+  const resizedStream = {
+    id: 'ff-resize', wire: 2, tab_id: 't', scope: 'viewer', issued: 2, resetAt: 2, acked: 1, bulkSeq: 2, initialFontSeq: 0,
+    viewportFirst: true, fontRequirements: true, viewportFontSeq: 0, viewportFontsPending: false, activeFontsPending: false, viewportFontsExpanded: false,
+    document_id: 'D1', policy: wPolicy, fallback: null, world: wWorld,
+    layoutDelta: true, layoutKey: '320x240@1',
+    header: { snapshot_complete: 'true', snapshot_viewport_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+    sentScroll: [0, 0], pageScroll: '[0,0]', loadedCount: -1,
+    resetFonts: { activeFonts: { active: ['r1', 'r2'], viewport: ['r1'] }, codePoints: [65, 66, 67] },
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'font', url: 'https://example.test/r1.woff2', state: 'new', sent: false, tries: 0 }],
+      ['r2', { key: 'r2', kind: 'font', url: 'https://example.test/r2.woff2', state: 'new', sent: false, tries: 0 }],
+    ]),
+    attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', movedAt: 0, inputAt: 0, deferredAt: Date.now(), deferredSheets: [],
+  };
+  let resizedTilesCalled = 0;
+  const resizedMirror = new Mirror2({ host: ffHost, require: () => resizedStream, streams: new Map([['ff-resize', resizedStream]]) });
+  resizedMirror.world = async () => wWorld;
+  resizedMirror.syncScriptFonts = async () => {};
+  resizedMirror.frames = { attach: async () => ({ records: [], ops: [], opaque: [] }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_s, src) => src };
+  resizedMirror.tiles = async () => { resizedTilesCalled++; return []; };
+  resizedMirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1'] };
+    if (expr.includes('.loadedCount()')) return 1;
+    if (expr.includes('.textCodePoints()')) return [65];
+    return { ops: [], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: true, snapshot_viewport_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, opaque: true, loaded: 1 };
+  };
+  await resizedMirror.packet(resizedStream, { subscription_id: 'ff-resize', generation: 1, after_sequence: 1 }, 'viewer', undefined, Date.now() + 2000);
+  assert.equal(resizedTilesCalled, 1, 'layout change between reset and seq=2 skips fastFontSeed so tiles() re-captures at new size');
+  resizedMirror.fontSubsets.close();
   ffMirror.fontSubsets.close();
 });
