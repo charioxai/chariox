@@ -1792,3 +1792,123 @@ async fn app_folder_request_pass_caches_verified_digest_and_preserves_grants_on_
         "pending"
     );
 }
+
+#[tokio::test]
+async fn app_folder_grants_survive_cloud_enrollment_and_reconciliation() {
+    use crate::local::{
+        AppFolderAccessMode, AppFolderGrantStatus, ListAppFolderGrantsRequest, LocalDaemonRequest,
+        LocalDaemonResponse,
+    };
+    use crate::runtime::command::{KernelCaller, KernelCommand, KernelCommandSource};
+    use crate::runtime::router::CommandRouter;
+
+    let worktree = crate::test_support::TestWorktree::new("folder-grants-enroll");
+    let mut config = crate::config::DaemonConfig::for_tests();
+    let music_dir = worktree.path().join("Music");
+    std::fs::create_dir_all(&music_dir).unwrap();
+    std::fs::write(music_dir.join("song.mp3"), b"enrolled-track-bytes").unwrap();
+
+    // 1. Local owner installs an App with `user_folder`, grants a folder, and has a pending pick.
+    let mut app = DaemonApp::bootstrap(config.clone()).unwrap();
+    let (session, _) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let local_owner = session.owner_user_id().to_owned();
+    assert_eq!(local_owner, crate::session::DEFAULT_LOCAL_USER_ID);
+    let store = app.durable_state_store();
+    seed_active_app_installation(&store, &local_owner, "music-inst-id");
+
+    let app_arc = Arc::new(Mutex::new(app));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app_arc), 4);
+    let runtime = router.runtime_state();
+    let folder_grants = runtime.app_control().folder_grants().clone();
+
+    let grant = folder_grants
+        .grant_folder(
+            &local_owner,
+            "music-inst-id",
+            None,
+            &music_dir.to_string_lossy(),
+            AppFolderAccessMode::ReadOnly,
+            crate::session::unix_epoch_ms(),
+        )
+        .unwrap();
+    assert_eq!(grant.status, AppFolderGrantStatus::Active);
+
+    let pending_op = "folder-pick-enroll-2119";
+    folder_grants
+        .create_pending_request(
+            &local_owner,
+            "music-inst-id",
+            pending_op,
+            "Choose another folder",
+            AppFolderAccessMode::ReadOnly,
+            crate::session::unix_epoch_ms(),
+        )
+        .unwrap();
+
+    // 2. Link the machine to a Cloud account while the kernel is running.
+    let cloud_owner = "cloud-owner-2119";
+    {
+        let mut guard = app_arc.lock().await;
+        config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+            user_id: cloud_owner.into(),
+            realm_id: "realm".into(),
+            kernel_id: Some(guard.config.daemon_id.clone()),
+            ..Default::default()
+        });
+        guard.config.cloud_relay = config.cloud_relay.clone();
+        guard.enroll_existing_local_state().unwrap();
+        // Second pass must be idempotent.
+        guard.enroll_existing_local_state().unwrap();
+    }
+
+    // 3. The periodic folder reconciliation pass MUST preserve the grant and pending request
+    //    under the enrolled person rather than revoking them as orphaned `local` rows.
+    runtime.app_folder_request_pass().await;
+
+    let fg_store = folder_grants.store_for_test().unwrap();
+    assert_eq!(
+        fg_store
+            .read_file(cloud_owner, "music-inst-id", &grant.grant_id, "song.mp3")
+            .expect("enrolled owner must still read files from the granted folder"),
+        b"enrolled-track-bytes"
+    );
+    assert!(
+        fg_store
+            .list_records_for_owner(&local_owner)
+            .unwrap()
+            .is_empty(),
+        "local owner must have no leftover folder grants after enrollment"
+    );
+
+    let list_req = LocalDaemonRequest::ListAppFolderGrants(ListAppFolderGrantsRequest {
+        installation_id: "music-inst-id".into(),
+    });
+    let mut caller = KernelCaller::for_source(&KernelCommandSource::LocalIpc);
+    caller.user_id = Some(cloud_owner.into());
+    let list_cmd = KernelCommand::from_local_request_with_caller(
+        "list-enrolled-folder-grants",
+        KernelCommandSource::LocalIpc,
+        caller,
+        None,
+        None,
+        &list_req,
+    );
+    let LocalDaemonResponse::AppFolderGrantsListed {
+        grants,
+        pending_requests,
+        ..
+    } = runtime
+        .execute_app_control_request(&list_cmd, &list_req)
+        .await
+        .expect("list handled")
+    else {
+        panic!("expected AppFolderGrantsListed");
+    };
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].grant_id, grant.grant_id);
+    assert_eq!(grants[0].status, AppFolderGrantStatus::Active);
+    assert_eq!(pending_requests.len(), 1);
+    assert_eq!(pending_requests[0].operation_id, pending_op);
+}

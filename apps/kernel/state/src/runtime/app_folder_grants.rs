@@ -549,6 +549,76 @@ impl AppFolderGrantsControl {
         Ok(())
     }
 
+    /// Returns the current owner of a folder-pick request by `operation_id`,
+    /// reflecting any owner migration that ran while the prompt was open.
+    pub fn request_owner(&self, operation_id: &str) -> Result<Option<String>, AppRequestErrorCode> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+        Self::ensure_initialized(&mut inner)?;
+        let conn = inner
+            .requests_conn
+            .as_ref()
+            .ok_or(AppRequestErrorCode::StorageUnavailable)?;
+        conn.query_row(
+            "SELECT owner_id FROM app_folder_requests WHERE operation_id=?1",
+            params![operation_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AppRequestErrorCode::StorageUnavailable)
+    }
+
+    /// Re-owns every durable folder grant and folder-pick request of `old` to `new`
+    /// (opening the SQLite sidecar even before lazy initialization when the file
+    /// already exists on disk) and invalidates cached user-folder capabilities.
+    /// Idempotent: a second pass finds nothing owned by `old`.
+    pub fn enroll_owner(&self, old: &str, new: &str) -> Result<usize, AppRequestErrorCode> {
+        if old == new {
+            return Ok(0);
+        }
+        let mut moved = 0usize;
+        {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+            let use_memory =
+                inner.db_path.as_os_str().is_empty() || inner.db_path.as_os_str() == ":memory:";
+            let has_state = inner.store.is_some()
+                || inner.requests_conn.is_some()
+                || (!use_memory && inner.db_path.exists());
+            if has_state {
+                Self::ensure_initialized(&mut inner)?;
+                let Inner {
+                    store: Some(store),
+                    requests_conn: Some(conn),
+                    ..
+                } = &mut *inner
+                else {
+                    return Err(AppRequestErrorCode::StorageUnavailable);
+                };
+                moved += store.enroll_owner(old, new).map_err(map_folder_error)?;
+                let tx = conn
+                    .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                    .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+                moved += tx
+                    .execute(
+                        "UPDATE app_folder_requests SET owner_id=?1 WHERE owner_id=?2",
+                        params![new, old],
+                    )
+                    .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+                tx.commit()
+                    .map_err(|_| AppRequestErrorCode::StorageUnavailable)?;
+            }
+        }
+        if let Ok(mut cache) = self.capability_cache.lock() {
+            cache.retain(|(owner_id, _), _| owner_id != old && owner_id != new);
+        }
+        Ok(moved)
+    }
+
     /// Reports whether `operation_id` is still in `pending` state.
     pub fn is_request_pending(&self, operation_id: &str) -> Result<bool, AppRequestErrorCode> {
         let mut inner = self
@@ -1209,5 +1279,118 @@ mod tests {
             .unwrap();
         revoker2.join().unwrap();
         assert!(!root.join("a.txt").exists());
+    }
+
+    #[test]
+    fn app_folder_grants_enrollment_moves_only_local_records_and_a_second_pass_changes_nothing() {
+        let dir = crate::test_support::TestTempDir::new("chariox-r2119-folder-enroll");
+        let music_root = dir.path().join("music");
+        let other_root = dir.path().join("other");
+        std::fs::create_dir_all(&music_root).unwrap();
+        std::fs::create_dir_all(&other_root).unwrap();
+        std::fs::write(music_root.join("track.mp3"), b"audio").unwrap();
+
+        let db_path = dir.path().join("kernel.app-folder-grants.sqlite");
+        {
+            let control = AppFolderGrantsControl::new(db_path.clone());
+            let grant = control
+                .grant_folder(
+                    "local",
+                    "music-inst",
+                    None,
+                    &music_root.to_string_lossy(),
+                    AppFolderAccessMode::ReadOnly,
+                    1_000,
+                )
+                .unwrap();
+            assert_eq!(grant.status, AppFolderGrantStatus::Active);
+            let pending = "folder-pick-local-1";
+            control
+                .create_pending_request(
+                    "local",
+                    "music-inst",
+                    pending,
+                    "Pick another folder",
+                    AppFolderAccessMode::ReadOnly,
+                    2_000,
+                )
+                .unwrap();
+            assert_eq!(
+                control.request_owner(pending).unwrap().as_deref(),
+                Some("local")
+            );
+            control
+                .grant_folder(
+                    "other-person",
+                    "music-inst",
+                    None,
+                    &other_root.to_string_lossy(),
+                    AppFolderAccessMode::ReadOnly,
+                    3_000,
+                )
+                .unwrap();
+            control
+                .create_pending_request(
+                    "other-person",
+                    "music-inst",
+                    "folder-pick-other-1",
+                    "Other folder",
+                    AppFolderAccessMode::ReadOnly,
+                    4_000,
+                )
+                .unwrap();
+        }
+
+        // Reopen without initializing first: enrollment must open the existing sidecar on disk.
+        let control = AppFolderGrantsControl::new(db_path);
+        control.cache_user_folder_capability("local", "music-inst", "digest-1".into(), true);
+        control.cache_user_folder_capability("other-person", "music-inst", "digest-1".into(), true);
+
+        let moved = control.enroll_owner("local", "enrolled-person").unwrap();
+        assert_eq!(moved, 2);
+
+        // Second pass changes nothing, and unrelated enrollment leaves enrolled-person untouched.
+        assert_eq!(control.enroll_owner("local", "enrolled-person").unwrap(), 0);
+        assert_eq!(
+            control
+                .enroll_owner("someone-else", "third-person")
+                .unwrap(),
+            0
+        );
+
+        let (local_grants, local_reqs) = control
+            .list_for_installation("local", "music-inst")
+            .unwrap();
+        assert!(local_grants.is_empty());
+        assert!(local_reqs.is_empty());
+
+        let (enrolled_grants, enrolled_reqs) = control
+            .list_for_installation("enrolled-person", "music-inst")
+            .unwrap();
+        assert_eq!(enrolled_grants.len(), 1);
+        assert_eq!(enrolled_grants[0].status, AppFolderGrantStatus::Active);
+        assert_eq!(enrolled_reqs.len(), 1);
+        assert_eq!(
+            control
+                .request_owner(&enrolled_reqs[0].operation_id)
+                .unwrap()
+                .as_deref(),
+            Some("enrolled-person")
+        );
+
+        let (other_grants, other_reqs) = control
+            .list_for_installation("other-person", "music-inst")
+            .unwrap();
+        assert_eq!(other_grants.len(), 1);
+        assert_eq!(other_reqs.len(), 1);
+
+        assert_eq!(
+            control.cached_user_folder_capability("local", "music-inst", "digest-1"),
+            None
+        );
+        assert_eq!(
+            control.cached_user_folder_capability("other-person", "music-inst", "digest-1"),
+            Some(true)
+        );
     }
 }

@@ -478,10 +478,17 @@ impl Drop for DormantReservation {
 
 impl AppControlService {
     /// Cloud enrollment handed the App records of `old` to `new`.
-    /// Migrates both live worker projections and any durable scheduled-events sidecar
-    /// database (opening it even before lazy `OnceLock` initialization when the file
-    /// already exists on disk) and invalidates cached schedule capabilities.
+    /// Migrates live worker projections, durable folder grants/requests, and any
+    /// durable scheduled-events sidecar database (opening them even before lazy
+    /// initialization when the file already exists on disk), and invalidates cached
+    /// capabilities.
     pub fn enroll_owner(&self, old: &str, new: &str) -> Result<(), crate::error::DaemonError> {
+        self.folder_grants.enroll_owner(old, new).map_err(|error| {
+            crate::error::DaemonError::LocalTransport {
+                operation: "app.folder_grants.enroll",
+                message: format!("{error:?}"),
+            }
+        })?;
         if self.scheduled_events.get().is_some() || self.scheduled_events_path().exists() {
             self.scheduled_events()
                 .and_then(|store| store.enroll_owner(old, new))
@@ -492,6 +499,17 @@ impl AppControlService {
         }
         self.schedule_capabilities_cache.invalidate_owner(old);
         self.schedule_capabilities_cache.invalidate_owner(new);
+        {
+            let mut prompts = self
+                .validation_prompts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (owner, _) in prompts.values_mut() {
+                if owner == old {
+                    *owner = new.to_owned();
+                }
+            }
+        }
         self.workers.enroll_owner(old, new, |installation| {
             self.store.active_app_event_catalog(new, installation).ok()
         });

@@ -329,6 +329,7 @@ impl KernelRuntimeState {
 
         let runtime = self.clone();
         tokio::spawn(async move {
+            let mut owner = owner;
             let mut receiver = initial_receiver;
             let mut retries = 0usize;
             let mut closed = false;
@@ -336,6 +337,13 @@ impl KernelRuntimeState {
                 closed = true;
                 if resolution.status != "answered" {
                     break;
+                }
+                let fg = runtime.app_control().folder_grants().clone();
+                let op_lookup = operation_id.clone();
+                if let Ok(Ok(Some(current_owner))) =
+                    tokio::task::spawn_blocking(move || fg.request_owner(&op_lookup)).await
+                {
+                    owner = current_owner;
                 }
                 match resolution.choice_id.as_deref() {
                     Some("decline") => {

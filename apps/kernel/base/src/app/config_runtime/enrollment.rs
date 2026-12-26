@@ -13,6 +13,9 @@ impl DaemonApp {
         // The account is persisted before this. Startup runs it again, so an interrupted
         // sign-in is finished there; work of other people is untouched.
         let run_error = self.change_owners(&[DEFAULT_LOCAL_USER_ID.to_owned()], owner, None)?;
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        self.app_control
+            .enroll_owner(DEFAULT_LOCAL_USER_ID, owner)?;
         if let Err(error) = self.history_follows_owners(&[DEFAULT_LOCAL_USER_ID.to_owned()], owner)
         {
             crate::logging::warn_with_fields(
@@ -21,9 +24,6 @@ impl DaemonApp {
                 serde_json::json!({"error": error.to_string()}),
             );
         }
-        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        self.app_control
-            .enroll_owner(DEFAULT_LOCAL_USER_ID, owner)?;
         run_error.map_or(Ok(()), Err)
     }
 
