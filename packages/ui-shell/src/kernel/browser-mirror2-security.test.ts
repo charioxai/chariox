@@ -101,3 +101,14 @@ test('a malformed packet is refused by name, never with a program error', () => 
     assert.throws(() => validateMirror2Record({ ...element, ...change } as unknown as Mirror2Record), { message: clear }, JSON.stringify(change))
   }
 })
+
+test('Row 1106: custom elements accept inert href="#" for [href] selector presence while refusing URLs and non-link built-ins', () => {
+  const card = { id: 'n10', parent: 'n1', kind: 'element', tag: 'c4d-card-group-item', attrs: { href: '#' } } as Mirror2Record
+  assert.doesNotThrow(() => validateMirror2Record(card))
+  // External URLs and empty href remain refused on custom elements.
+  for (const bad of ['https://www.ibm.com/', '', 'javascript:alert(1)', '#section']) {
+    assert.throws(() => validateMirror2Record({ ...card, attrs: { href: bad } } as Mirror2Record), /unsafe mirror (?:link|attribute)/, `href=${bad}`)
+  }
+  // Built-in non-link HTML elements still refuse href="#".
+  assert.throws(() => validateMirror2Record({ id: 'n11', parent: 'n1', kind: 'element', tag: 'div', attrs: { href: '#' } } as Mirror2Record), /unsafe mirror link/)
+})

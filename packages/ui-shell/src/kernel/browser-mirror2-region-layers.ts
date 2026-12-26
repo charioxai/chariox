@@ -51,9 +51,40 @@ function layersOver(video: Element): Layer[] {
     }
   }
   // The others stand above the video in the hit tests at its middle and near its corners.
-  const over = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95]].map(([x, y]) => {
-    const hits = root.elementsFromPoint(left + (right - left) * x!, top + (bottom - top) * y!), index = hits.indexOf(video)
-    return index < 0 ? [] : hits.slice(0, index)
+  // When the video (and its player wrappers, e.g. Kaltura on ibm.com) has pointer-events: none, elementsFromPoint omits
+  // the video itself; fall back to the nearest hit-testable ancestor if no intervening node creates a stacking context.
+  let hitTarget: Element | null = video, peFallback = false, positionedBetween = false
+  if (styleOf(video).pointerEvents === 'none') {
+    peFallback = true
+    let cur: Element | null = video
+    while (cur && styleOf(cur).pointerEvents === 'none') {
+      const cs = styleOf(cur)
+      const bdf = cs.backdropFilter
+      if (cs.position === 'fixed' || cs.position === 'sticky' || (cs.position !== 'static' && cs.zIndex !== 'auto') || cs.isolation === 'isolate' || cs.transform !== 'none' || Number(cs.opacity) < 1 || (cur !== video && cs.filter !== 'none') || (bdf && bdf !== 'none') || cs.mixBlendMode !== 'normal' || cs.clipPath !== 'none' || (cs.maskImage && cs.maskImage !== 'none')) {
+        cur = null; break
+      }
+      if (cs.position !== 'static') positionedBetween = true
+      cur = cur.parentElement
+    }
+    hitTarget = cur && cur.getRootNode() === root ? cur : null
+  }
+  const aboveFallback = (hit: Element): boolean => {
+    if (!peFallback || !hitTarget) return true
+    if (hitTarget.contains(hit)) {
+      const hs = styleOf(hit)
+      if (positionedBetween && hs.position === 'static') return false
+      return level(hs) > 0 || (level(hs) === 0 && (video.compareDocumentPosition(hit) & 4) !== 0)
+    }
+    if (!positionedBetween) return true
+    for (let up: Element | null = hit; up && !up.contains(hitTarget); up = up.parentElement) {
+      const us = styleOf(up)
+      if (us.position !== 'static' && (level(us) > 0 || (level(us) === 0 && (video.compareDocumentPosition(up) & 4) !== 0))) return true
+    }
+    return false
+  }
+  const over = !hitTarget ? [[]] : [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95]].map(([x, y]) => {
+    const hits = root.elementsFromPoint(left + (right - left) * x!, top + (bottom - top) * y!), index = hits.indexOf(hitTarget)
+    return index < 0 ? [] : hits.slice(0, index).filter(aboveFallback)
   })
   for (const hit of [...over[0]!].reverse()) if (!found.includes(hit) && over.every(hits => hits.includes(hit))) found.push(hit)
   return found.map(layer).filter(one => one !== null)
