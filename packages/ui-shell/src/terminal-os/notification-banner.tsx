@@ -4,7 +4,7 @@
 // The shell loads this chunk at idle or with the first Inbox change (use-notification-banners.ts); tap opens its target, close or auto-hide
 // hides only the banner while the card stays in the Notification center.
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react"
-import type { KernelId } from "@chariox/terminal-domain"
+import type { ClientStorage, KernelId } from "@chariox/terminal-domain"
 import type { NotificationDeliveryPreferences } from "@chariox/terminal-os-model"
 import { isSavingStopped, type InboxEntry } from "./data/use-person-inbox.js"
 import { ActionControl } from "./action-control.js"
@@ -22,7 +22,7 @@ import { reportUiError } from "./ui-error.js"
 import type { InboxSnapshot } from "./use-notification-banners.js"
 import { isAppOwnRequest } from "./app-requests.js"
 import { useStore } from "./use-store.js"
-import { isActiveTalkAudio, subscribeActiveTalkAudio } from "./talk-audio-state.js"
+import { getTalkAudioStatus, subscribeActiveTalkAudio } from "./talk-audio-state.js"
 
 /** Where a tapped banner leads: the shell's own openers. */
 export interface BannerTargets {
@@ -221,7 +221,7 @@ function moveOut(layer: HTMLElement, host: Element, leaving: Set<() => void>): v
   else void Promise.allSettled(movements.map(movement => movement.finished)).then(gone)
 }
 
-export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, hidden, compact, targets }: {
+export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, hidden, compact, targets, storage }: {
   readonly waiting: readonly InboxSnapshot[]
   readonly entries: readonly InboxEntry[]
   readonly loadedKernels: ReadonlySet<KernelId>
@@ -231,6 +231,7 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
   readonly hidden: boolean
   readonly compact: boolean
   readonly targets: BannerTargets
+  readonly storage?: ClientStorage
 }) {
   const [queue, setQueue] = useState(() => waiting.reduce(
     (state, change) => reconcileBannerQueue(state, change.entries, change.loadedKernels, { doNotDisturb: change.doNotDisturb, quietKernels: change.quietKernels, preferences: change.preferences }),
@@ -248,12 +249,16 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
   const queued = queue.queue.flatMap(key => entries.find(item => item.key === key) ?? [])
   const held = holding ? queued.filter(item => !isUrgentBanner(item)) : []
   const entry = queued.find(item => !held.includes(item))
-  const talkSilent = useSyncExternalStore(subscribeActiveTalkAudio, isActiveTalkAudio, isActiveTalkAudio)
+  const subscribeTalkAudio = useCallback((listener: () => void) => subscribeActiveTalkAudio(listener, storage), [storage])
+  const readTalkAudio = useCallback(() => getTalkAudioStatus(storage), [storage])
+  const talkAudio = useSyncExternalStore(subscribeTalkAudio, readTalkAudio, readTalkAudio)
+  const talkSilent = talkAudio === "active"
+  const talkPending = talkAudio === "pending"
   const quiet = !entry || isQuietEntry(entry, { doNotDisturb, quietKernels })
-  const audible = Boolean(entry && !hidden && !quiet && !talkSilent && shouldPlayNotificationSound(entry, preferences, { doNotDisturb, quietKernels }))
+  const audible = Boolean(entry && !hidden && !quiet && !talkSilent && !talkPending && shouldPlayNotificationSound(entry, preferences, { doNotDisturb, quietKernels }))
   const soundedArrivals = useRef<Set<string>>(new Set())
   useEffect(() => {
-    if (hidden) return
+    if (hidden || talkPending) return
     let sounds = false
     for (const item of [...held, entry]) {
       if (!item || isQuietEntry(item, { doNotDisturb, quietKernels }) || hasSeenBannerArrival(item, soundedArrivals.current)) continue
@@ -262,7 +267,7 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
       if (!talkSilent && shouldPlayNotificationSound(item, preferences, { doNotDisturb, quietKernels })) sounds = true
     }
     if (sounds) playNotificationChime()
-  }, [hidden, holding, queue, entries, entry, doNotDisturb, quietKernels, preferences, talkSilent])
+  }, [hidden, holding, queue, entries, entry, doNotDisturb, quietKernels, preferences, talkSilent, talkPending])
   // After the sound above. A request leaves the queue only when its card stands: one whose card does not load still gets its banner.
   const waits = held.filter(item => !card || !isInCard(card, item)), newest = newestBanner(waits)
   const done = held.filter(item => waits.includes(item) ? item !== newest : card?.open)

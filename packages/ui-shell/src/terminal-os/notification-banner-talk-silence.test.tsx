@@ -80,6 +80,21 @@ function installFakeBroadcastChannel(t: { after(run: () => unknown): void }) {
   return FakeChannel
 }
 
+function createMemoryClientStorage(): { readonly storage: import("@chariox/terminal-domain").ClientStorage; readonly raw: Map<string, string> } {
+  const raw = new Map<string, string>()
+  const storage: import("@chariox/terminal-domain").ClientStorage = {
+    read(key) {
+      const value = raw.get(key.name)
+      return value === undefined ? undefined : key.parse(value)
+    },
+    write(key, value) {
+      raw.set(key.name, key.serialize(value))
+      return { saved: true }
+    },
+  }
+  return { storage, raw }
+}
+
 let noticeSeq = 0
 function makeNotice(id: string, title: string): Record<string, unknown> {
   noticeSeq += 1
@@ -211,6 +226,254 @@ test("Talk in a popped-out window silences notification chimes in the main windo
   const b3 = await waitForBanner(shell.doc, /After Popout Talk/)
   assert.equal(b3.dataset.bannerSound, "on", "main window banner is audible again after pop-out Talk ends")
   assert.equal(chimes.count(), 2, "new notice after pop-out Talk chimes")
+})
+
+test("First banner on startup/cold banner load does not chime while an already-speaking pop-out replies asynchronously", async t => {
+  const { createElement } = await import("react")
+  const { createRoot } = await import("react-dom/client")
+  const { NotificationBanners } = await import("./notification-banner.js")
+  const globals = globalThis as { BroadcastChannel?: unknown }
+  const real = globals.BroadcastChannel
+  const channels = new Map<string, Set<AsyncChannel>>()
+  const timers = new Set<ReturnType<typeof setTimeout>>()
+  class AsyncChannel {
+    readonly name: string
+    onmessage: ((event: MessageEvent) => void) | null = null
+    closed = false
+    constructor(name: string) {
+      this.name = name
+      let set = channels.get(name)
+      if (!set) { set = new Set(); channels.set(name, set) }
+      set.add(this)
+    }
+    postMessage(data: unknown) {
+      const peers = channels.get(this.name)
+      if (!peers) return
+      for (const peer of [...peers]) {
+        if (peer === this || peer.closed) continue
+        const timer = setTimeout(() => {
+          timers.delete(timer)
+          if (!peer.closed) peer.onmessage?.({ data } as MessageEvent)
+        }, 15)
+        timers.add(timer)
+      }
+    }
+    close() {
+      this.closed = true
+      channels.get(this.name)?.delete(this)
+    }
+  }
+  globals.BroadcastChannel = AsyncChannel
+  t.after(() => {
+    for (const timer of timers) clearTimeout(timer)
+    timers.clear()
+    globals.BroadcastChannel = real
+  })
+
+  // Pop-out window is ALREADY running Talk (recorded its claim in shared origin storage and answers
+  // talk-audio-query asynchronously) before NotificationBanners mounts (cold chunk load or reload).
+  const { storage, raw } = createMemoryClientStorage()
+  const popoutChannel = new AsyncChannel("chariox:active-talk-audio")
+  let popoutTalking = true
+  raw.set("chariox:active-talk-audio", JSON.stringify(["popout-already-talking"]))
+  popoutChannel.onmessage = (event: MessageEvent) => {
+    const data = event.data as { kind?: string } | null
+    if (data?.kind === "talk-audio-query" && popoutTalking) {
+      popoutChannel.postMessage({ kind: "talk-audio", tabId: "popout-already-talking", active: true })
+    }
+  }
+  t.after(() => { popoutChannel.close() })
+
+  const chimes = installChimeSpy(t)
+  const kernelId = "k1" as import("@chariox/terminal-domain").KernelId
+  const loaded = new Set<import("@chariox/terminal-domain").KernelId>([kernelId])
+  const makeEntry = (id: string, title: string): import("./data/use-person-inbox.js").InboxEntry => ({
+    key: `k1:notice:${id}`,
+    kernel: { id: kernelId, name: "Machine", availability: { listed: true }, connectivity: { state: "connected" }, projects: [] } as never,
+    reconnecting: false,
+    roomTitle: null,
+    answerable: false,
+    muted: false,
+    card: {
+      kind: "notice",
+      cardId: `notice:${id}`,
+      roomId: "",
+      snoozedUntilMs: null,
+      origin: { kind: "chariox", label: "Chariox", appId: null, appName: null, agentId: null, agentName: null, roomTitle: null, itemTarget: null },
+      delivery: "banner_and_sound",
+      notice: {
+        cardType: "notify_person_notice_origin_agent",
+        agentId: `agent:${id}`,
+        agentName: "Agent",
+        title,
+        body: `Body for ${title}`,
+        link: null,
+        origin: "kernel",
+        priority: "high",
+        createdAtMs: Date.now(),
+        read: false,
+        seenAtMs: null,
+        folded: 0,
+        action: null,
+      },
+    },
+  })
+  const firstEntry = makeEntry("pop-first-startup", "First Startup Notice")
+  const targets = {
+    openMessages: () => {},
+    openPhone: () => {},
+    openApp: () => false,
+    openAssistant: () => false,
+    openAccounts: () => {},
+    openSoftwareUpdate: () => {},
+    openRoom: async () => {},
+    openNotifications: () => {},
+    onMarkRead: () => {},
+    onDismiss: () => {},
+    turnOnBatterySaving: async () => false,
+  }
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  const quiet = new Set<import("@chariox/terminal-domain").KernelId>()
+  const emptySnap = { entries: [], loadedKernels: loaded, doNotDisturb: false, quietKernels: quiet }
+  const firstSnap = { entries: [firstEntry], loadedKernels: loaded, doNotDisturb: false, quietKernels: quiet }
+
+  // Mount NotificationBanners cold with the first queued notice already in `waiting` (exact cold-chunk / reload path).
+  await act(async () => {
+    root.render(createElement(NotificationBanners, {
+      waiting: [emptySnap, firstSnap],
+      entries: [firstEntry],
+      loadedKernels: loaded,
+      doNotDisturb: false,
+      quietKernels: quiet,
+      hidden: false,
+      compact: false,
+      targets,
+      storage,
+    }))
+  })
+  await settle(90)
+  const b1 = host.querySelector<HTMLElement>("[data-notification-banner]")
+  assert.ok(b1, "first banner shows visibly on startup")
+  assert.equal(b1.dataset.bannerSound, "muted", "first banner during already-active pop-out Talk stays muted")
+  assert.equal(chimes.count(), 0, "first banner must not chime before async pop-out handshake completes")
+
+  // Pop-out finishes Talk: first banner does not chime retroactively, next notice chimes normally.
+  popoutTalking = false
+  raw.set("chariox:active-talk-audio", "[]")
+  await act(async () => { popoutChannel.postMessage({ kind: "talk-audio", tabId: "popout-already-talking", active: false }) })
+  await settle(60)
+  assert.equal(chimes.count(), 0, "ending pop-out Talk does not retroactively chime the first banner")
+
+  await act(async () => { host.querySelector<HTMLElement>("[data-action='close-notification-banner']")?.click() })
+  await settle(30)
+  const secondEntry = makeEntry("pop-after-startup", "After Startup Popout Talk")
+  await act(async () => {
+    root.render(createElement(NotificationBanners, {
+      waiting: [emptySnap, firstSnap],
+      entries: [firstEntry, secondEntry],
+      loadedKernels: loaded,
+      doNotDisturb: false,
+      quietKernels: quiet,
+      hidden: false,
+      compact: false,
+      targets,
+      storage,
+    }))
+  })
+  await settle(40)
+  assert.equal(chimes.count(), 1, "subsequent notice after pop-out Talk ends plays one chime")
+})
+
+test("Stale Talk claim from a crashed pop-out is pruned after handshake timeout so first banner still chimes", async t => {
+  const { createElement } = await import("react")
+  const { createRoot } = await import("react-dom/client")
+  const { NotificationBanners } = await import("./notification-banner.js")
+  installFakeBroadcastChannel(t)
+  const { storage, raw } = createMemoryClientStorage()
+  raw.set("chariox:active-talk-audio", JSON.stringify(["crashed-popout-tab"]))
+  const chimes = installChimeSpy(t)
+  const kernelId = "k1" as import("@chariox/terminal-domain").KernelId
+  const loaded = new Set<import("@chariox/terminal-domain").KernelId>([kernelId])
+  const quiet = new Set<import("@chariox/terminal-domain").KernelId>()
+  const entry: import("./data/use-person-inbox.js").InboxEntry = {
+    key: "k1:notice:cold-idle",
+    kernel: { id: kernelId, name: "Machine", availability: { listed: true }, connectivity: { state: "connected" }, projects: [] } as never,
+    reconnecting: false,
+    roomTitle: null,
+    answerable: false,
+    muted: false,
+    card: {
+      kind: "notice",
+      cardId: "notice:cold-idle",
+      roomId: "",
+      snoozedUntilMs: null,
+      origin: { kind: "chariox", label: "Chariox", appId: null, appName: null, agentId: null, agentName: null, roomTitle: null, itemTarget: null },
+      delivery: "banner_and_sound",
+      notice: {
+        cardType: "notify_person_notice_origin_agent",
+        agentId: "agent:cold-idle",
+        agentName: "Agent",
+        title: "Cold Idle Notice",
+        body: "Body for Cold Idle Notice",
+        link: null,
+        origin: "kernel",
+        priority: "high",
+        createdAtMs: Date.now(),
+        read: false,
+        seenAtMs: null,
+        folded: 0,
+        action: null,
+      },
+    },
+  }
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+  const emptySnap = { entries: [], loadedKernels: loaded, doNotDisturb: false, quietKernels: quiet }
+  const firstSnap = { entries: [entry], loadedKernels: loaded, doNotDisturb: false, quietKernels: quiet }
+  const targets = {
+    openMessages: () => {},
+    openPhone: () => {},
+    openApp: () => false,
+    openAssistant: () => false,
+    openAccounts: () => {},
+    openSoftwareUpdate: () => {},
+    openRoom: async () => {},
+    openNotifications: () => {},
+    onMarkRead: () => {},
+    onDismiss: () => {},
+    turnOnBatterySaving: async () => false,
+  }
+  await act(async () => {
+    root.render(createElement(NotificationBanners, {
+      waiting: [emptySnap, firstSnap],
+      entries: [entry],
+      loadedKernels: loaded,
+      doNotDisturb: false,
+      quietKernels: quiet,
+      hidden: false,
+      compact: false,
+      targets,
+      storage,
+    }))
+  })
+  await settle(90)
+  const banner = host.querySelector<HTMLElement>("[data-notification-banner]")
+  assert.ok(banner, "banner renders visibly")
+  assert.equal(banner.dataset.bannerSound, "on", "banner becomes audible once handshake settles with no active Talk")
+  assert.equal(chimes.count(), 1, "banner chimes once after handshake settles")
+  assert.equal(raw.get("chariox:active-talk-audio"), "[]", "stale crashed-tab entry is pruned from storage")
 })
 
 test("Read-aloud silences notification chimes only while speaking, not while speaker stays idle", async t => {
