@@ -363,6 +363,12 @@ pub fn verify_account_login(
                     .to_string(),
                 retryable: false,
             },
+            super::ClaudeCredentialCheckError::Confinement { reason, .. } => {
+                DaemonError::LocalTransport {
+                    operation: "kernel_state_confinement",
+                    message: reason,
+                }
+            }
             super::ClaudeCredentialCheckError::Inconclusive(_) => DaemonError::ManagedContext {
                 code: "provider_account_login_check_unavailable",
                 operation: "verify provider account login",

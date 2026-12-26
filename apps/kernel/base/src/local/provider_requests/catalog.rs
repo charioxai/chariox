@@ -1438,6 +1438,8 @@ pub fn opencode_console_key_accepted_by_zen(key: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenCodeCopyCheck {
     CliMissing,
+    NestedConfinement,
+    ConfinementUnavailable,
     Rejected,
     Inconclusive,
 }
@@ -1459,6 +1461,12 @@ pub fn check_copied_opencode_login(
         Ok(()) => {}
         Err(DaemonError::ProviderExecutableNotFound { .. }) => {
             return Err(OpenCodeCopyCheck::CliMissing)
+        }
+        Err(error) if crate::provider::state_confinement::is_nested_confinement_error(&error) => {
+            return Err(OpenCodeCopyCheck::NestedConfinement)
+        }
+        Err(error) if crate::provider::state_confinement::is_confinement_error(&error) => {
+            return Err(OpenCodeCopyCheck::ConfinementUnavailable)
         }
         Err(_) => return Err(OpenCodeCopyCheck::Inconclusive),
     }

@@ -458,6 +458,29 @@ fn confinement_error(message: impl Into<String>) -> DaemonError {
     }
 }
 
+/// Whether `error` came from provider state confinement refusing to start.
+pub fn is_confinement_error(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::LocalTransport {
+            operation: "kernel_state_confinement",
+            ..
+        }
+    )
+}
+
+/// Whether `error` specifically reports that this kernel is already inside
+/// Bubblewrap (nested confinement) and cannot create its own mount namespace.
+pub fn is_nested_confinement_error(error: &DaemonError) -> bool {
+    matches!(
+        error,
+        DaemonError::LocalTransport {
+            operation: "kernel_state_confinement",
+            message,
+        } if message.contains("nested confinement")
+    )
+}
+
 #[cfg(target_os = "linux")]
 mod platform {
     use std::path::{Path, PathBuf};
