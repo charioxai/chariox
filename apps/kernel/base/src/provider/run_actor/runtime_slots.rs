@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
@@ -452,6 +454,29 @@ impl ProviderRunRuntimeRegistry {
                 let state = slot.as_mut()?;
                 crate::provider::claude_runtime::claude_runtime_child_exited(state)
                     .then(|| (run_id, state.took_no_turn()))
+            })
+            .collect()
+    }
+
+    /// Antigravity runs whose ACP child process exited while idle (no prompt in flight).
+    pub fn antigravity_runs_exited_while_idle(&self, only: Option<&str>) -> Vec<String> {
+        let slots = self
+            .antigravity_runs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|(run_id, _)| only.is_none_or(|only| only == run_id.as_str()))
+            .map(|(run_id, slot)| (run_id.clone(), slot.clone()))
+            .collect::<Vec<_>>();
+        slots
+            .into_iter()
+            .filter_map(|(run_id, slot)| {
+                let mut slot = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let state = slot.as_mut()?;
+                crate::provider::antigravity_runtime::antigravity_run_exited_while_idle(state)
+                    .then_some(run_id)
             })
             .collect()
     }

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local prompt admission and queueing mutations.
 //!
 //! This module owns admitting a prepared prompt onto a local agent/provider run and producing the
@@ -178,10 +180,22 @@ impl KernelRuntimeOwnedState {
                 }
                 Some(provider_run_id.to_string())
             }
-            None => self
-                .provider_store
-                .get_run_for_agent(&session_id, &target_agent_id)
-                .map(|run| run.id().to_string()),
+            None => {
+                let candidate = self
+                    .provider_store
+                    .get_run_for_agent(&session_id, &target_agent_id)
+                    .map(|run| run.id().to_string());
+                if let Some(id) = candidate.as_deref() {
+                    if self.provider_store.provider_child_exited_while_idle(id) {
+                        self.end_runs_whose_idle_process_exited(Some(id));
+                        None
+                    } else {
+                        candidate
+                    }
+                } else {
+                    None
+                }
+            }
         };
         let mut selected_run = provider_run_id
             .as_deref()

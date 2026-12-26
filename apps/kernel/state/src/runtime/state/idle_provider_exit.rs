@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A Claude process that ends while its agent is idle ends its run at once, so
 //! the next prompt starts one fresh run instead of failing on the dead one first.
 //! A process that ends before it took any turn could not open the session it
@@ -6,11 +8,20 @@
 use super::*;
 
 impl KernelRuntimeOwnedState {
-    /// Ends every Running Claude run (or `only` that one) whose process exited
-    /// while no turn ran, and returns the runs it ended.
+    /// Ends every Running Claude or Antigravity run (or `only` that one) whose process exited
+    /// while no turn ran, so the next prompt starts one fresh run from the agent's present
+    /// account/profile instead of failing on or restarting the dead child with frozen args.
     pub fn end_runs_whose_idle_process_exited(&self, only: Option<&str>) -> Vec<String> {
         let mut ended = Vec::new();
-        for (run_id, took_no_turn) in self.provider_store.claude_runs_exited_while_idle(only) {
+        let mut exited: Vec<(String, bool)> =
+            self.provider_store.claude_runs_exited_while_idle(only);
+        exited.extend(
+            self.provider_store
+                .antigravity_runs_exited_while_idle(only)
+                .into_iter()
+                .map(|run_id| (run_id, false)),
+        );
+        for (run_id, took_no_turn) in exited {
             let Ok(run) = self.provider_store.get_run(&run_id) else {
                 continue;
             };

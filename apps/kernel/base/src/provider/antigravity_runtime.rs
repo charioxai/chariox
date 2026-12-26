@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 pub mod events;
 #[cfg(unix)]
 mod handover;
@@ -12,7 +14,7 @@ pub use handover::{hand_over_antigravity_runtime, AntigravityHandover};
 #[cfg(any(test, feature = "test-support"))]
 pub use lifecycle::initialize_antigravity_runtime;
 pub use lifecycle::{
-    abort_antigravity_turn, drain_antigravity_events,
+    abort_antigravity_turn, antigravity_run_exited_while_idle, drain_antigravity_events,
     initialize_antigravity_runtime_with_credentials, run_antigravity_utility_prompt,
     submit_antigravity_prompt,
 };
@@ -1246,6 +1248,86 @@ for line in sys.stdin:
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn stale_antigravity_run_with_exited_child_never_restarts_frozen_child() {
+        let script = write_mock_acp_script("stale_no_restart");
+        let count_file = std::env::temp_dir().join(format!(
+            "chariox-ag-stale-count-{}-{}.txt",
+            std::process::id(),
+            crate::session::unix_epoch_ms()
+        ));
+        let wrapper = std::env::temp_dir().join(format!(
+            "chariox-ag-stale-wrapper-{}-{}.sh",
+            std::process::id(),
+            crate::session::unix_epoch_ms()
+        ));
+        let wrapper_body = format!(
+            "#!/bin/sh\necho spawn >> \"{}\"\nexec \"{}\" \"$@\"\n",
+            count_file.display(),
+            script.display()
+        );
+        fs::write(&wrapper, wrapper_body).expect("write wrapper");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755))
+                .expect("chmod wrapper");
+        }
+        let req = LaunchProviderRequest::new(
+            "session-stale",
+            "antigravity",
+            "antigravity",
+            "old-account",
+            "gemini-4-neon",
+        )
+        .with_working_directory(std::env::temp_dir())
+        .with_execution_mode(AgentExecutionMode::Build);
+        let launch = ProviderLaunchResult {
+            endpoint_mode: AgentEndpointMode::Managed,
+            process_label: "antigravity:acp".to_string(),
+            pty_target: None,
+            pty_program: Some(wrapper.display().to_string()),
+            pty_args: vec!["acp".to_string()],
+            pty_env: BTreeMap::new(),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(std::env::temp_dir()),
+            structured_endpoint: Some("stdio://antigravity".to_string()),
+        };
+        let mut stale_run = RuntimeProviderRun::new("run-ag-stale-dead", &req, launch);
+        let mut binding = initialize_antigravity_runtime(&stale_run).expect("init #1");
+        let spawns_before = fs::read_to_string(&count_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(spawns_before, 1);
+
+        // Simulate settings change marking the run stale while its idle child exits.
+        stale_run.mark_settings_stale();
+        let _ = binding.state.child.kill();
+        let _ = binding.state.child.wait();
+
+        let env = PromptEnvelope::new("hello", "", Vec::new(), Default::default());
+        let err = submit_antigravity_prompt(&stale_run, &mut binding.state, &env)
+            .expect_err("stale run with exited child must not respawn frozen old child");
+        assert!(
+            err.to_string().contains("stale"),
+            "expected stale-run error, got: {err}"
+        );
+        let spawns_after = fs::read_to_string(&count_file)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(
+            spawns_after, 1,
+            "stale run must never spawn a second child with frozen old args/env"
+        );
+
+        drop(binding);
+        let _ = fs::remove_file(&wrapper);
+        let _ = fs::remove_file(&count_file);
+        let _ = fs::remove_file(&script);
     }
 
     #[test]

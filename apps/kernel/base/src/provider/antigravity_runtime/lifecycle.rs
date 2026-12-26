@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::mpsc::TryRecvError;
 use std::sync::Arc;
@@ -242,6 +244,13 @@ pub fn submit_antigravity_prompt(
         });
     }
     if state.stdout_closed || state.exit_reported || antigravity_child_exited(state) {
+        if run.settings_stale() {
+            return Err(DaemonError::ProviderProtocol {
+                provider_run_id: run.id().to_string(),
+                operation: "antigravity_stale_run_exited",
+                message: "Antigravity ACP child exited while run settings are stale; retire this run and start a fresh run with the agent's current profile".to_string(),
+            });
+        }
         restart_antigravity_child(run, state)?;
     }
 
@@ -1257,6 +1266,12 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
 
 fn antigravity_child_exited(state: &mut AntigravityRuntimeState) -> bool {
     matches!(state.child.try_wait(), Ok(Some(_)))
+}
+
+/// Whether this Antigravity ACP child process has already exited while no turn is in flight.
+pub fn antigravity_run_exited_while_idle(state: &mut AntigravityRuntimeState) -> bool {
+    state.active_prompt_request_id.is_none()
+        && (state.stdout_closed || state.exit_reported || antigravity_child_exited(state))
 }
 
 fn release_antigravity_resources_for_restart(

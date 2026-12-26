@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A turn goes on in a new provider process when its agent's settings changed while it ran.
 //! The change is written to the agent at once; the process takes it at the next finished step.
 
@@ -40,11 +42,19 @@ impl KernelRuntimeOwnedState {
 
     /// Whether a `run_in_background` call of the run has not ended: it is a child of the
     /// provider's process, so ending that process ends the call and its notification turn.
+    /// If the provider's own process has already exited while idle, none of its child commands
+    /// remain alive to block retirement.
     pub fn run_has_running_background_calls(
         &self,
         session_id: &str,
         provider_run_id: &str,
     ) -> Result<bool, DaemonError> {
+        if self
+            .provider_store
+            .provider_child_exited_while_idle(provider_run_id)
+        {
+            return Ok(false);
+        }
         Ok(crate::app::background_calls(
             self.operational_history_store
                 .load_provider_tool_entries_for_run(session_id, provider_run_id)?,
