@@ -719,7 +719,7 @@ export function catalogModelDisplayName(
   if (catalog) {
     if (provider && recognizedBackendProviderId(provider) !== null) {
       const named = catalogModelNamedBy(catalog, trimmed, normalizeBackendProviderId(provider))
-      if (named) return named.label
+      if (named) return catalogModelDisplayLabel(named.label, named.id, named.providerId)
     }
     const slash = trimmed.indexOf("/")
     const prefix = slash > 0 ? trimmed.slice(0, slash) : ""

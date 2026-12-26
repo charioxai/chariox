@@ -208,12 +208,24 @@ test("UIHC-LEAKS a model shows in a person's words, not as its raw id", () => {
       models: {
         "mimo-v2.6-flash-free": { id: "mimo-v2.6-flash-free", name: "MiMo V2.6 Flash Free", status: "active", variants: {} },
         "customx-v1": { id: "customx-v1", name: "CustomX V1", status: "active", variants: {} },
+        "raw-slug-v2": { id: "raw-slug-v2", name: "opencode/raw-slug-v2", status: "active", variants: {} },
+        "empty-name-v1": { id: "empty-name-v1", name: "", status: "active", variants: {} },
+      },
+    }, {
+      id: "claude-p",
+      name: "Claude",
+      models: {
+        "claude-sonnet-5-5": { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", status: "active", variants: {} },
       },
     }],
   }
   assert.equal(catalogModelDisplayName(mixedCatalog, "opencode/mimo-v2.6-flash-free", "opencode"), "MiMo V2.6 Flash Free")
   assert.equal(catalogModelDisplayName(mixedCatalog, "opencode/customx-v1", "opencode"), "CustomX V1")
   assert.equal(catalogModelDisplayName(mixedCatalog, "opencode/customx-v1"), "CustomX V1")
+  assert.equal(catalogModelDisplayName(mixedCatalog, "opencode/raw-slug-v2", "opencode"), "Raw Slug V2")
+  assert.equal(catalogModelDisplayName(mixedCatalog, "opencode/raw-slug-v2"), "Raw Slug V2")
+  assert.equal(catalogModelDisplayName(mixedCatalog, "opencode/empty-name-v1", "opencode"), "Empty Name V1")
+  assert.equal(catalogModelDisplayName(mixedCatalog, "claude-p/claude-sonnet-5-5", "claude-p"), "Sonnet 5.5")
   assert.equal(catalogModelDisplayName(null, "opencode/mimo-v2.6-flash-free", "opencode"), "MiMo V2.6 Flash Free")
 })
 
