@@ -9034,3 +9034,76 @@ test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Ru
   mirror.adoptLeavingPushed(stream, { scroll: [0, 300], ops: [{ op: 'scroll', id: 'n1', scroll: [0, 50] }] });
   assert.deepEqual(ended, [null, 'n1'], 'adoptLeavingPushed must end direct leases on both root and container scroll');
 });
+
+test('Row 1106: custom elements with href emit inert href="#" so :host(:not([href])) CSS selectors match the live DOM', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  class FakeDOMMatrixReadOnly { constructor() { this.is2D = true; this.a = 1; this.b = 0; this.c = 0; this.d = 1; } }
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', position: 'static',
+    overflowX: 'visible', overflowY: 'visible', transform: 'none', perspective: 'none',
+    filter: 'none', backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none',
+    contain: 'none', willChange: 'auto', contentVisibility: 'visible', mixBlendMode: 'normal',
+    fontFamily: 'sans-serif', backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none',
+  };
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'custom-href',
+    baseURI: 'https://www.ibm.com/', location: { href: 'https://www.ibm.com/', hash: '' },
+    styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    activeElement: null, addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+    visibilityState: 'visible', fullscreenElement: null,
+  };
+  const allNodes = [];
+  const makeNode = (tag, parent, attrMap = {}) => {
+    const attributes = Object.entries(attrMap).map(([name, value]) => ({ name, value }));
+    const node = {
+      nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      attributes, childNodes: [], children: [],
+      validity: { customError: false }, validationMessage: '',
+      parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null,
+      ownerDocument: doc, isConnected: true, assignedSlot: null, shadowRoot: null, nextElementSibling: null,
+      scrollLeft: 0, scrollTop: 0, scrollWidth: 280, scrollHeight: 45,
+      clientLeft: 0, clientTop: 0, clientWidth: 280, clientHeight: 45, offsetWidth: 280, offsetHeight: 45,
+      getAttribute: (name) => Object.prototype.hasOwnProperty.call(attrMap, name) ? attrMap[name] : null,
+      hasAttribute: (name) => Object.prototype.hasOwnProperty.call(attrMap, name),
+      getRootNode: () => doc, contains: (other) => other === node,
+      getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, width: 280, height: 45, right: 280, bottom: 45 }),
+      matches: () => false, querySelectorAll: () => [],
+    };
+    if (parent) { parent.childNodes.push(node); parent.children.push(node); }
+    allNodes.push(node);
+    return node;
+  };
+  const html = makeNode('html', null);
+  const body = makeNode('body', html);
+  doc.documentElement = html; doc.body = body; doc.childNodes = [html]; html.parentNode = doc;
+  doc.getElementsByTagName = () => allNodes;
+  makeNode('c4d-card-group-item', body, { href: 'https://www.ibm.com/products/confluent' });
+  makeNode('c4d-card-group-item', body, {});
+  makeNode('div', body, { href: 'https://www.ibm.com/ignored' });
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    DOMMatrixReadOnly: FakeDOMMatrixReadOnly, AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    ShadowRoot: function ShadowRoot() {}, devicePixelRatio: 1, innerWidth: 768, innerHeight: 842, scrollX: 0, scrollY: 0,
+    getComputedStyle: () => defaultStyle, addEventListener() {}, removeEventListener() {},
+    setTimeout, clearTimeout, requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
+    performance: { now: () => 0 },
+  };
+  win.window = win; win.top = win; win.parent = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), { ...win, globalThis: win, window: win, document: doc });
+  const obs = win.__charioxMirror2.get('s-custom-href');
+  try {
+    const snap = obs.snapshot();
+    const cards = snap.nodes.filter(r => r.tag === 'c4d-card-group-item');
+    const div = snap.nodes.find(r => r.tag === 'div');
+    assert.equal(cards.length, 2);
+    assert.equal(cards[0].attrs?.href, '#', 'custom element with href emits inert href="#"');
+    assert.equal(cards[1].attrs?.href, undefined, 'custom element without href omits href');
+    assert.equal(div?.attrs?.href, undefined, 'built-in non-link element still drops href');
+  } finally {
+    obs.dispose();
+  }
+});

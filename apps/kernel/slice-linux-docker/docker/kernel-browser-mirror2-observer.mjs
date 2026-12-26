@@ -1699,7 +1699,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         else if (!html && node.localName === 'use' && spriteKey(node) && /^#[\w-]+$/.test(href.slice(href.indexOf('#')))) attrs.href = href.slice(href.indexOf('#'));
         // `#` keeps :link and never navigates. Protocol 629: a link the kernel saw visited from this origin is sent as
         // `""` instead, which the viewer draws :visited (its own document's URL).
+        // Custom elements with `href` (e.g. Carbon `<c4d-card-group-item href="...">`) also keep inert `#` so CSS
+        // presence rules like `:host(:not([href]))` match the live DOM without leaking URLs or enabling navigation.
         else if (html && ['a', 'area'].includes(node.localName)) attrs.href = visitedLinks?.has(node.href) ? '' : '#';
+        else if (html && node.localName.includes('-') && node.hasAttribute('href')) attrs.href = '#';
         // The value a stylesheet's href selector reads (see sanitizeMirrorCss), under the bounds of any other attribute.
         const own = node.getAttribute('href');
         if (valueNames.has('href') && own !== null && own.length <= 1024 && !/javascript:|url\s*\(/i.test(own)) attrs['chariox-href'] = own;

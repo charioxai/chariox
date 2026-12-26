@@ -101,7 +101,7 @@ function validateAttrs(record: Mirror2Record, visited = false): void {
     const lower = name.toLowerCase()
     if (!/^[a-zA-Z_:][-a-zA-Z0-9_:.]*$/.test(name) || name.length > 256 || typeof value !== 'string' || value.length > 65536 || lower.startsWith('on') || /javascript:/i.test(value)) fail('attribute')
     if (lower === 'style') { validateMirror2Css(value); continue }
-    if (lower === 'href') { if (!((value === '#' || visited && value === '') && !record.ns && (record.tag === 'a' || record.tag === 'area') || record.ns === 'svg' && /^#[\w-]*$/.test(value))) fail('link'); continue }
+    if (lower === 'href') { if (!((value === '#' || visited && value === '') && !record.ns && (record.tag === 'a' || record.tag === 'area') || value === '#' && !record.ns && Boolean(record.tag?.includes('-')) || record.ns === 'svg' && /^#[\w-]*$/.test(value))) fail('link'); continue }
     // `class` is a CSS selector token list (never fetched by the browser) and commonly holds Tailwind arbitrary `url(...)` classes.
     if (DENY_ATTR.has(lower) || lower !== 'class' && /url\s*\(/i.test(value) && !/^\s*url\(\s*["']?#[\w-]+["']?\s*\)\s*$/.test(value)) fail('attribute')
   }
