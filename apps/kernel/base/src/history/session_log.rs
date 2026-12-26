@@ -968,6 +968,96 @@ impl SessionHistoryStore {
         &self.root
     }
 
+    /// Deletes any legacy `<session_id>-*.jsonl` / `<session_id>.jsonl` transcript files
+    /// on disk for a deleted conversation.
+    pub fn delete_session_files(&self, session_id: &str) -> Result<usize, DaemonError> {
+        if !self.root.exists() {
+            return Ok(0);
+        }
+        let entries =
+            fs::read_dir(&self.root).map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "read legacy session history directory",
+                message: error.to_string(),
+            })?;
+        let prefix = format!("{session_id}-");
+        let exact = format!("{session_id}.jsonl");
+        let mut removed = 0usize;
+        let mut failures = Vec::new();
+        for entry in entries {
+            let Ok(entry) = entry else { continue };
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str == exact || (name_str.starts_with(&prefix) && name_str.ends_with(".jsonl"))
+            {
+                let path = entry.path();
+                match fs::remove_file(&path) {
+                    Ok(()) => {
+                        removed += 1;
+                        self.merge_keys
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&path);
+                        self.indexed_paths
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&path);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => failures.push(format!("{}: {error}", path.display())),
+                }
+            }
+        }
+        if !failures.is_empty() {
+            return Err(DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "delete legacy session transcript files",
+                message: failures.join("; "),
+            });
+        }
+        Ok(removed)
+    }
+
+    /// Removes legacy transcript files belonging to sessions not in `surviving_sessions`.
+    pub fn purge_orphaned_session_files(
+        &self,
+        surviving_sessions: &std::collections::BTreeSet<String>,
+    ) -> Result<usize, DaemonError> {
+        if !self.root.exists() {
+            return Ok(0);
+        }
+        let entries =
+            fs::read_dir(&self.root).map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: None,
+                operation: "read legacy session history directory",
+                message: error.to_string(),
+            })?;
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(stem) = name_str.strip_suffix(".jsonl") else {
+                continue;
+            };
+            let session_id = stem
+                .rsplit_once('-')
+                .filter(|(_, ts)| !ts.is_empty() && ts.chars().all(|c| c.is_ascii_digit()))
+                .map(|(sid, _)| sid)
+                .unwrap_or(stem);
+            if !session_id.is_empty() && !surviving_sessions.contains(session_id) {
+                let path = entry.path();
+                if fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
+    }
+
     fn enforce_size_budget(
         &self,
         session: &RuntimeSession,

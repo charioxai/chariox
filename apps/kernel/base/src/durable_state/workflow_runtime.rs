@@ -268,9 +268,14 @@ impl DurableKernelStateStore {
     ) -> Result<u64, DaemonError> {
         let timestamp_ms = unix_epoch_ms();
         let event_id = format!("state_evt_{timestamp_ms}_{}", super::rand_suffix());
-        let hot_session = session.durable_runtime_snapshot();
+        let agent_ids: Vec<String> = session
+            .agents()
+            .iter()
+            .map(|agent| agent.id().to_string())
+            .collect();
+        let tombstone = session.durable_deletion_tombstone();
         let payload_json = serde_json::to_string(&serde_json::json!({
-            "session": hot_session,
+            "session": tombstone,
             "reason": reason,
         }))
         .map_err(|error| DaemonError::LocalTransport {
@@ -283,6 +288,7 @@ impl DurableKernelStateStore {
             payload_json,
             owner_id: session.host_daemon_id().to_string(),
             session_id: session.id().to_string(),
+            agent_ids,
         })
     }
 
@@ -665,31 +671,26 @@ pub fn write_session_delete(
     payload_json: &str,
     owner_id: &str,
     session_id: &str,
+    agent_ids: &[String],
 ) -> Result<u64, rusqlite::Error> {
-    transaction.execute(
-        "INSERT INTO durable_state_events (
-            event_id, kind, subject_id, timestamp_ms, payload_json
-         ) VALUES (?1, 'session.deleted', ?2, ?3, ?4)",
-        params![event_id, session_id, timestamp_ms as i64, payload_json],
-    )?;
-    let sequence = transaction.last_insert_rowid().max(0) as u64;
-    super::retired_sessions::apply_event(transaction, "session.deleted", payload_json)?;
-    transaction.execute(
-        "DELETE FROM durable_workflow_hot_entities
-         WHERE owner_id = ?1 AND session_id = ?2",
-        params![owner_id, session_id],
-    )?;
-    transaction.execute(
-        "DELETE FROM durable_workflow_runs
-         WHERE owner_id = ?1 AND session_id = ?2",
-        params![owner_id, session_id],
-    )?;
-    transaction.execute(
-        "DELETE FROM durable_event_delivery_receipts
-         WHERE owner_id = ?1 AND session_id = ?2",
-        params![owner_id, session_id],
-    )?;
-    Ok(sequence)
+    super::overwriting_deleted(transaction, || {
+        transaction.execute(
+            "INSERT INTO durable_state_events (
+                event_id, kind, subject_id, timestamp_ms, payload_json
+             ) VALUES (?1, 'session.deleted', ?2, ?3, ?4)",
+            params![event_id, session_id, timestamp_ms as i64, payload_json],
+        )?;
+        let sequence = transaction.last_insert_rowid().max(0) as u64;
+        super::retired_sessions::apply_event(transaction, "session.deleted", payload_json)?;
+        super::session_purge::purge_session_rows_in(
+            transaction,
+            owner_id,
+            session_id,
+            agent_ids,
+            Some(sequence as i64),
+        )?;
+        Ok(sequence)
+    })
 }
 
 pub fn write_workflow_runtime_migration(

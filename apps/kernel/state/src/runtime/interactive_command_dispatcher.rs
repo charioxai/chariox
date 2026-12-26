@@ -378,7 +378,7 @@ async fn assistants(
                     }),
                 )
                 .await?;
-            runtime_state.remove_assistant_folder(&assistant_id);
+            runtime_state.remove_assistant_folder(&assistant_id)?;
             Result_::Deleted { assistant_id }
         }
     };

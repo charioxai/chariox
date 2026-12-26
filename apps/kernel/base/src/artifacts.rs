@@ -85,6 +85,9 @@ impl OperationalArtifactStore {
             .pragma_update(None, "journal_mode", "WAL")
             .map_err(|error| artifact_sql_error("enable WAL mode", error))?;
         connection
+            .execute_batch("PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")
+            .map_err(|error| artifact_sql_error("configure secure delete", error))?;
+        connection
             .execute_batch(OPERATIONAL_ARTIFACT_SCHEMA)
             .map_err(|error| artifact_sql_error("migrate schema", error))?;
         Ok(Self {
@@ -383,6 +386,193 @@ impl OperationalArtifactStore {
                 operation,
                 message: error.to_string(),
             })
+    }
+
+    fn artifact_error_for_session(
+        session_id: &str,
+        operation: &'static str,
+        message: String,
+    ) -> DaemonError {
+        DaemonError::SessionHistoryFailed {
+            session_id: Some(session_id.to_string()),
+            operation,
+            message,
+        }
+    }
+
+    /// Deletes all artifact metadata rows, archive outbox entries, and unreferenced blob
+    /// files belonging to `session_id`, then truncates the artifact index WAL.
+    pub fn purge_session_artifacts(&self, session_id: &str) -> Result<usize, DaemonError> {
+        let mut connection = self.connection.lock().map_err(|error| {
+            Self::artifact_error_for_session(
+                session_id,
+                "lock operational artifact store",
+                error.to_string(),
+            )
+        })?;
+        let tx = connection.transaction().map_err(|error| {
+            Self::artifact_error_for_session(
+                session_id,
+                "begin operational artifact purge",
+                error.to_string(),
+            )
+        })?;
+        let candidate_blobs: Vec<(String, PathBuf)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT DISTINCT sha256, operational_path FROM artifacts WHERE session_id = ?1",
+                )
+                .map_err(|error| {
+                    Self::artifact_error_for_session(
+                        session_id,
+                        "prepare artifact blob scan",
+                        error.to_string(),
+                    )
+                })?;
+            let rows = stmt
+                .query_map([session_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        PathBuf::from(row.get::<_, String>(1)?),
+                    ))
+                })
+                .map_err(|error| {
+                    Self::artifact_error_for_session(
+                        session_id,
+                        "query artifact blobs",
+                        error.to_string(),
+                    )
+                })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| {
+                    Self::artifact_error_for_session(
+                        session_id,
+                        "read artifact blobs",
+                        error.to_string(),
+                    )
+                })?
+        };
+        tx.execute(
+            "DELETE FROM artifact_archive_outbox
+             WHERE artifact_id IN (SELECT artifact_id FROM artifacts WHERE session_id = ?1)
+                OR (json_valid(record_json) AND json_extract(record_json, '$.session_id') = ?1)",
+            [session_id],
+        )
+        .map_err(|error| {
+            Self::artifact_error_for_session(
+                session_id,
+                "delete artifact archive outbox",
+                error.to_string(),
+            )
+        })?;
+        let deleted = tx
+            .execute("DELETE FROM artifacts WHERE session_id = ?1", [session_id])
+            .map_err(|error| {
+                Self::artifact_error_for_session(
+                    session_id,
+                    "delete session artifacts",
+                    error.to_string(),
+                )
+            })?;
+        let mut blobs_to_remove = Vec::new();
+        for (sha256, blob_path) in candidate_blobs {
+            let still_referenced: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifacts WHERE sha256 = ?1 LIMIT 1)",
+                    [sha256.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(|error| {
+                    Self::artifact_error_for_session(
+                        session_id,
+                        "check remaining artifact blob references",
+                        error.to_string(),
+                    )
+                })?;
+            if !still_referenced {
+                blobs_to_remove.push(blob_path);
+            }
+        }
+        tx.commit().map_err(|error| {
+            Self::artifact_error_for_session(
+                session_id,
+                "commit session artifact purge",
+                error.to_string(),
+            )
+        })?;
+        let busy: i64 = connection
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+            .map_err(|error| {
+                Self::artifact_error_for_session(
+                    session_id,
+                    "truncate artifact index write-ahead file",
+                    error.to_string(),
+                )
+            })?;
+        if busy != 0 {
+            return Err(Self::artifact_error_for_session(
+                session_id,
+                "truncate artifact index write-ahead file",
+                format!("operational-artifacts.db-wal could not be truncated (busy={busy})"),
+            ));
+        }
+        let mut blob_errors = Vec::new();
+        for blob_path in blobs_to_remove {
+            match fs::remove_file(&blob_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => blob_errors.push(format!("{}: {error}", blob_path.display())),
+            }
+        }
+        if !blob_errors.is_empty() {
+            return Err(Self::artifact_error_for_session(
+                session_id,
+                "remove unreferenced artifact blobs",
+                blob_errors.join("; "),
+            ));
+        }
+        Ok(deleted)
+    }
+
+    /// Purges orphaned session artifacts not present in `surviving_sessions` (bounded to
+    /// `max_sessions` per call so startup never stalls).
+    pub fn purge_orphaned_sessions_bounded(
+        &self,
+        surviving_sessions: &std::collections::BTreeSet<String>,
+        max_sessions: usize,
+    ) -> Result<(usize, bool), DaemonError> {
+        let orphan_ids: Vec<String> = {
+            let connection = self.lock("scan orphan artifact sessions")?;
+            let mut stmt = connection
+                .prepare(
+                    "WITH RECURSIVE sessions(sid) AS (
+                         SELECT MIN(session_id) FROM artifacts WHERE session_id IS NOT NULL
+                         UNION ALL
+                         SELECT (SELECT MIN(session_id) FROM artifacts WHERE session_id > sessions.sid)
+                         FROM sessions
+                         WHERE sessions.sid IS NOT NULL
+                     )
+                     SELECT sid FROM sessions WHERE sid IS NOT NULL",
+                )
+                .map_err(|error| artifact_sql_error("prepare orphan artifact scan", error))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|error| artifact_sql_error("scan orphan artifact sessions", error))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| artifact_sql_error("read orphan artifact sessions", error))?
+                .into_iter()
+                .filter(|sid| !surviving_sessions.contains(sid))
+                .collect()
+        };
+        if orphan_ids.is_empty() || max_sessions == 0 {
+            return Ok((0, !orphan_ids.is_empty()));
+        }
+        let has_more = orphan_ids.len() > max_sessions;
+        let mut deleted_total = 0usize;
+        for session_id in orphan_ids.into_iter().take(max_sessions) {
+            deleted_total += self.purge_session_artifacts(&session_id)?;
+        }
+        Ok((deleted_total, has_more))
     }
 }
 

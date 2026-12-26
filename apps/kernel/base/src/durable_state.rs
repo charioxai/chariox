@@ -6,6 +6,7 @@
 
 pub mod replay_error;
 pub use replay_error::ReplayFailure;
+pub mod session_purge;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -492,6 +493,11 @@ pub enum DurableWriteOperation {
         payload_json: String,
         owner_id: String,
         session_id: String,
+        agent_ids: Vec<String>,
+    },
+    PurgeDeletedSessions {
+        owner_id: String,
+        session_ids: Vec<String>,
     },
 }
 
@@ -1543,7 +1549,7 @@ impl DurableKernelStateStore {
                 return Err(DaemonError::LocalTransport {
                     operation: "durable_state.latest_snapshot",
                     message: error.to_string(),
-                })
+                });
             }
         };
         let legacy = DurableStateSnapshot {
@@ -1614,7 +1620,7 @@ impl DurableKernelStateStore {
                 return Err(DaemonError::LocalTransport {
                     operation: "durable_state.latest_legacy_entity_checkpoint",
                     message: error.to_string(),
-                })
+                });
             }
         };
         let mut statement = connection
@@ -1687,7 +1693,7 @@ impl DurableKernelStateStore {
                 return Err(DaemonError::LocalTransport {
                     operation: "durable_state.latest_entity_checkpoint",
                     message: error.to_string(),
-                })
+                });
             }
         };
         let mut statement = connection
@@ -2099,7 +2105,7 @@ fn decode_replay_event(
                 event_id,
                 sequence,
                 DaemonError::LocalTransport { operation, message },
-            ))
+            ));
         }
     };
     Ok(DurableStateEvent {
@@ -2486,11 +2492,13 @@ fn empty_write_ahead_log(connection: &Connection) {
 
 /// After a commit that took words away for good: the state file and its log keep no earlier version of them. The
 /// answer to the writes comes after this, so "deleted" is true when it is said.
-fn clean_after_commit(connection: &Connection, batch: &[DurableWriteRequest]) {
+fn clean_after_commit(connection: &Connection, batch: &[DurableWriteRequest], results: &[u64]) {
     let deletes_for_good = batch.iter().any(|request| match &request.operation {
         DurableWriteOperation::Call(
             calls::CallWrite::Delete { .. } | calls::CallWrite::Lock { .. },
-        ) => true,
+        )
+        | DurableWriteOperation::SessionDelete { .. }
+        | DurableWriteOperation::PurgeDeletedSessions { .. } => true,
         DurableWriteOperation::Event {
             kind, subject_id, ..
         } => {
@@ -2505,10 +2513,22 @@ fn clean_after_commit(connection: &Connection, batch: &[DurableWriteRequest]) {
             DurableWriteOperation::Call(calls::CallWrite::Rewrite)
         )
     });
+    let rewrite_for_deleted_sessions = batch.iter().zip(results).any(|(request, &count)| {
+        matches!(
+            request.operation,
+            DurableWriteOperation::SessionDelete { .. }
+        ) || (matches!(
+            request.operation,
+            DurableWriteOperation::PurgeDeletedSessions { .. }
+        ) && count > 0)
+    });
     if rewrites {
         text_lock::rewrite_file(connection);
     }
-    if deletes_for_good || rewrites {
+    if rewrite_for_deleted_sessions {
+        session_purge::rewrite_file_if_safe(connection);
+    }
+    if deletes_for_good || rewrites || rewrite_for_deleted_sessions {
         empty_write_ahead_log(connection);
     }
 }
@@ -2689,6 +2709,7 @@ fn commit_durable_write_batch(
                 payload_json,
                 owner_id,
                 session_id,
+                agent_ids,
             } => workflow_runtime::write_session_delete(
                 &transaction,
                 event_id,
@@ -2696,7 +2717,12 @@ fn commit_durable_write_batch(
                 payload_json,
                 owner_id,
                 session_id,
+                agent_ids,
             ),
+            DurableWriteOperation::PurgeDeletedSessions {
+                owner_id,
+                session_ids,
+            } => session_purge::write_purge_deleted_sessions(&transaction, owner_id, session_ids),
         };
         match result {
             Ok(sequence) => results.push(sequence),
@@ -2725,7 +2751,7 @@ fn commit_durable_write_batch(
     }
     let committed_in = commit_started.elapsed();
     let synced_for = sync_timing::sync_us().saturating_sub(sync_started);
-    clean_after_commit(connection, &batch);
+    clean_after_commit(connection, &batch, &results);
     let batch_len = batch.len() as u64;
     let max_event_sequence = batch
         .iter()

@@ -313,6 +313,7 @@ mod tests {
     mod assistants;
     mod browser_import;
     mod credential_enrollment;
+    mod delete_conversation_purge;
     mod interactive_command_admission;
     mod kernel_browser;
     #[cfg(unix)]

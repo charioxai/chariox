@@ -305,11 +305,17 @@ impl KernelRuntimeState {
     }
 
     /// After its Room is deleted, the assistant's folder goes too.
-    pub fn remove_assistant_folder(&self, assistant_id: &str) {
+    pub fn remove_assistant_folder(&self, assistant_id: &str) -> Result<(), DaemonError> {
         let folder = self.assistant_folder(assistant_id);
-        if let Err(error) = std::fs::remove_dir_all(&folder) {
-            if error.kind() != std::io::ErrorKind::NotFound {
+        match std::fs::remove_dir_all(&folder) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => {
                 tracing::warn!(%error, folder = %folder.display(), "could not remove a deleted assistant's folder");
+                Err(refused(format!(
+                    "assistant deleted from active state, but its folder {} remains on disk: {error}",
+                    folder.display()
+                )))
             }
         }
     }
