@@ -118,7 +118,7 @@ fn open_clients<'a>(
         .collect()
 }
 
-/// One open client whose `RegisterUiSurface` failed with `ui_action_mismatch` and has no live surface.
+/// One open client whose `RegisterUiSurface` failed to decode or match the action catalogue and has no live surface.
 struct MismatchedClient<'a> {
     id: &'a str,
     mismatch: &'a RegistrationMismatch,
@@ -126,12 +126,11 @@ struct MismatchedClient<'a> {
 
 impl MismatchedClient<'_> {
     fn label(&self) -> String {
-        format!(
-            "{:?} ({}, client {})",
-            self.mismatch.name,
-            self.mismatch.kind.word(),
-            self.id
-        )
+        match (&self.mismatch.name, self.mismatch.kind) {
+            (Some(name), Some(kind)) => format!("{name:?} ({}, client {})", kind.word(), self.id),
+            (Some(name), None) => format!("{name:?} (client {})", self.id),
+            _ => format!("the open screen (client {})", self.id),
+        }
     }
 
     fn matches_target(&self, target: &UiTarget) -> bool {
@@ -139,11 +138,15 @@ impl MismatchedClient<'_> {
             .client
             .as_ref()
             .is_none_or(|wanted| wanted == self.id)
+            && target.name.as_ref().is_none_or(|name| {
+                self.mismatch
+                    .name
+                    .as_deref()
+                    .is_some_and(|got| got.trim().eq_ignore_ascii_case(name.trim()))
+            })
             && target
-                .name
-                .as_ref()
-                .is_none_or(|name| self.mismatch.name.trim().eq_ignore_ascii_case(name.trim()))
-            && target.kind.is_none_or(|kind| kind == self.mismatch.kind)
+                .kind
+                .is_none_or(|kind| Some(kind) == self.mismatch.kind)
     }
 }
 
@@ -189,9 +192,13 @@ fn version_mismatch(
         format!(" Other open screens: {}.", listed(open))
     };
     refusal(
-        "UI_CLIENT_VERSION_MISMATCH",
+        if mismatched.iter().all(|c| c.mismatch.decode_failed) {
+            "UI_CLIENT_OUTDATED"
+        } else {
+            "UI_CLIENT_VERSION_MISMATCH"
+        },
         format!(
-            "{what} ({labels}) is open, but its page version does not match this machine ({reason}); nothing was queued. Ask the person to reload the page.{others}"
+            "{what} ({labels}) is open on an older web version whose UI actions do not match this machine ({reason}); nothing was queued. It reloads once idle, or the person can reload the page.{others}"
         ),
     )
 }
@@ -241,6 +248,8 @@ impl UiSurfaces {
                 "live": false,
                 "focused": false,
                 "mismatch": client.mismatch.reason,
+                "outdated": true,
+                "reason": format!("open on an older web version whose UI actions do not match this machine ({}); waiting to reload", client.mismatch.reason),
                 "action_required": "reload_page",
             }));
         }

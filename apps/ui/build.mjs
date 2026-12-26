@@ -37,10 +37,11 @@ compileWhileLoading(entry)
 compileWhileLoading(outputOf("/terminal-os/room-window.js"))
 for (const path of compiledWhileLoading) await writeFile(path, `//# allFunctionsCalledOnLoad\n${await readFile(path, "utf8")}`)
 const startReload = await build({ entryPoints: [join(import.meta.dirname, "src/start-reload-inline.ts")], bundle: true, minify: true, write: false, format: "iife", platform: "browser", target: "es2022" })
+const entryBuildId = basename(entry, ".js")
 await writeFile(join(output, "index.html"), [
   "<!doctype html>",
   '<html lang="en" data-route-shell="terminal" data-theme="dark" data-terminal-boot="pending">',
-  '<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, interactive-widget=resizes-visual"><title>Chariox</title>',
+  `<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, interactive-widget=resizes-visual"><meta name="chariox-web-build" content="${entryBuildId}"><title>Chariox</title>`,
   `<script data-chariox-document-script="skin">${skinFirstPaintScript()}</script>`,
   `<script data-chariox-document-script="start-reload">${startReload.outputFiles[0].text.trim()}</script>`,
   `<link rel="stylesheet" href="${stylesUrl}"><script type="module" src="./assets/${basename(entry)}"></script></head>`,

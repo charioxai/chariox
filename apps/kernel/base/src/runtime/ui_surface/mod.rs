@@ -157,8 +157,9 @@ enum ReattachState {
 }
 
 struct RegistrationMismatch {
-    name: String,
-    kind: UiSurfaceKind,
+    name: Option<String>,
+    kind: Option<UiSurfaceKind>,
+    decode_failed: bool,
     reason: String,
 }
 
@@ -169,7 +170,7 @@ struct Stream {
     key: String,
     push: mpsc::UnboundedSender<KernelEvent>,
     surface: Option<Surface>,
-    /// Set when `RegisterUiSurface` on this open stream was refused for `ui_action_mismatch`.
+    /// Set when `RegisterUiSurface` on this open stream could not be decoded or its actions mismatched.
     mismatch: Option<RegistrationMismatch>,
 }
 
@@ -464,8 +465,9 @@ impl UiSurfaces {
                 .filter(|stream| stream.owner == *client)
             {
                 stream.mismatch = Some(RegistrationMismatch {
-                    name: name.to_owned(),
-                    kind: request.kind,
+                    name: Some(name.to_owned()),
+                    kind: Some(request.kind),
+                    decode_failed: false,
                     reason: reason.clone(),
                 });
             }
@@ -587,6 +589,43 @@ impl UiSurfaces {
         });
         registry.end_surface(previous);
         Ok(id)
+    }
+
+    /// Records a `RegisterUiSurface` refusal (e.g. decode error from an older page) on the client's open stream.
+    pub fn note_registration_refusal(
+        &self,
+        subscription_id: Option<&str>,
+        client: &UiClient,
+        name: Option<String>,
+        kind: Option<UiSurfaceKind>,
+        reason: String,
+    ) {
+        let mut registry = self.lock();
+        if let Some(sub_id) = subscription_id {
+            if let Some(stream) = registry
+                .streams
+                .get_mut(sub_id)
+                .filter(|stream| stream.owner == *client && stream.surface.is_none())
+            {
+                stream.mismatch = Some(RegistrationMismatch {
+                    decode_failed: true,
+                    name,
+                    kind,
+                    reason,
+                });
+                return;
+            }
+        }
+        for stream in registry.streams.values_mut() {
+            if stream.owner == *client && stream.surface.is_none() {
+                stream.mismatch = Some(RegistrationMismatch {
+                    decode_failed: true,
+                    name: name.clone(),
+                    kind,
+                    reason: reason.clone(),
+                });
+            }
+        }
     }
 
     /// Keeps the newer state; answers the revision the kernel now holds.

@@ -207,3 +207,27 @@ test("a duplicated tab with copied sessionStorage gets a distinct tab id while a
   assert.equal(tabAReloaded.tab, tabA.tab, "genuine reload preserves original tab id")
   tabAReloaded.stop()
 })
+
+test("playAppSound and useAppSound report active Web Audio playback so silent updates do not interrupt Music", async t => {
+  t.after(cleanup)
+  const states: boolean[] = []
+  let watcher!: FeedWatcher
+  const tools: AppSoundTools = {
+    createPlayer: () => ({ configure() {}, playFrame() {}, stop() {} }),
+    frame: data => ({ data: new Uint8Array([1]), timestampUs: (data as { at: number }).at, durationUs: 20_000, codec: "opus", sampleRateHz: 48_000, channels: 2 }),
+  }
+  const stop = playAppSound({
+    watchKernelFeed(_kernelId, _feed, _params, given) { watcher = given; return () => {} },
+  }, "machine" as KernelId, async () => tools, playing => states.push(playing))
+
+  watcher.snapshot({ kind: "idle" }, "")
+  assert.deepEqual(states, [])
+  watcher.snapshot({ kind: "frame", at: 1 }, "")
+  await settled()
+  assert.deepEqual(states, [true])
+  watcher.snapshot({ kind: "idle" }, "")
+  assert.deepEqual(states, [true, false])
+  watcher.snapshot({ kind: "frame", at: 2 }, "")
+  stop()
+  assert.deepEqual(states, [true, false, true, false])
+})

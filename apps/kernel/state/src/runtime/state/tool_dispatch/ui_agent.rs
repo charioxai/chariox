@@ -534,7 +534,10 @@ impl KernelRuntimeState {
                 person: &persons_screen,
             };
             if let Err(err) = self.ui_surfaces.resolve(&UiTarget::default(), &audience) {
-                if err.code == "UI_CLIENT_VERSION_MISMATCH" {
+                if matches!(
+                    err.code.as_str(),
+                    "UI_CLIENT_VERSION_MISMATCH" | "UI_CLIENT_OUTDATED"
+                ) {
                     return Err(err);
                 }
             }
