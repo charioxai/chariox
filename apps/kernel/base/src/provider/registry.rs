@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 mod dev_stub_adapter;
 
 use super::{
@@ -20,11 +22,14 @@ fn preflight_provider_working_directory(
         && request.uses_workspace_live_sync())
     {
         if let Some(working_directory) = request.working_directory.as_deref() {
+            let reexposed: Vec<_> = super::visitor_place::authorized_working_directory(request)?
+                .into_iter()
+                .collect();
             crate::git_worktree_placement::preflight_working_directory(
                 working_directory,
                 "provider launch",
                 false,
-                &[],
+                &reexposed,
             )?;
         }
     }
