@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Agents never see the kernel's private state. Every provider run and every
 //! command the kernel starts for an agent runs where the kernel's secrets are
 //! out of reach: its state folder (database, relay credential, every provider
@@ -366,6 +369,7 @@ fn confine_command_around(
 }
 
 /// `program` with `args`, run where nothing exists but what `view` lists.
+#[cfg(target_os = "linux")]
 pub fn confine_to_view(
     program: String,
     args: Vec<String>,
@@ -1029,16 +1033,6 @@ mod platform {
     use super::{confinement_error, macos_seatbelt, Secrets};
     use crate::error::DaemonError;
 
-    pub fn wrap_view(
-        _program: String,
-        _args: Vec<String>,
-        _view: &crate::provider::visitor_place::View,
-    ) -> Result<(String, Vec<String>), DaemonError> {
-        Err(confinement_error(
-            "an agent cannot be kept to a visitor's own place on this operating system",
-        ))
-    }
-
     pub fn wrap(
         program: String,
         args: Vec<String>,
@@ -1076,16 +1070,6 @@ mod platform {
 
     use super::{confinement_error, Secrets};
     use crate::error::DaemonError;
-
-    pub fn wrap_view(
-        _program: String,
-        _args: Vec<String>,
-        _view: &crate::provider::visitor_place::View,
-    ) -> Result<(String, Vec<String>), DaemonError> {
-        Err(confinement_error(
-            "an agent cannot be kept to a visitor's own place on this operating system",
-        ))
-    }
 
     pub fn wrap(
         _program: String,
