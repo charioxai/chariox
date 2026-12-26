@@ -121,8 +121,8 @@ export interface ShellUiContext {
   readonly overlays: { desks(): void; shortcuts(query?: string): void; apps?(query?: string): void }
   readonly topBar: { readonly fixed: boolean; toggle(): void }
   readonly headers: { readonly hidden: boolean; toggle(): void }
-  /** Full screen as the bar's button sets it; `change` settles with the browser's own answer. */
-  readonly fullscreen: { readonly active: boolean; change(wanted: boolean): Promise<void> }
+  /** Full screen as the bar's button sets it; `change` settles with the host or browser's own answer. */
+  readonly fullscreen: { readonly active: boolean; readonly native?: boolean; change(wanted: boolean): Promise<void> }
   readonly notice: { readonly dismiss?: () => void; readonly download?: { readonly open?: () => void; readonly reveal: () => void } | undefined } | null
   readonly rebindShortcut: (action: ShortcutAction, binding: string) => { readonly rebound: true } | { readonly rebound: false; readonly reason: string }
   readonly reload: () => void
@@ -448,7 +448,7 @@ type Value = Readonly<Record<string, unknown>>
 
 const builtinDockApps: readonly DockAppId[] = ["desktop", "apps", "room", "machines", "workflows", "files", "vault", "terminal", "notifications", "browser", "settings", "phone", "messages", "contacts", "store"]
 const builtinDockAppSet = new Set<string>(builtinDockApps)
-const availableSettingsSections: readonly SettingsSection[] = [...settingsSections, "archived"]
+const availableSettingsSections: readonly SettingsSection[] = [...settingsSections, "archived", "addresses"]
 
 export interface ResolvedInstalledApp {
   readonly kernel: OutlineKernel
@@ -827,10 +827,21 @@ export function runShellUiAction(context: ShellUiContext, action: string, input:
     case "shell.fullscreen": {
       const wanted = typeof input.fullscreen === "boolean" ? input.fullscreen : !context.fullscreen.active
       if (context.fullscreen.active === wanted) return { fullscreen: wanted }
-      // The browser enters full screen only during the person's own click or key, which a call from an agent never is.
-      return context.fullscreen.change(wanted).then(() => ({ fullscreen: wanted }), () => fail("fullscreen_refused", wanted
-        ? "The browser enters full screen only on the person's own click; ask them to press the full-screen button in the bar"
-        : "The browser did not leave full screen; the person can press Esc"))
+      // Desktop hosts (__charioxDesktopFullscreen) and managed kiosks (AutomaticFullscreenAllowedForUrls) enter
+      // full screen directly; an unmanaged web browser may still require the person's own click.
+      return context.fullscreen.change(wanted).then(() => ({ fullscreen: wanted }), error => {
+        if (context.fullscreen.native) {
+          const detail = error instanceof Error && error.message.trim()
+            ? error.message.trim()
+            : wanted
+              ? "The Desktop window did not enter full screen"
+              : "The Desktop window did not leave full screen"
+          fail("fullscreen_refused", detail)
+        }
+        fail("fullscreen_refused", wanted
+          ? "The browser enters full screen only on the person's own click; ask them to press the full-screen button in the bar"
+          : "The browser did not leave full screen; the person can press Esc")
+      })
     }
     case "shell.reload": {
       context.reload()

@@ -122,4 +122,71 @@ test('Row 1449: a live region cut from the screen shows a layer of the page once
     for (const style of ['background:linear-gradient(#000,transparent)', 'background:rgba(0,0,0,.5);inset:0 50% 0 0', 'background:rgba(200,0,0,.5)', 'background:rgba(0,0,0,.5);z-index:-1;pointer-events:none', ''])
       assert.equal((await run(layer(style), '', [68, 77, 85], true)).filter, '', style || 'no layer')
   })
+  await t.test('pointer-events:none video strips a translucent backdrop above it and ignores one behind it', async () => {
+    const page = await browser.newPage({ viewport: { width: 500, height: 400 }, deviceScaleFactor: 1 })
+    await page.route('**/*', route => route.fulfill({
+      contentType: 'text/html',
+      body: '<!doctype html><body style="margin:0">'
+        + '<video id="below" style="position:absolute;left:10px;top:10px;width:200px;height:120px;pointer-events:none"></video>'
+        + '<div style="position:fixed;inset:0;background:rgba(22,22,22,0.5);z-index:10"></div>'
+        + '<video id="above" style="position:fixed;left:240px;top:10px;width:200px;height:120px;pointer-events:none;z-index:20"></video>'
+        + '</body>',
+    }))
+    await page.goto('https://viewer.invalid/')
+    await page.addScriptTag({ content: bundle.outputFiles[0].text })
+    const got = await page.evaluate(async () => {
+      const drive = async (id, rgb) => {
+        const video = document.getElementById(id), source = document.createElement('canvas')
+        source.width = 200; source.height = 120
+        const ctx = source.getContext('2d'); ctx.fillStyle = `rgb(${rgb.join(',')})`; ctx.fillRect(0, 0, 200, 120)
+        const surface = await RegionSurface.openMirror2RegionSurface(video, [200, 120], document, () => () => {}, undefined, false)
+        const writer = surface.sinkFactory?.().getWriter(), writeFrame = writer && (image => { void writer.write(image) })
+        for (let i = 0; i < 12; i += 1) { surface.present(source, { x: 0, y: 0, width: 200, height: 120, scale: 1, layered: true }, { sequence: i + 1, stream: 1, ...(writeFrame ? { writeFrame } : {}) }); await new Promise(r => setTimeout(r, 40)) }
+        const filter = getComputedStyle(video).filter.replace('none', '')
+        return { surface, filter }
+      }
+      const b = await drive('below', [79, 88, 96]), a = await drive('above', [136, 153, 170])
+      window.__s = [b.surface, a.surface]
+      return { below: b.filter, above: a.filter }
+    })
+    assert.notEqual(got.below, '', 'pointer-events:none video below backdrop gets un-dimming filter')
+    assert.equal(got.above, '', 'pointer-events:none video above backdrop stays untouched')
+    await page.evaluate(() => { for (const s of window.__s) s.close() })
+    await page.close()
+  })
+  await t.test('same-origin iframe video strips top-document translucent backdrops above its frame', async () => {
+    const page = await browser.newPage({ viewport: { width: 500, height: 400 }, deviceScaleFactor: 1 })
+    await page.route('**/*', route => route.fulfill({
+      contentType: 'text/html',
+      body: '<!doctype html><body style="margin:0">'
+        + '<iframe id="host" style="position:fixed;inset:0;width:500px;height:400px;border:0" srcdoc="'
+        + '<style>body{margin:0}</style>'
+        + '<iframe id=belowF style=\'position:absolute;left:10px;top:10px;width:200px;height:120px;border:0\' srcdoc=\'<style>body{margin:0}</style><video id=v style=&quot;display:block;width:200px;height:120px&quot;></video>\'></iframe>'
+        + '<div style=\'position:fixed;inset:0;background:rgba(0,0,0,0.25);z-index:10\'></div>'
+        + '<div style=\'position:fixed;inset:0;background:rgba(0,0,0,0.25);z-index:11\'></div>'
+        + '<iframe id=aboveF style=\'position:fixed;left:240px;top:10px;width:200px;height:120px;border:0;z-index:20\' srcdoc=\'<style>body{margin:0}</style><video id=v style=&quot;display:block;width:200px;height:120px&quot;></video>\'></iframe>'
+        + '"></iframe></body>',
+    }))
+    await page.goto('https://viewer.invalid/')
+    await page.addScriptTag({ content: bundle.outputFiles[0].text })
+    await page.waitForTimeout(200)
+    const got = await page.evaluate(async () => {
+      const hostDoc = document.getElementById('host').contentDocument
+      const drive = async frameId => {
+        const video = hostDoc.getElementById(frameId).contentDocument.getElementById('v')
+        const source = document.createElement('canvas'); source.width = 200; source.height = 120
+        const ctx = source.getContext('2d'); ctx.fillStyle = 'rgb(76, 86, 96)'; ctx.fillRect(0, 0, 200, 120)
+        const surface = await RegionSurface.openMirror2RegionSurface(video, [200, 120], document, () => () => {}, undefined, false)
+        const writer = surface.sinkFactory?.().getWriter(), writeFrame = writer && (image => { void writer.write(image) })
+        for (let i = 0; i < 12; i += 1) { surface.present(source, { x: 0, y: 0, width: 200, height: 120, scale: 1, layered: true }, { sequence: i + 1, stream: 1, ...(writeFrame ? { writeFrame } : {}) }); await new Promise(r => setTimeout(r, 40)) }
+        const filter = video.ownerDocument.defaultView.getComputedStyle(video).filter.replace('none', '')
+        surface.close()
+        return filter
+      }
+      return { below: await drive('belowF'), above: await drive('aboveF') }
+    })
+    assert.match(got.below, /^brightness\(1\.777/, `iframe video under 2x 0.25 backdrops gets brightness(1/0.5625), got ${got.below}`)
+    assert.equal(got.above, '', `iframe video above backdrops stays untouched, got ${got.above}`)
+    await page.close()
+  })
 })

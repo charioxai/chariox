@@ -4,7 +4,8 @@
 // Room list and Inbox. Landing 19 replaces it with the kernel's own query (`ListPersonAgents`), which answers this same shape per
 // machine; the client then only adds the answers together, and this module goes.
 import type { AgentSummary } from "../navigator/agents-store.js"
-import { kernelPresenceValue, type KernelsState } from "../navigator/kernels-store.js"
+import { personAssistantRows, type AssistantsState } from "../navigator/assistants-store.js"
+import { kernelConnectivity, kernelPresenceValue, type KernelConnectivity, type KernelsState } from "../navigator/kernels-store.js"
 import type { OutlineKernel } from "../navigator/outline.js"
 import type { PersonInbox } from "../notification-center/person-inbox.js"
 import type { KernelId } from "../platform/kernel-link.js"
@@ -38,6 +39,8 @@ export interface PersonAgentRow {
   readonly hidden: boolean
   /** Its machine cannot be reached (the one connection-status source says so): the row stays, with what was last known. */
   readonly unreachable: boolean
+  /** The machine's connectivity from the one `kernelConnectivity` derivation, shared with every machine dot. */
+  readonly connectivity?: KernelConnectivity | null
 }
 
 /** Start's totals. Hidden agents and agents on an unreachable machine are not counted: nothing known of them now is true. */
@@ -71,6 +74,8 @@ export interface PersonAgentsInput {
   readonly kernels: KernelsState
   /** Each machine's Inbox: its open needs-you cards say which agents wait on the person. */
   readonly inboxes: ReadonlyMap<KernelId, PersonInbox>
+  /** Assistants hosted in hidden Rooms per machine; counted alongside Room agents under the same rules. */
+  readonly assistants?: AssistantsState | undefined
   /** The last thing each agent said, by `kernel/room/agent`, where this client holds the Room's view. */
   readonly said?: ReadonlyMap<string, { readonly text: string; readonly atMs: number }>
 }
@@ -138,23 +143,99 @@ function statusOf(agent: AgentSummary, card: boolean): PersonAgentStatus {
   }
 }
 
-export function personAgents({ outline, kernels, inboxes, said = new Map() }: PersonAgentsInput): PersonAgents {
-  const rows: PersonAgentRow[] = []
-  const machines: { id: KernelId; name: string }[] = []
-  const projects: { kernel_id: KernelId; id: string; name: string }[] = []
-  const rooms: { kernel_id: KernelId; room_id: string; name: string; project_id: string | null }[] = []
-  for (const kernel of outline) {
-    const item = kernels.byId[kernel.id]
-    const unreachable = item ? kernelPresenceValue(item).state === "offline" : false
-    // A card the person has not answered keeps the agent that asks waiting; a snoozed one still does, as the agent still waits.
+function askingByKernelFromInboxes(inboxes: ReadonlyMap<KernelId, PersonInbox>): Map<KernelId, Map<string, string>> {
+  const result = new Map<KernelId, Map<string, string>>()
+  for (const [kernelId, inbox] of inboxes) {
     const asking = new Map<string, string>()
-    for (const card of inboxes.get(kernel.id)?.cards ?? []) {
+    for (const card of inbox.cards ?? []) {
       if (card.kind !== "needs_you") continue
       // Blocked-work question cards (`work-blocked-...`) carry the waiting agent in `related_agent_id`,
       // which `readRoomInteraction` maps to `shownInAgentId` while `agentId` stays null.
       const askingAgentId = card.interaction.agentId ?? card.interaction.shownInAgentId
       if (askingAgentId && !asking.has(`${card.roomId}/${askingAgentId}`)) asking.set(`${card.roomId}/${askingAgentId}`, card.interaction.title)
     }
+    if (asking.size > 0) result.set(kernelId, asking)
+  }
+  return result
+}
+
+function tallyStatus(
+  totals: { working: number; waiting: number; blocked: number; done: number; idle: number },
+  status: PersonAgentStatus,
+  hasCard: boolean,
+): void {
+  switch (status) {
+    case "working": totals.working += 1; break
+    case "waiting": totals.waiting += 1; break
+    case "blocked": totals.blocked += 1; break
+    case "done": if (hasCard) totals.waiting += 1; else totals.done += 1; break
+    default: if (hasCard) totals.waiting += 1; else totals.idle += 1; break
+  }
+}
+
+/**
+ * The one agent-count rule shared by desktop and phone (Start button, switcher, top bar, and agents panel).
+ * Counts every non-hidden Room agent plus every Assistant (whose thread Room is hidden) on reachable machines.
+ */
+export function personAgentTotals({
+  outline,
+  kernels,
+  inboxes,
+  assistants,
+}: Pick<PersonAgentsInput, "outline" | "kernels" | "inboxes" | "assistants">): PersonAgentTotals {
+  const hasAssistants = assistants !== undefined && Object.values(assistants).some(list => list.length > 0)
+  if (outline.length === 0 && !hasAssistants) return noPersonAgents.totals
+  if (!hasAssistants && !outline.some(kernel => kernel.roomList.state !== "loading" || kernel.projects.length > 0)) {
+    return noPersonAgents.totals
+  }
+  const askingByKernel = askingByKernelFromInboxes(inboxes)
+  const counted = new Set<string>()
+  const totals = { working: 0, waiting: 0, blocked: 0, done: 0, idle: 0 }
+
+  for (const kernel of outline) {
+    const item = kernels.byId[kernel.id]
+    if (item && kernelPresenceValue(item).state === "offline") continue
+    const asking = askingByKernel.get(kernel.id)
+    for (const project of kernel.projects) {
+      for (const { room, agents } of project.rooms) {
+        for (const agent of agents) {
+          if (agent.hidden) continue
+          counted.add(`${kernel.id}/${room.id}/${agent.id}`)
+          const hasCard = asking?.has(`${room.id}/${agent.id}`) ?? false
+          tallyStatus(totals, statusOf(agent, hasCard), hasCard)
+        }
+      }
+    }
+  }
+
+  if (assistants) {
+    for (const row of personAssistantRows(assistants, kernels)) {
+      const item = kernels.byId[row.kernel_id]
+      if (row.unreachable || (item && kernelPresenceValue(item).state === "offline")) continue
+      if (row.session_id && row.agent_id) {
+        const key = `${row.kernel_id}/${row.session_id}/${row.agent_id}`
+        if (counted.has(key)) continue
+        counted.add(key)
+      }
+      const hasCard = Boolean(row.session_id && row.agent_id && askingByKernel.get(row.kernel_id)?.has(`${row.session_id}/${row.agent_id}`))
+      tallyStatus(totals, row.status, hasCard)
+    }
+  }
+
+  return totals
+}
+
+export function personAgents({ outline, kernels, inboxes, assistants, said = new Map() }: PersonAgentsInput): PersonAgents {
+  const rows: PersonAgentRow[] = []
+  const machines: { id: KernelId; name: string }[] = []
+  const projects: { kernel_id: KernelId; id: string; name: string }[] = []
+  const rooms: { kernel_id: KernelId; room_id: string; name: string; project_id: string | null }[] = []
+  const askingByKernel = askingByKernelFromInboxes(inboxes)
+  for (const kernel of outline) {
+    const item = kernels.byId[kernel.id]
+    const connectivity = item ? kernelConnectivity(item) : kernel.connectivity
+    const unreachable = item ? kernelPresenceValue(item).state === "offline" : false
+    const asking = askingByKernel.get(kernel.id)
     let listed = false
     for (const project of kernel.projects) {
       if (project.id !== null) { listed = true; projects.push({ kernel_id: kernel.id, id: project.id, name: project.name }) }
@@ -162,7 +243,7 @@ export function personAgents({ outline, kernels, inboxes, said = new Map() }: Pe
         listed = true
         rooms.push({ kernel_id: kernel.id, room_id: room.id, name: room.title, project_id: project.id })
         for (const agent of agents) {
-          const question = asking.get(`${room.id}/${agent.id}`) ?? null
+          const question = asking?.get(`${room.id}/${agent.id}`) ?? null
           const status = statusOf(agent, question !== null)
           const last = said.get(`${kernel.id}/${room.id}/${agent.id}`) ?? null
           rows.push({
@@ -170,23 +251,16 @@ export function personAgents({ outline, kernels, inboxes, said = new Map() }: Pe
             worktree: agent.location, machine: kernel.name, project: project.id === null ? null : { id: project.id, name: project.name }, room_name: room.title,
             activity_line: question, waiting_on: status === "waiting" ? (agent.waitingOn ?? null) : null, last_said: last?.text ?? null,
             last_active_ms: Math.max(last?.atMs ?? 0, agent.lastPromptAtMs ?? 0, agent.createdAtMs ?? 0) || null,
-            hidden: agent.hidden, unreachable,
+            hidden: agent.hidden, unreachable, connectivity,
           })
         }
       }
     }
     if (listed) machines.push({ id: kernel.id, name: kernel.name })
   }
-  const counted = rows.filter(row => !row.hidden && !row.unreachable)
   return {
     rows,
-    totals: {
-      working: counted.filter(row => row.status === "working").length,
-      waiting: counted.filter(row => row.status === "waiting").length,
-      blocked: counted.filter(row => row.status === "blocked").length,
-      done: counted.filter(row => row.status === "done").length,
-      idle: counted.filter(row => row.status === "idle").length,
-    },
+    totals: personAgentTotals({ outline, kernels, inboxes, assistants }),
     groups: { machines, projects, rooms },
   }
 }

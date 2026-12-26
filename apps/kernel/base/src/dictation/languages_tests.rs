@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[test]
@@ -21,7 +23,7 @@ fn a_choice_is_checked_once_and_kept_in_the_persons_order() {
 }
 
 #[test]
-fn one_language_is_forced_several_are_candidates_auto_only_when_chosen() {
+fn one_language_is_forced_several_are_candidates_unselected_is_auto() {
     let only = |codes: &[&str]| LanguageChoice {
         languages: codes.iter().map(|code| code.to_string()).collect(),
         auto_detect: false,
@@ -46,11 +48,9 @@ fn one_language_is_forced_several_are_candidates_auto_only_when_chosen() {
         RecognitionLanguages::of(Some(&auto)),
         RecognitionLanguages::Auto
     );
-    // Nobody chose: the phone's language, never automatic detection.
-    assert!(matches!(
-        RecognitionLanguages::of(None),
-        RecognitionLanguages::Only(languages) if languages.len() == 1
-    ));
+    // Row 2446: nobody chose -> automatic detection (never forces English or locale).
+    assert_eq!(RecognitionLanguages::of(None), RecognitionLanguages::Auto);
+    assert_eq!(RecognitionLanguages::of(None).forced(), None);
 }
 
 #[test]
@@ -59,4 +59,5 @@ fn the_phone_language_is_the_locales_primary_subtag() {
     assert_eq!(language_of_locale("de-AT"), Some("de".into()));
     assert_eq!(language_of_locale("C.UTF-8"), None);
     assert_eq!(language_of_locale("POSIX"), None);
+    assert_eq!(language_of_locale(""), None);
 }

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1628: whether agents may send texts from this phone. It is the person's switch as for an
 //! App's actions (Allow, Ask, Off), kept in the same table and changed by the same request. Texts
 //! belong to no App, so the switch stands under an id no installation can have.
@@ -95,11 +97,23 @@ impl KernelRuntimeState {
         target: &OutboundTarget,
         said: SaidBefore,
     ) -> Result<Text, DaemonError> {
+        self.agent_text_for_turn(target, said, false)
+    }
+
+    /// Same as [`Self::agent_text`], granting unlocked rights when this conversation's speaker
+    /// passed the owner-voice check on the locked phone (row 1409).
+    pub fn agent_text_for_turn(
+        &self,
+        target: &OutboundTarget,
+        said: SaidBefore,
+        unlocked_by_voice: bool,
+    ) -> Result<Text, DaemonError> {
+        let locked = self.device_services().is_locked() && !unlocked_by_voice;
         decide(
             self.agent_texts_switch()?,
             said,
             paid::costs_extra(&target.peer),
-            self.device_services().is_locked(),
+            locked,
         )
         .ok_or_else(turned_off)
     }

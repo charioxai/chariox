@@ -90,16 +90,16 @@ dialog.ds-modal[data-phone-kbd-open="true"] .secret-key-paste.button-secondary.b
 .terminal-os [data-room-invite] .agent-option-choice { display: grid; line-height: 1.45; grid-template-columns: calc(var(--px) * 96) 1fr; gap: calc(var(--px) * 12); align-items: start; color: var(--ink); }
 .terminal-os [data-room-invite] .agent-option-choice:disabled { color: var(--muted); cursor: var(--cursor-default); }
 .terminal-os [data-room-invite] .agent-option-choice > span { display: block; }
-.terminal-os .room-history-view { overflow-y: auto; padding: calc(var(--px) * 12); display: grid; gap: calc(var(--px) * 10); align-content: start; }
-.terminal-os .room-history-list { display: grid; gap: calc(var(--px) * 8); }
-.terminal-os .room-history-card { display: grid; gap: var(--density-pad-block); padding: calc(var(--density-pad-inline) + var(--density-pad-block) / 2) calc(var(--density-gap) + var(--density-pad-block)); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); }
-.terminal-os .room-history-card > header { display: flex; align-items: baseline; justify-content: space-between; gap: var(--density-gap); }
-.terminal-os .room-history-card > header > span { display: flex; min-width: 0; flex-direction: column; gap: var(--px); }
-.terminal-os .room-history-card strong { font-weight: 600; color: var(--ink); }
-.terminal-os .room-history-card small { font-weight: 400; }
+.terminal-os .room-history-view { min-width: 0; overflow-y: auto; padding: calc(var(--px) * 12); display: grid; gap: calc(var(--px) * 10); align-content: start; }
+.terminal-os .room-history-list { display: grid; min-width: 0; gap: calc(var(--px) * 8); }
+.terminal-os .room-history-card { display: grid; min-width: 0; gap: var(--density-pad-block); padding: calc(var(--density-pad-inline) + var(--density-pad-block) / 2) calc(var(--density-gap) + var(--density-pad-block)); border: var(--rule); border-radius: var(--density-radius); background: var(--panel); }
+.terminal-os .room-history-card > header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--density-pad-block) var(--density-gap); min-width: 0; }
+.terminal-os .room-history-card > header > span { display: flex; flex: 1 1 auto; min-width: 0; flex-direction: column; gap: var(--px); }
+.terminal-os .room-history-card strong { font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.terminal-os .room-history-card small { font-weight: 400; overflow-wrap: anywhere; }
 .terminal-os .room-history-card small, .terminal-os .room-history-card time { color: var(--muted); }
-.terminal-os .room-history-card time { flex: none; font-variant-numeric: tabular-nums; }
-.terminal-os .room-history-card p { margin: calc(var(--px) * 4) 0 0; }
+.terminal-os .room-history-card time { flex: 0 1 auto; min-width: 0; max-width: 100%; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.terminal-os .room-history-card p { margin: calc(var(--px) * 4) 0 0; min-width: 0; overflow-wrap: anywhere; }
 .terminal-os .pane-operation-status { display: flex; flex: none; max-height: 60%; overflow-y: auto; overflow-wrap: anywhere; flex-wrap: wrap; align-items: center; gap: var(--density-gap); padding: var(--density-gap) calc(var(--density-gap) + var(--density-pad-block)); border-top: var(--rule); background: var(--pane-surface); }
 .terminal-os .pane-operation-status form { display: flex; align-items: center; gap: calc(var(--px) * 6); flex: 1 1 calc(var(--px) * 180); min-width: 0; }
 .terminal-os .apply-to-all-machines-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--density-gap); justify-content: flex-end; padding: var(--density-pad-block) 0; }

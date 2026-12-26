@@ -102,7 +102,8 @@ const copyTyping=(value:KernelBrowserInput):TypingAction|null=>{
 // A Notes selection barrier waits this long for retained input to reach the live mirror.
 const SELECTION_DRAIN_MS=8000
 function displayLayout(container:HTMLElement):{layout_width?:number;layout_height?:number} {
-  const window=container.ownerDocument?.defaultView,box=container.getBoundingClientRect?.(),width=Math.round(box?.width??0),height=Math.round(box?.height??0)
+  // As laid out, not as drawn: a window that opens is drawn smaller than it is.
+  const window=container.ownerDocument?.defaultView,width=container.offsetWidth??0,height=container.offsetHeight??0
   return window&&window.innerWidth<CANONICAL_PAGE_WIDTH&&width>=320&&height>=200&&width<CANONICAL_PAGE_WIDTH?{layout_width:width,layout_height:height}:{}
 }
 function layoutChanged(a:ReturnType<typeof displayLayout>,b:ReturnType<typeof displayLayout>):boolean {
@@ -524,7 +525,7 @@ export function startBrowserPage(options: {
     const present = (packet: Mirror2Packet) => {
       if (!active || !current || packet.fallback) return
       if (bgMode) {
-        if (packet.snapshot_complete === false) return
+        if (packet.snapshot_complete === false && packet.snapshot_viewport_complete !== true) return
         pendingBgPacket = packet
         if (own?.renderer.painted === false || bgPromoting) return
         bgPromoting = true
@@ -558,7 +559,7 @@ export function startBrowserPage(options: {
         })()
         return
       }
-      if (packet.snapshot_complete !== false) completed = true
+      if (packet.snapshot_complete !== false || packet.snapshot_viewport_complete === true) completed = true
       // A mirror being replaced after a link loss shows nothing new: the held view and its keyboard stay until the replacement paints.
       if (typingPaused && !first) return
       if (transition?.active) { transition.packet(packet); return }
@@ -596,7 +597,7 @@ export function startBrowserPage(options: {
       if(first&&!mirror2?.renderer.frame?.inert){const chrome=browserChromeFocus(options.canvas);if(chrome){chrome.blur();if(packet.focused)mirror2?.renderer.setInteractive?.(true,true);else mirror2?.renderer.frame?.focus()}}
       answeredAt=performance.now()
       if(first){first=false;paintedAt=answeredAt;parked=false;probe.noteAnswer();if(!typingWaiting)probe.stop();preloadDisplayOnce();diagnostic("mirror_first_paint","painted",{wire:2,sequence:packet.sequence,detail:`layout=${appliedLayout.layout_width??0}x${appliedLayout.layout_height??0};css=${packet.css_width}x${packet.css_height}`});if(recovering){recovering=false;options.onError("")};if(options.prefetch&&!watched.value){clearTimeout(hideTimer);const grace=Math.min(hideGraceMs(),1_000);if(grace<=0)restartMirror?.(UNWATCHED);else hideTimer=setTimeout(()=>{hideTimer=undefined;restartMirror?.(UNWATCHED)},grace)}}
-      if(packet.snapshot_complete){snapshotComplete=true;scheduleWarm()}
+      if(packet.snapshot_complete || packet.snapshot_viewport_complete){snapshotComplete=true;scheduleWarm()}
       mirrorViewport=transition?.mirrorViewport(packet)??{width:packet.css_width,height:packet.css_height}
       mirrorPixels={width:mirrorViewport.width*packet.device_scale_factor,height:mirrorViewport.height*packet.device_scale_factor}
       if(options.container.style)options.container.style.opacity="";options.container.inert=false;options.canvas.hidden=true

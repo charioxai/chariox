@@ -1,9 +1,13 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Resumable, checksum-verified downloads and safe archive extraction for voice models.
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
@@ -16,14 +20,38 @@ const CHUNK_BYTES: usize = 64 * 1024;
 /// Hard ceiling on total decompressed bytes extracted from a runtime tarball.
 pub const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
 
+fn download_lock(dest: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|error| error.into_inner());
+    Arc::clone(
+        guard
+            .entry(dest.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
 /// Downloads `spec` into `<dest_dir>/<file>.part`, resuming with HTTP `Range`,
 /// and atomically renames to `dest` only after exact byte size and SHA-256 match.
+/// Serialized per destination path so concurrent callers (e.g. toggling "Hey phone" or
+/// recording a voice print during download) never race on the same `.part` file.
 pub fn download_file(
     spec: &FileSpec,
     dest: &Path,
     received: &AtomicU64,
     base_received: u64,
 ) -> Result<(), String> {
+    let lock = download_lock(dest);
+    let _guard = lock.lock().unwrap_or_else(|error| error.into_inner());
+    if fs::metadata(dest).is_ok_and(|meta| meta.is_file() && meta.len() == spec.size_bytes)
+        && file_sha256(dest).is_ok_and(|sha| sha == spec.sha256)
+    {
+        received.store(
+            base_received.saturating_add(spec.size_bytes),
+            Ordering::Relaxed,
+        );
+        return Ok(());
+    }
     let parent = dest
         .parent()
         .ok_or_else(|| "cannot resolve destination directory for voice download".to_string())?;

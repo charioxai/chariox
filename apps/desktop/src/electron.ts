@@ -1,13 +1,17 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { randomBytes } from "node:crypto"
-import { app, BrowserWindow, Menu, session, shell, type MenuItemConstructorOptions, type WebContents } from "electron"
+import { fileURLToPath } from "node:url"
+import { app, BrowserWindow, ipcMain, Menu, session, shell, type MenuItemConstructorOptions, type WebContents } from "electron"
 import {
+  applyDesktopFullscreen,
+  authorizeDesktopFullscreenSender,
   buildContextMenuSpec,
   buildElectronMenuSpec,
   buildLoadErrorDataUrl,
   createElectronSecurityPolicy,
   createLoadErrorRetryHref,
+  DESKTOP_FULLSCREEN_CHANNELS,
   ELECTRON_ERR_ABORTED,
   formatBlockedNavigation,
   formatLoadErrorMessage,
@@ -34,6 +38,7 @@ const WINDOW_WEB_PREFERENCES = {
   sandbox: true,
   contextIsolation: true,
   nodeIntegration: false,
+  preload: fileURLToPath(new URL("./electron-preload.cjs", import.meta.url)),
 } as const
 
 interface ContentsLoadState {
@@ -360,6 +365,40 @@ async function startDesktopApp(): Promise<void> {
   }
 
   installSessionPermissionGuards(policy)
+  ipcMain.removeHandler(DESKTOP_FULLSCREEN_CHANNELS.get)
+  ipcMain.handle(DESKTOP_FULLSCREEN_CHANNELS.get, event => {
+    const win = BrowserWindow.fromWebContents(event.sender)
+    if (!win || win.isDestroyed()) return false
+    const allowed = authorizeDesktopFullscreenSender(policy, {
+      isMainFrame: event.senderFrame === win.webContents.mainFrame,
+      senderUrl: event.senderFrame?.url,
+      topLevelUrl: win.webContents.getURL(),
+    })
+    if (!allowed) throw new Error("Full screen control is restricted to trusted Chariox app origins")
+    return win.isFullScreen()
+  })
+  ipcMain.removeHandler(DESKTOP_FULLSCREEN_CHANNELS.set)
+  ipcMain.handle(DESKTOP_FULLSCREEN_CHANNELS.set, async (event, wanted: unknown) => {
+    const win = BrowserWindow.fromWebContents(event.sender)
+    if (!win || win.isDestroyed()) throw new Error("The window is closed")
+    const allowed = authorizeDesktopFullscreenSender(policy, {
+      isMainFrame: event.senderFrame === win.webContents.mainFrame,
+      senderUrl: event.senderFrame?.url,
+      topLevelUrl: win.webContents.getURL(),
+    })
+    if (!allowed) throw new Error("Full screen control is restricted to trusted Chariox app origins")
+    return applyDesktopFullscreen(win, Boolean(wanted))
+  })
+  app.on("browser-window-created", (_event, win) => {
+    const notifyFullscreen = () => {
+      if (win.isDestroyed() || win.webContents.isDestroyed()) return
+      const url = win.webContents.getURL()
+      if (!policy.evaluatePermission("fullscreen", url, url)) return
+      win.webContents.send(DESKTOP_FULLSCREEN_CHANNELS.changed, win.isFullScreen())
+    }
+    win.on("enter-full-screen", notifyFullscreen)
+    win.on("leave-full-screen", notifyFullscreen)
+  })
   app.on("web-contents-created", (_event, contents) => {
     guards.set(contents, guardWebContents(contents, policy, {
       recoverLocalReload: async targetContents => {

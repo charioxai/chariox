@@ -6,6 +6,7 @@ import type { AgentsPanelFilters, AgentsPanelGroup, OutlineKernel, PersonAgentTo
 import { activeTabForFrame, deskName, tabArrangementOf, tabsForFrame, visibleDeskWindows, type ShellState } from "@chariox/terminal-os-model"
 
 import type { MachineAppEntry as DesktopAppEntry } from "../machine-apps.js"
+import { carrierLabel, type LinkCarrier } from "../link-developer-tool.js"
 import { featureId } from "../programs/open-program.js"
 import { uiClientKind } from "./ui-client-kind.js"
 import type { BrowserChromeSnapshot, BrowserRegionSnapshot } from "./browser-commands.js"
@@ -46,6 +47,7 @@ export interface ShellUiStateInput {
   readonly browsers?: readonly BrowserChromeSnapshot[]
   readonly browserRegions?: readonly BrowserRegionSnapshot[]
   readonly desktopApps?: readonly DesktopAppEntry[]
+  readonly linkCarriers?: readonly LinkCarrier[]
 }
 
 /** What the agents panel lists: the person's (or an agent's) filters, grouping, search and Hidden section. */
@@ -129,6 +131,8 @@ export function shellUiState(input: ShellUiStateInput): Readonly<Record<string, 
     ...(input.panel.open ? (phone ? ["panel:search"] : ["panel:pin", "panel:width", "panel:filters", "panel:search"]) : []),
   ]
   const badges = Object.fromEntries(Object.entries(input.dock.badges ?? {}).filter(([, count]) => count > 0))
+  const linksByKernel = new Map<string, LinkCarrier>()
+  for (const link of input.linkCarriers ?? []) if (!linksByKernel.has(link.kernelId)) linksByKernel.set(link.kernelId, link)
   // Hover audit (C1-13): every Project's Rooms, agents, workflows, and installed Apps is in ui_state, strictly bounded below 64 KiB.
   let remainingRooms = 120
   let machines = outline.map(kernel => {
@@ -137,9 +141,17 @@ export function shellUiState(input: ShellUiStateInput): Readonly<Record<string, 
     const apps = kernelApps
       .slice(0, 48)
       .map(app => ({ id: app.installationId, appId: clip(app.appId, 80), name: clip(app.name, 80) }))
+    const carrier = linksByKernel.get(kernel.id)
+    const link = carrier ? {
+      carrier: carrier.carrier,
+      label: carrierLabel[carrier.carrier],
+      ...(carrier.mode ? { mode: carrier.mode } : {}),
+      ...(carrier.detail ? { detail: clip(carrier.detail, 120) } : {}),
+    } : null
     return {
       id: kernel.id,
       name: clip(kernel.name, 80),
+      ...(link ? { link } : {}),
       ...(apps.length > 0 ? { apps } : {}),
       projects: kernel.projects.map(project => {
         const rooms = roomsOfProject(project)
@@ -278,6 +290,7 @@ export function shellUiState(input: ShellUiStateInput): Readonly<Record<string, 
     machines = machines.map(m => ({
       id: m.id,
       name: m.name,
+      ...(m.link ? { link: m.link } : {}),
       ...(m.apps && m.apps.length > 0 ? { apps: m.apps.slice(0, 12) } : {}),
       projects: [],
     }))

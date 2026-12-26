@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
 import { JSDOM } from "jsdom"
@@ -32,12 +34,13 @@ export async function attachBrowserDisplay(_canvas, _transport, _tab, options) {
 
 function setupDom(initialPanel: { width: number; height: number }) {
   const dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true })
-  let panel = { ...initialPanel }
+  let panel = { ...initialPanel }, drawn = 1
+  for (const [side, axis] of [["offsetWidth", "width"], ["offsetHeight", "height"]] as const) Object.defineProperty(dom.window.HTMLElement.prototype, side, { configurable: true, get: () => panel[axis] })
   const resizeCallbacks: Array<(entries?: unknown[]) => void> = []
   const origRect = dom.window.HTMLElement.prototype.getBoundingClientRect
   dom.window.HTMLElement.prototype.getBoundingClientRect = () => ({
-    x: 0, y: 0, left: 0, top: 0, right: panel.width, bottom: panel.height,
-    width: panel.width, height: panel.height,
+    x: 0, y: 0, left: 0, top: 0, right: panel.width * drawn, bottom: panel.height * drawn,
+    width: panel.width * drawn, height: panel.height * drawn,
     toJSON() { return this },
   }) as DOMRect
   dom.window.requestAnimationFrame = ((cb: FrameRequestCallback) => setTimeout(() => cb(0), 0)) as unknown as typeof dom.window.requestAnimationFrame
@@ -93,6 +96,8 @@ function setupDom(initialPanel: { width: number; height: number }) {
       panel = { ...next }
       for (const cb of resizeCallbacks) cb([{ contentRect: next }])
     },
+    /** The scale the window is drawn at while it opens; its layout keeps its size. */
+    setDrawn(scale: number) { drawn = scale },
     cleanup,
   }
 }
@@ -372,6 +377,49 @@ test("Row 1666: typing that is thrown away is shown to the person, also in the q
     assert.equal(notice()?.getAttribute("role"), "alert")
     assert.match(notice()!.textContent!, /Type them again/)
     assert.equal(errors.at(-1), notice()!.textContent)
+  } finally {
+    await act(async () => { root.unmount() })
+    for (const r of releaseNext.splice(0)) r()
+    env.cleanup()
+  }
+})
+
+test("Row 2285: a window that is drawn smaller while it opens asks the page for its true size only", async () => {
+  const env = setupDom({ width: 432, height: 752 })
+  env.setDrawn(.95)
+  const asked: string[] = [], releaseNext: Array<() => void> = []
+  const client = {
+    localDaemonProtocolVersion: webFeatureMinimumProtocolVersion,
+    onKernelEvent: () => () => {},
+    send: async <T,>(request: { KernelBrowser?: { command?: Record<string, unknown> } }): Promise<T> => {
+      const command = request.KernelBrowser?.command ?? {}
+      if (command.op === "resize") { asked.push(`${command.width}x${command.height}`); return { KernelBrowser: { result: { width: command.width, height: command.height } } } as T }
+      if (command.op === "mirror_subscribe") return { KernelBrowser: { result: { subscription_id: "m1" } } } as T
+      if (command.op === "mirror_next" || command.op === "display_next") await new Promise<void>(resolve => { releaseNext.push(resolve) })
+      return { KernelBrowser: { result: {} } } as T
+    },
+  }
+  const host = env.dom.window.document.createElement("div")
+  env.dom.window.document.body.append(host)
+  const { createRoot } = await import("react-dom/client")
+  const root = createRoot(host)
+  const view = { client, tab: { tab_id: "tab-1", document_id: "doc-1", url: "https://www.debian.org/", title: "Debian" }, generation: 1, deviceScaleFactor: 2, attachmentRevision: 1 } as unknown as BrowserView
+  const surface = (suspended: boolean) => <BrowserPageSurface view={view} suspended={suspended} onMode={() => {}} onError={() => {}} />
+  const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 400)) })
+  try {
+    await act(async () => { root.render(surface(false)) })
+    const frame = host.querySelector(".kernel-browser-mirror") as HTMLElement
+    assert.equal(frame.style.getPropertyValue("--mirror-frame-width"), "432px")
+    await settle()
+    // The window goes away and opens again: the same movement, the same page.
+    await act(async () => { root.render(surface(true)) })
+    await act(async () => { root.render(surface(false)) })
+    await settle()
+    env.setDrawn(1)
+    await act(async () => { env.setPanel({ width: 432, height: 752 }) })
+    await settle()
+    assert.deepEqual([...new Set(asked)], ["432x752"], "the page is laid out once, at the size the window has")
+    assert.equal(frame.style.getPropertyValue("--mirror-frame-width"), "432px")
   } finally {
     await act(async () => { root.unmount() })
     for (const r of releaseNext.splice(0)) r()

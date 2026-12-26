@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Message / Thread Reader Component
  * Covers: RD-01..RD-15.
@@ -103,13 +105,21 @@ export function createReaderView({
   let lastRenderKey = '';
   const expandedMessageIds = new Set();
   const expandedRecipientIds = new Set();
-  // The links of each email frame on show, by the number its link reporter names. Nothing else is taken from a frame.
+  // The links of each email frame on show, by the number its link reporter names; frames may also report their content height.
+  const MAX_READER_FRAME_HEIGHT = 500_000;
   const frameLinks = new WeakMap();
   window.addEventListener('message', ({ source, data }) => {
-    if (!Number.isSafeInteger(data)) return;
     const frame = [...threadListEl.querySelectorAll('.reader-html-frame')].find(({ contentWindow }) => contentWindow === source);
-    const link = frame && frameLinks.get(frame)?.get(Math.abs(data));
-    if (link) (data > 0 ? callbacks.onOpenExternalLink : callbacks.onShowLinkAddress)?.(link);
+    if (!frame) return;
+    if (Number.isSafeInteger(data)) {
+      const link = frameLinks.get(frame)?.get(Math.abs(data));
+      if (link) (data > 0 ? callbacks.onOpenExternalLink : callbacks.onShowLinkAddress)?.(link);
+      return;
+    }
+    if (data && typeof data === 'object' && !Array.isArray(data) && Number.isSafeInteger(data.height) && data.height > 0) {
+      frame.classList.add('is-sized');
+      frame.style.height = `${Math.min(MAX_READER_FRAME_HEIGHT, data.height)}px`;
+    }
   });
 
   function resolveEffectiveReaderTheme() {

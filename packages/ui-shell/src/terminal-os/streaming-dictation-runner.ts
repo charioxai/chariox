@@ -37,8 +37,6 @@ function isCompactPhoneViewport(): boolean {
 const minimumStreamingPcmBytes = 16_000 * 2 * 0.3
 /** If status() has been stalled this long when the person taps Stop, tell them the machine could not be reached instead of silently vanishing (row 1430). */
 const stalledStatusStopMs = 1_000
-/** Remembers whether a kernel uses local vs remote speech so desktop taps can pick batch/live immediately without waiting on status() (row 2449). */
-const knownServiceByKernel = new Map<NonNullable<StreamingDictationOptions["kernelId"]>, "local" | "remote">()
 
 function failureFrom(error: unknown): DictationFailure {
   if (deviceLockRefusal(error).code === "device_locked") return "aborted"
@@ -287,7 +285,7 @@ export function createStreamingDictationCapture(params: {
           markListening()
           capturePromise = Promise.resolve()
         } else {
-          const startBatch = (isCompactPhoneViewport() || knownServiceByKernel.get(kernelId) === "remote") && !handoff
+          const startBatch = isCompactPhoneViewport() && !handoff
           capturePromise = (startBatch
             ? recorder.begin(pushChunk, handleLevel).then(begun => {
                 if (!live || (stopRequested && !listeningReported)) {
@@ -316,7 +314,6 @@ export function createStreamingDictationCapture(params: {
           await capturePromise
           return
         }
-        knownServiceByKernel.set(kernelId, status.service === "local" ? "local" : "remote")
         if (stopRequested && stopRequestedAt !== null && stopRequestedAt - startedAt >= stalledStatusStopMs) {
           throw new DictationServiceError("kernelUnreachable", "Dictation could not reach your machine.")
         }
@@ -335,13 +332,58 @@ export function createStreamingDictationCapture(params: {
         }
         await capturePromise
         if (captureError !== null || !live) return
-        if (stopRequested && !listeningReported) {
-          live = false
-          clearPending()
-          abortBatchRecording()
-          abortLiveRecording()
-          params.onEnd()
-          return
+
+        // If Stop arrived before status() returned (or during recorder handoff), switch the mic off at once;
+        // transcribe kept audio if >= 0.3 s was recorded, otherwise end quietly without opening a session or error.
+        const endQuietlyIfStoppedShort = async (): Promise<boolean> => {
+          if (!stopRequested) return false
+          stopActiveRecorderNow()
+          let keptBytes = totalPcmBytes
+          if (usedBatchRecording && batchTailPromise) {
+            const tail = await batchTailPromise
+            if (!live) return true
+            batchTailPromise = Promise.resolve(tail)
+            keptBytes += tail.byteLength
+          } else if (liveStopPromise) {
+            await liveStopPromise
+            if (!live) return true
+            liveStopPromise = null
+            keptBytes = totalPcmBytes
+          }
+          if (!reachedLimit && (!listeningReported || keptBytes < minimumStreamingPcmBytes)) {
+            live = false
+            clearPending()
+            batchTailPromise = null
+            liveStopPromise = null
+            abortBatchRecording()
+            abortLiveRecording()
+            params.onEnd()
+            return true
+          }
+          return false
+        }
+        if (await endQuietlyIfStoppedShort()) return
+
+        // Follow the service status() actually answered with, keeping any early PCM already buffered in pendingPcm.
+        const wantsBatch = (isCompactPhoneViewport() || status.service !== "local") && !handoff
+        if (!stopRequested && wantsBatch && !usedBatchRecording) {
+          const previousLive = liveRecording
+          liveRecording = null
+          if (previousLive) {
+            try { await previousLive.stop() } catch { /* fall through cleanly to batch capture */ }
+          }
+          if (!live) return
+          if (!stopRequested) {
+            const begun = await recorder.begin(pushChunk, handleLevel)
+            if (!live) {
+              begun.abort()
+              return
+            }
+            usedBatchRecording = true
+            batchRecording = begun
+            if (stopRequested) stopActiveRecorderNow()
+          }
+          if (await endQuietlyIfStoppedShort()) return
         }
         const bridgeRef = !usedBatchRecording ? options.speakerBridgeRef : undefined
         if (bridgeRef) {

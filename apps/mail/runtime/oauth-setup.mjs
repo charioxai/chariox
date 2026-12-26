@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Strictly registered runtime card types permitted for Mail account setup and
  * auth guidance (docs/MAIL.md §3.6, docs/runtime-card-types.json).
@@ -964,3 +966,53 @@ export async function mailSetupPlan(
 }
 
 export const mail_setup_plan = mailSetupPlan;
+
+export const SIGN_IN_ENDED_CODES = Object.freeze(
+  new Set(['reauth_required', 'sign_in_refused', 'app_password_required']),
+);
+
+export function isSignInEndedCode(code) {
+  return typeof code === 'string' && SIGN_IN_ENDED_CODES.has(code);
+}
+
+export function signInNoticeId(accountId) {
+  return `sign-in:${accountId}`;
+}
+
+function clipUtf8SingleLine(text, maxBytes = 256) {
+  const single = String(text ?? '').replace(/[\r\n]+/g, ' ').trim();
+  if (Buffer.byteLength(single, 'utf8') <= maxBytes) return single;
+  let out = '';
+  for (const ch of single) {
+    if (Buffer.byteLength(`${out}${ch}…`, 'utf8') > maxBytes) break;
+    out += ch;
+  }
+  return `${out.trimEnd()}…`;
+}
+
+export function signInEndedNotice(account, errorCode = account?.lastErrorCode) {
+  const email = String(account?.email || account?.id || 'your account').trim();
+  const title = clipUtf8SingleLine(`Sign-in ended for ${email}`, 256);
+  const body =
+    errorCode === 'app_password_required'
+      ? `The saved password for ${email} was not accepted. Open Mail to sign in again.`
+      : `Mail can no longer read or send mail for ${email}. Open Mail to sign in again.`;
+  return {
+    itemId: signInNoticeId(account.id),
+    title,
+    body,
+    itemData: {
+      action: 'sign_in',
+      accountId: String(account.id),
+      email,
+    },
+  };
+}
+
+export function signInEndedNext(account, errorCode = account?.lastErrorCode) {
+  const email = String(account?.email || account?.id || 'this account').trim();
+  if (errorCode === 'app_password_required') {
+    return `The saved password for ${email} was not accepted. Mail cannot send or fetch mail until the person updates it in Mail Settings.`;
+  }
+  return `The sign-in for ${email} has ended. Mail cannot send or fetch mail until the person signs in again; start with mail_sign_in before writing.`;
+}

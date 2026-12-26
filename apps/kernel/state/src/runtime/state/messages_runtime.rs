@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Runtime wiring for cellular SMS Messages (row 1039): request handling, memory-only contact
 //! name enrichment via `Device.Contacts` (o#2105), `PersonInbox` notification sync, and the
 //! `sms_reply_approval` send-preview card every agent text waits on (row 1336).
@@ -339,7 +341,8 @@ impl KernelRuntimeState {
                     ask_me,
                     standing: service.standing_send(owner, &target)?,
                 };
-                if self.agent_text(&target, said)? == Text::Ask {
+                let unlocked_by_voice = self.turn_has_owner_voice_rights(session, agent.id());
+                if self.agent_text_for_turn(&target, said, unlocked_by_voice)? == Text::Ask {
                     return self
                         .request_sms_send_preview(owner, target, body, agent_id, session_id)
                         .await;

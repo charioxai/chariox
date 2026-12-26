@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import {mkdtemp,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
@@ -5,13 +7,12 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import test from 'node:test';
 
-import {packageChromeExtension} from './package-extension.mjs';
+import {loadTypeScriptModule,packageChromeExtension} from './package-extension.mjs';
 
 let packaged,createRelayKeypair,encryptRelayPayload,createPairingChallenge,metadataOnlyDiscovery;
 let acceptEncryptedBootstrap,acceptEncryptedPairing,publicBridgeResult;
 test.before(async () => {
-  assert.ok(process.env.TYPESCRIPT_MODULE,'TYPESCRIPT_MODULE must name an existing TypeScript module');
-  const typescript=(await import(process.env.TYPESCRIPT_MODULE)).default;
+  const typescript=await loadTypeScriptModule();
   packaged=await mkdtemp(path.join(tmpdir(),'chariox-web-bridge-'));
   await packageChromeExtension(packaged,typescript);
   ({createRelayKeypair,encryptRelayPayload}=await load('packages/kernel-client/src/browser-relay-crypto.js'));

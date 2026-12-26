@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { attachBrowserDisplay, IdleCredit, BrowserDisplayPresenter } from './presenter.mjs';
@@ -263,6 +265,17 @@ test('MP-08/MP-10 push display reports a stopped kernel pump as a stream error',
   request:async({KernelBrowser:{command}})=>({KernelBrowser:{result:command.op==='display_subscribe'?{subscription_id:'s',generation:1}:command.op==='display_ack'?{acknowledged:true,push:'failed'}:{}}})};
  const stream=await attachBrowserDisplay({width:1,height:1},transport,{tab_id:'t',generation:1},{idleMs:20});
  try{await new Promise(r=>setTimeout(r,5));await assert.rejects(stream.next(),/push pump failed/);}finally{await stream.close()}
+});
+test('row 2285: a stream that fails says so to the page, which therefore needs no poll',async()=>{
+ for(const pushed of [true,false]){
+  let failures=0,wake;const told=new Promise(resolve=>{wake=resolve});
+  const transport={kernelProtocolVersion:491,displayEventEncoding:'CXD1',onEvent:()=>()=>{},...(pushed?{subscribeDisplay:async()=>{},unsubscribeDisplay:async()=>{}}:{}),
+   request:async({KernelBrowser:{command}})=>{if(!pushed&&command.op==='display_next')throw Error('no picture');return {KernelBrowser:{result:command.op==='display_subscribe'?{subscription_id:'s',generation:1}:command.op==='display_ack'?{acknowledged:true,push:'failed'}:{}}}}};
+  const stream=await attachBrowserDisplay({width:1,height:1},transport,{tab_id:'t',generation:1},{idleMs:20,onFailure:()=>{failures++;wake()}});
+  try{stream.start();let timer;await Promise.race([told,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('the page was not told')),500)})]).finally(()=>clearTimeout(timer));
+   assert.ok(failures>=1);assert.match(String(stream.error),pushed?/push pump failed/:/no picture/);
+  }finally{await stream.close().catch(()=>{})}
+ }
 });
 test('MP-08/MP-10 credit transports without a display subscription keep display_next',async()=>{
  const ops=[];const transport={kernelProtocolVersion:491,displayEventEncoding:'CXD1',onEvent:()=>()=>{},request:async({KernelBrowser:{command}})=>{ops.push(command.op);return {KernelBrowser:{result:command.op==='display_subscribe'?{subscription_id:'s'}:{frame_sent:false}}}}};

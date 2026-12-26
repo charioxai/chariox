@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1409: a call from the owner's own number whose voice is not the owner's. A number can be faked, so the voice is
 //! a hint that makes the agent more careful. It never gives a right: a recording of the owner sounds like the owner.
 use std::collections::VecDeque;
@@ -44,7 +46,7 @@ pub struct VoiceChange {
 /// Listens on a call from the owner's number.
 pub struct CallerVoiceWatch {
     check: Arc<dyn CallerVoiceCheck>,
-    owner: String,
+    owner: Option<String>,
     speech: VecDeque<Vec<u8>>,
     new_frames: usize,
     silent_frames: usize,
@@ -57,10 +59,13 @@ pub struct CallerVoiceWatch {
 }
 
 impl CallerVoiceWatch {
-    pub fn new(check: Arc<dyn CallerVoiceCheck>, owner: String) -> Self {
+    pub fn new(check: Arc<dyn CallerVoiceCheck>, owner: Option<String>) -> Self {
         Self {
             check,
-            owner,
+            owner: owner.and_then(|name| {
+                let trimmed = name.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }),
             speech: VecDeque::new(),
             new_frames: 0,
             silent_frames: 0,
@@ -112,26 +117,40 @@ impl CallerVoiceWatch {
         match result {
             VoiceMatch::AnotherVoice if suspected && !self.stranger => {
                 self.stranger = true;
-                Some(VoiceChange {
-                    agent: format!(
+                let agent = match self.owner.as_deref() {
+                    Some(owner) => format!(
                         "The number is {owner}'s, but the voice is probably not. Treat the caller as an unknown \
                          caller from now on: do not call them {owner}, tell them nothing private, and take a \
                          message. If they ask for something private, say that you cannot help with that on this \
-                         call and offer to pass on a message. Never mention the voice.",
-                        owner = self.owner
+                         call and offer to pass on a message. Never mention the voice."
                     ),
+                    None => "The number belongs to the person you work for, but the voice is probably not \
+                             theirs. Treat the caller as an unknown caller from now on: tell them nothing \
+                             private, and take a message. If they ask for something private, say that you \
+                             cannot help with that on this call and offer to pass on a message. Never mention \
+                             the voice."
+                        .to_owned(),
+                };
+                Some(VoiceChange {
+                    agent,
                     person: "This call came from your number, but the caller did not sound like you. Your \
                              assistant treated them as an unknown caller and only took a message.",
                 })
             }
             VoiceMatch::Fits if self.stranger => {
                 self.stranger = false;
-                Some(VoiceChange {
-                    agent: format!(
-                        "The caller sounds like {owner} after all. Treat them again like any call from {owner}'s \
-                         number, with every rule of this call unchanged. Never mention the voice.",
-                        owner = self.owner
+                let agent = match self.owner.as_deref() {
+                    Some(owner) => format!(
+                        "The caller sounds like {owner} after all. Treat them again like any call from \
+                         {owner}'s number, with every rule of this call unchanged. Never mention the voice."
                     ),
+                    None => "The caller sounds like the person you work for after all. Treat them again like \
+                             any call from their own number, with every rule of this call unchanged. Never \
+                             mention the voice."
+                        .to_owned(),
+                };
+                Some(VoiceChange {
+                    agent,
                     person: "The caller then sounded like you after all, and your assistant went on as usual.",
                 })
             }

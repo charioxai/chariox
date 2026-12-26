@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // Row 1449: verify attachBrowserDisplay() shares close() teardown across concurrent callers,
 // never leaks or double-releases relay display registrations, wakes next() on close(),
 // and marks display_suspend / display_park as retired-lifecycle expected failures.
@@ -103,6 +105,42 @@ test("Row 1449: concurrent close() callers all await presenter teardown", async 
   await Promise.all([p1, p2])
   assert.equal(firstDone, true)
   assert.equal(secondDone, true)
+})
+
+test("Row 2285: a resting display costs no poll, and a paint, a failure or close() wakes a waiting next() at once", async () => {
+  const { attachBrowserDisplay } = await loadDisplayModule()
+  const client = { localDaemonProtocolVersion: 1055, onKernelEvent: () => () => {}, send: async () => ({ KernelBrowser: { result: {} } }) }
+  let options
+  const display = { binding: { generation: 1, subscription_id: "s" }, error: null, running: true, start() {}, async close() {}, input: async () => {} }
+  const handle = await attachBrowserDisplay(client, { tab_id: "t", generation: 1, device_scale_factor: 1 }, makeFakeCanvas(),
+    async () => ({ attachBrowserDisplay: async (_canvas, _transport, _tab, given) => { options = given; return display } }))
+  const soon = async (promises, what) => {
+    let timer
+    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(Error(`${what} did not wake next()`)), 400) })
+    try { return await Promise.race([Promise.allSettled(promises), late]) } finally { clearTimeout(timer) }
+  }
+  const real = globalThis.setTimeout
+  let timers = 0
+  globalThis.setTimeout = (...args) => { timers++; return real(...args) }
+  let first, second
+  try {
+    first = handle.next(); second = handle.next()
+    await new Promise(resolve => real(resolve, 300))
+  } finally { globalThis.setTimeout = real }
+  assert.ok(timers <= 2, `${timers} timers in 0.3 s while nothing happens`)
+  // One paint answers one waiting next(), whichever of them it is; the next paint answers the other.
+  const paint = sequence => options.onPresented({ sequence, kind: "png", css_width: 10, css_height: 10, document_id: "d" })
+  paint(1)
+  assert.equal((await soon([Promise.race([first, second])], "a paint"))[0].value, true)
+  paint(2)
+  assert.deepEqual((await soon([first, second], "the next paint")).map(r => r.value), [true, true])
+  const failing = [handle.next(), handle.next()]
+  display.error = Error("push pump failed"); options.onFailure?.()
+  assert.deepEqual((await soon(failing, "a failure")).map(r => r.reason?.message), ["push pump failed", "push pump failed"])
+  display.error = null
+  const closing = [handle.next(), handle.next()]
+  await handle.close()
+  assert.deepEqual((await soon(closing, "close()")).map(r => r.value), [false, false])
 })
 
 test("Row 1449: subscribeDisplay releases relay registration if display closes mid-register or re-registers, and unsubscribeDisplay is once-only", async () => {

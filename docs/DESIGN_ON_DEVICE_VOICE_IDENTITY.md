@@ -1,3 +1,5 @@
+<!-- SPDX-FileCopyrightText: Chariox contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 # On-Device Voice Identity, Wake Word, and Lock-Screen Voice Trigger (Row 1409)
 
 **Status:** Design note (L22 implementation prerequisite)  
@@ -24,7 +26,7 @@ Per `AGENTS.md` and `docs/VOICE.md`, the kernel is the sole authority for voice 
 
 **Hard invariants:**
 - **Local by default, zero raw audio retention:** Enrollment and verification PCM stays in bounded memory buffers and is discarded immediately after embedding extraction. Only compact numeric embeddings and metadata are stored on disk (`0600` via `write_private_file`).
-- **Voice never replaces PIN for high-privilege actions:** On-device speaker verification + anti-spoofing unlocks only a low-privilege lock-screen Assistant session. Vault, payments, secrets, settings, and external-mutation approvals always require PIN unlock (and Vault passphrase if Vault is locked).
+- **Locked-phone action classification & PIN-in-conversation (updated 25 Dec 2025):** On `"Hey phone"` the phone always checks the owner's voice (even when no PIN is set) and sends no audio off-device before both wake word and owner voice pass. Actions classified as possible without PIN (`action_facts.rs` / `locked_turn.rs`) run immediately; actions requiring PIN pause in place, speak a PIN prompt aloud, open the PIN pad on the lock screen, and execute automatically once the right PIN is entered without asking the person to repeat their request. A phone without a PIN asks nothing and runs all actions. Vault unlock and payments stay person-only everywhere.
 - **Zero call-audio interference:** Wake-word and lock-screen voice capture immediately yield to active cellular calls (`callaudiod` `AudioMode == 1` / `CallService` active call) and never touch `CDC_IF TX7 MUX` or DSP call PCMs.
 - **No licence or compile bloat in `chariox-kernel`:** All new neural models use permissive licences (Apache-2.0 / MIT) and run in a separately downloaded, SHA-256-pinned out-of-process ONNX worker binary (mirroring Piper in `docs/VOICE.md`), keeping `chariox-kernel` build time, link size, and GPL isolation untouched.
 
@@ -93,7 +95,7 @@ For each candidate utterance (`>= 1.2 s` active speech; shorter bursts return `i
 | --- | --- | --- |
 | **Static recording played over a phone/laptop speaker** (most common real-world attack) | `AASIST-L` PA/LA detection + optional dynamic 1-shot verbal challenge (Whisper transcript match + embedding on the same utterance) when `liveness_score` is borderline or acoustic conditions shift. | Dynamic challenge defeats static recordings with high confidence; `AASIST-L` catches most replays on the very first utterance. |
 | **Offline neural voice clone / TTS** (ElevenLabs, XTTS, CosyVoice played through speaker) | `AASIST-L` detects both neural vocoder artifacts and loudspeaker replay coloration simultaneously. | High-end studio playback + future vocoders can narrow the detection margin. |
-| **Real-time low-latency neural voice conversion** | `AASIST-L` + short response-time window on dynamic challenge. | **Explicit non-goal to treat voice as equivalent to PIN:** this is precisely why voice verification NEVER unlocks Vault, payments, secrets, or settings. |
+| **Real-time low-latency neural voice conversion** | `AASIST-L` + kernel-enforced PIN wall for sensitive actions. | **Explicit boundary:** Voice verification allows ordinary lock-screen actions; private, outbound, permanent, spending, and security actions ask for the PIN in conversation, and Vault unlock / payments / PIN changes remain person-only everywhere (see Section 2.6). |
 | **Brute-force / repeated probing on unattended phone** | After **3 consecutive failed/spoofed** voice attempts while locked, lock-screen voice access suspends until the next successful PIN unlock (persisted in `LockController`, reusing `failed_attempts` discipline). | Prevents unlimited black-box probing of the decision boundary. |
 
 ### 2.5 Call-Agent Identity Signal ("Is This Really Miguel?")
@@ -129,19 +131,14 @@ pub struct VoiceAssistantLockSession {
 
 **Critical invariant:** `chariox_locked` remains `true` and `LockState.locked` remains `true` for the entire lifetime of `VoiceAssistantLockSession`. The phone desktop, Rooms list, Mail, Browser, Settings, and Vault remain hidden behind the lock screen; the kiosk renders only a dedicated **Lock-Screen Assistant Sheet** (voice waveform, active Assistant transcript, **Unlock with PIN**, and **Close/Lock**).
 
-#### Kernel-Enforced Capability Matrix While `chariox_locked == true`
+#### Kernel-Enforced Capability Matrix While `chariox_locked == true` (Updated 25 Dec 2025)
 
-| Category | Allowed in `VoiceAssistantLockSession`? | Kernel enforcement seam |
+| Category | Behaviour on locked phone with PIN | Kernel enforcement seam |
 | --- | --- | --- |
-| Focus & prompt target Assistant (`assistant_id` only), stream `Speak` TTS, `Dictation` / voice capture for this turn | **YES** | `authorize_device_lock()` allows scoped `Assistants` + `Prompt` (restricted to `session.assistant_id`) + `Voice`/`Dictation` for the verified `session_id`. |
-| Non-sensitive read queries (weather, web search, reminders/timers, general Q&A, Room status summary) | **YES** | Normal Assistant turn execution with `lock_tier = LockScreenVoice` propagated on `KernelCommand` / prompt context. |
-| **Vault & Secrets** (`ManageCredentialVault`, `UnlockCredentialVault`, `RequestVaultSecret`, `chariox.vault.*`, Vault fill/capture) | **NEVER — PIN REQUIRED** | Refused at `dispatch.rs` and runtime tool broker with `code: "pin_required_for_action"`. |
-| **Payments** (payment card approvals, checkout/financial cards) | **NEVER — PIN REQUIRED** | Refused at interaction/card resolution and Vault payment gate. |
-| **Device & Account Settings** (`DeviceCommand::*` mutations, PIN changes, provider login/logout/transfer, kernel access grants, `/sudo`) | **NEVER — PIN REQUIRED** | Refused at `authorize_device_lock()` and `runtime/kernel_access`. |
-| **Outbound external actions & approval cards** (`mail_send`, `sms_send`, `call.place`, destructive shell/file tools, any owner confirmation card) | **NEVER — PIN REQUIRED** | Any tool raising an owner confirmation card while `chariox_locked == true` marks the card `requires_pin_unlock = true`; the kernel refuses approval until `LockCommand::Unlock` succeeds. |
-| **Private personal data on lock screen** (Mail inbox body, SMS history, contacts) | **Configurable — OFF by default** (`allow_personal_reads_on_lock_screen = false`) | Enforced by checking `lock_tier` in app/device read dispatchers; default refuses with `"Unlock your phone to read Mail or Messages."` |
-
-When an Assistant turn hits a PIN-required boundary, the kernel speaks a plain-words prompt (*"Enter your PIN to approve sending that email."*) and reveals the existing PIN pad inside the lock overlay. Entering the PIN calls `LockCommand::Unlock`, clears `chariox_locked`, and immediately lets the pending card proceed without losing the Assistant turn.
+| Possible without PIN (`ORDINARY` tools, declared App actions without `private`/`reaches_people`/`spends`/`permanent`/`security`, e.g. todos, calendar, weather, local reads/writes) | **Runs immediately** | `action_facts.rs` (`waits_while_locked == false`), `locked_turn.rs`. |
+| Not possible without PIN (`private`, `reaches_people`, `spends`, `permanent`, `security`, undeclared `leaves_the_machine`, `call_*` except `call_status`, `messages_*`, `SETS_UP_WORK`, `PRESSES`, account/delete requests) | **Asks for PIN in conversation, opens PIN pad, then executes automatically** | `locked_turn.rs` (`hold_until_unlocked`, `LockTalkState::WaitsForUnlock` + spoken prompt), `lock-screen.tsx` (auto-opens PIN keypad). |
+| Phone without PIN (`!device.is_pin_configured()`) | **Asks nothing, runs all** | `press_to_talk.rs` (`ask_spoken_for_owner` marks `voice_unlocked_turns`), `agent_texts.rs`, `call_texts.rs`. |
+| **Vault & Secrets** / **Payments** / **Lock PIN settings** | **Person-only everywhere** | `kernel_access/policy.rs`, `phone_surfaces.rs`, Vault passphrase & payment gates. |
 
 ---
 

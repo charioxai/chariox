@@ -812,6 +812,233 @@ for (const device_scale_factor of [1, 2]) test(`MP-10: the still of a closed roo
   assert.equal(await evaluate("window.clicked === 1"), true, "a click on the still reaches the closed content");
 }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
 
+// Row 1944 / Row 1449 (oracle.com): a translucent page overlay (e.g. cookie backdrop) above a closed shadow root
+// is already baked into the screenshot still; withoutLayers must remove it so the viewer does not dim the still twice,
+// and a viewport-anchored 0x0 closed host must reset margin/transform so the ink tile stays aligned with the host box.
+const dimmedClosedFixture = '<style>body{margin:0;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<div id="h" style="position:fixed;margin-top:20px;transform:translateY(12px);z-index:5"></div>'
+  + '<div id="scrim" style="position:fixed;inset:0;background:rgb(0,0,0);opacity:0.4;z-index:10"></div>'
+  + '<script>document.querySelector("#h").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:fixed;left:100px;top:200px;width:240px;height:120px;border-radius:50%;background:rgb(255,255,255)"></div>\'</script>';
+test("Row 1944: closed-shadow still under a translucent overlay strips the overlay once and resets viewport-host offsets", () => mirrored(dimmedClosedFixture, async ({ subscribe }) => {
+  const { next } = await subscribe({ device_scale_factor: 1 });
+  let closed = null, still = null;
+  for (let i = 0; i < 8 && !still; i++) {
+    const packet = await next(1100);
+    closed ??= [...packet.nodes ?? [], ...packet.ops.flatMap(op => op.op === "children" ? op.nodes : [])].find(n => n[4]?.reason === "closed_shadow");
+    still = packet.tiles[0] ?? null;
+  }
+  assert(closed, "the closed host is an opaque region");
+  assert(still, "the closed content still reaches the viewer");
+  const style = closed[3]?.style ?? "";
+  assert.match(style, /margin:0!important;padding:0!important;border:0!important;transform:none!important;translate:none!important;scale:none!important;rotate:none!important;position:fixed!important;inset:0 auto auto 0!important$/, "viewport-anchored host clears author offsets before pinning to origin");
+  const pixels = decodePng(still.data_base64, 1);
+  const mid = (Math.floor(pixels.height / 2) * pixels.width + Math.floor(pixels.width / 2)) * 4;
+  const rgb = [...pixels.pixels.subarray(mid, mid + 3)];
+  assert(rgb.every(v => v >= 245), `expected un-dimmed white (~255) after stripping 0.4 scrim, got ${JSON.stringify(rgb)}`);
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+const aboveScrimClosedFixture = '<style>body{margin:0;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<div id="scrim" style="position:fixed;inset:0;background:rgb(0,0,0);opacity:0.4;z-index:10"></div>'
+  + '<div id="h" style="position:fixed;z-index:20"></div>'
+  + '<script>document.querySelector("#h").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:fixed;left:100px;top:200px;width:240px;height:120px;background:rgb(150,150,150)"></div>\'</script>';
+test("Row 1944: closed-shadow still above a translucent overlay is not stripped", () => mirrored(aboveScrimClosedFixture, async ({ subscribe }) => {
+  const { next } = await subscribe({ device_scale_factor: 1 });
+  let still = null;
+  for (let i = 0; i < 8 && !still; i++) still = (await next(1100)).tiles[0] ?? null;
+  assert(still, "the closed content still reaches the viewer");
+  const pixels = decodePng(still.data_base64, 1);
+  const mid = (Math.floor(pixels.height / 2) * pixels.width + Math.floor(pixels.width / 2)) * 4;
+  const rgb = [...pixels.pixels.subarray(mid, mid + 3)];
+  assert(rgb.every(v => Math.abs(v - 150) <= 3), `expected untouched gray (~150) above scrim, got ${JSON.stringify(rgb)}`);
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+// Row 1944 (ibm.com): a region hosted inside an open shadow root under a light-DOM translucent backdrop
+// must also see the outer-document backdrop (including across rounded corner misses), while a higher-z
+// shadow-hosted region inside a non-stacking shadow host must NOT strip a pointer-events:none scrim behind it.
+const shadowHostDimmedFixture = '<style>body{margin:0;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<div id="outer" style="position:relative;z-index:1"></div>'
+  + '<div id="scrim" style="position:fixed;inset:0;background:rgb(0,0,0);opacity:0.4;z-index:10"></div>'
+  + '<script>const o=document.querySelector("#outer").attachShadow({mode:"open"});o.innerHTML=\'<div id="inner" style="position:fixed;left:100px;top:200px;width:240px;height:120px;border-radius:50%"></div>\';o.querySelector("#inner").attachShadow({mode:"closed"}).innerHTML=\'<div style="width:240px;height:120px;border-radius:50%;background:rgb(255,255,255)"></div>\'</script>';
+test("Row 1944: shadow-hosted rounded closed-shadow still strips a light-DOM translucent backdrop above its shadow host", () => mirrored(shadowHostDimmedFixture, async ({ subscribe }) => {
+  const { next } = await subscribe({ device_scale_factor: 1 });
+  let still = null;
+  for (let i = 0; i < 8 && !still; i++) still = (await next(1100)).tiles[0] ?? null;
+  assert(still, "shadow-hosted closed content still reaches the viewer");
+  const pixels = decodePng(still.data_base64, 1);
+  const mid = (Math.floor(pixels.height / 2) * pixels.width + Math.floor(pixels.width / 2)) * 4;
+  const rgb = [...pixels.pixels.subarray(mid, mid + 3)];
+  assert(rgb.every(v => v >= 245), `expected un-dimmed white (~255) under outer-document 0.4 scrim, got ${JSON.stringify(rgb)}`);
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+const shadowHostAbovePointerNoneScrimFixture = '<style>body{margin:0;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<div id="outer"></div>'
+  + '<div id="scrim" style="position:fixed;inset:0;background:rgb(0,0,0);opacity:0.4;z-index:10;pointer-events:none"></div>'
+  + '<script>const o=document.querySelector("#outer").attachShadow({mode:"open"});o.innerHTML=\'<div id="inner" style="position:fixed;left:100px;top:200px;width:240px;height:120px;z-index:20"></div>\';o.querySelector("#inner").attachShadow({mode:"closed"}).innerHTML=\'<div style="width:240px;height:120px;background:rgb(150,150,150)"></div>\'</script>';
+test("Row 1944: shadow-hosted closed-shadow above a light-DOM pointer-events:none scrim preserves stacking base and is not stripped", () => mirrored(shadowHostAbovePointerNoneScrimFixture, async ({ subscribe }) => {
+  const { next } = await subscribe({ device_scale_factor: 1 });
+  let still = null;
+  for (let i = 0; i < 8 && !still; i++) still = (await next(1100)).tiles[0] ?? null;
+  assert(still, "shadow-hosted closed content still reaches the viewer");
+  const pixels = decodePng(still.data_base64, 1);
+  const mid = (Math.floor(pixels.height / 2) * pixels.width + Math.floor(pixels.width / 2)) * 4;
+  const rgb = [...pixels.pixels.subarray(mid, mid + 3)];
+  assert(rgb.every(v => Math.abs(v - 150) <= 3), `expected untouched gray (~150) above pointer-events:none scrim, got ${JSON.stringify(rgb)}`);
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+// Row 1944 (oracle.com): a 0x0 static closed-shadow host at the end of <body> whose closed shadow root paints
+// viewport-fixed content (chat widget) must anchor at the viewport origin (including when fixed content is
+// injected dynamically after snapshot), while non-fixed closed content or a host inside a fixed containing block must not.
+const staticFixedClosedFixture = '<style>body{margin:0;padding-top:20px;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<div style="height:1800px"></div>'
+  + '<div style="height:0;overflow:hidden"><div id="h1" style="margin-top:20px"></div></div>'
+  + '<div id="h2" style="margin-top:20px"></div>'
+  + '<script>'
+  + 'window.__h1Clicks = 0;'
+  + 'const r1 = document.querySelector("#h1").attachShadow({mode:"closed"});'
+  + 'r1.innerHTML=\'<button id="b" style="position:fixed;left:100px;top:200px;width:200px;height:100px;border:0;background:rgb(10,120,240)"></button>\';'
+  + 'r1.querySelector("#b").addEventListener("click", () => { window.__h1Clicks++; });'
+  + 'window.__h2Root = document.querySelector("#h2").attachShadow({mode:"closed"});'
+  + '</script>';
+test("Row 1944: static 0x0 closed-shadow host with fixed content anchors at viewport origin initially, dynamically, and accepts clicks through overflow:hidden wrapper", () => mirrored(staticFixedClosedFixture, async ({ subscribe, evaluate }) => {
+  const { next, input } = await subscribe({ device_scale_factor: 1 });
+  const hosts = new Map();
+  let styleOpForH2 = null, lastSeq = 0;
+  const collectRows = rows => {
+    let cid = 0;
+    for (const row of rows ?? []) {
+      cid += row[0];
+      if (row[4]?.reason === "closed_shadow" && (row[3]?.id === "h1" || row[3]?.id === "h2")) hosts.set(row[3].id, { id: `n${cid}`, row });
+    }
+  };
+  const collect = packet => {
+    lastSeq = packet.sequence;
+    collectRows(packet.nodes);
+    for (const op of packet.ops ?? []) {
+      if (op.op === "children") collectRows(op.nodes);
+      if (op.op === "attr" && op.name === "style" && hosts.get("h2") && op.id === hosts.get("h2").id) styleOpForH2 = op.value;
+    }
+  };
+  let h1Still = null;
+  for (let i = 0; i < 8 && (!hosts.has("h1") || !hosts.has("h2") || !h1Still); i++) {
+    const packet = await next(1100);
+    collect(packet);
+    h1Still ??= packet.tiles[0] ?? null;
+  }
+  assert(hosts.has("h1") && hosts.has("h2"), "both static closed-shadow hosts serialized");
+  assert.match(hosts.get("h1").row[3]?.style ?? "", /position:fixed!important;inset:0 auto auto 0!important$/, "initial static 0x0 host with fixed closed content is viewport-anchored");
+  assert.doesNotMatch(hosts.get("h2").row[3]?.style ?? "", /position:fixed!important/, "empty static 0x0 host is not viewport-anchored yet");
+  // Clicking the fixed closed button through h1 (mounted inside a 0-high overflow:hidden wrapper at y=1820) must reach the button without scrolling or failing offscreen.
+  await input(lastSeq, { kind: "click", node_id: hosts.get("h1").id, x: 150, y: 250 });
+  assert.equal(await evaluate("window.__h1Clicks"), 1, "click reaches fixed closed-shadow button despite overflow:hidden wrapper");
+  assert.equal(await evaluate("window.scrollY"), 0, "click does not spuriously scroll to static host at bottom of document");
+  // Inject fixed content into h2's closed root after snapshot (without touching light DOM); opaqueBoxes wakes drain and syncViewportHosts anchors h2.
+  await evaluate('window.__h2Root.innerHTML=\'<div style="position:fixed;left:350px;top:200px;width:120px;height:80px;background:rgb(20,180,90)"></div>\'; true');
+  for (let i = 0; i < 8 && !styleOpForH2; i++) {
+    const packet = await next(1100);
+    collect(packet);
+  }
+  assert.match(styleOpForH2 ?? "", /position:fixed!important;inset:0 auto auto 0!important$/, "dynamically populated static 0x0 host becomes viewport-anchored via attr op");
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+const nonViewportClosedFixture = '<style>body{margin:0;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<div id="absHost" style="position:relative;top:120px"></div>'
+  + '<div style="transform:translateX(10px)"><div id="txHost" style="position:fixed"></div></div>'
+  + '<div id="selfTxHost" style="transform:translateZ(0)"></div>'
+  + '<div id="innerTxHost"></div>'
+  + '<script>'
+  + 'document.querySelector("#absHost").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:absolute;left:40px;top:40px;width:120px;height:60px;background:rgb(200,80,40)"></div>\';'
+  + 'document.querySelector("#txHost").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:fixed;left:40px;top:40px;width:120px;height:60px;background:rgb(40,80,200)"></div>\';'
+  + 'document.querySelector("#selfTxHost").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:fixed;left:40px;top:40px;width:120px;height:60px;background:rgb(80,40,200)"></div>\';'
+  + 'document.querySelector("#innerTxHost").attachShadow({mode:"closed"}).innerHTML=\'<div style="transform:translateZ(0)"><div style="position:fixed;left:40px;top:40px;width:120px;height:60px;background:rgb(40,200,80)"></div></div>\';'
+  + '</script>';
+test("Row 1944: static 0x0 closed-shadow host with non-fixed content or fixed-containing-block host/wrapper/ancestor is not viewport-anchored", () => mirrored(nonViewportClosedFixture, async ({ subscribe }) => {
+  const { next } = await subscribe({ device_scale_factor: 1 });
+  const hosts = new Map();
+  for (let i = 0; i < 8 && hosts.size < 4; i++) {
+    const packet = await next(1100);
+    for (const row of [...packet.nodes ?? [], ...packet.ops.flatMap(op => op.op === "children" ? op.nodes : [])]) {
+      if (row[4]?.reason === "closed_shadow" && ["absHost", "txHost", "selfTxHost", "innerTxHost"].includes(row[3]?.id)) hosts.set(row[3].id, row);
+    }
+  }
+  assert.equal(hosts.size, 4, "all four negative-control hosts serialized");
+  for (const id of ["absHost", "txHost", "selfTxHost", "innerTxHost"]) {
+    assert.doesNotMatch(hosts.get(id)[3]?.style ?? "", /position:fixed!important;inset:0 auto auto 0!important/, `${id} must not anchor to viewport origin`);
+  }
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+// Row 1944 (ibm.com): a pointer-events:none screenshot-backed <video> behind a full-viewport modal backdrop
+// is omitted from elementsFromPoint, so layersOver must fall back to CSS painting order (paintsBehind) to
+// strip the backdrop without touching a pointer-events:none <video> painted above the backdrop.
+const noPointerVideoBackdropFixture = '<style>body{margin:0;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<video id="below" style="display:block;position:absolute;left:40px;top:60px;width:220px;height:140px;pointer-events:none;background:rgb(40,80,220)"></video>'
+  + '<div id="scrim" style="position:fixed;inset:0;background:rgba(22,22,22,0.5);z-index:9999"></div>'
+  + '<video id="above" style="display:block;position:fixed;left:320px;top:60px;width:220px;height:140px;pointer-events:none;z-index:10000;background:rgb(40,80,220)"></video>';
+test("Row 1944: pointer-events:none video still behind a translucent modal backdrop strips only layers painted above it", () => mirrored(noPointerVideoBackdropFixture, async ({ subscribe }) => {
+  const { next } = await subscribe({ device_scale_factor: 1 });
+  const ids = new Map();
+  const stills = new Map();
+  const collectIds = rows => {
+    let cid = 0;
+    for (const row of rows ?? []) {
+      cid += row[0];
+      if (["below", "above"].includes(row[3]?.id)) ids.set(row[3].id, `n${cid}`);
+    }
+  };
+  for (let i = 0; i < 8 && !(stills.has(ids.get("below")) && stills.has(ids.get("above"))); i++) {
+    const packet = await next(1100);
+    collectIds(packet.nodes);
+    for (const op of packet.ops ?? []) if (op.op === "children") collectIds(op.nodes);
+    for (const tile of packet.tiles ?? []) stills.set(tile.node_id, tile);
+  }
+  assert(stills.has(ids.get("below")) && stills.has(ids.get("above")), "both video stills reached the viewer");
+  const sample = tile => {
+    const px = decodePng(tile.data_base64, 1);
+    const mid = (Math.floor(px.height / 2) * px.width + Math.floor(px.width / 2)) * 4;
+    return [...px.pixels.subarray(mid, mid + 3)];
+  };
+  const belowRgb = sample(stills.get(ids.get("below")));
+  const aboveRgb = sample(stills.get(ids.get("above")));
+  assert(Math.abs(belowRgb[0] - 40) <= 6 && Math.abs(belowRgb[1] - 80) <= 6 && Math.abs(belowRgb[2] - 220) <= 6, `expected below video un-dimmed (~[40,80,220]), got ${JSON.stringify(belowRgb)}`);
+  assert(Math.abs(aboveRgb[0] - 40) <= 6 && Math.abs(aboveRgb[1] - 80) <= 6 && Math.abs(aboveRgb[2] - 220) <= 6, `expected above video untouched (~[40,80,220]), got ${JSON.stringify(aboveRgb)}`);
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+// Row 1944 (wired.com): a screenshot-backed <video> inside a same-origin <iframe> behind top-document
+// translucent modal backdrops must walk out through frameElement to strip those backdrops once, while
+// an iframe painted above the backdrops stays untouched.
+const iframeVideoBackdropFixture = '<style>body{margin:0;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<iframe id="belowFrame" style="position:absolute;left:40px;top:60px;width:220px;height:140px;border:0" srcdoc="<style>body{margin:0}</style><video id=belowVideo style=\'display:block;width:220px;height:140px;background:rgb(200,160,120)\'></video>"></iframe>'
+  + '<div id="scrim1" style="position:fixed;inset:0;background:rgba(0,0,0,0.25);z-index:10"></div>'
+  + '<div id="scrim2" style="position:fixed;inset:0;background:rgba(0,0,0,0.25);z-index:11"></div>'
+  + '<iframe id="aboveFrame" style="position:fixed;left:320px;top:60px;width:220px;height:140px;border:0;z-index:20" srcdoc="<style>body{margin:0}</style><video id=aboveVideo style=\'display:block;width:220px;height:140px;background:rgb(200,160,120)\'></video>"></iframe>';
+test("Row 1944: same-origin iframe video still behind top-document translucent backdrops strips only layers painted above its frame", () => mirrored(iframeVideoBackdropFixture, async ({ subscribe }) => {
+  const { next } = await subscribe({ device_scale_factor: 1 });
+  const ids = new Map();
+  const stills = new Map();
+  const collectIds = rows => {
+    let cid = 0;
+    for (const row of rows ?? []) {
+      cid += row[0];
+      if (["belowVideo", "aboveVideo"].includes(row[3]?.id)) ids.set(row[3].id, `n${cid}`);
+    }
+  };
+  for (let i = 0; i < 8 && !(stills.has(ids.get("belowVideo")) && stills.has(ids.get("aboveVideo"))); i++) {
+    const packet = await next(1100);
+    collectIds(packet.nodes);
+    for (const op of packet.ops ?? []) if (op.op === "children") collectIds(op.nodes);
+    for (const tile of packet.tiles ?? []) stills.set(tile.node_id, tile);
+  }
+  assert(stills.has(ids.get("belowVideo")) && stills.has(ids.get("aboveVideo")), "both iframe video stills reached the viewer");
+  const sample = tile => {
+    const px = decodePng(tile.data_base64, 1);
+    const mid = (Math.floor(px.height / 2) * px.width + Math.floor(px.width / 2)) * 4;
+    return [...px.pixels.subarray(mid, mid + 3)];
+  };
+  const belowRgb = sample(stills.get(ids.get("belowVideo")));
+  const aboveRgb = sample(stills.get(ids.get("aboveVideo")));
+  assert(Math.abs(belowRgb[0] - 200) <= 8 && Math.abs(belowRgb[1] - 160) <= 8 && Math.abs(belowRgb[2] - 120) <= 8, `expected below iframe video un-dimmed (~[200,160,120]), got ${JSON.stringify(belowRgb)}`);
+  assert(Math.abs(aboveRgb[0] - 200) <= 8 && Math.abs(aboveRgb[1] - 160) <= 8 && Math.abs(aboveRgb[2] - 120) <= 8, `expected above iframe video untouched (~[200,160,120]), got ${JSON.stringify(aboveRgb)}`);
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
 // Row 1449 (datadoghq.com): cropped Page.captureScreenshot stills must offset viewport boxes by scrollX/scrollY so
 // both fixed closed-shadow overlays and scrolled-into-view opaque tiles capture their real pixels instead of blank/wrong areas.
 const scrolledClosedFixture = '<style>html,body{margin:0;width:2400px;height:3600px;background:rgb(16,32,48)}</style><div style="height:2400px"></div><div id="flow" style="position:absolute;left:280px;top:1380px;width:200px;height:100px"></div><div id="h" style="position:fixed;z-index:9"></div><script>document.querySelector("#h").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:fixed;left:100px;top:400px;width:300px;height:120px;background:rgb(255,0,0)"><b style="display:block;width:40px;height:20px;background:rgb(0,0,255)"></b></div>\';document.querySelector("#flow").attachShadow({mode:"closed"}).innerHTML=\'<div style="width:200px;height:100px;background:rgb(17,170,68)"></div>\';</script>';
@@ -7777,8 +8004,8 @@ test('Row 1449: author attribute mutation activating an initially pruned selecto
   );
 });
 
-// Row 1768: Chrome answers nothing for a page that is on its way to a slow next one. What was typed meanwhile was parked, counted
-// as typed for its viewer and dropped with the old page. It is refused at once now: its viewer keeps it and brings it again.
+// Rows 1667 & 1768: plain Chrome keeps the current page usable while a slow next page loads. Clicks, focus, keys and
+// text go live to the still-shown document via Input.* and never leak into the next document when it commits.
 const leavingPage = '<a id="go" href="/slow">go on</a><input id="f" autofocus>';
 const beginLeaving = async ({ next, evaluate, requested }) => {
   const snapshot = await next(), [field] = elements(snapshot).find(([, tag]) => tag === "input");
@@ -7787,11 +8014,11 @@ const beginLeaving = async ({ next, evaluate, requested }) => {
   return { snapshot, field };
 };
 const timed = async work => { const at = performance.now(); const outcome = await work.then(() => "taken", error => hostFailureMessage(error)); return { outcome, ms: performance.now() - at }; };
-test("Row 1768: while a slow next page loads typing is refused at once, a passing pointer costs nothing and a new address goes at once", () => mirrored(leavingPage, async context => {
+test("Row 1768: while a slow next page loads clicks and typing go live to the shown page, a passing pointer costs nothing and a new address goes at once", () => mirrored(leavingPage, async context => {
   const { snapshot, field } = await beginLeaving(context), { input, host, tab_id, generation } = context;
-  for (const action of [{ kind: "text", node_id: field, text: "Z" }, { kind: "key", key: "Enter" }, { kind: "click", node_id: field, x: 5, y: 5 }]) {
+  for (const action of [{ kind: "click", node_id: field, x: 5, y: 5 }, { kind: "text", node_id: field, text: "Z" }, { kind: "key", key: "Enter" }]) {
     const { outcome, ms } = await timed(input(snapshot.sequence, action));
-    assert.match(outcome, /mirror_policy_stale/, `${action.kind}: the viewer reads that it reached no page`); assert.ok(ms < 1500, `${action.kind} was answered in ${ms} ms`);
+    assert.equal(outcome, "taken", `${action.kind}: delivered live to the still-shown document`); assert.ok(ms < 1500, `${action.kind} was answered in ${ms} ms`);
   }
   const move = await timed(input(snapshot.sequence, { kind: "move", node_id: field, x: 5, y: 5 }));
   assert.equal(move.outcome, "taken"); assert.ok(move.ms < 1500, `a move was answered in ${move.ms} ms`);
@@ -7802,18 +8029,23 @@ test("Row 1768: while a slow next page loads typing is refused at once, a passin
   assert.ok(performance.now() - at < 3000, `the new address was there after ${performance.now() - at} ms`);
   assert.equal(await context.evaluate("document.querySelector('input').value"), "", "nothing leaks into the next page by itself");
 }, { "/slow": { type: "text/html", body: "<!doctype html><title>next</title><input autofocus>", delay_ms: 30000 }, "/elsewhere": { type: "text/html", body: "<!doctype html><title>elsewhere</title><input autofocus>" } }));
-test("Row 1768: after a load that comes to nothing the page that stays takes the repeated typing once, and so after a second one", () => mirrored(leavingPage, async context => {
+test("Row 1768: typing while a load comes to nothing lands live on the page that stays, and so during a second one", () => mirrored(leavingPage, async context => {
   const { snapshot, field } = await beginLeaving(context), { input, evaluate, requested } = context;
-  const repeat = async text => { let refusals = 0; for (let i = 0; i < 60; i++) { const { outcome } = await timed(input(snapshot.sequence, { kind: "text", node_id: field, text })); if (outcome === "taken") return refusals; refusals++; await settle(250); } return -1; };
-  assert.ok(await repeat("Z") > 0, "refused while the page may still go away, then taken");
+  const first = await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "Z" }));
+  assert.equal(first.outcome, "taken"); assert.ok(first.ms < 1500, `first text took ${first.ms} ms`);
+  for (let i = 0; i < 100 && await evaluate("document.querySelector('#f').value").catch(() => "") !== "Z"; i++) await settle(50);
   assert.equal(await evaluate("document.querySelector('#f').value"), "Z");
   requested.length = 0; await evaluate("setTimeout(() => document.querySelector('#go').click(), 0)"); for (let i = 0; i < 200 && !requested.includes("/slow"); i++) await settle(10);
-  assert.ok(await repeat("q") > 0); assert.equal(await evaluate("document.querySelector('#f').value"), "Zq");
+  const second = await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "q" }));
+  assert.equal(second.outcome, "taken"); assert.ok(second.ms < 1500, `second text took ${second.ms} ms`);
+  for (let i = 0; i < 100 && await evaluate("document.querySelector('#f').value").catch(() => "") !== "Zq"; i++) await settle(50);
+  assert.equal(await evaluate("document.querySelector('#f').value"), "Zq");
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 4000 } }));
 test("Row 1768: a page that stayed after a load that came to nothing and is busy for 8 s later keeps typing, each letter once", () => mirrored(leavingPage, async context => {
   const { snapshot, field } = await beginLeaving(context), { input, evaluate, host } = context, type = text => timed(input(snapshot.sequence, { kind: "text", node_id: field, text }));
-  for (let i = 0; i < 40 && (await type("a")).outcome !== "taken"; i++) await settle(250);
-  assert.equal(await evaluate("document.querySelector('#f').value"), "a", "the page that stays takes typing again");
+  assert.equal((await type("a")).outcome, "taken");
+  for (let i = 0; i < 100 && await evaluate("document.querySelector('#f').value").catch(() => "") !== "a"; i++) await settle(50);
+  assert.equal(await evaluate("document.querySelector('#f').value"), "a", "the page that stays takes typing live");
   await evaluate("setTimeout(() => { for (const end = Date.now() + 8000; Date.now() < end;); }, 0)"); await settle(100);
   const first = await type("b"), second = await type("c");
   assert.deepEqual([first.outcome, second.outcome], ["taken", "taken"], "kept for the page, not refused again and again"); assert.ok(second.ms < 1500, `the letter behind it waited ${second.ms} ms`);
@@ -7822,7 +8054,7 @@ test("Row 1768: a page that stayed after a load that came to nothing and is busy
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 2000 } }));
 test("Row 1768: a closed connection does not count as a page that is being left", () => mirrored(leavingPage, async context => {
   await beginLeaving(context);
-  const { host, tab_id } = context, command = { tab_id, document_id: host.tabs.get(tab_id).document_id, input: { kind: "mirror", action: { kind: "text", text: "Z" } } };
+  const { host, tab_id } = context, command = { tab_id, document_id: host.tabs.get(tab_id).document_id, input: { kind: "mirror", action: { kind: "scroll_to", node_id: null, x: 0, y: 100 } } };
   assert.equal(await host.leaving(command), true);
   const { connection } = host.browser; host.browser.connection = { isOpen: () => false };
   try { assert.equal(await host.leaving(command), false); } finally { host.browser.connection = connection; }
@@ -7834,7 +8066,7 @@ test("Row 1835: scrolling a page that is being left is answered at once and hold
   const { snapshot, field } = await beginLeaving(context), { input, host, tab_id, generation } = context;
   for (const y of [100, 200, 300]) { const { outcome, ms } = await timed(input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y })); assert.equal(outcome, "taken"); assert.ok(ms < 1500, `a scroll was answered in ${ms} ms`); }
   assert.equal(held(host), 1, "only the newest place waits");
-  assert.match((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "Z" }))).outcome, /mirror_policy_stale/, "typing still goes back to its viewer");
+  assert.equal((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "Z" }))).outcome, "taken", "typing goes live to the still-shown document");
   const at = performance.now(), origin = new URL(host.tabs.get(tab_id).url).origin;
   await host.request({ op: "navigate", tab_id, generation, url: `${origin}/elsewhere` });
   for (let i = 0; i < 200 && await context.evaluate("location.pathname").catch(() => "") !== "/elsewhere"; i++) await settle(20);
@@ -7947,7 +8179,7 @@ test("Row 1870: what was scrolled and chosen while a next page took 12 s and did
   let resets = 0; const until = performance.now() + 25000;
   while (performance.now() < until && await Promise.race([evaluate(chosen), settle(500)]) !== '[500,2,"2026-01-02",""]') { const packet = await next(100).catch(() => null); if (packet?.reset) resets++; await settle(100); }
   assert.equal(await evaluate(chosen), '[500,2,"2026-01-02",""]'); assert.equal(host.busyInputs.parked("adapter"), 0);
-  assert.ok(resets > 0 || snapshot.sequence < [...host.mirror.streams.values()][0].resetAt, "the copy was rebuilt meanwhile");
+  assert.equal(resets, 0, "the copy stayed live without a timeout reset");
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 12000 } }));
 
 test("Row 1835: after a load that comes to nothing the page that stays stands where it was scrolled to, and so after a second one", () => mirrored(tallLeavingPage, async context => {

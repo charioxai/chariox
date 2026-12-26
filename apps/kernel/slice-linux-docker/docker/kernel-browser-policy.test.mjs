@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-11: kernel-owned managed policies for the kernel's own Chromium.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -74,7 +76,7 @@ test("MP-11 Chromium runs in a private namespace with the caller's own uid", () 
   assert.equal(launch.command, "/usr/bin/unshare");
   assert.deepEqual(launch.args.slice(0, 4), ["--user", "--map-root-user", "--mount", "--"]);
   assert.deepEqual(launch.args.slice(-10), ["/usr/bin/unshare", "/k/policy-etc", "/k/private", "1000", "1000", "/fixture/app-wasm-state-test", "/opt/chromium/chrome", "--disable-setuid-sandbox", "--remote-debugging-pipe", "about:blank"]);
-  assert.match(launch.args[6], /lowerdir=\$layer:\/etc" \/etc; \/usr\/bin\/mount --bind "\$temporary" \/tmp; export TMPDIR=\/tmp; exec "\$launcher" --user --map-user="\$uid"/);
+  assert.match(launch.args[6], /lowerdir=\$layer:\/etc" \/etc; \/usr\/bin\/mount --rbind "\$temporary" \/tmp; export TMPDIR=\/tmp; exec "\$launcher" --user --map-user="\$uid"/);
   assert.throws(() => policyLaunch("/k", "/k/private", "/c", [], 0, 0, undefined, "/fixture/app-wasm-state-test"), /invalid browser user/);
 });
 
@@ -124,6 +126,25 @@ test("MP-11 the kernel browser namespace never inherits App storage mounts", { s
     assert.match(run.stdout, /overlay.* \/etc|\/etc .*overlay/, "the policy overlay is on /etc");
     assert.match(run.stdout, /^CWD=\/$/m, "the old root is not pinned by the browser's working directory");
     assert.match(run.stdout, /wrote/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+// Row 2406: an owned desktop's runtime directory acquires FUSE sub-mounts (gvfs, doc)
+// once Chromium has run on it; restarting Chromium on that preserved desktop must
+// recursively bind $temporary onto /tmp so locked sub-mounts do not fail mount(2) with EINVAL.
+test("Row 2406: browser namespace bind-mounts a preserved temporary directory that holds locked sub-mounts", { skip: !policyNamespaceAvailable() && "private namespaces unavailable" }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "chariox-r2406-"));
+  try {
+    const storage = path.join(root, "app-wasm-state-test"), temporary = path.join(root, "private"), layer = path.join(root, "layer");
+    for (const dir of [storage, temporary, layer]) await mkdir(dir, { recursive: true });
+    await writeFile(path.join(temporary, "probe.sh"), "#!/bin/sh\necho ok > /tmp/restarted && cat /tmp/restarted\n");
+    await chmod(path.join(temporary, "probe.sh"), 0o755);
+    const launch = policyLaunch(layer, temporary, "/tmp/probe.sh", [], 1000, 1000, namespaceLauncher(), storage);
+    // The outer namespace mounts a sub-mount inside $temporary, matching gvfs/doc on a preserved owned desktop.
+    const outer = 'mkdir -p "$1/gvfs"; mount -t tmpfs desktop-portal "$1/gvfs"; shift; exec "$@"';
+    const run = spawnSync(namespaceLauncher(), ["--user", "--map-root-user", "--mount", "--", "/bin/sh", "-c", outer, "sh", temporary, launch.command, ...launch.args], { encoding: "utf8", maxBuffer: 4 * 1024 * 1024, timeout: 30000, cwd: root });
+    assert.equal(run.status, 0, `${run.error ?? ""} ${run.signal ?? ""} ${run.stderr}`);
+    assert.equal(run.stdout.trim(), "ok");
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

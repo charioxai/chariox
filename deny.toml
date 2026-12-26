@@ -10,6 +10,9 @@ allow = [
 ]
 exceptions = [
   { crate = "chariox-kernel", allow = ["AGPL-3.0-only"] },
+  { crate = "chariox-kernel-base", allow = ["AGPL-3.0-only"] },
+  { crate = "chariox-kernel-device", allow = ["AGPL-3.0-only"] },
+  { crate = "chariox-kernel-state", allow = ["AGPL-3.0-only"] },
   { crate = "chariox-kernel-display", allow = ["AGPL-3.0-only"] },
   { crate = "chariox-relay", allow = ["AGPL-3.0-only"] },
   { crate = "chariox-aegs-dummy", allow = ["AGPL-3.0-only"] },

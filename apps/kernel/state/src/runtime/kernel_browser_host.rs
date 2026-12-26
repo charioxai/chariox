@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MD-2: kernel authority for Chromium running directly on the host.
 use super::browser_controller_process::{
     BrowserCancellation, BrowserControllerProcessBackend, BrowserControllerProcessStdioBackend,
@@ -796,33 +798,27 @@ impl KernelBrowserHost {
                             | "audio_unsubscribe"
                     )
                 );
+            let stopped_on_request = self
+                .inner
+                .lock()
+                .map_err(|_| "MD-2: browser host lock poisoned")?
+                .stopped_by_request
+                .contains(user);
+            // Row 2311: a viewer and a person card's watcher bring back a browser that ended by itself or
+            // with the kernel, never one a `stop` ended, so the refusal says which of the two it is. The
+            // watcher asks to start "unless stopped".
+            let recovery_start = params["op"] == "start" && params["unless_stopped"] == true;
+            if stopped_on_request && (read || recovery_start) {
+                return Err("MP-11: browser_unavailable: the browser was stopped on request; explicitly start/open the browser".into());
+            }
             let agent_read = read
                 && admission.is_some_and(|admission| admission.agent.is_some())
                 && matches!(
                     params["op"].as_str(),
                     Some("state" | "snapshot" | "screenshot")
-                )
-                && !self
-                    .inner
-                    .lock()
-                    .map_err(|_| "MD-2: browser host lock poisoned")?
-                    .stopped_by_request
-                    .contains(user);
+                );
             if read && !agent_read {
                 return Err("MP-11: browser_unavailable: user browser controller is stopped or unavailable; explicitly start/open the browser".into());
-            }
-            // A person card's watcher brings back a controller a kernel restart ended, never one
-            // a `stop` ended: it asks to start "unless stopped".
-            if params["op"] == "start"
-                && params["unless_stopped"] == true
-                && self
-                    .inner
-                    .lock()
-                    .map_err(|_| "MD-2: browser host lock poisoned")?
-                    .stopped_by_request
-                    .contains(user)
-            {
-                return Err("MP-11: browser_unavailable: the browser was stopped on request; explicitly start/open the browser".into());
             }
             implicit_start = agent_read;
             self.check_admission(admission)?;

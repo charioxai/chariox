@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1370: translate contained on-demand phone-surface room commands (`calls`/`recents`,
 //! `contacts`, `notifications`/`inbox`, `settings`/`device`) into typed `chariox_kernel_request`
 //! payloads. Adding room commands here keeps `agent_context_budget.json` at zero growth while
@@ -611,6 +613,7 @@ fn parse_settings(rest: &[String]) -> Result<Value, DaemonError> {
                 | LockCommand::Talk { .. }
                 | LockCommand::TalkTo { .. }
                 | LockCommand::SetTalkWhileLocked { .. }
+                | LockCommand::SetHeyPhoneWhileLocked { .. }
         )
     ) {
         return Err(invalid(

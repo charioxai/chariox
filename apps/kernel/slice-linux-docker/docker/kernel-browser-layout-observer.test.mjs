@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-10/MP-11: the page-side layout observer retires the cached layout verdict on every signal
 // that can change the layout viewport, zoom or scale. Page-side triggers run in a real Chrome.
 import test from 'node:test';
@@ -165,7 +167,23 @@ async function launch(){
   const page=expression=>connection.send('Runtime.evaluate',{expression,awaitPromise:true},sessionId);
   return {connection,sessionId,page,async close(){ws.close();child.kill('SIGTERM');await new Promise(r=>child.once('exit',r));await rm(dir,{recursive:true,force:true,maxRetries:10,retryDelay:100});}};
 }
-const settle=ms=>new Promise(r=>setTimeout(r,ms));
+// Two animation frames guarantee Chrome completed a full rendering update (style -> layout ->
+// ResizeObserver -> microtask -> binding call); awaiting the CDP evaluate reply drains every
+// prior Runtime.bindingCalled queued on the FIFO WebSocket.
+const afterRenderFrame=page=>page(`new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(()=>r(true))))`);
+const waitForRetire=(connection,observer,label,timeoutMs=5000)=>{
+  if(!observer.valid())return Promise.resolve();
+  return new Promise((resolve,reject)=>{
+    const timer=setTimeout(()=>{
+      off();
+      reject(new assert.AssertionError({message:`${label} must retire the verdict`,actual:observer.valid(),expected:false,operator:'strictEqual'}));
+    },timeoutMs);
+    const off=connection.subscribe(()=>{
+      if(!observer.valid()){clearTimeout(timer);off();resolve();}
+    });
+    if(!observer.valid()){clearTimeout(timer);off();resolve();}
+  });
+};
 real('MP-11 real Chrome: every layout-changing signal reaches the observer, scrolling alone does not',async()=>{
   const browser=await launch();
   try{
@@ -173,7 +191,7 @@ real('MP-11 real Chrome: every layout-changing signal reaches the observer, scro
     await page(`document.body.style.margin='0';document.body.innerHTML='<div style="height:2000px">tall</div>';`);
     const observer=await observeLayout(connection,sessionId,()=>0);
     assert.ok(observer,'the observer installs in the real page');
-    await settle(200); // ResizeObserver reports the initial observation once
+    await afterRenderFrame(page); // ResizeObserver reports the initial observation on the first frame
     const confirm=async()=>{await observer.confirm(async()=>true);assert.equal(observer.valid(),true);};
     const triggers={
       'DOM mutation':()=>page(`document.body.append(document.createElement('p'))`),
@@ -186,17 +204,22 @@ real('MP-11 real Chrome: every layout-changing signal reaches the observer, scro
       'font load':()=>page(`(async()=>{const f=new FontFace('observer-probe','local("Arial"), local("DejaVu Sans"), local("Liberation Sans")');document.fonts.add(f);await f.load();document.fonts.dispatchEvent?.call(document.fonts,new Event('loadingdone'));})()`),
     };
     for(const [name,trigger]of Object.entries(triggers)){
-      await settle(150); // let the previous trigger's later reports (ResizeObserver runs per frame) land
-      await confirm();await settle(30);assert.equal(observer.valid(),true,`${name}: nothing happened yet`);
+      await afterRenderFrame(page); // let the previous trigger's rendering frame (ResizeObserver) finish and drain its CDP reports
+      await confirm();
+      await afterRenderFrame(page); // full idle Chrome frame: any unprompted observer report retires the verdict
+      assert.equal(observer.valid(),true,`${name}: nothing happened yet`);
+      const retired=waitForRetire(connection,observer,name);
       await trigger();
-      for(let i=0;i<40&&observer.valid();i++)await settle(25);
+      await retired;
       assert.equal(observer.valid(),false,`${name} must retire the verdict`);
     }
-    await settle(200);await confirm();
-    await page(`scrollTo(0,500)`);await page(`scrollTo(0,900)`);await settle(150);
+    await afterRenderFrame(page);await confirm();
+    await page(`scrollTo(0,500)`);await afterRenderFrame(page);
+    await page(`scrollTo(0,900)`);await afterRenderFrame(page);
     assert.equal(observer.valid(),true,'scrolling alone cannot change the layout viewport');
+    const navigated=waitForRetire(connection,observer,'navigation');
     await connection.send('Page.navigate',{url:'data:text/html,<p>next'},sessionId);
-    for(let i=0;i<40&&observer.valid();i++)await settle(25);
+    await navigated;
     assert.equal(observer.valid(),false,'navigation retires the observer');
     observer.close();
   }finally{await browser.close();}
@@ -210,11 +233,17 @@ real('MP-11 real Chrome: close disconnects every page-side observer and listener
     const keepBinding={...connection,send:(method,...rest)=>method==='Runtime.removeBinding'?Promise.resolve({}):connection.send(method,...rest)};
     const reports=[];connection.subscribe(m=>{if(m.method==='Runtime.bindingCalled')reports.push(m);});
     const observer=await observeLayout(keepBinding,sessionId,()=>0);
-    await page(`document.body.append(document.createElement('b'))`);await settle(200);
+    const firstReport=new Promise((resolve,reject)=>{
+      const timer=setTimeout(()=>{off();reject(new assert.AssertionError({message:'the live observer reports',actual:reports.length,expected:1,operator:'>'}));},5000);
+      const off=connection.subscribe(m=>{if(m.method==='Runtime.bindingCalled'){clearTimeout(timer);off();resolve();}});
+    });
+    await page(`document.body.append(document.createElement('b'))`);
+    await firstReport;
+    await afterRenderFrame(page);
     assert.ok(reports.length>0,'the live observer reports');
-    observer.close();await settle(200);reports.length=0;
+    observer.close();await afterRenderFrame(page);reports.length=0;
     await page(`document.body.append(document.createElement('i'));document.body.style.width='500px';dispatchEvent(new Event('resize'));document.fonts.dispatchEvent(new Event('loadingdone'))`);
-    await settle(300);
+    await afterRenderFrame(page);
     assert.equal(reports.length,0,'no page-side observer fired after close');
   }finally{await browser.close();}
 });
@@ -229,7 +258,7 @@ real('MP-11 real Chrome: an install that throws midway leaves no page-side obser
       return thrown;})()`);
     assert.equal(res.result.value,true,'the poisoned install throws');
     await page(`dispatchEvent(new Event('resize'));document.fonts.dispatchEvent(new Event('loadingdone'));document.body.style.width='400px'`);
-    await settle(300);
+    await afterRenderFrame(page);
     assert.equal((await page(`globalThis.hits`)).result.value,0,'no listener or observer survived the failed install');
     assert.equal((await page(`typeof globalThis.cxbStop`)).result.value,'undefined');
   }finally{await browser.close();}

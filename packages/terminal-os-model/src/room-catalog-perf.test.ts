@@ -8,7 +8,7 @@ import { roomOpenViews, roomSiblings, withRoomViews } from "./room-catalog.js"
 
 test("roomOpenViews, roomSiblings, and withRoomViews avoid flatMap/filter allocations", () => {
   let state = initialShellState()
-  state = openWindow(state, { id: "w1", kind: "room", title: "Alpha", kernel: "k1", roomId: "r1", openViews: ["vault", "browser"] })
+  state = openWindow(state, { id: "w1", kind: "room", title: "Alpha", kernel: "k1", roomId: "r1", openViews: ["history", "browser"] })
   state = openWindow(state, { id: "w2", kind: "room", title: "Beta", kernel: "k1", roomId: "r2" })
   const probeTab = { id: "new-tab", title: "Alpha 2", kind: "room", kernel: "k1", roomId: "r1" } as WindowTab
   const openTab = { id: "t-open", title: "Alpha", kind: "room", openViews: ["files", "browser", "bogus"] } as WindowTab
@@ -37,6 +37,6 @@ test("roomOpenViews, roomSiblings, and withRoomViews avoid flatMap/filter alloca
   }
   assert.deepEqual(views, ["browser", "files"])
   assert.equal(siblings.length, 1)
-  assert.deepEqual(enriched.openViews, ["browser", "vault"])
+  assert.deepEqual(enriched.openViews, ["browser", "history"])
   assert.equal(allocCalls, 0)
 })

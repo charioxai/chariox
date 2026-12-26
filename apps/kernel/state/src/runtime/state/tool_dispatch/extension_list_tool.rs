@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use crate::error::DaemonError;
 use crate::runtime::state::KernelRuntimeState;
 
@@ -160,6 +162,7 @@ impl KernelRuntimeState {
             let control = self.app_control();
             let store = &self.owned.durable_state_store;
             let owner = agent.owner_user_id();
+            let immediate = self.agent_can_use_app_tools_immediately(agent);
             let apps = page
                 .installations
                 .into_iter()
@@ -175,7 +178,8 @@ impl KernelRuntimeState {
                             store.app_worker_start_gate(owner, id),
                             Ok(crate::durable_state::app_worker_lifecycle::StartGate::Allowed)
                         );
-                    let (ready_state, effective) = app_readiness(active, granted, listed);
+                    let (ready_state, effective) =
+                        app_readiness(active, granted, listed, immediate);
                     serde_json::json!({
                         "kind": "app", "name": id,
                         "app_id": installation.app_id,
@@ -218,13 +222,26 @@ impl KernelRuntimeState {
 
 /// An App's readiness for this agent, and when a request for it takes effect
 /// (as `request_extension` answers it). `listed`: it runs or may start on
-/// demand, so its tools are in the agent's catalog once bound.
-fn app_readiness(active: bool, granted: bool, listed: bool) -> (&'static str, &'static str) {
+/// demand, so its tools are in the agent's catalog once bound. `immediate`:
+/// this run reaches newly bound App tools in the same turn via `chariox.tools.find`.
+fn app_readiness(
+    active: bool,
+    granted: bool,
+    listed: bool,
+    immediate: bool,
+) -> (&'static str, &'static str) {
     match (active, granted, listed) {
         (false, _, _) => ("unavailable", "unavailable"),
         (true, true, true) => ("ready", "now"),
         (true, true, false) => ("stopped", "binding_saved"),
-        (true, false, true) => ("available", "after_provider_reload"),
+        (true, false, true) => (
+            "available",
+            if immediate {
+                "now"
+            } else {
+                "after_provider_reload"
+            },
+        ),
         (true, false, false) => ("stopped", "binding_saved"),
     }
 }
@@ -235,21 +252,22 @@ mod app_readiness_tests {
     fn app_readiness_matches_what_a_request_answers() {
         use super::app_readiness;
         assert_eq!(
-            app_readiness(false, true, true),
+            app_readiness(false, true, true, true),
             ("unavailable", "unavailable")
         );
-        assert_eq!(app_readiness(true, true, true), ("ready", "now"));
+        assert_eq!(app_readiness(true, true, true, true), ("ready", "now"));
         assert_eq!(
-            app_readiness(true, true, false),
+            app_readiness(true, true, false, true),
             ("stopped", "binding_saved")
         );
+        assert_eq!(app_readiness(true, false, true, true), ("available", "now"));
         assert_eq!(
-            app_readiness(true, false, true),
+            app_readiness(true, false, true, false),
             ("available", "after_provider_reload")
         );
         // Unbound but stopped by the user or failed: a request only saves it.
         assert_eq!(
-            app_readiness(true, false, false),
+            app_readiness(true, false, false, true),
             ("stopped", "binding_saved")
         );
     }

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The person's contacts: one record per contact, the same on every machine the person owns. Any two copies of a
 //! record merge without a conflict and in any order (`record.rs`), and contacts of one person that were made apart
 //! are shown as one (`joined.rs`). Contact data is the person's: `Debug` here tells ids and counts only.
@@ -14,7 +16,7 @@ pub mod vcard;
 #[cfg(test)]
 mod vcard_tests;
 
-pub use book_cards::{details_on_card, sha256_of, BookCards};
+pub use book_cards::{card_with_details, details_on_card, sha256_of, BookCards};
 pub use bridge::{
     changes_from_book, changes_to_book, known_from_before, BookStep, CardNow, Cards, CardsGone,
     ManyCardsGone,

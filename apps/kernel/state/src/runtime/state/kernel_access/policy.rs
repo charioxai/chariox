@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 impl KernelRuntimeState {
@@ -114,10 +116,10 @@ impl KernelRuntimeState {
         Ok(())
     }
 
-    /// An owner's agent (`reach:<run>`) has the owner's authority here and, through the
-    /// gateway, on the owner's other kernels: no card, passkey or /sudo, except what goes
-    /// through the person (payments, secrets).
-    pub fn authorize_reach_request(
+    /// Non-lock reach authorization checks (`HumanOnly`, `Excluded`, `PersonCard`, self-deadline,
+    /// empty session_id). Must run before waiting for a locked-phone PIN unlock so forbidden
+    /// requests fail immediately without prompting the owner.
+    pub fn authorize_reach_request_policy(
         &self,
         id: &str,
         request: &LocalDaemonRequest,
@@ -135,7 +137,6 @@ impl KernelRuntimeState {
                 }
             }
         }
-        self.refuse_request_while_locked(&caller.agent_id, request)?;
         if self.answers_a_person_only_card(request) {
             self.audit_human_only_denial(id, &caller.owner_user_id);
             return Err(Refusal::PersonCard.error());
@@ -162,6 +163,21 @@ impl KernelRuntimeState {
             ));
         }
         Ok(())
+    }
+
+    /// An owner's agent (`reach:<run>`) has the owner's authority here and, through the
+    /// gateway, on the owner's other kernels: no card, passkey or /sudo, except what goes
+    /// through the person (payments, secrets).
+    pub fn authorize_reach_request(
+        &self,
+        id: &str,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), DaemonError> {
+        self.authorize_reach_request_policy(id, request)?;
+        let caller = self
+            .reach_for_id(id)
+            .ok_or_else(|| error("reach ended: the agent's run is no longer live"))?;
+        self.refuse_request_while_locked(&caller.agent_id, request)
     }
 
     /// Who a linked-kernel directory request acts for: the owner's own grant holder, or the owner's Room agent
@@ -214,12 +230,12 @@ impl KernelRuntimeState {
             .is_kernel_owner(&daemon_id, user_id)
     }
 
-    /// The identity a request leaves this kernel under. A text or a camera call from an owner's
-    /// agent inside a live /sudo window carries that window, so the other kernel knows the person
-    /// approved it (row 1336, row 1769). Everything else keeps the caller's own.
+    /// The identity a request leaves this kernel under. A text from an owner's agent inside a
+    /// live /sudo window carries that window, so the other kernel knows the person approved it
+    /// (row 1336). Everything else keeps the caller's own.
     pub fn forwarding_grant_id(&self, id: &str, request: &LocalDaemonRequest) -> String {
         id.strip_prefix(super::reach::REACH_PREFIX)
-            .filter(|_| is_sms_send(request) || is_camera_request(request))
+            .filter(|_| is_sms_send(request))
             .and_then(|run| self.sudo_for_run(run).ok())
             .map_or_else(|| id.to_owned(), |window| window.entry_id)
     }
