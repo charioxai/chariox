@@ -26,6 +26,7 @@ fn pem(label: &str) -> String {
 #[test]
 fn each_token_family_is_redacted_with_its_kind() {
     let cases = [
+        (format!("chx_act_run-123.{}", alnum(43)), "agent-cli"),
         (format!("sk-ant-api03-{}", alnum(40)), "anthropic-key"),
         (format!("sk-proj-{}", alnum(40)), "openai-key"),
         (format!("sk-{}", alnum(48)), "openai-key"),

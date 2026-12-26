@@ -30,7 +30,7 @@ function since(flags: EventFlags): { since?: number } {
   return flags.has("--since") ? { since: integer(flags.get("--since"), 0, "--since") } : {}
 }
 function target(flags: EventFlags): { kernel: string; session_id: string; agent_id?: string } {
-  const kernel = flags.get("--kernel")
+  const kernel = flags.get("--kernel") ?? "local"
   const session = flags.get("--session")
   const agent = flags.get("--agent")
   if (
@@ -38,14 +38,18 @@ function target(flags: EventFlags): { kernel: string; session_id: string; agent_
     || typeof session !== "string" || !session.trim()
     || (agent !== undefined && (typeof agent !== "string" || !agent.trim()))
   ) {
-    throw new CommandFailure("usage", "events subscribe/unsubscribe needs --kernel K --session S [--agent A], or unsubscribe --all")
+    throw new CommandFailure("usage", "events subscribe/unsubscribe needs --session S [--kernel K] [--agent A], or unsubscribe --all")
   }
   return { kernel, session_id: session, ...(typeof agent === "string" ? { agent_id: agent } : {}) }
 }
-// One wait is one request the kernel holds open; longer than this it ends in an error, not a timeout. Refused up front.
+// The kernel caps each long poll. A CLI wait can span several polls on the same connection.
 export const MAX_WAIT_SECONDS = 540
+function waitSeconds(flags: EventFlags): number {
+  return integer(flags.get("--timeout"), MAX_WAIT_SECONDS, "--timeout", Math.floor(Number.MAX_SAFE_INTEGER / 1000))
+}
 export function eventTimeoutSeconds(verb: EventVerb, flags: EventFlags): number {
-  return verb === "wait" || verb === "watch" ? integer(flags.get("--timeout"), MAX_WAIT_SECONDS, "--timeout", MAX_WAIT_SECONDS) : 30
+  if (verb === "wait") return Math.min(waitSeconds(flags), MAX_WAIT_SECONDS)
+  return verb === "watch" ? integer(flags.get("--timeout"), MAX_WAIT_SECONDS, "--timeout", MAX_WAIT_SECONDS) : 30
 }
 // What a grant that follows nothing is told, by `access` and `events subscription`. The kernel says the same to a wait or list.
 export const FOLLOWS_NOTHING_NOTE = "this grant follows nothing: follow an agent with chariox events subscribe --kernel K --session S [--agent A], or take over an earlier grant's targets with chariox events subscribe --like <grant id> (chariox access list shows the ids)"
@@ -161,13 +165,43 @@ export async function runEventsVerb(verb: EventVerb, flags: EventFlags, args: re
   }
   const limit = integer(flags.get("--limit"), 1000, "--limit", 1000)
   if (limit === 0) throw new CommandFailure("usage", "--limit needs an integer from 1 to 1000")
-  const timeout_ms = eventTimeoutSeconds(verb, flags) * 1000
   let cursor = since(flags)
-  do {
-    const response = batch(await send(verb === "list" ? { ListEvents: { ...cursor, limit } } : { WaitEvents: { ...cursor, limit, timeout_ms } }))
-    if (verb === "watch") { for (const event of response.events) write(event) } else write(response)
-    if (ended(response.events)) return 3
-    if (verb !== "watch") return response.timed_out ? 5 : 0
+  if (verb === "list") {
+    const response = batch(await send({ ListEvents: { ...cursor, limit } }))
+    write(response)
+    return ended(response.events) ? 3 : 0
+  }
+  const pollMs = eventTimeoutSeconds(verb, flags) * 1000
+  if (verb === "watch") {
+    for (;;) {
+      const response = batch(await send({ WaitEvents: { ...cursor, limit, timeout_ms: pollMs } }))
+      for (const event of response.events) write(event)
+      if (ended(response.events)) return 3
+      cursor = { since: response.next_cursor }
+    }
+  }
+
+  const turnOnly = flags.has("--turn-end")
+  let remaining = waitSeconds(flags) * 1000
+  const deadline = performance.now() + remaining
+  for (;;) {
+    const timeout_ms = Math.min(remaining, pollMs)
+    const response = batch(await send({ WaitEvents: { ...cursor, limit, timeout_ms } }))
+    // Always surface a lost range or the end of the subscription. Filtering never acknowledges records.
+    const events = turnOnly ? response.events.filter(event =>
+      event.type === "subscription_ended" || event.type === "gap" ||
+      (event.type === "agent" && event.value.outcome !== undefined)
+    ) : response.events
+    if (events.length) {
+      write({ ...response, events })
+      return ended(events) ? 3 : 0
+    }
+    if (response.timed_out) remaining -= timeout_ms
+    remaining = Math.min(remaining, Math.ceil(deadline - performance.now()))
+    if (remaining <= 0) {
+      write({ ...response, events, timed_out: true })
+      return 5
+    }
     cursor = { since: response.next_cursor }
-  } while (true)
+  }
 }

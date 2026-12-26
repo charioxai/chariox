@@ -361,11 +361,11 @@ pub fn unconfined_command(
     wake: &str,
     argv: &[String],
     cwd: &Path,
-    env: &BTreeMap<String, String>,
-    removed: &[String],
+    run: &crate::provider::RuntimeProviderRun,
     resources: &crate::runtime::process_resources::PreparedDomain,
     disposable_home: Option<&disposable::DisposableHome>,
 ) -> std::io::Result<Command> {
+    let (env, removed) = (run.pty_env(), run.pty_env_remove());
     let mut environment = allowed_process_env(wake, env, removed);
     for key in disposable::UNCONFINED_DISPLAY_ENV {
         if removed.iter().any(|r| r == key) {
@@ -384,6 +384,8 @@ pub fn unconfined_command(
     environment.retain(|name, _| !crate::secret::secret_like_env_name(name));
     if let Some(home) = disposable_home {
         home.apply_env(&mut environment);
+    } else {
+        run.add_agent_cli_credential(&mut environment);
     }
     environment.insert(
         super::agent_process_group::WAKE_MARKER_ENV.into(),
@@ -1051,7 +1053,21 @@ impl KernelRuntimeState {
             return Err(error);
         }
         let prepared_isolated = if confinement == ProcessConfinement::Confined {
-            match isolated_launch(&wake.id, &argv, &cwd, run.pty_env(), run.pty_env_remove()) {
+            // Like a Room job, the command speaks only for the run that started it.
+            let mut env = allowed_process_env(&wake.id, run.pty_env(), run.pty_env_remove());
+            run.add_agent_cli_credential(&mut env);
+            let socket = env
+                .contains_key("CHARIOX_AGENT_CLI_TOKEN")
+                .then(|| self.owned.config_projection.snapshot().local_socket_path);
+            match crate::provider::managed_isolated_job_launch(
+                argv[0].clone(),
+                argv[1..].to_vec(),
+                env,
+                cwd.clone(),
+                socket,
+                run.session_id(),
+                run.agent_instance_id(),
+            ) {
                 Ok(launch) => Some(launch),
                 Err(e) => {
                     cleanup_disposable(&disposable_home);
@@ -1085,8 +1101,7 @@ impl KernelRuntimeState {
                 &wake.id,
                 &argv,
                 &cwd,
-                run.pty_env(),
-                run.pty_env_remove(),
+                run,
                 &resources,
                 disposable_home.as_ref(),
             ),

@@ -169,10 +169,58 @@ test("unsubscribe --source detaches a followed source the kernel no longer lists
 
 const EMPTY_SUBSCRIPTION = { EventSubscription: { subscription: { subscription_id: "s", targets: [], kernels: [], acknowledged_cursor: 0, ended: null } } }
 
-test("a wait over the 540 s limit is refused before anything is sent, naming the limit", async () => {
-  await assert.rejects(runEventsVerb("wait", new Map([["--timeout", "600"]]), [], async () => assert.fail("must not send"), () => {}), error => error instanceof CommandFailure && error.code === "usage" && /0 to 540/.test(error.message))
-  await assert.rejects(runEventsVerb("watch", new Map([["--timeout", "541"]]), [], async () => assert.fail("must not send"), () => {}), /0 to 540/)
-  assert.equal(eventTimeoutSeconds("wait", new Map([["--timeout", "540"]])), 540)
+test("session targets default to the local kernel for both subscribe and unsubscribe", async () => {
+  for (const verb of ["subscribe", "unsubscribe"] as const) {
+    const { flags } = parseArguments(`events ${verb}`, ["--session", "room", "--agent", "a"])
+    const sent: unknown[] = []
+    await runEventsVerb(verb, flags, [], async request => { sent.push(request); return SUBSCRIPTION }, () => {})
+    const name = verb === "subscribe" ? "SubscribeEvents" : "UnsubscribeEvents"
+    assert.deepEqual(sent, [{ [name]: { targets: [{ kernel: "local", session_id: "room", agent_id: "a" }] } }])
+  }
+})
+
+test("one long wait spans bounded requests and times out only at its total budget", async () => {
+  const flags = new Map([["--timeout", "600"]])
+  assert.equal(eventTimeoutSeconds("wait", flags), 540)
+  const sent: any[] = [], output: unknown[] = []
+  const code = await runEventsVerb("wait", flags, [], async request => {
+    sent.push(request)
+    assert.ok(sent.length <= 2)
+    return { EventsListed: { events: [], next_cursor: 12, oldest_cursor: 1, timed_out: true } }
+  }, value => output.push(value))
+  assert.equal(code, 5)
+  assert.equal(output.length, 1)
+  assert.equal(sent[0].WaitEvents.timeout_ms, 540000)
+  assert.equal(sent[1].WaitEvents.since, 12)
+  assert.ok(sent[1].WaitEvents.timeout_ms > 0 && sent[1].WaitEvents.timeout_ms <= 60000)
+})
+
+test("turn-end waits skip unrelated records without ack and retain failure outcomes", async () => {
+  const { flags } = parseArguments("events wait", ["--turn-end", "--since", "2"])
+  const sent: any[] = [], output: any[] = []
+  const finished = { type: "agent", cursor: 6, value: { run_state: "error", outcome: { kind: "failed" } } }
+  const code = await runEventsVerb("wait", flags, [], async request => {
+    sent.push(request)
+    assert.ok(sent.length <= 2)
+    const events = sent.length === 1
+      ? [{ cursor: 3, type: "agent", value: { run_state: "working" } }, { cursor: 4, type: "agent", value: { run_state: "idle" } }]
+      : [{ cursor: 5, type: "interaction" }, finished]
+    return { EventsListed: { events, next_cursor: events.at(-1)!.cursor, oldest_cursor: 1, timed_out: false } }
+  }, value => output.push(value))
+  assert.equal(code, 0)
+  assert.deepEqual(sent.map(r => r.WaitEvents.since), [2, 4])
+  assert.deepEqual(output, [{ events: [finished], next_cursor: 6, oldest_cursor: 1, timed_out: false }])
+})
+
+test("turn-end waits preserve gaps and subscription endings", async () => {
+  for (const type of ["gap", "subscription_ended"]) {
+    const event = { type, cursor: 7 }
+    const result = { events: [event], next_cursor: 7, oldest_cursor: 1, timed_out: false }
+    const output: unknown[] = []
+    const code = await runEventsVerb("wait", new Map([["--turn-end", true]]), [], async () => ({ EventsListed: result }), value => output.push(value))
+    assert.equal(code, type === "gap" ? 0 : 3)
+    assert.deepEqual(output, [result])
+  }
 })
 test("events subscription says when the grant follows nothing, and what to run", async () => {
   const output: any[] = []
