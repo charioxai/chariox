@@ -109,3 +109,41 @@ test("row 1769: the switches open on a phone too", async t => {
   await choose("erase", "allow")
   assert.equal(value("erase"), "allow")
 })
+
+test("row 2248: Camera settings show Allow and Off only, and map stored Ask to Off", async t => {
+  const cameraGroups: Group[] = [
+    { id: "capture", name: "Take photos and videos", does: "change", labels: ["private"], start: "off", value: "ask" },
+  ]
+  const shell = await mount(t, {})
+  const original = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = async <T,>(request: Parameters<typeof original>[0]): Promise<T> => {
+    if ("ListAppInstallations" in request) {
+      return { AppInstallationsListed: { installations: [installation("inst-camera", "com.chariox.camera", "Camera", cameraGroups)], next_cursor: null } } as T
+    }
+    if ("ListAppAgentRules" in request || "SetAppAgentRule" in request) {
+      shell.kernel.requests.push(request)
+      const change = (request.SetAppAgentRule as { change?: { switch?: { group: string; value: Switch } } } | undefined)?.change
+      if (change?.switch) cameraGroups[0] = { ...cameraGroups[0]!, value: change.switch.value }
+      return { AppAgentRules: { installation_id: "inst-camera", groups: cameraGroups, exceptions: [] } } as T
+    }
+    return original<T>(request)
+  }
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1063 }) })
+  await settle()
+  await shell.click("[data-dock-item='settings']")
+  await settle()
+  await shell.click("[data-settings-section='apps']")
+  await settle()
+  assert.equal(shell.doc.querySelector("[data-settings-installed-app='inst-camera'] .settings-app-meta")?.textContent, "1 off · v1.0.0")
+  await shell.click("[data-settings-installed-app='inst-camera'] [data-action='app-agent-rules']")
+  await settle()
+  const popup = shell.doc.querySelector<HTMLElement>("[data-app-agent-rules='inst-camera']")
+  assert.ok(popup)
+  assert.equal(popup.querySelector("[data-agent-group='capture'] [aria-haspopup='menu']")?.getAttribute("data-value"), "off")
+  await shell.click("[data-agent-group='capture'] [aria-haspopup='menu']")
+  const choices = [...shell.doc.querySelectorAll("[role='menuitemradio']")].map(el => el.getAttribute("data-choice"))
+  assert.deepEqual(choices, ["allow", "off"], "Camera must show only Allow and Off, never Ask")
+  await shell.click("[role='menuitemradio'][data-choice='allow']")
+  await settle()
+  assert.equal(popup.querySelector("[data-agent-group='capture'] [aria-haspopup='menu']")?.getAttribute("data-value"), "allow")
+})

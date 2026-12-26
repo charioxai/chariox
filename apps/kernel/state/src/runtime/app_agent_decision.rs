@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Whether an agent's call of an App's action runs, asks the person or is off. One function for
 //! every agent and every way to call: by the function's name, through the App's window, in a
 //! batch. It reads only the signed groups and the person's rules, never the App.
@@ -234,6 +236,7 @@ mod tests {
                 uses: 0,
                 last_used_ms: None,
             }],
+            no_ask: false,
         }
     }
 

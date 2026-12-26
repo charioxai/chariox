@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The person's switches through the real kernel state: one door for every way to an action, an
 //! exception only for the agent and the thing the card named, and nothing run while it is off.
 use super::*;
@@ -100,7 +102,7 @@ impl Fixture {
         };
         self.rig
             .runtime
-            .app_agent_rule_request("alice".into(), APP.into(), by_agent, request)
+            .app_agent_rule_request("alice".into(), APP.into(), by_agent, false, request)
             .await
     }
 
@@ -110,6 +112,27 @@ impl Fixture {
         let router = &self.rig.router;
         crate::transport::relay_client::forwarded_answer(router, "alice", grant, &command, request)
             .await
+    }
+
+    /// The same, with `person_asked` set by the origin kernel.
+    async fn forwarded_asked(
+        &self,
+        owner: &str,
+        grant: &str,
+        person_asked: bool,
+        request: LocalDaemonRequest,
+    ) -> Result<Value, String> {
+        let command = format!("forwarded-{:016x}", rand::random::<u64>());
+        let router = &self.rig.router;
+        crate::transport::relay_client::forwarded_answer_asked(
+            router,
+            owner,
+            grant,
+            &command,
+            person_asked,
+            request,
+        )
+        .await
     }
 
     async fn set(&self, group: &str, value: AgentSwitch) {
@@ -501,60 +524,335 @@ fn device(command: Value) -> LocalDaemonRequest {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_cameras_switch_holds_for_an_agent_on_another_machine() {
+async fn the_cameras_switch_has_only_allow_and_off_and_stored_ask_reads_off() {
     let photo = action("camera_capture_photo");
     let app = fixture_of("com.chariox.camera", vec![photo]).await;
     let take = || device(json!({"op": "camera", "action": "capture_photo"}));
     let cards = || app.rig.runtime.list_owner_interactions("alice");
 
-    app.set("add", AgentSwitch::Off).await;
+    // 1. A stored Ask from an earlier version reads as Off, never Allow, and never raises a card.
+    app.rig
+        .runtime
+        .owned
+        .durable_state_store
+        .app_agent_rule_command(
+            "alice",
+            APP,
+            AgentRuleCommand::SetSwitch {
+                group: "add".into(),
+                value: AgentSwitch::Ask,
+            },
+        )
+        .unwrap();
+    let listed = app.request(false, None).await.unwrap();
+    let LocalDaemonResponse::AppAgentRules { groups, .. } = listed else {
+        panic!("expected AppAgentRules: {listed:?}");
+    };
+    let add_group = groups.iter().find(|g| g.id == "add").unwrap();
+    assert_eq!(
+        add_group.value,
+        AgentSwitch::Off,
+        "stored Ask on Camera must read as Off, never Allow"
+    );
+    assert_eq!(
+        app.request(false, Some(switch("add", AgentSwitch::Ask)))
+            .await
+            .unwrap_err(),
+        AppRequestErrorCode::InvalidRequest,
+        "setting Ask on Camera must be refused"
+    );
+
+    // 2. While Off (or migrated from Ask), capture_photo returns TURNED_OFF with 0 cards; the
+    //    person's own request goes straight to the camera.
     for grant in FORWARDED_FOR_AGENTS {
         let said = app.forwarded(grant, take()).await;
         assert_eq!(said.unwrap_err(), "TURNED_OFF", "{grant}");
     }
-    // The switch is about agents; the person's own request goes on to the camera.
+    assert!(cards().is_empty());
     let theirs = app.forwarded("owner:alice", take()).await;
     assert_ne!(theirs.err().as_deref(), Some("TURNED_OFF"));
     assert!(cards().is_empty());
 
-    app.set("add", AgentSwitch::Ask).await;
-    for grant in ["reach:run-1", "outside-grant"] {
-        let call = app.forwarded(grant, take());
-        tokio::pin!(call);
-        let card = loop {
-            tokio::select! {
-                said = &mut call => panic!("{grant} was not asked about: {said:?}"),
-                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
-                    if let Some(card) = cards().pop() { break card; }
-                }
-            }
-        };
+    // 2b. Check the owner's agent gets the one-sentence + yes guidance when Camera is Off, and an
+    //     App broker cannot call set_access on device.camera.
+    let mut owner_agent_cmd = crate::runtime::command::KernelCommand::from_local_request(
+        "cam-owner-agent",
+        None,
+        None,
+        &take(),
+    );
+    owner_agent_cmd.caller.connection_class =
+        Some(crate::local::KernelConnectionClass::KernelAgent);
+    owner_agent_cmd.caller.user_id = Some("alice".into());
+    let off_err = app
+        .rig
+        .router
+        .dispatch(owner_agent_cmd, take())
+        .await
+        .unwrap_err();
+    let off_msg = off_err.to_string();
+    assert!(
+        off_msg.contains("camera is off") && off_msg.contains("camera set_access"),
+        "expected one-sentence off guidance for owner's agent: {off_msg}"
+    );
+    // An App has no SetAppAgentRule or set_access capability; even with deviceCamera enabled it
+    // cannot deserialize a set_access command.
+    assert!(
+        serde_json::from_value::<crate::local::CameraCommand>(json!({
+            "action": "set_access",
+            "allow": true
+        }))
+        .is_err(),
+        "CameraCommand must not expose set_access to Apps"
+    );
+
+    // 3. An agent acting on its own (person_asked=false), an outside agent, and a guest cannot
+    //    switch Camera on.
+    let enable_camera: LocalDaemonRequest = serde_json::from_value(
+        crate::transport::runtime_tools::camera::command_request(&[
+            "camera".into(),
+            "set_access".into(),
+            r#"{"allow":true}"#.into(),
+        ])
+        .unwrap()
+        .unwrap()["request"]
+            .clone(),
+    )
+    .unwrap();
+    let refused = Ok(json!({"AppRequestFailed": {"code": "person_only"}}));
+    assert_eq!(
+        app.forwarded_asked("alice", "reach:run-1", false, enable_camera.clone())
+            .await,
+        refused,
+        "an owner's agent acting on its own must not turn Camera on"
+    );
+    assert_eq!(
+        app.forwarded_asked("alice", "outside-grant", true, enable_camera.clone())
+            .await,
+        refused,
+        "an outside agent must not turn Camera on"
+    );
+    let guest_res = app
+        .rig
+        .runtime
+        .app_agent_rule_request(
+            "guest-user".into(),
+            "com.chariox.camera".into(),
+            true,
+            false,
+            enable_camera.clone(),
+        )
+        .await;
+    assert_eq!(
+        guest_res.unwrap_err(),
+        AppRequestErrorCode::Unauthorized,
+        "a guest must not switch Camera on"
+    );
+
+    // 4. After the person says yes in the conversation (person_asked=true), the owner's own agent
+    //    switches Camera on (no card) and then capture_photo runs at once (no card).
+    let enabled = app
+        .forwarded_asked("alice", "reach:run-1", true, enable_camera)
+        .await
+        .unwrap();
+    assert!(enabled.get("AppAgentRules").is_some(), "{enabled}");
+    let after_enable = app
+        .forwarded_asked("alice", "reach:run-1", true, take())
+        .await;
+    assert_ne!(
+        after_enable.err().as_deref(),
+        Some("TURNED_OFF"),
+        "photo should run at once once Camera is switched to Allow"
+    );
+    assert!(cards().is_empty(), "no card may open for Camera");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn camera_set_access_forwards_person_asked_across_kernels_and_works_for_local_agent() {
+    let app = fixture_of("com.chariox.camera", vec![action("camera_capture_photo")]).await;
+    app.set("add", AgentSwitch::Off).await;
+    let grant_id = format!("reach:{}", app.rig.run.id());
+    let enable_camera: LocalDaemonRequest = serde_json::from_value(
+        crate::transport::runtime_tools::camera::command_request(&[
+            "camera".into(),
+            "set_access".into(),
+            r#"{"allow":true}"#.into(),
+        ])
+        .unwrap()
+        .unwrap()["request"]
+            .clone(),
+    )
+    .unwrap();
+    let disable_camera: LocalDaemonRequest = serde_json::from_value(
+        crate::transport::runtime_tools::camera::command_request(&[
+            "camera".into(),
+            "set_access".into(),
+            r#"{"allow":false}"#.into(),
+        ])
+        .unwrap()
+        .unwrap()["request"]
+            .clone(),
+    )
+    .unwrap();
+    let target_presence = chariox_relay::protocol::RelayKernelPresence {
+        kernel_id: "kernel-phone".into(),
+        machine_id: "machine-phone".into(),
+        machine_alias: None,
+        relay_alias: None,
+        kernel_alias: None,
+        available_providers: vec![],
+        provider_accounts: vec![],
+        capabilities: vec![crate::local::PERSON_ASKED_CAPABILITY.into()],
+        accepting_remote_leases: false,
+        leased_agent_count: 0,
+        local_session_count: 0,
+        public_key: "public-key".into(),
+        local_protocol: Some(crate::local::LOCAL_DAEMON_PROTOCOL_VERSION),
+        kernel_started_at_ms: None,
+    };
+    let origin = crate::runtime::kernel_gateway::Origin {
+        grant_id: grant_id.clone(),
+        harness: "claude".into(),
+    };
+    let own = app.rig.runtime.owned.config_projection.snapshot();
+
+    // 1. Without an active owner prompt in the turn, the origin gateway sets person_asked=false
+    //    for SetAppAgentRule, and both cross-kernel and local callers are refused with person_only.
+    let session = app
+        .rig
+        .runtime
+        .owned
+        .session_store
+        .get_session(&app.rig.session)
+        .unwrap();
+    app.rig
+        .runtime
+        .owned
+        .prompt_state_owner
+        .complete_active_prompt_only(&session, app.rig.agent.id());
+    let obo_unasked = crate::runtime::kernel_gateway::on_behalf_of_for_forward(
+        &own,
+        &origin,
+        &enable_camera,
+        &target_presence,
+        &app.rig.runtime,
+    );
+    assert!(
+        !obo_unasked.person_asked,
+        "origin gateway must set person_asked=false when no owner prompt is active"
+    );
+    assert_eq!(
+        app.forwarded_asked(
+            "alice",
+            &obo_unasked.grant_id,
+            obo_unasked.person_asked,
+            enable_camera.clone()
+        )
+        .await,
+        Ok(json!({"AppRequestFailed": {"code": "person_only"}})),
+    );
+    let mut local_unasked = crate::runtime::command::KernelCommand::from_local_request(
+        &grant_id,
+        None,
+        None,
+        &enable_camera,
+    );
+    local_unasked.caller.caller_id = grant_id.clone();
+    local_unasked.caller.connection_class = Some(crate::local::KernelConnectionClass::KernelAgent);
+    local_unasked.caller.user_id = Some("alice".into());
+    assert!(matches!(
         app.rig
-            .runtime
-            .resolve_terminal_runtime_interaction(
-                crate::runtime::kernel_access::ACCESS_INTERACTION_SCOPE,
-                &card.interaction_id,
-                "deny",
-                None,
-                Some("alice"),
-            )
+            .router
+            .dispatch(local_unasked, enable_camera.clone())
             .await
-            .unwrap();
-        assert_eq!(call.await.unwrap_err(), "camera_agent_denied", "{grant}");
-    }
-    // `/sudo` is the person's yes to what asks, and their own request asks nobody: both go on to
-    // the camera, which this machine may not have.
-    for grant in ["sudo:window-1", "owner:alice"] {
-        let call = app.forwarded(grant, take());
-        let said = tokio::time::timeout(std::time::Duration::from_secs(60), call).await;
-        let said = said.unwrap_or_else(|_| panic!("{grant} waits for a card: {:?}", cards()));
-        assert_ne!(
-            said.err().as_deref(),
-            Some("camera_agent_denied"),
-            "{grant}"
-        );
-    }
-    assert!(cards().is_empty());
+            .unwrap(),
+        LocalDaemonResponse::AppRequestFailed {
+            code: AppRequestErrorCode::PersonOnly
+        }
+    ));
+
+    // 2. Once the owner writes in the agent's current turn, origin gateway sets person_asked=true
+    //    on SetAppAgentRule, and BOTH cross-kernel forwarding and a local KernelAgent caller
+    //    switch Camera on without a card.
+    let owner_prompt = crate::session::PromptQueueItem::new(
+        "owner-yes-prompt",
+        "owner-terminal-attachment",
+        app.rig.agent.id(),
+        "yes, switch the camera on and take a photo",
+        crate::session::PromptStatus::Running,
+    );
+    app.rig
+        .runtime
+        .owned
+        .prompt_state_owner
+        .submit_prompt_of_stopped_start(&session, owner_prompt)
+        .unwrap();
+
+    let obo_asked = crate::runtime::kernel_gateway::on_behalf_of_for_forward(
+        &own,
+        &origin,
+        &enable_camera,
+        &target_presence,
+        &app.rig.runtime,
+    );
+    assert!(
+        obo_asked.person_asked,
+        "origin gateway must set person_asked=true on SetAppAgentRule when the owner wrote in the turn"
+    );
+    let cross_enabled = app
+        .forwarded_asked(
+            "alice",
+            &obo_asked.grant_id,
+            obo_asked.person_asked,
+            enable_camera.clone(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        cross_enabled.get("AppAgentRules").is_some(),
+        "cross-kernel camera set_access allow=true should succeed: {cross_enabled}"
+    );
+
+    // Turn back Off, then prove local KernelAgent on the same kernel also succeeds via reach_person_asked.
+    let _ = app
+        .forwarded_asked("alice", &grant_id, true, disable_camera)
+        .await
+        .unwrap();
+    let mut local_asked = crate::runtime::command::KernelCommand::from_local_request(
+        &grant_id,
+        None,
+        None,
+        &enable_camera,
+    );
+    local_asked.caller.caller_id = grant_id.clone();
+    local_asked.caller.connection_class = Some(crate::local::KernelConnectionClass::KernelAgent);
+    local_asked.caller.user_id = Some("alice".into());
+    assert!(matches!(
+        app.rig
+            .router
+            .dispatch(local_asked, enable_camera.clone())
+            .await
+            .unwrap(),
+        LocalDaemonResponse::AppAgentRules { .. }
+    ));
+
+    // 3. If a guest writes into the turn, person_asked drops back to false on the origin gateway.
+    let _ = app.rig.runtime.note_someone_writes(
+        &app.rig.session,
+        app.rig.agent.id(),
+        Ok((crate::session::PromptWriter::Guest, None)),
+    );
+    let obo_guest_joined = crate::runtime::kernel_gateway::on_behalf_of_for_forward(
+        &own,
+        &origin,
+        &enable_camera,
+        &target_presence,
+        &app.rig.runtime,
+    );
+    assert!(
+        !obo_guest_joined.person_asked,
+        "origin gateway must set person_asked=false once a guest wrote in the turn"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

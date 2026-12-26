@@ -365,7 +365,7 @@ pub use api::{
     RingerState, SignInsCommand, SignInsPermission, SignInsResult, SignedInDevice, SimPin, SimPuk,
     SimState, SoundCommand, SoundDevice, SoundState, SoundTarget, WaitingDevice, WifiCommand,
     WifiNetwork, WifiSecurity, WifiState, BLUETOOTH_LINK_WAIT, BLUETOOTH_PAIR_ANSWER_WAIT,
-    CAMERA_CAPTURE_WAIT, CAMERA_CARD_WAIT, WIFI_JOIN_WAIT, WIFI_PASSWORD_WAIT,
+    CAMERA_CAPTURE_WAIT, WIFI_JOIN_WAIT, WIFI_PASSWORD_WAIT,
 };
 pub use api::{
     AppConfirmationFrame, AppInstallPresentation, AppInstallPromptOperation, NEVER_EXPIRES_MS,
