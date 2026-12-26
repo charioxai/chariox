@@ -17,8 +17,6 @@ export const phoneMaterial = `
     --lens: var(--panel);
     --card-glass: var(--panel);
     --body-glass: var(--paper);
-    --pane-active-surface: color-mix(in srgb, var(--panel) 46%, var(--body-glass));
-    --pane-active-header-surface: color-mix(in srgb, var(--surface-selected) 65%, var(--pane-active-surface));
   }
   ${host}:not([data-look="opal-light"], [data-look="opal-dark"]) {
     --mist: var(--tint, var(--paper));
@@ -118,12 +116,6 @@ export const phoneMaterial = `
     background: transparent;
     border-inline: 0;
     box-shadow: none !important;
-  }
-  ${shell} .room-workspace .agent-pane > .agent-terminal.ap {
-    background: var(--pane-surface);
-  }
-  ${shell} .room-workspace .agent-pane.pane-active > .agent-terminal.ap {
-    background: var(--pane-active-surface);
   }
   ${shell} .phone-floating :is(.assistants-thread-host, .agent-pane, .agent-pane.pane-active, .agent-terminal.ap, .ap-body) {
     --ap-surface: var(--panel);
