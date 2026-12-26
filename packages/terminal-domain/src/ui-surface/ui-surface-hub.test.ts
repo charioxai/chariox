@@ -823,3 +823,62 @@ test("row 2335: ui_surface transport_resumed tagged device_unlocked still re-reg
   stop()
   hub.close()
 })
+
+test("row 2572: ui_action_mismatch notifies onMismatch once without retrying and clears when registration later succeeds", async () => {
+  let rejectMismatch = true
+  const mismatch = fakeLink(request => (
+    "RegisterUiSurface" in request && rejectMismatch
+      ? { code: "local_transport_error", message: "relay transport failed with ui_action_mismatch: app.open; reload the page (retryable=false)" }
+      : null
+  ))
+  const seen: { kernelId: KernelId; protocol: number | null; code: string; message: string }[] = []
+  const cleared: KernelId[] = []
+  const hub = createUiSurfaceHub({
+    openLink: () => mismatch.link,
+    identity,
+    host: { declarations: async () => [], run: async () => null },
+    schedule: () => () => {},
+    onMismatch: info => { seen.push(info) },
+    onMismatchCleared: id => { cleared.push(id) },
+  })
+
+  const release1 = hub.retain(kernelId, uiSurfaceMinimumProtocolVersion)
+  await settle(); await settle()
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0]!.kernelId, kernelId)
+  assert.equal(seen[0]!.protocol, uiSurfaceMinimumProtocolVersion)
+  assert.equal(seen[0]!.code, "ui_action_mismatch")
+  assert.match(seen[0]!.message, /app\.open/)
+
+  // Outline churn / transport_resumed on the same program must not spam onMismatch.
+  mismatch.push({ event: "transport_resumed", session_id: uiSurfaceSentinel })
+  await settle(); await settle()
+  release1()
+  const release2 = hub.retain(kernelId, uiSurfaceMinimumProtocolVersion)
+  await settle(); await settle()
+  assert.equal(seen.length, 1, "onMismatch fires once per refused program")
+  release2()
+
+  // Protocol upgrade clears refusal and notifies onMismatchCleared upon registration.
+  rejectMismatch = false
+  const release3 = hub.retain(kernelId, uiSurfaceMinimumProtocolVersion + 1)
+  await settle(); await settle()
+  assert.ok(cleared.includes(kernelId), "successful registration notifies onMismatchCleared")
+  release3()
+  hub.close()
+
+  // Non-version permanent refusal (ui_surface_unsupported) must not trigger a page reload mismatch notice.
+  const unsupported = fakeLink(request => "RegisterUiSurface" in request ? { code: "ui_surface_unsupported" } : null)
+  const unsupportedSeen: unknown[] = []
+  const unsupportedHub = createUiSurfaceHub({
+    openLink: () => unsupported.link,
+    identity,
+    host: { declarations: async () => [], run: async () => null },
+    schedule: () => () => {},
+    onMismatch: info => { unsupportedSeen.push(info) },
+  })
+  unsupportedHub.retain(kernelId, uiSurfaceMinimumProtocolVersion)
+  await settle(); await settle()
+  assert.equal(unsupportedSeen.length, 0)
+  unsupportedHub.close()
+})

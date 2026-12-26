@@ -147,3 +147,115 @@ const kernel = (id: string, protocol: number): OutlineKernel => ({ id: id as Ker
 test("a kernel before 1099 holds another shell catalogue, so the tab never registers with it", () => {
   assert.deepEqual(uiSurfaceKernels([kernel("landing-17", 1023), kernel("v0.1.0", 1051), kernel("row-2204", 1099)]), ["row-2204"])
 })
+
+test("Row 2572: ui_action_mismatch auto-reloads once (guarded against loops), respects typing drafts, and shows a persistent Reload notice", async t => {
+  const dom = new JSDOM(`<!doctype html><html><body><div class="shell" id="host"><textarea data-prompt-input></textarea><div id="root"></div></div></body></html>`, { url: "https://chariox.test/" })
+  ;(dom.window as unknown as { matchMedia?: unknown }).matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} })
+  const prev = {
+    window: globalThis.window,
+    document: globalThis.document,
+    HTMLElement: globalThis.HTMLElement,
+    Element: globalThis.Element,
+    Node: globalThis.Node,
+    IS_REACT_ACT_ENVIRONMENT: (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT,
+  }
+  Object.assign(globalThis, {
+    window: dom.window,
+    document: dom.window.document,
+    HTMLElement: dom.window.HTMLElement,
+    Element: dom.window.Element,
+    Node: dom.window.Node,
+    IS_REACT_ACT_ENVIRONMENT: true,
+  })
+  const root = createRoot(dom.window.document.getElementById("root")!)
+  t.mock.method(console, "error", () => {})
+  t.mock.method(console, "debug", () => {})
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    dom.window.close()
+    Object.assign(globalThis, prev)
+  })
+
+  let rejectMismatch = true
+  let reloads = 0
+  const navigator = {
+    roomNotice: createStore<string | null>(null),
+    openViewLink(): KernelLink {
+      return {
+        openUiSurface: async () => "sub-1",
+        onEvent: () => () => {},
+        send: async (req: Record<string, unknown>) => {
+          if ("RegisterUiSurface" in req) {
+            if (rejectMismatch) {
+              throw Object.assign(new Error("app.open: input schema differs; reload the page"), { code: "ui_action_mismatch" })
+            }
+            return { UiSurfaceRegistered: { surface_id: "uis-studio" } }
+          }
+          return {}
+        },
+        close: async () => {},
+      } as unknown as KernelLink
+    },
+  }
+  const host = dom.window.document.getElementById("host")!
+  const promptInput = dom.window.document.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  const guardKey = `chariox:ui-surface-mismatch-reload:studio:${uiSurfaceMinimumProtocolVersion}`
+  const renderOnce = async (protocol = uiSurfaceMinimumProtocolVersion) => {
+    await act(async () => {
+      root.render(
+        <UiSurface
+          panelShows={createStore(null)}
+          host={host}
+          navigator={navigator}
+          outline={[makeOutlineKernel("studio", "connected", protocol)]}
+          enabled={true}
+          context={null}
+          snapshot={null}
+          presence={createStore<UiPresence>(noPresence)}
+          onReloadPage={() => { reloads += 1 }}
+        />,
+      )
+    })
+    await settle()
+  }
+
+  // 1) Active draft in prompt bar: never yank the page with auto-reload, show the Reload notice right away.
+  promptInput.value = "open sheets"
+  await renderOnce()
+  assert.equal(reloads, 0, "must not auto-reload while the person has an unsent prompt draft")
+  assert.equal(dom.window.sessionStorage.getItem(guardKey), null)
+  const draftToast = dom.window.document.querySelector(".toast")
+  assert.ok(draftToast, "mismatch notice must show while draft suppresses auto-reload")
+  assert.match(draftToast.textContent ?? "", /studio.*different versions.*Reload/i)
+  const reloadBtn = draftToast.querySelector<HTMLButtonElement>("button[data-action='shell.reload']")
+  assert.ok(reloadBtn, "notice must include a Reload button")
+  await act(async () => { reloadBtn.click() })
+  assert.equal(reloads, 1, "clicking Reload triggers onReloadPage")
+
+  // Unmount to simulate a fresh page load with no draft.
+  await act(async () => { root.render(null) })
+  await settle()
+  promptInput.value = ""
+  reloads = 0
+
+  // 2) Fresh idle tab: auto-reloads ONCE and records sessionStorage guard.
+  await renderOnce()
+  assert.equal(reloads, 1, "idle stale page auto-reloads once")
+  assert.equal(dom.window.sessionStorage.getItem(guardKey), "1")
+
+  // 3) Simulated reload where server still serves old bundle: must NOT reload-loop; shows persistent Reload notice.
+  await act(async () => { root.render(null) })
+  await settle()
+  await renderOnce()
+  assert.equal(reloads, 1, "second mount with guard set must not reload-loop")
+  const fallbackToast = dom.window.document.querySelector(".toast")
+  assert.ok(fallbackToast, "persistent Reload notice must show when mismatch remains after auto-reload")
+  assert.match(fallbackToast.textContent ?? "", /reload/i)
+  assert.ok(fallbackToast.querySelector("button[data-action='shell.reload']"))
+
+  // 4) After page/kernel match (protocol upgrade + successful RegisterUiSurface), notice and guard clear.
+  rejectMismatch = false
+  await renderOnce(uiSurfaceMinimumProtocolVersion + 1)
+  assert.equal(dom.window.document.querySelector(".toast"), null, "notice clears once surface registers")
+  assert.equal(dom.window.sessionStorage.getItem(guardKey), null, "reload guard clears once surface registers")
+})
