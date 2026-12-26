@@ -3,12 +3,19 @@
 //! MP-08/MP-10/MP-11: loopback gateways have the kernel's lifetime, never a relay tunnel.
 use super::agent_trigger_http::http_error;
 use super::*;
-use crate::runtime::bounded_process::{AsyncBoundedCommandExt as _, Work};
 use crate::session::AgentTrigger;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
+
+const AGENT_TRIGGER_GATEWAY_ENTRY_ENV: &str = "CHARIOX_AGENT_TRIGGER_GATEWAY_ENTRY";
+const AGENT_TRIGGER_GATEWAY_RELATIVE: &str =
+    "share/chariox/agent-trigger-gateway/agent-trigger-main.mjs";
+const SYSTEM_AGENT_TRIGGER_GATEWAY_ENTRY: &str =
+    "/usr/local/share/chariox/agent-trigger-gateway/agent-trigger-main.mjs";
+const NODE_VERSION_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Clone, Default)]
 pub struct AgentTriggerGatewayStore(Arc<tokio::sync::Mutex<GatewayState>>);
@@ -255,51 +262,154 @@ impl KernelRuntimeState {
     }
 }
 
+fn resolve_agent_trigger_gateway_entry_from(
+    explicit: Option<PathBuf>,
+    exe: Option<&Path>,
+    is_test_harness: bool,
+) -> Result<PathBuf, DaemonError> {
+    if let Some(path) = explicit {
+        if path.is_file() {
+            return Ok(path);
+        }
+        return Err(http_error(
+            "This machine is missing the configured local HTTP trigger server; fix CHARIOX_AGENT_TRIGGER_GATEWAY_ENTRY and try again.",
+        ));
+    }
+    if let Some(dir) = exe.and_then(Path::parent) {
+        for candidate in [
+            dir.join("..").join(AGENT_TRIGGER_GATEWAY_RELATIVE),
+            dir.join("agent-trigger-gateway/agent-trigger-main.mjs"),
+        ] {
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        if !is_test_harness {
+            // Developer checkout running from target/{debug,release}/chariox-kernel:
+            // prefer the checkout's already-built server over any system-wide install,
+            // without ever running pnpm or building on the host.
+            if matches!(
+                dir.file_name().and_then(|name| name.to_str()),
+                Some("debug" | "release")
+            ) {
+                if let Some(repo_root) = dir.parent().and_then(Path::parent) {
+                    for candidate in [
+                        repo_root
+                            .join("apps/server/dist/agent-trigger-gateway/agent-trigger-main.mjs"),
+                        repo_root.join("apps/server/dist/agent-trigger-main.js"),
+                    ] {
+                        if candidate.is_file() {
+                            return Ok(candidate);
+                        }
+                    }
+                }
+            }
+            let system_entry = Path::new(SYSTEM_AGENT_TRIGGER_GATEWAY_ENTRY);
+            if system_entry.is_file() {
+                return Ok(system_entry.to_path_buf());
+            }
+        }
+    }
+    Err(http_error(
+        "This machine is missing the local HTTP trigger server; reinstall or update Chariox and try again.",
+    ))
+}
+
+fn resolve_agent_trigger_gateway_entry() -> Result<PathBuf, DaemonError> {
+    let explicit = std::env::var_os(AGENT_TRIGGER_GATEWAY_ENTRY_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    let exe = std::env::current_exe().ok();
+    resolve_agent_trigger_gateway_entry_from(
+        explicit,
+        exe.as_deref(),
+        chariox_kernel_base::is_test_harness(),
+    )
+}
+
+async fn node_is_supported(node: &Path) -> bool {
+    let Ok(Ok(output)) = tokio::time::timeout(
+        NODE_VERSION_PROBE_TIMEOUT,
+        Command::new(node)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let version = String::from_utf8_lossy(&output.stdout);
+    chariox_app_runtime::worker_process::node::NodeRuntime::is_supported_node_version(&version)
+}
+
+async fn resolve_agent_trigger_node() -> Result<PathBuf, DaemonError> {
+    use chariox_app_runtime::worker_process::node::{NodeCandidateSource, NodeRuntime};
+    let configured = std::env::var_os("CHARIOX_NODE_BIN")
+        .as_deref()
+        .is_some_and(|value| !value.is_empty());
+    match NodeRuntime::trusted_node_candidates_for_kernel() {
+        Ok(NodeCandidateSource::Explicit(path)) => {
+            if node_is_supported(&path).await {
+                Ok(path)
+            } else {
+                Err(http_error(
+                    "Configured CHARIOX_NODE_BIN must be Node.js 22 or newer for the local HTTP trigger server; update CHARIOX_NODE_BIN and try again.",
+                ))
+            }
+        }
+        Ok(NodeCandidateSource::Discovered(candidates)) => {
+            for candidate in candidates {
+                if node_is_supported(&candidate).await {
+                    return Ok(candidate);
+                }
+            }
+            Err(http_error(
+                "Node.js 22 or newer is needed to start an HTTP trigger; install Node.js on this machine and try again.",
+            ))
+        }
+        Err(_) if configured => Err(http_error(
+            "Configured CHARIOX_NODE_BIN is missing or untrusted for the local HTTP trigger server; fix CHARIOX_NODE_BIN and try again.",
+        )),
+        Err(_) => Err(http_error(
+            "Node.js 22 or newer is needed to start an HTTP trigger; install Node.js on this machine and try again.",
+        )),
+    }
+}
+
 async fn launch_gateway(
     state: &KernelRuntimeState,
     session: &str,
     trigger: &str,
     port: u16,
 ) -> Result<Child, DaemonError> {
-    let cli = super::workflow_publication_runtime_lifecycle::resolve_chariox_cli_bin()?;
-    // A cold checkout may need a build. Finish it before the HTTP readiness
-    // budget starts, rather than killing its launcher while pnpm is still running.
-    let prepared = Command::new(&cli)
-        .arg("serve")
-        .arg("prepare")
-        .stdin(Stdio::null())
+    let entry = resolve_agent_trigger_gateway_entry()?;
+    let node = resolve_agent_trigger_node().await?;
+    let mut command = Command::new(node);
+    command
+        .arg(entry)
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .status_for(Work::Mutation)
-        .await
-        .map_err(|e| http_error(format!("cannot prepare local HTTP gateway: {e}")))?;
-    if !prepared.success() {
-        return Err(http_error(format!(
-            "local HTTP gateway build failed ({prepared}); run chariox-cli serve prepare and retry"
-        )));
-    }
-    let mut command = Command::new(cli);
-    command
-        .arg("serve")
-        .arg("agent-trigger")
-        .arg(session)
-        .arg(trigger)
-        .arg(port.to_string())
-        .arg("--host")
-        .arg("127.0.0.1")
-        .arg("--kernel-url")
-        .arg(
+        .env("HOST", "127.0.0.1")
+        .env("PORT", port.to_string())
+        .env("CHARIOX_AGENT_TRIGGER_SESSION_ID", session)
+        .env("CHARIOX_AGENT_TRIGGER_ID", trigger)
+        .env(
+            "CHARIOX_KERNEL_URL",
             state
                 .owned
                 .config_projection
                 .snapshot()
                 .kernel_websocket_origin(),
         )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
         .env("CHARIOX_PUBLICATION_EXIT_ON_STDIN_CLOSE", "1");
     // A kernel that requires its host's token has no laptop token file for the
     // gateway to find: it gets the host token in a file it reads once.
@@ -346,14 +456,16 @@ async fn start_gateway(
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         if let Some(status) = child.try_wait().map_err(|e| http_error(e.to_string()))? {
-            return Err(http_error(format!("local HTTP gateway exited ({status}); check the server build and recreate the trigger")));
+            return Err(http_error(format!(
+                "local HTTP gateway exited ({status}); reinstall or update Chariox and try again"
+            )));
         }
         if gateway_ready(port, trigger).await {
             return Ok(child);
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(http_error(
-                "local HTTP gateway did not become ready; check the server build and loopback port",
+                "The local HTTP trigger server did not become ready in time; try again.",
             ));
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -369,4 +481,50 @@ async fn gateway_ready(port: u16, trigger: &str) -> bool {
         let body = String::from_utf8(bytes).ok()?;
         Some(body.starts_with("HTTP/1.1 200") && body.contains(trigger))
     }).await.ok().flatten().unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_bundled_gateway_beside_installed_kernel() {
+        let root = std::env::temp_dir().join(format!(
+            "chariox-atg-resolve-{}-{}",
+            std::process::id(),
+            crate::session::unix_epoch_ms()
+        ));
+        let kernel = root.join("bin/chariox-kernel");
+        let entry = root.join(AGENT_TRIGGER_GATEWAY_RELATIVE);
+        std::fs::create_dir_all(kernel.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        std::fs::write(&kernel, "").unwrap();
+        std::fs::write(&entry, "export {};\n").unwrap();
+
+        let resolved = resolve_agent_trigger_gateway_entry_from(None, Some(&kernel), true).unwrap();
+        assert_eq!(
+            resolved,
+            root.join("bin/..").join(AGENT_TRIGGER_GATEWAY_RELATIVE)
+        );
+
+        std::fs::remove_file(&entry).unwrap();
+        let err = resolve_agent_trigger_gateway_entry_from(None, Some(&kernel), true).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("This machine is missing the local HTTP trigger server"),
+            "unexpected error: {err}"
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn explicit_gateway_entry_fails_closed_when_missing() {
+        let missing = std::env::temp_dir().join("chariox-nonexistent-agent-trigger-main.mjs");
+        let err = resolve_agent_trigger_gateway_entry_from(Some(missing), None, true).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("CHARIOX_AGENT_TRIGGER_GATEWAY_ENTRY"),
+            "unexpected error: {err}"
+        );
+    }
 }

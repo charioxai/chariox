@@ -10,6 +10,7 @@ export const notificationStyles = `
 .terminal-os .agent-trigger-menu .workflow-node-schema-picker > summary::-webkit-details-marker { display: none; }
 .terminal-os .agent-trigger-menu textarea { resize: none; padding: var(--density-gap) var(--density-pad-inline); background: var(--panel); border-color: color-mix(in srgb, var(--line) 86%, var(--ink)); border-radius: var(--density-radius); line-height: 1.45; }
 .terminal-os .agent-trigger-menu .workflow-node-field-actions > button:last-child:not(:disabled) { border-color: transparent; background: var(--action-fill); color: var(--action-label); font-weight: 500; }
+.terminal-os .agent-trigger-menu .agent-trigger-error { margin: var(--density-gap) 0 0; color: var(--danger); }
 .terminal-os .visitor-permissions { margin: 0 calc(-1 * var(--density-pad-inline)); }
 .terminal-os .visitor-permissions > p { padding: 0 var(--density-pad-inline) var(--density-pad-block); }
 .terminal-os .visitor-permissions > [aria-checked="true"] > small { color: var(--ink); font-weight: 600; }
