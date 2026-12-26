@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy user-triggered assistant actions (Row 1135) — deferred out of the cold-Room initial bundle.
-import { defaultCatalogBackendProvider, launchOf, plainFailureText, providerAccountProfilesForProvider, signedOutAccountWarning, type AssistantsController, type KernelId, type Navigator, type OutlineKernel, type PersonAssistantRow, type PromptDraft, type ProviderAccountProfile } from "@chariox/terminal-domain"
+import { kernelConnectivity, launchOf, plainFailureText, providerAccountProfilesForProvider, resolveNewRoom, signedOutAccountWarning, type AssistantsController, type KernelId, type KernelLaunch, type Navigator, type OutlineKernel, type PersonAssistantRow, type PromptDraft, type ProviderAccountProfile } from "@chariox/terminal-domain"
 import { tabsForFrame, type Desk, type ShellState, type WindowFrame } from "@chariox/terminal-os-model"
 import { featureId } from "../programs/open-program.js"
 import type { EnsureDefaultAssistantInput } from "../prompt-bar.js"
@@ -38,6 +38,70 @@ function assistantAccountProfile(
   return (picked ?? profiles.find(entry => entry.is_default) ?? profiles[0])?.profile_id ?? null
 }
 
+const NO_PROVIDER_SIGN_IN_MESSAGE = "No provider is signed in on this machine. Sign in through Accounts."
+
+/**
+ * Resolves the provider, model, and account for a new or default assistant using the same
+ * `resolveNewRoom` rules as the prompt bar, never inventing a hardcoded provider such as `claude`.
+ */
+function resolveAssistantProviderAndModel(
+  machineId: KernelId,
+  launch: KernelLaunch | undefined,
+  formRows: readonly { readonly key: string; readonly value: string }[] | undefined,
+  picks: { readonly provider?: string; readonly model?: string; readonly account?: string },
+): { readonly provider: string | null; readonly model: string | undefined; readonly accountFromRows: string | undefined } {
+  const rows = formRows ?? (launch
+    ? resolveNewRoom({ kernelId: machineId, kernelName: "", launch, alias: "", picks, now: Date.now() }).rows
+    : undefined)
+  const rowValue = (key: string) => rows?.find(row => row.key === key)?.value || undefined
+  const provider = rowValue("provider") ?? picks.provider ?? null
+  if (!provider) {
+    return { provider: null, model: undefined, accountFromRows: undefined }
+  }
+  const model = rowValue("model") ?? picks.model ?? undefined
+  return { provider, model, accountFromRows: rowValue("account") }
+}
+
+/**
+ * Waits once for a connected machine's initial launch catalog and defaults to arrive
+ * before resolving the first default assistant's provider and model (Row 2580).
+ */
+export function waitForLaunchReady(
+  navigator: Pick<Navigator, "launch" | "kernels" | "warmLaunch">,
+  machineId: KernelId,
+  timeoutMs = 15_000,
+): Promise<KernelLaunch> {
+  const ready = (current: KernelLaunch) => current.catalog !== null && current.defaults !== null
+  const initial = launchOf(navigator.launch.get(), machineId)
+  if (ready(initial)) return Promise.resolve(initial)
+  const canWait = () => {
+    const entry = navigator.kernels.get().byId[machineId]
+    if (!entry) return false
+    const state = kernelConnectivity(entry).state
+    return state === "connected" || state === "connecting" || state === "reconnecting"
+  }
+  if (!canWait()) return Promise.resolve(initial)
+  navigator.warmLaunch(machineId)
+  return new Promise(resolve => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      clearTimeout(timer)
+      stopLaunch()
+      stopKernels()
+      resolve(launchOf(navigator.launch.get(), machineId))
+    }
+    const check = () => {
+      if (ready(launchOf(navigator.launch.get(), machineId)) || !canWait()) finish()
+    }
+    const stopLaunch = navigator.launch.subscribe(check)
+    const stopKernels = navigator.kernels.subscribe(check)
+    const timer = setTimeout(finish, timeoutMs)
+    check()
+  })
+}
+
 export async function runCreateAssistant(options: {
   readonly machineId: KernelId | null
   readonly outline: readonly OutlineKernel[]
@@ -54,9 +118,12 @@ export async function runCreateAssistant(options: {
     options.announce("Connect a machine before creating an assistant.")
     return
   }
-  const launch = launchOf(options.navigator.launch.get(), target.id)
-  const provider = launch.defaults?.provider ?? defaultCatalogBackendProvider(launch.catalog?.catalog ?? null) ?? "claude"
-  const model = launch.defaults?.model ?? undefined
+  const launch = await waitForLaunchReady(options.navigator, target.id)
+  const { provider, model } = resolveAssistantProviderAndModel(target.id, launch, undefined, {})
+  if (!provider) {
+    options.announce(NO_PROVIDER_SIGN_IN_MESSAGE)
+    return
+  }
   const accountProfile = assistantAccountProfile(provider, launch.catalog?.accounts)
   try {
     const created = await options.controller.create({
@@ -116,10 +183,12 @@ export async function resolveAndEnsureDefaultAssistant(options: {
   /** Tells the person why no Assistant was started; their words stay in the composer. */
   readonly refuse: (reason: string) => void
 }): Promise<PersonAssistantRow | null> {
-  const rowValue = (key: string) => options.formRows?.find(row => row.key === key)?.value
-  const provider = rowValue("provider") || options.picks.provider || options.launch?.defaults?.provider || defaultCatalogBackendProvider(options.launch?.catalog?.catalog ?? null) || "claude"
-  const model = rowValue("model") || options.picks.model || options.launch?.defaults?.model || undefined
-  const preferredAccount = rowValue("account") || options.picks.account || null
+  const { provider, model, accountFromRows } = resolveAssistantProviderAndModel(options.machineId, options.launch, options.formRows, options.picks)
+  if (!provider) {
+    options.refuse(NO_PROVIDER_SIGN_IN_MESSAGE)
+    return null
+  }
+  const preferredAccount = accountFromRows || options.picks.account || null
   const accounts = options.launch?.catalog?.accounts
   const accountProfile = accounts ? assistantAccountProfile(provider, accounts, preferredAccount) : null
   // As in the New Room form, a provider nobody chose never starts the Assistant on a signed-out account (tracker#387).

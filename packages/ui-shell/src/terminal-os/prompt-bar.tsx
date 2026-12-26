@@ -1572,14 +1572,28 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
           await actions.sendFirstAssistantPrompt({
             request, preEnsureEdits, draft, hold,
             ensuring: on => { ensuringAssistant.current = on },
-            ensure: () => actions.resolveAndEnsureDefaultAssistant({
-              machineId,
-              launch: launchOf(navigator.launch.get(), machineId),
-              formRows: footerNewRoom?.kernel === machineId ? footerNewRoom.form.rows : undefined,
-              picks: footerNewRoom?.kernel === machineId ? newRoomSelection.picks : {},
-              ensure: onEnsureDefaultAssistant,
-              refuse: notify,
-            }),
+            ensure: async () => {
+              const picks = footerNewRoom?.kernel === machineId ? newRoomSelection.picks : {}
+              const currentLaunch = !picks.provider
+                ? await actions.waitForLaunchReady(navigator, machineId)
+                : launchOf(navigator.launch.get(), machineId)
+              const resolvedFooter = resolveFooterNewRoom({
+                kernels: navigator.kernels.get(),
+                launches: { byKernel: { [machineId]: currentLaunch } },
+                directoryReady: navigator.directoryPhase.get().state === "ready",
+                selection: { kernel: machineId, picks },
+                preferred: machineId,
+                now: Date.now(),
+              })
+              return actions.resolveAndEnsureDefaultAssistant({
+                machineId,
+                launch: currentLaunch,
+                formRows: resolvedFooter.kernel === machineId ? resolvedFooter.form.rows : undefined,
+                picks,
+                ensure: onEnsureDefaultAssistant,
+                refuse: notify,
+              })
+            },
             adopt: (req, row) => {
               const before = recipientState.current
               recipientState.current = initial.kind === "initialAssistant"
