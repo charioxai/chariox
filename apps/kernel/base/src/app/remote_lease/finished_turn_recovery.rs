@@ -1,0 +1,888 @@
+//! Durable worker-side retention of finished leased turns across ordinary restarts.
+//!
+//! Ordinary restarts drop live execution leases, leased agents, and running provider
+//! processes (`leased_agent_count == 0`). When a leased turn already finished on this
+//! worker before the restart (its durable `PromptSettlement` exists in operational
+//! history), this module lets the authorized home kernel still drain that finished
+//! turn's answer, completion, and settled accounting once the two machines reconnect.
+//! In-flight turns that did not finish before restart have no durable settlement and
+//! continue to report `LeasedAgentNotFound`.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+
+use crate::durable_state::worker_prompt_receipts::{
+    WorkerPromptReceiptPhase, WorkerPromptReceiptRecord,
+};
+use crate::error::DaemonError;
+use crate::history::{PromptEnding, SessionHistoryEntryKind};
+use crate::provider::RuntimeProviderRun;
+use crate::terminal::TerminalOutputKind;
+use crate::transport::relay_peer::{
+    RelayPeerEvent, RelayProjectedCompletion, RelayProjectedOutputChunk,
+};
+
+use super::projection::{
+    leased_provider_run_completion_key_for, leased_provider_run_history_chunk_key_for,
+    leased_provider_run_stream_key_for,
+};
+use super::RemoteLeaseRuntime;
+
+const BINDING_EVENT: &str = "remote_lease.leased_agent_binding";
+const PROVIDER_RUN_EVENT: &str = "remote_lease.leased_provider_run";
+const MAX_RETAINED_PROVIDER_RUNS_PER_AGENT: usize = 32;
+
+/// Public mapping from a leased agent to its home and backing coordinates, kept past restart
+/// solely to serve turns that already finished before restart. Never restores a live lease,
+/// live agent, provider process, or sudo grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetainedLeasedAgentBinding {
+    pub execution_lease_id: String,
+    pub home_kernel_id: String,
+    pub home_session_id: String,
+    pub home_agent_id: String,
+    pub backing_session_id: String,
+    pub backing_agent_id: String,
+    pub provider: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedLeasedAgentBindingEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<RetainedLeasedAgentBinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetainedLeasedProviderRun {
+    execution_lease_id: String,
+    run: RuntimeProviderRun,
+}
+
+/// A leased turn that durably finished on this worker before an ordinary restart.
+#[derive(Debug, Clone)]
+pub struct FinishedLeasedTurn {
+    pub binding: RetainedLeasedAgentBinding,
+    pub home_prompt_id: String,
+    pub backing_prompt_id: String,
+    pub admitted_provider_run_id: String,
+    pub final_provider_run_id: String,
+    pub ending: PromptEnding,
+}
+
+impl RemoteLeaseRuntime<'_> {
+    pub fn retain_leased_agent_binding(
+        &self,
+        leased_agent_id: &str,
+        binding: &RetainedLeasedAgentBinding,
+    ) -> Result<(), DaemonError> {
+        self.app.durable_state_store().append_event(
+            BINDING_EVENT,
+            Some(leased_agent_id.to_string()),
+            serde_json::json!(RetainedLeasedAgentBindingEvent {
+                binding: Some(binding.clone()),
+            }),
+        )?;
+        Ok(())
+    }
+
+    /// Marks an explicitly destroyed leased agent's binding retired so post-restart recovery
+    /// never resurrects a deleted agent.
+    pub fn retire_leased_agent_binding(&self, leased_agent_id: &str) -> Result<(), DaemonError> {
+        self.app.durable_state_store().append_event(
+            BINDING_EVENT,
+            Some(leased_agent_id.to_string()),
+            serde_json::json!(RetainedLeasedAgentBindingEvent { binding: None }),
+        )?;
+        Ok(())
+    }
+
+    pub fn retained_leased_agent_binding(
+        &self,
+        leased_agent_id: &str,
+    ) -> Result<Option<RetainedLeasedAgentBinding>, DaemonError> {
+        self.app
+            .durable_state_store()
+            .load_subject_events_by_kind(leased_agent_id, BINDING_EVENT, 1)?
+            .pop()
+            .map(|event| {
+                serde_json::from_value::<RetainedLeasedAgentBindingEvent>(event.payload)
+                    .map(|record| record.binding)
+                    .map_err(|error| DaemonError::LocalTransport {
+                        operation: "restore leased agent binding",
+                        message: error.to_string(),
+                    })
+            })
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    pub fn retain_leased_provider_run(
+        &self,
+        leased_agent_id: &str,
+        execution_lease_id: &str,
+        run: &RuntimeProviderRun,
+    ) -> Result<(), DaemonError> {
+        let record = RetainedLeasedProviderRun {
+            execution_lease_id: execution_lease_id.to_string(),
+            run: run.ended_projection_identity(),
+        };
+        self.app.durable_state_store().append_event(
+            PROVIDER_RUN_EVENT,
+            Some(leased_agent_id.to_string()),
+            serde_json::json!(record),
+        )?;
+        Ok(())
+    }
+
+    pub fn retained_leased_provider_run(
+        &self,
+        leased_agent_id: &str,
+        execution_lease_id: &str,
+        provider_run_id: &str,
+    ) -> Result<Option<RuntimeProviderRun>, DaemonError> {
+        let events = self.app.durable_state_store().load_subject_events_by_kind(
+            leased_agent_id,
+            PROVIDER_RUN_EVENT,
+            MAX_RETAINED_PROVIDER_RUNS_PER_AGENT,
+        )?;
+        for event in events.into_iter().rev() {
+            let Ok(record) = serde_json::from_value::<RetainedLeasedProviderRun>(event.payload)
+            else {
+                continue;
+            };
+            if record.execution_lease_id == execution_lease_id && record.run.id() == provider_run_id
+            {
+                return Ok(Some(record.run.ended_projection_identity()));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Finds the finished turn for `(leased_agent_id, home_prompt_id)` if the worker durably
+    /// settled it before restart. Returns `Ok(None)` if the agent was never bound, was explicitly
+    /// destroyed, or the turn did not finish before restart.
+    pub fn find_finished_leased_turn_for_prompt(
+        &self,
+        leased_agent_id: &str,
+        home_prompt_id: &str,
+    ) -> Result<Option<FinishedLeasedTurn>, DaemonError> {
+        let Some(binding) = self.retained_leased_agent_binding(leased_agent_id)? else {
+            return Ok(None);
+        };
+        let Some(record) = self
+            .app
+            .worker_prompt_receipts
+            .get(leased_agent_id, home_prompt_id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        self.resolve_finished_turn_for_receipt(&binding, &record)
+    }
+
+    /// Finds the finished turn matching `(leased_agent_id, requested_provider_run_id)` after
+    /// restart. If a newer accepted turn on the same leased agent did NOT finish before restart,
+    /// returns `Ok(None)` so an in-flight lost turn is never masked by an older finished turn.
+    pub fn find_finished_leased_turn_for_run(
+        &self,
+        leased_agent_id: &str,
+        requested_provider_run_id: &str,
+    ) -> Result<Option<FinishedLeasedTurn>, DaemonError> {
+        let Some(binding) = self.retained_leased_agent_binding(leased_agent_id)? else {
+            return Ok(None);
+        };
+        let accepted: Vec<WorkerPromptReceiptRecord> = self
+            .app
+            .worker_prompt_receipts
+            .accepted_records_for_leased_agent(leased_agent_id)
+            .into_iter()
+            .filter(|record| record.receipt.execution_lease_id == binding.execution_lease_id)
+            .cloned()
+            .collect();
+        if accepted.is_empty() {
+            return Ok(None);
+        }
+        // Only the latest accepted turn can still be awaiting delivery on this leased agent.
+        // If a newer turn was accepted and did not finish before restart, the worker genuinely
+        // lost that active turn and must report LeasedAgentNotFound.
+        let Some(latest) = accepted.last() else {
+            return Ok(None);
+        };
+        let Some(latest_finished) = self.resolve_finished_turn_for_receipt(&binding, latest)?
+        else {
+            return Ok(None);
+        };
+        if latest_finished.admitted_provider_run_id == requested_provider_run_id
+            || latest_finished.final_provider_run_id == requested_provider_run_id
+        {
+            return Ok(Some(latest_finished));
+        }
+        // Fallback: if home asks specifically about an earlier finished turn (for example,
+        // reconciling a stopped run whose run id was already superseded), match it explicitly.
+        for record in accepted.iter().rev().skip(1) {
+            let Some(finished) = self.resolve_finished_turn_for_receipt(&binding, record)? else {
+                continue;
+            };
+            if finished.admitted_provider_run_id == requested_provider_run_id
+                || finished.final_provider_run_id == requested_provider_run_id
+            {
+                return Ok(Some(finished));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn has_retained_finished_turn_or_delivery(
+        &mut self,
+        leased_agent_id: &str,
+        provider_run_id: &str,
+    ) -> Result<bool, DaemonError> {
+        if self
+            .projection_delivery(leased_agent_id)
+            .has_unacknowledged_for_run(provider_run_id)
+        {
+            return Ok(true);
+        }
+        Ok(self
+            .find_finished_leased_turn_for_run(leased_agent_id, provider_run_id)?
+            .is_some())
+    }
+
+    pub fn retained_unacknowledged_matches_finished_run(
+        &self,
+        leased_agent_id: &str,
+        requested_provider_run_id: &str,
+        retained_provider_run_id: &str,
+    ) -> Result<bool, DaemonError> {
+        let Some(finished) =
+            self.find_finished_leased_turn_for_run(leased_agent_id, requested_provider_run_id)?
+        else {
+            return Ok(false);
+        };
+        Ok(
+            finished.admitted_provider_run_id == retained_provider_run_id
+                || finished.final_provider_run_id == retained_provider_run_id,
+        )
+    }
+
+    /// Drains any unprojected answer text and the completion of a turn that durably finished
+    /// on this worker before an ordinary restart.
+    pub fn drain_finished_leased_turn_after_restart(
+        &mut self,
+        leased_agent_id: &str,
+        requested_provider_run_id: &str,
+        replay_settled_completion: bool,
+    ) -> Result<Option<(String, RelayPeerEvent)>, DaemonError> {
+        let Some(turn) =
+            self.find_finished_leased_turn_for_run(leased_agent_id, requested_provider_run_id)?
+        else {
+            return Err(DaemonError::LeasedAgentNotFound {
+                leased_agent_id: leased_agent_id.to_string(),
+            });
+        };
+        let history_store = self.app.operational_history_store();
+        let mut output_chunks = Vec::new();
+        // If a mid-turn relaunch moved execution from admitted_run -> final_run, drain any
+        // unprojected output from the admitted run first so no pre-relaunch text is lost.
+        let runs_to_drain: Vec<&str> =
+            if turn.admitted_provider_run_id != turn.final_provider_run_id {
+                vec![
+                    turn.admitted_provider_run_id.as_str(),
+                    turn.final_provider_run_id.as_str(),
+                ]
+            } else {
+                vec![turn.final_provider_run_id.as_str()]
+            };
+        for run_id in runs_to_drain {
+            let projection_id = format!(
+                "{}:{}:{run_id}",
+                turn.binding.backing_session_id, turn.binding.backing_agent_id
+            );
+            let mut history_cursor = history_store.load_leased_projection_cursor(&projection_id)?;
+            let initial_cursor = history_cursor.clone();
+            let history_events = history_store.load_leased_projection_history(
+                &turn.binding.backing_session_id,
+                &turn.binding.backing_agent_id,
+                run_id,
+                history_cursor.committed_sequence,
+            )?;
+            let mut projected_stream_keys = BTreeSet::new();
+            let mut history_keys = Vec::new();
+            for (committed_sequence, event) in history_events {
+                history_cursor.committed_sequence = committed_sequence;
+                let Some(entry) = event.to_session_history_entry() else {
+                    continue;
+                };
+                if entry.is_external_provider_observed()
+                    || entry.provider_run_id.as_deref() != Some(run_id)
+                    || entry.kind != SessionHistoryEntryKind::ProviderOutput
+                {
+                    continue;
+                }
+                let chunk = RelayProjectedOutputChunk {
+                    kind: TerminalOutputKind::ProviderOutput,
+                    merge_key: entry.merge_key.clone(),
+                    bytes: entry.text.as_bytes().to_vec(),
+                };
+                let snapshot_key = leased_provider_run_history_chunk_key_for(
+                    &turn.binding.backing_session_id,
+                    run_id,
+                    &chunk,
+                );
+                let stream_key = leased_provider_run_stream_key_for(
+                    &turn.binding.backing_session_id,
+                    Some(turn.home_prompt_id.as_str()),
+                    run_id,
+                    &chunk,
+                );
+                let stream_projected = projected_stream_keys.contains(&stream_key)
+                    || history_store.leased_projection_key_exists(&stream_key)?;
+                let already_projected = stream_projected
+                    || history_store.leased_projection_key_exists(&snapshot_key)?;
+                if !already_projected {
+                    projected_stream_keys.insert(stream_key.clone());
+                    output_chunks.push(chunk);
+                }
+                history_keys.push(crate::history::leased_projection::ProjectedHistoryKeys {
+                    event_id: event.event_id,
+                    stream_key: (!already_projected || stream_projected).then_some(stream_key),
+                    snapshot_key,
+                });
+            }
+            if output_chunks
+                .iter()
+                .any(|chunk| chunk.kind == TerminalOutputKind::ProviderOutput)
+            {
+                history_cursor.output_prompt_key = Some(turn.home_prompt_id.clone());
+            }
+            if history_cursor != initial_cursor || !history_keys.is_empty() {
+                history_store.commit_leased_projection_cursor(
+                    &projection_id,
+                    &history_cursor,
+                    &[],
+                    &history_keys,
+                    &[],
+                )?;
+            }
+        }
+
+        let worker_assessment_key = format!("completion-assessment:{}", turn.backing_prompt_id);
+        let home_assessment_key = format!("completion-assessment:home:{}", turn.home_prompt_id);
+        output_chunks.retain_mut(|chunk| {
+            if !chunk
+                .merge_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("completion-assessment:"))
+            {
+                return true;
+            }
+            if chunk.merge_key.as_deref() != Some(worker_assessment_key.as_str()) {
+                return false;
+            }
+            chunk.merge_key = Some(home_assessment_key.clone());
+            true
+        });
+
+        let message_id = format!("prompt-complete:{}", turn.backing_prompt_id);
+        let completion_key = leased_provider_run_completion_key_for(
+            &turn.binding.backing_session_id,
+            &turn.final_provider_run_id,
+            &message_id,
+        );
+        let already_projected = self
+            .projection_delivery(leased_agent_id)
+            .is_completion_projected(&completion_key);
+        let mut completions = Vec::new();
+        if !already_projected || replay_settled_completion {
+            let model_usage = history_store
+                .turn_model_usage(
+                    &turn.binding.backing_session_id,
+                    &turn.binding.backing_agent_id,
+                    &turn.backing_prompt_id,
+                    &turn.final_provider_run_id,
+                )
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "could not read retained leased model usage");
+                    Vec::new()
+                });
+            let background_notifications = self
+                .app
+                .durable_state_store()
+                .provider_background_notifications(
+                    &turn.final_provider_run_id,
+                    &turn.backing_prompt_id,
+                )?;
+            completions.push(RelayProjectedCompletion {
+                model_usage,
+                background_notifications,
+                failure: turn
+                    .ending
+                    .outcome
+                    .is_error()
+                    .then_some(turn.ending.outcome),
+                message_id,
+                completed_at_ms: turn.ending.ended_at_ms,
+                home_prompt_id: Some(turn.home_prompt_id.clone()),
+                provider_termination: None,
+            });
+            self.projection_delivery(leased_agent_id)
+                .note_projected_completion(&completion_key);
+        }
+
+        if output_chunks.is_empty() && completions.is_empty() {
+            return Ok(None);
+        }
+
+        let provider_run = self.retained_leased_provider_run(
+            leased_agent_id,
+            &turn.binding.execution_lease_id,
+            &turn.final_provider_run_id,
+        )?;
+        Ok(Some((
+            turn.binding.home_kernel_id,
+            RelayPeerEvent::LeasedRuntimeProjection {
+                home_session_id: turn.binding.home_session_id,
+                home_agent_id: turn.binding.home_agent_id,
+                provider_run_id: turn.final_provider_run_id,
+                provider_run,
+                prompts: Vec::new(),
+                output_chunks,
+                notices: Vec::new(),
+                completions,
+            },
+        )))
+    }
+
+    fn resolve_finished_turn_for_receipt(
+        &self,
+        binding: &RetainedLeasedAgentBinding,
+        record: &WorkerPromptReceiptRecord,
+    ) -> Result<Option<FinishedLeasedTurn>, DaemonError> {
+        if record.receipt.phase != WorkerPromptReceiptPhase::Accepted
+            || record.receipt.execution_lease_id != binding.execution_lease_id
+        {
+            return Ok(None);
+        }
+        let Some(backing_prompt_id) = record.backing_prompt_id.as_deref() else {
+            return Ok(None);
+        };
+        let Some(admitted_provider_run_id) = record.receipt.worker_provider_run_id.as_deref()
+        else {
+            return Ok(None);
+        };
+        let Some((ending, settled_run_id)) = self
+            .app
+            .operational_history_store()
+            .prompt_ending_with_run(
+                &binding.backing_session_id,
+                &binding.backing_agent_id,
+                backing_prompt_id,
+            )?
+        else {
+            return Ok(None);
+        };
+        let final_provider_run_id = settled_run_id
+            .filter(|run_id| !run_id.trim().is_empty())
+            .unwrap_or_else(|| admitted_provider_run_id.to_string());
+        Ok(Some(FinishedLeasedTurn {
+            binding: binding.clone(),
+            home_prompt_id: record.receipt.home_prompt_id.clone(),
+            backing_prompt_id: backing_prompt_id.to_string(),
+            admitted_provider_run_id: admitted_provider_run_id.to_string(),
+            final_provider_run_id,
+            ending,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{DaemonApp, LeaseCallerBinding};
+    use crate::config::DaemonConfig;
+    use crate::history::{HistoryEventTurnContext, SessionHistoryEntry};
+    use crate::provider::ProviderRunState;
+    use crate::transport::relay_peer::{LeasedPromptReceiptPhase, RemoteGitTurnContext};
+
+    fn worker_config() -> DaemonConfig {
+        let mut config = DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        config
+    }
+
+    fn caller() -> LeaseCallerBinding {
+        LeaseCallerBinding {
+            home_kernel_id: "home-kernel".into(),
+            authenticated_machine_id: "home-machine".into(),
+            owner_user_id: crate::session::DEFAULT_LOCAL_USER_ID.into(),
+            realm_id: "home-realm".into(),
+            public_key_thumbprint: "home-key".into(),
+        }
+    }
+
+    fn home_turn(home_prompt_id: &str) -> RemoteGitTurnContext {
+        RemoteGitTurnContext {
+            home_session_id: "home-session".into(),
+            home_agent_id: "home-agent".into(),
+            home_prompt_id: home_prompt_id.into(),
+            home_turn_id: format!("turn-{home_prompt_id}"),
+            source_attachment_id: None,
+            workspace_live_sync_mode: None,
+            prompt_origin: Some(crate::session::PromptOrigin::Chariox),
+            external_provider: None,
+            external_provider_session_id: None,
+            external_provider_turn_id: None,
+            prompt_summary: "leased prompt".into(),
+        }
+    }
+
+    fn setup_leased_turn(
+        app: &mut DaemonApp,
+        home_prompt_id: &str,
+    ) -> (crate::execution_lease::LeasedAgent, String, String) {
+        let lease = RemoteLeaseRuntime::new(app)
+            .create_bound_execution_lease(
+                "home-kernel",
+                "home-session",
+                "home-agent",
+                false,
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                caller(),
+            )
+            .expect("execution lease");
+        let leased = RemoteLeaseRuntime::new(app)
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("leased agent");
+        RemoteLeaseRuntime::new(app)
+            .begin_leased_prompt_receipt(&leased.id, home_prompt_id)
+            .expect("begin leased prompt receipt");
+        let (run_id, _) = RemoteLeaseRuntime::new(app)
+            .submit_leased_prompt_with_workflow_context(
+                &leased.id,
+                "do work\n",
+                Vec::new(),
+                None,
+                Some(home_turn(home_prompt_id)),
+                Vec::new(),
+                crate::extension::RemoteExtensionManifest::default(),
+            )
+            .expect("submit leased prompt");
+        let backing_prompt_id = app
+            .worker_prompt_receipts
+            .get(&leased.id, home_prompt_id)
+            .and_then(|record| record.backing_prompt_id.clone())
+            .expect("backing prompt id persisted");
+        (leased, run_id, backing_prompt_id)
+    }
+
+    fn finish_turn_in_history(
+        app: &DaemonApp,
+        leased: &crate::execution_lease::LeasedAgent,
+        run_id: &str,
+        backing_prompt_id: &str,
+        answer_text: &str,
+    ) {
+        let entry = SessionHistoryEntry::provider_output(
+            &leased.backing_session_id,
+            run_id,
+            Some(&leased.backing_agent_id),
+            TerminalOutputKind::ProviderOutput,
+            Some(format!("msg-{backing_prompt_id}")),
+            answer_text,
+        );
+        app.operational_history_store()
+            .append_transcript(
+                &entry,
+                HistoryEventTurnContext {
+                    session_id: Some(leased.backing_session_id.clone()),
+                    agent_id: Some(leased.backing_agent_id.clone()),
+                    provider_run_id: Some(run_id.to_string()),
+                    prompt_id: Some(backing_prompt_id.to_string()),
+                    turn_id: Some(backing_prompt_id.to_string()),
+                    ..Default::default()
+                },
+            )
+            .expect("append answer");
+        app.operational_history_store().record_prompt_settlement(
+            false,
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+            backing_prompt_id,
+            Some(run_id),
+            crate::session::unix_epoch_ms(),
+            "completed",
+            None,
+        );
+    }
+
+    fn ordinary_restart(app: DaemonApp, config: &DaemonConfig) -> DaemonApp {
+        drop(app);
+        let restarted = DaemonApp::bootstrap(config.clone()).expect("worker restart");
+        assert_eq!(
+            restarted.leased_agents.len(),
+            0,
+            "ordinary restart must not restore live leased agents"
+        );
+        restarted
+    }
+
+    #[test]
+    fn finished_turn_answer_and_completion_survive_ordinary_worker_restart() {
+        let config = worker_config();
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let (leased, run_id, backing_prompt_id) = setup_leased_turn(&mut app, "home-prompt-1");
+        finish_turn_in_history(
+            &app,
+            &leased,
+            &run_id,
+            &backing_prompt_id,
+            "Answer finished before restart",
+        );
+
+        let mut restarted = ordinary_restart(app, &config);
+        assert!(RemoteLeaseRuntime::new(&mut restarted)
+            .authorize_leased_agent_caller(&leased.id, &caller())
+            .is_ok());
+        let receipt = RemoteLeaseRuntime::new(&mut restarted)
+            .leased_prompt_receipt(&leased.id, "home-prompt-1")
+            .expect("receipt query")
+            .expect("receipt exists");
+        assert_eq!(receipt.phase, LeasedPromptReceiptPhase::Completed);
+
+        let drained = RemoteLeaseRuntime::new(&mut restarted)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, true, 0)
+            .expect("drain succeeds after ordinary restart")
+            .expect("finished projection returned");
+        assert_eq!(drained.sequence, 1);
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            home_session_id,
+            home_agent_id,
+            provider_run_id,
+            output_chunks,
+            completions,
+            ..
+        } = drained.event;
+        assert_eq!(home_session_id, "home-session");
+        assert_eq!(home_agent_id, "home-agent");
+        assert_eq!(provider_run_id, run_id);
+        let texts: Vec<String> = output_chunks
+            .into_iter()
+            .map(|c| String::from_utf8_lossy(&c.bytes).into_owned())
+            .collect();
+        assert_eq!(texts, vec!["Answer finished before restart".to_string()]);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(
+            completions[0].home_prompt_id.as_deref(),
+            Some("home-prompt-1")
+        );
+
+        // Lost reply retry (ack still 0) replays the exact same projection.
+        let retry = RemoteLeaseRuntime::new(&mut restarted)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, true, 0)
+            .expect("retry succeeds")
+            .expect("unacknowledged projection replayed");
+        assert_eq!(retry.sequence, 1);
+
+        // Once acknowledged, output is never sent twice.
+        let after_ack = RemoteLeaseRuntime::new(&mut restarted)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, false, 1)
+            .expect("after ack succeeds");
+        assert!(after_ack.is_none());
+    }
+
+    #[test]
+    fn unfinished_newer_turn_still_reports_leased_agent_not_found_after_ordinary_restart() {
+        let config = worker_config();
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let (leased, run_id, bp1) = setup_leased_turn(&mut app, "home-prompt-1");
+        finish_turn_in_history(&app, &leased, &run_id, &bp1, "Turn 1 answer");
+        let _ = app.complete_active_prompt(
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+            Some(&run_id),
+        );
+        // Submit Turn 2 on the same run and restart BEFORE Turn 2 finishes.
+        RemoteLeaseRuntime::new(&mut app)
+            .begin_leased_prompt_receipt(&leased.id, "home-prompt-2")
+            .expect("begin turn 2 receipt");
+        let (run_id_2, _) = RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt_with_workflow_context(
+                &leased.id,
+                "second prompt\n",
+                Vec::new(),
+                None,
+                Some(home_turn("home-prompt-2")),
+                Vec::new(),
+                crate::extension::RemoteExtensionManifest::default(),
+            )
+            .expect("submit turn 2");
+        assert_eq!(run_id_2, run_id);
+
+        let mut restarted = ordinary_restart(app, &config);
+        let receipt_2 = RemoteLeaseRuntime::new(&mut restarted)
+            .leased_prompt_receipt(&leased.id, "home-prompt-2")
+            .expect("receipt query")
+            .expect("receipt exists");
+        assert_eq!(receipt_2.phase, LeasedPromptReceiptPhase::Active);
+
+        let err = RemoteLeaseRuntime::new(&mut restarted)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, true, 0)
+            .expect_err("unfinished turn 2 must report LeasedAgentNotFound");
+        assert!(matches!(err, DaemonError::LeasedAgentNotFound { .. }));
+    }
+
+    #[test]
+    fn finished_turn_on_successor_run_survives_ordinary_restart() {
+        let config = worker_config();
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let (leased, admitted_run_id, backing_prompt_id) =
+            setup_leased_turn(&mut app, "home-prompt-succ");
+        let mut successor = app
+            .providers
+            .get_run(&admitted_run_id)
+            .expect("admitted run")
+            .handover_identity();
+        // Simulate a successor run ID with a secret token that must be stripped on persistence.
+        let mut successor_json = serde_json::to_value(&successor).unwrap();
+        successor_json["id"] = serde_json::json!("provider-run-successor");
+        successor_json["runtime_mcp_auth_token"] = serde_json::json!("secret-token-must-strip");
+        successor = serde_json::from_value(successor_json).unwrap();
+        RemoteLeaseRuntime::new(&mut app)
+            .retain_leased_provider_run(&leased.id, &leased.lease_id, &successor)
+            .expect("retain successor run");
+        finish_turn_in_history(
+            &app,
+            &leased,
+            "provider-run-successor",
+            &backing_prompt_id,
+            "Answer on successor run",
+        );
+
+        let mut restarted = ordinary_restart(app, &config);
+        // Home still names the admitted run ID.
+        let drained = RemoteLeaseRuntime::new(&mut restarted)
+            .drain_acknowledged_leased_runtime_projection(
+                &leased.id,
+                &admitted_run_id,
+                true,
+                true,
+                0,
+            )
+            .expect("drain via admitted run succeeds")
+            .expect("projection returned");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            provider_run_id,
+            provider_run,
+            output_chunks,
+            completions,
+            ..
+        } = drained.event;
+        assert_eq!(provider_run_id, "provider-run-successor");
+        let run = provider_run.expect("ended successor run included for home rebind");
+        assert_eq!(run.id(), "provider-run-successor");
+        assert_eq!(run.state(), ProviderRunState::Ended);
+        assert!(
+            run.runtime_mcp_auth_token().is_none(),
+            "retained run must never persist runtime auth tokens"
+        );
+        let texts: Vec<String> = output_chunks
+            .into_iter()
+            .map(|c| String::from_utf8_lossy(&c.bytes).into_owned())
+            .collect();
+        assert_eq!(texts, vec!["Answer on successor run".to_string()]);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(
+            completions[0].home_prompt_id.as_deref(),
+            Some("home-prompt-succ")
+        );
+    }
+
+    #[test]
+    fn lost_drain_reply_before_ordinary_restart_is_replayed_after_restart() {
+        let config = worker_config();
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let (leased, run_id, backing_prompt_id) = setup_leased_turn(&mut app, "home-prompt-lost");
+        finish_turn_in_history(
+            &app,
+            &leased,
+            &run_id,
+            &backing_prompt_id,
+            "Answer whose drain reply was lost",
+        );
+        let _ = app.complete_active_prompt(
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+            Some(&run_id),
+        );
+        // Home drains once (advancing history_cursor in SQLite), but the reply is lost (ack stays 0).
+        let first = RemoteLeaseRuntime::new(&mut app)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, false, true, 0)
+            .expect("first drain")
+            .expect("first projection");
+        assert_eq!(first.sequence, 1);
+
+        // Worker restarts before home could acknowledge seq 1.
+        let mut restarted = ordinary_restart(app, &config);
+        let replayed = RemoteLeaseRuntime::new(&mut restarted)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, true, 0)
+            .expect("post-restart replay succeeds")
+            .expect("unacknowledged projection survives ordinary restart");
+        assert_eq!(replayed.sequence, 1);
+        let RelayPeerEvent::LeasedRuntimeProjection { output_chunks, .. } = replayed.event;
+        let texts: Vec<String> = output_chunks
+            .into_iter()
+            .map(|c| String::from_utf8_lossy(&c.bytes).into_owned())
+            .collect();
+        assert_eq!(texts, vec!["Answer whose drain reply was lost".to_string()]);
+    }
+
+    #[test]
+    fn explicitly_destroyed_leased_agent_does_not_serve_finished_turn_after_restart() {
+        let config = worker_config();
+        let mut app = DaemonApp::bootstrap(config.clone()).expect("worker bootstrap");
+        let (leased, run_id, backing_prompt_id) =
+            setup_leased_turn(&mut app, "home-prompt-destroyed");
+        finish_turn_in_history(
+            &app,
+            &leased,
+            &run_id,
+            &backing_prompt_id,
+            "Answer of destroyed agent",
+        );
+        let mut destroyed = false;
+        for _ in 0..40 {
+            match RemoteLeaseRuntime::new(&mut app).destroy_leased_agent(&leased.id) {
+                Ok(()) => {
+                    destroyed = true;
+                    break;
+                }
+                Err(DaemonError::AgentWorkerCleanup { .. }) => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(other) => panic!("destroy leased agent: {other:?}"),
+            }
+        }
+        assert!(destroyed, "leased agent should finish cleanup");
+
+        let mut restarted = ordinary_restart(app, &config);
+        let err = RemoteLeaseRuntime::new(&mut restarted)
+            .drain_acknowledged_leased_runtime_projection(&leased.id, &run_id, true, true, 0)
+            .expect_err("destroyed leased agent must remain absent after restart");
+        assert!(matches!(err, DaemonError::LeasedAgentNotFound { .. }));
+    }
+}

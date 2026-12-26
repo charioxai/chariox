@@ -1098,6 +1098,29 @@ impl RuntimeProviderRun {
         identity
     }
 
+    /// Strips runtime secrets, tokens, environment, MCP configurations, and local handles
+    /// so a run snapshot can be stored durably without leaking credentials.
+    pub fn sanitize_for_durable_projection(&self) -> Self {
+        let state = self.state;
+        let mut identity = self.handover_identity();
+        identity.state = state;
+        identity.runtime_mcp_server_url = None;
+        identity.runtime_mcp_auth_token = None;
+        identity.structured_endpoint = None;
+        identity.mcp_servers.clear();
+        identity.remote_extension_manifest = Default::default();
+        identity.terminal_diagnostic = None;
+        identity
+    }
+
+    /// Public ended-run identity retained so a restarted worker can still deliver a turn
+    /// that already finished before restart.
+    pub fn ended_projection_identity(&self) -> Self {
+        let mut identity = self.sanitize_for_durable_projection();
+        identity.state = ProviderRunState::Ended;
+        identity
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_mcp_servers_for_tests(&mut self, servers: Vec<CharioxMcpServerConfig>) {
         self.mcp_servers = servers;

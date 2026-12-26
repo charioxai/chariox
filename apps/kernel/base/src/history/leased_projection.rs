@@ -131,6 +131,7 @@ pub fn migrate(connection: &mut rusqlite::Connection) -> Result<(), DaemonError>
          CREATE TABLE IF NOT EXISTS leased_projection_cursors (projection_id TEXT PRIMARY KEY, cursor_json TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS leased_projection_pending_keys (key TEXT PRIMARY KEY, projection_id TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS leased_projection_tools (stream_key TEXT PRIMARY KEY, projection_id TEXT NOT NULL, state_json TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS leased_projection_deliveries (leased_agent_id TEXT PRIMARY KEY, delivery_json TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS remote_projection_acknowledgements (delivery_key TEXT PRIMARY KEY, sequence INTEGER NOT NULL);
          CREATE TABLE IF NOT EXISTS pending_leased_accounting (
              session_id TEXT NOT NULL, agent_id TEXT NOT NULL, home_prompt_id TEXT NOT NULL,
@@ -403,6 +404,61 @@ impl OperationalHistoryStore {
                 params![delivery_key, sequence as i64],
             )
             .map_err(|e| operational_history_error("save remote projection acknowledgement", e))?;
+        Ok(())
+    }
+
+    pub fn load_leased_projection_delivery(
+        &self,
+        leased_agent_id: &str,
+    ) -> Result<Option<String>, DaemonError> {
+        self.ensure_leased_projection_schema()?;
+        let connection = self.lock_read_connection(None)?;
+        connection
+            .query_row(
+                "SELECT delivery_json FROM leased_projection_deliveries WHERE leased_agent_id = ?1",
+                [leased_agent_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| operational_history_error("load leased projection delivery", e))
+    }
+
+    pub fn save_leased_projection_delivery(
+        &self,
+        leased_agent_id: &str,
+        delivery_json: &str,
+    ) -> Result<(), DaemonError> {
+        self.ensure_leased_projection_schema()?;
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|e| operational_history_error("lock leased projection delivery", e))?;
+        connection
+            .execute(
+                "INSERT INTO leased_projection_deliveries (leased_agent_id, delivery_json)
+                 VALUES (?1, ?2)
+                 ON CONFLICT(leased_agent_id) DO UPDATE SET delivery_json = excluded.delivery_json",
+                params![leased_agent_id, delivery_json],
+            )
+            .map_err(|e| operational_history_error("save leased projection delivery", e))?;
+        Ok(())
+    }
+
+    pub fn delete_leased_projection_delivery(
+        &self,
+        leased_agent_id: &str,
+    ) -> Result<(), DaemonError> {
+        self.ensure_leased_projection_schema()?;
+        let connection = self
+            .connection
+            .lock()
+            .map_err(|e| operational_history_error("lock leased projection delivery cleanup", e))?;
+        connection
+            .execute(
+                "DELETE FROM leased_projection_deliveries WHERE leased_agent_id = ?1",
+                [leased_agent_id],
+            )
+            .map_err(|e| operational_history_error("delete leased projection delivery", e))?;
         Ok(())
     }
 

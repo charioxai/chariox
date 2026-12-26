@@ -18,12 +18,41 @@ impl RemoteLeaseRuntime<'_> {
             operation: "read leased turn accounting",
             message: message.into(),
         };
-        let leased = self
-            .app
-            .leased_agents
-            .get(leased_agent_id)
-            .cloned()
-            .ok_or_else(|| unavailable("leased agent is not present"))?;
+        let Some(leased) = self.app.leased_agents.get(leased_agent_id).cloned() else {
+            let turn = self
+                .find_finished_leased_turn_for_prompt(leased_agent_id, home_prompt_id)?
+                .filter(|turn| {
+                    turn.final_provider_run_id == provider_run_id
+                        || turn.admitted_provider_run_id == provider_run_id
+                })
+                .ok_or_else(|| unavailable("leased agent is not present"))?;
+            self.acknowledge_leased_runtime_projection(leased_agent_id, acknowledged);
+            let settled_turn = report::latest(
+                &self.app.operational_history,
+                &turn.binding.backing_session_id,
+                &turn.backing_prompt_id,
+                &turn.final_provider_run_id,
+            )?
+            .ok_or_else(|| unavailable("the admitted turn has no settled accounting record yet"))?;
+            if settled_turn.agent_id != turn.binding.backing_agent_id {
+                return Err(unavailable(
+                    "ledger belongs to a different worker agent or provider",
+                ));
+            }
+            if !settled_turn.completed {
+                return Err(unavailable(
+                    "accounting for the admitted turn has not settled",
+                ));
+            }
+            return Ok(crate::transport::relay_peer::LeasedTurnAccounting {
+                home_prompt_id: home_prompt_id.into(),
+                provider_run_id: turn.final_provider_run_id,
+                provider: settled_turn.provider,
+                model: Some(settled_turn.model),
+                usage: settled_turn.usage,
+                provider_counters: settled_turn.provider_counters,
+            });
+        };
         if !self.app.execution_leases.contains_key(&leased.lease_id) {
             return Err(unavailable("execution lease is not present"));
         }

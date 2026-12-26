@@ -12,7 +12,8 @@ use crate::transport::relay_peer::RelayPeerEvent;
 
 use super::RemoteLeaseRuntime;
 
-// A hot reload hands it over with its leased agent, so the home's retry finds it there too.
+// A hot reload hands it over with its leased agent, and durable operational history keeps it
+// across ordinary worker restarts so an unacknowledged projection is never lost on the wire.
 #[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct LeasedProjectionDelivery {
     last_sequence: u64,
@@ -21,11 +22,40 @@ pub struct LeasedProjectionDelivery {
     /// A row is stored first and goes out live after that, so a drain can fall between the two.
     #[serde(default)]
     rows_sent_from_history: BTreeSet<u64>,
+    /// Completion keys already emitted for this leased agent, persisted across ordinary restarts.
+    #[serde(default)]
+    projected_completion_keys: BTreeSet<String>,
 }
 
 impl LeasedProjectionDelivery {
     pub fn row_sent_from_history(&mut self, sequence: u64) {
         self.rows_sent_from_history.insert(sequence);
+    }
+
+    pub fn note_projected_completion(&mut self, completion_key: &str) {
+        self.projected_completion_keys
+            .insert(completion_key.to_string());
+    }
+
+    pub fn is_completion_projected(&self, completion_key: &str) -> bool {
+        self.projected_completion_keys.contains(completion_key)
+    }
+
+    pub fn has_unacknowledged_for_run(&self, provider_run_id: &str) -> bool {
+        self.unacknowledged
+            .as_ref()
+            .is_some_and(|retained| retained.provider_run_id == provider_run_id)
+    }
+
+    fn sanitized_for_durable_storage(&self) -> Self {
+        let mut copy = self.clone();
+        if let Some(retained) = copy.unacknowledged.as_mut() {
+            let RelayPeerEvent::LeasedRuntimeProjection { provider_run, .. } = &mut retained.event;
+            if let Some(run) = provider_run.as_mut() {
+                *run = run.sanitize_for_durable_projection();
+            }
+        }
+        copy
     }
 
     /// Takes the rows already sent from history out of a live record. False when nothing is left.
@@ -66,10 +96,50 @@ pub struct DrainedLeasedProjection {
 
 impl RemoteLeaseRuntime<'_> {
     pub fn projection_delivery(&mut self, leased_agent_id: &str) -> &mut LeasedProjectionDelivery {
+        if !self
+            .app
+            .leased_projection_deliveries
+            .contains_key(leased_agent_id)
+        {
+            let loaded = self
+                .app
+                .operational_history_store()
+                .load_leased_projection_delivery(leased_agent_id)
+                .ok()
+                .flatten()
+                .and_then(|json| serde_json::from_str::<LeasedProjectionDelivery>(&json).ok())
+                .unwrap_or_default();
+            self.app
+                .leased_projection_deliveries
+                .insert(leased_agent_id.to_string(), loaded);
+        }
         self.app
             .leased_projection_deliveries
             .entry(leased_agent_id.to_string())
             .or_default()
+    }
+
+    fn persist_projection_delivery(&self, leased_agent_id: &str) {
+        let Some(delivery) = self.app.leased_projection_deliveries.get(leased_agent_id) else {
+            return;
+        };
+        let sanitized = delivery.sanitized_for_durable_storage();
+        if let Ok(json) = serde_json::to_string(&sanitized) {
+            if let Err(error) = self
+                .app
+                .operational_history_store()
+                .save_leased_projection_delivery(leased_agent_id, &json)
+            {
+                crate::logging::warn_with_fields(
+                    "daemon.remote_lease",
+                    "could not persist leased projection delivery state",
+                    serde_json::json!({
+                        "leased_agent_id": leased_agent_id,
+                        "error": error.to_string(),
+                    }),
+                );
+            }
+        }
     }
 
     /// Reuse the ordinary delivery acknowledgement without consuming another batch.
@@ -79,13 +149,17 @@ impl RemoteLeaseRuntime<'_> {
         acknowledged: u64,
     ) {
         let delivery = self.projection_delivery(leased_agent_id);
-        delivery.last_sequence = delivery.last_sequence.max(acknowledged);
-        if delivery
+        let prev_seq = delivery.last_sequence;
+        let cleared = delivery
             .unacknowledged
             .as_ref()
-            .is_some_and(|retained| retained.sequence <= acknowledged)
-        {
+            .is_some_and(|retained| retained.sequence <= acknowledged);
+        delivery.last_sequence = delivery.last_sequence.max(acknowledged);
+        if cleared {
             delivery.unacknowledged = None;
+        }
+        if cleared || (delivery.last_sequence != prev_seq && delivery.unacknowledged.is_some()) {
+            self.persist_projection_delivery(leased_agent_id);
         }
     }
 
@@ -99,22 +173,30 @@ impl RemoteLeaseRuntime<'_> {
         acknowledged: u64,
     ) -> Result<Option<DrainedLeasedProjection>, DaemonError> {
         self.acknowledge_leased_runtime_projection(leased_agent_id, acknowledged);
-        let delivery = self
+        let retained = self
             .app
             .leased_projection_deliveries
             .get(leased_agent_id)
-            .expect("acknowledgement retains delivery state");
+            .and_then(|delivery| delivery.unacknowledged.clone());
         // A projection of another run is from a turn the home has already settled
-        // without it; the home only applies projections for the run it asks about.
-        if let Some(retained) = delivery
-            .unacknowledged
-            .as_ref()
-            .filter(|retained| retained.provider_run_id == provider_run_id)
-        {
-            return Ok(Some(DrainedLeasedProjection {
-                event: retained.event.clone(),
-                sequence: retained.sequence,
-            }));
+        // without it; the home only applies projections for the run it asks about
+        // (or a verified successor run of a finished turn after worker restart).
+        if let Some(retained) = retained {
+            let matches_run = retained.provider_run_id == provider_run_id
+                || (!self.app.leased_agents.contains_key(leased_agent_id)
+                    && self
+                        .retained_unacknowledged_matches_finished_run(
+                            leased_agent_id,
+                            provider_run_id,
+                            &retained.provider_run_id,
+                        )
+                        .unwrap_or(false));
+            if matches_run {
+                return Ok(Some(DrainedLeasedProjection {
+                    event: retained.event,
+                    sequence: retained.sequence,
+                }));
+            }
         }
         let Some((_target_daemon_id, event)) = self.drain_leased_runtime_projection_with_recovery(
             leased_agent_id,
@@ -133,6 +215,7 @@ impl RemoteLeaseRuntime<'_> {
             provider_run_id: provider_run_id.to_string(),
             event: event.clone(),
         });
+        self.persist_projection_delivery(leased_agent_id);
         Ok(Some(DrainedLeasedProjection { event, sequence }))
     }
 }
