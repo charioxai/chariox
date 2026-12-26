@@ -8550,4 +8550,65 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
   expanded = true;
   const p2 = await mirror.materialize(world, stream, null, 3, false);
   assert.deepEqual(p2.map(r => r.key), ['r2', 'r3'], 'next packet ships the remaining off-screen active faces r2 and r3');
+
+  // Pipelined bulk-reset guard: canExpandViewportFonts waits until bulkReady AND acked >= viewportFontSeq.
+  const pipeStream = {
+    issued: 2, resetAt: 1, bulkSeq: 1, acked: 0, viewportFirst: true, fontRequirements: true,
+    viewportFontSeq: 2, viewportFontsPending: false, viewportFontsExpanded: false,
+    resources: new Map([['r2', makeEntry('r2')]]), frameSlots: new Map(), movedAt: 0, inputAt: 0,
+  };
+  assert.equal(mirror.canExpandViewportFonts(pipeStream), false, 'pipelined credit before ack must not expand op:fonts');
+  pipeStream.acked = 1;
+  assert.equal(mirror.canExpandViewportFonts(pipeStream), false, 'reset ack alone (before viewportFontSeq ack) must not expand op:fonts');
+  pipeStream.acked = 2;
+  assert.equal(mirror.canExpandViewportFonts(pipeStream), true, 'once viewportFontSeq is acked and bulkReady holds, op:fonts expands');
+
+  // Early-return budget exhaustion on slot 0 while slot 1 still has a due viewport font must keep viewportFontsPending true.
+  const big = k => ({ key: k, kind: 'font', url: `https://example.test/${k}.woff2`, state: 'ok', sent: false, tries: 0, resource: { key: k, resource_id: k, mime_type: 'font/woff2', data_base64: 'A'.repeat(512 * 1024) } });
+  const slot1Entry = { ...makeEntry('r1000001'), key: 'r1000001', slot: 1, resource: payload('r1000001') };
+  const multiStream = {
+    issued: 1, resetAt: 1, acked: 1, bulkSeq: 1, viewportFirst: true, fontRequirements: true,
+    resources: new Map([['r1', big('r1')], ['r2', makeEntry('r2')], ['r1000001', slot1Entry], ['r1000002', { ...makeEntry('r1000002'), key: 'r1000002', slot: 1 }]]),
+    frameSlots: new Map([[1, { child: { ref: 'child1' } }]]), movedAt: 0, inputAt: 0,
+  };
+  mirror.evaluate = async (_, expr) => {
+    if (expr.includes('obs.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1'] };
+    if (expr.includes('child1.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1'] };
+    if (expr.includes('.loadedCount()')) return 4;
+    return null;
+  };
+  const mp1 = await mirror.materialize(world, multiStream, null, 4, false);
+  assert.deepEqual(mp1.map(r => r.key), ['r1']);
+  assert.equal(multiStream.viewportFontsPending, true, 'early budget return must still mark viewportFontsPending true when slot 1 viewport font remains unsent');
+  assert.equal(mirror.canExpandViewportFonts({ ...multiStream, acked: 2 }), false, 'must not expand while viewportFontsPending is true');
+
+  // Auto-clear viewportFontOnly when all loaded faces are visible (zero per-drain layout thrash).
+  let rectReads = 0;
+  const body2 = mkEl('body', 'Direct body text', { x: 0, y: 0, width: 768, height: 842, top: 0, left: 0, right: 768, bottom: 842 }, { fontFamily: 'Inter, sans-serif', fontWeight: '400', fontStyle: 'normal', visibility: 'visible' });
+  body2.getBoundingClientRect = () => { rectReads++; return { x: 0, y: 0, width: 768, height: 842, top: 0, left: 0, right: 768, bottom: 842 }; };
+  const html2 = mkEl('html', '', { x: 0, y: 0, width: 768, height: 842, top: 0, left: 0, right: 768, bottom: 842 }, {});
+  html2.childNodes.push(body2); body2.parentNode = html2;
+  const fA = { family: 'Inter', style: 'normal', weight: '400', stretch: '100%', unicodeRange: 'U+0000-00FF', status: 'loaded' };
+  const doc2 = {
+    nodeType: 9, documentElement: html2, head: mkEl('head', '', { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }, {}), body: body2, childNodes: [html2], title: 'AllVis', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: Object.assign(new Set([fA, { ...fA, weight: '400' }]), { status: 'loaded', addEventListener() {} }),
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body2,
+    getSelection: () => null, getElementsByTagName: () => [html2, body2], querySelectorAll: () => [],
+    addEventListener() {}, removeEventListener() {},
+  };
+  html2.ownerDocument = doc2; body2.ownerDocument = doc2; body2.getElementsByTagName = () => [];
+  const win2 = {
+    ...win, document: doc2,
+    get scrollX() { return 0; }, get scrollY() { return 0; },
+  };
+  win2.window = win2; win2.top = win2; win2.globalThis = win2; doc2.defaultView = win2;
+  vm.runInNewContext(mirror2ObserverExpression(), win2);
+  const obs2 = win2.__charioxMirror2.get('vp2');
+  obs2.snapshot([], { viewport_first: true });
+  const readsAfterSnap = rectReads;
+  obs2.drain();
+  obs2.drain();
+  assert.equal(rectReads, readsAfterSnap, 'non-narrowed viewport_first page must auto-clear viewportFontOnly and never re-scan layout on subsequent drains');
+  obs2.dispose();
 });

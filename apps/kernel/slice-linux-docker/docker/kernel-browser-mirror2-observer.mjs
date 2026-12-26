@@ -2259,14 +2259,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       let anyChanged = false;
       for (const [id, root] of roots) {
         if (root.nodeType !== 9) continue;
-        const required = fontRequirements(root, fontDescriptor, sha256), signature = JSON.stringify(required);
+        const required = rootFontRequirements(root), signature = JSON.stringify(required);
         const key = `${signature}|${complete()}`;
         if (updateAbsentRoot(id, root, key)) anyChanged = true;
       }
       return anyChanged;
     };
-    let viewportFontOnly = false, viewportFontScroll = [0, 0];
-    const SKIP_FONT_SCAN = new Set(['head', 'meta', 'link', 'style', 'script', 'noscript', 'template', 'title', 'base', 'param', 'source', 'track', 'br', 'hr', 'wbr', 'img', 'video', 'audio', 'canvas', 'iframe', 'svg', 'path', 'circle', 'ellipse', 'rect', 'line', 'polyline', 'polygon', 'defs', 'clippath', 'lineargradient', 'radialgradient', 'stop', 'use', 'g', 'mask', 'symbol', 'marker', 'pattern', 'filter']);
+    let viewportFontOnly = false, viewportFontScroll = [0, 0], viewportFontCache = null;
+    const SKIP_FONT_SCAN = new Set(['head', 'meta', 'link', 'style', 'script', 'noscript', 'template', 'title', 'base', 'param', 'source', 'track', 'br', 'hr', 'wbr', 'img', 'video', 'audio', 'canvas', 'iframe', 'path', 'circle', 'ellipse', 'rect', 'line', 'polyline', 'polygon', 'defs', 'clippath', 'lineargradient', 'radialgradient', 'stop', 'use', 'g', 'mask', 'symbol', 'marker', 'pattern', 'filter']);
     const parseWeightBounds = raw => {
       const parts = normalizeFontWeight(raw).split(' ').map(Number).filter(Number.isFinite);
       if (!parts.length) return [400, 400];
@@ -2318,27 +2318,35 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       };
       const queue = [root.body ?? root.documentElement], deadline = performance.now() + 15;
       let scanned = 0, truncated = false;
+      const visitFontEl = el => {
+        if (++scanned > 2500 || ((scanned & 63) === 0 && performance.now() > deadline)) { truncated = true; return; }
+        if (el.shadowRoot && queue.length < 64) queue.push(el.shadowRoot);
+        if (SKIP_FONT_SCAN.has(el.localName?.toLowerCase())) return;
+        const r = el.getBoundingClientRect();
+        if (!(r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw)) return;
+        let text = '';
+        for (const child of el.childNodes) if (child.nodeType === 3 && child.data.trim()) text += child.data;
+        if (!text && (el.localName === 'input' || el.localName === 'textarea') && el.type !== 'hidden') {
+          text = (secretElement(el) || el.type === 'password' ? '\u2022' : (el.value || '')) + (el.placeholder || '');
+        }
+        if (text) recordStyle(view.getComputedStyle(el), text);
+        for (const pseudo of ['::before', '::after']) {
+          const pcs = view.getComputedStyle(el, pseudo);
+          const content = pcs?.content;
+          if (content && (content.startsWith('"') || content.startsWith("'")) && content.length > 2) {
+            recordStyle(pcs, content.slice(1, -1));
+          }
+        }
+      };
       for (let q = 0; q < queue.length; q++) {
         const container = queue[q];
-        if (!container || typeof container.getElementsByTagName !== 'function') continue;
+        if (!container) continue;
+        if (container.nodeType === 1) { visitFontEl(container); if (truncated) break; }
+        if (typeof container.getElementsByTagName !== 'function') continue;
         const all = container.getElementsByTagName('*');
         for (const el of all) {
-          if (++scanned > 2500 || ((scanned & 63) === 0 && performance.now() > deadline)) { truncated = true; break; }
-          if (el.shadowRoot && queue.length < 64) queue.push(el.shadowRoot);
-          if (SKIP_FONT_SCAN.has(el.localName?.toLowerCase())) continue;
-          const r = el.getBoundingClientRect();
-          if (!(r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw)) continue;
-          let text = '';
-          for (const child of el.childNodes) if (child.nodeType === 3 && child.data.trim()) text += child.data;
-          if (!text && (el.localName === 'input' || el.localName === 'textarea') && el.type !== 'hidden') text = (el.type === 'password' ? '\u2022' : (el.value || '')) + (el.placeholder || '');
-          if (text) recordStyle(view.getComputedStyle(el), text);
-          for (const pseudo of ['::before', '::after']) {
-            const pcs = view.getComputedStyle(el, pseudo);
-            const content = pcs?.content;
-            if (content && (content.startsWith('"') || content.startsWith("'")) && content.length > 2) {
-              recordStyle(pcs, content.slice(1, -1));
-            }
-          }
+          visitFontEl(el);
+          if (truncated) break;
         }
         if (truncated) break;
       }
@@ -2367,15 +2375,31 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return matched.size && matched.size < loadedFaces.length ? matched : null;
     };
-    const viewportFontScrolled = () => scrollX !== viewportFontScroll[0] || scrollY !== viewportFontScroll[1];
-    const expandFontRequirements = () => { viewportFontOnly = false; return true; };
-    const rootFontRequirements = root => {
-      if (viewportFontOnly && viewportFontScrolled()) viewportFontOnly = false;
-      const only = viewportFontOnly && root === document ? viewportFontFaces(root) : null;
-      return fontRequirements(root, fontDescriptor, sha256, only);
+    // Check cachedScroll (never synchronous scrollX/scrollY) so urgent non-scroll echoes avoid forced layout.
+    const viewportFontScrolled = () => cachedScroll[0] !== viewportFontScroll[0] || cachedScroll[1] !== viewportFontScroll[1];
+    const clearViewportFontOnly = () => { viewportFontOnly = false; viewportFontCache = null; };
+    const resolveViewportFaces = root => {
+      if (!viewportFontOnly || root !== document) return null;
+      if (viewportFontScrolled()) { clearViewportFontOnly(); return null; }
+      const fonts = root?.fonts;
+      if (!fonts) return null;
+      let count = 0;
+      for (const font of fonts) if (font.status === 'loaded' || font.status === 'loading') count++;
+      const status = fonts.status;
+      if (viewportFontCache && viewportFontCache.status === status && viewportFontCache.count === count) return viewportFontCache.faces;
+      const faces = viewportFontFaces(root);
+      if (!faces) {
+        if (status === 'loaded' && root.readyState !== 'loading') clearViewportFontOnly();
+        else viewportFontCache = { status, count, faces: null };
+        return null;
+      }
+      viewportFontCache = { status, count, faces };
+      return faces;
     };
+    const expandFontRequirements = () => { clearViewportFontOnly(); return true; };
+    const rootFontRequirements = root => fontRequirements(root, fontDescriptor, sha256, resolveViewportFaces(root));
     const fontOps = (ops, force = false, scanAbsent = true) => {
-      if (viewportFontOnly && viewportFontScrolled()) viewportFontOnly = false;
+      if (viewportFontOnly && viewportFontScrolled()) clearViewportFontOnly();
       const due = scanAbsent && stacksDue();
       if (due || (force && scanAbsent)) { stacksDirty = false; stacksScannedAt = performance.now(); }
       else if (force && !scanAbsent) { stacksDirty = true; stacksMarkedAt = performance.now() - 350; armStacks(); }
@@ -2407,7 +2431,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const resetTargets = () => { targets = new Set(); return true; };
     // Full snapshot: forget every id. Resource keys stay stable per document.
     const snapshot = (known = [], options = {}) => {
-      retained = new Set(known); viewportFirst = options.viewport_first === true; viewportFontOnly = viewportFirst; viewportFontScroll = [scrollX, scrollY]; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
+      retained = new Set(known); viewportFirst = options.viewport_first === true; viewportFontOnly = viewportFirst; viewportFontCache = null; viewportFontScroll = [scrollX, scrollY]; cachedScroll = [scrollX, scrollY]; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
       observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
       clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
       valueStale = [];
@@ -3961,11 +3985,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const unhashed = url => { const at = url.indexOf('#'); return at < 0 ? url : url.slice(0, at); };
     const activeFontKeys = () => {
       if (!fontFaceDescriptors.size) return { active: [], viewport: [] };
-      if (viewportFontOnly && viewportFontScrolled()) viewportFontOnly = false;
+      if (viewportFontOnly && viewportFontScrolled()) clearViewportFontOnly();
       const active = new Set(), viewport = new Set();
       let narrowed = false;
       for (const doc of resourceDocuments()) {
-        const vpFaces = viewportFontOnly && doc === document ? viewportFontFaces(doc) : null;
+        const vpFaces = resolveViewportFaces(doc);
         if (vpFaces) narrowed = true;
         for (const font of doc.fonts ?? []) {
           if (font.status !== 'loaded' && font.status !== 'loading') continue;

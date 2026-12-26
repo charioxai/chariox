@@ -896,7 +896,8 @@ export class Mirror2 {
     if (command.after_sequence > 0 && command.after_sequence <= (stream.issued ?? 0)) {
       const prevAcked = stream.acked ?? 0;
       stream.acked = Math.max(prevAcked, command.after_sequence);
-      if ((stream.bulkSeq ?? 0) > prevAcked && stream.acked >= stream.bulkSeq) this.wake(stream);
+      if ((stream.bulkSeq ?? 0) > prevAcked && stream.acked >= stream.bulkSeq
+        || (stream.viewportFontSeq ?? 0) > prevAcked && stream.acked >= stream.viewportFontSeq) this.wake(stream);
     }
     // A reset credit (lost base) must not queue behind a waiting long poll.
     if (command.after_sequence === 0 || resend || command.flush) this.hurry(stream);
@@ -1281,7 +1282,7 @@ export class Mirror2 {
     } else {
     const moveWatch = this.host.browser.whenDocumentMoves?.(tab.target_id, tab.document_id);
     try {
-      if (!reset && !stream.viewportFontsExpanded && (stream.viewportFontSeq ?? 0) >= (stream.resetAt ?? 0) && (stream.resetAt ?? 0) > 0 && !stream.viewportFontsPending) {
+      if (!reset && this.canExpandViewportFonts(stream)) {
         await this.evaluate(world, `${world.ref}.expandFontRequirements()`).catch(() => {});
         stream.viewportFontsExpanded = true;
       }
@@ -1315,6 +1316,16 @@ export class Mirror2 {
       prunedOnly = !reset && this.prunedSheetsOnly(stream, source);
       resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : (this.bulkReady(stream) || this.initialFontsReady(stream)) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded, !this.bulkReady(stream)) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
+      const expandViewportFonts = async () => {
+        if (!this.canExpandViewportFonts(stream)) return false;
+        await this.evaluate(world, `${world.ref}.expandFontRequirements()`).catch(() => {});
+        stream.viewportFontsExpanded = true;
+        const expanded = await processDelta(await this.evaluate(world, `${world.ref}.drain()`, false, undefined, true));
+        assertNotCancelled(signal);
+        if (expanded.resync) { reset = true; source = await read(); this.register(stream, source); return true; }
+        this.register(stream, expanded); source = this.merge(source, expanded);
+        return false;
+      };
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
       while (!reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !(yieldable && stream.regionWaiting > 0) && !moved()) {
@@ -1323,6 +1334,7 @@ export class Mirror2 {
         await this.syncScriptFonts(world, tab);
         // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
         // arrived during the await delivers pending sheets or resources immediately instead of parking.
+        if (await expandViewportFonts()) break;
         if (this.sheetsDue(stream)) break;
         if (this.bulkReady(stream) && !this.inputBurst(stream)) {
           resources = await this.materialize(world, stream, null, source.loaded);
@@ -1343,6 +1355,7 @@ export class Mirror2 {
         if (more.resync) { reset = true; source = await read(); this.register(stream, source); break; }
         this.register(stream, more); source = this.merge(source, more);
         if (this.empty(stream, source)) {
+          if (await expandViewportFonts()) break;
           await this.refreshFonts(stream, world);
           resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : this.initialFontsReady(stream) ? await this.materialize(world, stream, 'font', more.loaded, true) : [];
         }
@@ -1758,6 +1771,12 @@ export class Mirror2 {
       && !this.recentInput(stream)
       && this.fontsDue(stream);
   }
+  canExpandViewportFonts(stream) {
+    if (stream.viewportFontsExpanded || !stream.viewportFirst || !(stream.resetAt > 0) || stream.viewportFontsPending) return false;
+    if (!this.bulkReady(stream)) return false;
+    if ((stream.viewportFontSeq ?? 0) >= stream.resetAt) return (stream.acked ?? 0) >= stream.viewportFontSeq;
+    return !this.fontsDue(stream) && (stream.acked ?? 0) >= stream.resetAt;
+  }
   sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
   // Pruned first-paint full copies already have every active selector on the viewer; let ready
   // fonts and in-viewport images complete handover before shipping unused full CSS rules.
@@ -1924,7 +1943,7 @@ export class Mirror2 {
     // Ahead of pruned CSS (and on the post-reset active-font fast path) only what the screen shows goes:
     // viewport/active fonts (and visible images when kind is null), never jumbo or unused fonts.
     const hasDueViewportFonts = hasViewportFonts && [...worlds.keys()].some(slot => dueFor(slot, 'viewport-font').length > 0);
-    if (hasViewportFonts && !hasDueViewportFonts && stream.viewportFirst && !stream.viewportFontsExpanded && (stream.resetAt ?? 0) > 0) {
+    if ((!hasViewportFonts || !hasDueViewportFonts) && stream.viewportFirst && !stream.viewportFontsExpanded && (stream.resetAt ?? 0) > 0) {
       stream.viewportFontsPending = false;
       stream.viewportFontSeq = Math.max(stream.viewportFontSeq ?? 0, stream.resetAt);
     }
@@ -1942,22 +1961,25 @@ export class Mirror2 {
         // What the screen shows, the main document's own images then the child frames', precedes everything off screen.
         steps = [{ slot: 0, viewportOnly: true }, ...(shownOnly ? visible : [...visible, 0, ...children.filter(slot => !areas.has(slot))]).map(slot => ({ slot, viewportOnly: false }))];
       }
-      for (const { slot, viewportOnly } of steps) {
-        const remaining = room(pass);
-        if (remaining <= 0) return out;
-        const due = dueFor(slot, pass);
-        if (due.length) {
-          const before = out.length;
-          out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'viewport-font' || pass === 'active-font' }));
-          if (out.length > before) {
-            if (pass === 'viewport-font') stream.viewportFontSeq = stream.issued + 1;
-            if (pass === 'viewport-font' || pass === 'active-font') stream.activeFontSeq = stream.issued + 1;
-            if (pass === 'viewport-font' || pass === 'active-font' || pass === 'font') stream.initialFontSeq = stream.issued + 1;
+      try {
+        for (const { slot, viewportOnly } of steps) {
+          const remaining = room(pass);
+          if (remaining <= 0) return out;
+          const due = dueFor(slot, pass);
+          if (due.length) {
+            const before = out.length;
+            out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'viewport-font' || pass === 'active-font' }));
+            if (out.length > before) {
+              if (pass === 'viewport-font') stream.viewportFontSeq = stream.issued + 1;
+              if (pass === 'viewport-font' || pass === 'active-font') stream.activeFontSeq = stream.issued + 1;
+              if (pass === 'viewport-font' || pass === 'active-font' || pass === 'font') stream.initialFontSeq = stream.issued + 1;
+            }
           }
         }
-      }
-      if (pass === 'viewport-font') {
-        stream.viewportFontsPending = [...worlds.keys()].some(slot => dueFor(slot, 'viewport-font').length > 0);
+      } finally {
+        if (pass === 'viewport-font') {
+          stream.viewportFontsPending = [...worlds.keys()].some(slot => dueFor(slot, 'viewport-font').length > 0);
+        }
       }
     }
     return out;
