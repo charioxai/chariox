@@ -1244,7 +1244,7 @@ export class Mirror2 {
         const projected = this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...(frames.sheetOps ?? []), ...sheetOps]), resources: [...snap.resources, ...sheetFonts, ...(frames.resources ?? [])] });
         if (resetActiveFonts) projected.resetActiveFonts = resetActiveFonts;
         const resetViewportCodes = resetActiveFonts ? (Array.isArray(resetActiveFonts.viewport_codes) ? resetActiveFonts.viewport_codes : null) : (Array.isArray(snap.viewport_codes) ? snap.viewport_codes : null);
-        if (resetViewportCodes) projected.viewport_codes = resetViewportCodes;
+        projected.viewport_codes = resetViewportCodes;
         return projected;
       }
       return processDelta(await drain());

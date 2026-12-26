@@ -9133,7 +9133,69 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
   iconScanElements = Array.from({ length: 5005 }, () => iconEl);
   const truncSnap = iconObs.snapshot([], { viewport_first: true });
   assert.equal(truncSnap.viewport_codes, undefined, 'truncated viewport scan omits viewport_codes to avoid partial icon subsetting');
+  // Descendants of a display:none element are skipped without calling getComputedStyle or leaking hidden ::before glyphs.
+  const hiddenParent = {
+    nodeType: 1, localName: 'div', tagName: 'DIV', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], children: [], ownerDocument: iconDoc, parentNode: iconBody,
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }),
+  };
+  const hiddenChild = {
+    nodeType: 1, localName: 'span', tagName: 'SPAN', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], children: [], ownerDocument: iconDoc, parentNode: hiddenParent,
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }),
+  };
+  hiddenParent.childNodes = [hiddenChild]; hiddenParent.children = [hiddenChild];
+  let hiddenChildStyleCalls = 0;
+  const origIconStyle = iconWin.getComputedStyle;
+  iconWin.getComputedStyle = (el, pseudo) => {
+    if (el === hiddenParent) return pseudo ? { content: 'none' } : { display: 'none', visibility: 'visible' };
+    if (el === hiddenChild) { hiddenChildStyleCalls++; return pseudo === '::before' ? { fontFamily: 'IconFont', fontWeight: '400', fontStyle: 'normal', visibility: 'visible', content: '"\uf005"' } : { display: 'inline', visibility: 'visible' }; }
+    return origIconStyle(el, pseudo);
+  };
+  iconScanElements = [iconEl, hiddenParent, hiddenChild];
+  const hiddenSnap = iconObs.snapshot([], { viewport_first: true });
+  assert.equal(hiddenChildStyleCalls, 0, 'display:none subtree skips descendant getComputedStyle calls');
+  assert.ok(!hiddenSnap.viewport_codes.includes(0xf005), 'hidden display:none descendant ::before glyph is excluded');
+  iconWin.getComputedStyle = origIconStyle;
   iconObs.dispose();
+  // When snapshot() carried viewport_codes but the later cross-origin sheet activeFontKeys() omits viewport_codes
+  // (e.g. a same-origin iframe started loading a font in the meantime), reset must clear viewport_codes so resetFonts stays null.
+  const staleVcWorld = { ...wWorld };
+  const staleVcStream = {
+    id: 'stale-vc', wire: 2, tab_id: 't', scope: 'viewer', issued: 0, resetAt: 0, acked: 0, bulkSeq: 0,
+    viewportFirst: true, fontRequirements: true, viewportFontSeq: 0, viewportFontsPending: false, activeFontsPending: false, viewportFontsExpanded: false,
+    document_id: 'D1', policy: wPolicy, fallback: null, world: staleVcWorld,
+    header: {}, sentScroll: [0, 0], loadedCount: -1,
+    resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', movedAt: 0, inputAt: 0, deferredSheets: [],
+  };
+  const staleVcMirror = new Mirror2({ host: ffHost, require: () => staleVcStream, streams: new Map([['stale-vc', staleVcStream]]) });
+  staleVcMirror.world = async () => staleVcWorld;
+  staleVcMirror.syncScriptFonts = async () => {};
+  staleVcMirror.prefetchSheets = () => {};
+  staleVcMirror.askWheelBackground = () => {};
+  staleVcMirror.protectTargets = async () => {};
+  staleVcMirror.markClosedHosts = async () => false;
+  staleVcMirror.frames = { attach: async () => ({ records: [], ops: [], opaque: [] }), drain: async () => ({ ops: [], resources: [], changed: [] }), project: (_s, src) => src };
+  staleVcMirror.tiles = async () => [];
+  staleVcMirror.snapshotOnce = async () => ({
+    root: 'n1', copy: 1,
+    nodes: [{ id: 'n1', parent: null, kind: 'document' }, { id: 'n2', parent: 'n1', kind: 'element', tag: 'body' }],
+    ops: [], sheets: [{ id: 's1', url: 'https://cdn.example/a.css', top: true }], resources: [],
+    scroll: [0, 0], focused: null, focus_visible: false, selection: null, fragment: null,
+    opaque: false, loaded: 1, snapshot_complete: true, snapshot_viewport_complete: true, font_failures: [],
+    viewport_codes: [65],
+  });
+  staleVcMirror.sheetOps = async w => {
+    w.resetActiveFonts = { active: ['r1'], viewport: ['r1'] };
+    w.resetSheetFonts = [{ key: 'r1', url: 'https://cdn.example/icon.woff2', kind: 'font' }];
+    return [];
+  };
+  await staleVcMirror.packet(staleVcStream, { subscription_id: 'stale-vc', generation: 1, after_sequence: 0 }, 'viewer', undefined, Date.now() + 2000);
+  assert.equal(staleVcStream.resetFonts, null, 'activeFontKeys() omitting viewport_codes overrides stale snapshot viewport_codes so resetFonts stays null');
+  staleVcMirror.fontSubsets.close();
   // Layout change between reset and seq=2 bypasses fastFontSeed so tiles() re-captures opaque regions at the new size.
   const resizedStream = {
     id: 'ff-resize', wire: 2, tab_id: 't', scope: 'viewer', issued: 2, resetAt: 2, acked: 1, bulkSeq: 2, initialFontSeq: 0,

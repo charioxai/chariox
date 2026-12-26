@@ -2333,19 +2333,21 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (text) addCodes(text);
       };
       const queue = [root.body ?? root.documentElement], deadline = performance.now() + 80;
+      const hidden = new WeakSet();
       let scanned = 0, visited = 0, truncated = false, hasChildDocFonts = false;
       const visitFontEl = el => {
         if (++visited > 15000 || ((visited & 127) === 0 && performance.now() > deadline)) { truncated = true; return; }
-        if (el.shadowRoot) {
-          if (queue.length < 64) queue.push(el.shadowRoot);
-          else { truncated = true; return; }
-        }
         const tag = el.localName?.toLowerCase();
         if (tag === 'iframe' && root === document && !hasChildDocFonts) {
           try {
             const cd = el.contentDocument;
             if (cd) for (const font of cd.fonts ?? []) if (font.status === 'loaded' || font.status === 'loading') { hasChildDocFonts = true; break; }
           } catch { /* cross-origin iframe */ }
+        }
+        if (el.parentNode && hidden.has(el.parentNode)) { hidden.add(el); return; }
+        if (el.shadowRoot) {
+          if (queue.length < 64) queue.push(el.shadowRoot);
+          else { truncated = true; return; }
         }
         if (SKIP_FONT_SCAN.has(tag)) return;
         if (++scanned > 5000) { truncated = true; return; }
@@ -2355,7 +2357,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (emptyBox) {
           if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) return;
           elCs = view.getComputedStyle(el);
-          if (elCs?.display === 'none') return;
+          if (elCs?.display === 'none') { hidden.add(el); return; }
         } else if (!(r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw)) {
           return;
         }
