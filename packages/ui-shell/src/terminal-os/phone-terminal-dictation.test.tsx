@@ -134,6 +134,10 @@ test("Row 2431: PhoneTerminalKeys renders Dictate button in idle state and swaps
     root.render(<PhoneTerminalKeys ctrl={false} toggle={() => {}} pressKey={() => {}} dictation={{ ...baseDictation, problem: "Microphone permission was denied." }} />)
   })
   assert.equal(host.querySelector("[data-dictation-problem]") !== null, true, "dictation error renders DictationBanner")
+
+  const { phoneTerminalStyles } = await import("./phone-terminal-styles.js")
+  assert.match(phoneTerminalStyles, /\.phone-terminal-keys\[data-terminal-dictating="true"\]\s*\{\s*height:\s*auto;\s*min-height:\s*var\(--touch-target\)/, "dictating terminal key bar allows pill to grow past 44px so 44px Stop/Cancel buttons stay inside the pill border")
+  assert.doesNotMatch(phoneTerminalStyles, /\.phone-terminal-keys\s*>\s*\.dictation-inline\s*\{[^}]*height:\s*100%/, "dictation-inline must not be clamped to 100% of a 44px bar")
 })
 
 test("Row 2431: phone keyboard dictate key shows mic icon for a focused Terminal and dictates into Terminal instead of typing @", async t => {
