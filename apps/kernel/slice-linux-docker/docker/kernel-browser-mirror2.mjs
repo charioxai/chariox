@@ -2788,7 +2788,9 @@ export class Mirror2 {
       boxes = boxes.filter(b => !(b.box[2] > 0 && b.box[3] > 0));
       if (!boxes.length) return [];
     }
-    const scale = this.host.scales.get(tab.tab_id) ?? 1, out = [], shots = [];
+    const pageScale = this.host.scales.get(tab.tab_id) ?? this.host.viewport?.().device_scale_factor ?? 1;
+    const viewerScale = [1, 2].includes(stream.density) && stream.density > pageScale ? stream.density : pageScale;
+    const out = [], shots = [];
     // A still that does not fit what is left of the packet's budget, even at the lowest density, follows at the next refresh.
     // T3: each region's own pixels may take an even share of what is left, so the first of two stills over one box (subvysion:
     // a hidden video under the canvas that paints it) cannot leave the one on top at a lower density; a share it leaves unused
@@ -2807,7 +2809,7 @@ export class Mirror2 {
       // An unloaded <video poster> without native controls paints only its poster, which the viewer already renders from record.res.
       if (b.posterOnly && !stream.realStills.has(b.id)) continue;
       const slot = slotOf(b.id), owner = slot ? stream.frameSlots.get(slot)?.child : world, share = Math.floor(budget / (index < uncovered ? uncovered - index : order.length - index));
-      const own = b.foreign || !owner ? null : await this.evaluate(owner, `${owner.ref}.elementPixels(${JSON.stringify(slot ? localId(b.id) : b.id)},${scale},${share})`, true).catch(() => null);
+      const own = b.foreign || !owner ? null : await this.evaluate(owner, `${owner.ref}.elementPixels(${JSON.stringify(slot ? localId(b.id) : b.id)},${viewerScale},${share})`, true).catch(() => null);
       if (!own) stream.opaqueStills.delete(b.id); // no still of its own this time: it proves nothing
       // YM-C1: a transformed, faded or stacked canvas whose own pixels read clear shows the page through it: a transparent
       // still replaces the viewer's placeholder (its screenshot would hold its compositing, applied again by the mirror).
@@ -2829,7 +2831,11 @@ export class Mirror2 {
     const x0 = Math.max(0, Math.floor(Math.min(...boxes.map(b => area(b)[0])))), y0 = Math.max(0, Math.floor(Math.min(...boxes.map(b => area(b)[1]))));
     const x1 = Math.min(viewport.width, Math.ceil(Math.max(...boxes.map(b => area(b)[0] + area(b)[2])))), y1 = Math.min(viewport.height, Math.ceil(Math.max(...boxes.map(b => area(b)[1] + area(b)[3]))));
     if (x1 <= x0 || y1 <= y0) return out;
-    const clip = { x: x0, y: y0, width: x1 - x0, height: y1 - y0, scale: 1 };
+    // Row 1106: on an unprotected viewport, rasterize opaque tiles at the viewer's density (like viewerDensityStill and
+    // ScreencastRegionCapture) so DPR-2 viewers see crisp 2x closed-shadow/foreign tiles on a DPR-1 Linux desktop.
+    const hasProtected = () => Boolean(this.host.protection?.unknown || this.host.protection?.targets?.length || this.host.browser?.fillTargets?.size);
+    const shotScale = !hasProtected() ? viewerScale : pageScale;
+    const clip = { x: x0, y: y0, width: x1 - x0, height: y1 - y0, scale: shotScale / pageScale };
     const videoLayers = new Map();
     for (const b of boxes) {
       if (b.layers?.length) { videoLayers.set(b.id, b.layers); continue; }
@@ -2841,26 +2847,29 @@ export class Mirror2 {
     }
     const masks = await captureRegionMasks(world.connection, world.sessionId);
     const captured = await this.host.screenshot(tab, clip);
-    const protectedRegions = await masks.afterCapture({ width: viewport.width * scale, height: viewport.height * scale });
-    const decoded = decodePng(captured.data_base64, scale);
-    // Row 532: refuse to slice opaque regions from a screenshot whose physical dimensions disagree with the clip*scale
-    // coordinate space (e.g. a DPR1 surface during a DPR2 tab scale), which would crop another region's pixels into a tile.
-    if (Math.abs(decoded.width - clip.width * scale) > scale || Math.abs(decoded.height - clip.height * scale) > scale) {
+    if (shotScale !== pageScale && hasProtected()) {
       stream.tilesAt = 0; stream.tilesPending = true; return out;
     }
-    const frame = maskPixels(decoded, protectedRegions.map(r => [r.x - clip.x * scale, r.y - clip.y * scale, r.width, r.height]));
+    const protectedRegions = await masks.afterCapture({ width: viewport.width * shotScale, height: viewport.height * shotScale });
+    const decoded = decodePng(captured.data_base64, shotScale);
+    // Row 532: refuse to slice opaque regions from a screenshot whose physical dimensions disagree with the clip*scale
+    // coordinate space (e.g. a DPR1 surface during a DPR2 tab scale), which would crop another region's pixels into a tile.
+    if (Math.abs(decoded.width - clip.width * shotScale) > shotScale || Math.abs(decoded.height - clip.height * shotScale) > shotScale) {
+      stream.tilesAt = 0; stream.tilesPending = true; return out;
+    }
+    const frame = maskPixels(decoded, protectedRegions.map(r => [r.x - clip.x * shotScale, r.y - clip.y * shotScale, r.width, r.height]));
     for (const b of boxes) {
       if (budget <= 0) break;
       const { id, box } = b, [ax, ay, aw, ah] = area(b);
       const left = Math.max(ax, x0), top = Math.max(ay, y0), right = Math.min(ax + aw, x1), bottom = Math.min(ay + ah, y1);
-      const x = Math.floor((left - x0) * scale), y = Math.floor((top - y0) * scale);
-      const w = Math.min(frame.width, Math.ceil((right - x0) * scale)) - x, h = Math.min(frame.height, Math.ceil((bottom - y0) * scale)) - y;
+      const x = Math.floor((left - x0) * shotScale), y = Math.floor((top - y0) * shotScale);
+      const w = Math.min(frame.width, Math.ceil((right - x0) * shotScale)) - x, h = Math.min(frame.height, Math.ceil((bottom - y0) * shotScale)) - y;
       if (w <= 0 || h <= 0) continue;
       let still = regionPixels(frame, x, y, w, h), data;
       const layers = videoLayers.get(id);
       if (layers?.length) still = withoutLayers(still, layers);
       while ((data = encodePng(still.width, still.height, still.pixels)).length > budget && (still.width > 1 || still.height > 1)) still = halvePixels(still);
-      if (data.length <= budget) send(id, { x: x / scale + x0 - box[0], y: y / scale + y0 - box[1], width: w / scale, height: h / scale, data_base64: data });
+      if (data.length <= budget) send(id, { x: x / shotScale + x0 - box[0], y: y / shotScale + y0 - box[1], width: w / shotScale, height: h / shotScale, data_base64: data });
     }
     return out;
   }

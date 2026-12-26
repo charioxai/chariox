@@ -9034,3 +9034,93 @@ test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Ru
   mirror.adoptLeavingPushed(stream, { scroll: [0, 300], ops: [{ op: 'scroll', id: 'n1', scroll: [0, 50] }] });
   assert.deepEqual(ended, [null, 'n1'], 'adoptLeavingPushed must end direct leases on both root and container scroll');
 });
+
+test('Row 1106: tiles() captures closed_shadow and elementPixels at viewer density (DPR2 on DPR1 host)', async () => {
+  const { encodePng, decodePng } = await import('./kernel-browser-pixels.mjs');
+  const size = { width: 768, height: 842 };
+  const boxes = [
+    { id: 'n10', box: [61, 354, 312, 234] },
+    { id: 'n11', box: [0, 0, 0, 0], ink: [69, 619, 630, 201] },
+  ];
+  const evalCalls = [], shots = [];
+  const host = {
+    pageSize: () => size,
+    scales: new Map([['tab', 1]]),
+    protection: { targets: [], values: [], unknown: false },
+    browser: { fillTargets: new Map() },
+    async screenshot(_tab, clip) {
+      shots.push(clip);
+      const pw = Math.round(clip.width * clip.scale), ph = Math.round(clip.height * clip.scale);
+      const pixels = Buffer.alloc(pw * ph * 4);
+      for (let i = 0; i < pixels.length; i += 4) { pixels[i] = 18; pixels[i + 1] = 52; pixels[i + 2] = 86; pixels[i + 3] = 255; }
+      return { data_base64: encodePng(pw, ph, pixels) };
+    },
+  };
+  const mirror = new Mirror2({ host });
+  mirror.opaqueBoxes = async () => boxes;
+  mirror.evaluate = async (_world, expr) => {
+    evalCalls.push(expr);
+    if (expr.includes('elementPixels("n10"')) return { x: 0, y: 0, width: 312, height: 234, data_base64: 'AAAA', opaque: true };
+    if (expr.includes('coveredBy')) return {};
+    return null;
+  };
+  const stream = { frames: new Map(), density: 2 };
+  const tiles = await mirror.tiles({ ref: 'm' }, { tab_id: 'tab' }, stream, true, true);
+  assert.ok(evalCalls.some(e => e.includes('elementPixels("n10",2,')), `elementPixels must request viewer density 2, got ${JSON.stringify(evalCalls)}`);
+  assert.deepEqual(shots, [{ x: 69, y: 619, width: 630, height: 201, scale: 2 }], 'screenshot clip must stay in viewport coords with viewer clip.scale=2');
+  const closedTile = tiles.find(t => t.node_id === 'n11');
+  assert.ok(closedTile, 'closed_shadow tile must be emitted');
+  assert.deepEqual([closedTile.x, closedTile.y, closedTile.width, closedTile.height], [69, 619, 630, 201], 'CSS placement must stay in host-relative CSS coordinates');
+  const decoded = decodePng(closedTile.data_base64, 2);
+  assert.deepEqual([decoded.width, decoded.height], [1260, 402], 'closed_shadow still must carry full 2x physical pixels');
+});
+
+test('Row 1106: tiles() stays on page density when Vault-protected and aborts on mid-capture Vault fill race', async () => {
+  const { encodePng } = await import('./kernel-browser-pixels.mjs');
+  const size = { width: 768, height: 842 };
+  const boxes = [{ id: 'n11', box: [0, 0, 0, 0], ink: [40, 100, 200, 100] }];
+
+  // 1) Vault-protected page keeps page-density scale=1 so captureProtectedPage masks stay on the page-density path.
+  {
+    const shots = [];
+    const host = {
+      pageSize: () => size, scales: new Map([['tab', 1]]),
+      protection: { targets: [{ kind: 'browser', target_id: 'T' }], values: ['secret'], unknown: false },
+      browser: { fillTargets: new Map() },
+      async screenshot(_tab, clip) {
+        shots.push(clip);
+        return { data_base64: encodePng(clip.width, clip.height, Buffer.alloc(clip.width * clip.height * 4, 255)) };
+      },
+    };
+    const mirror = new Mirror2({ host });
+    mirror.opaqueBoxes = async () => boxes;
+    mirror.evaluate = async () => null;
+    const stream = { frames: new Map(), density: 2 };
+    const tiles = await mirror.tiles({ ref: 'm' }, { tab_id: 'tab' }, stream, false, true);
+    assert.deepEqual(shots, [{ x: 40, y: 100, width: 200, height: 100, scale: 1 }], 'Vault-protected page must keep page-density clip');
+    assert.equal(tiles.length, 1);
+  }
+
+  // 2) Mid-capture Vault fill race refuses to emit scaled pixels and schedules retry.
+  {
+    const fillTargets = new Map();
+    const host = {
+      pageSize: () => size, scales: new Map([['tab', 1]]),
+      protection: { targets: [], values: [], unknown: false },
+      browser: { fillTargets },
+      async screenshot(_tab, clip) {
+        fillTargets.set('f1', { target_id: 'T' });
+        const pw = Math.round(clip.width * clip.scale), ph = Math.round(clip.height * clip.scale);
+        return { data_base64: encodePng(pw, ph, Buffer.alloc(pw * ph * 4, 255)) };
+      },
+    };
+    const mirror = new Mirror2({ host });
+    mirror.opaqueBoxes = async () => boxes;
+    mirror.evaluate = async () => null;
+    const stream = { frames: new Map(), density: 2 };
+    const tiles = await mirror.tiles({ ref: 'm' }, { tab_id: 'tab' }, stream, false, true);
+    assert.equal(tiles.length, 0, 'mid-capture Vault fill must abort scaled tile emission');
+    assert.equal(stream.tilesPending, true);
+    assert.equal(stream.tilesAt, 0);
+  }
+});

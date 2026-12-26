@@ -7964,3 +7964,55 @@ test("Row 1835: after a load that comes to nothing the page that stays stands wh
   assert.ok((await to(700)).ms < 1500); assert.ok(await stands(700));
   assert.equal(host.busyInputs.parked("adapter"), 0); assert.equal((await timed(input(snapshot.sequence, { kind: "text", node_id: field, text: "a" }))).outcome, "taken"); assert.equal(await evaluate("document.querySelector('#f').value"), "a");
 }, { "/slow": { type: "text/html", body: "", status: 204, delay_ms: 3000 } }));
+
+test("Row 1106: DPR2 viewer on DPR1 page receives 2x closed_shadow and canvas stills even when scrolled", () => mirrored(
+  `<style>
+    body{margin:0;height:3000px;background:#222}
+    #topDecoy{position:absolute;left:40px;top:200px;width:200px;height:100px;background:#ff0000}
+    #c{position:fixed;left:300px;top:200px;width:120px;height:80px}
+  </style>
+  <div id="topDecoy"></div>
+  <div id="closedHost"></div>
+  <canvas id="c" width="240" height="160"></canvas>
+  <script>
+    const sr = document.getElementById('closedHost').attachShadow({ mode: 'closed' });
+    sr.innerHTML = '<div style="position:fixed;left:40px;top:200px;width:200px;height:100px;background:#123456;color:#fff;font:24px sans-serif">COOKIE</div>';
+    const g = document.getElementById('c').getContext('2d');
+    g.fillStyle = '#00aa55';
+    g.fillRect(0, 0, 240, 160);
+    window.scrollTo(0, 1200);
+  </script>`,
+  async ({ next, evaluate }) => {
+    assert.equal(await evaluate("window.scrollY"), 1200, "page must be scrolled before capture");
+    let closedId = null, canvasId = null, closedTile = null, canvasTile = null;
+    const collectIds = rows => {
+      let cid = 0;
+      for (const row of rows ?? []) {
+        cid += row[0];
+        if (row[4]?.reason === "closed_shadow") closedId = `n${cid}`;
+        if (row[3]?.id === "c") canvasId = `n${cid}`;
+      }
+    };
+    for (let i = 0; i < 12 && (!closedTile || !canvasTile); i++) {
+      const p = await next(i ? 400 : 0);
+      collectIds(p.nodes);
+      for (const op of p.ops ?? []) if (op.op === "children") collectIds(op.nodes);
+      for (const t of p.tiles ?? []) {
+        if (t.node_id === closedId) closedTile = t;
+        if (t.node_id === canvasId) canvasTile = t;
+      }
+    }
+    assert.ok(closedTile, "closed_shadow tile still must arrive");
+    assert.ok(canvasTile, "canvas tile still must arrive");
+    const closedPng = decodePng(closedTile.data_base64, 2);
+    const canvasPng = decodePng(canvasTile.data_base64, 2);
+    assert.deepEqual([closedPng.width, closedPng.height], [400, 200], `closed_shadow must be captured at 2x (got ${closedPng.width}x${closedPng.height})`);
+    assert.deepEqual([canvasPng.width, canvasPng.height], [240, 160], `canvas elementPixels must be captured at 2x (got ${canvasPng.width}x${canvasPng.height})`);
+    // Bottom-right corner of fixed closed_shadow banner (away from white text) must be #123456, NOT #ff0000 decoy at doc y=200!
+    const pxIdx = ((closedPng.height - 10) * closedPng.width + (closedPng.width - 10)) * 4;
+    const rgba = [...closedPng.pixels.subarray(pxIdx, pxIdx + 4)];
+    assert.deepEqual(rgba, [0x12, 0x34, 0x56, 255], `scrolled closed_shadow capture must match fixed banner #123456, not top decoy #ff0000 (got ${JSON.stringify(rgba)})`);
+  },
+  {},
+  { device_scale_factor: 2 },
+));
