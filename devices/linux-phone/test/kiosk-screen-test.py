@@ -3,6 +3,7 @@
 """Unit tests for kiosk_screen.py (Rows 1385 & 1387): power key, lock/blank, wake-on-touch, idle auto-off, Wayland output power."""
 import contextlib
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -1219,12 +1220,134 @@ class KioskScreenTests(unittest.TestCase):
                 self.assertEqual(events, [])
                 self.assertEqual(ctrl.on_cover_release_timeout(7.0), "neutral")
 
-    def test_row_2385_an_unlocked_screen_is_left_to_the_page(self):
+    def _a_waiting_call_on_an_open_phone(self):
         ctrl, events, _scheduled, releases = self._make_controller()
         ctrl.on_page_shows((False, False), 0.0)
+        shown = []
+        ctrl._show_neutral = shown.append
+        ctrl.on_call_waits(True, 6.0)
+        self.assertEqual(ctrl.on_call_ringing(True, 6.0), "hold_awake")
+        self.assertEqual((events, releases[-1:]), ([], [("schedule", ks.NEUTRAL_AFTER_SECS)]), "the page gets its time uncovered")
+        return ctrl, lambda: [event for event in events if event != "cover_committed"], shown
+
+    def test_row_2389_a_call_on_an_open_phone_gets_the_own_picture_when_the_page_hangs(self):
+        ctrl, events, shown = self._a_waiting_call_on_an_open_phone()
+        self.assertEqual(ctrl.on_cover_release_timeout(7.0), "neutral")
+        self.assertEqual((shown, events()), ([True], ["show_cover"]))
+        ctrl.on_page_shows((False, False), 8.0)
+        self.assertTrue(ctrl.cover_neutral, "the same word read again changes nothing")
+        ctrl.on_call_waits(False, 9.0)
+        self.assertEqual(ctrl.on_call_ringing(False, 9.0), "hide_cover")
+        self.assertEqual((shown, events()), ([True], ["show_cover", "hide_cover"]), "no clock on an open phone")
+        self.assertIsNone(ctrl.on_idle_timeout(9999.0), "nor does it go dark")
+
+    def test_row_2389_an_answered_call_stays_on_the_own_picture_until_the_page_draws_it_or_it_ends(self):
+        for what, word, says in (
+            ("the page draws it", lambda ctrl: ctrl.on_page_shows((False, True), 12.0), "drawn"),
+            ("it ends", lambda ctrl: ctrl.on_call_state(False, False, 12.0), "hide_cover"),
+        ):
+            with self.subTest(what):
+                ctrl, events, shown = self._a_waiting_call_on_an_open_phone()
+                ctrl.on_cover_release_timeout(7.0)
+                ctrl.on_call_waits(False, 8.0)
+                self.assertEqual(ctrl.on_call_state(False, True, 8.1), "hold_awake")
+                self.assertEqual((shown, events()), ([True, False], ["show_cover"]))
+                self.assertEqual(word(ctrl), says)
+                ctrl.on_cover_release_timeout(12.0 + ks.GLASS_SETTLE_SECS)
+                self.assertEqual(events(), ["show_cover", "hide_cover"])
+
+    def test_row_2389_a_page_that_draws_the_call_or_need_not_is_never_covered(self):
+        for what, word in (
+            ("the call is drawn", lambda ctrl: ctrl.on_ring_screen_drawn("1", 6.7)),
+            ("the page's title says so", lambda ctrl: ctrl.on_page_shows((False, True), 6.7)),
+            ("the caller gave up", lambda ctrl: ctrl.on_call_ringing(False, 6.7)),
+            ("somebody chose", lambda ctrl: ctrl.on_call_waits(False, 6.7)),
+            ("the page was closed", lambda ctrl: ctrl.on_page_shows(None, 6.7)),
+        ):
+            with self.subTest(what):
+                ctrl, events, _shown = self._a_waiting_call_on_an_open_phone()
+                word(ctrl)
+                ctrl.on_cover_release_timeout(7.0)
+                self.assertEqual(events(), [])
+
+    def test_row_2389_the_page_takes_the_ringing_call_over_from_the_own_picture(self):
+        ctrl, events, _shown = self._a_waiting_call_on_an_open_phone()
+        ctrl.on_cover_release_timeout(7.0)
+        self.assertEqual(ctrl.on_ring_screen_drawn("1", 9.0), "drawn")
+        ctrl.on_page_shows((False, True), 9.02)
+        self.assertEqual(ctrl.on_cover_release_timeout(9.0 + ks.GLASS_SETTLE_SECS), "hide_cover")
+        self.assertEqual(events(), ["show_cover", "hide_cover"])
+
+    def test_row_2389_a_phone_that_locks_during_the_call_keeps_the_picture_and_then_the_clock(self):
+        ctrl, events, shown = self._a_waiting_call_on_an_open_phone()
+        ctrl.on_cover_release_timeout(7.0)
+        ctrl.on_lock_changed(True, True, 8.0)
+        ctrl.on_cover_release_timeout(8.0 + ks.NEUTRAL_AFTER_SECS)
+        ctrl.on_call_waits(False, 10.0)
+        ctrl.on_call_ringing(False, 10.0)
+        self.assertEqual((shown[-1], events()), (False, ["show_cover"]), "the open screen of before the lock never shows")
+
+    def test_row_2389_a_phone_woken_while_it_rings_gets_the_picture_too(self):
+        ctrl, _events, _scheduled, _releases = self._make_controller()
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_power_key(1, 1.0)
+        ctrl.on_power_key(0, 1.1)
         ctrl.on_call_waits(True, 6.0)
         ctrl.on_call_ringing(True, 6.0)
-        self.assertEqual((events, releases), ([], []))
+        self.assertFalse(ctrl.cover_visible)
+        self.assertEqual(ctrl.on_cover_release_timeout(7.0), "neutral")
+
+    def test_row_2389_a_phone_unlocked_in_the_pages_second_gives_it_a_new_one(self):
+        ctrl, events, _scheduled, _releases = self._awake_on_drawn_lock_screen()
+        ctrl.on_call_waits(True, 6.0)
+        ctrl.on_call_ringing(True, 6.0)
+        ctrl.on_lock_changed(False, True, 6.5)
+        self.assertEqual(events, [])
+        self.assertIsNone(ctrl.on_cover_release_timeout(7.0))
+        self.assertEqual(ctrl.on_cover_release_timeout(7.5), "neutral")
+
+    def test_row_2389_a_phone_unlocked_under_the_own_picture_keeps_it(self):
+        for answered in (False, True):
+            with self.subTest(answered=answered):
+                ctrl, events, _scheduled, _releases = self._awake_on_drawn_lock_screen()
+                ctrl.on_call_waits(True, 6.0)
+                ctrl.on_call_ringing(True, 6.0)
+                ctrl.on_cover_release_timeout(7.0)
+                if answered:
+                    ctrl.on_call_state(False, True, 8.0)
+                ctrl.on_lock_changed(False, True, 9.0)
+                self.assertTrue(ctrl.cover_neutral)
+                self.assertNotIn("hide_cover", events)
+                ctrl.on_call_state(False, False, 12.0)
+                self.assertEqual(events[-1], "hide_cover")
+
+    def test_row_2389_the_own_picture_is_back_after_the_display_was_off_during_its_call(self):
+        def power(ctrl, now):
+            ctrl.on_power_key(1, now)
+            ctrl.on_power_key(0, now + 0.1)
+
+        def touch(ctrl, now):
+            ctrl.on_touch(True, now)
+            ctrl.on_touch(False, now + 0.1)
+
+        for pin, the_key_locks, answered, wake in itertools.product((False, True), (False, True), (False, True), (power, touch)):
+            with self.subTest(pin=pin, the_key_locks=the_key_locks, answered=answered, wake=wake.__name__):
+                ctrl, events, shown = self._a_waiting_call_on_an_open_phone()
+                ctrl.on_lock_changed(False, pin, 6.1)
+                ctrl.on_cover_release_timeout(7.1)
+                if answered:
+                    ctrl.on_call_waits(False, 8.0)
+                    ctrl.on_call_state(False, True, 8.0)
+                power(ctrl, 9.0)
+                if the_key_locks:
+                    ctrl.on_lock_changed(True, pin, 9.2)
+                ctrl.on_cover_release_timeout(9.2 + ks.DARK_WITHOUT_LOCK_SCREEN_SECS)
+                self.assertTrue(ctrl.display_off)
+                del shown[:]
+                wake(ctrl, 20.0)
+                ctrl.on_cover_release_timeout(25.0)
+                self.assertEqual((shown, ctrl.cover_neutral), ([not answered], True))
+                self.assertNotIn("hide_cover", events(), "the page that hangs never shows in between")
 
     def test_row_2382_the_lit_mark_is_read_from_the_page_title(self):
         watcher = ks.ToplevelWatcher()
