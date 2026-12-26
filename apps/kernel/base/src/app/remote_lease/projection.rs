@@ -1506,18 +1506,25 @@ impl<'a> RemoteLeaseRuntime<'a> {
             .prompt_owner_active_prompt_for_agent(session_id, agent_id)?
             .is_some();
         for chunk in output_chunks {
-            if home_turn_open
-                && matches!(
-                    chunk.kind,
-                    crate::terminal::TerminalOutputKind::ProviderTool
-                )
-            {
-                crate::transport::flow_control::note_projected_prompt_tool_output(
-                    self.app,
-                    &projected_provider_run_id,
-                    chunk.merge_key.as_deref(),
-                    &chunk.bytes,
-                );
+            if home_turn_open {
+                match chunk.kind {
+                    crate::terminal::TerminalOutputKind::ProviderTool => {
+                        crate::transport::flow_control::note_projected_prompt_tool_output(
+                            self.app,
+                            &projected_provider_run_id,
+                            chunk.merge_key.as_deref(),
+                            &chunk.bytes,
+                        );
+                    }
+                    crate::terminal::TerminalOutputKind::ProviderOutput
+                    | crate::terminal::TerminalOutputKind::ProviderReasoning => {
+                        crate::transport::flow_control::note_prompt_turn_progress(
+                            self.app,
+                            &projected_provider_run_id,
+                        );
+                    }
+                    _ => {}
+                }
             }
             self.app.fan_out_output_for_agent(
                 session_id,
@@ -5273,6 +5280,121 @@ mod mp11_projection_admission_tests {
         assert_eq!(running(&app), Some(("Bash".to_owned(), since)));
         project(&mut app, "completed");
         assert_eq!(running(&app), None);
+    }
+
+    #[test]
+    fn row2252_leased_ephemeral_background_tool_stays_active_until_provider_progress() {
+        let mut app =
+            crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+        let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+            .create_session(crate::session::CreateSessionRequest::new("home", "home"))
+            .unwrap();
+        app.agents
+            .bind_remote_execution(
+                agent.id(),
+                crate::agent::RemoteAgentBinding {
+                    worker_kernel_id: "worker-kernel-1".into(),
+                    worker_machine_id: "worker-machine".into(),
+                    execution_lease_id: "lease".into(),
+                    leased_agent_id: "leased".into(),
+                    active_worker_provider_run_id: Some("run".into()),
+                    relay_url: None,
+                    relay_token: None,
+                    relay_peer_protocol_version: Some(
+                        crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
+                    ),
+                    worker_worktree_id: None,
+                },
+            )
+            .unwrap();
+        let attachment = crate::app::KernelSessionService::new(&mut app)
+            .attach(crate::attachment::AttachRequest::new(
+                session.id(),
+                "leased-bg-test",
+                crate::attachment::ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        let prompt = PromptQueueItem::new(
+            "leased-home-turn-2252",
+            attachment.id(),
+            agent.id(),
+            "run long build",
+            PromptStatus::Queued,
+        );
+        let crate::session::PromptSubmissionOutcome::Started { .. } = app
+            .prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+            .unwrap()
+        else {
+            panic!("the prompt must start");
+        };
+        let run = crate::provider::projected_leased_provider_run_id("leased", "run");
+        let started_at_ms = 1_798_280_000_000_u64;
+        let project_chunks =
+            |app: &mut crate::app::DaemonApp,
+             chunks: Vec<crate::transport::relay_peer::RelayProjectedOutputChunk>| {
+                RemoteLeaseRuntime::new(app)
+                    .project_remote_runtime_projection(
+                        crate::runtime::relay_peer_authority::test_projection_authority(
+                            "worker-kernel-1",
+                        ),
+                        crate::transport::relay_peer::RelayPeerEvent::LeasedRuntimeProjection {
+                            home_session_id: session.id().into(),
+                            home_agent_id: agent.id().into(),
+                            provider_run_id: "run".into(),
+                            provider_run: None,
+                            prompts: vec![],
+                            output_chunks: chunks,
+                            notices: vec![],
+                            completions: vec![],
+                        },
+                    )
+                    .unwrap();
+            };
+
+        // Worker projects an Antigravity continuation-paused background run_command.
+        project_chunks(
+            &mut app,
+            vec![crate::transport::relay_peer::RelayProjectedOutputChunk {
+                kind: crate::terminal::TerminalOutputKind::ProviderTool,
+                merge_key: Some("antigravity-tool:call_build_2252".into()),
+                bytes: serde_json::to_vec(&serde_json::json!({
+                    "id": "call_build_2252",
+                    "tool": "run_command",
+                    "status": "completed",
+                    "background": true,
+                    "ephemeral_background": true,
+                    "started_at_ms": started_at_ms,
+                    "finished_at_ms": null,
+                }))
+                .unwrap(),
+            }],
+        );
+        assert_eq!(
+            app.prompt_activity
+                .read()
+                .get(&run)
+                .and_then(crate::app::ActivePromptState::running_tool),
+            Some(("run_command".to_owned(), started_at_ms)),
+            "home kernel must treat projected Antigravity background command as running_tool"
+        );
+
+        // Once the worker streams new assistant text, home clears ephemeral background tools.
+        project_chunks(
+            &mut app,
+            vec![crate::transport::relay_peer::RelayProjectedOutputChunk {
+                kind: crate::terminal::TerminalOutputKind::ProviderOutput,
+                merge_key: None,
+                bytes: b"Build finished, continuing.".to_vec(),
+            }],
+        );
+        assert_eq!(
+            app.prompt_activity
+                .read()
+                .get(&run)
+                .and_then(crate::app::ActivePromptState::running_tool),
+            None,
+            "home kernel must clear ephemeral background tools when leased assistant output resumes"
+        );
     }
 
     #[test]

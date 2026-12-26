@@ -18,7 +18,7 @@ use crate::session::unix_epoch_ms;
 use crate::terminal::TerminalOutputKind;
 
 use super::events::{
-    apply_antigravity_message, reconcile_superseded_active_tools, report_undelivered_steers,
+    apply_antigravity_message, report_undelivered_steers, sync_continuation_paused_background_tool,
 };
 use super::process::{spawn_antigravity_child, stop_child, AntigravityRuntimeMessage};
 use super::protocol::{
@@ -204,6 +204,8 @@ fn initialize_antigravity_runtime_inner(
         steer_channel,
         native_approval_origin: None,
         tool_calls: std::collections::BTreeMap::new(),
+        last_background_tool_id: None,
+        continuation_paused_tool_id: None,
         adopted_turn: false,
     };
 
@@ -324,6 +326,8 @@ pub fn submit_antigravity_prompt(
     state.active_execution_mode = run.execution_mode();
     state.active_permission_level = run.permission_level();
     state.tool_calls.clear();
+    state.last_background_tool_id = None;
+    state.continuation_paused_tool_id = None;
     Ok(())
 }
 
@@ -1120,15 +1124,13 @@ pub fn reconcile_antigravity_turn_lifecycle(
     }
     // Non-final `Stop` (`continuation-paused`) proves model generation paused while an internal
     // Antigravity background task/timer keeps `session/prompt` open. Reconcile any still-open
-    // active tools non-fatally and keep the turn alive.
-    if state
+    // foreground tools non-fatally and keep the background command/task visible in prompt
+    // activity until `continuation-paused` clears so the kernel never raises "Agent stalled".
+    let paused_age = state
         .steer_channel
         .as_ref()
-        .and_then(AntigravitySteerChannel::continuation_paused_age)
-        .is_some()
-    {
-        reconcile_superseded_active_tools(state, batch);
-    }
+        .and_then(AntigravitySteerChannel::continuation_paused_age);
+    sync_continuation_paused_background_tool(state, paused_age, batch);
 }
 
 fn settle_idle_stopped_antigravity_turn(
@@ -1253,6 +1255,8 @@ fn clear_active_antigravity_turn(state: &mut AntigravityRuntimeState) {
     state.last_turn_usage_used = None;
     state.cancel_requested_at = None;
     state.tool_calls.clear();
+    state.last_background_tool_id = None;
+    state.continuation_paused_tool_id = None;
 }
 
 fn antigravity_child_exited(state: &mut AntigravityRuntimeState) -> bool {
@@ -1394,6 +1398,8 @@ fn restart_antigravity_child(
     state.cancel_requested_at = None;
     state.stdout_closed = false;
     state.tool_calls.clear();
+    state.last_background_tool_id = None;
+    state.continuation_paused_tool_id = None;
     state.exit_reported = false;
     perform_initialize_handshake(run, state)
 }

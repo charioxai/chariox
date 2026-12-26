@@ -32,6 +32,7 @@ pub fn apply_antigravity_message(
                 channel.clear_stop_allowed();
                 channel.clear_continuation_paused();
             }
+            close_continuation_paused_background_tool(state, batch);
         }
         return handle_server_request(run, state, &message, native_interaction_bridge, batch);
     }
@@ -48,6 +49,8 @@ pub fn apply_antigravity_message(
             if let Some(channel) = state.steer_channel.as_ref() {
                 channel.clear_continuation_paused();
             }
+            close_continuation_paused_background_tool(state, batch);
+            state.last_background_tool_id = None;
             apply_prompt_response(run, state, &message, was_cancelling, batch);
         }
         return Ok(());
@@ -115,6 +118,7 @@ fn apply_session_update(
             channel.clear_stop_allowed();
             channel.clear_continuation_paused();
         }
+        close_continuation_paused_background_tool(state, batch);
     }
 
     match kind {
@@ -175,6 +179,7 @@ fn apply_session_update(
             state.turn_segments.mark_interleaved_event();
             track_active_tool(state, kind, update);
             emit_tool_update(&mut state.tool_calls, update, batch);
+            track_last_background_tool(state, update);
         }
         "config_option_update" => {
             let options = update
@@ -279,6 +284,8 @@ fn apply_prompt_response(
                             Ok(next_request_id) => {
                                 state.active_prompt_request_id = Some(next_request_id);
                                 state.active_tool_ids.clear();
+                                state.last_background_tool_id = None;
+                                state.continuation_paused_tool_id = None;
                                 state.turn_emitted_assistant_output = false;
                                 state.turn_segments.reset();
                                 state.last_turn_usage_used = None;
@@ -364,6 +371,8 @@ fn apply_prompt_response(
         .unwrap_or_else(|| format!("antigravity:result:{}", state.result_number));
     state.result_number += 1;
     state.tool_calls.clear();
+    state.last_background_tool_id = None;
+    state.continuation_paused_tool_id = None;
     batch.completions.push(ProviderAssistantCompletion {
         message_id,
         completed_at_ms: unix_epoch_ms(),
@@ -982,6 +991,9 @@ pub fn reconcile_superseded_active_tools(
         });
         if is_background_capable_tool(&meta.name) {
             payload["background"] = Value::Bool(true);
+            if tool_is_background_candidate(&meta.name, &meta.input, meta.background) {
+                state.last_background_tool_id = Some(tool_call_id.clone());
+            }
         }
         if let Ok(bytes) = serde_json::to_vec(&payload) {
             batch.chunks.push(ProviderPromptChunk {
@@ -990,6 +1002,168 @@ pub fn reconcile_superseded_active_tools(
                 bytes,
             });
         }
+    }
+}
+
+fn tool_is_background_candidate(name: &str, input: &Value, marked_background: bool) -> bool {
+    if marked_background {
+        return true;
+    }
+    if !is_background_capable_tool(name) {
+        return false;
+    }
+    let lower_name = name.to_ascii_lowercase();
+    if lower_name == "swarm" || lower_name.ends_with(":swarm") {
+        return input
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|action| action.eq_ignore_ascii_case("add"));
+    }
+    true
+}
+
+fn track_last_background_tool(state: &mut AntigravityRuntimeState, update: &Value) {
+    let Some(tool_call_id) = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    let Some(meta) = state.tool_calls.get(tool_call_id) else {
+        return;
+    };
+    if !tool_is_background_candidate(&meta.name, &meta.input, meta.background) {
+        return;
+    }
+    if is_terminal_tool_update(update) && !meta.background {
+        if state.last_background_tool_id.as_deref() == Some(tool_call_id) {
+            state.last_background_tool_id = None;
+        }
+        return;
+    }
+    state.last_background_tool_id = Some(tool_call_id.to_string());
+}
+
+/// Synchronize the open ephemeral background tool row with Antigravity's `continuation-paused`
+/// hook state: keep the running background command/task visible in `ActivePromptState` while
+/// paused so provider-stall detection never misclassifies it as "Agent stalled", and close it
+/// immediately once `continuation-paused` clears.
+pub fn sync_continuation_paused_background_tool(
+    state: &mut AntigravityRuntimeState,
+    paused_age: Option<std::time::Duration>,
+    batch: &mut ProviderPromptSignalBatch,
+) {
+    let Some(paused_age) = paused_age else {
+        close_continuation_paused_background_tool(state, batch);
+        return;
+    };
+    reconcile_superseded_active_tools(state, batch);
+    if state.continuation_paused_tool_id.is_some() {
+        return;
+    }
+    let now_ms = unix_epoch_ms();
+    let (tool_id, name, title, input, started_at_ms) = state
+        .last_background_tool_id
+        .as_deref()
+        .and_then(|id| state.tool_calls.get(id).map(|meta| (id, meta)))
+        .map(|(id, meta)| {
+            (
+                id.to_string(),
+                meta.name.clone(),
+                meta.title.clone(),
+                meta.input.clone(),
+                meta.started_at_ms,
+            )
+        })
+        .unwrap_or_else(|| {
+            let turn_key = state
+                .active_prompt_request_id
+                .unwrap_or(state.result_number);
+            let started = now_ms.saturating_sub(paused_age.as_millis() as u64);
+            (
+                format!("antigravity-continuation-paused:{turn_key}"),
+                "background task".to_string(),
+                Value::Null,
+                Value::Null,
+                started,
+            )
+        });
+    let merge_key = format!("antigravity-tool:{tool_id}");
+    // If `reconcile_superseded_active_tools` just queued a closed chunk for this same tool id in
+    // this batch, replace it with the open ephemeral background row so activity never flickers.
+    batch.chunks.retain(|chunk| {
+        !(chunk.kind == TerminalOutputKind::ProviderTool
+            && chunk.merge_key.as_deref() == Some(merge_key.as_str()))
+    });
+    let payload = json!({
+        "id": tool_id,
+        "tool": name,
+        "status": "completed",
+        "title": title,
+        "input": input,
+        "output": Value::Null,
+        "started_at_ms": started_at_ms,
+        "background": true,
+        "ephemeral_background": true,
+        "finished_at_ms": Value::Null,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        batch.chunks.push(ProviderPromptChunk {
+            kind: TerminalOutputKind::ProviderTool,
+            merge_key: Some(merge_key),
+            bytes,
+        });
+    }
+    state.continuation_paused_tool_id = Some(tool_id);
+}
+
+pub fn close_continuation_paused_background_tool(
+    state: &mut AntigravityRuntimeState,
+    batch: &mut ProviderPromptSignalBatch,
+) {
+    let Some(tool_id) = state.continuation_paused_tool_id.take() else {
+        return;
+    };
+    let now_ms = unix_epoch_ms();
+    let (name, title, input, started_at_ms) = state
+        .tool_calls
+        .get(&tool_id)
+        .map(|meta| {
+            (
+                meta.name.clone(),
+                meta.title.clone(),
+                meta.input.clone(),
+                meta.started_at_ms,
+            )
+        })
+        .unwrap_or_else(|| {
+            (
+                "background task".to_string(),
+                Value::Null,
+                Value::Null,
+                now_ms,
+            )
+        });
+    let payload = json!({
+        "id": tool_id,
+        "tool": name,
+        "status": "completed",
+        "title": title,
+        "input": input,
+        "output": Value::Null,
+        "started_at_ms": started_at_ms,
+        "background": true,
+        "ephemeral_background": true,
+        "finished_at_ms": now_ms,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        batch.chunks.push(ProviderPromptChunk {
+            kind: TerminalOutputKind::ProviderTool,
+            merge_key: Some(format!("antigravity-tool:{tool_id}")),
+            bytes,
+        });
     }
 }
 

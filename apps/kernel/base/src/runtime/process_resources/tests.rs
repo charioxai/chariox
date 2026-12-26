@@ -1058,3 +1058,55 @@ fn idle_proc_cache_shares_stat_reads_across_idle_watchers() {
     assert_eq!(refreshed, 1);
     assert_eq!(sampling::idle_stat_reads_for_test(), 2);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn row2252_running_command_tolerates_turn_start_clock_slack_and_names_effective_program() {
+    let key = format!("row2252-cmd-slack-{:016x}", rand::random::<u64>());
+    let prepared = PreparedDomain::watchdog("row2252-cmd-slack", None, roomy());
+    // Emulate a provider harness (python3) launching a shell command (`sh -c "sleep 30"`).
+    let mut provider = crate::process_spawn::command("python3")
+        .args([
+            "-c",
+            "import subprocess, time; p = subprocess.Popen(['sh', '-c', 'sleep 30']); time.sleep(30)",
+        ])
+        .spawn()
+        .unwrap();
+    let domain = prepared.start(provider.id()).unwrap();
+    domain.bind_key(&key);
+
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut found = None;
+    while std::time::Instant::now() < ready_deadline {
+        let now_ms = crate::session::unix_epoch_ms();
+        if let Some(cmd) = running_command_for_key(&key, None, now_ms) {
+            if cmd.0 != "sh" || samples_for_key(&key).iter().any(|s| s.command == "sleep") {
+                found = Some((cmd, now_ms));
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let ((label, started_at_ms), now_ms) = found.expect("watched child command must be sampled");
+    let within_slack = running_command_for_key(&key, Some(started_at_ms + 1_500), now_ms);
+    let too_old = running_command_for_key(&key, Some(started_at_ms + 10_000), now_ms);
+
+    let _ = provider.kill();
+    let _ = provider.wait();
+    drop(domain);
+
+    assert_eq!(
+        label, "sleep",
+        "running_command_for_key should report the effective child program rather than the wrapper shell"
+    );
+    assert_eq!(
+        within_slack.as_ref().map(|(name, _)| name.as_str()),
+        Some("sleep"),
+        "a command started within clock-rounding slack of turn_started_at_ms must still count as active work"
+    );
+    assert_eq!(
+        too_old, None,
+        "a command started well before the turn must still be ignored"
+    );
+}
