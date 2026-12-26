@@ -954,3 +954,170 @@ async fn row1649_resume_is_refused_until_the_goals_first_message_arrived() {
     );
     assert!(room.queued(agent).is_empty(), "the work is sent once");
 }
+
+/// Row 2092: while a provider run is starting for a message, another device or reloaded view
+/// sees the agent as working in both session agent_activity and the Room list, and stopping the
+/// start returns both to idle. An idle launch without a message stays idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2092_another_device_sees_starting_agent_as_working_in_activity_and_room_list() {
+    use crate::runtime::projection::{AgentPromptRuntimeStatus, AgentRuntimeStatus};
+    use crate::runtime::room_list_projection::{
+        build_room_list_snapshot_from_cached_shared, RoomListCaller,
+        RoomListSessionSummaryProjectionStore,
+    };
+    let room = Room::new(2);
+    let (starting_agent, idle_agent) = (room.agents[0].as_str(), room.agents[1].as_str());
+    let summary_projection = RoomListSessionSummaryProjectionStore::default();
+    let config_projection = room.runtime.owned.config_projection.clone();
+    let caller = RoomListCaller::new(crate::session::DEFAULT_LOCAL_USER_ID, &config_projection);
+    let room_list = || {
+        let (sessions, working_agents, session_revision, working_generation) =
+            room.runtime.owned.session_projection.room_list_snapshot();
+        let sessions = sessions.unwrap_or_default();
+        build_room_list_snapshot_from_cached_shared(
+            sessions.as_ref(),
+            session_revision,
+            &summary_projection,
+            &room.runtime.owned.metaagent_events,
+            working_generation,
+            &working_agents,
+            &[],
+            &[],
+            Vec::new(),
+            false,
+            None,
+            crate::local::RelayStatus {
+                local_daemon_protocol_version: crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
+                runtime_process_identity: None,
+                capabilities: Vec::new(),
+                configured: false,
+                connected: false,
+                relay_url: None,
+                registration_refused: None,
+                relay_token_configured: false,
+                daemon_id: "daemon".to_string(),
+                machine_id: "machine".to_string(),
+                machine_alias: None,
+                os_machine_name: None,
+                machine_name_chosen: false,
+            },
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            crate::session::unix_epoch_ms(),
+            &caller,
+        )
+        .expect("room list snapshot builds")
+    };
+
+    // Before submitting: both agents are idle in agent_activity and in the Room list.
+    let session = room.runtime.owned.session_snapshot(&room.session).unwrap();
+    let before_activity = room.runtime.agent_activity_for_session(&session);
+    assert_eq!(
+        before_activity[starting_agent].status,
+        AgentRuntimeStatus::Idle
+    );
+    assert!(!before_activity[starting_agent].busy);
+    let before_list = room_list();
+    let before_room = before_list
+        .sessions
+        .iter()
+        .find(|s| s.id == room.session)
+        .unwrap();
+    assert_eq!(before_room.activity.working_agent_count, 0);
+
+    let seq_before = room.runtime.owned.session_projection.change_sequence();
+    let session_seq_before = room
+        .runtime
+        .owned
+        .session_projection
+        .session_change_sequence(&room.session);
+
+    let hold = ProviderInitializationHold::install(starting_agent, HOLD_LIMIT);
+    let submission = room.submit(starting_agent, "hello while starting", false);
+    until("the start is held", || hold.holding()).await;
+
+    // Subscriptions were notified and both projections report the starting agent as working.
+    assert!(
+        room.runtime.owned.session_projection.change_sequence() > seq_before,
+        "room list subscribers must wake when a prompt starts a provider run"
+    );
+    assert!(
+        room.runtime
+            .owned
+            .session_projection
+            .session_change_sequence(&room.session)
+            > session_seq_before,
+        "session subscribers must wake when a prompt starts a provider run"
+    );
+    let during_session = room.runtime.owned.session_snapshot(&room.session).unwrap();
+    let during_activity = room.runtime.agent_activity_for_session(&during_session);
+    let entry = &during_activity[starting_agent];
+    assert_eq!(entry.status, AgentRuntimeStatus::Working);
+    assert!(entry.busy);
+    assert_eq!(entry.prompt_status, AgentPromptRuntimeStatus::Dispatching);
+    assert!(entry.active_turn.is_none());
+    assert!(!entry.unread_idle_output);
+    assert!(!entry.waiting);
+    assert_eq!(during_activity[idle_agent].status, AgentRuntimeStatus::Idle);
+    assert!(!during_activity[idle_agent].busy);
+
+    let lightweight = room
+        .runtime
+        .agent_activity_status_for_session(&during_session);
+    assert_eq!(
+        lightweight[starting_agent].status,
+        AgentRuntimeStatus::Working
+    );
+    assert!(lightweight[starting_agent].busy);
+
+    let during_list = room_list();
+    let during_room = during_list
+        .sessions
+        .iter()
+        .find(|s| s.id == room.session)
+        .unwrap();
+    let starting_summary = during_room
+        .agents
+        .iter()
+        .find(|agent| agent.id == starting_agent)
+        .unwrap();
+    let idle_summary = during_room
+        .agents
+        .iter()
+        .find(|agent| agent.id == idle_agent)
+        .unwrap();
+    assert!(starting_summary.activity.working);
+    assert!(!starting_summary.activity.waiting);
+    assert!(!starting_summary.activity.unread_idle_output);
+    assert_eq!(during_room.activity.working_agent_count, 1);
+    assert!(!idle_summary.activity.working);
+
+    // Stopping the starting run settles the turn as cancelled and returns both views to idle.
+    room.stop_held_start(starting_agent, hold).await;
+    room.ended_as_stopped(starting_agent, submission).await;
+
+    let after_session = room.runtime.owned.session_snapshot(&room.session).unwrap();
+    let after_activity = room.runtime.agent_activity_for_session(&after_session);
+    assert_eq!(
+        after_activity[starting_agent].status,
+        AgentRuntimeStatus::Idle
+    );
+    assert!(!after_activity[starting_agent].busy);
+    let after_list = room_list();
+    let after_room = after_list
+        .sessions
+        .iter()
+        .find(|s| s.id == room.session)
+        .unwrap();
+    assert_eq!(after_room.activity.working_agent_count, 0);
+    assert!(
+        !after_room
+            .agents
+            .iter()
+            .find(|agent| agent.id == starting_agent)
+            .unwrap()
+            .activity
+            .working
+    );
+}

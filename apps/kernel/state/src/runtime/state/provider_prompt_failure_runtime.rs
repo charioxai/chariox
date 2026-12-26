@@ -654,6 +654,11 @@ impl KernelRuntimeState {
                         app.start_prompt_provider_run_for_agent(&session, &agent)
                     })
                     .await?;
+                let _starting_guard = started.starting_target().map(|(session_id, agent_id)| {
+                    self.owned
+                        .session_projection
+                        .begin_starting_prompt_run(session_id, agent_id)
+                });
                 if let PromptProviderStart::Stopped(stopped_by) =
                     self.finish_prompt_provider_start(started).await?
                 {
