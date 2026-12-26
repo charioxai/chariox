@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-10 / MP-11 (Row 1452): one Linux release must run across supported Linux machines;
 // host-built ELFs referencing newer GLIBC/GLIBCXX symbols or host-distro libraries must never pass packaging or assembly.
 import assert from 'node:assert/strict';

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Installs a Chariox Linux release bundle: the one root step, after checking the bundle.
 #
 #   sudo ./install.sh --user NAME --release-key HEX [--dry-run]

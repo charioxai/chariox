@@ -285,12 +285,9 @@ fn resolve_agent_trigger_gateway_entry_from(
             }
         }
         if !is_test_harness {
-            let system_entry = Path::new(SYSTEM_AGENT_TRIGGER_GATEWAY_ENTRY);
-            if system_entry.is_file() {
-                return Ok(system_entry.to_path_buf());
-            }
             // Developer checkout running from target/{debug,release}/chariox-kernel:
-            // use an already-built server without ever running pnpm or building on the host.
+            // prefer the checkout's already-built server over any system-wide install,
+            // without ever running pnpm or building on the host.
             if matches!(
                 dir.file_name().and_then(|name| name.to_str()),
                 Some("debug" | "release")
@@ -306,6 +303,10 @@ fn resolve_agent_trigger_gateway_entry_from(
                         }
                     }
                 }
+            }
+            let system_entry = Path::new(SYSTEM_AGENT_TRIGGER_GATEWAY_ENTRY);
+            if system_entry.is_file() {
+                return Ok(system_entry.to_path_buf());
             }
         }
     }

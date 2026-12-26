@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A real kernel process that requires its host's token, as a supervisor starts
 //! a managed worker: the token is left in a private file the kernel reads once
 //! and removes. Included by the integration tests that drive it over its socket.

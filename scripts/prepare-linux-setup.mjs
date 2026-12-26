@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { execFileSync } from "node:child_process"
 import { createHash, verify } from "node:crypto"
 import { copyFile, link, lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises"
