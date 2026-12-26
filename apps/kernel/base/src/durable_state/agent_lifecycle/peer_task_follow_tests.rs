@@ -250,7 +250,7 @@ fn peer_turn_ended_does_not_settle_or_fail_non_peer_recover_source() {
     );
     let non_peer_events: Vec<_> = f
         .store
-        .agent_inbox("room", "agent", 0)
+        .agent_inbox("room", "parent", 0)
         .unwrap()
         .into_iter()
         .filter(|e| e.source_id == "child")
@@ -293,7 +293,7 @@ fn peer_turn_ended_does_not_settle_or_fail_non_peer_recover_source() {
     );
     let promoted_events: Vec<_> = f
         .store
-        .agent_inbox("room", "agent", 0)
+        .agent_inbox("room", "parent", 0)
         .unwrap()
         .into_iter()
         .filter(|e| e.source_id == "child" && e.occurrence_id == "task-terminal-turn-failed-1")
