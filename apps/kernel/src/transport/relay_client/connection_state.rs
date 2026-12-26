@@ -70,6 +70,7 @@ pub struct RelayClientState {
     managed_slice_activation_expectations: BTreeMap<String, ManagedSliceRelayActivationExpectation>,
     pending_managed_slice_activation_confirmation:
         Option<PendingManagedSliceActivationConfirmation>,
+    managed_slice_activation_staged: Arc<tokio::sync::Notify>,
 }
 
 #[cfg(test)]
@@ -352,6 +353,20 @@ impl RelayClientState {
         confirmation: PendingManagedSliceActivationConfirmation,
     ) {
         self.pending_managed_slice_activation_confirmation = Some(confirmation);
+        self.managed_slice_activation_staged.notify_one();
+    }
+
+    pub(crate) fn managed_slice_activation_notify(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.managed_slice_activation_staged)
+    }
+
+    pub(crate) fn has_pending_managed_slice_activation_confirmation(&self) -> bool {
+        self.pending_managed_slice_activation_confirmation
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.expires_at > Instant::now()
+                    && pending.attempts < MANAGED_SLICE_ACTIVATION_CONFIRMATION_MAX_ATTEMPTS
+            })
     }
 
     pub(crate) fn claim_pending_managed_slice_activation_confirmation(
