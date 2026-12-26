@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -152,9 +154,9 @@ fn resolve_opencode_executable_unlocked() -> Result<PathBuf, DaemonError> {
 }
 
 fn resolve_standard_install_candidate() -> Option<PathBuf> {
-    let home = env::var_os("HOME").map(PathBuf::from)?;
-    let executable = format!("opencode{}", env::consts::EXE_SUFFIX);
-    resolve_candidate(home.join(".opencode").join("bin").join(executable), true)
+    super::executable_resolution::standard_install_candidates("opencode")
+        .into_iter()
+        .find_map(|candidate| resolve_candidate(candidate, true))
 }
 
 fn resolve_opencode_in_dirs(dirs: &[PathBuf]) -> Option<PathBuf> {
@@ -483,6 +485,39 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
 
         assert_eq!(resolved, executable);
+    }
+
+    #[test]
+    fn row_2113_resolves_and_peeks_opencode_in_npm_global_and_standard_dirs_when_path_omits_them() {
+        crate::test_support::isolated_env_test!();
+        let _guard = env_guard();
+        let executable_name = format!("opencode{}", std::env::consts::EXE_SUFFIX);
+
+        for relative_dir in [".npm-global/bin", ".local/bin", ".bun/bin", ".opencode/bin"] {
+            let root = crate::test_support::TestTempDir::new("opencode-standard-dirs");
+            let executable = root.path().join(relative_dir).join(&executable_name);
+            let empty_path = root.path().join("empty-path");
+            fs::create_dir_all(executable.parent().expect("executable should have parent"))
+                .expect("standard install directory should exist");
+            fs::create_dir_all(&empty_path).expect("empty PATH directory should exist");
+            fs::write(&executable, "#!/bin/sh\nexit 0\n").expect("fixture should exist");
+
+            std::env::set_var("HOME", root.path());
+            std::env::set_var("PATH", &empty_path);
+            std::env::remove_var("CHARIOX_OPENCODE_BIN");
+
+            assert_eq!(
+                super::peek_opencode_executable(),
+                Some(executable.clone()),
+                "peek_opencode_executable should find opencode in ~/{relative_dir}"
+            );
+            assert_eq!(
+                resolve_opencode_executable()
+                    .expect("resolve_opencode_executable should find opencode"),
+                executable,
+                "resolve_opencode_executable should find opencode in ~/{relative_dir}"
+            );
+        }
     }
 
     #[test]
