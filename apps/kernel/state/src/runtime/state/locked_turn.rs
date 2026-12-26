@@ -81,6 +81,7 @@ impl super::KernelRuntimeState {
             // An unlock ends this loop too; the select below sees it first.
         };
         let speak = async {
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             self.speak_pin_prompt_aloud(session_id, agent_id).await;
             std::future::pending::<()>().await;
         };

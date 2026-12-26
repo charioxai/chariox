@@ -657,9 +657,6 @@ impl KernelRuntimeState {
             .await;
     }
 
-    #[cfg(any(not(target_os = "linux"), chariox_device_unsupported))]
-    pub(super) async fn speak_pin_prompt_aloud(&self, _session_id: &str, _agent_id: &str) {}
-
     /// Says each sentence with the person's voice service, or with the phone's own voice when that fails. Without any,
     /// the answer is only shown.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
