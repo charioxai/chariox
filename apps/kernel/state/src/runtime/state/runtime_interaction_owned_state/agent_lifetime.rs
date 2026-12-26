@@ -498,6 +498,58 @@ impl KernelRuntimeOwnedState {
         self.withdraw_agent_interaction(id, pending, false, false, false)
     }
 
+    /// Withdraws open interactions for one agent in a session whose IDs start with `id_prefix`
+    /// (for example, an OpenCode form answered directly in OpenCode's own window).
+    pub fn withdraw_agent_interactions_with_prefix(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        id_prefix: &str,
+    ) -> Result<usize, DaemonError> {
+        let _mutation = self
+            .pending_interactions
+            .mutation
+            .lock()
+            .map_err(|_| interaction_error("Interaction store is unavailable"))?;
+        let matching_ids: std::collections::HashSet<String> = self
+            .session_store
+            .get_session(session_id)
+            .ok()
+            .map(|session| {
+                session
+                    .active_interactions()
+                    .iter()
+                    .filter(|interaction| {
+                        interaction.id().starts_with(id_prefix)
+                            && interaction.agent_id() == Some(agent_id)
+                    })
+                    .map(|interaction| interaction.id().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let candidates = self
+            .pending_interactions
+            .write()
+            .iter()
+            .filter(|(id, pending)| {
+                id.starts_with(id_prefix)
+                    && pending.belongs_to(&self.session_store)
+                    && pending.session_id == session_id
+                    && (matching_ids.contains(id.as_str())
+                        || pending
+                            .agent_lifetime
+                            .as_ref()
+                            .is_some_and(|lifetime| lifetime.agent_id == agent_id))
+            })
+            .map(|(id, pending)| (id.clone(), pending.clone()))
+            .collect::<Vec<_>>();
+        let count = candidates.len();
+        for (id, pending) in candidates {
+            self.withdraw_agent_interaction_locked(&id, &pending)?;
+        }
+        Ok(count)
+    }
+
     fn withdraw_agent_interaction(
         &self,
         id: &str,

@@ -73,73 +73,18 @@ for (const [route, body, expectedStatus, choice] of [
   })
 }
 
-test("row 2409: OpenCode window POST /form/:formId/reply routes through kernel Question cards", async (t) => {
-  const responses: Record<string, unknown>[] = []
-  const queue = [
-    {
-      id: "opencode-question-frm-1-0-0",
-      agent_id: "agent-1",
-      kind: "choice",
-      level: "info",
-      message: "Pick a color?",
-      requested_at_ms: 1,
-      choices: [
-        { id: "option-0", label: "Crimson", reply: "Crimson" },
-        { id: "option-1", label: "Cobalt", reply: "Cobalt" },
-        { id: "cancel", label: "Cancel", reply: "cancel" },
-      ],
-      custom_choice: { id: "other" },
-    },
-    {
-      id: "opencode-question-frm-1-1-0",
-      agent_id: "agent-1",
-      kind: "choice",
-      level: "info",
-      message: "Pick fruits?",
-      requested_at_ms: 2,
-      choices: [
-        { id: "option-0", label: "Mango", reply: "Mango" },
-        { id: "option-1", label: "Plum", reply: "Plum" },
-        { id: "cancel", label: "Cancel", reply: "cancel" },
-      ],
-      custom_choice: { id: "other" },
-    },
-    {
-      id: "opencode-question-frm-1-1-1",
-      agent_id: "agent-1",
-      kind: "choice",
-      level: "info",
-      message: "Pick fruits?\n\nChosen: Mango",
-      requested_at_ms: 3,
-      choices: [
-        { id: "option-1", label: "Plum", reply: "Plum" },
-        { id: "done", label: "Done", reply: "Done" },
-        { id: "cancel", label: "Cancel", reply: "cancel" },
-      ],
-      custom_choice: { id: "other" },
-    },
-  ]
-  let idx = 0
+test("row 2409: OpenCode window POST /form/:formId/reply forwards whole answer by field key via kernel", async (t) => {
+  const forwarded: Record<string, unknown>[] = []
+  let upstreamStatus = 204
   const client = {
     async send(request: Record<string, unknown>) {
-      if ("GetSessionState" in request) {
+      if ("NativeProviderServer" in request) {
+        forwarded.push(request)
         return {
-          SessionState: {
-            session: {
-              id: "home-session",
-              agents: [],
-              active_provider_run_id: "run-1",
-              active_prompt: null,
-              queued_prompts: [],
-              active_interactions: idx < queue.length ? [queue[idx]] : [],
-            },
+          NativeProviderServer: {
+            result: { result: "response", status: upstreamStatus, body: upstreamStatus === 204 ? "" : "{\"message\":\"already settled\"}" },
           },
         }
-      }
-      if ("RespondToInteraction" in request) {
-        responses.push(request)
-        idx++
-        return { InteractionResponded: { session: {} } }
       }
       throw new Error(`unexpected request ${Object.keys(request)}`)
     },
@@ -171,33 +116,43 @@ test("row 2409: OpenCode window POST /form/:formId/reply routes through kernel Q
   assert(proxyAddress && typeof proxyAddress !== "string")
   const auth = `Basic ${Buffer.from("opencode:made-up").toString("base64")}`
 
-  // Wrong conversation returns 409 without touching the card.
+  // Wrong conversation returns 409 without reaching the kernel server bridge.
   const wrong = await fetch(`http://127.0.0.1:${proxyAddress.port}/api/session/other-session/form/frm-1/reply`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: auth },
     body: JSON.stringify({ answer: { q0: "Cobalt" } }),
   })
   assert.equal(wrong.status, 409)
-  assert.equal(responses.length, 0)
+  assert.equal(forwarded.length, 0)
 
-  // Matching conversation resolves multi-question + multi-select through kernel cards and returns 204.
-  const ok = await fetch(`http://127.0.0.1:${proxyAddress.port}/api/session/provider-session/form/frm-1/reply`, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: auth },
-    body: JSON.stringify({ answer: { q0: "Cobalt", q1: ["Mango"] } }),
-  })
-  assert.equal(ok.status, 204)
-  assert.deepEqual(responses, [
-    { RespondToInteraction: { session_id: "home-session", interaction_id: "opencode-question-frm-1-0-0", choice_id: "option-1", custom_reply: null } },
-    { RespondToInteraction: { session_id: "home-session", interaction_id: "opencode-question-frm-1-1-0", choice_id: "option-0", custom_reply: null } },
-    { RespondToInteraction: { session_id: "home-session", interaction_id: "opencode-question-frm-1-1-1", choice_id: "done", custom_reply: null } },
-  ])
+  // Skipped first question, everything skipped, and custom text before option all pass through unchanged.
+  for (const payload of [
+    { answer: { q1: ["Mango"] } },
+    { answer: {} },
+    { answer: { q0: ["my text", "Mango"] } },
+  ]) {
+    const res = await fetch(`http://127.0.0.1:${proxyAddress.port}/api/session/provider-session/form/frm-1/reply`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: auth },
+      body: JSON.stringify(payload),
+    })
+    assert.equal(res.status, 204)
+  }
+  assert.deepEqual(
+    forwarded.map((req) => (req.NativeProviderServer as Record<string, unknown>).operation),
+    [
+      { operation: "request", method: "POST", path: "/api/session/provider-session/form/frm-1/reply", body: { answer: { q1: ["Mango"] } } },
+      { operation: "request", method: "POST", path: "/api/session/provider-session/form/frm-1/reply", body: { answer: {} } },
+      { operation: "request", method: "POST", path: "/api/session/provider-session/form/frm-1/reply", body: { answer: { q0: ["my text", "Mango"] } } },
+    ],
+  )
 
-  // Late reply after card closed returns 409 cleanly.
-  const late = await fetch(`http://127.0.0.1:${proxyAddress.port}/api/session/provider-session/form/frm-1/reply`, {
+  // Upstream rejection (e.g. already settled) is returned to OpenCode's window rather than faking 204.
+  upstreamStatus = 409
+  const settled = await fetch(`http://127.0.0.1:${proxyAddress.port}/api/session/provider-session/form/frm-1/reply`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: auth },
     body: JSON.stringify({ answer: { q0: "Cobalt" } }),
   })
-  assert.equal(late.status, 409)
+  assert.equal(settled.status, 409)
 })

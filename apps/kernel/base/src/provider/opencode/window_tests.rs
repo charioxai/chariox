@@ -217,6 +217,7 @@ fn only_what_the_window_needs_is_passed_on() {
         ("GET", "/api/experimental/session/ses_1/terminal"),
         ("POST", "/api/session/ses_1/view"),
         ("POST", "/api/session/ses_1/command"),
+        ("POST", "/api/session/ses_1/form/frm_1/reply"),
         ("POST", "/api/rpc/opencode.goal/get"),
     ] {
         assert_eq!(
@@ -237,10 +238,10 @@ fn only_what_the_window_needs_is_passed_on() {
         ("POST", "/api/session/ses_1/agent"),
         ("POST", "/api/session/ses_1/interrupt"),
         ("POST", "/api/session/ses_1/permission/per_1/reply"),
-        ("POST", "/api/session/ses_1/form/frm_1/reply"),
         ("GET", "/api/event"),
         // Another conversation.
         ("POST", "/api/session/ses_2/command"),
+        ("POST", "/api/session/ses_2/form/frm_1/reply"),
         // Sign-ins, shells, files and everything else the server can do.
         ("POST", "/api/integration/openai/connect/key"),
         ("POST", "/api/permission/saved"),
