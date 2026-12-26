@@ -1,8 +1,10 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 #[tokio::test]
 async fn cold_restart_releases_open_kernel_access_decisions() {
-    let scratch = std::env::temp_dir().join(format!("dc-r-{}", std::process::id()));
+    let scratch = TestTempDir::new("dc-r");
     std::fs::create_dir_all(scratch.join("home/.chariox")).unwrap();
     std::fs::write(
         scratch.join("home/.chariox/config.toml"),
