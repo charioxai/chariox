@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: provider/interaction wiring for the ledger.
 use super::agent_goal_runtime::CheckExpiry;
 use super::*;
@@ -1250,14 +1252,20 @@ impl KernelRuntimeState {
             }
             return Err(error);
         }
-        // Refuse here, while the sender can still react: a message the peer's account cannot
-        // start would otherwise stay durable and pending behind the sender's goal.
+        // Refuse here, while the sender can still react: a message the peer's account or model
+        // cannot start would otherwise stay durable and pending behind the sender's goal.
         let waiting_for_usage = target.usage_limit_wait().is_some();
         if let Err(error) = if waiting_for_usage {
             Ok(())
         } else {
-            self.owned
-                .require_agent_account_authenticated(target, None, "send agent message")
+            match self
+                .owned
+                .admit_agent_account(target, None, "send agent message")
+            {
+                Ok(true) => Ok(()),
+                Ok(false) => self.validate_unstarted_agent_model(target).await,
+                Err(error) => Err(error),
+            }
         } {
             // The refusal is definite: a delegate that cannot start never completes, so nothing
             // may keep the sender's turn waiting on it.

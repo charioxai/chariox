@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::future::Future;
 use std::pin::Pin;
 
@@ -226,7 +228,8 @@ async fn create_session(
         && inner.slice_ref.is_none()
     {
         let (resolved, pending) = runtime_state
-            .prepare_new_session_defaults(&inner.owner_user_id, inner.agent_defaults)?;
+            .prepare_new_session_defaults(&inner.owner_user_id, inner.agent_defaults)
+            .await?;
         inner.agent_defaults = resolved;
         pending
     } else {
