@@ -5,15 +5,6 @@ use super::agent_model_choice::{choose_with_service_tier, ModelRefusal, Requeste
 use super::agent_profile_owned_state::{AgentProfileSelections, ValidatedAgentProfile};
 use super::*;
 
-/// Whether a profile update may wait for its account's model list to be discovered.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum CatalogWait {
-    /// A change that applies now waits for the list like any read of it.
-    Discover,
-    /// A change for the turn end is only a recorded intent: it reads a list the kernel holds.
-    HeldOnly,
-}
-
 struct SessionAgentSelection {
     model: Option<String>,
     effort: Option<String>,
@@ -273,14 +264,7 @@ impl KernelRuntimeState {
             Source::Inherited
         };
         let (catalog, from_stale_cache) = match self
-            .read_account_catalog(
-                owner_user_id,
-                provider,
-                family,
-                &profile,
-                CatalogWait::Discover,
-                true,
-            )
+            .read_account_catalog(owner_user_id, provider, family, &profile, true)
             .await
         {
             Ok(result) => result,
@@ -318,14 +302,7 @@ impl KernelRuntimeState {
                 refusal @ (ModelRefusal::NotOffered { .. }
                 | ModelRefusal::ServiceTierUnsupported { .. }),
             ) if from_stale_cache => match self
-                .read_account_catalog(
-                    owner_user_id,
-                    provider,
-                    family,
-                    &profile,
-                    CatalogWait::Discover,
-                    false,
-                )
+                .read_account_catalog(owner_user_id, provider, family, &profile, false)
                 .await
             {
                 Ok((fresh_catalog, _)) => choose_from(&fresh_catalog)
@@ -554,7 +531,7 @@ impl KernelRuntimeState {
         original: &crate::agent::AgentInstance,
         target: &ValidatedAgentProfile,
         mut selections: AgentProfileSelections,
-        wait: CatalogWait,
+        at_turn_end: bool,
     ) -> Result<AgentProfileSelections, DaemonError> {
         let Some(family) = crate::provider::canonical_provider_family(&target.provider) else {
             return Ok(selections);
@@ -607,21 +584,18 @@ impl KernelRuntimeState {
                 &target.provider,
                 family,
                 &target.account_profile,
-                wait,
                 true,
             )
             .await
         {
             Ok(result) => result,
-            // The agent keeps a model it already runs; only its variant waits for a readable
-            // catalog. A change for the turn end whose variant the catalog picks (the effort is
-            // cleared or not named) reads only a held list, so it is refused until there is one:
-            // otherwise it would settle without the variant a held list gives it.
+            // A deferred change that clears effort needs the catalog's preferred variant.
+            // If discovery failed, don't save an incomplete profile for settlement.
             Err(error)
                 if keeps_model
                     && !model_requested
                     && !service_tier_named
-                    && (effort_named || wait == CatalogWait::Discover) =>
+                    && (effort_named || !at_turn_end) =>
             {
                 crate::logging::warn_with_fields(
                     "agent.model",
@@ -673,13 +647,12 @@ impl KernelRuntimeState {
             Err(
                 refusal @ (ModelRefusal::NotOffered { .. }
                 | ModelRefusal::ServiceTierUnsupported { .. }),
-            ) if wait == CatalogWait::Discover && from_stale_cache => match self
+            ) if from_stale_cache => match self
                 .read_account_catalog(
                     caller_user_id,
                     &target.provider,
                     family,
                     &target.account_profile,
-                    CatalogWait::Discover,
                     false,
                 )
                 .await
@@ -747,27 +720,8 @@ impl KernelRuntimeState {
         provider: &str,
         family: &str,
         profile_id: &str,
-        wait: CatalogWait,
         allow_stale_when_supported: bool,
     ) -> Result<(crate::provider::OpenCodeProviderCatalog, bool), DaemonError> {
-        if wait == CatalogWait::HeldOnly {
-            use crate::runtime::provider_catalog_control::HeldCatalog;
-            return match self.held_account_catalog(owner_user_id, provider, family, profile_id) {
-                HeldCatalog::Held(catalog) => Ok((catalog, false)),
-                HeldCatalog::Loading => Err(DaemonError::LocalTransport {
-                    operation: "resolve agent model",
-                    message: format!(
-                        "the model list of {provider} account `{profile_id}` is still loading; run the command again in a moment"
-                    ),
-                }),
-                HeldCatalog::Failed(error) => Err(DaemonError::LocalTransport {
-                    operation: "resolve agent model",
-                    message: format!(
-                        "the model list of {provider} account `{profile_id}` could not be read: {error}. Check the account and retry"
-                    ),
-                }),
-            };
-        }
         let request = crate::local::GetProviderCatalogRequest {
             provider: Some(provider.to_string()),
             account_profiles: BTreeMap::from([(family.to_string(), profile_id.to_string())]),
