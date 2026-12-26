@@ -2723,3 +2723,63 @@ fn row_2574_small_ui_catalog_includes_full_schemas_by_default() {
             .all(|a| a["inputSchema"].is_object()));
     });
 }
+
+#[test]
+fn row_2572_stale_page_mismatch_tells_agent_to_reload_instead_of_no_screen_open() {
+    run_in_large_stack(async {
+        let world = world();
+        let client = UiClient {
+            id: "relay-client-stale".into(),
+            person: OWNER.into(),
+        };
+        let surfaces = world.router.runtime_state().ui_surfaces().clone();
+        let _stream = surfaces
+            .open_stream("sub-stale", &client, "key-sub-stale")
+            .unwrap();
+        let mut stale_app_open = catalogue()
+            .iter()
+            .find(|action| action.name == "app.open")
+            .unwrap()
+            .clone();
+        stale_app_open.input_schema = json!({"type": "object"});
+        let reg_err = surfaces
+            .register(
+                &client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-stale".into(),
+                    name: "Mac · Chrome".into(),
+                    kind: UiSurfaceKind::Desktop,
+                    registrations: vec![stale_app_open],
+                    state: json!({"focused_at_ms": 1}),
+                    resume_surface_id: None,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(reg_err.code, "ui_action_mismatch");
+        assert!(reg_err.message.to_ascii_lowercase().contains("reload"));
+
+        world.person_prompts("relay-client-stale").await;
+        let (ok, refused) = world
+            .tool(
+                "chariox.ui_invoke",
+                json!({"action": "app.open", "input": {"app": "Sheets"}}),
+            )
+            .await;
+        assert!(!ok);
+        assert_eq!(refused["code"], "UI_CLIENT_VERSION_MISMATCH", "{refused}");
+        let msg = refused["message"].as_str().unwrap();
+        assert!(
+            !msg.contains("Open screens: none")
+                && msg.contains("Mac · Chrome")
+                && msg.to_ascii_lowercase().contains("reload"),
+            "{refused}"
+        );
+
+        let (ok, clients_val) = world.tool("chariox.ui_clients", json!({})).await;
+        assert!(ok, "{clients_val}");
+        let rows = clients_val.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["client"], json!("relay-client-stale"));
+        assert_eq!(rows[0]["action_required"], json!("reload_page"));
+    });
+}

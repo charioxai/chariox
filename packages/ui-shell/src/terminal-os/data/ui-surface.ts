@@ -3,14 +3,15 @@
 // Registers this tab as a UI surface on every connected kernel new enough for it, keeps each kernel's copy of its state current, and
 // carries out the calls agents send it (UI plan part C, C0). A pop-out is part of its opener's screen and registers nothing.
 // The shell loads it as its own chunk at mount (ui-surface-chunk.tsx), not in its first paint.
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
+import { createElement, memo, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactElement } from "react"
 import type { KernelId, Navigator, OutlineKernel, Store } from "@chariox/terminal-domain"
 import { activeDesk, activeTabForFrame, type ShellState } from "@chariox/terminal-os-model"
 // Imported from its own module, not the package index: only the UI surface's chunks load the hub.
-import { createUiSurfaceHub } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
+import { createUiSurfaceHub, type UiSurfaceMismatch } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-hub.js"
 import { uiSurfaceMinimumProtocolVersion } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-minimum.js"
 
 import { reportBackgroundReadError } from "../ui-error.js"
+import { Toast } from "../toast.js"
 import { sendMachineCommand } from "../machines/machine-commands.js"
 import { getBrowserChromeState, subscribeBrowserChrome } from "../ui-actions/browser-commands.js"
 import { setAgentSetting } from "../ui-actions/agent-setting-action.js"
@@ -55,6 +56,49 @@ function workflowScope(doc: Document, state: ShellState, windowId?: string): HTM
   return (tab ? [...el.querySelectorAll<HTMLElement>("[data-tab-subwindow]")].find(child => child.dataset.tabSubwindow === tab.id) : null) ?? el
 }
 
+const mismatchReloadPrefix = "chariox:ui-surface-mismatch-reload:"
+
+function mismatchReloadKey(kernelId: KernelId, protocol: number | null): string {
+  return `${mismatchReloadPrefix}${kernelId}:${protocol ?? "unknown"}`
+}
+
+function clearMismatchReloadKeys(view: Window, kernelId: KernelId): void {
+  try {
+    const prefix = `${mismatchReloadPrefix}${kernelId}:`
+    const keys: string[] = []
+    for (let i = 0; i < view.sessionStorage.length; i += 1) {
+      const key = view.sessionStorage.key(i)
+      if (key?.startsWith(prefix)) keys.push(key)
+    }
+    for (const key of keys) view.sessionStorage.removeItem(key)
+  } catch {
+    // Restricted storage contexts cannot read sessionStorage.
+  }
+}
+
+const activeCallSelector = "dialog.call-layer, [data-phone-incall], [data-call-state], [data-person-call-banner], [data-person-call-dock-layer], [data-incoming-call-banners]"
+
+/** Reloads at most once per (kernel, protocol) when no call or typed draft would be interrupted. */
+function tryAutoReloadOnce(view: Window, host: HTMLElement, reloadKey: string, reloadPage: () => void): boolean {
+  const doc = host.ownerDocument
+  if (doc.querySelector(activeCallSelector)) return false
+  const active = doc.activeElement as HTMLElement | null
+  if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT" || active.isContentEditable)) {
+    const value = "value" in active ? String((active as HTMLInputElement).value ?? "") : (active.textContent ?? "")
+    if (value.trim().length > 0) return false
+  }
+  const promptInput = host.querySelector<HTMLTextAreaElement>("[data-prompt-input]")
+  if (promptInput && promptInput.value.trim().length > 0) return false
+  try {
+    if (view.sessionStorage.getItem(reloadKey) === "1") return false
+    view.sessionStorage.setItem(reloadKey, "1")
+  } catch {
+    return false
+  }
+  reloadPage()
+  return true
+}
+
 export interface UiSurfaceProps {
   readonly host: HTMLElement
   readonly navigator: Pick<Navigator, "openViewLink" | "roomNotice">
@@ -69,10 +113,12 @@ export interface UiSurfaceProps {
   readonly onSurfaceOpened?: () => void
   /** The agents panel's filters, grouping and search, kept apart so that the panel's keystrokes redraw only this component. */
   readonly panelShows: Store<PanelShows | null>
+  /** Override for reloading the page after a version mismatch (defaults to `view.location.reload()`). */
+  readonly onReloadPage?: () => void
 }
 
-/** Draws nothing: a component so that the shell can load it as its own chunk. */
-export const UiSurface = memo(function UiSurface({ host, navigator, outline, enabled, context, snapshot, presence, onSurfaceOpened, panelShows }: UiSurfaceProps): null {
+/** Draws nothing unless a kernel refused this page's version, in which case it offers a Reload toast. */
+export const UiSurface = memo(function UiSurface({ host, navigator, outline, enabled, context, snapshot, presence, onSurfaceOpened, panelShows, onReloadPage }: UiSurfaceProps): ReactElement | null {
   const view = host.ownerDocument.defaultView!
   const latest = useRef<ShellUiContext | null>(null)
   // The Room notice shows only when no other notice does, as ShellToasts draws them.
@@ -92,7 +138,15 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
     } : null
   })
   const latestSurfaceOpened = useRef(onSurfaceOpened)
-  useLayoutEffect(() => { latestSurfaceOpened.current = onSurfaceOpened })
+  const latestOutline = useRef(outline)
+  const latestReloadPage = useRef<() => void>(() => view.location.reload())
+  useLayoutEffect(() => {
+    latestSurfaceOpened.current = onSurfaceOpened
+    latestOutline.current = outline
+    latestReloadPage.current = onReloadPage ?? (() => view.location.reload())
+  })
+  const [mismatches, setMismatches] = useState<ReadonlyMap<KernelId, { readonly kernelName: string; readonly key: string }>>(() => new Map())
+  const [dismissedMismatchKeys, setDismissedMismatchKeys] = useState<ReadonlySet<string>>(() => new Set())
   const identity = useMemo(() => uiClientIdentity(view), [view])
   const uiHost = useMemo(() => createShellUiHost({
     context: () => latest.current, root: () => host.ownerDocument, presence,
@@ -105,7 +159,32 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
     identity,
     host: uiHost,
     log: (message, detail) => reportBackgroundReadError(`ui-surface.${message}`, new Error(JSON.stringify(detail))),
-  }), [navigator, identity, uiHost, restores])
+    onMismatch: (mismatch: UiSurfaceMismatch) => {
+      const kernelName = latestOutline.current.find(kernel => kernel.id === mismatch.kernelId)?.name ?? mismatch.kernelId
+      const key = mismatchReloadKey(mismatch.kernelId, mismatch.protocol)
+      setMismatches(current => {
+        const next = new Map(current)
+        next.set(mismatch.kernelId, { kernelName, key })
+        return next
+      })
+      setDismissedMismatchKeys(current => {
+        if (!current.has(key)) return current
+        const next = new Set(current)
+        next.delete(key)
+        return next
+      })
+      tryAutoReloadOnce(view, host, key, () => latestReloadPage.current())
+    },
+    onMismatchCleared: kernelId => {
+      clearMismatchReloadKeys(view, kernelId)
+      setMismatches(current => {
+        if (!current.has(kernelId)) return current
+        const next = new Map(current)
+        next.delete(kernelId)
+        return next
+      })
+    },
+  }), [navigator, identity, uiHost, restores, view, host])
   useEffect(() => {
     // A closing tab ends its surfaces at once, so a call meant for it fails now instead of at its deadline.
     const leave = () => hub.close()
@@ -146,6 +225,18 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
         retained.set(id, { protocol, release: hub.retain(id, protocol) })
       }
     }
+    setMismatches(current => {
+      let changed = false
+      for (const id of current.keys()) {
+        if (!desired.has(id)) { changed = true; break }
+      }
+      if (!changed) return current
+      const next = new Map(current)
+      for (const id of next.keys()) {
+        if (!desired.has(id)) next.delete(id)
+      }
+      return next
+    })
     // The agent presence layer loads now: no agent can call the tab before it registers, so its pointer is in before the first call.
     if (retained.size > 0) void agentPresence.load().catch(() => {})
   }, [hub, readyKey])
@@ -221,5 +312,22 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
     lastPublishedRef.current = { hub, stateKey }
     hub.setState(uiState)
   }, [hub, snapshot, roomNotice, shows, browserChrome, links, identity, focusedAtMs, viewport, visibleRev, view])
-  return null
+  const visibleMismatches = [...mismatches.values()].filter(entry => !dismissedMismatchKeys.has(entry.key))
+  if (visibleMismatches.length === 0) return null
+  const names = visibleMismatches.map(entry => entry.kernelName).join(", ")
+  const mismatchKey = visibleMismatches.map(entry => entry.key).join("\n")
+  const message = `This page and ${names} are on different versions. Reload the page so agents can open Apps here.`
+  return createElement(Toast, {
+    key: mismatchKey,
+    message,
+    persistent: true,
+    action: { label: "Reload", onClick: () => latestReloadPage.current(), actionId: "shell.reload" },
+    onDismiss: () => {
+      setDismissedMismatchKeys(current => {
+        const next = new Set(current)
+        for (const entry of visibleMismatches) next.add(entry.key)
+        return next
+      })
+    },
+  })
 })

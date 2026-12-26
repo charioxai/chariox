@@ -528,6 +528,16 @@ impl KernelRuntimeState {
             return Err(not_opened(opened.payload.to_string()));
         }
         if opened.payload["shown_on_screen"] != true {
+            let persons_screen = |person: &str| self.turns_person(turn, person);
+            let audience = UiAudience {
+                origin: turn.origin.as_ref(),
+                person: &persons_screen,
+            };
+            if let Err(err) = self.ui_surfaces.resolve(&UiTarget::default(), &audience) {
+                if err.code == "UI_CLIENT_VERSION_MISMATCH" {
+                    return Err(err);
+                }
+            }
             return Err(refusal(
                 "UI_CLIENT_NOT_OPEN",
                 format!(

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::{refusal, Surface, UiClient, UiSurfaceError, UiSurfaces};
+use super::{refusal, RegistrationMismatch, Stream, Surface, UiClient, UiSurfaceError, UiSurfaces};
 use crate::local::UiSurfaceKind;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -118,6 +118,84 @@ fn open_clients<'a>(
         .collect()
 }
 
+/// One open client whose `RegisterUiSurface` failed with `ui_action_mismatch` and has no live surface.
+struct MismatchedClient<'a> {
+    id: &'a str,
+    mismatch: &'a RegistrationMismatch,
+}
+
+impl MismatchedClient<'_> {
+    fn label(&self) -> String {
+        format!(
+            "{:?} ({}, client {})",
+            self.mismatch.name,
+            self.mismatch.kind.word(),
+            self.id
+        )
+    }
+
+    fn matches_target(&self, target: &UiTarget) -> bool {
+        target
+            .client
+            .as_ref()
+            .is_none_or(|wanted| wanted == self.id)
+            && target
+                .name
+                .as_ref()
+                .is_none_or(|name| self.mismatch.name.trim().eq_ignore_ascii_case(name.trim()))
+            && target.kind.is_none_or(|kind| kind == self.mismatch.kind)
+    }
+}
+
+fn mismatched_clients<'a>(
+    streams: impl Iterator<Item = &'a Stream>,
+    live: &[OpenClient<'_>],
+    audience: &UiAudience<'_>,
+) -> Vec<MismatchedClient<'a>> {
+    let mut by_client: BTreeMap<&str, &RegistrationMismatch> = BTreeMap::new();
+    for stream in streams {
+        if stream.surface.is_some()
+            || !(audience.person)(&stream.owner.person)
+            || live.iter().any(|client| client.id == stream.owner.id)
+        {
+            continue;
+        }
+        if let Some(mismatch) = stream.mismatch.as_ref() {
+            by_client.entry(&stream.owner.id).or_insert(mismatch);
+        }
+    }
+    by_client
+        .into_iter()
+        .map(|(id, mismatch)| MismatchedClient { id, mismatch })
+        .collect()
+}
+
+fn version_mismatch(
+    what: String,
+    mismatched: &[&MismatchedClient<'_>],
+    open: &[&OpenClient<'_>],
+) -> UiSurfaceError {
+    let labels = mismatched
+        .iter()
+        .map(|client| client.label())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let reason = mismatched
+        .first()
+        .map_or("action catalogue mismatch", |c| c.mismatch.reason.as_str());
+    let others = if open.is_empty() {
+        String::new()
+    } else {
+        format!(" Other open screens: {}.", listed(open))
+    };
+    refusal(
+        "UI_CLIENT_VERSION_MISMATCH",
+        format!(
+            "{what} ({labels}) is open, but its page version does not match this machine ({reason}); nothing was queued. Ask the person to reload the page.{others}"
+        ),
+    )
+}
+
 fn listed(clients: &[&OpenClient<'_>]) -> String {
     if clients.is_empty() {
         return "none".into();
@@ -135,6 +213,7 @@ impl UiSurfaces {
         let origin = audience.origin_id();
         let registry = self.lock();
         let clients = open_clients(registry.live(), audience);
+        let mismatched = mismatched_clients(registry.streams.values(), &clients, audience);
         let focused = clients
             .iter()
             .max_by_key(|client| client.front.focused_at_ms)
@@ -153,7 +232,21 @@ impl UiSurfaces {
                 })
             })
             .collect();
-        if let Some(origin) = origin.filter(|origin| clients.iter().all(|c| c.id != *origin)) {
+        for client in &mismatched {
+            rows.push(json!({
+                "client": client.id,
+                "name": client.mismatch.name,
+                "kind": client.mismatch.kind,
+                "origin": origin == Some(client.id),
+                "live": false,
+                "focused": false,
+                "mismatch": client.mismatch.reason,
+                "action_required": "reload_page",
+            }));
+        }
+        if let Some(origin) = origin.filter(|origin| {
+            clients.iter().all(|c| c.id != *origin) && mismatched.iter().all(|c| c.id != *origin)
+        }) {
             rows.push(json!({"client": origin, "name": null, "kind": null, "origin": true, "live": false, "focused": false}));
         }
         Value::Array(rows)
@@ -168,14 +261,22 @@ impl UiSurfaces {
         let origin = audience.origin_id();
         let registry = self.lock();
         let clients = open_clients(registry.live(), audience);
+        let mismatched = mismatched_clients(registry.streams.values(), &clients, audience);
         let all: Vec<&OpenClient<'_>> = clients.iter().collect();
+        let open_summary = if all.is_empty() && !mismatched.is_empty() {
+            let labels = mismatched
+                .iter()
+                .map(|client| client.label())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("none (open screens needing page reload: {labels})")
+        } else {
+            listed(&all)
+        };
         let not_open = |what: String| {
             refusal(
                 "UI_CLIENT_NOT_OPEN",
-                format!(
-                    "{what} is not open; nothing was queued. Open screens: {}",
-                    listed(&all)
-                ),
+                format!("{what} is not open; nothing was queued. Open screens: {open_summary}"),
             )
         };
         let ambiguous = |what: String, matching: &[&OpenClient<'_>]| {
@@ -193,7 +294,20 @@ impl UiSurfaces {
                 .filter(|client| target.matches(client))
                 .collect();
             match matching.as_slice() {
-                [] => return Err(not_open(target.describe())),
+                [] => {
+                    let mismatched_matching: Vec<&MismatchedClient<'_>> = mismatched
+                        .iter()
+                        .filter(|client| client.matches_target(target))
+                        .collect();
+                    if !mismatched_matching.is_empty() {
+                        return Err(version_mismatch(
+                            target.describe(),
+                            &mismatched_matching,
+                            &all,
+                        ));
+                    }
+                    return Err(not_open(target.describe()));
+                }
                 [one] => *one,
                 _ => return Err(ambiguous(target.describe(), &matching)),
             }
@@ -202,13 +316,34 @@ impl UiSurfaces {
                 .iter()
                 .find(|client| client.id == origin)
                 .ok_or_else(|| {
-                    not_open(format!(
-                        "the screen this prompt came from (client {origin})"
-                    ))
+                    if let Some(mismatched_origin) =
+                        mismatched.iter().find(|client| client.id == origin)
+                    {
+                        version_mismatch(
+                            format!("the screen this prompt came from (client {origin})"),
+                            &[mismatched_origin],
+                            &all,
+                        )
+                    } else {
+                        not_open(format!(
+                            "the screen this prompt came from (client {origin})"
+                        ))
+                    }
                 })?
         } else {
             match all.as_slice() {
-                [] => return Err(not_open("no screen of the person".into())),
+                [] => {
+                    if !mismatched.is_empty() {
+                        let mismatched_refs: Vec<&MismatchedClient<'_>> =
+                            mismatched.iter().collect();
+                        return Err(version_mismatch(
+                            "a screen of the person".into(),
+                            &mismatched_refs,
+                            &all,
+                        ));
+                    }
+                    return Err(not_open("no screen of the person".into()));
+                }
                 [one] => *one,
                 _ => {
                     return Err(ambiguous(

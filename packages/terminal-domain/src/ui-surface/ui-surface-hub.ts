@@ -43,11 +43,20 @@ export interface UiSurfaceHost {
   run(call: UiCall, signal: AbortSignal): Promise<unknown>
 }
 
+export interface UiSurfaceMismatch {
+  readonly kernelId: KernelId
+  readonly protocol: number | null
+  readonly code: string
+  readonly message: string
+}
+
 export interface UiSurfaceHubDeps {
   readonly openLink: (kernelId: KernelId) => KernelLink
   readonly identity: UiClientIdentity
   readonly host: UiSurfaceHost
   readonly log?: (message: string, detail: Readonly<Record<string, unknown>>) => void
+  readonly onMismatch?: (mismatch: UiSurfaceMismatch) => void
+  readonly onMismatchCleared?: (kernelId: KernelId) => void
   readonly retryDelaysMs?: readonly number[]
   readonly slowRetryDelayMs?: number
   readonly stateDelayMs?: number
@@ -74,6 +83,8 @@ const permanentRefusalCodes = new Set([
   "ui_surface_relay_only",
   "request_too_large",
 ])
+/** Permanent refusals caused by page/kernel version skew where reloading the page can resolve the mismatch. */
+const versionMismatchCodes = new Set(["ui_action_mismatch", "invalid_request"])
 /** Non-retryable refusals whose cause can clear without a new page or program (lock, access, dropped subscription, stale key, oversized state). */
 const recoverableRefusalCodes = new Set([
   "device_locked",
@@ -271,6 +282,7 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
       }
       surface.failures = 0
       surface.slowRetry = false
+      deps.onMismatchCleared?.(surface.kernelId)
       if (surface.pendingResume) {
         surface.pendingResume = false
         register(surface, surface.surfaceId)
@@ -290,6 +302,14 @@ export function createUiSurfaceHub(deps: UiSurfaceHubDeps): UiSurfaceHub {
         surface.refused = true
         const record: RefusedProgram = { protocol: surface.protocol, program: surface.program }
         refusedPrograms.set(surface.kernelId, record)
+        if (code && versionMismatchCodes.has(code)) {
+          deps.onMismatch?.({
+            kernelId: surface.kernelId,
+            protocol: surface.protocol,
+            code,
+            message: errorMessage(error),
+          })
+        }
         if (record.program === null) {
           void readProgramIdentity(surface.link).then(id => {
             if (!id || closed || refusedPrograms.get(surface.kernelId) !== record) return

@@ -156,6 +156,12 @@ enum ReattachState {
     Ended,
 }
 
+struct RegistrationMismatch {
+    name: String,
+    kind: UiSurfaceKind,
+    reason: String,
+}
+
 struct Stream {
     generation: u64,
     /// The person client that opened the subscription, and the key it signed it with: only they may use it.
@@ -163,6 +169,8 @@ struct Stream {
     key: String,
     push: mpsc::UnboundedSender<KernelEvent>,
     surface: Option<Surface>,
+    /// Set when `RegisterUiSurface` on this open stream was refused for `ui_action_mismatch`.
+    mismatch: Option<RegistrationMismatch>,
 }
 
 struct Surface {
@@ -415,6 +423,7 @@ impl UiSurfaces {
                 key: key.to_owned(),
                 push,
                 surface: None,
+                mismatch: None,
             },
         );
         if let Some(previous) = previous {
@@ -446,8 +455,25 @@ impl UiSurfaces {
             ));
         }
         let focused_at_ms = checked_state(&request.state)?;
-        checked_registrations(&request.registrations)
-            .map_err(|mismatch| refusal("ui_action_mismatch", mismatch.to_string()))?;
+        if let Err(mismatch) = checked_registrations(&request.registrations) {
+            let reason = mismatch.to_string();
+            let mut registry = self.lock();
+            if let Some(stream) = registry
+                .streams
+                .get_mut(&request.subscription_request_id)
+                .filter(|stream| stream.owner == *client)
+            {
+                stream.mismatch = Some(RegistrationMismatch {
+                    name: name.to_owned(),
+                    kind: request.kind,
+                    reason: reason.clone(),
+                });
+            }
+            return Err(refusal(
+                "ui_action_mismatch",
+                format!("{reason}; page and machine versions do not match — reload the page to register this screen"),
+            ));
+        }
         let id = format!("uis-{:032x}", rand::random::<u128>());
         let mut registry = self.lock();
         let Some(stream_owner) = registry
@@ -523,6 +549,7 @@ impl UiSurfaces {
                     .streams
                     .get_mut(&request.subscription_request_id)
                     .expect("validated stream");
+                stream.mismatch = None;
                 let previous = stream.surface.replace(surface);
                 for (call_id, code) in pending_cancels {
                     let _ = stream.push.send(KernelEvent::UiActionCancelled {
@@ -540,24 +567,24 @@ impl UiSurfaces {
                 return Ok(resumed_id);
             }
         }
-        let previous = registry
+        let stream = registry
             .streams
             .get_mut(&request.subscription_request_id)
-            .expect("validated stream")
-            .surface
-            .replace(Surface {
-                id: id.clone(),
-                client: client.clone(),
-                name: name.to_owned(),
-                kind: request.kind,
-                registrations: request.registrations,
-                state: request.state,
-                revision: 0,
-                focused_at_ms,
-                queue: Arc::default(),
-                changes: changes::ChangeLog::default(),
-                changed: watch::Sender::new(()),
-            });
+            .expect("validated stream");
+        stream.mismatch = None;
+        let previous = stream.surface.replace(Surface {
+            id: id.clone(),
+            client: client.clone(),
+            name: name.to_owned(),
+            kind: request.kind,
+            registrations: request.registrations,
+            state: request.state,
+            revision: 0,
+            focused_at_ms,
+            queue: Arc::default(),
+            changes: changes::ChangeLog::default(),
+            changed: watch::Sender::new(()),
+        });
         registry.end_surface(previous);
         Ok(id)
     }
