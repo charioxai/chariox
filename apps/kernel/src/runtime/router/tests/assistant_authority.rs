@@ -1165,3 +1165,205 @@ fn assistant_is_still_refused_vault_unlock_and_reveal() {
         .join()
         .unwrap_or_else(|error| std::panic::resume_unwind(error));
 }
+
+#[test]
+fn assistant_exports_redacted_debug_bundle_while_sitter_guest_and_external_stay_refused() {
+    crate::test_support::isolated_env_test!();
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(crate::runtime_transport::KERNEL_RUNTIME_THREAD_STACK_SIZE)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let home = crate::test_support::TestWorktree::new("assistant_debug_bundle");
+                    let log_dir = home.path().join("logs");
+                    std::fs::create_dir_all(&log_dir).unwrap();
+                    std::env::set_var("CHARIOX_LOG_DIR", &log_dir);
+                    let mut config = DaemonConfig::for_tests();
+                    config.user_config_path = home.path().join("config.toml");
+                    config.room_agent_tools = true;
+                    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+                    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+                    let (_assistant, assistant_token, sitter_token) =
+                        ensure_assistant_and_sitter(&home, &app, &router).await;
+
+                    let (room_id, guest_agent_token) = {
+                        let mut app = app.lock().await;
+                        let room_id = app
+                            .sessions()
+                            .list_sessions()
+                            .into_iter()
+                            .find(|session| session.assistant().is_none())
+                            .expect("sitter room")
+                            .id()
+                            .to_string();
+                        let (_, invite) = app
+                            .sessions_mut()
+                            .create_session_invite(
+                                &room_id,
+                                "invite-guest-debug".to_string(),
+                                crate::session::DEFAULT_LOCAL_USER_ID.to_string(),
+                                None,
+                                Some(1),
+                                crate::session::CollaborationLevel::Private,
+                            )
+                            .unwrap();
+                        app.sessions_mut()
+                            .join_session_invite(
+                                &room_id,
+                                invite.invite_id(),
+                                "guest-user".to_string(),
+                                1,
+                            )
+                            .unwrap();
+                        let mut guest_agent_req =
+                            crate::agent::CreateAgentRequest::new(room_id.clone(), "dev-stub");
+                        guest_agent_req.alias = Some("guest-agent".to_string());
+                        guest_agent_req.owner_user_id = "guest-user".to_string();
+                        guest_agent_req.works_for_a_guest = true;
+                        let guest_agent = app.spawn_agent(guest_agent_req).unwrap();
+                        let guest_agent_token = launch_test_provider(
+                            &mut app,
+                            &room_id,
+                            guest_agent.id(),
+                            "dev-stub",
+                            "dev-stub",
+                            "model",
+                        )
+                        .runtime_mcp_auth_token()
+                        .unwrap()
+                        .to_string();
+                        (room_id, guest_agent_token)
+                    };
+
+                    let bearer_secret = "tok-bearer-secret-998877665544332211";
+                    let api_key_secret = "sk-ant-api03-debugbundle998877665544332211";
+                    let room_vault_secret = "plainroomvaultvalue99887766";
+                    let browser_vault_secret = "plainbrowservaultvalue44556677";
+                    router
+                        .runtime_state()
+                        .owned
+                        .room_secret_observations
+                        .register(&room_id, room_vault_secret)
+                        .unwrap();
+                    let browser_scope =
+                        crate::runtime::kernel_browser_host::KernelBrowserHost::profile_key("local");
+                    router
+                        .runtime_state()
+                        .owned
+                        .kernel_browser_secret_observations
+                        .register(&browser_scope, browser_vault_secret)
+                        .unwrap();
+                    std::fs::write(
+                        log_dir.join("daemon-test.ndjson"),
+                        format!(
+                            "{}\n",
+                            serde_json::json!({
+                                "timestamp_ms": 1_700_000_000_000u64,
+                                "session_id": room_id,
+                                "message": format!(
+                                    "hello-debug-line Authorization: Bearer {bearer_secret} room={room_vault_secret} browser={browser_vault_secret}"
+                                ),
+                                "api_key": api_key_secret,
+                            })
+                        ),
+                    )
+                    .unwrap();
+
+                    let export_req = LocalDaemonRequest::ExportDebugBundle(
+                        crate::local::ExportDebugBundleRequest {
+                            session_id: room_id.clone(),
+                            bundle_label: Some("assistant-bundle".to_string()),
+                            limit: Some(50),
+                        },
+                    );
+                    let export_json = serde_json::to_value(&export_req).unwrap();
+
+                    // 1. Assistant exports a debug bundle; any secret-shaped fields/tokens are redacted.
+                    let exported = kernel_request(&router, &assistant_token, export_json.clone())
+                        .await
+                        .expect("Assistant must be able to export a debug bundle");
+                    let logs_path = exported["DebugBundleExported"]["logs_path"]
+                        .as_str()
+                        .expect("logs_path");
+                    let logs_body = std::fs::read_to_string(logs_path).unwrap();
+                    assert!(
+                        logs_body.contains("hello-debug-line"),
+                        "expected session log line in bundle: {logs_body}"
+                    );
+                    for leaked in [
+                        bearer_secret,
+                        api_key_secret,
+                        room_vault_secret,
+                        browser_vault_secret,
+                    ] {
+                        assert!(
+                            !logs_body.contains(leaked),
+                            "debug bundle must not contain key/token/Vault value `{leaked}`: {logs_body}"
+                        );
+                    }
+
+                    // 2. Ordinary Room agent stays refused.
+                    let sitter_refused =
+                        kernel_request(&router, &sitter_token, export_json.clone())
+                            .await
+                            .unwrap_err();
+                    assert!(
+                        sitter_refused.contains("Only the person"),
+                        "ordinary Room agent must stay refused: {sitter_refused}"
+                    );
+
+                    // 3. Guest (invited guest terminal, uninvited guest terminal, and guest Room
+                    //    agent) stays refused.
+                    for user in ["guest-user", "stranger-user"] {
+                        let mut guest_cmd = remote_command_for_request(&export_req, Some(user));
+                        guest_cmd.caller.connection_class =
+                            Some(crate::local::KernelConnectionClass::Terminal);
+                        assert!(
+                            router
+                                .dispatch(guest_cmd, export_req.clone())
+                                .await
+                                .is_err(),
+                            "{user} terminal must stay refused from exporting debug bundle"
+                        );
+                    }
+                    assert!(
+                        kernel_request(&router, &guest_agent_token, export_json)
+                            .await
+                            .is_err(),
+                        "guest Room agent must stay refused from exporting debug bundle"
+                    );
+
+                    // 4. Outside / external agent (even with an approved access grant) stays refused.
+                    let external_grant = router
+                        .runtime_state()
+                        .insert_access_grant_for_test(&room_id);
+                    let mut ext_cmd = KernelCommand::from_local_request(
+                        "ext-debug-bundle",
+                        None,
+                        None,
+                        &export_req,
+                    );
+                    ext_cmd.caller.caller_id = external_grant;
+                    ext_cmd.caller.connection_class =
+                        Some(crate::local::KernelConnectionClass::ExternalAgent);
+                    ext_cmd.caller.user_id = Some(crate::session::DEFAULT_LOCAL_USER_ID.into());
+                    let ext_err = router
+                        .dispatch(ext_cmd, export_req)
+                        .await
+                        .expect_err("external agent must stay refused from exporting debug bundle");
+                    assert!(
+                        ext_err.to_string().contains("Only the person")
+                            || ext_err.to_string().contains("not allowed"),
+                        "unexpected external-agent refusal: {ext_err}"
+                    );
+                })
+        })
+        .unwrap()
+        .join()
+        .unwrap_or_else(|error| std::panic::resume_unwind(error));
+}
