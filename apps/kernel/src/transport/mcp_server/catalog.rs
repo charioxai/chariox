@@ -17,6 +17,7 @@ const UNHINTED_REFRESH: std::time::Duration = std::time::Duration::from_secs(15)
 
 struct Catalog {
     listing: Listing,
+    reload_signature: Listing,
     /// Wakes this run's notification streams when its listing changes; dropped
     /// with the entry when the run ends, which ends its streams.
     listed: watch::Sender<()>,
@@ -67,8 +68,10 @@ impl CatalogMonitor {
                 return;
             }
             let listing = router.runtime_catalog_listing(&token);
+            let reload_signature = router.runtime_catalog_signature(&token);
             monitor.lock().entry(token).or_insert_with(|| Catalog {
                 listing,
+                reload_signature,
                 listed: watch::channel(()).0,
             });
         })
@@ -94,11 +97,8 @@ impl CatalogMonitor {
             .into_iter()
             .map(|token| {
                 let listing = router.runtime_catalog_listing(&token);
-                let provider = router
-                    .runtime_mcp_provider_run(&token)
-                    .map(|run| run.provider().to_owned())
-                    .unwrap_or_default();
-                (token, listing, provider)
+                let reload_signature = router.runtime_catalog_signature(&token);
+                (token, listing, reload_signature)
             })
             .collect::<Vec<_>>();
         // Read after computing, so a run seeded meanwhile is not dropped.
@@ -112,7 +112,7 @@ impl CatalogMonitor {
             catalogs.retain(|token, _| running.contains(token));
             router.lean_loads().retain_runs(&running);
             router.retain_sticky_conditional_tools(&running);
-            for (token, listing, provider) in next {
+            for (token, listing, reload_signature) in next {
                 if !running.contains(&token) {
                     continue;
                 }
@@ -121,12 +121,11 @@ impl CatalogMonitor {
                         if current.listing == listing {
                             continue;
                         }
-                        if !reload_view(&current.listing, &provider)
-                            .eq(reload_view(&listing, &provider))
-                        {
+                        if current.reload_signature != reload_signature {
                             changed.push(token);
                         }
                         current.listing = listing;
+                        current.reload_signature = reload_signature;
                         current.listed.send_replace(());
                     }
                     Some(_) => {}
@@ -135,6 +134,7 @@ impl CatalogMonitor {
                             token,
                             Catalog {
                                 listing,
+                                reload_signature,
                                 listed: watch::channel(()).0,
                             },
                         );
@@ -153,15 +153,6 @@ impl CatalogMonitor {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-}
-
-fn reload_view<'a>(
-    listing: &'a Listing,
-    provider: &'a str,
-) -> impl Iterator<Item = &'a (String, String, Value)> {
-    listing.iter().filter(move |tool| {
-        chariox_kernel_base::boundary_helpers::arms_catalog_reload(&tool.0, provider)
-    })
 }
 
 fn changes() -> &'static broadcast::Sender<()> {
