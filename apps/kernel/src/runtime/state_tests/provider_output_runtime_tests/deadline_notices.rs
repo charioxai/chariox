@@ -1309,10 +1309,17 @@ async fn row_2410_list_owner_interactions_surfaces_expired_deadline_and_clears_a
             "agent-deadline-ended-spoof-{}",
             crate::session::unix_epoch_ms()
         ),
+        &team.parent,
+        crate::session::RuntimeInteractionKind::Choice,
+        crate::session::RuntimeInteractionLevel::Warning,
+        Some("Spoofed".into()),
         "Spoofed",
         vec![crate::session::RuntimeInteractionChoice::new(
             "dismiss", "Dismiss", "dismiss", None,
         )],
+        None,
+        None,
+        None,
     )
     .without_timeout();
     let _spoof_rx = team
@@ -1340,19 +1347,38 @@ async fn row_2410_list_owner_interactions_surfaces_expired_deadline_and_clears_a
         "wrong owner must not see another owner's deadline status"
     );
 
-    // Answering via RespondToInteraction(extend_limit) clears it from both views.
-    let resolved = team
+    // Answering via RespondToInteraction(extend_limit) requires the owner and clears it from both views.
+    let wrong_owner_err = team
         .runtime
-        .resolve_runtime_interaction_as_user(
+        .owned
+        .resolve_runtime_interaction(
             &team.room,
             &status_id,
-            &owner,
-            Some("extend_limit"),
+            "extend_limit",
             None,
+            Some("other-owner"),
+            false,
         )
-        .await
+        .expect_err("non-owner must not answer the expired deadline status");
+    assert!(
+        wrong_owner_err
+            .to_string()
+            .contains("Only the operation owner can answer this decision"),
+        "{wrong_owner_err}"
+    );
+    let outcome = team
+        .runtime
+        .owned
+        .resolve_runtime_interaction(
+            &team.room,
+            &status_id,
+            "extend_limit",
+            None,
+            Some(&owner),
+            false,
+        )
         .unwrap();
-    assert_eq!(resolved.status, "answered");
+    assert_eq!(outcome, crate::local::InteractionOutcome::Answered);
     assert!(
         team.runtime.list_owner_interactions(&owner).is_empty(),
         "answering extend_limit clears the deadline status from ListOwnerInteractions"
