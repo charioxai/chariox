@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use crate::voice::spoken::DEFAULT_MAX_SPOKEN_CHARS;
 use crate::voice_capabilities::duplex::BoxFuture;
 use base64::Engine as _;
 use tokio::sync::broadcast;
@@ -812,24 +813,29 @@ async fn read_aloud(
     let mut captions = Captions::default();
     let mut unsaid = false;
     let reason = loop {
-        let sentences = tokio::select! {
+        let pieces = tokio::select! {
             piece = replies.recv() => match piece {
-                Ok(piece) => { unsaid = true; splitter.push(&piece) }
+                Ok(piece) => { unsaid = true; splitter.pieces(&piece) }
                 Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break "The agent is gone.".to_owned(),
             },
             () = tokio::time::sleep(READ_ALOUD_QUIET), if unsaid => {
                 unsaid = false;
-                splitter.flush()
+                splitter.last_pieces()
             }
         };
         let mut failed = None;
-        for sentence in sentences {
-            if let Some(caption) = captions.add(VoiceCaptionSpeaker::Voice, &format!("{sentence} "))
+        for piece in pieces {
+            if let Some(caption) =
+                captions.add(VoiceCaptionSpeaker::Voice, &format!("{} ", piece.text))
             {
                 let _ = shared.feed.send(caption);
             }
-            if let Err(error) = say(&voice, &owner_id, &sentence, vault.clone(), &shared).await {
+            let words = piece.words(DEFAULT_MAX_SPOKEN_CHARS);
+            if words.is_empty() {
+                continue;
+            }
+            if let Err(error) = say(&voice, &owner_id, &words, vault.clone(), &shared).await {
                 failed = Some(error.to_string());
                 break;
             }
@@ -852,15 +858,16 @@ async fn read_aloud(
     }
 }
 
-/// Synthesizes one sentence with the person's speech output service and sends its audio down the feed.
+/// Synthesizes `words`, already without Markdown and code, with the person's speech output service and sends the audio
+/// down the feed.
 pub async fn say(
     voice: &Arc<crate::voice::VoiceService>,
     owner_id: &str,
-    sentence: &str,
+    words: &str,
     vault: Option<UserCredentialVaultConfig>,
     shared: &Shared,
 ) -> Result<(), DaemonError> {
-    let utterance = voice.speak_text(owner_id, sentence, false, vault).await?;
+    let utterance = voice.speak_text(owner_id, words, true, vault).await?;
     shared.set_state(VoiceConversationState::Speaking);
     let mut offset = 0;
     loop {

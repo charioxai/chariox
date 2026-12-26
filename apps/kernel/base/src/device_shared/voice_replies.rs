@@ -6,6 +6,8 @@ use std::sync::{Mutex, MutexGuard};
 
 use tokio::sync::broadcast;
 
+use super::voice_spoken::{self as spoken, Fence};
+
 const LISTENER_BUFFER: usize = 1024;
 
 /// One piece of an agent's reply. `replaces` carries the whole text of its `merge_key` so far instead of an addition.
@@ -76,10 +78,95 @@ impl ReplyListeners {
 /// handed out, so a replacement only yields what is new.
 #[derive(Default)]
 pub struct SentenceSplitter {
-    texts: HashMap<Option<String>, (String, usize)>,
+    texts: HashMap<Option<String>, Written>,
     order: Vec<Option<String>>,
     /// Nothing was handed out yet, and the first sentence may start with its first part.
     starts_early: bool,
+}
+
+/// One text of the reply, and how far it was handed out.
+#[derive(Default)]
+struct Written {
+    text: String,
+    handed: usize,
+}
+
+impl Written {
+    /// Passes over complete code blocks that come next. False while a code block is still open.
+    fn pass_code(&mut self) -> bool {
+        loop {
+            let rest = &self.text[self.handed..];
+            let Some((fence, from)) = code_start(rest) else {
+                return true;
+            };
+            match code_end(&rest[from..], fence) {
+                Some(end) => {
+                    self.handed += from + end;
+                }
+                None => return false,
+            }
+        }
+    }
+
+    /// What is written up to `end`, counted from where it was handed out.
+    fn hand_out(&mut self, end: usize) -> Option<Piece> {
+        let after = After::of(&self.text, self.handed);
+        let text = self.text[self.handed..self.handed + end].trim().to_owned();
+        self.handed += end;
+        if text.is_empty() {
+            return None;
+        }
+        Some(Piece { text, after })
+    }
+}
+
+/// What the same text of the reply already had before a piece.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum After {
+    Nothing,
+    /// Whole lines: words or code.
+    Lines,
+    /// Words of the same line.
+    Words,
+}
+
+impl After {
+    fn of(text: &str, handed: usize) -> Self {
+        let start = text.len() - text[handed..].trim_start().len();
+        let before = &text[..start];
+        let line = before.rsplit('\n').next().unwrap_or_default();
+        if !line.trim().is_empty() {
+            Self::Words
+        } else if before.trim().is_empty() {
+            Self::Nothing
+        } else {
+            Self::Lines
+        }
+    }
+}
+
+/// What is said in one go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    pub text: String,
+    pub after: After,
+}
+
+impl Piece {
+    /// Its words without Markdown and code, at most `max_chars`. Empty when it has none to say.
+    pub fn words(&self, max_chars: usize) -> String {
+        let words = match self.after {
+            After::Nothing => spoken::prepare_spoken_text(&self.text, max_chars),
+            After::Lines => spoken::prepare_spoken_rest(&self.text, max_chars, false),
+            After::Words => spoken::prepare_spoken_rest(&self.text, max_chars, true),
+        }
+        .text;
+        if words.contains(char::is_alphanumeric) {
+            words
+        } else {
+            String::new()
+        }
+    }
 }
 
 /// The least a voice can start with, so that it does not stop after a word.
@@ -96,16 +183,17 @@ impl SentenceSplitter {
         }
     }
 
-    /// The sentences this piece completes.
-    pub fn push(&mut self, piece: &ReplyText) -> Vec<String> {
+    /// What this piece completes: sentences, or the first part of a long first sentence.
+    pub fn pieces(&mut self, piece: &ReplyText) -> Vec<Piece> {
         if !self.texts.contains_key(&piece.merge_key) {
             self.order.push(piece.merge_key.clone());
         }
-        let (text, handed) = self.texts.entry(piece.merge_key.clone()).or_default();
+        let written = self.texts.entry(piece.merge_key.clone()).or_default();
         if piece.replaces {
-            if !piece.text.starts_with(text.as_str()) {
+            if !piece.text.starts_with(written.text.as_str()) {
                 // A rewrite of what was already spoken: speak from where the new text differs.
-                let same = text
+                let same = written
+                    .text
                     .char_indices()
                     .zip(piece.text.chars())
                     .take_while(|((_, a), b)| a == b)
@@ -113,15 +201,18 @@ impl SentenceSplitter {
                     .map(|((index, a), _)| index + a.len_utf8())
                     .unwrap_or(0);
                 // Say the changed sentence again from its start.
-                *handed = (*handed).min(last_sentence_boundary(&piece.text, same));
+                let start = last_sentence_boundary(&piece.text, same);
+                if start < written.handed {
+                    written.handed = start;
+                }
             }
-            *text = piece.text.clone();
+            written.text = piece.text.clone();
         } else {
-            text.push_str(&piece.text);
+            written.text.push_str(&piece.text);
         }
         let mut sentences = Vec::new();
-        loop {
-            let rest = &text[*handed..];
+        while written.pass_code() {
+            let rest = &written.text[written.handed..];
             let sentence = sentence_end(rest);
             let part = (self.starts_early && sentence.is_none_or(|end| end > SHORT_SENTENCE))
                 .then(|| first_part_end(&rest[..sentence.unwrap_or(rest.len())]))
@@ -129,58 +220,115 @@ impl SentenceSplitter {
             let Some(end) = part.or(sentence) else {
                 break;
             };
-            let sentence = text[*handed..*handed + end].trim();
-            if !sentence.is_empty() {
+            if let Some(piece) = written.hand_out(end) {
                 self.starts_early = false;
-                sentences.push(sentence.to_owned());
+                sentences.push(piece);
             }
-            *handed += end;
         }
         sentences
     }
 
-    /// What is left unsaid once the reply went quiet, in the order the reply wrote it.
-    pub fn flush(&mut self) -> Vec<String> {
+    /// What is left unsaid once the reply paused or ended, in the order the reply wrote it.
+    pub fn last_pieces(&mut self) -> Vec<Piece> {
         let mut rest = Vec::new();
         for key in &self.order {
-            if let Some((text, handed)) = self.texts.get_mut(key) {
-                let tail = text[*handed..].trim();
-                if !tail.is_empty() {
-                    rest.push(tail.to_owned());
+            if let Some(written) = self.texts.get_mut(key) {
+                if written.pass_code() {
+                    let end = written.text.len() - written.handed;
+                    rest.extend(written.hand_out(end));
                 }
-                *handed = text.len();
             }
         }
         rest
     }
 }
 
+/// The code block `rest` begins with, and where it begins.
+fn code_start(rest: &str) -> Option<(Fence, usize)> {
+    let begun = rest.trim_start();
+    let line = begun.lines().next()?;
+    Some((
+        spoken::opening_fence(line.trim_end())?,
+        rest.len() - begun.len(),
+    ))
+}
+
+/// The byte length of the code block up to and including the newline-terminated line that closes
+/// it. Returns `None` while the opening or closing fence line is still incomplete so a quiet pause
+/// never locks in a partial fence or consumes an incomplete line.
+fn code_end(code: &str, fence: Fence) -> Option<usize> {
+    let mut end = 0;
+    for (index, line) in code.split_inclusive('\n').enumerate() {
+        end += line.len();
+        if index > 0
+            && line.ends_with('\n')
+            && spoken::is_closing_fence(line.trim(), fence.0, fence.1)
+        {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// Whether a line may be cut between these two: only where every Markdown mark that began has ended, because a link or
+/// code in two halves is no longer known as one, and not at the end of the line.
+fn may_cut(before: &str, after: &str) -> bool {
+    let ended = |mark: &str| before.matches(mark).count() % 2 == 0;
+    let closed =
+        |open: char, close: char| before.matches(open).count() == before.matches(close).count();
+    let gap = &after[..after.len() - after.trim_start().len()];
+    !gap.contains('\n')
+        && !before.ends_with(char::is_whitespace)
+        && closed('[', ']')
+        && closed('(', ')')
+        && ["`", "**", "*", "__", "_", "~~"].into_iter().all(ended)
+}
+
 /// Where the last sentence that ends at or before `limit` ends; 0 when none does.
 fn last_sentence_boundary(text: &str, limit: usize) -> usize {
     let mut boundary = 0;
-    while let Some(end) = sentence_end(&text[boundary..]) {
-        if boundary + end > limit {
-            break;
+    loop {
+        let rest = &text[boundary..];
+        let end = match code_start(rest) {
+            Some((fence, from)) => code_end(&rest[from..], fence).map(|end| from + end),
+            None => sentence_end(rest),
+        };
+        match end {
+            Some(end) if boundary + end <= limit => boundary += end,
+            _ => break,
         }
-        boundary += end;
     }
     boundary
 }
 
-/// The byte length of the first complete sentence: up to `.`, `!`, `?` or `:` followed by whitespace, or a blank line.
+/// The byte length of the first complete sentence: up to `.`, `!`, `?` or `:` followed by whitespace, a blank line,
+/// or the start of a code block.
 fn sentence_end(text: &str) -> Option<usize> {
     let mut chars = text.char_indices().peekable();
     while let Some((index, ch)) = chars.next() {
         let next = chars.peek().map(|(_, next)| *next);
         match (ch, next) {
+            ('.', Some(next)) if next.is_whitespace() && is_line_leading_number(&text[..index]) => {
+                // Keep ordered list markers ("1. ") and line-leading ordinals ("25. ") attached to their line.
+            }
             ('.' | '!' | '?' | ':', Some(next)) if next.is_whitespace() => {
                 return Some(index + ch.len_utf8())
             }
             ('\n', Some('\n')) => return Some(index + 2),
+            ('\n', _) if code_start(&text[index + 1..]).is_some() => return Some(index + 1),
             _ => {}
         }
     }
     None
+}
+
+fn is_line_leading_number(before_dot: &str) -> bool {
+    let line = before_dot
+        .rsplit('\n')
+        .next()
+        .unwrap_or(before_dot)
+        .trim_start();
+    !line.is_empty() && line.len() <= 4 && line.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// The byte length of the first part of a sentence: up to a comma, semicolon or dash that whitespace follows.
@@ -192,7 +340,10 @@ fn first_part_end(text: &str) -> Option<usize> {
             && matches!(ch, ',' | ';' | '–' | '—')
             && next.is_some_and(char::is_whitespace)
         {
-            return Some(index + ch.len_utf8());
+            let end = index + ch.len_utf8();
+            if may_cut(&text[..end], &text[end..]) {
+                return Some(end);
+            }
         }
     }
     None

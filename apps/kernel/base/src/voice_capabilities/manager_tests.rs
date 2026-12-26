@@ -219,13 +219,14 @@ Ready to deploy.
         assert_eq!(recorded[0].prompt, "Did tests pass?");
     }
 
-    // Code-only output falls back to concise spoken cue.
+    // Code-only output never invents "Done. I updated the code."; the duplex bridge returns the
+    // truthful non-claiming hint instead.
     let code_only_bridge = bridge_returning("```rust\nfn main() {}\n```");
     let code_only_reply = code_only_bridge
         .invoke_agent("room-1", "agent-1", "Apply fix")
         .await
         .unwrap();
-    assert_eq!(code_only_reply, "Done. I updated the code.");
+    assert_eq!(code_only_reply, EMPTY_AGENT_REPLY_FALLBACK);
 
     // Empty / whitespace output falls back to concise completion cue.
     let empty_bridge = bridge_returning("   \n\t  ");
@@ -249,6 +250,32 @@ Ready to deploy.
         .await
         .unwrap_err();
     assert_eq!(error_code(&timeout_err), "voice_duplex_agent_timeout");
+}
+
+#[tokio::test]
+async fn spoken_agent_tool_bridge_empty_reply_uses_truthful_fallback() {
+    let empty_bridge = bridge_returning("");
+    let reply = empty_bridge
+        .invoke_agent("room-1", "agent-1", "Check status")
+        .await
+        .unwrap();
+    assert_eq!(
+        reply,
+        "The agent finished. Its reply has nothing that can be read aloud."
+    );
+}
+
+#[tokio::test]
+async fn spoken_agent_tool_bridge_code_only_reply_uses_truthful_fallback() {
+    let code_only_bridge = bridge_returning("```sh\ncargo test --workspace\n```");
+    let reply = code_only_bridge
+        .invoke_agent("room-1", "agent-1", "Run tests")
+        .await
+        .unwrap();
+    assert_eq!(
+        reply,
+        "The agent finished. Its reply has nothing that can be read aloud."
+    );
 }
 
 #[tokio::test]
