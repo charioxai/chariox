@@ -931,7 +931,10 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                 }
                 CancelInitiator::Agent => AGENT_CANCELLED_REASON,
             };
-            if !matches!(t.state, ExecutionState::Done | ExecutionState::Cancelled)
+            if !matches!(
+                t.state,
+                ExecutionState::Done | ExecutionState::Cancelled | ExecutionState::Blocked
+            ) && t.pending_prompt_id.is_none()
                 && t.reason != noted
             {
                 t.reason = noted.into();

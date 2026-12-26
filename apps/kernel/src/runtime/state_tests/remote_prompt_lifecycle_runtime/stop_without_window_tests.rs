@@ -630,3 +630,148 @@ async fn a_led_agent_that_moves_home_during_the_stop_is_stopped_there() {
 async fn a_led_agent_that_moves_to_a_worker_during_the_stop_is_stopped_there() {
     an_agent_moves_during_the_stop(false).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn editing_a_running_goal_stops_its_turn_and_starts_the_updated_objective() {
+    let room = Room::with_led_agents(1).await;
+    let agent = room.led[0].clone();
+    room.start_goal(&agent, crate::session::unix_epoch_ms());
+    // Clear the unrelated queued message so only the goal's own continuation follows the stopped turn.
+    let session = room
+        .runtime
+        .owned
+        .session_store
+        .get_session(&room.session_id)
+        .unwrap();
+    let (_, queued_items) = room
+        .runtime
+        .owned
+        .prompt_state_owner
+        .state_parts(&session, &agent);
+    room.runtime
+        .owned
+        .cancel_queued_prompt_of_any_window(
+            &room.session_id,
+            &agent,
+            queued_items[0].source_attachment_id(),
+            &waiting_of(&agent),
+        )
+        .unwrap();
+
+    let before = room.goal_task();
+    let edited = room
+        .runtime
+        .control_goal_for_owner(super::super::super::agent_goal_runtime::GoalControlInput {
+            session_id: &room.session_id,
+            owner: &room.owner,
+            target_agent_id: Some(&agent),
+            goal_id: &before.goal.as_ref().unwrap().id,
+            revision: before.revision,
+            action: "edit",
+            value: Some("Updated objective while running".into()),
+            sudo: None,
+        })
+        .await
+        .expect("editing a running goal should succeed");
+    assert_eq!(edited.state, ExecutionState::Working);
+    assert!(!edited.goal.as_ref().unwrap().paused);
+    assert_eq!(
+        edited.goal.as_ref().unwrap().objective,
+        "Updated objective while running"
+    );
+    let next_prompt = edited
+        .pending_prompt_id
+        .clone()
+        .unwrap_or_else(|| edited.prompt_id.clone());
+    assert_ne!(
+        next_prompt, before.prompt_id,
+        "editing a running goal must move on to a new continuation prompt"
+    );
+    assert!(
+        crate::durable_state::agent_lifecycle::goals::is_goal_continuation_prompt_id(&next_prompt),
+        "expected goal continuation prompt id, got {next_prompt}"
+    );
+
+    // The old turn is stopped; once it settles, the new edited continuation is promoted automatically.
+    room.turn_ends(&agent).await;
+    let session = room
+        .runtime
+        .owned
+        .session_store
+        .get_session(&room.session_id)
+        .unwrap();
+    let (active, queued) = room
+        .runtime
+        .owned
+        .prompt_state_owner
+        .state_parts(&session, &agent);
+    let next = active
+        .or_else(|| queued.into_iter().next())
+        .expect("the updated objective turn must be promoted or queued");
+    assert_eq!(next.id(), next_prompt);
+    assert!(
+        next.prompt().contains("Updated objective while running"),
+        "expected updated objective in continuation prompt, got: {}",
+        next.prompt()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn editing_a_paused_goal_keeps_it_paused_without_starting_a_turn() {
+    let room = Room::with_led_agents(1).await;
+    let agent = room.led[0].clone();
+    room.start_goal(&agent, crate::session::unix_epoch_ms());
+    let session = room
+        .runtime
+        .owned
+        .session_store
+        .get_session(&room.session_id)
+        .unwrap();
+    let (_, queued_items) = room
+        .runtime
+        .owned
+        .prompt_state_owner
+        .state_parts(&session, &agent);
+    room.runtime
+        .owned
+        .cancel_queued_prompt_of_any_window(
+            &room.session_id,
+            &agent,
+            queued_items[0].source_attachment_id(),
+            &waiting_of(&agent),
+        )
+        .unwrap();
+
+    let paused = room.pause_goal().await.expect("pause should succeed");
+    assert_eq!(paused.state, ExecutionState::Blocked);
+    assert!(paused.goal.as_ref().unwrap().paused);
+    room.turn_ends(&agent).await;
+
+    let edited = room
+        .runtime
+        .control_goal_for_owner(super::super::super::agent_goal_runtime::GoalControlInput {
+            session_id: &room.session_id,
+            owner: &room.owner,
+            target_agent_id: Some(&agent),
+            goal_id: &paused.goal.as_ref().unwrap().id,
+            revision: paused.revision,
+            action: "edit",
+            value: Some("Updated while paused".into()),
+            sudo: None,
+        })
+        .await
+        .expect("editing a paused goal should succeed");
+    assert_eq!(edited.state, ExecutionState::Blocked);
+    assert!(edited.goal.as_ref().unwrap().paused);
+    assert_eq!(
+        edited.goal.as_ref().unwrap().objective,
+        "Updated while paused"
+    );
+    assert!(edited.pending_prompt_id.is_none());
+    let (active, queued) = room.prompts(&agent);
+    assert!(active.is_none(), "paused goal edit must not start a turn");
+    assert!(
+        queued.is_empty(),
+        "paused goal edit must not queue a turn: {queued:?}"
+    );
+}

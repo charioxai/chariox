@@ -442,6 +442,7 @@ mod reach_lists;
 mod remote_spawn_deadline;
 mod room_admission;
 mod room_create;
+mod room_goal_edit;
 mod room_list_waiting;
 mod room_prompt_dispatch;
 mod room_workflow_archive;

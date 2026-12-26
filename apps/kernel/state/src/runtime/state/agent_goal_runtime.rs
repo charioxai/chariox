@@ -814,8 +814,51 @@ impl KernelRuntimeState {
             }
         } else if action == "cancel" {
             Box::pin(self.cancel_agent_task_resources(&next)).await?;
-        } else if action == "pause" || action == "edit" {
+        } else if action == "pause" {
             self.stop_goal_turn(&task).await?;
+        } else if action == "edit" {
+            self.stop_goal_turn(&task).await?;
+            if next.state == ExecutionState::Working && next.pending_prompt_id.is_some() {
+                let continued = async {
+                    let agent = self.owned.agent_store.get_agent(&next.agent_id)?;
+                    let attachment = self.ensure_agent_message_attachment(&next.room_id, &agent)?;
+                    Box::pin(
+                        self.dispatch_task_continuation_with_context(
+                            &next,
+                            &attachment,
+                            self.owned
+                                .goal_continuation_context(&next)?
+                                .unwrap_or_default(),
+                            None,
+                        ),
+                    )
+                    .await
+                }
+                .await;
+                if let Err(error) = continued {
+                    // A failed dispatch cannot leave an edited running goal claiming to run
+                    // without an executor. Clear the pending continuation and block cleanly.
+                    let pending = next
+                        .pending_prompt_id
+                        .clone()
+                        .unwrap_or_else(|| next.prompt_id.clone());
+                    let _ = self.owned.durable_state_store.agent_lifecycle(
+                        Operation::EndFailedTurn {
+                            task: next.task_id.clone(),
+                            prompt: pending,
+                            reason: format!(
+                                "Goal edit could not start the updated objective: {}. Resume when the provider is ready.",
+                                crate::secret_redaction::redact_secrets(&error.to_string())
+                            ),
+                        },
+                    );
+                    self.owned.session_snapshot(session.id())?;
+                    self.owned
+                        .terminal_stream
+                        .notify_terminal_projection_change(session.id());
+                    return Err(error);
+                }
+            }
         }
         let effects_completed = std::time::Instant::now();
         let snapshot = self.owned.session_snapshot(session.id())?;
@@ -862,7 +905,11 @@ impl KernelRuntimeState {
             .owned
             .prompt_state_owner
             .active_prompt_for_agent(&session, &task.agent_id)
-            .filter(|p| p.id() == task.prompt_id || Some(p.id()) == check)
+            .filter(|p| {
+                p.id() == task.prompt_id
+                    || Some(p.id()) == task.pending_prompt_id.as_deref()
+                    || Some(p.id()) == check
+            })
         else {
             return Ok(());
         };

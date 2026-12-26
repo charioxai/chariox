@@ -2727,9 +2727,11 @@ fn continued_past(
         )
         .optional()
         .map_err(sql)?;
-    row.filter(|(current, _)| goals::is_owner_resume_prompt_id(current))
-        .map(|(current, payload)| decode_task(prompt, room, agent, &current, &payload))
-        .transpose()
+    row.filter(|(current, _)| {
+        goals::is_owner_resume_prompt_id(current) || goals::is_goal_continuation_prompt_id(current)
+    })
+    .map(|(current, payload)| decode_task(prompt, room, agent, &current, &payload))
+    .transpose()
 }
 fn new_admitted_task(
     tx: &Transaction<'_>,
