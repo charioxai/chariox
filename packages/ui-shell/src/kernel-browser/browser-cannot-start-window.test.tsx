@@ -128,3 +128,37 @@ test("row 548 / 2089: permanent cannotStart clears restarting and shows the reas
   assert.equal(reason()?.textContent, "The browser cannot start because the program pivot_root is missing on this machine. Install the package that has it: util-linux, on Ubuntu 26.04 util-linux-extra.")
   assert.ok(dom.window.document.querySelector("[role='status']") === null)
 })
+
+test("row 2153: when user.max_user_namespaces=0, the empty Browser window names that setting instead of advising Chariox Setup", async t => {
+  const dom = new JSDOM("<!doctype html><body></body>", { pretendToBeVisual: true, url: "https://chariox.test/" })
+  const values: Record<string, unknown> = {
+    window: dom.window, document: dom.window.document, HTMLElement: dom.window.HTMLElement, Element: dom.window.Element, Node: dom.window.Node, CustomEvent: dom.window.CustomEvent,
+    requestAnimationFrame: dom.window.requestAnimationFrame.bind(dom.window), cancelAnimationFrame: dom.window.cancelAnimationFrame.bind(dom.window),
+    ResizeObserver: class { observe() {} unobserve() {} disconnect() {} }, IS_REACT_ACT_ENVIRONMENT: true,
+  }
+  const before = new Map(Object.keys(values).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]))
+  for (const [key, value] of Object.entries(values)) Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+  let unmount = async () => {}
+  t.after(async () => {
+    await unmount()
+    for (const [key, old] of before) if (old) Object.defineProperty(globalThis, key, old); else delete (globalThis as Record<string, unknown>)[key]
+    dom.window.close()
+  })
+
+  const client: UserAppKernelClient = { localDaemonProtocolVersion: 454, async send<T>(request: any) {
+    throw refused(request.KernelBrowser.command.op === "start"
+      ? "kernel_browser_failed: MP-08: Linux permits no user namespaces on this machine (user.max_user_namespaces=0). Raise user.max_user_namespaces above 0, then retry"
+      : "browser_unavailable: MP-11: user browser is stopped or unavailable; explicitly start/open the browser")
+  } }
+  const controller = new KernelBrowserController({ client: () => client, bindingKey: () => "owner/kernel" })
+  await controller.refreshWindowAccess(true)
+  await controller.openHome()
+
+  const { createRoot } = await import("react-dom/client")
+  const root = createRoot(dom.window.document.body.appendChild(dom.window.document.createElement("div")))
+  await act(async () => { root.render(<KernelBrowserModal controller={controller} open embedded />) })
+  unmount = () => act(async () => { root.unmount() })
+  const text = dom.window.document.querySelector(".kernel-browser-empty [role=alert] .kernel-browser-empty-message")?.textContent ?? ""
+  assert.equal(text, "The browser cannot start because Linux permits no user namespaces on this machine (user.max_user_namespaces=0). Raise user.max_user_namespaces above 0.")
+  assert.doesNotMatch(text, /Chariox Setup/)
+})

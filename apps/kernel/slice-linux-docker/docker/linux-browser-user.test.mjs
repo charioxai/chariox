@@ -247,15 +247,22 @@ test('a missing pivot_root is named before the browser starts',()=>{
  for(const file of ['/usr/sbin/pivot_root','/usr/bin/pivot_root'])assert.doesNotThrow(()=>requirePivotRoot(only(file)));
 });
 
-// Row 2089: an ordinary user's Chariox had no check of its own; the desktop ended first and nothing said why.
+// Row 2089 / 2153: an ordinary user's Chariox had no check of its own; the desktop ended first and nothing said why.
 test("an ordinary user's Chariox names a refused private area before the desktop starts",async()=>{
  const refuse=(stderr,extra={})=>()=>({status:1,stderr,...extra});
- const said=run=>{try{requireUserPolicyNamespace(run,'/usr/bin/unshare');return null}catch(error){assert.equal(error.code,'browser_user_unavailable');assert.equal(hostFailureMessage(error),error.message);assert(machineCannotStart(error));return error.message}};
- assert.equal(said(()=>({status:0})),null);
+ const said=(run,confinement)=>{try{requireUserPolicyNamespace(run,'/usr/bin/unshare',confinement);return null}catch(error){assert.equal(error.code,'browser_user_unavailable');assert.equal(hostFailureMessage(error),error.message);assert(machineCannotStart(error));return error.message}};
+ const outside=()=>browserUserFailure('host'),nested=()=>browserUserFailure('nested');
+ assert.equal(said(()=>({status:0}),outside),null);
+ assert.equal(said(refuse('unshare: write failed /proc/self/uid_map: Operation not permitted'),outside),browserUserMessages.ordinary);
+ assert.equal(said(refuse('unshare: unshare failed: No space left on device'),outside),browserUserMessages.userNamespacesDisabled);
+ assert.match(browserUserMessages.userNamespacesDisabled,/user\.max_user_namespaces/);
+ assert.doesNotMatch(browserUserMessages.userNamespacesDisabled,/Chariox Setup/);
+ assert.equal(said(refuse('unshare: unshare failed: No space left on device'),nested),browserUserMessages.nested);
+ assert.equal(said(refuse('',{status:null,error:{code:'ETIMEDOUT'}}),outside),browserUserMessages.probe);
+ assert.equal(said(refuse('',{status:null,error:{code:'ENOENT'}}),outside),browserUserMessages.launcher);
  const inside=browserConfinementFailure().message===browserUserMessages.nested; // these tests may run inside Bubblewrap themselves
- for(const text of ['unshare: write failed /proc/self/uid_map: Operation not permitted','unshare: unshare failed: No space left on device'])assert.equal(said(refuse(text)),inside?browserUserMessages.nested:browserUserMessages.ordinary);
- assert.equal(said(refuse('',{status:null,error:{code:'ETIMEDOUT'}})),inside?browserUserMessages.nested:browserUserMessages.probe);
- assert.equal(said(refuse('',{status:null,error:{code:'ENOENT'}})),browserUserMessages.launcher);
+ assert.equal(said(refuse('unshare: write failed /proc/self/uid_map: Operation not permitted')),inside?browserUserMessages.nested:browserUserMessages.ordinary);
+ assert.equal(said(refuse('unshare: unshare failed: No space left on device')),inside?browserUserMessages.nested:browserUserMessages.userNamespacesDisabled);
  const {HostChromium}=await import('./kernel-browser-process.mjs'),{mkdtemp,rm}=await import('node:fs/promises'),{tmpdir}=await import('node:os'),path=(await import('node:path')).default,geteuid=process.geteuid;
  for(const headless of ['0','1']){
   const root=await mkdtemp(tmpdir()+'/chariox-ordinary-refused-'),host=new HostChromium(root,{appStorageRoot:path.join(root,'app-wasm-state-test'),environment:{CHARIOX_KERNEL_BROWSER_EXECUTABLE:'/bin/true',CHARIOX_KERNEL_BROWSER_MIRROR:'1',CHARIOX_KERNEL_BROWSER_HEADLESS:headless}});
