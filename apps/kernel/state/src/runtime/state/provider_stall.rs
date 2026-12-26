@@ -80,12 +80,34 @@ impl KernelRuntimeState {
                 continue;
             };
             let activity = self.agent_activity_for_session_at(&room, None, now);
+            let tool_outputs: BTreeMap<String, (Option<u64>, Option<String>)> = {
+                let prompt_activity = self.owned.prompt_activity.read();
+                activity
+                    .iter()
+                    .filter_map(|(agent_id, current)| {
+                        let run_id = current.active_turn.as_ref()?.provider_run_id.as_deref()?;
+                        let output = prompt_activity.get(run_id)?.running_tool_output();
+                        Some((agent_id.clone(), output))
+                    })
+                    .collect()
+            };
             for agent in room.agents().iter().filter(|agent| !agent.archived()) {
                 let Some(current) = activity.get(agent.id()) else {
                     continue;
                 };
-                let notice = stall_notice(&room, agent.id(), current, now)
-                    .filter(|notice| notice.still.is_some() || current.liveness.stalled);
+                let (last_output_at_ms, last_output_line) = tool_outputs
+                    .get(agent.id())
+                    .cloned()
+                    .unwrap_or((None, None));
+                let notice = stall_notice_with_tool_output(
+                    &room,
+                    agent.id(),
+                    current,
+                    last_output_at_ms,
+                    last_output_line,
+                    now,
+                )
+                .filter(|notice| notice.still.is_some() || current.liveness.stalled);
                 if let Some(notice) = notice {
                     stalled.insert(agent.id().to_owned(), notice);
                 }
@@ -191,9 +213,7 @@ impl KernelRuntimeState {
         let minutes = now.saturating_sub(notice.quiet_since_ms) / 60_000;
         let provider = super::provider_auth_recovery::provider_label(agent.provider());
         if let Some(still) = &notice.still {
-            return self
-                .raise_still_command(notice, still, &agent, minutes)
-                .await;
+            return self.raise_still_command(notice, still, &agent, now).await;
         }
         let workflow_node = self
             .stall_room(&notice.room)?
@@ -226,12 +246,25 @@ impl KernelRuntimeState {
         notice: &StallNotice,
         still: &StillCommand,
         agent: &crate::agent::AgentInstance,
-        minutes: u64,
+        now: u64,
     ) -> Result<(), DaemonError> {
         let name = agent.alias().unwrap_or(agent.agent_ref());
+        let quiet_minutes = now.saturating_sub(notice.quiet_since_ms) / 60_000;
+        let age_minutes = now.saturating_sub(still.started_at_ms) / 60_000;
+        let age = format_duration_minutes(age_minutes);
+        let quiet = format_duration_minutes(quiet_minutes);
+        let reason = if still.quiet_without_output {
+            format!("has produced no output for {quiet}")
+        } else {
+            format!("has not run for {quiet}")
+        };
+        let last_output = match still.last_output_line.as_deref() {
+            Some(line) => format!(" Last output: {line}."),
+            None => " No output yet.".to_owned(),
+        };
         let message = format!(
-            "{name} is waiting for a command that has not run for {minutes} minutes: {}. It may be waiting for something that never comes.",
-            still.command
+            "{name} is waiting for a command running for {age} that {reason}: {}.{} It may be waiting for something that never comes.",
+            still.command, last_output
         );
         self.ask_stall_decision(
             notice,
@@ -309,10 +342,37 @@ impl KernelRuntimeState {
 /// A tool's process may be seen a moment before the tool call that started it.
 pub const TOOL_START_SLACK_MS: u64 = 2_000;
 
+fn format_duration_minutes(minutes: u64) -> String {
+    if minutes == 1 {
+        "1 minute".to_owned()
+    } else if minutes < 60 {
+        format!("{minutes} minutes")
+    } else {
+        let hours = minutes / 60;
+        let rem = minutes % 60;
+        if rem == 0 {
+            format!("{hours} h")
+        } else {
+            format!("{hours} h {rem} min")
+        }
+    }
+}
+
 pub fn stall_notice(
     room: &RuntimeSession,
     agent: &str,
     activity: &crate::runtime::projection::AgentRuntimeActivity,
+    now: u64,
+) -> Option<StallNotice> {
+    stall_notice_with_tool_output(room, agent, activity, None, None, now)
+}
+
+pub fn stall_notice_with_tool_output(
+    room: &RuntimeSession,
+    agent: &str,
+    activity: &crate::runtime::projection::AgentRuntimeActivity,
+    tool_last_output_at_ms: Option<u64>,
+    tool_last_output_line: Option<String>,
     now: u64,
 ) -> Option<StallNotice> {
     let turn = activity.active_turn.as_ref()?;
@@ -335,9 +395,11 @@ pub fn stall_notice(
         // Only a command of the tool call the turn waits for: a server that a tool started
         // earlier may rightly stand still.
         AgentWaitKind::Tool if now.saturating_sub(wait.since_ms) >= STALLED_AFTER_MS => {
-            let still = crate::runtime::process_resources::still_command_for_key(
+            let still = crate::runtime::process_resources::still_command_for_key_with_output(
                 turn.provider_run_id.as_deref()?,
                 wait.since_ms.saturating_sub(TOOL_START_SLACK_MS),
+                tool_last_output_at_ms,
+                tool_last_output_line,
                 now,
             )?;
             (still.since_ms, Some(still))

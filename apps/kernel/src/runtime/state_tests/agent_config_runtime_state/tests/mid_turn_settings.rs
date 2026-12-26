@@ -43,6 +43,7 @@ fn track_activity(turn: &FailingTurn) {
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         });
 }
@@ -271,6 +272,7 @@ async fn a_tool_call_that_is_still_running_is_never_ended() {
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         })
         .active_tools

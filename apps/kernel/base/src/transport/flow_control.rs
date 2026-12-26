@@ -40,20 +40,22 @@ pub fn note_prompt_started(app: &mut DaemonApp, provider_run_id: &str) {
                     .get(provider_run_id)
                     .and_then(|existing| existing.prompt_id.as_deref())
                     == incoming_prompt_id;
-        let (active_tools, active_tool_started_at_ms, active_background_tools) = if same_turn {
-            prompt_activity
-                .get(provider_run_id)
-                .map(|existing| {
-                    (
-                        existing.active_tools.clone(),
-                        existing.active_tool_started_at_ms.clone(),
-                        existing.active_background_tools.clone(),
-                    )
-                })
-                .unwrap_or_default()
-        } else {
-            Default::default()
-        };
+        let (active_tools, active_tool_started_at_ms, active_tool_output, active_background_tools) =
+            if same_turn {
+                prompt_activity
+                    .get(provider_run_id)
+                    .map(|existing| {
+                        (
+                            existing.active_tools.clone(),
+                            existing.active_tool_started_at_ms.clone(),
+                            existing.active_tool_output.clone(),
+                            existing.active_background_tools.clone(),
+                        )
+                    })
+                    .unwrap_or_default()
+            } else {
+                Default::default()
+            };
         prompt_activity.insert(
             provider_run_id.to_string(),
             ActivePromptState {
@@ -64,6 +66,7 @@ pub fn note_prompt_started(app: &mut DaemonApp, provider_run_id: &str) {
                 settlement_requested: false,
                 active_tools,
                 active_tool_started_at_ms,
+                active_tool_output,
                 active_background_tools,
             },
         );
@@ -108,6 +111,7 @@ pub fn note_prompt_settlement_requested(app: &mut DaemonApp, provider_run_id: &s
             settlement_requested: true,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         });
 }
@@ -132,6 +136,7 @@ pub fn note_projected_prompt_tool_output(
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         })
         .observe_provider_tool(merge_key, bytes);

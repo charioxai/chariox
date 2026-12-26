@@ -295,6 +295,7 @@ fn session_snapshot_projection_marks_settling_prompt_as_working() {
             settlement_requested: true,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         },
     );
@@ -996,6 +997,7 @@ fn session_snapshot_projection_ignores_prompt_activity_without_active_turn() {
             settlement_requested: true,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         },
     );

@@ -108,7 +108,10 @@ mod projection;
 mod sampling;
 mod session_sweep;
 mod still;
-pub use still::{still_command_for_key, StillCommand};
+pub use still::{
+    still_command_for_key, still_command_for_key_with_output, StillCommand, QUIET_AFTER_MS,
+    STILL_AFTER_MS,
+};
 mod submissions;
 mod terminal_groups;
 mod waits;
