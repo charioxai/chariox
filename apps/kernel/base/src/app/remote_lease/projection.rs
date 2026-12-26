@@ -1180,19 +1180,40 @@ impl<'a> RemoteLeaseRuntime<'a> {
                 let Some(home_prompt_id) = replay.home_prompt_id.as_deref() else {
                     return false;
                 };
-                let admitted = self.app.worker_prompt_receipts.get(&leased_agent.id, home_prompt_id)
-                    .is_some_and(|record| {
+                let Some(admitted_run_id) = self
+                    .app
+                    .worker_prompt_receipts
+                    .get(&leased_agent.id, home_prompt_id)
+                    .filter(|record| {
                         record.receipt.execution_lease_id == leased_agent.lease_id
-                            && record.receipt.phase == crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted
-                            && record.receipt.worker_provider_run_id.as_deref() == Some(requested)
-                    });
-                let owns_run = |run_id: &str| self.app.providers.get_run(run_id).ok().filter(|run| {
-                    run.session_id() == leased_agent.backing_session_id
-                        && run.agent_instance_id() == Some(leased_agent.backing_agent_id.as_str())
-                });
-                admitted
-                    && owns_run(requested).is_some_and(|run| run.state() == crate::provider::ProviderRunState::Ended)
-                    && owns_run(&replay.provider_run_id).is_some()
+                            && record.receipt.phase
+                                == crate::durable_state::worker_prompt_receipts::WorkerPromptReceiptPhase::Accepted
+                    })
+                    .and_then(|record| record.receipt.worker_provider_run_id.as_deref())
+                else {
+                    return false;
+                };
+                let owns_run = |run_id: &str| {
+                    self.app.providers.get_run(run_id).ok().filter(|run| {
+                        run.session_id() == leased_agent.backing_session_id
+                            && run.agent_instance_id()
+                                == Some(leased_agent.backing_agent_id.as_str())
+                    })
+                };
+                let Some(admitted_run) = owns_run(admitted_run_id) else {
+                    return false;
+                };
+                let Some(requested_run) = owns_run(requested) else {
+                    return false;
+                };
+                let Some(replay_run) = owns_run(&replay.provider_run_id) else {
+                    return false;
+                };
+                admitted_run.state() == crate::provider::ProviderRunState::Ended
+                    && requested_run.state() == crate::provider::ProviderRunState::Ended
+                    && (requested == admitted_run_id
+                        || (requested_run.started_at_ms() >= admitted_run.started_at_ms()
+                            && replay_run.started_at_ms() >= requested_run.started_at_ms()))
             });
             return settled_successor.map_or_else(
                 || requested.to_string(),
@@ -3123,6 +3144,161 @@ mod explicit_completion_tests {
         assert_eq!(
             completions[0].home_prompt_id.as_deref(),
             Some("home-prompt")
+        );
+    }
+
+    #[test]
+    fn row2076_settled_successor_follows_intermediate_relaunched_run_after_second_relaunch() {
+        let mut config = DaemonConfig::for_tests();
+        config.accept_remote_leases = true;
+        let mut app = crate::app::DaemonApp::bootstrap(config).unwrap();
+        let lease = RemoteLeaseRuntime::new(&mut app)
+            .create_execution_lease(
+                "home-kernel",
+                "session-1",
+                "agent-home-1",
+                false,
+                "user-home",
+            )
+            .unwrap();
+        let leased = RemoteLeaseRuntime::new(&mut app)
+            .create_leased_agent(
+                &lease.id,
+                "managed-dev-stub",
+                "default",
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        // An earlier ended run from before this turn must never be followed to this turn's replay.
+        let mut earlier = provider_run(
+            "earlier-turn-run",
+            &leased.backing_session_id,
+            &leased.backing_agent_id,
+            "managed-dev-stub",
+            "managed-dev-stub",
+            ProviderClientInterface::Chariox,
+        )
+        .with_started_at_ms_for_test(1);
+        earlier.mark_ended();
+        app.providers_mut().insert_run_for_test(earlier);
+
+        let (admitted, outcome) = RemoteLeaseRuntime::new(&mut app)
+            .submit_leased_prompt(&leased.id, "relaunch twice and replay", Vec::new())
+            .unwrap();
+        assert!(matches!(outcome, PromptSubmissionOutcome::Started { .. }));
+        correlate_home_prompt(&mut app, &leased, &admitted, "home-prompt-2076");
+
+        let start_again =
+            |app: &mut crate::app::DaemonApp, from: &str, to: &str, started_at: u64| {
+                let mut ended = app.providers.get_run(from).unwrap();
+                ended.mark_ended();
+                app.providers_mut().insert_run_for_test(ended);
+                let mut run = provider_run(
+                    to,
+                    &leased.backing_session_id,
+                    &leased.backing_agent_id,
+                    "managed-dev-stub",
+                    "managed-dev-stub",
+                    ProviderClientInterface::Chariox,
+                )
+                .with_started_at_ms_for_test(started_at);
+                run.mark_running();
+                app.providers_mut().insert_run_for_test(run);
+            };
+        let admitted_started = app.providers.get_run(&admitted).unwrap().started_at_ms();
+        start_again(
+            &mut app,
+            &admitted,
+            "intermediate-run",
+            admitted_started.saturating_add(1),
+        );
+        // Home follows to the intermediate run while the turn is still running.
+        let (_, first_event) = RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection(&leased.id, &admitted, false)
+            .unwrap()
+            .expect("first drain should introduce intermediate run");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            provider_run_id: first_run,
+            ..
+        } = first_event;
+        assert_eq!(first_run, "intermediate-run");
+
+        // Worker relaunches a second time and completes on the third run.
+        start_again(
+            &mut app,
+            "intermediate-run",
+            "third-run",
+            admitted_started.saturating_add(2),
+        );
+        let settled = app
+            .complete_active_prompt(
+                &leased.backing_session_id,
+                &leased.backing_agent_id,
+                Some("third-run"),
+            )
+            .unwrap();
+        // First completion drain clears active_home_prompt_id and caches replayable_completion
+        // (simulating a reply lost on the wire before the home received it).
+        let (_, drained) = RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection_with_recovery(
+                &leased.id,
+                "intermediate-run",
+                false,
+                true,
+            )
+            .unwrap()
+            .expect("initial completion drain should answer for third-run");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            provider_run_id: drained_run,
+            completions: initial_completions,
+            ..
+        } = drained;
+        assert_eq!(drained_run, "third-run");
+        assert_eq!(initial_completions.len(), 1);
+        assert!(app
+            .leased_agents
+            .get(&leased.id)
+            .unwrap()
+            .active_home_prompt_id
+            .is_none());
+
+        // Home retries naming the intermediate run it already followed to.
+        let (_, replayed) = RemoteLeaseRuntime::new(&mut app)
+            .drain_leased_runtime_projection_with_recovery(
+                &leased.id,
+                "intermediate-run",
+                false,
+                true,
+            )
+            .unwrap()
+            .expect("retry naming the intermediate run must still replay third-run");
+        let RelayPeerEvent::LeasedRuntimeProjection {
+            provider_run_id: replayed_run,
+            completions: replayed_completions,
+            ..
+        } = replayed;
+        assert_eq!(replayed_run, "third-run");
+        assert_eq!(replayed_completions.len(), 1);
+        assert_eq!(
+            replayed_completions[0].message_id,
+            format!("prompt-complete:{}", settled.completed.id())
+        );
+        assert_eq!(
+            replayed_completions[0].home_prompt_id.as_deref(),
+            Some("home-prompt-2076")
+        );
+        // Earlier-turn ended run must still not hijack this turn's replay.
+        let settled_lease = app.leased_agents.get(&leased.id).unwrap().clone();
+        assert_eq!(
+            RemoteLeaseRuntime::new(&mut app)
+                .successor_provider_run_id(&settled_lease, "earlier-turn-run"),
+            "earlier-turn-run"
         );
     }
 
