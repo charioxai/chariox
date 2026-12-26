@@ -106,10 +106,14 @@ impl super::KernelRuntimeState {
             }
         }
         // Row 2493: right after a spoken locked-phone turn unlocks, give the phone's web client
-        // a brief window to re-register its UI surface before running ui_invoke / ui_batch.
+        // a brief window to re-register its Phone UI surface before running ui_invoke / ui_batch
+        // (ignoring any concurrently open remote Desktop surface).
         if waited && names_tool(PRESSES, &plain_tool_name(tool)).is_some() {
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !self.ui_surfaces.has_any_live_surface() {
+            while !self
+                .ui_surfaces
+                .has_live_surface_of_kind(crate::local::UiSurfaceKind::Phone)
+            {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
                     break;

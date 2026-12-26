@@ -369,9 +369,9 @@ impl UiSurfaces {
         self.registered.subscribe()
     }
 
-    /// Whether any live UI surface is currently registered.
-    pub fn has_any_live_surface(&self) -> bool {
-        self.lock().live().next().is_some()
+    /// Whether any live UI surface of `kind` is currently registered.
+    pub fn has_live_surface_of_kind(&self, kind: UiSurfaceKind) -> bool {
+        self.lock().live().any(|surface| surface.kind == kind)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {

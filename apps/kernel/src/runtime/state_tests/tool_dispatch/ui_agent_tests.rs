@@ -2694,3 +2694,87 @@ fn row_2493_locked_phone_shows_page_opened_for_person_once_and_keeps_own_work_in
         );
     });
 }
+
+#[test]
+fn row_2493_open_page_for_person_after_locked_own_work_in_same_turn_shows_once_unlocked() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        let state = world.router.runtime_state();
+        let _root = person_browser(&world);
+        world.person_prompts("relay-client-7").await;
+
+        // 1. While locked in the active turn, assistant opens an own-work tab -> caches
+        // `browser_shown_in(&prompt) == Some(false)`.
+        state.device_services().set_shell_lock_for_test(true);
+        let (own_ok, own_payload) = world
+            .tool(
+                "chariox.kernel_browser",
+                json!({"command": {"op": "open", "url": "https://own-work.example/"}}),
+            )
+            .await;
+        assert!(own_ok, "{own_payload}");
+        assert_eq!(own_payload["shown_on_screen"], false, "{own_payload}");
+
+        // 2. Person unlocks and phone UI surface registers; in the SAME turn, assistant explicitly
+        // calls `app.open { app: "browser", url }` -> must still show the page (not fail with UI_CLIENT_NOT_OPEN).
+        state.device_services().set_shell_lock_for_test(false);
+        let phone_client = owners_client("relay-client-7");
+        let phone_regs: Vec<_> = catalogue()
+            .iter()
+            .filter(|a| matches!(a.name.as_str(), "browser.tab_show" | "app.open"))
+            .cloned()
+            .collect();
+        let mut unlocked = state
+            .ui_surfaces()
+            .open_stream("sub-same-turn", &phone_client, "key-same-turn")
+            .unwrap();
+        state
+            .ui_surfaces()
+            .register(
+                &phone_client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-same-turn".into(),
+                    name: "Phone".into(),
+                    kind: UiSurfaceKind::Phone,
+                    registrations: phone_regs,
+                    state: json!({"focused_at_ms": 100}),
+                    resume_surface_id: None,
+                },
+            )
+            .unwrap();
+
+        let answer = async {
+            let event = tokio::time::timeout(Duration::from_secs(5), unlocked.events.recv())
+                .await
+                .expect("unlocked phone must receive browser.tab_show even after earlier cached false")
+                .expect("stream event");
+            let (call_id, action, input) = match event {
+                KernelEvent::UiActionRequested {
+                    call_id,
+                    action,
+                    input,
+                    ..
+                } => (call_id, action, input),
+                other => panic!("expected UiActionRequested, got {other:?}"),
+            };
+            assert_eq!(action, "browser.tab_show");
+            assert_eq!(input["tab_id"], "host-tab-page");
+            state
+                .ui_surfaces()
+                .answer(
+                    &phone_client,
+                    AnswerUiActionRequest {
+                        call_id,
+                        ok: true,
+                        value: Some(json!({"opened": "browser", "tab_id": "host-tab-page"})),
+                        code: None,
+                        message: None,
+                    },
+                )
+                .unwrap();
+        };
+        let ((ok, payload), ()) = tokio::join!(assistant_asks_for_a_page(&world), answer);
+        assert!(ok, "same-turn open_page_for_person after unlock must succeed: {payload}");
+        assert_eq!(payload["value"]["shown_on_screen"], true, "{payload}");
+    });
+}

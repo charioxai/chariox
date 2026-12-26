@@ -508,6 +508,7 @@ impl KernelRuntimeState {
             return Err(not_opened(load.payload.to_string()));
         }
         let surface_rx = self.ui_surfaces.subscribe_registered();
+        let lock_rx = self.device_services().subscribe_lock_changes();
         let opened = Box::pin(self.dispatch_authenticated_runtime_tool_call(
             auth_token,
             "chariox.kernel_browser",
@@ -519,22 +520,37 @@ impl KernelRuntimeState {
             return Err(not_opened(opened.payload.to_string()));
         }
         if opened.payload["shown_on_screen"] != true {
-            if self.device_services().is_locked() {
-                if let (Some(owner), Some(tab_id)) = (
-                    turn.person.clone(),
-                    opened
-                        .payload
-                        .get("tab_id")
-                        .and_then(Value::as_str)
-                        .filter(|id| !id.trim().is_empty())
-                        .map(str::to_owned),
-                ) {
+            let tab_id = opened
+                .payload
+                .get("tab_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned);
+            // Row 2493: an earlier own-work browser open while locked may have cached
+            // `browser_shown_in(&prompt) == Some(false)` for this turn. Always attempt to show
+            // the explicitly requested person page on a live screen before falling back or failing.
+            if let (Some(owner), Some(tab_id)) = (turn.person.clone(), tab_id) {
+                if self
+                    .try_show_person_tab_now(&owner, turn.origin.as_ref(), &turn.agent, &tab_id)
+                    .await
+                {
+                    if let Ok(prompt) = self.acting_turn(turn) {
+                        self.ui_surfaces.note_browser_shown(&prompt, true);
+                    }
+                    let mut payload = opened.payload;
+                    if let Some(object) = payload.as_object_mut() {
+                        object.insert("shown_on_screen".into(), Value::Bool(true));
+                    }
+                    return Ok(json!({"ok": true, "value": payload}));
+                }
+                if self.device_services().is_locked() {
                     self.schedule_person_page_on_unlock(
                         owner,
                         turn.origin.clone(),
                         turn.agent.clone(),
                         tab_id,
                         surface_rx,
+                        lock_rx,
                     );
                     let mut payload = opened.payload;
                     if let Some(object) = payload.as_object_mut() {
@@ -553,6 +569,53 @@ impl KernelRuntimeState {
         Ok(json!({"ok": true, "value": opened.payload}))
     }
 
+    async fn try_show_person_tab_now(
+        &self,
+        owner: &str,
+        origin: Option<&UiClient>,
+        agent: &UiActionAgent,
+        tab_id: &str,
+    ) -> bool {
+        let persons_screen = |person: &str| self.same_owner(person, owner);
+        let audience = UiAudience {
+            origin,
+            person: &persons_screen,
+        };
+        let Ok(surface_id) = self.ui_surfaces.resolve(&UiTarget::default(), &audience) else {
+            return false;
+        };
+        let Ok(registered) = self.ui_surfaces.registrations(&surface_id) else {
+            return false;
+        };
+        let (action, input) = if registered
+            .iter()
+            .any(|decl| decl.name == "browser.tab_show")
+        {
+            let daemon_id = self.owned.config_projection.snapshot().daemon_id;
+            let input = if daemon_id.trim().is_empty() {
+                json!({ "tab_id": tab_id })
+            } else {
+                json!({ "tab_id": tab_id, "machine": daemon_id })
+            };
+            ("browser.tab_show", input)
+        } else if registered.iter().any(|decl| decl.name == "app.open") {
+            ("app.open", json!({ "app": "browser" }))
+        } else {
+            return false;
+        };
+        self.ui_surfaces
+            .call(
+                &surface_id,
+                agent.clone(),
+                action,
+                input,
+                PENDING_PERSON_PAGE_DEADLINE,
+                std::future::pending(),
+            )
+            .await
+            .is_ok()
+    }
+
     /// Row 2493: remembers the latest page explicitly opened for the person while the phone is
     /// locked and brings that exact Browser tab forward ONCE when the person unlocks and their
     /// screen registers. Pages the assistant opened for its own work never call this.
@@ -563,6 +626,7 @@ impl KernelRuntimeState {
         agent: UiActionAgent,
         tab_id: String,
         mut surface_rx: tokio::sync::watch::Receiver<u64>,
+        mut lock_rx: tokio::sync::watch::Receiver<bool>,
     ) {
         static NEXT_REVEAL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let reveal_id = NEXT_REVEAL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -570,9 +634,20 @@ impl KernelRuntimeState {
         let owner_key = self.provider_account_authority_owner_user_id(&owner);
         let owner_slot = owner_key.clone();
         let handle = tokio::spawn(async move {
-            let mut lock_rx = state.device_services().subscribe_lock_changes();
             let reveal = async {
                 loop {
+                    if matches!(
+                        state.look_at_oauth_tab(&owner_slot, &tab_id).await,
+                        crate::runtime::state::app_oauth_presentation::OAuthTabLook::Closed
+                    ) {
+                        break;
+                    }
+                    if state
+                        .try_show_person_tab_now(&owner, origin.as_ref(), &agent, &tab_id)
+                        .await
+                    {
+                        break;
+                    }
                     tokio::select! {
                         changed = surface_rx.changed() => {
                             if changed.is_err() {
@@ -584,58 +659,6 @@ impl KernelRuntimeState {
                                 break;
                             }
                         }
-                    }
-                    if state.device_services().is_locked() {
-                        continue;
-                    }
-                    let persons_screen = |person: &str| state.same_owner(person, &owner);
-                    let audience = UiAudience {
-                        origin: origin.as_ref(),
-                        person: &persons_screen,
-                    };
-                    let Ok(surface_id) = state.ui_surfaces.resolve(&UiTarget::default(), &audience)
-                    else {
-                        continue;
-                    };
-                    let Ok(registered) = state.ui_surfaces.registrations(&surface_id) else {
-                        continue;
-                    };
-                    if matches!(
-                        state.look_at_oauth_tab(&owner_slot, &tab_id).await,
-                        crate::runtime::state::app_oauth_presentation::OAuthTabLook::Closed
-                    ) {
-                        break;
-                    }
-                    let (action, input) = if registered
-                        .iter()
-                        .any(|decl| decl.name == "browser.tab_show")
-                    {
-                        let daemon_id = state.owned.config_projection.snapshot().daemon_id;
-                        let input = if daemon_id.trim().is_empty() {
-                            json!({ "tab_id": tab_id })
-                        } else {
-                            json!({ "tab_id": tab_id, "machine": daemon_id })
-                        };
-                        ("browser.tab_show", input)
-                    } else if registered.iter().any(|decl| decl.name == "app.open") {
-                        ("app.open", json!({ "app": "browser" }))
-                    } else {
-                        continue;
-                    };
-                    if state
-                        .ui_surfaces
-                        .call(
-                            &surface_id,
-                            agent.clone(),
-                            action,
-                            input,
-                            PENDING_PERSON_PAGE_DEADLINE,
-                            std::future::pending(),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        break;
                     }
                 }
             };
