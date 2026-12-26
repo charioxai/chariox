@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Real PTYs and the user's real shell.
 
 use std::future::Future;
@@ -1192,11 +1194,13 @@ async fn a_restart_ends_terminals_and_keeps_scrollback() {
     let root = TempDir::new();
     let first = service(root.path());
     let id = open(&first, root.path()).terminal_id;
+    // Row 2181: compute the marker so the PTY's echo of the typed command cannot
+    // satisfy `screen_has` or the persisted snapshot before `seq 1 80` has run.
     type_as(
         &first,
         &id,
         &TerminalActor::User,
-        "seq 1 80; echo before-restart\r",
+        "seq 1 80; printf '%s-%s\\n' before restart\r",
     )
     .await;
     until("output", || async {
@@ -1207,6 +1211,7 @@ async fn a_restart_ends_terminals_and_keeps_scrollback() {
     first.pump_once();
 
     until("periodic snapshot before simulated restart", || async {
+        first.pump_once();
         std::fs::read(root.path().join("terminals").join(format!("{id}.json")))
             .ok()
             .and_then(|body| serde_json::from_slice::<serde_json::Value>(&body).ok())

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! No terminal limit; a one-command terminal goes when its command is over and read past its end; any other
 //! ended terminal goes after its retention. Real PTYs; the clock jumps over the waiting.
 
@@ -548,9 +550,13 @@ async fn open_with_detached_job(
     opened_by: TerminalActor,
     pid_file: &Path,
 ) -> String {
+    // Row 2181: `detached_job` forks and calls `os.setsid()` before writing `pid_file`.
+    // Wait until `pid_file` is written before `/bin/sh` exits so `SessionSweep::stop_soon()`
+    // cannot kill `python3` before it detaches under heavy load.
     let script = format!(
-        "nohup {} </dev/null >/dev/null 2>&1 &",
+        "nohup {} </dev/null >/dev/null 2>&1; i=0; while [ ! -s '{}' ] && [ $i -lt 200 ]; do i=$((i+1)); sleep 0.05; done",
         crate::test_support::detached_job(&format!("'{}'", pid_file.display()), 8895),
+        pid_file.display(),
     );
     let id = open_command(service, scope.clone(), root, opened_by, &script);
     until_ended(service, scope, &id).await;
@@ -571,8 +577,15 @@ async fn job_ends_after(pid_file: &Path, stop: impl FnOnce()) -> bool {
     !job_running(pid_file)
 }
 
+/// `TerminalScope::Kernel` shares one process-global `KERNEL_PROCESS_KEY` in
+/// `process_resources::OWNER_ENDS`; serialize tests that keep or end detached
+/// kernel-scope jobs so `end_owner(Some(kernel.process_key()), None)` cannot
+/// kill another concurrent test's detached job.
+static KERNEL_DETACHED_JOB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn an_unread_one_command_terminal_going_away_leaves_the_job_it_left_running() {
+    let _kernel_jobs = KERNEL_DETACHED_JOB_LOCK.lock().await;
     let root = TestWorktree::new("expiry-keeps-job-kernel");
     let service = service(root.path());
     let kernel = TerminalScope::Kernel;
@@ -607,6 +620,7 @@ async fn an_unread_one_command_terminal_going_away_leaves_the_job_it_left_runnin
 
 #[tokio::test]
 async fn reading_a_one_command_terminal_past_the_end_leaves_the_job_it_left_running() {
+    let _kernel_jobs = KERNEL_DETACHED_JOB_LOCK.lock().await;
     let root = TestWorktree::new("read-keeps-job-kernel");
     let service = service(root.path());
     let kernel = TerminalScope::Kernel;
@@ -636,7 +650,7 @@ async fn reading_a_one_command_terminal_past_the_end_leaves_the_job_it_left_runn
 async fn an_agent_terminal_going_away_after_its_hour_leaves_the_job_it_left_running() {
     let root = TestWorktree::new("expiry-keeps-job-room");
     let service = service(root.path());
-    let room = TerminalScope::room("room-1");
+    let room = TerminalScope::room("room-expiry-keeps-job");
     let pid_file = root.path().join("room-expiry.pid");
     open_with_detached_job(&service, &room, root.path(), agent(), &pid_file).await;
     service.advance_clock_for_test(AGENT_ENDED_RETENTION + Duration::from_secs(1));
@@ -647,7 +661,7 @@ async fn an_agent_terminal_going_away_after_its_hour_leaves_the_job_it_left_runn
     let alive = job_running(&pid_file);
     // The Room's end still stops what its terminals left running.
     let stopped = job_ends_after(&pid_file, || {
-        crate::runtime::process_resources::end_owner(Some("room-1"), None)
+        crate::runtime::process_resources::end_owner(Some("room-expiry-keeps-job"), None)
     })
     .await;
     kill_job(&pid_file);
