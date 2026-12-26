@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 mod replay;
 pub use replay::check_durable_replay;
 #[cfg(test)]
@@ -836,7 +838,36 @@ impl DaemonApp {
             .map(|session| session.id().to_string())
             .collect::<Vec<_>>();
         let mut repaired_session_focus_count = 0usize;
+        let mut reconciled_runtime_state = false;
         for session_id in session_ids {
+            // Live Working status is projected from active turns; clear any stale
+            // stored Working/processing flag restored from disk before focus repair.
+            let focused_agent_id = self
+                .sessions
+                .get_session(&session_id)
+                .ok()
+                .and_then(|session| session.focused_agent_id().map(str::to_string));
+            let mut cleared_working = false;
+            for mut agent in self.agents.get_session_agents(&session_id) {
+                if agent.state() == crate::agent::AgentState::Working || agent.is_processing() {
+                    let next_state = if agent.state() == crate::agent::AgentState::Working {
+                        crate::agent::AgentState::Idle
+                            .with_focus(focused_agent_id.as_deref() == Some(agent.id()))
+                    } else {
+                        agent.state()
+                    };
+                    agent.apply_projected_activity(next_state, false);
+                    self.agents.restore_agent(agent);
+                    cleared_working = true;
+                }
+            }
+            if cleared_working {
+                if let Ok(mut session) = self.sessions.get_session(&session_id) {
+                    session.set_agents(self.agents.get_session_agents(&session_id));
+                    self.update_session_projection(session);
+                }
+                reconciled_runtime_state = true;
+            }
             if self
                 .agents
                 .repair_stale_session_focus(&session_id, &mut self.sessions.write())?
@@ -851,7 +882,6 @@ impl DaemonApp {
         }
 
         let sessions = self.sessions.read().store().list();
-        let mut reconciled_runtime_state = false;
         let settling_runs = self
             .durable_state
             .pending_remote_prompt_settlements()?
