@@ -226,13 +226,96 @@ fn call_error(code: &str, message: &str) -> DaemonError {
     }
 }
 
-fn call_agent_setup_error(error: &dyn std::fmt::Display, message: &'static str) -> DaemonError {
+fn call_agent_setup_error(error: &dyn std::fmt::Display, message: &str) -> DaemonError {
     crate::logging::warn_with_fields(
         "calls.agent",
         "the call agent could not be set up",
         serde_json::json!({ "error": error.to_string() }),
     );
     call_error("call_agent_not_set_up", message)
+}
+
+fn call_agent_account_subject(provider: &str) -> Cow<'static, str> {
+    match crate::provider::provider_descriptor_for_launch_id(provider) {
+        Some(descriptor) => Cow::Owned(format!("this {} account", descriptor.display_name)),
+        None => Cow::Borrowed("this account"),
+    }
+}
+
+fn call_agent_setup_error_message(
+    provider: &str,
+    error: &DaemonError,
+    fallback: &'static str,
+) -> Cow<'static, str> {
+    let subject = call_agent_account_subject(provider);
+    let subject_cap = || {
+        let mut chars = subject.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => "This account".to_string(),
+        }
+    };
+    match error {
+        DaemonError::LocalTransport {
+            operation: "resolve agent model",
+            message,
+        } if message.contains("offers no models") => Cow::Owned(format!(
+            "{} offers no models on this phone. Check the account in Accounts or choose another provider in Phone settings.",
+            subject_cap()
+        )),
+        DaemonError::LocalTransport {
+            operation: "resolve agent model",
+            message,
+        } if message.starts_with("unknown model ") => Cow::Owned(format!(
+            "{} does not offer the chosen model on this phone. Choose an available model in Phone settings.",
+            subject_cap()
+        )),
+        DaemonError::LocalTransport {
+            operation: "resolve agent model",
+            message,
+        } if message.contains("is still loading") => Cow::Owned(format!(
+            "The model list for {subject} is still loading. Try again in a moment."
+        )),
+        DaemonError::LocalTransport {
+            operation: "resolve agent model",
+            message,
+        } if message.starts_with("unsupported service tier ") => Cow::Owned(format!(
+            "{} does not support the chosen service tier on this phone. Choose another model in Phone settings.",
+            subject_cap()
+        )),
+        DaemonError::LocalTransport {
+            operation: "resolve agent model",
+            ..
+        } => Cow::Owned(format!(
+            "This phone could not read the model list for {subject}. Check the account in Accounts and try again."
+        )),
+        DaemonError::LocalTransport { operation, .. }
+            if *operation == crate::provider::OPENCODE_CATALOG_START =>
+        {
+            Cow::Borrowed(
+                "This phone could not start OpenCode to read its models. Check OpenCode in Accounts and try again.",
+            )
+        }
+        DaemonError::LocalTransport {
+            operation: "update agent profile",
+            message,
+        } if message.contains("active turn")
+            || message.contains("queued work")
+            || message.contains("profile change in progress") =>
+        {
+            Cow::Borrowed("The call agent is busy right now. Try again when the agent is free.")
+        }
+        _ => Cow::Borrowed(fallback),
+    }
+}
+
+fn call_agent_setup_error_for_choice(
+    choice: &crate::calls::CallAgentChoice,
+    error: &DaemonError,
+    fallback: &'static str,
+) -> DaemonError {
+    let message = call_agent_setup_error_message(&choice.provider, error, fallback);
+    call_agent_setup_error(error, &message)
 }
 
 /// Keep a new Room out of the previous owner's files, even if its binding was cleared.
@@ -1523,9 +1606,10 @@ impl KernelRuntimeState {
                     )
                     .await
                     .map_err(|error| {
-                        call_agent_setup_error(
+                        call_agent_setup_error_for_choice(
+                            choice,
                             &error,
-                            "This phone could not update the call agent. Try again when the agent is free.",
+                            "This phone could not update the call agent. Check Phone settings and try again.",
                         )
                     })?;
                     self.owned.calls.clear_call_agent_usage_limit();
@@ -1539,7 +1623,8 @@ impl KernelRuntimeState {
             request.model = Some(choice.model.clone());
             request.account_profile = choice.account_id.clone();
             self.spawn_agent(request).await.map_err(|error| {
-                call_agent_setup_error(
+                call_agent_setup_error_for_choice(
+                    choice,
                     &error,
                     "This phone could not replace the call agent in its Room. Try setting it up again in Phone settings.",
                 )
@@ -1559,7 +1644,8 @@ impl KernelRuntimeState {
                     ..crate::session::SessionAgentDefaults::default()
                 });
             let room_error = |error: DaemonError| {
-                call_agent_setup_error(
+                call_agent_setup_error_for_choice(
+                    choice,
                     &error,
                     "This phone could not set up a Room for the call agent. Try again in Phone settings.",
                 )
@@ -2891,5 +2977,77 @@ mod card_copy_tests {
             calls.take_pending_remote_card("call-2"),
             "hand-over card answered from laptop over relay must stay remote"
         );
+    }
+
+    #[test]
+    fn call_agent_setup_error_message_maps_model_and_busy_reasons_plainly() {
+        let fallback =
+            "This phone could not update the call agent. Check Phone settings and try again.";
+        let cases = [
+            (
+                "claude-p",
+                DaemonError::LocalTransport {
+                    operation: "resolve agent model",
+                    message: "claude-p account `default` offers no models. Check the account and retry".into(),
+                },
+                "This Claude account offers no models on this phone. Check the account in Accounts or choose another provider in Phone settings.",
+            ),
+            (
+                "codex",
+                DaemonError::LocalTransport {
+                    operation: "resolve agent model",
+                    message: "unknown model \"gpt-99\" for provider codex; use one of: gpt-6".into(),
+                },
+                "This Codex account does not offer the chosen model on this phone. Choose an available model in Phone settings.",
+            ),
+            (
+                "claude-p",
+                DaemonError::LocalTransport {
+                    operation: "resolve agent model",
+                    message: "the model list of claude-p account `default` is still loading; run the command again in a moment".into(),
+                },
+                "The model list for this Claude account is still loading. Try again in a moment.",
+            ),
+            (
+                "opencode",
+                DaemonError::LocalTransport {
+                    operation: "resolve agent model",
+                    message: "the model list of opencode account `default` could not be read: failed".into(),
+                },
+                "This phone could not read the model list for this OpenCode account. Check the account in Accounts and try again.",
+            ),
+            (
+                "opencode",
+                DaemonError::LocalTransport {
+                    operation: crate::provider::OPENCODE_CATALOG_START,
+                    message: "failed to spawn opencode".into(),
+                },
+                "This phone could not start OpenCode to read its models. Check OpenCode in Accounts and try again.",
+            ),
+            (
+                "claude-p",
+                DaemonError::LocalTransport {
+                    operation: "update agent profile",
+                    message: "agent `agent-1` has an active turn; update the profile after it finishes".into(),
+                },
+                "The call agent is busy right now. Try again when the agent is free.",
+            ),
+            (
+                "unknown-provider",
+                DaemonError::InternalInvariant {
+                    operation: "calls.agent",
+                    message: "unexpected".into(),
+                },
+                fallback,
+            ),
+        ];
+
+        for (provider, error, expected) in cases {
+            let got = call_agent_setup_error_message(provider, &error, fallback);
+            assert_eq!(got.as_ref(), expected);
+            assert!(!got.to_lowercase().contains("kernel"), "{got}");
+            assert!(!got.contains(['`', '_', '/', '~']), "{got}");
+            assert!(!got.contains("alias") && !got.contains("session"), "{got}");
+        }
     }
 }

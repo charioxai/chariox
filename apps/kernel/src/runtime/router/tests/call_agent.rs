@@ -143,6 +143,82 @@ fn call_agent_folder_failure_explains_the_problem_without_blame_on_the_model() {
 }
 
 #[test]
+fn changing_call_agent_to_account_offering_no_models_explains_real_reason() {
+    crate::test_support::isolated_env_test!();
+    let empty_bin = crate::test_support::TestTempDir::new("row1909-no-claude");
+    let _env = crate::test_support::ScopedEnvVars::set(&[
+        ("PATH", Some(empty_bin.path().as_os_str())),
+        (
+            "CHARIOX_CLAUDE_BIN",
+            Some(empty_bin.path().join("missing-claude").as_os_str()),
+        ),
+    ]);
+    let harness = LocalRouterTestHarness::with_config(phone_config());
+    harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(stub_choice()),
+        }))
+        .unwrap();
+
+    let claude_choice = crate::calls::CallAgentChoice {
+        provider: "claude-p".into(),
+        model: "claude-sonnet-5-5".into(),
+        account_id: None,
+        system_prompt_additions: None,
+    };
+    let error = harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(claude_choice),
+        }))
+        .unwrap_err();
+    let crate::DaemonError::RelayTransport { code, message, .. } = error else {
+        panic!("{error}")
+    };
+    assert_eq!(code, "call_agent_not_set_up");
+    assert_eq!(
+        message,
+        "This Claude account offers no models on this phone. Check the account in Accounts or choose another provider in Phone settings."
+    );
+    assert!(!message.contains("free"), "{message}");
+    assert_plain(&message);
+}
+
+#[test]
+fn first_call_agent_setup_with_account_offering_no_models_explains_real_reason() {
+    crate::test_support::isolated_env_test!();
+    let empty_bin = crate::test_support::TestTempDir::new("row1909-first-no-claude");
+    let _env = crate::test_support::ScopedEnvVars::set(&[
+        ("PATH", Some(empty_bin.path().as_os_str())),
+        (
+            "CHARIOX_CLAUDE_BIN",
+            Some(empty_bin.path().join("missing-claude").as_os_str()),
+        ),
+    ]);
+    let harness = LocalRouterTestHarness::with_config(phone_config());
+    let claude_choice = crate::calls::CallAgentChoice {
+        provider: "claude-p".into(),
+        model: "claude-sonnet-5-5".into(),
+        account_id: None,
+        system_prompt_additions: None,
+    };
+    let error = harness
+        .dispatch(LocalDaemonRequest::Call(CallRequest {
+            command: policy_with(claude_choice),
+        }))
+        .unwrap_err();
+    let crate::DaemonError::RelayTransport { code, message, .. } = error else {
+        panic!("{error}")
+    };
+    assert_eq!(code, "call_agent_not_set_up");
+    assert_eq!(
+        message,
+        "This Claude account offers no models on this phone. Check the account in Accounts or choose another provider in Phone settings."
+    );
+    assert!(!message.contains("free"), "{message}");
+    assert_plain(&message);
+}
+
+#[test]
 fn call_agent_invalid_saved_rules_warn_until_replaced() {
     crate::test_support::isolated_env_test!();
     let config = phone_config();
