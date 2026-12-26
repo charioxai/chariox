@@ -1,6 +1,5 @@
 //! The person signs in their other devices with this phone (row 1926). Only the person at this
-//! device's own screen may ask; approving and taking the permission also need the PIN, which is
-//! checked here before anything is asked of the connected service.
+//! unlocked device's own screen may ask; no PIN is required.
 use super::device_runtime::refusal;
 use super::KernelRuntimeState;
 use crate::config::PersistedCloudRelayProfile;
@@ -27,6 +26,9 @@ impl KernelRuntimeState {
                 "Other devices are signed in on this phone's own screen only.",
             ));
         }
+        if services.is_locked() {
+            return Err(refusal("device_locked", services.locked_message()));
+        }
         let profile = self.profile_for_sign_ins().await?;
         let changes = !matches!(
             command,
@@ -38,24 +40,19 @@ impl KernelRuntimeState {
                 let (permission, devices) = read_phone_signing_in(asked).await?;
                 SignInsResult::State {
                     permission,
-                    pin_configured: services.is_pin_configured(),
                     devices,
                 }
             }
             SignInsCommand::ShowCode { code } => SignInsResult::Waiting {
                 waiting: show_phone_code(asked, &code).await?,
             },
-            SignInsCommand::Approve { code, pin } => {
-                services.confirm_pin(pin).await?;
-                SignInsResult::Approved {
-                    device: decide_phone_code(asked, &code, true).await?,
-                }
-            }
+            SignInsCommand::Approve { code } => SignInsResult::Approved {
+                device: decide_phone_code(asked, &code, true).await?,
+            },
             SignInsCommand::Refuse { code } => SignInsResult::Refused {
                 device: decide_phone_code(asked, &code, false).await?,
             },
-            SignInsCommand::Allow { pin } => {
-                services.confirm_pin(pin).await?;
+            SignInsCommand::Allow {} => {
                 set_phone_permission(asked, true).await?;
                 SignInsResult::Done {}
             }

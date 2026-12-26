@@ -404,14 +404,14 @@ fn location_1047_commands_round_trip_and_reject_individual_grants() {
 }
 
 #[test]
-fn phone_sign_ins_1084_round_trip() {
-    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1084) };
+fn phone_sign_ins_1101_round_trip() {
+    const { assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1101) };
     for action in [
         serde_json::json!({"action":"status"}),
         serde_json::json!({"action":"show_code","code":"KTRW-4H7M"}),
-        serde_json::json!({"action":"approve","code":"KTRW-4H7M","pin":"2580"}),
+        serde_json::json!({"action":"approve","code":"KTRW-4H7M"}),
         serde_json::json!({"action":"refuse","code":"KTRW-4H7M"}),
-        serde_json::json!({"action":"allow","pin":"2580"}),
+        serde_json::json!({"action":"allow"}),
         serde_json::json!({"action":"disallow"}),
         serde_json::json!({"action":"sign_out","id":"s1"}),
     ] {
@@ -431,7 +431,7 @@ fn phone_sign_ins_1084_round_trip() {
         "expires_at": "2026-12-23T19:30:00.000Z", "signed_in_for_days": 30, "approved": false
     });
     for sign_ins in [
-        serde_json::json!({"kind":"state","permission":"waiting","pin_configured":true,"devices":[device]}),
+        serde_json::json!({"kind":"state","permission":"waiting","devices":[device]}),
         serde_json::json!({"kind":"waiting","waiting":waiting}),
         serde_json::json!({"kind":"approved","device":"Firefox on Windows"}),
         serde_json::json!({"kind":"refused","device":"Firefox on Windows"}),
@@ -446,8 +446,8 @@ fn phone_sign_ins_1084_round_trip() {
         serde_json::from_value(sign_out.clone()).unwrap();
     assert_eq!(serde_json::to_value(request).unwrap(), sign_out);
     for invalid in [
-        serde_json::json!({"op":"sign_ins","action":"approve","code":"KTRW-4H7M"}),
-        serde_json::json!({"op":"sign_ins","action":"allow"}),
+        serde_json::json!({"op":"sign_ins","action":"approve","code":"KTRW-4H7M","pin":"2580"}),
+        serde_json::json!({"op":"sign_ins","action":"allow","pin":"2580"}),
         serde_json::json!({"op":"sign_ins","action":"status","extra":true}),
     ] {
         assert!(

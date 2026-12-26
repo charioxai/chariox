@@ -381,7 +381,7 @@ fn local_request_payload(request: &LocalDaemonRequest) -> Value {
             command: crate::local::DeviceCommand::SignIns(sign_ins),
         }) => {
             use crate::local::SignInsCommand as S;
-            // A code that still waits, and the PIN, stay out of every record.
+            // A code that still waits stays out of every record.
             let action = match sign_ins {
                 S::Status {} => "status",
                 S::ShowCode { .. } => "show_code",
