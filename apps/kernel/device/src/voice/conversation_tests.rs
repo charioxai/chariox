@@ -462,3 +462,101 @@ async fn read_aloud_tool_pause_mid_answer_continues_reading() {
         vec!["Checking the workspace.", "All tests passed."]
     );
 }
+
+#[tokio::test]
+async fn pump_actions_binds_readback_to_next_response_and_preserves_in_flight_direct_reply() {
+    let shared = Shared::new(
+        "conv-readback-overlap",
+        VoiceConversationTarget {
+            session_id: "sess-1".to_owned(),
+            agent_id: "agent-1".to_owned(),
+        },
+        "Home".to_owned(),
+        VoiceConversationEngine::Live {
+            provider_id: "openai".to_owned(),
+            stand_in: true,
+        },
+    );
+    let mut mirror = shared.history_mirror.subscribe();
+    let (actions_tx, actions_rx) = broadcast::channel(32);
+    let pump = tokio::spawn(pump_actions(
+        Weak::new(),
+        "conv-readback-overlap".to_owned(),
+        actions_rx,
+        shared.clone(),
+    ));
+
+    // 1) Direct response starts; slow agent completes mid-response; direct transcript must still
+    //    mirror, and the subsequent readback response must be suppressed.
+    let _ = actions_tx.send(DuplexAction::Mark(DuplexMark::ResponseStarted));
+    let _ = actions_tx.send(DuplexAction::AgentToolCompleted {
+        call_id: "call_1".to_owned(),
+        prompt: "Run audit".to_owned(),
+        reply: "Audit passed.".to_owned(),
+        stored_in_pane: true,
+    });
+    let _ = actions_tx.send(DuplexAction::Transcript {
+        role: "assistant".to_owned(),
+        text: "Noon is twelve.".to_owned(),
+    });
+    let _ = actions_tx.send(DuplexAction::Mark(DuplexMark::ResponseFinished));
+    let _ = actions_tx.send(DuplexAction::Mark(DuplexMark::ResponseStarted));
+    let _ = actions_tx.send(DuplexAction::Transcript {
+        role: "assistant".to_owned(),
+        text: "Audit passed.".to_owned(),
+    });
+    let _ = actions_tx.send(DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    // 2) Barge-in after AgentToolCompleted before ResponseStarted must not lose pending readback.
+    let _ = actions_tx.send(DuplexAction::AgentToolCompleted {
+        call_id: "call_2".to_owned(),
+        prompt: "Check stock".to_owned(),
+        reply: "In stock.".to_owned(),
+        stored_in_pane: true,
+    });
+    let _ = actions_tx.send(DuplexAction::Mark(DuplexMark::CallerSpeechStarted));
+    let _ = actions_tx.send(DuplexAction::StopPlayback);
+    let _ = actions_tx.send(DuplexAction::Mark(DuplexMark::ResponseStarted));
+    let _ = actions_tx.send(DuplexAction::Transcript {
+        role: "assistant".to_owned(),
+        text: "In stock.".to_owned(),
+    });
+    let _ = actions_tx.send(DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    // 3) Spoken-only outcome (stored_in_pane = false) mirrors into pane history.
+    let _ = actions_tx.send(DuplexAction::AgentToolCompleted {
+        call_id: "call_3".to_owned(),
+        prompt: "Deploy".to_owned(),
+        reply: "The agent stopped without an answer.".to_owned(),
+        stored_in_pane: false,
+    });
+    let _ = actions_tx.send(DuplexAction::Mark(DuplexMark::ResponseStarted));
+    let _ = actions_tx.send(DuplexAction::Transcript {
+        role: "assistant".to_owned(),
+        text: "The agent stopped without an answer.".to_owned(),
+    });
+    let _ = actions_tx.send(DuplexAction::Mark(DuplexMark::ResponseFinished));
+
+    drop(actions_tx);
+    pump.await.expect("pump finishes when channel closes");
+
+    let mut mirrored_voice = Vec::new();
+    while let Ok(event) = mirror.try_recv() {
+        if let VoiceConversationFeedEvent::Caption {
+            speaker: VoiceCaptionSpeaker::Voice,
+            text,
+            ..
+        } = event
+        {
+            mirrored_voice.push(text);
+        }
+    }
+    assert_eq!(
+        mirrored_voice,
+        vec![
+            "Noon is twelve.".to_owned(),
+            "The agent stopped without an answer.".to_owned(),
+        ],
+        "in-flight direct reply and spoken-only failure mirror once; both readbacks are suppressed"
+    );
+}

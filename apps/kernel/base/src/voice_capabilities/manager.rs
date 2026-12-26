@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel-owned lifecycle manager for full-duplex voice sessions and the
 //! spoken-prose tool bridge to Chariox Room agents.
 //!
@@ -17,10 +19,10 @@ use tokio::task::JoinSet;
 use zeroize::Zeroizing;
 
 use super::duplex::{
-    duplex_error, parse_agent_tool_prompt, truncate_tool_output, AgentToolInvoker, BoxFuture,
-    DuplexAction, DuplexEvent, DuplexFrontTransport, DuplexGuidance, DuplexMark, DuplexToolCall,
-    DuplexUplink, OpenAiRealtimeTransport, TurnEnd, DUPLEX_AGENT_TOOL_NAME, MAX_TOOL_OUTPUT_CHARS,
-    OPENAI_REALTIME_URL,
+    duplex_error, parse_agent_tool_prompt, truncate_tool_output, AgentToolInvoker,
+    AgentToolOutcome, BoxFuture, DuplexAction, DuplexEvent, DuplexFrontTransport, DuplexGuidance,
+    DuplexMark, DuplexToolCall, DuplexUplink, OpenAiRealtimeTransport, TurnEnd,
+    DUPLEX_AGENT_TOOL_NAME, MAX_TOOL_OUTPUT_CHARS, OPENAI_REALTIME_URL,
 };
 use super::gemini_live::{
     GeminiLiveTransport, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE, GEMINI_LIVE_URL,
@@ -67,17 +69,32 @@ pub type AgentPromptHandler = Arc<
     dyn Fn(AgentToolInvocation) -> BoxFuture<'static, Result<String, DaemonError>> + Send + Sync,
 >;
 
+/// Async handler that executes a prompt against a Chariox agent and reports whether the reply
+/// already stands in the agent's pane history.
+pub type AgentPromptOutcomeHandler = Arc<
+    dyn Fn(AgentToolInvocation) -> BoxFuture<'static, Result<AgentToolOutcome, DaemonError>>
+        + Send
+        + Sync,
+>;
+
 /// Bridges `AgentToolInvoker` to an async Chariox agent prompt handler with a
 /// hard timeout and spoken-prose sanitization so code blocks, diffs, stack
 /// traces, and raw logs are never read aloud by the duplex front.
 pub struct SpokenAgentToolBridge {
-    handler: AgentPromptHandler,
+    handler: AgentPromptOutcomeHandler,
     timeout: Duration,
     max_spoken_chars: usize,
 }
 
 impl SpokenAgentToolBridge {
     pub fn new(handler: AgentPromptHandler) -> Self {
+        Self::from_outcome(Arc::new(move |invocation| {
+            let handler = Arc::clone(&handler);
+            Box::pin(async move { handler(invocation).await.map(AgentToolOutcome::in_pane) })
+        }))
+    }
+
+    pub fn from_outcome(handler: AgentPromptOutcomeHandler) -> Self {
         Self {
             handler,
             timeout: DEFAULT_AGENT_TOOL_TIMEOUT,
@@ -103,6 +120,19 @@ impl AgentToolInvoker for SpokenAgentToolBridge {
         agent_id: &'a str,
         prompt: &'a str,
     ) -> BoxFuture<'a, Result<String, DaemonError>> {
+        Box::pin(async move {
+            self.invoke_agent_outcome(session_id, agent_id, prompt)
+                .await
+                .map(|outcome| outcome.text)
+        })
+    }
+
+    fn invoke_agent_outcome<'a>(
+        &'a self,
+        session_id: &'a str,
+        agent_id: &'a str,
+        prompt: &'a str,
+    ) -> BoxFuture<'a, Result<AgentToolOutcome, DaemonError>> {
         let invocation = AgentToolInvocation {
             room_session_id: session_id.to_owned(),
             agent_id: agent_id.to_owned(),
@@ -113,7 +143,7 @@ impl AgentToolInvoker for SpokenAgentToolBridge {
         let max_spoken_chars = self.max_spoken_chars;
 
         Box::pin(async move {
-            let raw_reply = tokio::time::timeout(timeout, handler(invocation))
+            let outcome = tokio::time::timeout(timeout, handler(invocation))
                 .await
                 .map_err(|_| {
                     duplex_error(
@@ -123,11 +153,14 @@ impl AgentToolInvoker for SpokenAgentToolBridge {
                     )
                 })??;
 
-            let summary = prepare_spoken_text(&raw_reply, max_spoken_chars);
+            let summary = prepare_spoken_text(&outcome.text, max_spoken_chars);
             if summary.text.trim().is_empty() {
-                Ok(EMPTY_AGENT_REPLY_FALLBACK.to_owned())
+                Ok(AgentToolOutcome::spoken_only(EMPTY_AGENT_REPLY_FALLBACK))
             } else {
-                Ok(summary.text)
+                Ok(AgentToolOutcome {
+                    text: summary.text,
+                    stored_in_pane: outcome.stored_in_pane,
+                })
             }
         })
     }
@@ -262,6 +295,7 @@ struct ToolCompletion {
     call_id: String,
     prompt: String,
     output: String,
+    stored_in_pane: bool,
 }
 
 struct ManagedSession {
@@ -1054,6 +1088,7 @@ async fn run_duplex_session(
                         call_id: completion.call_id,
                         prompt: completion.prompt,
                         reply: completion.output,
+                        stored_in_pane: completion.stored_in_pane,
                     });
                 } else {
                     tool_tasks.abort_all();
@@ -1327,6 +1362,7 @@ async fn dispatch_tool_call(
             call_id: call.call_id,
             prompt: String::new(),
             reply: refusal,
+            stored_in_pane: false,
         });
         return Ok(());
     }
@@ -1343,6 +1379,7 @@ async fn dispatch_tool_call(
                 call_id: call.call_id,
                 prompt: String::new(),
                 reply,
+                stored_in_pane: false,
             });
             return Ok(());
         }
@@ -1354,25 +1391,29 @@ async fn dispatch_tool_call(
     let call_id = call.call_id;
     let tool_tx = tool_tx.clone();
     tool_tasks.spawn(async move {
-        let output = match invoker
-            .invoke_agent(&room_session_id, &agent_id, &prompt)
+        let (output, stored_in_pane) = match invoker
+            .invoke_agent_outcome(&room_session_id, &agent_id, &prompt)
             .await
         {
-            Ok(reply) => truncate_tool_output(&reply, MAX_TOOL_OUTPUT_CHARS),
-            Err(err) => user_facing_error_message(&err),
+            Ok(outcome) => (
+                truncate_tool_output(&outcome.text, MAX_TOOL_OUTPUT_CHARS),
+                outcome.stored_in_pane && !outcome.text.trim().is_empty(),
+            ),
+            Err(err) => (user_facing_error_message(&err), false),
         };
         let _ = tool_tx
             .send(ToolCompletion {
                 call_id,
                 prompt,
                 output,
+                stored_in_pane,
             })
             .await;
     });
     Ok(())
 }
 
-fn user_facing_error_message(error: &DaemonError) -> String {
+pub fn user_facing_error_message(error: &DaemonError) -> String {
     match error {
         DaemonError::RelayTransport { message, .. } => message.clone(),
         _ => "The Chariox agent could not complete that request right now.".to_owned(),
