@@ -7669,3 +7669,187 @@ test("Row 1764: over the machine's own line a sound request can be cancelled, a 
   input.end();
   await running;
 }));
+
+test("row 2532: agent foreground open/navigate grants one-document userGesture playback and ends at next page while background, human, popup and muted tabs stay silent", () => using(async ({ host, connection, handlers, sent, pages }) => {
+  let loaderSeq = 0;
+  const emit = event => { for (const fn of handlers) fn(event); };
+  const emitNavigated = (session, loaderId, url) => {
+    const target = session.replace("session-", "");
+    if (pages.has(target)) pages.set(target, { ...pages.get(target), document_id: loaderId, url });
+    emit({ method: "Page.frameNavigated", sessionId: session, params: { frame: { id: "frame", loaderId, url } } });
+  };
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    const res = await origSend(method, params, session);
+    if (method === "Page.navigate" && session) {
+      const loaderId = `doc-nav-${++loaderSeq}`;
+      emitNavigated(session, loaderId, params.url);
+      return { ...res, loaderId };
+    }
+    return res;
+  };
+  await host.request({ op: "start" });
+  const playbackCalls = () => sent.filter(
+    call => call.method === "Runtime.evaluate"
+      && call.params?.userGesture === true
+      && typeof call.params?.expression === "string"
+      && call.params.expression.includes("defaultMuted"),
+  );
+
+  // 1. Human open: Chrome's default autoplay rule stays untouched (no userGesture playback grant).
+  sent.length = 0;
+  await host.request({ op: "open", url: "https://video.example.test/human" });
+  assert.equal(playbackCalls().length, 0, "ordinary human open must not inject userGesture playback grant");
+
+  // 2. Regular Room agent open (background tab, no _bring_to_front): stays silent.
+  sent.length = 0;
+  const bg = await host.request({ op: "open", url: "https://video.example.test/bg", focused_agent: true });
+  assert.equal(playbackCalls().length, 0, "background Room agent open must stay silent");
+
+  // 3. Regular Room agent navigate (no _bring_to_front): stays silent.
+  sent.length = 0;
+  await host.request({
+    op: "navigate",
+    tab_id: bg.tab_id,
+    generation: bg.generation,
+    url: "https://video.example.test/bg2",
+    focused_agent: true,
+  });
+  assert.equal(playbackCalls().length, 0, "background Room agent navigate must stay silent");
+
+  // 4. Assistant foreground open (_bring_to_front: true): grants userGesture playback for this one document.
+  sent.length = 0;
+  const film = await host.request({
+    op: "open",
+    url: "https://video.example.test/film1",
+    focused_agent: true,
+    _bring_to_front: true,
+  });
+  const filmTarget = host.tabs.get(film.tab_id).target_id;
+  const filmSession = host.browser.sessionsByTarget.get(filmTarget);
+  const filmDoc = host.browser.documentIdsByTarget.get(filmTarget);
+  assert.equal(playbackCalls().length, 1, "Assistant _bring_to_front open grants userGesture playback once on commit");
+  assert.equal(playbackCalls()[0].session, filmSession);
+
+  // Page.loadEventFired on the same document runs one final pass and retires the grant.
+  sent.length = 0;
+  emit({ method: "Page.loadEventFired", sessionId: filmSession, params: {} });
+  await new Promise(setImmediate);
+  assert.equal(playbackCalls().length, 1, "load on the same requested document takes back late autoplay mute once");
+  assert.equal(host.requestedPlaybackTargets.has(filmTarget), false, "grant is retired after load of the requested document");
+
+  // A subsequent page load (next page) without a new _bring_to_front gets NO userGesture grant.
+  sent.length = 0;
+  emitNavigated(filmSession, `${filmDoc}-next`, "https://other.example.test/ad");
+  emit({ method: "Page.loadEventFired", sessionId: filmSession, params: {} });
+  await new Promise(setImmediate);
+  assert.equal(playbackCalls().length, 0, "next page without _bring_to_front must get no userGesture grant");
+
+  // 5. Assistant foreground navigate (_bring_to_front: true): grants userGesture for that document,
+  //    and immediately revokes if the page navigates to another document before load fires.
+  sent.length = 0;
+  await host.request({
+    op: "navigate",
+    tab_id: film.tab_id,
+    generation: film.generation,
+    url: "https://video.example.test/film2",
+    focused_agent: true,
+    _bring_to_front: true,
+  });
+  assert.equal(playbackCalls().length, 1, "Assistant _bring_to_front navigate grants userGesture playback for the navigated document");
+  assert.ok(host.requestedPlaybackTargets.has(filmTarget), "grant waits for load on the same document");
+
+  // Next document commits before load -> grant ends immediately at the next page.
+  sent.length = 0;
+  emitNavigated(filmSession, "doc-next-before-load", "https://other.example.test/next");
+  emit({ method: "Page.loadEventFired", sessionId: filmSession, params: {} });
+  await new Promise(setImmediate);
+  assert.equal(playbackCalls().length, 0, "moving to a new document revokes pending grant before load");
+  assert.equal(host.requestedPlaybackTargets.has(filmTarget), false);
+
+  // 6. Explicitly muted tab must never be unmuted or granted playback.
+  host.tabs.get(film.tab_id).muted = true;
+  sent.length = 0;
+  await host.request({
+    op: "navigate",
+    tab_id: film.tab_id,
+    generation: film.generation,
+    url: "https://video.example.test/film3",
+    focused_agent: true,
+    _bring_to_front: true,
+  });
+  assert.equal(playbackCalls().length, 0, "explicitly muted tab must stay muted");
+  host.tabs.get(film.tab_id).muted = false;
+
+  // 7. about:blank never arms a playback grant.
+  sent.length = 0;
+  const blank = await host.request({
+    op: "open",
+    url: "about:blank",
+    focused_agent: true,
+    _bring_to_front: true,
+  });
+  assert.equal(playbackCalls().length, 0, "about:blank must not arm playback grant");
+  assert.equal(host.requestedPlaybackTargets.has(host.tabs.get(blank.tab_id).target_id), false);
+
+  // 7b. Switching away to another tab before load fires cancels the pending playback grant.
+  sent.length = 0;
+  const switched = await host.request({
+    op: "open",
+    url: "https://video.example.test/switched-away",
+    focused_agent: true,
+    _bring_to_front: true,
+  });
+  const switchedTarget = host.tabs.get(switched.tab_id).target_id;
+  const switchedSession = host.browser.sessionsByTarget.get(switchedTarget);
+  assert.ok(host.requestedPlaybackTargets.has(switchedTarget));
+  await host.request({ op: "show_tab", tab_id: film.tab_id, generation: film.generation });
+  assert.equal(host.requestedPlaybackTargets.has(switchedTarget), false, "selecting another tab revokes pending playback grant");
+  sent.length = 0;
+  emit({ method: "Page.loadEventFired", sessionId: switchedSession, params: {} });
+  await new Promise(setImmediate);
+  assert.equal(playbackCalls().length, 0, "tab moved to background before load gets no late playback grant");
+
+  // 8. Pure behavior check of GRANT_REQUESTED_PLAYBACK_EXPRESSION:
+  //    unmutes autoplay-muted media and plays paused autoplay media without touching intentionally muted or non-autoplay media.
+  sent.length = 0;
+  await host.request({ op: "open", url: "https://video.example.test/script-check", focused_agent: true, _bring_to_front: true });
+  const script = playbackCalls()[0]?.params?.expression;
+  assert.ok(script, "must have emitted playback expression");
+  let autoPlayCalls = 0, manualPlayCalls = 0, decoPlayCalls = 0;
+  const makeMedia = ({ autoplay = false, paused = true, muted = false, defaultMuted = false, hasMutedAttr = false, onPlay = () => {} }) => ({
+    autoplay,
+    paused,
+    ended: false,
+    muted,
+    defaultMuted,
+    hasAttribute: attr => attr === "muted" && hasMutedAttr,
+    play() { onPlay(); this.paused = false; return Promise.resolve(); },
+  });
+  const blockedAutoplay = makeMedia({ autoplay: true, paused: true, muted: false, onPlay: () => { autoPlayCalls++; } });
+  const fallbackMuted = makeMedia({ autoplay: false, paused: false, muted: true, defaultMuted: false, hasMutedAttr: false });
+  const decorativeMuted = makeMedia({ autoplay: true, paused: false, muted: true, defaultMuted: true, hasMutedAttr: true, onPlay: () => { decoPlayCalls++; } });
+  const manualPaused = makeMedia({ autoplay: false, paused: true, muted: false, onPlay: () => { manualPlayCalls++; } });
+  const shadowAutoplay = makeMedia({ autoplay: true, paused: true, muted: false, onPlay: () => { autoPlayCalls++; } });
+  const shadowHost = {
+    tagName: "DIV",
+    shadowRoot: {
+      querySelectorAll: sel => (sel === "video, audio" ? [shadowAutoplay] : []),
+    },
+  };
+  const fakeDoc = {
+    querySelectorAll: sel => (sel === "video, audio"
+      ? [blockedAutoplay, fallbackMuted, decorativeMuted, manualPaused]
+      : [shadowHost]),
+  };
+  const outcome = new Function("document", `return ${script}`)(fakeDoc);
+  assert.equal(autoPlayCalls, 2, "blocked autoplay videos (document + shadowRoot) start playing");
+  assert.equal(blockedAutoplay.paused, false);
+  assert.equal(shadowAutoplay.paused, false);
+  assert.equal(fallbackMuted.muted, false, "autoplay-muted playing video is unmuted");
+  assert.equal(decorativeMuted.muted, true, "intentionally muted decorative video stays muted");
+  assert.equal(decoPlayCalls, 0);
+  assert.equal(manualPaused.paused, true, "non-autoplay paused video is not started");
+  assert.equal(manualPlayCalls, 0);
+  assert.deepEqual(outcome, { resumed: 2, unmuted: 1 });
+}, { realCdp: true }));

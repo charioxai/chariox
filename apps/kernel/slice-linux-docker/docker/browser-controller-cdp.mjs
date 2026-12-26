@@ -2004,11 +2004,14 @@ export class BrowserCdpClient {
         if (waiters) { this.commitWaiters.delete(targetId); for (const wake of waiters) wake(); }
         this.pageTiming?.("page_commit", navigatedAt, navigatedAt);
         for(const [key,target] of this.fillTargets)if(target.target_id===targetId&&target.document_id!==documentId)this.fillTargets.delete(key);
+        this.onDocumentCommitted?.(targetId, documentId, message.sessionId, message.params?.frame?.url ?? "");
       }
     }
     if (message?.method === "Page.loadEventFired") {
-      const committed = this.pageFramesByTarget.get(this.targetsBySession.get(message.sessionId))?.navigatedAt;
+      const loadTargetId = this.targetsBySession.get(message.sessionId);
+      const committed = this.pageFramesByTarget.get(loadTargetId)?.navigatedAt;
       if (committed) this.pageTiming?.("page_load", committed, performance.timeOrigin + performance.now());
+      if (loadTargetId) this.onDocumentLoaded?.(loadTargetId, this.documentIdsByTarget.get(loadTargetId) ?? null, message.sessionId);
     }
     recordFocusWorld(this,message);
     if (message?.method === "Browser.downloadWillBegin") {

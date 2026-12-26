@@ -151,6 +151,35 @@ const PAUSE_VIDEO_EXPRESSION = `(() => {
   visit(document);
   return { paused, pausedAudible, audioPlaying };
 })()`;
+// Row 2532: when an agent opens or navigates a foreground page for the person (`_bring_to_front`),
+// count that as the person's press for this one document only and take back autoplay mute.
+const REQUESTED_PLAYBACK_GRANT_TTL_MS = 15_000;
+const GRANT_REQUESTED_PLAYBACK_EXPRESSION = `(() => {
+  let resumed = 0, unmuted = 0;
+  const visit = (root) => {
+    if (!root) return;
+    for (const media of root.querySelectorAll ? root.querySelectorAll('video, audio') : []) {
+      const intentionallyMuted = media.defaultMuted || media.hasAttribute('muted');
+      if (media.muted && !intentionallyMuted && (!media.paused || media.autoplay)) {
+        media.muted = false;
+        unmuted++;
+      }
+      if (media.paused && !media.ended && media.autoplay && !intentionallyMuted) {
+        const p = media.play();
+        if (p && typeof p.catch === 'function') p.catch(() => {});
+        resumed++;
+      }
+    }
+    for (const el of root.querySelectorAll ? root.querySelectorAll('*') : []) {
+      if (el.shadowRoot) visit(el.shadowRoot);
+      if (el.tagName === 'IFRAME') {
+        try { if (el.contentDocument) visit(el.contentDocument); } catch (_err) { /* cross-origin iframe */ }
+      }
+    }
+  };
+  visit(document);
+  return { resumed, unmuted };
+})()`;
 // A group's mark: a dot at rest, a spinner while the agent acts, and "needs you" while a card asks the person to act in one of its Tabs.
 const SPINNER = ['◐', '◓', '◑', '◒'], IDLE_MARK = '●', NEEDS_MARK = '▲';
 // How long a spinner stays after an agent's last action in a Tab, so a short action is still seen.
@@ -254,6 +283,7 @@ export class KernelBrowserHost {
     this.cardReferences = new Map();
     this.cardAnchors = new Map();
     this.cardFrames = new Map(); this.cardFrameRevision = 0; this.savedCardFrameRevision = 0;
+    this.requestedPlaybackTargets = new Map();
     this.displayDocuments = new DisplayDocuments((stage, started, ended) => this.timing?.(stage, started, ended));
     this.stateSignal = new StateSignal();
     this.downloadSignal = new StateSignal();
@@ -491,6 +521,9 @@ export class KernelBrowserHost {
     this.browser.onPermissionChanged = () => this.stateSignal.notify();
     this.browser.onPasswordSaveChanged = () => this.stateSignal.notify();
     this.browser.onFrameStoppedLoading = () => this.busyInputs.wake();
+    this.requestedPlaybackTargets.clear();
+    this.browser.onDocumentCommitted = (targetId, documentId, sessionId, url) => this.handleRequestedPlaybackCommit(targetId, documentId, sessionId, url);
+    this.browser.onDocumentLoaded = (targetId, documentId, sessionId) => this.handleRequestedPlaybackLoad(targetId, documentId, sessionId);
     this.browser.visitedLinks = this.visitedLinks;
     connection.presentationFence?.bindOwner?.(this.browser, this.timing);
     this.browser.protectedValues = new Set(this.protection.values);
@@ -1547,14 +1580,14 @@ export class KernelBrowserHost {
     }
     return { cachedNative, initialLayout };
   }
-  async open(url, tabId = `host-tab-${randomUUID()}`, { signal, downloadSession, background = false, preholdFocus = null, deferSession = false, awaitNavigation = false } = {}) {
+  async open(url, tabId = `host-tab-${randomUUID()}`, { signal, downloadSession, background = false, preholdFocus = null, deferSession = false, awaitNavigation = false, grantRequestedPlayback = false } = {}) {
     // A background Tab leaves the shown Tab, and the native claim on it, as they are.
     // Foreground open detaches any parked compositor asynchronously (tracked in displayTeardowns) so open() returns without stalling on teardown.
     if (!background) {
       void this.closeCompositors(undefined, { detachOnly: true });
       this.foreground.reset();
     }
-    const created = await this.createTab(url, tabId, { signal, downloadSession, background, preholdFocus, deferSession, awaitNavigation });
+    const created = await this.createTab(url, tabId, { signal, downloadSession, background, preholdFocus, deferSession, awaitNavigation, grantRequestedPlayback });
     const tab = this.tabs.get(tabId);
     const loadError = created?.load_error ?? null;
     // Only after an admitted foreground open succeeds, supersede stale pendingActive so open() can take the fast path.
@@ -1567,7 +1600,10 @@ export class KernelBrowserHost {
       if (committedDoc) tab.document_id = committedDoc;
       if (!background) {
         const previousTarget = this.activeTarget;
-        if (previousTarget !== tab.target_id) await this.retireNativeForeground(tab.target_id);
+        if (previousTarget !== tab.target_id) {
+          if (previousTarget) this.requestedPlaybackTargets.delete(previousTarget);
+          await this.retireNativeForeground(tab.target_id);
+        }
         this.activeTarget = tab.target_id;
         this.holdWatchedBackground(previousTarget);
       }
@@ -1581,7 +1617,7 @@ export class KernelBrowserHost {
     const state = await this.reconcile();
     return { ...state, tab_id: tabId, ...(loadError ? { load_error: loadError } : {}) };
   }
-  async createTab(url, tabId, { signal, background = false, muted = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, quarantinedRestoreUrl, webBotAuthProjectId, preholdFocus = null, deferSession = false, awaitNavigation = false } = {}) {
+  async createTab(url, tabId, { signal, background = false, muted = false, downloadSession = "browser-viewer", deferredWebBotAuthRestoreUrl, quarantinedRestoreUrl, webBotAuthProjectId, preholdFocus = null, deferSession = false, awaitNavigation = false, grantRequestedPlayback = false } = {}) {
     requireBrowserMemory();
     if (this.tabs.size >= TAB_LIMIT) await this.reconcile();
     if (this.tabs.size >= TAB_LIMIT) throw new Error("MD-2: host tab limit reached");
@@ -1594,6 +1630,9 @@ export class KernelBrowserHost {
     const { targetId } = await connection.send("Target.createTarget", { url: "about:blank", ...(background ? { background: true } : {}) });
     if (browser !== this.browser) throw new BrowserActionError('browser_unavailable', 'MP-08: browser restarted; interrupted action was not replayed');
     this.tabs.set(tabId, { tab_id: tabId, target_id: targetId, url, title: "", document_id: "", muted: Boolean(muted), audible: false });
+    if (grantRequestedPlayback && !this.restoring && !muted && targetUrl !== "about:blank") {
+      this.armRequestedPlayback(targetId);
+    }
     if (muted) await this.tabGroups?.setMuted?.(targetId, true).catch(() => {});
     this.tabHistory.noteTabCreated(tabId, quarantinedRestore ?? targetUrl);
     if (deferredRestore) this.webBotAuthRestoreUrls.set(tabId, { url: deferredRestore, projectId: webBotAuthProjectId });
@@ -1705,9 +1744,97 @@ export class KernelBrowserHost {
       if (openNavOutcome?.load_error) return { load_error: openNavOutcome.load_error };
       if (openNavOutcome?.still_loading) return { still_loading: true };
     } catch (error) {
+      this.requestedPlaybackTargets.delete(targetId);
       this.tabs.delete(tabId);
       if (browser.closePageTarget) await browser.closePageTarget(connection, targetId).catch(() => {});
       throw error;
+    }
+  }
+  armRequestedPlayback(targetId, { previousDocumentId = null } = {}) {
+    if (!targetId || !this.browser) return;
+    this.requestedPlaybackTargets.set(targetId, {
+      browser: this.browser,
+      previousDocumentId,
+      documentId: null,
+      appliedCount: 0,
+      expiresAt: Date.now() + REQUESTED_PLAYBACK_GRANT_TTL_MS,
+    });
+  }
+  async applyRequestedPlayback(targetId, documentId, sessionId = null) {
+    const browser = this.browser;
+    if (!browser) return;
+    const isEligible = () => {
+      const tab = [...this.tabs.values()].find(t => t.target_id === targetId);
+      return Boolean(tab && !tab.muted && !this.backgroundHolds.has(targetId));
+    };
+    if (!isEligible()) return;
+    let connection = browser.connection;
+    let resolvedSessionId = sessionId;
+    if (!connection?.isOpen?.() || !resolvedSessionId) {
+      const resolved = await browser.resolvePageTarget(targetId).catch(() => null);
+      if (!resolved || this.browser !== browser || !isEligible()) return;
+      connection = resolved.connection;
+      resolvedSessionId = resolved.sessionId;
+    }
+    const currentDoc = browser.documentIdsByTarget?.get(targetId);
+    if (documentId && currentDoc && currentDoc !== documentId) return;
+    await withinMs(
+      connection.send(
+        "Runtime.evaluate",
+        { expression: GRANT_REQUESTED_PLAYBACK_EXPRESSION, userGesture: true, returnByValue: true },
+        resolvedSessionId,
+      ).catch(() => null),
+      1000,
+    );
+  }
+  handleRequestedPlaybackCommit(targetId, documentId, sessionId, url) {
+    const grant = this.requestedPlaybackTargets.get(targetId);
+    if (!grant) return;
+    if (grant.browser !== this.browser || Date.now() > grant.expiresAt) {
+      this.requestedPlaybackTargets.delete(targetId);
+      return;
+    }
+    if (grant.documentId === null) {
+      if (url === "about:blank" || (grant.previousDocumentId && documentId === grant.previousDocumentId)) return;
+      grant.documentId = documentId;
+      grant.appliedCount += 1;
+      void this.applyRequestedPlayback(targetId, documentId, sessionId);
+      return;
+    }
+    if (documentId && documentId !== grant.documentId) {
+      this.requestedPlaybackTargets.delete(targetId);
+    }
+  }
+  handleRequestedPlaybackLoad(targetId, documentId, sessionId) {
+    const grant = this.requestedPlaybackTargets.get(targetId);
+    if (!grant) return;
+    if (grant.browser !== this.browser || Date.now() > grant.expiresAt) {
+      this.requestedPlaybackTargets.delete(targetId);
+      return;
+    }
+    if (grant.documentId === null) {
+      const frameUrl = this.browser?.currentPageFrame?.(targetId)?.frame?.url ?? "";
+      if (!documentId || frameUrl === "about:blank" || (grant.previousDocumentId && documentId === grant.previousDocumentId)) return;
+      grant.documentId = documentId;
+    } else if (documentId && documentId !== grant.documentId) {
+      this.requestedPlaybackTargets.delete(targetId);
+      return;
+    }
+    const targetDoc = grant.documentId;
+    this.requestedPlaybackTargets.delete(targetId);
+    void this.applyRequestedPlayback(targetId, targetDoc, sessionId);
+  }
+  async settleRequestedPlayback(targetId, documentId = null, { failed = false } = {}) {
+    const grant = this.requestedPlaybackTargets.get(targetId);
+    if (!grant) return;
+    if (failed || grant.browser !== this.browser || Date.now() > grant.expiresAt) {
+      this.requestedPlaybackTargets.delete(targetId);
+      return;
+    }
+    if (grant.appliedCount === 0 && documentId) {
+      grant.documentId = documentId;
+      grant.appliedCount += 1;
+      await this.applyRequestedPlayback(targetId, documentId);
     }
   }
   async resumeWebBotAuthRestore(tabId, { allowUnsigned = false } = {}) {
@@ -1955,6 +2082,7 @@ export class KernelBrowserHost {
   // Row 2285: viewer-only holds (`linger: false`) stay alive while the Tab is watched and
   // stop their background screencast as soon as the last viewer closes or parks.
   async holdBackground(tab, { linger = true } = {}) {
+    this.requestedPlaybackTargets.delete(tab.target_id);
     let hold = this.backgroundHolds.get(tab.target_id);
     if (!hold) {
       hold = { pending: null, lease: null, tabId: tab.tab_id, usedAt: 0 };
@@ -2138,6 +2266,7 @@ export class KernelBrowserHost {
     for (const id of this.agentActivity.keys()) if (!liveTabIds.has(id)) this.agentActivity.delete(id);
     for (const targetId of this.mediaPausedTargets) if (!liveTargets.has(targetId)) this.mediaPausedTargets.delete(targetId);
     for (const targetId of this.audioPlayingTargets) if (!liveTargets.has(targetId)) this.audioPlayingTargets.delete(targetId);
+    for (const targetId of this.requestedPlaybackTargets.keys()) if (!liveTargets.has(targetId)) this.requestedPlaybackTargets.delete(targetId);
     for (const targetId of this.frozenTargets.keys()) if (!liveTargets.has(targetId)) this.frozenTargets.delete(targetId);
     for (const tab of this.tabs.values()) {
       if (this.running || !this.browser) return;
@@ -2379,6 +2508,7 @@ export class KernelBrowserHost {
     if (command.op === "open") {
       const bringToFront = command._bring_to_front === true;
       const background = Boolean(agentRequest) && !bringToFront;
+      const grantPlayback = Boolean(agentRequest && bringToFront && navigationUrl(command.url) !== "about:blank");
       if (!background) await this.tabGroups?.personSelection?.().catch(() => {});
       const wantInlineMirror = !agentRequest && command.mirror_subscribe && typeof command.mirror_subscribe === "object" && featureOn("CHARIOX_KERNEL_BROWSER_MIRROR");
       const deferSession = Boolean(wantInlineMirror && navigationUrl(command.url) !== "about:blank");
@@ -2387,7 +2517,7 @@ export class KernelBrowserHost {
       let loadError = null;
       let mirrorSubscription = null;
       try {
-        opened = await this.open(command.url, command.tab_id, { signal, downloadSession: command._download_session, background, preholdFocus, deferSession, awaitNavigation: Boolean(agentRequest) });
+        opened = await this.open(command.url, command.tab_id, { signal, downloadSession: command._download_session, background, preholdFocus, deferSession, awaitNavigation: Boolean(agentRequest), grantRequestedPlayback: grantPlayback });
         const deferredSession = opened.deferredSession === true;
         if (deferredSession) delete opened.deferredSession;
         if (opened.load_error) {
@@ -2401,6 +2531,12 @@ export class KernelBrowserHost {
         }
         const tab = this.tabs.get(opened.tab_id);
         if (agentRequest && tab) this.noteAgentTabActivity(tab);
+        if (grantPlayback && tab) {
+          if (loadError) this.requestedPlaybackTargets.delete(tab.target_id);
+          else if (!opened.still_loading) {
+            await this.settleRequestedPlayback(tab.target_id, tab.document_id || this.browser?.documentIdsByTarget?.get(tab.target_id) || null, { failed: false });
+          }
+        }
         if (background && tab) {
           // A page that has not arrived cannot confirm its hold yet; the answer does not wait for that.
           const held = this.holdBackground(tab).catch(() => {});
@@ -2647,6 +2783,7 @@ export class KernelBrowserHost {
       return { generation: this.generation, subscription_id: id, codec, bitrate: command.bitrate, device_scale_factor: scale, css_width: size.width, css_height: size.height };
     }));
     if (command.op === "close") {
+      this.requestedPlaybackTargets.delete(tab.target_id);
       // The closed Tab can no longer be restored as the selection (MP-08/MP-10).
       const intent = this.pendingActive;
       if (intent && intent.tab_id === tab.tab_id) this.pendingActive = null;
@@ -2707,6 +2844,7 @@ export class KernelBrowserHost {
       if (tab.muted) {
         tab.audible = false;
         this.audioPlayingTargets.delete(tab.target_id);
+        this.requestedPlaybackTargets.delete(tab.target_id);
       }
       this.stateSignal.notify();
       void this.save().catch(() => {});
@@ -2750,6 +2888,7 @@ export class KernelBrowserHost {
       // Chrome's own report is the active identity, whether or not the page read below finishes; a reconcile begun earlier cannot undo it.
       if (confirmed) {
         const previousTarget = this.activeTarget;
+        if (previousTarget && previousTarget !== tab.target_id) this.requestedPlaybackTargets.delete(previousTarget);
         this.activeTarget = tab.target_id; this.observed = ++this.observations;
         this.holdWatchedBackground(previousTarget);
         void this.save().catch(() => {});
@@ -2771,6 +2910,7 @@ export class KernelBrowserHost {
           await this.closeCompositors();
           await (await this.browser.ensureConnection()).send("Target.activateTarget", { targetId: tab.target_id });
           const previousTarget = this.activeTarget;
+          if (previousTarget && previousTarget !== tab.target_id) this.requestedPlaybackTargets.delete(previousTarget);
           this.activeTarget = tab.target_id;
           this.observed = ++this.observations;
           this.pendingActive = null;
@@ -2788,13 +2928,31 @@ export class KernelBrowserHost {
       const requestedUrl = navigationUrl(command.url);
       // Reloading a held-back tab from the client toolbar sends navigate(about:blank); resume its saved URL instead.
       const targetUrl = requestedUrl === "about:blank" ? (this.quarantinedRestoreUrls.get(tab.tab_id) ?? requestedUrl) : requestedUrl;
+      const grantPlayback = Boolean(agentRequest && bringToFront && !tab.muted && targetUrl !== "about:blank");
+      if (grantPlayback) {
+        this.armRequestedPlayback(tab.target_id, { previousDocumentId: this.browser.documentIdsByTarget?.get(tab.target_id) ?? tab.document_id ?? null });
+      } else {
+        this.requestedPlaybackTargets.delete(tab.target_id);
+      }
       const navigated = await this.browser.navigate({ ...binding, url: targetUrl, anyDocument, reportLoadError: Boolean(agentRequest), ...(!agentRequest ? { timeout_ms: HUMAN_NAVIGATE_TIMEOUT_MS } : {}) }, { signal })
-        .catch(error => { if (!navigationStillLoading(error)) throw error; return { still_loading: true }; });
+        .catch(error => {
+          if (!navigationStillLoading(error)) {
+            if (grantPlayback) this.requestedPlaybackTargets.delete(tab.target_id);
+            throw error;
+          }
+          return { still_loading: true };
+        });
       const loadError = agentRequest ? (navigated?.load_error ?? null) : null;
       const withLoadError = (observed) => (loadError ? { ...observed, load_failed: true, navigation_error: loadError } : observed);
       // MP-08/MP-10: answer at commit, like a browser's address bar; the page loads
       // into attached views and later state reads reconcile its title.
-      if (navigated?.download_started) return this.observe(this.tabState(), null, scope);
+      if (navigated?.download_started) {
+        if (grantPlayback) this.requestedPlaybackTargets.delete(tab.target_id);
+        return this.observe(this.tabState(), null, scope);
+      }
+      if (grantPlayback && !navigated?.still_loading) {
+        await this.settleRequestedPlayback(tab.target_id, navigated?.document_id ?? this.browser?.documentIdsByTarget?.get(tab.target_id) ?? null, { failed: Boolean(loadError) });
+      }
       const wasDeferred = this.webBotAuthRestoreUrls.delete(tab.tab_id);
       const wasQuarantined = this.quarantinedRestoreUrls.delete(tab.tab_id);
       if (wasQuarantined && requestedUrl === "about:blank") {
