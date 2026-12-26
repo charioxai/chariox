@@ -350,29 +350,32 @@ pub fn near_numbers_called(contacts: &ShownContacts, said: &str) -> Vec<NamedNum
             return found;
         }
     }
-    let split_query =
-        |input: &str, strip_labels: bool| -> (Vec<String>, Option<&'static str>, Option<String>) {
-            let mut words_out = Vec::new();
-            let mut label_out = None;
-            let mut digits_out = None;
-            for word in chariox_kernel_base::person_contacts::name_match::folded_words(input) {
-                if word == "ending" {
-                    continue;
-                }
-                if strip_labels {
-                    if let Some(label) = phone_label_from_word(&word) {
-                        label_out = Some(label);
-                        continue;
-                    }
-                }
-                if (3..=4).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_digit()) {
-                    digits_out = Some(word);
-                    continue;
-                }
-                words_out.push(word);
+    let extract_words_and_digits = |input: &str| -> (Vec<String>, Option<String>) {
+        let mut words_out = Vec::new();
+        let mut digits_out = None;
+        for word in chariox_kernel_base::person_contacts::name_match::folded_words(input) {
+            if word == "ending" {
+                continue;
             }
-            (words_out, label_out, digits_out)
+            if (3..=4).contains(&word.len()) && word.bytes().all(|b| b.is_ascii_digit()) {
+                digits_out = Some(word);
+                continue;
+            }
+            words_out.push(word);
+        }
+        (words_out, digits_out)
+    };
+    let strip_one_word = |words: &[String], target: &str| -> Vec<String> {
+        let Some(pos) = words.iter().rposition(|w| w == target) else {
+            return words.to_vec();
         };
+        words
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| *idx != pos)
+            .map(|(_, w)| w.clone())
+            .collect()
+    };
     let score_near = |name_words: &[String], other_words: &[String]| -> Vec<&Person> {
         if name_words.is_empty() && other_words.is_empty() {
             return Vec::new();
@@ -412,28 +415,44 @@ pub fn near_numbers_called(contacts: &ShownContacts, said: &str) -> Vec<NamedNum
     let normalized = other_name(said);
     // Try keeping potential label words ("casa", "home", "work", etc.) in the name first so
     // contacts like "Anna Casa" or "Home Depot" are never hijacked as phone labels. Only fall
-    // back to label stripping when no contact matches the full wording.
-    let (full_words, _, full_digits) = split_query(said, false);
-    let (full_other, _, _) = if normalized.is_empty() {
-        (Vec::new(), None, None)
+    // back to stripping at most one phone-label word at a time (trailing first) when no contact
+    // matches the full wording.
+    let (full_words, full_digits) = extract_words_and_digits(said);
+    let (full_other, _) = if normalized.is_empty() {
+        (Vec::new(), None)
     } else {
-        split_query(&normalized, false)
+        extract_words_and_digits(&normalized)
     };
     let full_people = score_near(&full_words, &full_other);
     let (best_people, wanted_label, wanted_digits) = if !full_people.is_empty() {
         (full_people, None, full_digits)
     } else {
-        let (name_words, wanted_label, wanted_digits) = split_query(said, true);
-        let (other_words, _, _) = if normalized.is_empty() {
-            (Vec::new(), None, None)
-        } else {
-            split_query(&normalized, true)
-        };
-        (
-            score_near(&name_words, &other_words),
-            wanted_label,
-            wanted_digits,
-        )
+        let mut matched: Option<(Vec<&Person>, Option<&'static str>)> = None;
+        for (idx, word) in full_words.iter().enumerate().rev() {
+            let Some(label) = phone_label_from_word(word) else {
+                continue;
+            };
+            let name_words: Vec<String> = full_words
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != idx)
+                .map(|(_, w)| w.clone())
+                .collect();
+            let other_words = if full_other.is_empty() {
+                Vec::new()
+            } else {
+                strip_one_word(&full_other, word)
+            };
+            let people = score_near(&name_words, &other_words);
+            if !people.is_empty() {
+                matched = Some((people, Some(label)));
+                break;
+            }
+        }
+        match matched {
+            Some((people, label)) => (people, label, full_digits),
+            None => (Vec::new(), None, full_digits),
+        }
     };
     let mut found = Vec::new();
     for person in best_people {
@@ -1753,7 +1772,7 @@ mod tests {
             contact(
                 "9",
                 "Anna Garcia",
-                &[("+3460000009", home)],
+                &[("+3460000009", home), ("+3460000019", mobile)],
                 None,
                 false,
                 false,
@@ -1800,7 +1819,8 @@ mod tests {
             "Klara mobile must surface both same-sound siblings even when T-Mobile exists: {klara_mobile:?}"
         );
 
-        // Finding #6: label words that belong to a contact's name/org ("Casa", "Home") are not stripped.
+        // Finding #6: label words that belong to a contact's name/org ("Casa", "Home") are not stripped,
+        // even when a phone label is also appended ("Ana Casa home", "Ana Casa mobile", "Home Depo work").
         assert_eq!(
             near_numbers_called(&contacts, "Ana Casa")
                 .iter()
@@ -1808,8 +1828,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Anna Casa"]
         );
+        assert!(
+            near_numbers_called(&contacts, "Ana Casa home").is_empty(),
+            "Ana Casa has no home number and must never fall through to Anna Garcia's home number"
+        );
+        assert_eq!(
+            near_numbers_called(&contacts, "Ana Casa mobile")
+                .iter()
+                .map(NamedNumber::exact_name)
+                .collect::<Vec<_>>(),
+            ["Anna Casa"]
+        );
         assert_eq!(
             near_numbers_called(&contacts, "Home Depo")
+                .iter()
+                .map(NamedNumber::exact_name)
+                .collect::<Vec<_>>(),
+            ["Home Depot"]
+        );
+        assert_eq!(
+            near_numbers_called(&contacts, "Home Depo work")
                 .iter()
                 .map(NamedNumber::exact_name)
                 .collect::<Vec<_>>(),

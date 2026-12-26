@@ -5665,10 +5665,16 @@ fn row_2463_call_place_returns_near_names_without_auto_dialling_and_blocks_ann_t
     });
     create(crate::local::ContactDetails {
         name: "Anna Garcia".into(),
-        phones: vec![crate::local::ContactPhone {
-            number: "+34600100052".into(),
-            label: Some(crate::local::ContactPhoneLabel::Home),
-        }],
+        phones: vec![
+            crate::local::ContactPhone {
+                number: "+34600100052".into(),
+                label: Some(crate::local::ContactPhoneLabel::Home),
+            },
+            crate::local::ContactPhone {
+                number: "+34600100054".into(),
+                label: Some(crate::local::ContactPhoneLabel::Mobile),
+            },
+        ],
         ..Default::default()
     });
     create(crate::local::ContactDetails {
@@ -5758,11 +5764,20 @@ fn row_2463_call_place_returns_near_names_without_auto_dialling_and_blocks_ann_t
     assert_eq!(dialled["call"]["number"], "+44100000053");
     end();
 
-    // Surname matching a phone label ("Casa") resolves to Anna Casa, not Anna Garcia's Home number.
+    // Surname matching a phone label ("Casa") resolves to Anna Casa, never hijacked by Anna Garcia.
     let dialled = place("Ana Casa").unwrap();
     assert_eq!(dialled["event"], "dialing");
     assert_eq!(dialled["call"]["number"], "+34600100051");
     end();
+
+    let dialled = place("Ana Casa mobile").unwrap();
+    assert_eq!(dialled["event"], "dialing");
+    assert_eq!(dialled["call"]["number"], "+34600100051");
+    end();
+
+    let err = place("Ana Casa home").unwrap_err();
+    assert!(!err.contains("Anna Garcia"), "{err}");
+    assert!(rig.open_calls().is_empty());
 
     // Unknown short name never reaches Hannah.
     let err = place("Ann").unwrap_err();
