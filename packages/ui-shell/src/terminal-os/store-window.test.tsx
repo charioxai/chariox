@@ -1538,3 +1538,124 @@ test("Row 1600: cold Store renders Loading Store on frame 1 instead of flashing 
   assert.match(firstCommitText, /Loading Store…/, `frame 1 before effect must show Loading Store…, got: ${firstCommitText}`)
   assert.doesNotMatch(firstCommitText, /No matching Apps found/, `frame 1 must never flash No matching Apps found, got: ${firstCommitText}`)
 })
+
+test("Row 1600: catalog and detail read errors stay scoped independently without hanging in Loading Store or Loading App details", async t => {
+  await import("./test-dom.js")
+  const k1 = id("store-err-a")
+  const k2 = id("store-err-b")
+  const kernelSnapshot = {
+    byId: {
+      [k1]: { connectivity: { state: "connected" as const, protocol: 1040 } },
+      [k2]: { connectivity: { state: "connected" as const, protocol: 1040 } },
+    },
+  }
+  let resolveK2Catalog: ((value: unknown) => void) | null = null
+  let failK2Catalog = false
+  const catalogReply = {
+    Store: {
+      result: {
+        kind: "listed",
+        store_url: "https://store.example",
+        generated_at_ms: 1,
+        expires_at_ms: 2,
+        publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+        apps: [{
+          app_id: "com.chariox.mail",
+          display_name: "Mail",
+          summary: "Mail",
+          category: "Communication",
+          version: "1.0.0",
+          publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+          runtime_engine: "node",
+          icon_data_url: null,
+          status: "not_installed",
+        }],
+      },
+    },
+  }
+  const detailReply = {
+    Store: {
+      result: {
+        kind: "app",
+        store_url: "https://store.example",
+        app: {
+          ...catalogReply.Store.result.apps[0]!,
+          description: "Mail detail",
+          package_bytes: 1024,
+          access_summary: ["Mail"],
+        },
+      },
+    },
+  }
+  const navigator = {
+    kernels: { get: () => kernelSnapshot, subscribe: () => () => {} },
+    requestKernel: async (target: KernelId, req: { Store?: { action?: string } }) => {
+      const action = req.Store?.action
+      if (target === k1) return action === "get" ? detailReply : catalogReply
+      if (action === "get") throw new Error("detail_missing")
+      if (failK2Catalog) throw new Error("catalog_offline")
+      return new Promise(resolve => { resolveK2Catalog = resolve })
+    },
+    watchKernelResource: () => () => {},
+  } as unknown as Navigator
+  const kernels = [
+    { id: k1, name: "Alpha", machineName: "alpha", shared: false, connectivity: { state: "connected", protocol: 1040 }, projects: [] },
+    { id: k2, name: "Beta", machineName: "beta", shared: false, connectivity: { state: "connected", protocol: 1040 }, projects: [] },
+  ] as unknown as readonly OutlineKernel[]
+
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(() => { act(() => root.unmount()); host.remove() })
+
+  await act(async () => {
+    root.render(<StoreWindow navigator={navigator} kernels={kernels} initialKernelId={k1} compact={false} openApp={() => {}} />)
+  })
+  await settle()
+  // Open detail on Alpha
+  await act(async () => { host.querySelector<HTMLElement>("[data-store-card='com.chariox.mail']")?.click() })
+  await settle()
+  assert.ok(host.querySelector("[data-store-detail='com.chariox.mail']"))
+
+  // Scenario 2: switch to Beta where detail fails BEFORE catalog resolves; catalog resolving must NOT wipe detail error
+  await act(async () => { host.querySelector<HTMLButtonElement>("[data-store-machine-picker]")?.click() })
+  await settle()
+  const betaOption = [...document.querySelectorAll<HTMLButtonElement>("[role='menuitemradio'], [role='option'], button")]
+    .find(el => el.textContent?.includes("Beta") && !el.hasAttribute("data-store-machine-picker"))
+  assert.ok(betaOption, "machine picker lists Beta")
+  await act(async () => { betaOption.click() })
+  await settle()
+  assert.ok(host.querySelector("[data-store-error]"), "detail error shown after loadDetail rejects")
+  await act(async () => { resolveK2Catalog?.(catalogReply) })
+  await settle()
+  assert.ok(host.querySelector("[data-store-error]"), "catalog resolving must not clear detail error or hang Loading App details")
+
+  // Scenario 1: catalog fails on Beta while on detail, then Back must show catalog error instead of hanging Loading Store
+  failK2Catalog = true
+  await act(async () => { host.querySelector<HTMLButtonElement>("[data-store-back]")?.click() })
+  await settle()
+  // Trigger a fresh switch back to Alpha -> detail -> fresh unreachable machine Gamma
+  const k3 = id("store-err-c")
+  ;(kernelSnapshot.byId as Record<string, unknown>)[k3] = { connectivity: { state: "connected" as const, protocol: 1040 } }
+  const kernels3 = [
+    ...kernels,
+    { id: k3, name: "Gamma", machineName: "gamma", shared: false, connectivity: { state: "connected", protocol: 1040 }, projects: [] },
+  ] as unknown as readonly OutlineKernel[]
+  await act(async () => {
+    root.render(<StoreWindow navigator={navigator} kernels={kernels3} initialKernelId={k1} compact={false} openApp={() => {}} />)
+  })
+  await settle()
+  await act(async () => { host.querySelector<HTMLElement>("[data-store-card='com.chariox.mail']")?.click() })
+  await settle()
+  await act(async () => { host.querySelector<HTMLButtonElement>("[data-store-machine-picker]")?.click() })
+  await settle()
+  const gammaOption = [...document.querySelectorAll<HTMLButtonElement>("[role='menuitemradio'], [role='option'], button")]
+    .find(el => el.textContent?.includes("Gamma") && !el.hasAttribute("data-store-machine-picker"))
+  assert.ok(gammaOption, "machine picker lists Gamma")
+  await act(async () => { gammaOption.click() })
+  await settle()
+  await act(async () => { host.querySelector<HTMLButtonElement>("[data-store-back]")?.click() })
+  await settle()
+  assert.ok(host.querySelector("[data-store-error]"), "returning Back after catalog failure on Gamma must show error instead of hanging Loading Store")
+  assert.doesNotMatch(host.textContent ?? "", /Loading Store…/)
+})
