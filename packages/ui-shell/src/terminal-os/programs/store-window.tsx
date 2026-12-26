@@ -85,6 +85,7 @@ export const StoreWindow = memo(function StoreWindow({
   )
 
   const windowRef = useRef<HTMLDivElement>(null)
+  const searchInputRef = useRef<HTMLInputElement>(null)
   useFastTouchTap(
     windowRef,
     compact,
@@ -162,16 +163,31 @@ export const StoreWindow = memo(function StoreWindow({
         ) : null}
         <div className="store-controls">
           {!selectedAppId ? (
-            <label className="store-search">
+            <div className="store-search">
               <Icon name="search" />
               <SearchInput
+                ref={searchInputRef}
                 aria-label="Search Store"
                 placeholder="Search Store…"
                 data-store-search
                 value={query}
                 onInput={event => setQuery(event.currentTarget.value)}
               />
-            </label>
+              {query ? (
+                <button
+                  type="button"
+                  className="store-search-clear"
+                  data-store-search-clear
+                  aria-label="Clear search"
+                  onClick={() => {
+                    setQuery("")
+                    searchInputRef.current?.focus()
+                  }}
+                >
+                  <Icon name="close" />
+                </button>
+              ) : null}
+            </div>
           ) : null}
           {targetKernel ? (
             <SettingButton className="store-machine-trigger"

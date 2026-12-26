@@ -75,6 +75,28 @@ const STORE_CSS = `
 .terminal-os .store-search input::-webkit-search-cancel-button {
   appearance: none;
 }
+.terminal-os .store-search-clear {
+  display: inline-grid;
+  place-items: center;
+  width: calc(var(--px) * 20);
+  height: calc(var(--px) * 20);
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--muted);
+  cursor: var(--cursor-pointer);
+  flex: none;
+}
+.terminal-os .store-search-clear:hover {
+  color: var(--ink);
+  background: var(--surface-hover);
+}
+.terminal-os .store-search-clear .icon {
+  width: calc(var(--px) * 12);
+  height: calc(var(--px) * 12);
+  color: inherit;
+}
 .store-window[data-compact="true"] .store-header {
   flex-wrap: nowrap;
   padding: var(--density-gap) calc(var(--density-gap) * 1.5);
@@ -97,7 +119,16 @@ const STORE_CSS = `
   min-width: 0;
   min-height: var(--touch-target);
   padding-block: 0;
+  padding-right: 0;
   box-sizing: border-box;
+}
+.terminal-os .store-window[data-compact="true"] .store-search-clear {
+  width: var(--touch-target);
+  height: var(--touch-target);
+}
+.terminal-os .store-window[data-compact="true"] .store-search-clear .icon {
+  width: var(--nav-compact-icon-size);
+  height: var(--nav-compact-icon-size);
 }
 .store-window[data-compact="true"] .store-search input {
   min-height: var(--touch-target);
