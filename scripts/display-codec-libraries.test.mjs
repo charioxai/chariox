@@ -39,6 +39,40 @@ test('a display library may need the loader on arm64 and nowhere else', () => {
   }
 })
 
+test('check_rpath_and_needed does not fail or miss DT_RUNPATH under pipefail when readelf output exceeds pipe buffer', () => {
+  const runLargeReadelf = ({ includeRpath = true, includeRunpath = false, extraNeeded = null } = {}) => {
+    const bash = `set -euo pipefail
+output=/built
+uname() { echo "x86_64"; }
+readelf() {
+  ${includeRpath ? "echo ' 0x000000000000000f (RPATH)              Library rpath: [$ORIGIN]'" : ''}
+  ${includeRunpath ? "echo ' 0x000000000000001d (RUNPATH)            Library runpath: [/tmp/forbidden]'" : ''}
+  echo ' 0x0000000000000001 (NEEDED)             Shared library: [libc.so.6]'
+  ${extraNeeded ? `echo ' 0x0000000000000001 (NEEDED)             Shared library: [${extraNeeded}]'` : ''}
+  # Exceed the 64 KiB Linux pipe buffer so any readelf | grep -q hits SIGPIPE (141) deterministically.
+  printf ' 0x000000006ffffff0 (VERSYM)             0x%064d\\n' {1..2048}
+}
+${Object.entries(LIBRARIES).map(([name, library]) => `${name}=${library}`).join('\n')}
+${check}`
+    return spawnSync('bash', ['-c', bash], { encoding: 'utf8' })
+  }
+
+  const ok = runLargeReadelf()
+  assert.equal(ok.status, 0, `expected valid RPATH to pass even with >64KiB readelf output: ${ok.stderr}`)
+
+  const badRunpath = runLargeReadelf({ includeRunpath: true })
+  assert.equal(badRunpath.status, 1, 'expected forbidden DT_RUNPATH to be rejected even with >64KiB readelf output')
+  assert.match(badRunpath.stderr, /must not carry DT_RUNPATH/)
+
+  const missingRpath = runLargeReadelf({ includeRpath: false })
+  assert.equal(missingRpath.status, 1, 'expected missing DT_RPATH=$ORIGIN to be rejected')
+  assert.match(missingRpath.stderr, /missing DT_RPATH=\$ORIGIN/)
+
+  const badNeeded = runLargeReadelf({ extraNeeded: 'libX11.so.6' })
+  assert.equal(badNeeded.status, 1, 'expected unexpected DT_NEEDED to be rejected')
+  assert.match(badNeeded.stderr, /unexpected DT_NEEDED 'libX11\.so\.6'/)
+})
+
 const libyuvScriptPath = fileURLToPath(new URL('../apps/kernel/slice-linux-docker/display-codecs/build-libyuv.sh', import.meta.url))
 const libyuvScript = readFileSync(libyuvScriptPath, 'utf8')
 const libyuvVerifyFn = libyuvScript.slice(libyuvScript.indexOf('verify_simd_symbols() {'), libyuvScript.indexOf('\nverify_simd_symbols "$output/lib/libyuv.a"'))
