@@ -125,6 +125,7 @@ impl Terminal {
                     custom_reply: None,
                     passkey: passkey.map(crate::local::ApprovalPasskey::new),
                     passkey_remember_minutes: None,
+                    files: None,
                 },
             ))
             .await;

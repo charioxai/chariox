@@ -271,6 +271,7 @@ mod tests {
             choice_id: None,
             reply: None,
             withdrawn: false,
+            files: Vec::new(),
         };
         match answer(Ok(resolution), std::time::Instant::now()) {
             OwnerAnswer::Unanswered { expired, .. } => assert!(expired),
@@ -285,6 +286,7 @@ mod tests {
             choice_id: None,
             reply: Some("card replaced".into()),
             withdrawn: false,
+            files: Vec::new(),
         };
         match answer(Ok(resolution), std::time::Instant::now()) {
             OwnerAnswer::Unanswered { expired, why } => {
@@ -302,6 +304,7 @@ mod tests {
             choice_id: Some("deny".into()),
             reply: Some("deny".into()),
             withdrawn: false,
+            files: Vec::new(),
         };
         match answer(Ok(resolution), std::time::Instant::now()) {
             OwnerAnswer::Unanswered { expired, why } => {

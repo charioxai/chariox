@@ -276,6 +276,7 @@ fn interaction_response(
         custom_reply: Some(callback.to_string()),
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     })
 }
 
@@ -287,6 +288,7 @@ async fn resolve_cancel(env: &EnrollmentTestEnv, interaction_id: &str, command_i
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     });
     dispatch_boxed(
         &env.local_router,
@@ -545,6 +547,7 @@ async fn run_matching_credential_service_cancel_scenario() {
             custom_reply,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         });
         let error = dispatch_boxed(
             &env.relay_router,
@@ -565,6 +568,7 @@ async fn run_matching_credential_service_cancel_scenario() {
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     });
     let cancel_response = dispatch_boxed(
         &env.relay_router,

@@ -613,6 +613,7 @@ fn typed(
         choice_id: Some("secret".into()),
         reply: Some(value.into()),
         withdrawn: false,
+        files: Vec::new(),
     })
     .unwrap();
     receive

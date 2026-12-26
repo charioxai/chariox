@@ -272,6 +272,35 @@ impl KernelRuntimeState {
                 "an action card must be raised by a local agent's own provider run",
             ));
         }
+        let file_request = match args.file_request {
+            Some(request) => {
+                if args.view.is_some() || args.action.is_some() {
+                    return Err(popup_error(
+                        "file_request cannot be combined with a browser view or action card",
+                    ));
+                }
+                if request.accept.len() > 16 {
+                    return Err(popup_error(
+                        "file_request.accept accepts at most 16 entries",
+                    ));
+                }
+                let mut accept = Vec::with_capacity(request.accept.len());
+                for raw in request.accept {
+                    let trimmed = raw.trim();
+                    if !crate::session::is_valid_file_request_accept_entry(trimmed) {
+                        return Err(popup_error(
+                            "each file_request.accept entry must be a file extension like \".txt\", a MIME type like \"application/pdf\", a wildcard like \"image/*\", or \"*/*\"",
+                        ));
+                    }
+                    accept.push(trimmed.to_string());
+                }
+                Some(crate::session::RuntimeInteractionFileRequest {
+                    multiple: request.multiple,
+                    accept,
+                })
+            }
+            None => None,
+        };
         if args.choices.is_empty() && args.view.is_some() {
             return Err(DaemonError::LocalTransport {
                 operation: "runtime_tool_request_popup",
@@ -313,6 +342,23 @@ impl KernelRuntimeState {
             })
             .collect::<Vec<_>>();
         add_person_done(args.view.as_ref(), &mut choices);
+        if let Some(request) = file_request.as_ref() {
+            if choices.iter().all(|choice| choice.id() != "files") {
+                choices.insert(
+                    0,
+                    crate::session::RuntimeInteractionChoice::new(
+                        "files",
+                        if request.multiple {
+                            "Choose files"
+                        } else {
+                            "Choose file"
+                        },
+                        "files",
+                        Some(crate::session::RuntimeInteractionChoiceStyle::Primary),
+                    ),
+                );
+            }
+        }
         if choices.iter().all(|choice| choice.id() != CANCEL_CHOICE_ID) {
             choices.push(crate::session::RuntimeInteractionChoice::new(
                 CANCEL_CHOICE_ID,
@@ -463,6 +509,9 @@ impl KernelRuntimeState {
         if let Some(view) = view {
             interaction = interaction.with_view(view);
         }
+        if let Some(file_request) = file_request {
+            interaction = interaction.with_file_request(file_request);
+        }
         // Row 655 (one card per Tab): a waiting card and a wait:false card alike replace the agent's open plain card on
         // their Tab (popupcard 11-26: a wait:false card followed by a waiting one left both open).
         // Plain question cards stay independent across turns so older open cards remain answerable (Row 1295).
@@ -528,6 +577,7 @@ impl KernelRuntimeState {
                 }
                 None => crate::transport::relay_ports::PeerRequestTimeout::None,
             };
+            let forwarded_file_request = interaction.file_request().cloned();
             let response = self
                 .owned
                 .relay_peer_client
@@ -557,15 +607,29 @@ impl KernelRuntimeState {
                     });
                 }
             };
-            return Ok(crate::transport::runtime_tools::RuntimeToolResult {
-                ok: true,
-                payload: serde_json::json!({
-                    "interaction_id": interaction_id,
-                    "status": popup_status(&resolution.status, resolution.choice_id.as_deref()),
-                    "choice_id": resolution.choice_id,
-                    "reply": resolution.reply,
-                }),
+            let delivered_files = if !resolution.files.is_empty() {
+                let Some(file_req) = forwarded_file_request.as_ref() else {
+                    return Err(popup_error("remote popup returned unexpected files"));
+                };
+                self.materialize_validated_interaction_files(
+                    &session_id,
+                    agent_id,
+                    file_req,
+                    &resolution.files,
+                )?
+            } else {
+                Vec::new()
+            };
+            let mut payload = serde_json::json!({
+                "interaction_id": interaction_id,
+                "status": popup_status(&resolution.status, resolution.choice_id.as_deref()),
+                "choice_id": resolution.choice_id,
+                "reply": resolution.reply,
             });
+            if !delivered_files.is_empty() {
+                payload["files"] = serde_json::to_value(&delivered_files).unwrap_or_default();
+            }
+            return Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload });
         }
         let card_type = if interaction.view().is_some() {
             "popup_browser_region"
@@ -636,6 +700,7 @@ impl KernelRuntimeState {
                             .into(),
                     ),
                     withdrawn: false,
+                    files: Vec::new(),
                 }
             }
             Err(error) => {
@@ -663,6 +728,9 @@ impl KernelRuntimeState {
             "choice_id": resolution.choice_id,
             "reply": resolution.reply,
         });
+        if !resolution.files.is_empty() {
+            payload["files"] = serde_json::to_value(&resolution.files).unwrap_or_default();
+        }
         if let Some(replaced) = replaced {
             payload["replaced"] = replaced.into();
         }

@@ -6,11 +6,11 @@ import { useOptimisticMultiResourceAction } from "./use-action.js"
 import type { InboxEntry } from "./use-person-inbox.js"
 
 /** An unlock stays visible until the machine removes it or asks for another attempt. */
-export async function answerInboxCard(navigator: Navigator, entry: InboxEntry, choiceId: string, reply?: string) {
+export async function answerInboxCard(navigator: Navigator, entry: InboxEntry, choiceId: string, reply?: string, files?: readonly { readonly name: string; readonly contents_base64: string; readonly mime_type?: string }[]) {
   if (entry.card.kind !== "needs_you") throw new Error("Only a card that needs you takes an answer.")
   const { roomId, interaction } = entry.card
   // What an App asks while the person has it open belongs to no Room, and the machine takes its answer apart from a Room's.
-  if (roomId === "" && reply === undefined) {
+  if (roomId === "" && reply === undefined && (!files || files.length === 0)) {
     const answered = await navigator.requestKernel(entry.kernel.id, { AnswerUserDomainInteraction: { interaction_id: interaction.id, choice_id: choiceId, passkey: null, passkey_remember_minutes: null } })
     if (!answered || typeof answered !== "object" || !("UserDomainInteractionAnswered" in answered)) throw new Error("The machine did not confirm the answer.")
     return
@@ -20,7 +20,7 @@ export async function answerInboxCard(navigator: Navigator, entry: InboxEntry, c
     await grantAppFolder(request => navigator.requestKernel(entry.kernel.id, request as Parameters<typeof navigator.requestKernel>[1]), { operationId: folderPick.operationId, installationId: folderPick.installationId, mode: folderPick.requestedMode ?? "read_only" }, reply)
     return
   }
-  const response = await navigator.requestKernel(entry.kernel.id, respondToInteractionRequest(entry.card.roomId, entry.card.interaction.id, choiceId, reply ?? null))
+  const response = await navigator.requestKernel(entry.kernel.id, respondToInteractionRequest(entry.card.roomId, entry.card.interaction.id, choiceId, reply ?? null, null, files ?? null))
   const acknowledgement = entry.card.roomId === "kernel-access" ? "KernelAccessDecisionResponded" : "InteractionResponded"
   if (!response || typeof response !== "object" || !(acknowledgement in response)) throw new Error("The machine did not confirm the answer.")
 }
@@ -44,7 +44,7 @@ export function useInboxAnswer(
   navigator: Navigator,
   options?: { readonly onFailure?: (message: string, entry: InboxEntry, choiceId: string, reply?: string) => void },
 ) {
-  return useOptimisticMultiResourceAction<PersonInbox, undefined, [InboxEntry, string, string?]>("inbox.answer", {
+  return useOptimisticMultiResourceAction<PersonInbox, undefined, [InboxEntry, string, string?, (readonly { readonly name: string; readonly contents_base64: string; readonly mime_type?: string }[])?]>("inbox.answer", {
     resource: personInboxResource,
     target: entry => ({ kernel: entry.kernel.id, params: undefined }),
     itemKey: entry => `card:${entry.card.cardId}`,
@@ -53,7 +53,7 @@ export function useInboxAnswer(
       : undefined,
     // A card that only got a new title at the tap (a caller's name) is still the answered one.
     reflected: (confirmed, entry) => !confirmed?.cards.some(card => sameQuestion(card, entry)),
-    send: (entry, choiceId, reply) => answerInboxCard(navigator, entry, choiceId, reply),
+    send: (entry, choiceId, reply, files) => answerInboxCard(navigator, entry, choiceId, reply, files),
     failureMessage: inboxAnswerFailureMessage,
     failureDetails: (_previous, entry) => ({ machineName: entry.kernel.name }),
     ...(options?.onFailure ? { onFailure: options.onFailure } : {}),

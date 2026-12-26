@@ -389,6 +389,7 @@ export function respondToInteractionRequest(
   choiceId: string,
   customReply?: string | null,
   proof?: InteractionPasskeyProof | null,
+  files?: readonly { readonly name: string; readonly contents_base64: string; readonly mime_type?: string }[] | null,
 ) {
   return {
     RespondToInteraction: {
@@ -400,6 +401,7 @@ export function respondToInteractionRequest(
         passkey: proof.passkey,
         ...(proof.rememberMinutes ? { passkey_remember_minutes: proof.rememberMinutes } : {}),
       } : {}),
+      ...(files && files.length > 0 ? { files } : {}),
     },
   }
 }

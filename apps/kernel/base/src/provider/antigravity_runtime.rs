@@ -693,6 +693,7 @@ for line in sys.stdin:
                     choice_id: Some("other".to_string()),
                     reply: Some("eu-west-1".to_string()),
                     withdrawn: false,
+                    files: Vec::new(),
                 })
             }
         }
@@ -787,6 +788,7 @@ for line in sys.stdin:
                     choice_id: Some(self.reply_choice.to_string()),
                     reply: None,
                     withdrawn: false,
+                    files: Vec::new(),
                 })
             }
         }

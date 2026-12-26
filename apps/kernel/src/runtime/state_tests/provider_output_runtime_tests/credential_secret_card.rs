@@ -176,6 +176,7 @@ async fn answer_secret_result(
             custom_reply: reply.map(str::to_string),
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         },
     );
     let command = KernelCommand::from_local_request_with_caller(

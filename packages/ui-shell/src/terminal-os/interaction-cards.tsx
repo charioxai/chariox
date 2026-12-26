@@ -9,7 +9,7 @@ import { memo, useEffect, useMemo, useRef, useState, type ComponentProps, type R
 import { ChunkLoadFailed } from "./chunk-load-failed.js"
 import { deferredChunk, useDeferredChunk } from "./deferred-chunk.js"
 import { reportUiError } from "./ui-error.js"
-import { copyWording, customReplyProblem, isBlockedWorkDecision, isStoppedWork, sudoCardContent, vaultUnlockDurationKey, type RoomInteraction, type RoomInteractionChoice, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
+import { copyWording, customReplyProblem, isBlockedWorkDecision, isStoppedWork, sanitizeExternalFileName, sudoCardContent, vaultUnlockDurationKey, type RoomInteraction, type RoomInteractionChoice, type VaultUnlockDuration, type VaultUnlockOptions } from "@chariox/terminal-domain"
 import { appInstallNoticeSummary, appInstallSummary } from "@chariox/terminal-domain/passkeys/app-install"
 import { resolveAccessCardCopy, splitAccessRequester } from "./access-card-copy.js"
 import { formatRecentTimestamp } from "./recent-timestamp.js"
@@ -91,13 +91,15 @@ const refusal = (error: unknown) => {
   return sentence || "The machine did not take your answer. Try again."
 }
 
-/** The browser's own file chooser answers an App's request for files; the button is the gesture that opens it. */
-export const ChooseFilesButton = memo(function ChooseFilesButton({ disabled, compact = true, onChosen }: { readonly disabled: boolean; readonly compact?: boolean; readonly onChosen: (files: readonly File[]) => void }) {
+/** The browser's own file chooser answers an App's or agent's request for files; the button is the gesture that opens it. */
+export const ChooseFilesButton = memo(function ChooseFilesButton({ disabled, compact = true, multiple = true, accept, label, onChosen }: { readonly disabled: boolean; readonly compact?: boolean; readonly multiple?: boolean; readonly accept?: readonly string[]; readonly label?: string; readonly onChosen: (files: readonly File[]) => void }) {
   const input = useRef<HTMLInputElement>(null)
+  const text = label ?? (multiple ? "Choose files" : "Choose file")
+  const acceptAttr = accept && accept.length > 0 ? accept.join(",") : undefined
   return (
     <>
-      <ActionControl action="interaction.answer"><button type="button" className={compact ? "work-icon-action work-choice primary" : "button-inverted"} data-action="choose-files" disabled={disabled} onClick={() => input.current?.click()}>Choose files</button></ActionControl>
-      <input ref={input} type="file" multiple hidden data-choose-files-input aria-label="Choose files" onChange={event => { const files = Array.from(event.target.files ?? []); event.target.value = ""; onChosen(files) }} />
+      <ActionControl action="interaction.answer"><button type="button" className={compact ? "work-icon-action work-choice primary" : "button-inverted"} data-action="choose-files" disabled={disabled} onClick={() => input.current?.click()}>{text}</button></ActionControl>
+      <input ref={input} type="file" multiple={multiple} accept={acceptAttr} hidden data-choose-files-input aria-label={text} onChange={event => { const files = Array.from(event.target.files ?? []); event.target.value = ""; onChosen(files) }} />
     </>
   )
 })
@@ -120,7 +122,7 @@ export const InlineReply = memo(function InlineReply({ custom, primary, disabled
 })
 
 /** What a request asks, apart from where its page region currently is: a request the kernel changed under the same id differs. */
-const requestSignature = (interaction: RoomInteraction) => JSON.stringify([interaction.requestedAtMs, interaction.kind, interaction.level, interaction.title, interaction.message, interaction.choices.map(choice => [choice.id, choice.label]), interaction.customChoice, interaction.payment ?? null, interaction.appConfirmation ?? null, interaction.appInstall?.requestId ?? null, interaction.filePick?.operationId ?? null])
+const requestSignature = (interaction: RoomInteraction) => JSON.stringify([interaction.requestedAtMs, interaction.kind, interaction.level, interaction.title, interaction.message, interaction.choices.map(choice => [choice.id, choice.label]), interaction.customChoice, interaction.payment ?? null, interaction.appConfirmation ?? null, interaction.appInstall?.requestId ?? null, interaction.filePick?.operationId ?? null, interaction.fileRequest ?? null])
 
 export interface InteractionCardRenderContext {
   readonly interaction: RoomInteraction
@@ -183,13 +185,32 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
     if (files.length === 0) return
     setPending(interaction.id)
     try {
-      if (files.length > MAX_APP_FILES) throw new Error(`Choose at most ${MAX_APP_FILES} files.`)
-      const large = files.find(file => file.size > MAX_APP_FILE_BYTES)
-      if (large) throw new Error(`${large.name} is larger than ${MAX_APP_FILE_BYTES / 1024} KB. Choose smaller files.`)
+      const maxFiles = interaction.fileRequest && !interaction.fileRequest.multiple ? 1 : MAX_APP_FILES
+      if (files.length > maxFiles) throw new Error(maxFiles === 1 ? "Choose only one file." : `Choose at most ${maxFiles} files.`)
+      const sanitized = files.map(file => {
+        const name = sanitizeExternalFileName(file.name)
+        if (!name) throw new Error("One of the selected files has an invalid name.")
+        if (file.size > MAX_APP_FILE_BYTES) throw new Error(`${name} is larger than ${MAX_APP_FILE_BYTES / 1024} KB. Choose smaller files.`)
+        return { file, name }
+      })
       const total = files.reduce((sum, file) => sum + file.size, 0)
       if (total > MAX_APP_TOTAL_BYTES) throw new Error(`These files are ${Math.ceil(total / 1024)} KB together. Choose files that add up to at most ${MAX_APP_TOTAL_BYTES / 1024} KB.`)
       const read = await readPromptFiles(files)
-      await actions.grantFiles!(interaction, files.map((file, at) => ({ name: file.name, contentsBase64: read[at]!.contents_base64! })))
+      if (interaction.fileRequest) {
+        await actions.answer(
+          interaction,
+          "files",
+          undefined,
+          sanitized.map(({ file, name }, at) => ({
+            name,
+            contents_base64: read[at]!.contents_base64!,
+            ...(file.type ? { mime_type: file.type } : {}),
+          })),
+        )
+        setReading(null)
+      } else {
+        await actions.grantFiles!(interaction, sanitized.map(({ name }, at) => ({ name, contentsBase64: read[at]!.contents_base64! })))
+      }
     } catch (error) {
       reportUiError("interaction.grantFiles", error)
       setProblem({ id: interaction.id, text: refusal(error) })
@@ -220,14 +241,15 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
         const words = confirming ? confirmTitle : interaction.payment ? `${asker(interaction)} wants to pay at ${interaction.payment.origin.replace(/^https:\/\//, "")}` : interaction.title && requestedCommand(interaction.message) ? null : `${who(interaction)}${cardText(interaction)}`
         const kind = confirming ? "Confirm" : interaction.payment ? "Payment" : kindLabel(interaction)
         const time = formatRecentTimestamp(interaction.requestedAtMs, now)
-        const visibleChoices = interaction.choices.filter(choice => (!unlock || choice.unlock === null) && !(choice.id === "choose_files" && interaction.filePick && actions.grantFiles))
+        const hasFileChooser = Boolean((interaction.filePick && actions.grantFiles) || interaction.fileRequest)
+        const visibleChoices = interaction.choices.filter(choice => (!unlock || choice.unlock === null) && !(choice.id === "choose_files" && interaction.filePick && actions.grantFiles) && !(choice.id === "files" && interaction.fileRequest))
         const leading = leadingChoice(interaction)
 
         const shortenedMessage = !interaction.appInstall && words !== null && !words.includes(interaction.message)
         const hasInlineReply = Boolean(interaction.customChoice && !unlock && !interaction.customChoice.secret)
         const hasWorkChoice = Boolean(
           (interaction.kind === "choice" && !unlock && tabId && actions.showPage)
-          || (interaction.filePick && actions.grantFiles)
+          || hasFileChooser
           || visibleChoices.length > 0
           || (!unlock && !confirming && visibleChoices.length === 0)
           || interaction.customChoice,
@@ -242,7 +264,7 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
             <span className="work-actions">
               {time ? <time className="work-countdown" title={`Asked ${formatLocaleDateTime(interaction.requestedAtMs)}`}>{time}</time> : null}
               {interaction.kind === "choice" && !unlock && tabId && actions.showPage ? <ActionControl action="browser.tab_show"><button type="button" className="work-icon-action work-choice" data-action="show-page" disabled={!!interaction.browserRoom && (actions.browser?.room?.roomId!==interaction.browserRoom.session_id || !actions.browser?.host.openRoom)} onClick={() => actions.showPage!(tabId, interaction.browserRegion?.tab_id === tabId ? { interactionId: interaction.id, generation: interaction.browserRegion.generation } : undefined)}>Show page</button></ActionControl> : null}
-              {interaction.filePick && actions.grantFiles ? <ChooseFilesButton disabled={pending === interaction.id} onChosen={files => { void chooseFiles(interaction, files) }} /> : null}
+              {hasFileChooser ? <ChooseFilesButton disabled={pending === interaction.id} multiple={interaction.fileRequest ? interaction.fileRequest.multiple : true} accept={interaction.fileRequest?.accept} onChosen={files => { void chooseFiles(interaction, files) }} /> : null}
               {visibleChoices.map(choice => (
                 <ActionControl key={choice.id} action="interaction.answer"><button type="button" className={`work-icon-action work-choice${choice.style === "danger" ? " work-delete danger" : choice.id === leading ? " primary" : ""}`} data-choice-id={choice.id} title={choice.description && choice.description !== choice.label ? choice.description : undefined} aria-description={choice.description} disabled={pending === interaction.id} onClick={() => { void send(interaction, choice) }}>{choice.label}</button></ActionControl>
               ))}
@@ -254,7 +276,7 @@ export const InteractionCards = memo(function InteractionCards({ roomId, interac
           </article>
         )
       })}
-      {detail ? <InteractionDetail key={detail.id} browser={actions.browser} interaction={detail} asker={asker(detail)} askedByName={askedBy?.(detail) ?? null} room={roomTitle || null} machine={machineName || null} pending={held || pending === detail.id} problem={problem?.id === detail.id ? problem.text : null} noDanger={Boolean(renderCard)} onChoose={(choice, reply) => { void send(detail, choice, reply) }} onClose={() => setReading(null)} {...(actions.grantFiles ? { onFiles: (files: readonly File[]) => { void chooseFiles(detail, files) } } : {})} {...(actions.inspectConfirmationInput ? { onInspectFullInput: () => actions.inspectConfirmationInput!(detail) } : {})} /> : null}
+      {detail ? <InteractionDetail key={detail.id} browser={actions.browser} interaction={detail} asker={asker(detail)} askedByName={askedBy?.(detail) ?? null} room={roomTitle || null} machine={machineName || null} pending={held || pending === detail.id} problem={problem?.id === detail.id ? problem.text : null} noDanger={Boolean(renderCard)} onChoose={(choice, reply) => { void send(detail, choice, reply) }} onClose={() => setReading(null)} {...((actions.grantFiles && detail.filePick) || detail.fileRequest ? { onFiles: (files: readonly File[]) => { void chooseFiles(detail, files) } } : {})} {...(actions.inspectConfirmationInput ? { onInspectFullInput: () => actions.inspectConfirmationInput!(detail) } : {})} /> : null}
     </>
   )
 })
@@ -330,9 +352,9 @@ const InteractionDetail = memo(function InteractionDetail({ browser, interaction
           </dl> : null}
           {!unlock && problem ? <p role="alert">{problem}</p> : null}
           {!unlock ? <div className="dialog-actions">
-            {interaction.filePick && onFiles ? <ChooseFilesButton disabled={pending} compact={false} onChosen={onFiles} /> : null}
-            {interaction.choices.filter(choice => !(choice.id === "choose_files" && interaction.filePick && onFiles)).map(choice => <ActionControl key={choice.id} action="interaction.answer"><button key={choice.id} type="button" data-choice-id={choice.id} disabled={pending} className={!noDanger && choice.style === "danger" ? "button-danger" : choice.style === "primary" ? "button-inverted" : "button-secondary"} onClick={() => onChoose(choice)}>{choice.label}</button></ActionControl>)}
-            {!interaction.appConfirmation && interaction.choices.filter(choice => !(choice.id === "choose_files" && interaction.filePick && onFiles)).length === 0 ? <ActionControl action="interaction.answer"><button type="button" data-choice-id="cancel" disabled={pending} className="button-secondary" onClick={() => onChoose({ id: "cancel" })}>{runtimeCardCopy.Question.dismiss_label}</button></ActionControl> : null}
+            {(interaction.filePick || interaction.fileRequest) && onFiles ? <ChooseFilesButton disabled={pending} compact={false} multiple={interaction.fileRequest ? interaction.fileRequest.multiple : true} accept={interaction.fileRequest?.accept} onChosen={onFiles} /> : null}
+            {interaction.choices.filter(choice => !(choice.id === "choose_files" && interaction.filePick && onFiles) && !(choice.id === "files" && interaction.fileRequest && onFiles)).map(choice => <ActionControl key={choice.id} action="interaction.answer"><button key={choice.id} type="button" data-choice-id={choice.id} disabled={pending} className={!noDanger && choice.style === "danger" ? "button-danger" : choice.style === "primary" ? "button-inverted" : "button-secondary"} onClick={() => onChoose(choice)}>{choice.label}</button></ActionControl>)}
+            {!interaction.appConfirmation && interaction.choices.filter(choice => !(choice.id === "choose_files" && interaction.filePick && onFiles) && !(choice.id === "files" && interaction.fileRequest && onFiles)).length === 0 ? <ActionControl action="interaction.answer"><button type="button" data-choice-id="cancel" disabled={pending} className="button-secondary" onClick={() => onChoose({ id: "cancel" })}>{runtimeCardCopy.Question.dismiss_label}</button></ActionControl> : null}
             {custom ? <ActionControl action="interaction.answer"><button type="button" className="button-inverted" disabled={pending || tooShort} onClick={() => onChoose({ id: custom.id }, reply)}>{custom.label || "Send"}</button></ActionControl> : null}
           </div> : null}
         </div>

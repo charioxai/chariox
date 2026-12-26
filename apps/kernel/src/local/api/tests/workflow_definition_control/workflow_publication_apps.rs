@@ -653,6 +653,7 @@ fn preparing_deployment_apps_asks_once_and_records_the_answer() {
                     custom_reply: None,
                     passkey: None,
                     passkey_remember_minutes: None,
+                    files: None,
                 },
             ))
             .expect("the owner answers");

@@ -68,6 +68,7 @@ impl KernelRuntimeState {
                     default_on_timeout: None,
                     until: None,
                     action: None,
+                    file_request: None,
                     idempotency_key: Some(key),
                 },
             )

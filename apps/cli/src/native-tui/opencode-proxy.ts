@@ -141,8 +141,9 @@ async function handleProxyRequest(
   const session = target.pathname.match(/^\/api\/session\/([^/]+)(\/.*)?$/)
   const route = session ? `${method} ${session[2] ?? ""}` : ""
   const permissionReply = route.match(/^POST \/permission\/([^/]+)\/reply$/)
+  const formReply = route.match(/^POST \/form\/([^/]+)\/reply$/)
   // These belong to the kernel, and only for the conversation of this agent.
-  if (session && (permissionReply || ["POST /prompt", "POST /model", "POST /agent", "POST /interrupt"].includes(route))
+  if (session && (permissionReply || formReply || ["POST /prompt", "POST /model", "POST /agent", "POST /interrupt"].includes(route))
     && session[1] !== state.providerSessionId) {
     sendJson(response, 409, { message: "This OpenCode client belongs to another conversation." })
     return

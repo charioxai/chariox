@@ -262,3 +262,42 @@ fn antigravity_native_question_card_passes_card_registry_admission() {
         .expect("antigravity_native_question_card must be admitted by card_registry");
     assert_eq!(surface.name(), "Question");
 }
+
+#[cfg(any(test, feature = "test-support"))]
+#[test]
+fn opencode_closed_choice_form_card_passes_card_registry_admission() {
+    let question = crate::provider::OpenCodeQuestionInfo {
+        key: "allow".into(),
+        question: "Allow OpenCode to search the web?".into(),
+        header: Some("Web search".into()),
+        options: vec![
+            crate::provider::OpenCodeQuestionOption {
+                value: "true".into(),
+                label: "Yes".into(),
+                description: None,
+            },
+            crate::provider::OpenCodeQuestionOption {
+                value: "false".into(),
+                label: "No".into(),
+                description: None,
+            },
+        ],
+        field_type: crate::provider::OpenCodeQuestionFieldType::Boolean,
+        multiple: false,
+        custom: false,
+    };
+    let card = crate::provider::build_opencode_question_interaction(
+        "opencode-question-frm_websearch-0-0".into(),
+        "agent-1",
+        &question,
+        0,
+        1,
+        &[],
+    );
+    assert_eq!(card.card_type(), "card_action");
+    assert_eq!(card.kind(), RuntimeInteractionKind::Choice);
+    assert!(card.custom_choice().is_none());
+    let surface = InteractionSurface::native(&card)
+        .expect("closed OpenCode form card must be admitted by card_registry");
+    assert_eq!(surface.name(), "card_action");
+}

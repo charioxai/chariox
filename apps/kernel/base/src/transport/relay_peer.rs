@@ -290,7 +290,7 @@ impl std::fmt::Debug for RelayManagedSliceToken {
 /// (`AppConfirmationFrame.group_name`, `.labels`), and the person's Allow, Ask or Off is decided at home.
 /// Peer 474 (local 1052, row 1482): the person's contacts between the kernels of one owner (`ReadContactChanges`,
 /// `ContactsChanged`, `ReadContactPhoto`), each of which keeps a full copy.
-pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 481;
+pub const RELAY_PEER_PROTOCOL_VERSION: u32 = 483;
 /// Contacts on their way between the person's machines. `Debug` tells their ids only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -2583,7 +2583,7 @@ mod tests {
         let hash = Sha256::digest(serialized.as_bytes());
         assert_eq!(
             format!("{hash:x}"),
-            "e725bfb4f89b8986d93820ab10c8233550a353a24226fb8d71d775439b96e4c2",
+            "280787e019eb4d889c232d6554ea354339b3c83b50cf1ef5284cce712ee7c2aa",
         );
     }
 

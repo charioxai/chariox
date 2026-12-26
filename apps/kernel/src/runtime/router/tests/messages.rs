@@ -552,6 +552,7 @@ fn messages_agent_tools_support_parity_and_ask_me_approval_card_and_deny_guests(
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             }),
         )
         .expect("answer approval card");
@@ -1233,6 +1234,7 @@ impl SendPreviewRig {
                     custom_reply: None,
                     passkey: None,
                     passkey_remember_minutes: None,
+                    files: None,
                 }),
             )
             .expect("answer the send-preview card");
@@ -1982,6 +1984,7 @@ fn messages_sms_send_preview_card_is_person_only_across_all_agent_paths() {
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     });
 
     // Path 2: Owner Room reach RespondToInteraction is refused.
