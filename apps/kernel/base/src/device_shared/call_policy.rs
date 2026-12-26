@@ -269,6 +269,19 @@ pub struct CallAgentRef {
     pub agent_id: String,
 }
 
+/// Account exhaustion observed on a call-agent turn (row 1273), persisted beside `call_agent.json`
+/// instead of arming a `UsageLimitStop` continuation that could redial a finished phone call hours
+/// later, so a kernel restart does not report the exhausted account as ready again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CallAgentUsageLimit {
+    pub provider: String,
+    pub account_profile: String,
+    pub stopped_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<u64>,
+}
+
 impl Default for CallPolicy {
     fn default() -> Self {
         Self {
@@ -535,6 +548,82 @@ pub fn save_call_agent_ref(dir: &Path, bound: Option<&CallAgentRef>) -> Result<(
             "calls_policy_write_failed",
             format!(
                 "Cannot save the call agent record to {}: {error}. Check disk space and permissions, then try again.",
+                path.display()
+            ),
+            true,
+        )
+    })
+}
+
+const CALL_AGENT_USAGE_LIMIT_FILE_NAME: &str = "call_agent_usage_limit.json";
+
+/// Saved account usage limit for the call agent, if present, valid, and not already past
+/// `reset_at_ms`. Expired records are removed on load.
+pub fn load_call_agent_usage_limit(dir: &Path, now_ms: u64) -> Option<CallAgentUsageLimit> {
+    let path = dir.join(CALL_AGENT_USAGE_LIMIT_FILE_NAME);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            crate::logging::warn_with_fields(
+                "calls.policy",
+                "the call agent usage limit record could not be read",
+                serde_json::json!({ "path": path.display().to_string(), "error": error.to_string() }),
+            );
+            return None;
+        }
+    };
+    let limit: CallAgentUsageLimit = match serde_json::from_slice(&bytes) {
+        Ok(limit) => limit,
+        Err(error) => {
+            crate::logging::warn_with_fields(
+                "calls.policy",
+                "the call agent usage limit record is not valid",
+                serde_json::json!({ "path": path.display().to_string(), "error": error.to_string() }),
+            );
+            return None;
+        }
+    };
+    if limit.provider.trim().is_empty() || limit.account_profile.trim().is_empty() {
+        return None;
+    }
+    if limit
+        .reset_at_ms
+        .is_some_and(|reset_at_ms| reset_at_ms <= now_ms)
+    {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    }
+    Some(limit)
+}
+
+pub fn save_call_agent_usage_limit(
+    dir: &Path,
+    limit: Option<&CallAgentUsageLimit>,
+) -> Result<(), DaemonError> {
+    let path = dir.join(CALL_AGENT_USAGE_LIMIT_FILE_NAME);
+    let written = match limit {
+        None => match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        },
+        Some(limit) => {
+            let bytes = serde_json::to_vec_pretty(limit).map_err(|error| {
+                super::call_prompt::refuse(
+                    "calls_policy_encode_failed",
+                    format!("Cannot encode the call agent usage limit record: {error}."),
+                    false,
+                )
+            })?;
+            std::fs::create_dir_all(dir)
+                .and_then(|()| crate::config::write_private_file(&path, &bytes))
+        }
+    };
+    written.map_err(|error| {
+        super::call_prompt::refuse(
+            "calls_policy_write_failed",
+            format!(
+                "Cannot save the call agent usage limit record to {}: {error}. Check disk space and permissions, then try again.",
                 path.display()
             ),
             true,

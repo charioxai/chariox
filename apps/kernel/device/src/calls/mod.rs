@@ -104,9 +104,9 @@ pub use modem::{
 pub use piper_worker::PersistentPiperEngine;
 pub use policy::{
     load_policy, normalize_caller_id, normalize_country_code, normalize_phone_number, policy_path,
-    save_policy, CallAgentChoice, CallAgentRef, CallPolicy, InboundCallMode, InboundDecision,
-    QuietHours, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS, MIN_CALL_DURATION_SECS,
-    POLICY_FILE_NAME,
+    save_policy, CallAgentChoice, CallAgentRef, CallAgentUsageLimit, CallPolicy, InboundCallMode,
+    InboundDecision, QuietHours, DEFAULT_MAX_CALL_DURATION_SECS, MAX_CALL_DURATION_SECS,
+    MIN_CALL_DURATION_SECS, POLICY_FILE_NAME,
 };
 pub use remote_audio::{
     decode_remote_uplink_pcm, AttachedRemoteAudio, BridgeRemoteAudioFactory,
@@ -163,16 +163,6 @@ pub enum CallAgentStartBlock {
     /// The provider runs but never offered the phone's call tools.
     NoPhoneControls,
     Failed,
-}
-
-/// Account exhaustion observed on a call-agent turn (row 1273), kept on the call service instead
-/// of arming a `UsageLimitStop` continuation that could redial a finished phone call hours later.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CallAgentUsageLimit {
-    pub provider: String,
-    pub account_profile: String,
-    pub stopped_at_ms: u64,
-    pub reset_at_ms: Option<u64>,
 }
 
 struct CallServiceState {
@@ -593,6 +583,8 @@ impl CallService {
             }
         };
         let call_agent = policy::load_call_agent_ref(&dir);
+        let call_agent_usage_limit =
+            policy::load_call_agent_usage_limit(&dir, crate::session::unix_epoch_ms());
         let openings = opening::KeptOpenings::new(&dir);
         let remote_audio_factory: Arc<dyn remote_audio::RemoteAudioFactory> =
             Arc::new(remote_audio::BridgeRemoteAudioFactory::new(bridge.clone()));
@@ -606,7 +598,7 @@ impl CallService {
                 call_agent,
                 discovered_run: None,
                 start_block: None,
-                call_agent_usage_limit: None,
+                call_agent_usage_limit,
                 active_calls: BTreeMap::new(),
                 modem: None,
                 calls: BTreeMap::new(),
@@ -727,13 +719,36 @@ impl CallService {
     }
 
     pub fn record_call_agent_usage_limit(&self, limit: CallAgentUsageLimit) {
-        self.lock().call_agent_usage_limit = Some(limit);
+        let mut state = self.lock();
+        if let Err(error) = policy::save_call_agent_usage_limit(&self.dir, Some(&limit)) {
+            crate::logging::warn_with_fields(
+                "calls.policy",
+                "could not persist the call agent usage limit",
+                serde_json::json!({
+                    "dir": self.dir.display().to_string(),
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        state.call_agent_usage_limit = Some(limit);
+        drop(state);
         self.changes.record_change();
     }
 
     pub fn clear_call_agent_usage_limit(&self) {
         let mut state = self.lock();
-        if state.call_agent_usage_limit.take().is_some() {
+        let had_limit = state.call_agent_usage_limit.take().is_some();
+        if let Err(error) = policy::save_call_agent_usage_limit(&self.dir, None) {
+            crate::logging::warn_with_fields(
+                "calls.policy",
+                "could not remove the saved call agent usage limit",
+                serde_json::json!({
+                    "dir": self.dir.display().to_string(),
+                    "error": error.to_string(),
+                }),
+            );
+        }
+        if had_limit {
             drop(state);
             self.changes.record_change();
         }
@@ -755,6 +770,17 @@ impl CallService {
         if state.call_agent != call_agent || runtime_changed {
             state.discovered_run = None;
             state.start_block = None;
+            state.call_agent_usage_limit = None;
+            if let Err(error) = policy::save_call_agent_usage_limit(&self.dir, None) {
+                crate::logging::warn_with_fields(
+                    "calls.policy",
+                    "could not clear the saved call agent usage limit after policy change",
+                    serde_json::json!({
+                        "dir": self.dir.display().to_string(),
+                        "error": error.to_string(),
+                    }),
+                );
+            }
         }
         state.call_agent = call_agent;
         let saved = policy::save_policy(&self.dir, &policy)?;

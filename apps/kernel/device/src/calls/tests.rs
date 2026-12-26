@@ -1250,3 +1250,126 @@ fn row_2214_stored_policy_ignores_removed_outbound_fields_and_does_not_serialize
     assert!(raw.get("outbound_allowed_numbers").is_none(), "{raw}");
     assert_eq!(saved.blocked_numbers, vec!["+14155550199".to_string()]);
 }
+
+#[test]
+fn row_1273_call_agent_usage_limit_persists_across_service_restart_until_reset_or_clear() {
+    let dir = TestTempDir::new("calls-usage-limit-persist");
+    let now = crate::session::unix_epoch_ms();
+    let future_limit = CallAgentUsageLimit {
+        provider: "claude".into(),
+        account_profile: "default".into(),
+        stopped_at_ms: now,
+        reset_at_ms: Some(now + 3_600_000),
+    };
+    let make_service = || {
+        CallService::with_parts(
+            dir.path().to_path_buf(),
+            Arc::new(MockModemBackend::new()),
+            Arc::new(LoopbackCallBridge::new()),
+        )
+    };
+
+    let service = make_service();
+    let bound = CallAgentRef {
+        session_id: "sess-phone".into(),
+        agent_id: "agent-phone".into(),
+    };
+    let choice = CallAgentChoice {
+        provider: "claude".into(),
+        model: "claude-sonnet-5-5".into(),
+        account_id: Some("default".into()),
+        system_prompt_additions: None,
+    };
+    service
+        .update_policy_and_call_agent(
+            CallPolicy {
+                call_agent: Some(choice.clone()),
+                ..CallPolicy::default()
+            },
+            Some(bound.clone()),
+        )
+        .unwrap();
+    service.record_call_agent_usage_limit(future_limit.clone());
+
+    // A non-runtime policy tweak (prompt additions) keeps the persisted usage limit.
+    service
+        .update_policy_and_call_agent(
+            CallPolicy {
+                call_agent: Some(CallAgentChoice {
+                    system_prompt_additions: Some("Be brief.".into()),
+                    ..choice.clone()
+                }),
+                ..CallPolicy::default()
+            },
+            Some(bound.clone()),
+        )
+        .unwrap();
+
+    // Restarting CallService on the same state directory restores the active usage limit.
+    let restarted = make_service();
+    assert_eq!(restarted.call_agent_usage_limit(), Some(future_limit));
+
+    // Switching the call agent runtime target clears the persisted limit across restarts.
+    restarted
+        .update_policy_and_call_agent(
+            CallPolicy {
+                call_agent: Some(CallAgentChoice {
+                    account_id: Some("backup".into()),
+                    ..choice
+                }),
+                ..CallPolicy::default()
+            },
+            Some(bound),
+        )
+        .unwrap();
+    assert_eq!(restarted.call_agent_usage_limit(), None);
+    let after_switch = make_service();
+    assert_eq!(after_switch.call_agent_usage_limit(), None);
+
+    // Explicit clear removes the persisted file even after recording a limit without reset_at_ms.
+    let indefinite_limit = CallAgentUsageLimit {
+        provider: "claude".into(),
+        account_profile: "backup".into(),
+        stopped_at_ms: now,
+        reset_at_ms: None,
+    };
+    after_switch.record_call_agent_usage_limit(indefinite_limit.clone());
+    assert_eq!(
+        make_service().call_agent_usage_limit(),
+        Some(indefinite_limit)
+    );
+    after_switch.clear_call_agent_usage_limit();
+    assert_eq!(make_service().call_agent_usage_limit(), None);
+}
+
+#[test]
+fn row_1273_expired_or_corrupt_call_agent_usage_limit_is_ignored_on_restart() {
+    let dir = TestTempDir::new("calls-usage-limit-expired");
+    let now = crate::session::unix_epoch_ms();
+    let expired = CallAgentUsageLimit {
+        provider: "claude".into(),
+        account_profile: "default".into(),
+        stopped_at_ms: now.saturating_sub(120_000),
+        reset_at_ms: Some(now.saturating_sub(1_000)),
+    };
+    policy::save_call_agent_usage_limit(dir.path(), Some(&expired)).unwrap();
+
+    let service = CallService::with_parts(
+        dir.path().to_path_buf(),
+        Arc::new(MockModemBackend::new()),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    assert_eq!(service.call_agent_usage_limit(), None);
+    assert!(
+        !dir.path().join("call_agent_usage_limit.json").exists(),
+        "expired usage limit file should be removed on load"
+    );
+
+    std::fs::write(dir.path().join("call_agent_usage_limit.json"), b"{bad json").unwrap();
+    let corrupt_service = CallService::with_parts(
+        dir.path().to_path_buf(),
+        Arc::new(MockModemBackend::new()),
+        Arc::new(LoopbackCallBridge::new()),
+    );
+    assert_eq!(corrupt_service.call_agent_usage_limit(), None);
+}
