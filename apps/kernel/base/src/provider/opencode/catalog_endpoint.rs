@@ -104,12 +104,7 @@ pub fn ensure_opencode_account_endpoint(
 ) -> Result<String, DaemonError> {
     let key = format!("{owner_user_id}\0{account_profile}");
     let executable_revision = super::peek_opencode_executable()
-        .and_then(|path| crate::provider::provider_executable_revision(&path))
-        // Once the person's own plugins are installed, the list is read again with them.
-        .map(|revision| {
-            let pending = super::settings_folder::install_pending(&environment, None);
-            format!("{revision} install_pending={pending}")
-        });
+        .and_then(|path| crate::provider::provider_executable_revision(&path));
     let owner_user_id = owner_user_id.to_string();
     let account_profile = account_profile.to_string();
     OPENCODE_ACCOUNT_ENDPOINTS
@@ -136,11 +131,6 @@ pub fn ensure_opencode_account_endpoint(
                 )
                 .with_owner_user_id(&owner_user_id)
                 .with_provider_account_env(environment);
-                let notes = super::settings_folder::hold_settings_folders(
-                    &request.provider_account_env,
-                    None,
-                    super::settings_folder::noted_folders_path(),
-                );
                 let launch = super::plan_opencode_catalog_launch(&request)?;
                 let explicit_endpoint = launch.structured_endpoint.clone();
                 let password = launch
@@ -196,7 +186,6 @@ pub fn ensure_opencode_account_endpoint(
                     ));
                 }
                 endpoint.opencode_startup = Some(startup);
-                endpoint.opencode_notes = Some(notes);
                 Ok(endpoint)
             },
         )
@@ -650,7 +639,8 @@ mod tests {
         assert_eq!(dynamic.structured_endpoint, None);
         assert!(!dynamic.pty_env.contains_key("OPENCODE_PURE"));
 
-        // Row 2144: with own tools the list must not wait minutes for their package.
+        // Row 2281: OpenCode 2 brings its own plugin package, so own tools do not trigger
+        // OpenCode 1's OPENCODE_PURE / offline-registry preparation workaround.
         let config = root.path().join("config");
         std::fs::create_dir_all(config.join("opencode/tools")).unwrap();
         std::fs::write(config.join("opencode/tools/own.ts"), "").unwrap();
@@ -659,8 +649,8 @@ mod tests {
             config.display().to_string(),
         )]));
         let listed = super::super::plan_opencode_catalog_launch_unlocked(&own_tools).unwrap();
-        assert_eq!(listed.pty_env["OPENCODE_PURE"], "1");
-        assert_eq!(listed.pty_env["npm_config_registry"], "http://127.0.0.1:1/");
+        assert!(!listed.pty_env.contains_key("OPENCODE_PURE"));
+        assert!(!listed.pty_env.contains_key("npm_config_registry"));
 
         let reserved_port = TcpListener::bind(("127.0.0.1", 0))
             .unwrap()

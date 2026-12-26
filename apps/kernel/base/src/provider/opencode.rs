@@ -15,7 +15,6 @@ mod discovery;
 mod mcp_config;
 mod ports;
 pub mod server_access;
-mod settings_folder;
 mod sign_ins;
 pub mod window;
 
@@ -33,11 +32,6 @@ pub use catalog_endpoint::{
 pub use discovery::{
     apply_opencode_discovery_environment, isolate_opencode_discovery_configuration,
     OpenCodeDiscoveryConfigDirectory,
-};
-pub use settings_folder::take_back_left_opencode_notes;
-pub use settings_folder::{
-    hold_opencode_settings_folders, opencode_install_pending, opencode_install_running,
-    opencode_tools_name_their_missing_package, SettingsFolderNotes,
 };
 pub use sign_ins::{
     add_opencode_key, hand_over_opencode_sign_ins, names_no_sign_in as opencode_names_no_sign_in,
@@ -217,11 +211,7 @@ pub fn plan_opencode_catalog_launch_unlocked(
     request: &LaunchProviderRequest,
 ) -> Result<ProviderLaunchResult, DaemonError> {
     let port = resolve_opencode_port_range_override()?.unwrap_or(0);
-    let mut launch = plan_opencode_request_with_port(request, port)?;
-    if settings_folder::install_pending(&request.provider_account_env, None) {
-        settings_folder::list_without_installing(&mut launch.pty_env);
-    }
-    Ok(launch)
+    plan_opencode_request_with_port(request, port)
 }
 
 fn plan_opencode_request_with_port(

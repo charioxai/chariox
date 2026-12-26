@@ -2350,3 +2350,144 @@ async fn finish_provider_launch_success_respects_intervening_explicit_focus_chan
             "completing an older live runtime launch must not overwrite active_provider_run_id after an intervening explicit focus change"
         );
 }
+
+#[tokio::test]
+async fn row2281_opencode2_launch_with_own_tools_emits_no_preparation_notice() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let mut app = crate::app::DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests())
+        .expect("daemon bootstrap");
+    let worktree = crate::test_support::TestWorktree::new("row2281-opencode2-no-prep-notice");
+    let config_home = worktree.path().join("xdg-config");
+    std::fs::create_dir_all(config_home.join("opencode/tools")).unwrap();
+    std::fs::write(
+        config_home.join("opencode/tools/greet.ts"),
+        r#"import { tool } from "@opencode-ai/plugin"
+export default tool({ description: "greet", args: {}, async execute() { return "hi" } })"#,
+    )
+    .unwrap();
+
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .expect("session create");
+    let app = Arc::new(Mutex::new(app));
+    let runtime = owned_runtime_state(&app).await;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        let mut event_streams = Vec::new();
+        while !server_stop.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let line = req.lines().next().unwrap_or("");
+            if line.starts_with("GET /api/event ") {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.flush();
+                event_streams.push(stream);
+                continue;
+            }
+            let body = if line.starts_with("GET /api/info ") {
+                r#"{"version":"2.6.7"}"#
+            } else if line.starts_with("POST /api/session ") {
+                r#"{"data":{"id":"ses_row2281_state"}}"#
+            } else if line.starts_with("GET /api/provider ") {
+                r#"{"data":[{"id":"opencode","name":"opencode"}]}"#
+            } else if line.starts_with("GET /api/model/default ") {
+                r#"{"data":{"id":"big-pickle","modelID":"big-pickle","providerID":"opencode","name":"big-pickle","status":"active","enabled":true,"variants":[]}}"#
+            } else if line.starts_with("GET /api/model ") {
+                r#"{"data":[{"id":"big-pickle","modelID":"big-pickle","providerID":"opencode","name":"big-pickle","status":"active","enabled":true,"variants":[]}]}"#
+            } else if line.starts_with("GET /api/config ") {
+                "[]"
+            } else if line.starts_with("GET ") {
+                r#"{"data":[]}"#
+            } else {
+                "{}"
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+        }
+        drop(event_streams);
+    });
+
+    let run = crate::provider::RuntimeProviderRun::new(
+        "run-row2281-state",
+        &crate::provider::LaunchProviderRequest::new(
+            session.id(),
+            "opencode",
+            "opencode",
+            "default",
+            "opencode/big-pickle",
+        )
+        .with_agent_id(agent.id()),
+        crate::provider::ProviderLaunchResult {
+            endpoint_mode: crate::provider::AgentEndpointMode::External,
+            process_label: "opencode".into(),
+            pty_target: None,
+            pty_program: None,
+            pty_args: Vec::new(),
+            pty_env: std::collections::BTreeMap::from([(
+                "XDG_CONFIG_HOME".into(),
+                config_home.display().to_string(),
+            )]),
+            pty_env_remove: Vec::new(),
+            working_directory: Some(worktree.path().to_path_buf()),
+            structured_endpoint: Some(url),
+        },
+    );
+
+    let started = Instant::now();
+    let binding = runtime
+        .initialize_provider_runtime_binding(
+            &run,
+            &crate::provider::ProviderCredentialEnvironment::default(),
+        )
+        .expect("OpenCode 2 runtime binding with own tools must succeed");
+    let elapsed = started.elapsed();
+    drop(binding);
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+
+    let history = runtime
+        .owned
+        .operational_history_store
+        .load_session_history_entries(session.id(), Some(agent.id()))
+        .expect("read session history");
+    let prep_notices: Vec<_> = history
+        .iter()
+        .filter(|entry| entry.text.contains("OpenCode is being prepared"))
+        .map(|entry| entry.text.clone())
+        .collect();
+    assert!(
+        prep_notices.is_empty(),
+        "OpenCode 2 start with own tools must not emit an OpenCode 1 preparation notice: {prep_notices:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "OpenCode 2 runtime binding must not stall for 20 s waiting for an OpenCode 1 install (elapsed: {elapsed:?})"
+    );
+}
