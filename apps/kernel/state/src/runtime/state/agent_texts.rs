@@ -30,6 +30,8 @@ pub struct SaidBefore {
     pub ask_me: bool,
     /// Their own rules let agents text this contact.
     pub standing: StandingSend,
+    /// The owner started or joined this agent's current turn (`person_asked_in_turn`).
+    pub person_asked: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +49,7 @@ fn decide(switch: AgentSwitch, said: SaidBefore, paid: bool, locked: bool) -> Op
         _ if paid => false,
         _ if said.standing == StandingSend::Everyone => true,
         AgentSwitch::Allow => !locked,
-        AgentSwitch::Ask => false,
+        AgentSwitch::Ask => said.person_asked && !locked,
     };
     Some(if sends { Text::Send } else { Text::Ask })
 }
@@ -142,10 +144,24 @@ mod tests {
             ask_me: true,
             ..none
         };
+        let person_asked = SaidBefore {
+            person_asked: true,
+            ..none
+        };
+        let person_asked_ask_me = SaidBefore {
+            person_asked: true,
+            ask_me: true,
+            ..none
+        };
         use AgentSwitch::{Allow, Ask, Off};
         for (switch, said, paid, locked, wanted) in [
             (Ask, none, false, false, Some(Text::Ask)),
             (Ask, sudo, false, false, Some(Text::Send)),
+            (Ask, person_asked, false, false, Some(Text::Send)),
+            (Ask, person_asked, false, true, Some(Text::Ask)),
+            (Ask, person_asked, true, false, Some(Text::Ask)),
+            (Ask, person_asked_ask_me, false, false, Some(Text::Ask)),
+            (Off, person_asked, false, false, None),
             (Ask, contact, false, true, Some(Text::Send)),
             (Ask, everyone, false, true, Some(Text::Send)),
             // A number the person chose themselves sends, one that wrote to them does not.

@@ -139,6 +139,59 @@ impl KernelRuntimeState {
             .and_then(|prompt| prompt.person_asked_at_ms())
     }
 
+    /// Row 1628 (tracker #388): shared turn-origin check across all owner agents (Assistants and
+    /// Room agents alike); the kernel trusts where the turn came from (`person_asked_at`) and does
+    /// not read the prompt words, so `Off` switches, payments, guests, outside agents, and
+    /// autonomous turns stay unchanged.
+    pub fn person_asked_in_turn(
+        &self,
+        session: &crate::session::RuntimeSession,
+        agent_id: &str,
+    ) -> bool {
+        let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
+            return false;
+        };
+        if !self.acts_for_kernel_owner(agent.owner_user_id()) || agent.answers_visitor() {
+            return false;
+        }
+        self.person_asked_at(session, agent_id).is_some()
+    }
+
+    /// Same shared turn-origin check for a `KernelCommand` caller; honors forwarded Chariox
+    /// turn origin and returns `false` for outside / external agents, guest-owned agents, or
+    /// autonomous turns.
+    pub fn person_asked_in_caller_turn(
+        &self,
+        caller: &crate::runtime::command::KernelCommand,
+    ) -> bool {
+        match &caller.forwarded_for_agent {
+            Some(ForwardedAgent::InChariox { person_asked, .. }) => return *person_asked,
+            Some(ForwardedAgent::OutsideChariox) => return false,
+            None => {}
+        }
+        if matches!(
+            caller.caller.connection_class,
+            Some(crate::local::KernelConnectionClass::ExternalAgent)
+        ) {
+            return false;
+        }
+        let agent_id = self.calling_agent(caller);
+        if agent_id.is_empty() {
+            return false;
+        }
+        self.person_asked_in_agent_turn(&agent_id)
+    }
+
+    fn person_asked_in_agent_turn(&self, agent_id: &str) -> bool {
+        let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
+            return false;
+        };
+        let Ok(session) = self.owned.session_store.get_session(agent.session_id()) else {
+            return false;
+        };
+        self.person_asked_in_turn(&session, agent.id())
+    }
+
     /// Decision 221: a turn that a guest of the Room, or an agent of theirs, began or wrote in gets no words of a
     /// call, also when the person wrote in it: what the agent answers there is for the guest too. The same holds for
     /// every turn of an agent that was started for a guest.
@@ -363,7 +416,7 @@ impl KernelRuntimeState {
     /// The same for a reach caller: what a forwarded request's `OnBehalfOf.person_asked` vouches for.
     pub fn reach_person_asked(&self, grant_id: &str) -> bool {
         self.of_the_reach_turn(grant_id, |session, agent_id| {
-            self.person_asked_at(session, agent_id).is_some()
+            self.person_asked_in_turn(session, agent_id)
         })
     }
 
