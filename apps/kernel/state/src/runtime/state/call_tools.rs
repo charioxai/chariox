@@ -99,7 +99,7 @@ fn phone_specs() -> Vec<RuntimeToolSpec> {
     vec![
         spec(CALL_READ, "What was said on one of the person's phone calls: who said what, with times. Only when the person asks about a call, or for a call you asked for yourself. Without arguments: the last call. Or give a name, a number or a day; when several calls fit you get a list.", super::call_read::schema()),
         spec(CALL_STATUS, "This kernel's phone: its modem, its call agent, its open calls, and the call you are on with what was said.", serde_json::json!({"type":"object","properties":{},"additionalProperties":false})),
-        spec(CALL_REQUEST, "Ask this phone's call agent to call a saved contact by name, or a phone number, with a goal. It places the call (never an emergency number) and you get one message that says how the call ended; then read what was said with chariox.call.read and its call_id, you need not ask the person for it. Agents on another kernel of the owner send the same as the Call request `request_call` to this kernel, with `requester` naming themselves.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string","description":"The name as the person said it, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for"}},"additionalProperties":false})),
+        spec(CALL_REQUEST, "Ask this phone's call agent to call a saved contact by name, or a phone number, with a goal. Pass the name or spelled letters as heard (dictation may mishear a name as ordinary words). It places the call (never an emergency number) and you get one message that says how the call ended; then read what was said with chariox.call.read and its call_id, you need not ask the person for it. Agents on another kernel of the owner send the same as the Call request `request_call` to this kernel, with `requester` naming themselves.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string","description":"The name or spelled letters as heard, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for"}},"additionalProperties":false})),
         spec(CALL_LET_AGENT_TAKE_OVER, "Let this phone's call agent take over the call the person is talking on, only when the person asked you to during that call. It is always the call agent chosen in Phone settings, never another one, and never an emergency call. The caller hears that they now talk with an automated assistant; the person sees it on every client and can take the call back. Get call_id from chariox.call.status (open_calls). When the agent cannot start within a few seconds the person stays on the call and you get the reason. If you are the call agent yourself, you talk from then on with chariox.call.speak; briefing says how.", serde_json::json!({"type":"object","required":["call_id","instruction"],"properties":{"call_id":{"type":"string"},"instruction":{"type":"string","description":"What the person wants done on the call, as they said it"}},"additionalProperties":false})),
     ]
 }
@@ -107,7 +107,7 @@ fn phone_specs() -> Vec<RuntimeToolSpec> {
 /// For this phone's call agent only.
 fn call_agent_specs() -> Vec<RuntimeToolSpec> {
     vec![
-        spec(CALL_PLACE, "Call a saved contact by name, or a phone number, for the person with a goal, when the person or your instructions ask for it. The phone looks the name up in its contacts at that moment; never say somebody is not in the contacts without trying. The kernel dials (every client of the person sees the call and can hang up or take it over), says that an automated assistant is calling once answered, and you talk with chariox.call.speak. Never for emergency numbers: those are refused and the person is offered their own call.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string","description":"The name as the person said it, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for, as the person said it"}},"additionalProperties":false})),
+        spec(CALL_PLACE, "Call a saved contact by name, or a phone number, for the person with a goal, when the person or your instructions ask for it. The phone looks up spelled rows first, then exact and sound-matching contacts; never say somebody is not in contacts without trying. When no exact contact fits and near contacts return, call again with the exact name if one fits, or ask one short spoken question if two or more fit. The kernel dials (every client of the person sees the call and can hang up or take it over), says that an automated assistant is calling once answered, and you talk with chariox.call.speak. Never for emergency numbers: those are refused and the person is offered their own call.", serde_json::json!({"type":"object","required":["number","goal"],"properties":{"number":{"type":"string","description":"The name or spelled letters as heard, or the phone number they gave"},"goal":{"type":"string","description":"What the call is for, as the person said it"}},"additionalProperties":false})),
         spec(CALL_ANSWER, "Answer a ringing call for the person, only when the person asked you to while it rang. The kernel answers, says that an automated assistant is speaking, and you talk with chariox.call.speak.", serde_json::json!({"type":"object","required":["call_id","instruction"],"properties":{"call_id":{"type":"string"},"instruction":{"type":"string","description":"What the person asked you to do on the call"}},"additionalProperties":false})),
     ]
 }
@@ -550,12 +550,21 @@ impl KernelRuntimeState {
     }
 
     /// The numbers saved under a name, else under a nickname or what a note calls the person, such as "my brother".
+    /// When no exact contact fits, also returns near contacts by sound and spelling (single unambiguous spoken
+    /// matches dial at once; unfinished/non-exact spelled rows and multiple candidates ask the person).
     /// While the phone's address book is not loaded, only a contact here whose whole name was said is sure to be the
     /// one: for anybody else this waits a short while and then refuses.
     async fn saved_numbers_for(
         &self,
         said: &str,
-    ) -> Result<Vec<crate::calls::NamedNumber>, DaemonError> {
+    ) -> Result<
+        (
+            Vec<crate::calls::NamedNumber>,
+            Vec<crate::calls::NamedNumber>,
+            Option<std::sync::Arc<crate::person_contacts::ShownContacts>>,
+        ),
+        DaemonError,
+    > {
         let until = tokio::time::Instant::now() + CONTACTS_WAIT;
         // What the last look found, once there was one.
         let mut last = None;
@@ -567,7 +576,14 @@ impl KernelRuntimeState {
                         && found.iter().all(|number| number.is_whole_name_in(said));
                     match names.missing {
                         Some(missing) if !sure => last = Some((missing, found)),
-                        _ => return Ok(found),
+                        _ => {
+                            let near = if found.is_empty() {
+                                crate::calls::near_numbers_called(&names.contacts, said)
+                            } else {
+                                Vec::new()
+                            };
+                            return Ok((found, near, Some(names.contacts)));
+                        }
                     }
                 }
                 _ => break,
@@ -602,21 +618,82 @@ impl KernelRuntimeState {
     }
 
     /// The number an agent's call goes to: the one it gave, or the one saved in Contacts at this moment for the
-    /// name it gave. Unless exactly one fits, nothing is dialled and the agent learns what to ask the person.
+    /// name it gave. When exactly one contact and number fits (including accent-folded and unambiguous spoken
+    /// near matches), it dials at once with no confirmation card; when two fit, nobody fits, or an explicit
+    /// spelled row is unfinished/non-exact, nothing is dialled and the agent learns what to ask the person.
     pub async fn number_to_dial(&self, said: &str) -> Result<String, DaemonError> {
         if crate::calls::emergency::normalize_dial_number(said).is_ok() {
             return Ok(said.to_owned());
         }
-        let mut found = self.saved_numbers_for(said).await?;
+        let (mut found, mut near, contacts) = self.saved_numbers_for(said).await?;
         match found.len() {
-            0 => Err(refusal(
+            0 if near.is_empty() => Err(refusal(
                 "call_contact_not_found",
-                format!("No saved contact with a phone number is called \"{}\". Nothing was dialled. Ask the person for the full name or the number.", said.trim()),
+                format!(
+                    "No saved contact with a phone number is called \"{}\". Nothing was dialled. Ask the person for the full name or the number.",
+                    said.trim()
+                ),
             )),
+            0 => {
+                let mut distinct_contacts: Vec<&str> = Vec::new();
+                for item in &near {
+                    let name = item.exact_name();
+                    if !distinct_contacts.contains(&name) {
+                        distinct_contacts.push(name);
+                    }
+                }
+                let explicitly_spelled =
+                    chariox_kernel_base::person_contacts::name_match::extract_spelled_query(said)
+                        .is_some();
+                if !explicitly_spelled && distinct_contacts.len() == 1 && near.len() == 1 {
+                    return Ok(near.remove(0).number);
+                }
+                let (code, message) = if distinct_contacts.len() == 1 && near.len() == 1 {
+                    let call_with = if contacts.as_deref().is_some_and(|c| {
+                        crate::calls::numbers_called(c, near[0].exact_name()).len() == 1
+                    }) {
+                        near[0].exact_name().to_owned()
+                    } else {
+                        near[0].told_apart()
+                    };
+                    (
+                        "call_contact_not_found",
+                        format!(
+                            "No exact saved contact for heard as \"{}\". Nearest saved contact: {}. Nothing was dialled. If this is who the person meant, call again with \"{}\"; otherwise ask the person.",
+                            said.trim(),
+                            near[0].told_apart(),
+                            call_with
+                        ),
+                    )
+                } else if distinct_contacts.len() == 1 {
+                    (
+                        "call_contact_unclear",
+                        format!(
+                            "More than one saved number fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with exactly those words.",
+                            said.trim(),
+                            told_apart(&near)
+                        ),
+                    )
+                } else {
+                    (
+                        "call_contact_unclear",
+                        format!(
+                            "More than one saved contact fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with that exact name.",
+                            said.trim(),
+                            told_apart(&near)
+                        ),
+                    )
+                };
+                Err(refusal(code, message))
+            }
             1 => Ok(found.remove(0).number),
             _ => Err(refusal(
                 "call_contact_unclear",
-                format!("More than one saved number fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with exactly those words.", said.trim(), told_apart(&found)),
+                format!(
+                    "More than one saved number fits \"{}\": {}. Nothing was dialled. Ask the person which one, then call with exactly those words.",
+                    said.trim(),
+                    told_apart(&found)
+                ),
             )),
         }
     }
