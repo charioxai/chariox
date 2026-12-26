@@ -10,30 +10,56 @@ import { fileURLToPath } from "node:url"
 import {
   DEFAULT_RUN_SECONDS,
   assertBareHost,
+  fetchAllTurns,
+  findInstalledSliceProvisioner,
   findUninstallLeftovers,
   findUserDataLoss,
+  formatCellReport,
   parseArgs,
   pathEntryExists,
   pathsForHost,
   runLifecycle,
   snapshotPreExisting,
 } from "./drills/setup-lifecycle.mjs"
+import {
+  chooseOfflineModelReply,
+  createLoopbackBundleServer,
+  createLoopbackModelServer,
+} from "./drills/setup-lifecycle-cloud.test-support.mjs"
 
 const RUNNER = fileURLToPath(new URL("./drills/run-setup-lifecycle.sh", import.meta.url))
 
-test("parseArgs validates required flags, URL scheme, and run-seconds", () => {
+test("parseArgs validates --setup or --bundle-dir, URL scheme, --model, --leave-clean, and --run-seconds", () => {
   assert.deepEqual(parseArgs(["--help"]), { help: true })
   assert.deepEqual(parseArgs(["--setup", "https://example.test/install.sh", "--evidence", "/tmp/ev"]), {
     help: false,
     setupUrl: "https://example.test/install.sh",
+    bundleDir: null,
     evidence: "/tmp/ev",
     runSeconds: DEFAULT_RUN_SECONDS,
+    model: null,
+    leaveClean: false,
   })
-  assert.equal(
-    parseArgs(["--setup", "https://example.test/install.sh", "--evidence", "/tmp/ev", "--run-seconds", "60"]).runSeconds,
-    60,
+  assert.deepEqual(parseArgs([
+    "--bundle-dir", "/tmp/bundle",
+    "--evidence", "/tmp/ev",
+    "--run-seconds", "60",
+    "--model", "openai/gpt-4o-mini",
+    "--leave-clean",
+  ]), {
+    help: false,
+    setupUrl: null,
+    bundleDir: "/tmp/bundle",
+    evidence: "/tmp/ev",
+    runSeconds: 60,
+    model: "openai/gpt-4o-mini",
+    leaveClean: true,
+  })
+  assert.throws(() => parseArgs(["--evidence", "/tmp/ev"]), /--setup or --bundle-dir is required/)
+  assert.throws(
+    () => parseArgs(["--setup", "https://example.test/install.sh", "--bundle-dir", "/tmp/b", "--evidence", "/tmp/ev"]),
+    /not both/,
   )
-  assert.throws(() => parseArgs(["--evidence", "/tmp/ev"]), /--setup is required/)
   assert.throws(() => parseArgs(["--setup", "https://example.test/install.sh"]), /--evidence is required/)
   assert.throws(() => parseArgs(["--setup", "file:///tmp/install.sh", "--evidence", "/tmp/ev"]), /http:\/\/ or https:\/\//)
   assert.throws(() => parseArgs(["--setup", "https://example.test/install.sh", "--evidence", "/tmp/ev", "--run-seconds", "-5"]), /non-negative/)
@@ -57,11 +83,10 @@ test("assertBareHost refuses root and hosts that already have Chariox installed"
   )
 })
 
-test("findUninstallLeftovers catches every Chariox artifact, drop-in, Node.js, host file, and lingering process", () => {
+test("findUninstallLeftovers catches every Chariox artifact, drop-in, Node.js, build-toolchain, host file, and lingering process", () => {
   const paths = pathsForHost("/home/customer", 1000)
   const preExisting = snapshotPreExisting(paths, () => false)
 
-  // Clean uninstall: nothing left behind except user data/project.
   assert.deepEqual(
     findUninstallLeftovers({
       paths,
@@ -75,7 +100,6 @@ test("findUninstallLeftovers catches every Chariox artifact, drop-in, Node.js, h
     [],
   )
 
-  // Every leftover category must be reported explicitly.
   const present = new Set([
     paths.root,
     paths.lock,
@@ -85,6 +109,7 @@ test("findUninstallLeftovers catches every Chariox artifact, drop-in, Node.js, h
     paths.wantsLink,
     paths.dropIns,
     paths.nodeDir,
+    paths.buildToolchainDir,
     "/etc/apparmor.d/chariox-bwrap",
     "/usr/lib/chariox/browser",
   ])
@@ -100,6 +125,7 @@ test("findUninstallLeftovers catches every Chariox artifact, drop-in, Node.js, h
   assert.ok(leftovers.some(line => line.includes(paths.root)))
   assert.ok(leftovers.some(line => line.includes(paths.setupLink)))
   assert.ok(leftovers.some(line => line.includes(paths.nodeDir)))
+  assert.ok(leftovers.some(line => line.includes(paths.buildToolchainDir)))
   assert.ok(leftovers.some(line => line.includes("/etc/apparmor.d/chariox-bwrap")))
   assert.ok(leftovers.some(line => line.includes("/usr/lib/chariox/browser")))
   assert.ok(leftovers.some(line => line.includes("LoadState")))
@@ -108,7 +134,6 @@ test("findUninstallLeftovers catches every Chariox artifact, drop-in, Node.js, h
   assert.ok(leftovers.some(line => line.includes("lingering Chariox process")))
   assert.ok(leftovers.some(line => line.includes("ps lookup failed: EACCES")))
 
-  // Pre-existing system artifacts are not blamed on Chariox uninstall.
   const preWithBwrap = snapshotPreExisting(paths, p => p === "/etc/apparmor.d/chariox-bwrap")
   assert.deepEqual(
     findUninstallLeftovers({
@@ -122,6 +147,161 @@ test("findUninstallLeftovers catches every Chariox artifact, drop-in, Node.js, h
     }),
     [],
   )
+})
+
+test("findInstalledSliceProvisioner checks release-bundle and runtime-rootfs layouts and reports missing provisioner", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-r2302-slice-ctx-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+
+  // Missing slice-build-context fails by naming expected provisioner paths.
+  const missing = findInstalledSliceProvisioner(dir)
+  assert.equal(missing.found, false)
+  assert.equal(missing.path, null)
+  assert.ok(missing.checked.some(p => p.includes("share/chariox/slice-build-context")))
+  assert.ok(missing.checked.some(p => p.includes("usr/lib/chariox/slice-build-context")))
+
+  // Release-bundle layout passes when executable.
+  const bundleProv = join(dir, "current/share/chariox/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh")
+  await mkdir(dirname(bundleProv), { recursive: true })
+  await writeFile(bundleProv, "#!/bin/sh\n", { mode: 0o644 })
+  assert.equal(findInstalledSliceProvisioner(dir).found, false)
+  await chmod(bundleProv, 0o755)
+  const foundBundle = findInstalledSliceProvisioner(dir)
+  assert.equal(foundBundle.found, true)
+  assert.equal(foundBundle.path, bundleProv)
+
+  // Runtime-rootfs layout also passes.
+  await rm(join(dir, "current"), { recursive: true, force: true })
+  const rootfsProv = join(dir, "current/usr/lib/chariox/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh")
+  await mkdir(dirname(rootfsProv), { recursive: true })
+  await writeFile(rootfsProv, "#!/bin/sh\n", { mode: 0o755 })
+  const foundRootfs = findInstalledSliceProvisioner(dir)
+  assert.equal(foundRootfs.found, true)
+  assert.equal(foundRootfs.path, rootfsProv)
+})
+
+test("fetchAllTurns follows next_cursor past the 20-turn outline cap to find the initial remembered word", async () => {
+  const calls = []
+  const allFakeTurns = Array.from({ length: 35 }, (_, idx) => ({
+    prompt_id: `p-${idx + 1}`,
+    user_prompt: { text: idx === 0 ? "Remember this word: kiwi-abc123. Answer with OK only." : "Answer with OK only." },
+    lifecycle: "completed",
+  }))
+  const rpc = async req => {
+    const o = req.GetSessionHistoryOutline
+    calls.push(o.cursor ?? null)
+    const before = o.cursor?.before_sequence ?? 36
+    const start = Math.max(0, before - 1 - 20)
+    const end = before - 1
+    const slice = allFakeTurns.slice(start, end)
+    return {
+      SessionHistoryOutline: {
+        agents: [{
+          turns: slice,
+          next_cursor: start > 0 ? { before_sequence: start + 1 } : null,
+        }],
+      },
+    }
+  }
+  const turns = await fetchAllTurns(rpc, "room-1", "agent-1")
+  assert.equal(calls.length, 2)
+  assert.equal(turns.length, 35)
+  const initial = turns.find(turn => turn.prompt_id === "p-1")
+  assert.ok(initial && JSON.stringify(initial).includes("kiwi-abc123"))
+})
+
+test("createLoopbackBundleServer serves candidate files safely and refuses path traversal", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-r2302-bundle-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const bundleDir = join(dir, "bundle")
+  await mkdir(join(bundleDir, "v0.3.0"), { recursive: true })
+  await writeFile(join(bundleDir, "chariox-setup"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+  await writeFile(join(bundleDir, "v0.3.0/chariox-0.3.0-linux-x64.manifest.json"), '{"ok":true}')
+  await writeFile(join(dir, "secret.txt"), "outside")
+  await symlink(join(dir, "secret.txt"), join(bundleDir, "escape.txt"))
+
+  const srv = await createLoopbackBundleServer(bundleDir)
+  t.after(() => srv.stop())
+
+  const ok = await fetch(`${srv.releaseBase}/v0.3.0/chariox-0.3.0-linux-x64.manifest.json`)
+  assert.equal(ok.status, 200)
+  assert.equal(await ok.text(), '{"ok":true}')
+
+  const escaped = await fetch(`${srv.releaseBase}/escape.txt`)
+  assert.equal(escaped.status, 403)
+  const traversal = await fetch(`${srv.releaseBase}/%2e%2e/secret.txt`)
+  assert.equal(traversal.status, 404)
+})
+
+test("createLoopbackModelServer deterministically recalls remembered words from request history only", async t => {
+  assert.equal(chooseOfflineModelReply({
+    input: [{ role: "developer", content: "You are a title generator." }],
+  }), "Trial Room")
+  assert.equal(chooseOfflineModelReply({
+    input: [{ role: "user", content: "Remember this word: kiwi-99f00a. Answer with OK only." }],
+  }), "OK")
+  assert.equal(chooseOfflineModelReply({
+    input: [
+      { role: "user", content: [{ type: "input_text", text: "Remember this word: kiwi-99f00a. Answer with OK only." }] },
+      { role: "assistant", content: "OK" },
+      { role: "user", content: [{ type: "input_text", text: "Which word did I ask you to remember?" }] },
+    ],
+  }), "kiwi-99f00a")
+  // Stateless: without the prior message in history, it cannot recall the word.
+  assert.equal(chooseOfflineModelReply({
+    input: [{ role: "user", content: "Which word did I ask you to remember?" }],
+  }), "OK")
+
+  const modelSrv = await createLoopbackModelServer()
+  t.after(() => modelSrv.stop())
+
+  const resp = await fetch(`${modelSrv.baseUrl}/responses`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "gpt-4o-mini",
+      stream: true,
+      input: [
+        { role: "user", content: "Remember this word: kiwi-42cafe. Answer with OK only." },
+        { role: "user", content: "Which word did I ask you to remember? Answer with that word only." },
+      ],
+    }),
+  })
+  assert.equal(resp.status, 200)
+  const sse = await resp.text()
+  assert.match(sse, /event: response\.output_text\.delta/)
+  assert.match(sse, /kiwi-42cafe/)
+
+  const chat = await fetch(`${modelSrv.baseUrl}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      model: "gpt-4o-mini",
+      stream: false,
+      messages: [
+        { role: "user", content: "Remember this word: kiwi-beef01. Answer with OK only." },
+        { role: "user", content: "Which word did I ask you to remember?" },
+      ],
+    }),
+  })
+  assert.equal(chat.status, 200)
+  const chatJson = await chat.json()
+  assert.equal(chatJson.choices[0].message.content, "kiwi-beef01")
+})
+
+test("formatCellReport prints one line per cell and a total line", () => {
+  const report = formatCellReport(
+    [
+      { name: "Chariox installs", status: "good", detail: "2.1 s" },
+      { name: "after the install: slice-build-context provisioner is installed", status: "bad", detail: "missing" },
+    ],
+    { good: 1, bad: 1, verdict: "RED" },
+  )
+  const lines = report.trim().split("\n")
+  assert.equal(lines.length, 3)
+  assert.equal(lines[0], "PASS Chariox installs: 2.1 s")
+  assert.equal(lines[1], "FAIL after the install: slice-build-context provisioner is installed: missing")
+  assert.equal(lines[2], "TOTAL: 1/2 good, 1 bad (RED)")
 })
 
 test("findUserDataLoss requires user state directory and project directory to survive uninstall", () => {
@@ -176,6 +356,7 @@ test("runLifecycle writes RED summary.json and returns exitCode 1 when 1-install
   await mkdir(home, { recursive: true })
 
   let stopped = false
+  let modelStopped = false
   const result = await runLifecycle({
     setupUrl: "http://127.0.0.1:1/install.sh",
     evidence,
@@ -189,9 +370,18 @@ test("runLifecycle writes RED summary.json and returns exitCode 1 when 1-install
         stopped = true
       },
     }),
+    createModelServer: async () => ({
+      baseUrl: "http://127.0.0.1:1/v1",
+      model: "openai/gpt-4o-mini",
+      requests: [],
+      stop() {
+        modelStopped = true
+      },
+    }),
   })
 
   assert.equal(stopped, true)
+  assert.equal(modelStopped, true)
   assert.equal(result.verdict, "RED")
   assert.equal(result.bad, 1)
   assert.equal(result.exitCode, 1)
@@ -205,16 +395,23 @@ test("runLifecycle writes RED summary.json and returns exitCode 1 when 1-install
   assert.equal(cells[0].status, "bad")
 })
 
-test("run-setup-lifecycle.sh returns 0 on GREEN, 1 on RED, and surfaces run.stderr on early failure", async t => {
+test("run-setup-lifecycle.sh prints per-cell + total lines, supports --bundle-dir, cleans remote dir, and handles early failure", async t => {
   const dir = await mkdtemp(join(tmpdir(), "chariox-r2302-runner-"))
   t.after(() => rm(dir, { recursive: true, force: true }))
   const fakeBin = join(dir, "fake-setup-lifecycle")
   await writeFile(fakeBin, "#!/bin/sh\nexit 0\n")
   await chmod(fakeBin, 0o755)
+  const fakeBundle = join(dir, "bundle")
+  await mkdir(fakeBundle, { recursive: true })
+  await writeFile(join(fakeBundle, "chariox-setup"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
 
-  for (const [verdict, expectedCode] of [["GREEN", 0], ["RED", 1]]) {
+  for (const [verdict, expectedCode, modeFlag] of [
+    ["GREEN", 0, ["--bundle-dir", fakeBundle]],
+    ["RED", 1, ["--setup", "https://example.test/install.sh"]],
+  ]) {
     const outDir = join(dir, `out-${verdict}`)
     const remoteRoot = join(dir, `remote-${verdict}`)
+    const cleanedFlag = join(dir, `cleaned-${verdict}`)
     const sshHelper = join(dir, `ssh-${verdict}.sh`)
     await writeFile(sshHelper, `#!/usr/bin/env bash
 set -euo pipefail
@@ -222,27 +419,37 @@ cmd="$*"
 if [[ "$cmd" == mkdir* ]]; then
   if [[ "$cmd" == *"/evidence"* ]]; then
     mkdir -p "${remoteRoot}/evidence"
+  elif [[ "$cmd" == *"/bundle"* ]]; then
+    mkdir -p "${remoteRoot}/bundle"
   else
     mkdir -p "${remoteRoot}"
   fi
 elif [[ "$cmd" == cat* ]]; then
   cat > "${remoteRoot}/setup-lifecycle"
+elif [[ "$cmd" == tar*-xzf* ]]; then
+  tar -xzf - -C "${remoteRoot}/bundle"
 elif [[ "$cmd" == systemd-run* ]]; then
   printf '%s\\n' '${verdict}: stubbed run' > "${remoteRoot}/evidence/trial.log"
-  printf '{"verdict":"%s"}\\n' '${verdict}' > "${remoteRoot}/evidence/summary.json"
+  printf '[{"name":"Chariox installs","status":"%s","detail":"1.0 s"}]\\n' '${verdict === "GREEN" ? "good" : "bad"}' > "${remoteRoot}/evidence/cells.json"
+  printf '{"verdict":"%s","good":%d,"bad":%d}\\n' '${verdict}' '${verdict === "GREEN" ? 1 : 0}' '${verdict === "GREEN" ? 0 : 1}' > "${remoteRoot}/evidence/summary.json"
   : > "${remoteRoot}/run.stdout"
   : > "${remoteRoot}/run.stderr"
-elif [[ "$cmd" == systemctl* ]]; then
+elif [[ "$cmd" == "systemctl --user is-active"* ]]; then
   exit 1
+elif [[ "$cmd" == "systemctl --user reset-failed"* ]]; then
+  exit 0
 elif [[ "$cmd" == cd*tar* ]]; then
   tar -czf - -C "${remoteRoot}" evidence run.stdout run.stderr
+elif [[ "$cmd" == rm*-rf* ]]; then
+  rm -rf "${remoteRoot}"
+  touch "${cleanedFlag}"
 fi
 `)
     await chmod(sshHelper, 0o755)
     const run = spawnSync("bash", [
       RUNNER,
       "--ssh", sshHelper,
-      "--setup", "https://example.test/install.sh",
+      ...modeFlag,
       "--evidence", outDir,
       "--run-seconds", "1",
     ], {
@@ -250,13 +457,14 @@ fi
       env: { ...process.env, CHARIOX_SETUP_LIFECYCLE_BIN: fakeBin, CHARIOX_SETUP_LIFECYCLE_POLL_SECONDS: "0" },
     })
     assert.equal(run.status, expectedCode, `${verdict}: stdout=${run.stdout}\nstderr=${run.stderr}`)
-    assert.match(run.stdout, new RegExp(`^${verdict}: stubbed run`, "m"))
+    assert.match(run.stdout, new RegExp(`^${verdict === "GREEN" ? "PASS" : "FAIL"} Chariox installs: 1\\.0 s`, "m"))
+    assert.match(run.stdout, new RegExp(`^TOTAL: ${verdict === "GREEN" ? "1/1 good, 0 bad" : "0/1 good, 1 bad"} \\(${verdict}\\)`, "m"))
+    assert.equal(pathEntryExists(cleanedFlag), true, "runner must clean up remote directory on exit")
     const summary = JSON.parse(await readFile(join(outDir, "evidence/summary.json"), "utf8"))
     assert.equal(summary.verdict, verdict)
   }
 
-  // Early failure before setup-lifecycle creates evidence/ (e.g. non-bare host refusal):
-  // runner must still fetch run.stderr cleanly and report summary.json missing.
+  // Early failure before setup-lifecycle creates evidence/:
   const earlyOut = join(dir, "out-early")
   const earlyRemote = join(dir, "remote-early")
   const earlySsh = join(dir, "ssh-early.sh")
@@ -264,20 +472,20 @@ fi
 set -euo pipefail
 cmd="$*"
 if [[ "$cmd" == mkdir* ]]; then
-  if [[ "$cmd" == *"/evidence"* ]]; then
-    mkdir -p "${earlyRemote}/evidence"
-  else
-    mkdir -p "${earlyRemote}"
-  fi
+  mkdir -p "${earlyRemote}/evidence"
 elif [[ "$cmd" == cat* ]]; then
   cat > "${earlyRemote}/setup-lifecycle"
 elif [[ "$cmd" == systemd-run* ]]; then
   : > "${earlyRemote}/run.stdout"
   printf 'error: This host already has Chariox; row 2302 requires a bare host.\\n' > "${earlyRemote}/run.stderr"
-elif [[ "$cmd" == systemctl* ]]; then
+elif [[ "$cmd" == "systemctl --user is-active"* ]]; then
   exit 1
+elif [[ "$cmd" == "systemctl --user reset-failed"* ]]; then
+  exit 0
 elif [[ "$cmd" == cd*tar* ]]; then
   tar -czf - -C "${earlyRemote}" evidence run.stdout run.stderr
+elif [[ "$cmd" == rm*-rf* ]]; then
+  rm -rf "${earlyRemote}"
 fi
 `)
   await chmod(earlySsh, 0o755)
