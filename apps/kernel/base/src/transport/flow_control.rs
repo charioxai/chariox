@@ -68,7 +68,7 @@ pub fn note_prompt_started(app: &mut DaemonApp, provider_run_id: &str) {
             },
         );
     }
-    crate::runtime::process_resources::set_activity_for_key(provider_run_id, true);
+    crate::runtime::process_resources::wake_for_key(provider_run_id);
     if let Some(turn) = active_turn {
         app.active_turns.start(turn);
         app.active_turns.mark_awaiting_first_output(provider_run_id);
@@ -88,7 +88,6 @@ pub fn clear_prompt_activity(app: &mut DaemonApp, provider_run_id: &str) {
         }
     }
     app.active_turns.clear(provider_run_id);
-    crate::runtime::process_resources::set_activity_for_key(provider_run_id, false);
     if app.release_prompt_workspace_claim(provider_run_id) {
         crate::app::workflow_runtime::retry_blocked_workflow_claims_from_runtime(app);
     }
@@ -148,7 +147,11 @@ pub fn note_prompt_tool_output(
     {
         let mut prompt_activity = app.prompt_activity.write();
         if let Some(state) = prompt_activity.get_mut(provider_run_id) {
-            state.observe_provider_tool(merge_key, bytes);
+            let opened = state.observe_provider_tool(merge_key, bytes);
+            drop(prompt_activity);
+            if opened {
+                crate::runtime::process_resources::wake_for_key(provider_run_id);
+            }
             return;
         }
     }
@@ -165,14 +168,19 @@ pub fn note_prompt_tool_output(
                 .map(|prompt| prompt.id().to_owned())
         });
     if let Some(prompt_id) = active_prompt_id {
-        let mut prompt_activity = app.prompt_activity.write();
-        let entry = prompt_activity
-            .entry(provider_run_id.to_string())
-            .or_default();
-        if entry.prompt_id.is_none() {
-            entry.prompt_id = Some(prompt_id);
+        let opened = {
+            let mut prompt_activity = app.prompt_activity.write();
+            let entry = prompt_activity
+                .entry(provider_run_id.to_string())
+                .or_default();
+            if entry.prompt_id.is_none() {
+                entry.prompt_id = Some(prompt_id);
+            }
+            entry.observe_provider_tool(merge_key, bytes)
+        };
+        if opened {
+            crate::runtime::process_resources::wake_for_key(provider_run_id);
         }
-        entry.observe_provider_tool(merge_key, bytes);
     }
 }
 

@@ -1254,11 +1254,10 @@ impl PreparedDomain {
                         }
                         let holds_idle = {
                             let mut observation = watched.lock().unwrap_or_else(|e| e.into_inner());
-                            let work_active = !observation.active_keys.is_empty()
-                                || observation
-                                    .submissions
-                                    .line_active(std::time::Instant::now());
-                            !work_active
+                            let line_active = observation
+                                .submissions
+                                .line_active(std::time::Instant::now());
+                            !line_active
                                 && observation.frozen.is_empty()
                                 && observation
                                     .admission
@@ -1915,8 +1914,6 @@ struct Observation {
     frozen: std::collections::BTreeMap<u32, (u64, String)>,
     /// Workloads their owner started again by hand: never held again.
     exempt: std::collections::BTreeSet<u32>,
-    /// Keys bound to this domain that currently have active work (e.g. an agent turn).
-    active_keys: std::collections::BTreeSet<String>,
 }
 impl Observation {
     fn resident(&self) -> u64 {
@@ -2458,49 +2455,18 @@ impl ProcessDomain {
         });
     }
     pub fn bind_key(&self, key: &str) {
-        let wake = {
-            let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
-            let active_keys = active_keys().lock().unwrap_or_else(|e| e.into_inner());
-            registry.retain(|_, state| state.strong_count() > 0);
-            let previous = registry
-                .insert(key.to_string(), Arc::downgrade(&self.state))
-                .and_then(|old| old.upgrade())
-                .filter(|old| !Arc::ptr_eq(old, &self.state));
-            let is_active = active_keys.contains(key);
-            drop(registry);
-            if let Some(old) = previous {
-                old.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .active_keys
-                    .remove(key);
-            }
-            if is_active {
-                let mut observation = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                observation.active_keys.insert(key.to_string());
-                observation.control.clone()
-            } else {
-                None
-            }
-        };
-        if let Some(control) = wake {
-            let _ = control.send(WatchCommand::Wake);
-        }
+        let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
+        registry.retain(|_, state| state.strong_count() > 0);
+        registry.insert(key.to_string(), Arc::downgrade(&self.state));
     }
     pub fn unbind_key(&self, key: &str) {
         let mut registry = registry().lock().unwrap_or_else(|e| e.into_inner());
-        let _active_keys = active_keys().lock().unwrap_or_else(|e| e.into_inner());
         if registry
             .get(key)
             .is_some_and(|state| state.ptr_eq(&Arc::downgrade(&self.state)))
         {
             registry.remove(key);
         }
-        drop(registry);
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active_keys
-            .remove(key);
     }
 }
 impl Drop for ProcessDomain {
@@ -2533,41 +2499,18 @@ fn registry(
     REGISTRY.get_or_init(Mutex::default)
 }
 
-/// Keys whose work is currently active, kept across domain spawns or replacements
-/// so `bind_key` inherits activity set before the domain was bound.
-/// Lock order: always acquire `registry()` before `active_keys()`, then `Observation`.
-fn active_keys() -> &'static Mutex<std::collections::BTreeSet<String>> {
-    static ACTIVE_KEYS: std::sync::OnceLock<Mutex<std::collections::BTreeSet<String>>> =
-        std::sync::OnceLock::new();
-    ACTIVE_KEYS.get_or_init(Mutex::default)
-}
-
-/// Marks a provider run or terminal key active (`true`) or idle (`false`).
-/// While active, any watch bound to `key` wakes immediately from idle backoff
-/// and holds full sampling cadence until cleared.
-pub fn set_activity_for_key(key: &str, active: bool) {
-    let wake = {
-        let registry = registry().lock().unwrap_or_else(|e| e.into_inner());
-        let mut active_keys = active_keys().lock().unwrap_or_else(|e| e.into_inner());
-        if active {
-            active_keys.insert(key.to_owned());
-        } else {
-            active_keys.remove(key);
-        }
-        let state = registry.get(key).and_then(std::sync::Weak::upgrade);
-        drop(registry);
-        state.and_then(|state| {
-            let mut observation = state.lock().unwrap_or_else(|e| e.into_inner());
-            if active {
-                observation.active_keys.insert(key.to_owned());
-                observation.control.clone()
-            } else {
-                observation.active_keys.remove(key);
-                None
-            }
-        })
+/// Wakes a backed-off watch bound to `key` so the next sample runs at full
+/// cadence without pinning an idle workload at 4 Hz if no process work follows.
+pub fn wake_for_key(key: &str) {
+    let Some(state) = observation_for_key(key) else {
+        return;
     };
-    if let Some(control) = wake {
+    let control = state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .control
+        .clone();
+    if let Some(control) = control {
         let _ = control.send(WatchCommand::Wake);
     }
 }

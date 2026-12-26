@@ -1079,7 +1079,7 @@ fn count_distinct_samples_after(key: &str, baseline: u64, window: Duration) -> u
 
 #[cfg(unix)]
 #[test]
-fn row_2383_backed_off_watch_wakes_on_terminal_line_and_agent_turn() {
+fn row_2383_backed_off_watch_wakes_on_terminal_line_and_quiet_wake_backs_off_again() {
     let key = format!("wake-backoff-{:016x}", rand::random::<u64>());
     let prepared = PreparedDomain::watchdog("wake-backoff-test", None, roomy());
     let mut child = std::process::Command::new("sleep")
@@ -1105,7 +1105,7 @@ fn row_2383_backed_off_watch_wakes_on_terminal_line_and_agent_turn() {
         .unwrap_or(0);
 
     // Submitting a terminal line must wake the backed-off watch at once (<1s)
-    // and hold full cadence while the line is active.
+    // and hold full cadence while the submitted line runs.
     let wake_start = std::time::Instant::now();
     submit_line_for_key(&key, true);
     let wake_deadline = wake_start + Duration::from_secs(1);
@@ -1136,46 +1136,50 @@ fn row_2383_backed_off_watch_wakes_on_terminal_line_and_agent_turn() {
         "watch backed off while a terminal line was running (saw only {active_count} samples in 1.6s)"
     );
 
-    // Finishing the line returns the idle shell to coarse backoff, and
-    // agent-turn activity (`set_activity_for_key`) wakes it again at once.
+    // Finishing the line returns the idle shell to coarse backoff, and a one-shot
+    // `wake_for_key` (e.g. turn start or new tool call) wakes it at once (<1s),
+    // then lets it back off again if no process activity follows.
     line_finished_for_key(&key, &[]);
     std::thread::sleep(Duration::from_secs(6));
-    let before_turn = samples_for_key(&key)
+    let before_wake = samples_for_key(&key)
         .iter()
         .map(|sample| sample.sampled_at_ms)
         .max()
         .unwrap_or(0);
-    let turn_start = std::time::Instant::now();
-    set_activity_for_key(&key, true);
-    let turn_deadline = turn_start + Duration::from_secs(1);
+    let wake_at = std::time::Instant::now();
+    wake_for_key(&key);
+    let turn_deadline = wake_at + Duration::from_secs(1);
     while samples_for_key(&key)
         .iter()
         .map(|sample| sample.sampled_at_ms)
         .max()
         .unwrap_or(0)
-        <= before_turn
+        <= before_wake
     {
         assert!(
             std::time::Instant::now() < turn_deadline,
-            "backed-off watch did not wake within 1s after set_activity_for_key(true)"
+            "backed-off watch did not wake within 1s after wake_for_key"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    let turn_baseline = samples_for_key(&key)
+
+    // With no process activity following the wake, the watch must slow back down.
+    std::thread::sleep(Duration::from_secs(6));
+    let quiet_baseline = samples_for_key(&key)
         .iter()
         .map(|sample| sample.sampled_at_ms)
         .max()
         .unwrap_or(0);
-    let turn_count = count_distinct_samples_after(&key, turn_baseline, Duration::from_millis(1600));
-    assert!(
-        turn_count >= 4,
-        "watch backed off while an agent turn was active (saw only {turn_count} samples in 1.6s)"
-    );
-    set_activity_for_key(&key, false);
+    let quiet_count = count_distinct_samples_after(&key, quiet_baseline, Duration::from_secs(3));
 
     let _ = child.kill();
     let _ = child.wait();
     drop(domain);
+
+    assert!(
+        quiet_count <= 2,
+        "quiet watch stayed at fast cadence after one-shot wake_for_key (saw {quiet_count} samples in 3s)"
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -1212,89 +1216,7 @@ fn row_2383_busy_process_keeps_full_cadence_without_backing_off() {
 
 #[cfg(unix)]
 #[test]
-fn row_2383_activity_before_bind_and_shared_domain_keys_hold_cadence() {
-    let key_a = format!("prebind-a-{:016x}", rand::random::<u64>());
-    let key_b = format!("prebind-b-{:016x}", rand::random::<u64>());
-    // Activity marked before the provider's ProcessDomain spawns/binds must not be lost.
-    set_activity_for_key(&key_a, true);
-
-    let prepared = PreparedDomain::watchdog("prebind-test", None, roomy());
-    let mut child = std::process::Command::new("sleep")
-        .arg("60")
-        .spawn()
-        .unwrap();
-    let domain = prepared.start(child.id()).unwrap();
-    domain.bind_key(&key_a);
-
-    // Wait well past IDLE_BACKOFF_TICKS (2s): pre-bound activity must keep full cadence.
-    std::thread::sleep(Duration::from_secs(4));
-    let baseline_a = samples_for_key(&key_a)
-        .iter()
-        .map(|sample| sample.sampled_at_ms)
-        .max()
-        .unwrap_or(0);
-    let seen_a = count_distinct_samples_after(&key_a, baseline_a, Duration::from_millis(1600));
-    assert!(
-        seen_a >= 4,
-        "activity set before bind_key did not hold full cadence (saw {seen_a} samples in 1.6s)"
-    );
-
-    // Binding a second active key to the same domain must survive clearing the first key.
-    domain.bind_key(&key_b);
-    set_activity_for_key(&key_b, true);
-    set_activity_for_key(&key_a, false);
-    std::thread::sleep(Duration::from_secs(3));
-    let baseline_b = samples_for_key(&key_b)
-        .iter()
-        .map(|sample| sample.sampled_at_ms)
-        .max()
-        .unwrap_or(0);
-    let seen_b = count_distinct_samples_after(&key_b, baseline_b, Duration::from_millis(1600));
-    assert!(
-        seen_b >= 4,
-        "clearing one key on a shared domain clobbered another active key (saw {seen_b} samples in 1.6s)"
-    );
-
-    // Rebinding key_b to a replacement domain transfers active state off the old domain
-    // and onto the new domain.
-    let prepared2 = PreparedDomain::watchdog("prebind-replacement", None, roomy());
-    let mut child2 = std::process::Command::new("sleep")
-        .arg("60")
-        .spawn()
-        .unwrap();
-    let domain2 = prepared2.start(child2.id()).unwrap();
-    domain2.bind_key(&key_b);
-    assert!(
-        domain
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active_keys
-            .is_empty(),
-        "rebound key remained active on the previous domain"
-    );
-    assert!(
-        domain2
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active_keys
-            .contains(&key_b),
-        "replacement domain did not inherit active state for rebound key"
-    );
-
-    set_activity_for_key(&key_b, false);
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = child2.kill();
-    let _ = child2.wait();
-    drop(domain);
-    drop(domain2);
-}
-
-#[cfg(unix)]
-#[test]
-fn row_2383_active_turn_store_drives_watch_activity_and_cleans_up_on_drop() {
+fn row_2383_active_turn_wakes_backed_off_watch_then_backs_off_when_quiet() {
     let key = format!("turn-store-{:016x}", rand::random::<u64>());
     let prepared = PreparedDomain::watchdog("turn-store-test", None, roomy());
     let mut child = std::process::Command::new("sleep")
@@ -1304,28 +1226,89 @@ fn row_2383_active_turn_store_drives_watch_activity_and_cleans_up_on_drop() {
     let domain = prepared.start(child.id()).unwrap();
     domain.bind_key(&key);
 
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while samples_for_key(&key).is_empty() && std::time::Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_secs(6));
+    let before_turn = samples_for_key(&key)
+        .iter()
+        .map(|sample| sample.sampled_at_ms)
+        .max()
+        .unwrap_or(0);
+
+    // Starting an agent turn wakes a backed-off watch immediately...
     let store = crate::app::ActiveTurnStore::default();
+    let wake_at = std::time::Instant::now();
     store.start(crate::app::ActiveTurnState::new(
         "sess-turn-store".into(),
         "agent-turn-store".into(),
         "prompt-1".into(),
         key.clone(),
     ));
-    assert!(domain
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .active_keys
-        .contains(&key));
-    drop(store);
-    assert!(domain
-        .state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .active_keys
-        .is_empty());
+    let wake_deadline = wake_at + Duration::from_secs(1);
+    while samples_for_key(&key)
+        .iter()
+        .map(|sample| sample.sampled_at_ms)
+        .max()
+        .unwrap_or(0)
+        <= before_turn
+    {
+        assert!(
+            std::time::Instant::now() < wake_deadline,
+            "ActiveTurnStore::start did not wake backed-off watch within 1s"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // ...and while the turn merely waits quietly for the model, the watch slows
+    // back down instead of polling at 4 Hz for minutes.
+    std::thread::sleep(Duration::from_secs(6));
+    let quiet_baseline = samples_for_key(&key)
+        .iter()
+        .map(|sample| sample.sampled_at_ms)
+        .max()
+        .unwrap_or(0);
+    let quiet_count = count_distinct_samples_after(&key, quiet_baseline, Duration::from_secs(3));
+    assert!(
+        store.get(&key).is_some(),
+        "turn should still be active during quiet backoff check"
+    );
 
     let _ = child.kill();
     let _ = child.wait();
     drop(domain);
+
+    assert!(
+        quiet_count <= 2,
+        "quiet waiting agent turn pinned watch at fast cadence (saw {quiet_count} samples in 3s)"
+    );
+}
+
+#[test]
+fn row_2383_observe_provider_tool_signals_only_newly_opened_tools() {
+    let mut activity = crate::app::ActivePromptState::default();
+    let open_1 = serde_json::to_vec(&serde_json::json!({
+        "id": "call-1",
+        "tool": "bash",
+        "status": "running"
+    }))
+    .unwrap();
+    let done_1 = serde_json::to_vec(&serde_json::json!({
+        "id": "call-1",
+        "tool": "bash",
+        "status": "completed"
+    }))
+    .unwrap();
+    let open_2 = serde_json::to_vec(&serde_json::json!({
+        "id": "call-2",
+        "tool": "bash",
+        "status": "running"
+    }))
+    .unwrap();
+
+    assert!(activity.observe_provider_tool(Some("call-1"), &open_1));
+    assert!(!activity.observe_provider_tool(Some("call-1"), &open_1));
+    assert!(!activity.observe_provider_tool(Some("call-1"), &done_1));
+    assert!(activity.observe_provider_tool(Some("call-2"), &open_2));
 }
