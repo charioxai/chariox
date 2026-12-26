@@ -2135,11 +2135,7 @@ async fn row_2552_assistant_hidden_context_carries_owner_name_from_my_card_or_pr
         realm_id: "realm-2552".to_string(),
         relay_url: "wss://relay.example.test".to_string(),
         issuer_id: "issuer-2552".to_string(),
-        client_id: None,
-        machine_credential: "cred-2552".to_string(),
-        token_expires_at_ms: 1,
-        relay_public_key: None,
-        kernel_public_key_thumbprint: None,
+        ..Default::default()
     });
     let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
     let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
