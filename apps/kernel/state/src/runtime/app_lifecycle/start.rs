@@ -280,6 +280,14 @@ fn spawn(
                 let runtime =
                     chariox_app_runtime::worker_process::wasm::WasmRuntime::beside_kernel()
                         .map_err(|error| {
+                            log_start_refusal(
+                                &package.manifest().app_id,
+                                &package.manifest().version,
+                                &binding.token().installation_id,
+                                binding.token().generation,
+                                "wasm_runtime",
+                                &format!("{error:?}"),
+                            );
                             LifecycleError::Wasm(
                                 chariox_app_runtime::worker_process::wasm::aot_error_code(&error),
                             )
@@ -292,7 +300,17 @@ fn spawn(
                     migrate_from,
                     committed,
                 )
-                .map_err(wasm_preparation_error)?
+                .map_err(|error| {
+                    log_start_refusal(
+                        &package.manifest().app_id,
+                        &package.manifest().version,
+                        &binding.token().installation_id,
+                        binding.token().generation,
+                        "wasm_prepare",
+                        &format!("{error:?}"),
+                    );
+                    wasm_preparation_error(error)
+                })?
             }
             chariox_app_package::v2::RuntimeV2::Node { .. } => {
                 let runtime = {
@@ -311,6 +329,14 @@ fn spawn(
                     }
                 }
                 .map_err(|error| {
+                    log_start_refusal(
+                        &package.manifest().app_id,
+                        &package.manifest().version,
+                        &binding.token().installation_id,
+                        binding.token().generation,
+                        "node_runtime",
+                        &format!("{error:?}"),
+                    );
                     LifecycleError::Wasm(chariox_app_runtime::worker_process::wasm::aot_error_code(
                         &error,
                     ))
@@ -324,7 +350,17 @@ fn spawn(
                     committed,
                     chariox_app_runtime::worker_process::WORKER_MEMORY_LIMIT_BYTES,
                 )
-                .map_err(wasm_preparation_error)?
+                .map_err(|error| {
+                    log_start_refusal(
+                        &package.manifest().app_id,
+                        &package.manifest().version,
+                        &binding.token().installation_id,
+                        binding.token().generation,
+                        "node_prepare",
+                        &format!("{error:?}"),
+                    );
+                    wasm_preparation_error(error)
+                })?
             }
         };
         if context.control.stopped() {
@@ -387,7 +423,37 @@ fn spawn(
         });
     }
     // Old persisted releases are not executable; reinstall a contract-3 App.
+    log_start_refusal(
+        verified.manifest().app_id,
+        verified.manifest().version,
+        &binding.token().installation_id,
+        binding.token().generation,
+        "legacy_release",
+        "persisted_release_requires_contract_3",
+    );
     Err(LifecycleError::IncompatibleContract)
+}
+
+fn log_start_refusal(
+    app_id: &str,
+    version: &str,
+    installation_id: &str,
+    generation: u64,
+    step: &'static str,
+    reason: &str,
+) {
+    crate::logging::warn_with_fields(
+        "app.worker",
+        "App worker start refused",
+        serde_json::json!({
+            "app_id": app_id,
+            "version": version,
+            "installation_id": installation_id,
+            "generation": generation,
+            "step": step,
+            "reason": reason,
+        }),
+    );
 }
 
 fn preparation_failed<'a, E: std::fmt::Debug>(

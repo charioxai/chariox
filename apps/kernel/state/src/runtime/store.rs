@@ -1473,13 +1473,39 @@ pub async fn execute(
                 &entry.version,
                 request_id,
             );
+            let app_id_for_log = app_id.clone();
+            let version_for_log = entry.version.clone();
             let runtime = runtime.clone();
             tokio::spawn(async move {
                 let result = install.run(&runtime, &run).await;
                 match &result {
                     Ok(_) => run.handed_over(),
-                    Err(DaemonError::LocalTransport { operation, .. }) => run.failed(operation),
-                    Err(_) => run.failed("store_install_failed"),
+                    Err(DaemonError::LocalTransport { operation, message }) => {
+                        crate::logging::warn_with_fields(
+                            "app.store",
+                            "Store App install refused",
+                            serde_json::json!({
+                                "app_id": app_id_for_log,
+                                "version": version_for_log,
+                                "code": operation,
+                                "reason": message,
+                            }),
+                        );
+                        run.failed(operation);
+                    }
+                    Err(err) => {
+                        crate::logging::warn_with_fields(
+                            "app.store",
+                            "Store App install refused",
+                            serde_json::json!({
+                                "app_id": app_id_for_log,
+                                "version": version_for_log,
+                                "code": "store_install_failed",
+                                "reason": err.to_string(),
+                            }),
+                        );
+                        run.failed("store_install_failed");
+                    }
                 }
                 result
             })

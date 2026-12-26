@@ -132,7 +132,9 @@ pub struct ClientAppViews {
     pub user_views: UserAppViews,
     pub vault: ClientAppViewVaultRegistry,
     pub handoff: HandoffSlotHandle,
-    pub chariox_publishers: Arc<[TrustedPublisher]>,
+    /// Test override only; production leaves this `None` and reads `builtin_apps::chariox_publisher_keys()`
+    /// live on every `tier()` check (matching Store and install verification).
+    pub chariox_publishers_override: Option<Arc<[TrustedPublisher]>>,
 }
 
 impl Default for ClientAppViews {
@@ -146,7 +148,7 @@ impl Default for ClientAppViews {
             user_views: UserAppViews::default(),
             vault: ClientAppViewVaultRegistry::new(),
             handoff: HandoffSlotHandle::from_result(None, None, handoff),
-            chariox_publishers: Arc::from([]),
+            chariox_publishers_override: None,
         }
     }
 }
@@ -191,13 +193,14 @@ impl ClientAppViews {
                 on_change,
                 handoff,
             ),
-            chariox_publishers: Arc::from([]),
+            chariox_publishers_override: None,
         }
     }
 
-    /// The keys whose packages are trusted Apps (`builtin_apps::chariox_publisher_keys`).
+    /// Override Chariox publisher keys (for isolated tests); production leaves this unset so
+    /// `tier()` reads `builtin_apps::chariox_publisher_keys()` live at each use.
     pub fn with_chariox_publishers(mut self, keys: Vec<TrustedPublisher>) -> Self {
-        self.chariox_publishers = keys.into();
+        self.chariox_publishers_override = Some(keys.into());
         self
     }
 
@@ -227,7 +230,17 @@ impl ClientAppViews {
             .map_err(|_| Error::StorageUnavailable)?;
         let release = store
             .active_app_release(owner, installation)
-            .map_err(Error::from)?;
+            .map_err(|err| {
+                log_open_refusal(
+                    store,
+                    owner,
+                    installation,
+                    None,
+                    None,
+                    &format!("active_release:{err:?}"),
+                );
+                Error::from(err)
+            })?;
         handoff
             .register_installation(owner, installation, release.generation())
             .map_err(|_| Error::StorageUnavailable)?;
@@ -563,27 +576,94 @@ impl ClientAppViews {
         installation: &str,
         release: crate::durable_state::app_active_release::ActiveRelease,
     ) -> Result<Result<Response, OpenWaiter>, Error> {
-        let verified = release.verify().map_err(Error::from)?;
+        let verified = release.verify().map_err(|err| {
+            log_open_refusal(
+                store,
+                owner,
+                installation,
+                None,
+                None,
+                &format!("verify_release:{err:?}"),
+            );
+            Error::from(err)
+        })?;
         let VerifiedAppPackage::Wasm(package) = &verified else {
+            log_open_refusal(
+                store,
+                owner,
+                installation,
+                None,
+                None,
+                "unsupported_package_kind",
+            );
             return Err(Error::InvalidRequest);
         };
-        let ui = package
-            .manifest()
-            .ui
-            .as_ref()
-            .ok_or(Error::InvalidRequest)?;
+        let app_id = package.manifest().app_id.as_str();
+        let version = package.manifest().version.as_str();
+        let ui = package.manifest().ui.as_ref().ok_or_else(|| {
+            log_open_refusal(
+                store,
+                owner,
+                installation,
+                Some(app_id),
+                Some(version),
+                "missing_ui_manifest",
+            );
+            Error::InvalidRequest
+        })?;
         let entry = ui
             .entry
             .strip_prefix("ui/")
-            .ok_or(Error::InvalidRequest)?
+            .ok_or_else(|| {
+                log_open_refusal(
+                    store,
+                    owner,
+                    installation,
+                    Some(app_id),
+                    Some(version),
+                    "invalid_ui_entry_path",
+                );
+                Error::InvalidRequest
+            })?
             .to_owned();
-        let size = package.file(&ui.entry).ok_or(Error::Conflict)?.len();
+        let size = package
+            .file(&ui.entry)
+            .ok_or_else(|| {
+                log_open_refusal(
+                    store,
+                    owner,
+                    installation,
+                    Some(app_id),
+                    Some(version),
+                    "missing_ui_entry_file",
+                );
+                Error::Conflict
+            })?
+            .len();
         if size == 0 || size > MAX_ENTRY_BYTES {
+            log_open_refusal(
+                store,
+                owner,
+                installation,
+                Some(app_id),
+                Some(version),
+                "ui_entry_size_out_of_bounds",
+            );
             return Err(Error::LimitExceeded);
         }
         let lease = ReleaseStore::open_or_create(store.path())
             .and_then(|store| store.lease_verified(&verified, release.bytes()))
-            .map_err(|_| Error::Conflict)?;
+            .map_err(|err| {
+                log_open_refusal(
+                    store,
+                    owner,
+                    installation,
+                    Some(app_id),
+                    Some(version),
+                    &format!("lease_verified:{err:?}"),
+                );
+                Error::Conflict
+            })?;
         let id = format!("client-app-{:032x}", rand::random::<u128>());
         let descriptor = Descriptor {
             view_id: id.clone(),
@@ -696,7 +776,26 @@ impl ClientAppViews {
     /// Trusted only when the verified signature is a Chariox publisher key: the signer is the key
     /// the package verified against, so a manifest naming a Chariox publisher proves nothing.
     pub fn tier(&self, package: &VerifiedPackageV2<'_>) -> ClientAppViewTier {
-        if !super::builtin_apps::signed_by(&self.chariox_publishers, package.signer()) {
+        let live_pins;
+        let publishers: &[TrustedPublisher] = match &self.chariox_publishers_override {
+            Some(pins) => pins,
+            None => {
+                live_pins = super::builtin_apps::chariox_publisher_keys();
+                &live_pins
+            }
+        };
+        if !super::builtin_apps::signed_by(publishers, package.signer()) {
+            crate::logging::warn_with_fields(
+                "app.view",
+                "App view marked untrusted (outside Chariox publisher pins)",
+                serde_json::json!({
+                    "app_id": package.manifest().app_id,
+                    "version": package.manifest().version,
+                    "signer_publisher_id": package.signer().publisher_id,
+                    "signer_key_id": package.signer().key_id,
+                    "reason": "untrusted_signer",
+                }),
+            );
             return ClientAppViewTier::Untrusted;
         }
         ClientAppViewTier::Trusted {
@@ -712,6 +811,38 @@ impl ClientAppViews {
                 .collect(),
         }
     }
+}
+
+pub fn log_open_refusal(
+    store: &DurableKernelStateStore,
+    owner: &str,
+    installation_id: &str,
+    app_id: Option<&str>,
+    version: Option<&str>,
+    reason: &str,
+) {
+    let looked_up = if app_id.is_none() || version.is_none() {
+        store.get_app_installation(owner, installation_id).ok()
+    } else {
+        None
+    };
+    let resolved_app = app_id.or_else(|| looked_up.as_ref().map(|inst| inst.app_id.as_str()));
+    let resolved_version = version.or_else(|| {
+        looked_up
+            .as_ref()
+            .and_then(|inst| inst.active.as_ref())
+            .map(|active| active.release.version.as_str())
+    });
+    crate::logging::warn_with_fields(
+        "app.view",
+        "App view open refused",
+        serde_json::json!({
+            "installation_id": installation_id,
+            "app_id": resolved_app,
+            "version": resolved_version,
+            "reason": reason,
+        }),
+    );
 }
 
 pub fn is_binding_storage_error(err: &AppBindingError) -> bool {

@@ -137,7 +137,19 @@ impl ActiveRelease {
         let bytes = ReleaseStore::open_or_create(store_path)
             .and_then(|store| store.open_stored_archive(binding.package_digest()))
             .and_then(|mut archive| archive.read_bytes())
-            .map_err(|_| ActiveReleaseError::Unavailable)?;
+            .map_err(|error| {
+                crate::logging::warn_with_fields(
+                    "app.release",
+                    "App active release load refused",
+                    serde_json::json!({
+                        "installation_id": binding.token().installation_id,
+                        "generation": binding.token().generation,
+                        "publisher_id": trust.publisher().publisher_id,
+                        "reason": format!("{error:?}"),
+                    }),
+                );
+                ActiveReleaseError::Unavailable
+            })?;
         Ok(Self {
             bytes,
             binding,
@@ -171,13 +183,37 @@ impl ActiveRelease {
                 vec![self.trust.publisher().clone()],
             ),
         )
-        .map_err(|error| match error.code {
-            chariox_app_package::ErrorCode::IncompatibleContract => {
-                ActiveReleaseError::IncompatibleContract
+        .map_err(|error| {
+            crate::logging::warn_with_fields(
+                "app.release",
+                "App active release verification refused",
+                serde_json::json!({
+                    "installation_id": self.binding.token().installation_id,
+                    "generation": self.binding.token().generation,
+                    "publisher_id": self.trust.publisher().publisher_id,
+                    "code": format!("{:?}", error.code),
+                    "reason": error.message,
+                }),
+            );
+            match error.code {
+                chariox_app_package::ErrorCode::IncompatibleContract => {
+                    ActiveReleaseError::IncompatibleContract
+                }
+                _ => ActiveReleaseError::Invalid,
             }
-            _ => ActiveReleaseError::Invalid,
         })?;
         if verified.package_digest() != self.binding.package_digest() {
+            crate::logging::warn_with_fields(
+                "app.release",
+                "App active release verification refused",
+                serde_json::json!({
+                    "installation_id": self.binding.token().installation_id,
+                    "app_id": verified.manifest().app_id,
+                    "version": verified.manifest().version,
+                    "generation": self.binding.token().generation,
+                    "reason": "package_digest_mismatch",
+                }),
+            );
             return Err(ActiveReleaseError::Invalid);
         }
         Ok(verified)
