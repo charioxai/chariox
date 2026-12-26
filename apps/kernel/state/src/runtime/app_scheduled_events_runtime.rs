@@ -1407,6 +1407,7 @@ pub fn resolve_dispatch_schedule_grant(
         Err(
             ActiveReleaseError::NotActive
             | ActiveReleaseError::Untrusted
+            | ActiveReleaseError::IncompatibleContract
             | ActiveReleaseError::Invalid
             | ActiveReleaseError::Unavailable
             | ActiveReleaseError::Storage,
@@ -1481,7 +1482,11 @@ pub fn reconcile_installation_schedules_against_release(
             )?;
             Ok(true)
         }
-        Err(ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid) => Ok(false),
+        Err(
+            ActiveReleaseError::Untrusted
+            | ActiveReleaseError::IncompatibleContract
+            | ActiveReleaseError::Invalid,
+        ) => Ok(false),
         Err(
             ActiveReleaseError::NotActive
             | ActiveReleaseError::Unavailable

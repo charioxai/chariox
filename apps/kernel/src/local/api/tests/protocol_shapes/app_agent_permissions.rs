@@ -40,7 +40,7 @@ fn app_agent_permissions_contract_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "624440646cbc9d360f5c1817334247b2bfeff538a34409bdb3e1ec190633f246"
+        "57377af2f9dbc84b98cd3a2b41c228875431162a313738840252eefe025ffb34"
     );
     // Only the person ends or gives a kept answer, and only by agent: no field names an owner.
     for forged in [

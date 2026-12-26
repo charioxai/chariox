@@ -28,6 +28,8 @@ export interface AppInstallationRecord {
   readonly generation?: string
   readonly hasActiveRelease: boolean
   readonly dataKept: boolean
+  /** Active release targets an older App contract and needs an update before it can run. */
+  readonly needsUpdate?: boolean
   /** What agents can do with the active release, and where each switch stands; empty when it says nothing. */
   readonly agentGroups: readonly AppAgentGroup[]
 }
@@ -51,6 +53,7 @@ export const appInstallationsResource = defineResource<readonly AppInstallationR
       rawGeneration: unknown,
       hasActiveRelease: boolean,
       dataKept: boolean,
+      needsUpdate: boolean,
       agentGroups: readonly AppAgentGroup[],
     ): AppInstallationRecord => {
       const channel = readAppChannel(rawChannel)
@@ -73,6 +76,7 @@ export const appInstallationsResource = defineResource<readonly AppInstallationR
         ...(generation ? { generation } : {}),
         hasActiveRelease,
         dataKept,
+        ...(needsUpdate ? { needsUpdate: true } : {}),
         agentGroups,
       }
     }
@@ -98,6 +102,7 @@ export const appInstallationsResource = defineResource<readonly AppInstallationR
           item.generation,
           item.hasActiveRelease === true,
           item.dataKept === true,
+          item.needsUpdate === true,
           readAppAgentGroups(item.agentGroups),
         ))
       }
@@ -126,6 +131,7 @@ export const appInstallationsResource = defineResource<readonly AppInstallationR
         entry.generation,
         release !== null,
         entry.data_kept === true,
+        entry.needs_update === true,
         readAppAgentGroups(entry.agent_groups),
       ))
     }

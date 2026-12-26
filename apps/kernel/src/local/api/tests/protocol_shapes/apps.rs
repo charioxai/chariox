@@ -55,6 +55,7 @@ fn app_installation_protocol_shapes_are_versioned_and_preserve_generations() {
                 pending_generation: Some("9223372036854775806".into()),
                 admission_paused: false,
                 data_kept: true,
+                needs_update: false,
             },
         },
         LocalDaemonResponse::AppInstallationJournal {
@@ -156,6 +157,7 @@ fn app_package_upload_protocol_shapes_bind_retry_bytes_and_opaque_handles() {
         AppRequestErrorCode::Conflict,
         AppRequestErrorCode::DigestMismatch,
         AppRequestErrorCode::StorageUnavailable,
+        AppRequestErrorCode::AppUpdateRequired,
     ] {
         responses.push(LocalDaemonResponse::AppRequestFailed { code });
     }
@@ -179,7 +181,7 @@ fn app_package_upload_protocol_shapes_bind_retry_bytes_and_opaque_handles() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&snapshot).unwrap())
         ),
-        "eb09d2a4c9ede9b7936ffc58c3d369f65bd4dd93253fea60ec419d663be63c6a"
+        "015c3b1b0d138931f7a3b163b710a56188d0831d4cb5b24c1e695dd335091353"
     );
     for field in ["owner_id", "path", "expires_at_ms"] {
         let mut forged = serde_json::to_value(&requests[0]).unwrap();
@@ -1110,6 +1112,7 @@ fn app_summaries_pin_the_signed_display_name_and_icon_fields() {
         pending_generation: None,
         admission_paused: false,
         data_kept: false,
+        needs_update: false,
     };
     let json = serde_json::to_value(&installation).unwrap();
     assert_eq!(
@@ -1173,6 +1176,7 @@ fn app_summaries_round_trip_signed_window_mode_and_links() {
         pending_generation: None,
         admission_paused: false,
         data_kept: false,
+        needs_update: false,
     };
     let json = serde_json::to_value(&installation).unwrap();
     assert_eq!(json["window_mode"], "multiple");
@@ -1218,6 +1222,7 @@ fn app_summaries_round_trip_headless_has_view_false() {
         pending_generation: None,
         admission_paused: false,
         data_kept: false,
+        needs_update: false,
     };
     let json = serde_json::to_value(&installation).unwrap();
     assert_eq!(json["has_view"], false);
@@ -1225,6 +1230,16 @@ fn app_summaries_round_trip_headless_has_view_false() {
     assert_eq!(
         serde_json::from_value::<AppInstallationSummary>(json).unwrap(),
         installation
+    );
+    let outdated = AppInstallationSummary {
+        needs_update: true,
+        ..installation
+    };
+    let outdated_json = serde_json::to_value(&outdated).unwrap();
+    assert_eq!(outdated_json["needs_update"], true);
+    assert_eq!(
+        serde_json::from_value::<AppInstallationSummary>(outdated_json).unwrap(),
+        outdated
     );
 }
 

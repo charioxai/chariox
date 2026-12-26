@@ -499,3 +499,174 @@ test("the desktop clock follows the selected machine and clears the previous age
   assert.ok(shell.doc.querySelector("[data-app-view-window][data-installation-id=dates]"))
   assert.ok(second.requests.every(request => !("OpenUserAppView" in request)))
 })
+
+test("row 2350: opening an App with an old contract says it needs an update, offers Update, and retries after updating", async t => {
+  const errors = captureUiErrors(t)
+  const shell = await mount(t)
+  scriptApps(shell.kernel, () => [todo])
+  const original = shell.kernel.send.bind(shell.kernel)
+  let updated = false
+  const storeInstalls: string[] = []
+  shell.kernel.send = async <T,>(request: Record<string, unknown>): Promise<T> => {
+    if ("OpenUserAppView" in request) {
+      if (!updated) {
+        return { AppRequestFailed: { code: "app_update_required" } } as T
+      }
+      return {
+        UserAppViewOpened: {
+          view: {
+            view_id: "user-app-0123456789abcdef0123456789abcdef",
+            installation_id: "inst-todo",
+            generation: "2",
+            origin: "https://app.a0123456789abcdef01234567.invalid",
+            browser: null,
+          },
+          frontend: null,
+        },
+      } as T
+    }
+    if ("Store" in request) {
+      const storeReq = request.Store as { readonly action?: string; readonly app_id?: string; readonly request_id?: string }
+      if (storeReq.action === "progress") {
+        return { Store: { result: { kind: "progress", installs: [] } } } as T
+      }
+      if (storeReq.action === "install" && storeReq.app_id) {
+        storeInstalls.push(storeReq.app_id)
+        updated = true
+        return {
+          Store: {
+            result: {
+              kind: "install_started",
+              operation: {
+                request_id: storeReq.request_id ?? "req-1",
+                phase: "committed",
+                installation_id: "inst-todo",
+                generation: "2",
+                interaction_id: null,
+                failure: null,
+              },
+            },
+          },
+        } as T
+      }
+    }
+    return original<T>(request)
+  }
+  await ready(shell)
+  await shell.click(".desktop-app-tile[data-desktop-app='inst-todo']")
+  await settle()
+  await settle()
+  const failed = shell.doc.querySelector("[data-app-view-failed][data-app-view-failure-kind='app-needs-update']")
+  assert.ok(failed, "old-contract App shows app-needs-update placeholder")
+  assert.match(failed.textContent ?? "", /Todo needs an update to open on this version of Chariox\./)
+  const updateBtn = failed.querySelector<HTMLButtonElement>("button[data-action='update-app']")
+  assert.ok(updateBtn, "App window offers Update button")
+  await act(async () => { updateBtn.click() })
+  await settle()
+  await settle()
+  assert.deepEqual(storeInstalls, ["com.chariox.todo"], "Update button triggers Store install/update for the App")
+  assert.equal(shell.doc.querySelector("[data-app-view-failed][data-app-view-failure-kind='app-needs-update']"), null, "window retries opening after update commits")
+  assert.ok(errors.scopes().every(scope => scope === "app-view.open"), "only the expected open failure is logged")
+})
+
+test("row 2350: App window follows an in-flight auto-update without duplicate download and hides Store Update for dev Apps", async t => {
+  const errors = captureUiErrors(t)
+  const shell = await mount(t)
+  const devApp = { ...installation("inst-dev", "com.chariox.devboard", release("Dev Board")), channel: "dev" as const }
+  scriptApps(shell.kernel, () => [todo, devApp])
+  const original = shell.kernel.send.bind(shell.kernel)
+  let updated = false
+  let progressPolls = 0
+  let duplicateInstalls = 0
+  shell.kernel.send = async <T,>(request: Record<string, unknown>): Promise<T> => {
+    if ("OpenUserAppView" in request) {
+      const openReq = request.OpenUserAppView as { readonly installation_id?: string }
+      if (openReq.installation_id === "inst-dev" || !updated) {
+        return { AppRequestFailed: { code: "app_update_required" } } as T
+      }
+      return {
+        UserAppViewOpened: {
+          view: {
+            view_id: "user-app-fedcba9876543210fedcba9876543210",
+            installation_id: "inst-todo",
+            generation: "2",
+            origin: "https://app.a0123456789abcdef01234567.invalid",
+            browser: null,
+          },
+          frontend: null,
+        },
+      } as T
+    }
+    if ("Store" in request) {
+      const storeReq = request.Store as { readonly action?: string }
+      if (storeReq.action === "progress") {
+        progressPolls++
+        if (progressPolls === 1) {
+          return {
+            Store: {
+              result: {
+                kind: "progress",
+                installs: [{
+                  app_id: "com.chariox.todo",
+                  version: "1.1.0",
+                  request_id: "store-contract-update-auto",
+                  step: "downloading",
+                  received_bytes: 256,
+                  total_bytes: 512,
+                  failure: null,
+                }],
+              },
+            },
+          } as T
+        }
+        updated = true
+        return {
+          Store: {
+            result: {
+              kind: "progress",
+              installs: [{
+                app_id: "com.chariox.todo",
+                version: "1.1.0",
+                request_id: "store-contract-update-auto",
+                step: "installed",
+                received_bytes: 512,
+                total_bytes: 512,
+                failure: null,
+              }],
+            },
+          },
+        } as T
+      }
+      if (storeReq.action === "install") {
+        duplicateInstalls++
+      }
+    }
+    return original<T>(request)
+  }
+  await ready(shell)
+
+  // Dev-channel App: says rebuild, does NOT offer Store Update button.
+  await shell.click(".desktop-app-tile[data-desktop-app='inst-dev']")
+  await settle()
+  await settle()
+  const devFailed = shell.doc.querySelector("[data-app-view-window][data-installation-id='inst-dev'] [data-app-view-failed][data-app-view-failure-kind='app-needs-update']")
+  assert.ok(devFailed, "dev App shows app-needs-update placeholder")
+  assert.match(devFailed.textContent ?? "", /Dev Board needs a rebuild to open on this version of Chariox\./)
+  assert.equal(devFailed.querySelector("button[data-action='update-app']"), null, "dev App must not offer Store Update button")
+
+  // Release-channel App with an in-flight background update: clicking Update follows it without duplicate install.
+  await shell.click(".desktop-app-tile[data-desktop-app='inst-todo']")
+  await settle()
+  await settle()
+  const todoFailed = shell.doc.querySelector("[data-app-view-window][data-installation-id='inst-todo'] [data-app-view-failed][data-app-view-failure-kind='app-needs-update']")
+  assert.ok(todoFailed)
+  const updateBtn = todoFailed.querySelector<HTMLButtonElement>("button[data-action='update-app']")
+  assert.ok(updateBtn)
+  await act(async () => { updateBtn.click() })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 500)) })
+  await settle()
+  await settle()
+  assert.equal(duplicateInstalls, 0, "must not start a duplicate Store install while auto-update is in flight")
+  assert.equal(shell.doc.querySelector("[data-app-view-window][data-installation-id='inst-todo'] [data-app-view-failed][data-app-view-failure-kind='app-needs-update']"), null, "window retries opening after followed update finishes")
+  assert.ok(errors.scopes().every(scope => scope === "app-view.open"), "only expected open failures are logged")
+})

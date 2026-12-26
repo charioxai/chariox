@@ -1867,22 +1867,30 @@ impl KernelRuntimeState {
         runtime.owned.record_managed_activity_transition();
         runtime.recover_sudo_notices();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        if crate::runtime::builtin_apps::builtin_apps_dir().is_some() {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let builtin_store = runtime.owned.durable_state_store.clone();
-                let builtin_control = runtime.app_control().clone();
-                let builtin_owner = runtime.owned.config_projection.local_owner_user_id();
-                let builtin_rt = handle.clone();
-                handle.spawn(async move {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let builtin_store = runtime.owned.durable_state_store.clone();
+            let builtin_control = runtime.app_control().clone();
+            let startup_runtime = runtime.clone();
+            let startup_config = runtime.owned.config_projection.snapshot();
+            let startup_owner = runtime.owned.config_projection.local_owner_user_id();
+            let builtin_rt = handle.clone();
+            handle.spawn(async move {
+                if crate::runtime::builtin_apps::builtin_apps_dir().is_some() {
                     crate::runtime::builtin_apps::ensure_builtin_apps_installed(
                         builtin_store,
                         builtin_control,
-                        builtin_owner,
+                        startup_owner.clone(),
                         builtin_rt,
                     )
                     .await;
-                });
-            }
+                }
+                crate::runtime::store::auto_update_incompatible_apps(
+                    &startup_config,
+                    &startup_runtime,
+                    &startup_owner,
+                )
+                .await;
+            });
         }
         // Access grants are process-bound and never survive a kernel restart.
         runtime.retire_notification_grants_at_start();

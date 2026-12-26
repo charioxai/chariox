@@ -993,6 +993,7 @@ impl KernelRuntimeState {
         .await
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
         .map_err(|error| {
+            use crate::durable_state::app_active_release::ActiveReleaseError;
             use crate::durable_state::app_view_assets::AppViewAssetsError;
             match error {
                 AppViewAssetsError::NotFound | AppViewAssetsError::Inactive { .. } => {
@@ -1000,6 +1001,9 @@ impl KernelRuntimeState {
                 }
                 AppViewAssetsError::NoView => AppRequestErrorCode::InvalidRequest,
                 AppViewAssetsError::TooLarge => AppRequestErrorCode::LimitExceeded,
+                AppViewAssetsError::Release(ActiveReleaseError::IncompatibleContract) => {
+                    AppRequestErrorCode::AppUpdateRequired
+                }
                 _ => AppRequestErrorCode::StorageUnavailable,
             }
         })?;

@@ -6,7 +6,6 @@
 //! requests and grants the App has not used (`RevokeAppFileGrants`).
 use super::app_request_card::AppRequestNames;
 use super::KernelRuntimeState;
-use crate::durable_state::app_active_release::ActiveReleaseError;
 use crate::durable_state::app_file_exports::{FileExport, FileExportCommand, FileExportReply};
 use crate::durable_state::app_file_grants::{
     FileGrantCommand, FilePick, GrantedFile, MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES,
@@ -416,15 +415,7 @@ impl KernelRuntimeState {
             let _permit = permit;
             let caps = store
                 .active_app_connection_capabilities(&owner, &inst)
-                .map_err(|err| match err {
-                    ActiveReleaseError::NotActive => AppRequestErrorCode::NotFound,
-                    ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid => {
-                        AppRequestErrorCode::Conflict
-                    }
-                    ActiveReleaseError::Unavailable | ActiveReleaseError::Storage => {
-                        AppRequestErrorCode::StorageUnavailable
-                    }
-                })?;
+                .map_err(AppRequestErrorCode::from)?;
             if !caps
                 .external_files
                 .contains(&ExternalFileAccess::UserSelected)

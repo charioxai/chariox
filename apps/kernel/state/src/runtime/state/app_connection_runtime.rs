@@ -5,7 +5,6 @@
 //! Protocol 1011: the same grant lets an App whose manifest declares
 //! `eventRouting` for the generator manage its own inbox routes inside it.
 use super::KernelRuntimeState;
-use crate::durable_state::app_active_release::ActiveReleaseError;
 use crate::durable_state::app_connections::ConnectionGrantCommand;
 use crate::durable_state::app_inbox::{AppInboxOperation, AppInboxOutcome};
 use crate::local::{
@@ -150,14 +149,6 @@ impl KernelRuntimeState {
         })
         .await
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
-        .map_err(|error| match error {
-            ActiveReleaseError::NotActive => AppRequestErrorCode::NotFound,
-            ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid => {
-                AppRequestErrorCode::Conflict
-            }
-            ActiveReleaseError::Unavailable | ActiveReleaseError::Storage => {
-                AppRequestErrorCode::StorageUnavailable
-            }
-        })
+        .map_err(AppRequestErrorCode::from)
     }
 }
