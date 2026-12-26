@@ -117,6 +117,49 @@ export const phoneMaterial = `
     border-inline: 0;
     box-shadow: none !important;
   }
+  /* Paint Room/Assistant pane corner-shape on ::after over opaque --body-glass so .agent-pane
+     never clips scrolling transcripts with a non-round corner-shape clip-mask RenderPass. */
+  ${shell} .room-workspace .agent-pane {
+    corner-shape: round;
+    border-radius: 0;
+    border-width: 0;
+    padding: var(--px);
+  }
+  ${shell} .room-workspace .agent-pane.pane-active {
+    padding: var(--line-2);
+  }
+  ${shell} .room-workspace :is(.strip-single, .strip-full, .assistants-thread-host) .agent-pane.pane-active,
+  ${shell} .window-frame:not(.focused) .room-workspace .agent-pane.pane-active {
+    padding: var(--px);
+  }
+  ${shell} .room-workspace .agent-pane > .agent-head {
+    border-top-left-radius: calc(var(--agent-pane-radius) - var(--px));
+    border-top-right-radius: calc(var(--agent-pane-radius) - var(--px));
+    corner-shape: var(--cut, round);
+  }
+  /* !important on box-shadow overrides prototype-styles.ts's global .terminal-os *::after box-shadow: none !important reset. */
+  ${shell} .room-workspace .agent-pane::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    box-sizing: border-box;
+    pointer-events: none;
+    z-index: calc(var(--z-raised) + 4);
+    border: var(--rule);
+    border-radius: var(--agent-pane-radius);
+    corner-shape: var(--cut, round);
+    box-shadow: 0 0 0 calc(var(--px) * 36) var(--body-glass) !important;
+  }
+  ${shell} .room-workspace .agent-pane.pane-active::after {
+    border: var(--line-2) solid var(--pane-focus-border);
+  }
+  ${shell} .room-workspace :is(.strip-single, .strip-full, .assistants-thread-host) .agent-pane.pane-active::after,
+  ${shell} .window-frame:not(.focused) .room-workspace .agent-pane.pane-active::after {
+    border: var(--rule);
+  }
+  ${shell} .room-workspace .strip-over .agent-pane::after {
+    border-color: transparent;
+  }
   ${shell} .phone-floating :is(.assistants-thread-host, .agent-pane, .agent-pane.pane-active, .agent-terminal.ap, .ap-body) {
     --ap-surface: var(--panel);
     background: transparent;
