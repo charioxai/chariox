@@ -14,6 +14,7 @@ import { useVoiceConversation } from "./data/use-voice-conversation.js"
 export interface PromptVoiceConversationProps {
   readonly navigator: Navigator
   readonly target: AgentRef | null
+  readonly targetName?: string | undefined
   readonly phone: boolean
   readonly onBeforeStart: () => void
   readonly onActiveChange?: ((active: boolean) => void) | undefined
@@ -25,7 +26,6 @@ export interface PromptVoiceConversationProps {
   readonly onProblem?: ((problem: string | null) => void) | undefined
   readonly endRef?: MutableRefObject<(() => void) | null> | undefined
   readonly notify: (message: string) => void
-  readonly host?: HTMLElement | null | undefined
   readonly audioDriver?: LiveAudioDriver | undefined
 }
 
@@ -47,6 +47,7 @@ function voiceProblemText(reason: string | null): string | null {
 export default function PromptVoiceConversation({
   navigator,
   target,
+  targetName,
   phone,
   onBeforeStart,
   onActiveChange,
@@ -143,11 +144,12 @@ export default function PromptVoiceConversation({
   }, [onStateChange, voiceState])
   const speakerOn = active ? active.speaker : true
   const voiceSpeaker = active ? (active.speaker ? "on" : "muted") : undefined
-  const label = voiceState ? "End live voice conversation" : "Talk"
+  const talkName = targetName?.trim() || ""
+  const label = voiceState ? "End live voice conversation" : target && talkName ? `Talk to ${talkName}` : "Talk"
   const tooltip = voiceState
     ? stateTooltip(voiceState, speakerOn)
     : target
-      ? "Talk"
+      ? talkName ? `Talk to ${talkName}` : "Talk"
       : "Open a Room or Assistant to talk"
 
   return (
@@ -157,6 +159,7 @@ export default function PromptVoiceConversation({
       data-voice-state={voiceState}
       data-voice-speaker={voiceSpeaker}
       data-voice-engine={active?.view.engine.kind}
+      data-voice-target-name={target && talkName ? talkName : undefined}
       data-tooltip={tooltip}
       aria-label={label}
       aria-pressed={Boolean(voiceState)}

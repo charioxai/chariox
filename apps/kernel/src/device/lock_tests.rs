@@ -3113,3 +3113,34 @@ async fn row_2429_unlocked_talk_stays_unlocked_and_locking_in_between_restores_l
     assert_eq!(locked_shown.state, LockTalkState::TurnedOff);
     events.abort();
 }
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
+async fn row_2507_chosen_talk_to_agent_survives_kernel_restart() {
+    let temp = TestTempDir::new("device-lock-talk-to-restart");
+    let path = temp.path().join("lock.json");
+    let second = crate::local::LockTalkAgent {
+        session_id: "session-assistant-2".into(),
+        agent_id: "agent-assistant-2".into(),
+    };
+
+    let lock = LockController::new(path.clone());
+    assert_eq!(lock.talk_to(), None);
+    lock.run_command(
+        LockCommand::TalkTo {
+            agent: Some(second.clone()),
+        },
+        None,
+        async { false },
+    )
+    .await
+    .unwrap();
+    assert_eq!(lock.talk_to(), Some(second.clone()));
+
+    let restarted = LockController::new(path);
+    assert_eq!(
+        restarted.talk_to(),
+        Some(second),
+        "chosen assistant must survive LockController restart"
+    );
+}

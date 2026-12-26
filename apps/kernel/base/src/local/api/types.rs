@@ -1016,5 +1016,6 @@ pub use workspace::*;
 /// Local 1100 (row 2214, relay peer unchanged): CallPolicy drops outbound_requires_confirmation and outbound_allowed_numbers.
 /// Local 1102 (row 2406, relay peer unchanged): MirrorNext adds optional `materialize` to flush scroll-gated mirror2 backfills on demand.
 /// Local 1103 (row 1409, relay peer unchanged): opt-in "Hey phone" wake word while locked (`LockCommand::SetHeyPhoneWhileLocked`, `LockState.hey_phone_while_locked`, `LockState.hey_phone_status`).
+/// Local 1110 (row 2507, relay peer unchanged): LockState.talk_to exposes the persisted target agent for this device's own unlocked screen so Home bar, Talk and double press keep the chosen assistant across kernel and page restarts.
 /// Local 1115 (row 2409, relay peer 483): `RuntimeInteraction.file_request` and `RespondToInteractionRequest.files` let agents ask the person for files on a Question card.
 pub const LOCAL_DAEMON_PROTOCOL_VERSION: u32 = 1115;

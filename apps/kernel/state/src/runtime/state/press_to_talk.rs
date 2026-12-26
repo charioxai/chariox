@@ -485,6 +485,17 @@ impl KernelRuntimeState {
         tokio::join!(answer, unlocked);
     }
 
+    /// Test hook returning the exact `(session_id, agent_id, name)` that double press resolves to.
+    #[cfg(all(
+        any(test, feature = "test-support"),
+        target_os = "linux",
+        not(chariox_device_unsupported)
+    ))]
+    pub fn press_to_talk_target_for_test(&self, owner: &str) -> Option<(String, String, String)> {
+        self.talk_agent(owner)
+            .map(|agent| (agent.session_id, agent.agent_id, agent.name))
+    }
+
     /// Row 2429: double press on an unlocked phone talks to the focused agent without locking it.
     /// If the phone locks in between (timer, PIN), locked rules hold again immediately.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]

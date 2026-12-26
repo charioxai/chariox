@@ -340,4 +340,5 @@ export {
   type LockScreenCard,
   type LockScreenCardKind,
   type LockTalk,
+  type LockTalkAgent,
 } from "./device/kernel-lock.js"

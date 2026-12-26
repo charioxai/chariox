@@ -209,6 +209,9 @@ impl CommandRouter {
                     // while unlocked (double press on Power over an open App/Browser); never to remote clients.
                     if lock.enforced_for_client {
                         lock.talk = self.runtime_state.device_services().talk();
+                        if !lock.locked {
+                            lock.talk_to = self.runtime_state.device_services().talk_to();
+                        }
                     }
                     if lock.locked && command.is_terminal_caller() {
                         let locked_since_ms =
