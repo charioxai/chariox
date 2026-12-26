@@ -116,3 +116,45 @@ test("row 1436: a view the kernel still holds after a short outage is leased aga
   assert.equal(endedAt(), null)
   assert.deepEqual(kernel.calls, ["list", "lease"], "checked, then leased again at once")
 })
+
+test("Row 1600: openNativeAppView pipelines OpenUserAppView with bundle delivery and does not block return on delivery Close", async t => {
+  const kernel = await fakeKernel()
+  const baseSend = kernel.link.send.bind(kernel.link)
+  let releaseOpenView: () => void = () => {}
+  let sawClientDeliveryOpenWhileOpenPending = false
+  let releaseDeliveryClose: () => void = () => {}
+  let openPending = false
+
+  kernel.link.send = async <T,>(request: Request): Promise<T> => {
+    if (request.OpenUserAppView) {
+      openPending = true
+      await new Promise<void>(resolve => { releaseOpenView = resolve })
+      openPending = false
+    }
+    if (request.ClientAppView?.Open) {
+      if (openPending) sawClientDeliveryOpenWhileOpenPending = true
+    }
+    if (request.ClientAppView?.Close) {
+      await new Promise<void>(resolve => { releaseDeliveryClose = resolve })
+    }
+    return baseSend<T>(request)
+  }
+
+  const opening = openNativeAppView(kernel.link, "k-pipe" as KernelId, "installed")
+  await settle()
+  assert.equal(sawClientDeliveryOpenWhileOpenPending, true, "ClientAppView.Open must start in parallel while OpenUserAppView is still in flight")
+  releaseOpenView()
+  const view = await opening
+  t.after(() => { releaseDeliveryClose(); return view.close().catch(() => undefined) })
+  assert.ok(view.viewId.startsWith("user-app-"), "openNativeAppView must resolve without waiting for ClientAppView.Close")
+  releaseDeliveryClose()
+})
+
+test("Row 1600: openNativeAppView closes the opened kernel view when tier admission refuses", async () => {
+  const kernel = await fakeKernel()
+  await assert.rejects(
+    openNativeAppView(kernel.link, "k-refuse" as KernelId, "installed", () => { throw new Error("tier refused") }),
+    /tier refused/,
+  )
+  assert.equal(kernel.views.size, 0, "opened kernel view must be closed when delivery/admission fails")
+})
