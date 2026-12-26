@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import nodemailer from 'nodemailer';
 import { createBrokerImapClient, createBrokerSmtpTransport } from './broker-transport.mjs';
+import { classifyMailAuthError, isSignInEndedCode, signInEndedNotice } from './oauth-setup.mjs';
 
 /**
  * Generates a deterministic RFC 5322 Message-ID for an outbox item so
@@ -178,9 +179,10 @@ const SERVERS_THAT_FILE_SENT_MAIL = new Set([
 export class MailOutboxService {
   #scheduledTimer = null;
 
-  constructor({ db, tcp, log, onChange, onSent = null, createSmtpTransport = null, createImapClient = null }) {
+  constructor({ db, tcp, notifications = null, log, onChange, onSent = null, createSmtpTransport = null, createImapClient = null }) {
     this.db = db;
     this.tcp = tcp;
+    this.notifications = notifications;
     this.onSent = onSent ?? (() => {});
     this.log = log;
     this.onChange = onChange ?? (() => {});
@@ -385,13 +387,34 @@ export class MailOutboxService {
     if (!account) throw new Error(`Unknown account ${row.accountId}`);
 
     // Pre-dispatch rebind guard: if account's vaultBindingId changed after enqueue,
-    // pause (`paused_rebind`) with zero SMTP attempts until owner confirms or discards.
-    if (
-      !confirmRebind &&
-      row.vaultBindingId &&
-      account.vaultBindingId &&
-      row.vaultBindingId !== account.vaultBindingId
-    ) {
+    // allow auto-send ONLY for OAuth2 accounts where the mail server has already
+    // accepted the new binding for the exact same sender address; every other case
+    // pauses (`paused_rebind`) with zero SMTP attempts until owner confirms or discards.
+    const rebindChanged =
+      Boolean(row.vaultBindingId) &&
+      Boolean(account.vaultBindingId) &&
+      row.vaultBindingId !== account.vaultBindingId;
+    const sameSenderAddress =
+      extractRawAddress(row.snapshot?.from) === String(account.email || '').trim().toLowerCase();
+    const sameAddressVerifiedOauth =
+      rebindChanged &&
+      account.authKind === 'oauth2' &&
+      sameSenderAddress &&
+      account.verifiedBindingId === account.vaultBindingId &&
+      (account.status === 'connected' || account.status === 'syncing') &&
+      !account.lastErrorCode;
+    if (!confirmRebind && rebindChanged && !sameAddressVerifiedOauth) {
+      // Wait quietly if the renewed OAuth2 binding is still being verified by IMAP sync.
+      if (account.authKind === 'oauth2' && sameSenderAddress && account.status === 'syncing' && !account.verifiedBindingId) {
+        return {
+          outboxId,
+          sent: false,
+          partial: false,
+          queuedOffline: true,
+          status: 'queued',
+          messageId: row.rfc822MessageId,
+        };
+      }
       this.db.updateOutboxStatus(outboxId, 'paused_rebind', {
         lastErrorCode: 'ACCOUNT_REBOUND',
       });
@@ -406,12 +429,7 @@ export class MailOutboxService {
         messageId: row.rfc822MessageId,
       };
     }
-    if (confirmRebind && account.vaultBindingId) {
-      this.db.updateOutboxStatus(outboxId, 'queued', {
-        vaultBindingId: account.vaultBindingId,
-        lastErrorCode: null,
-      });
-    }
+    const adoptNewBinding = (confirmRebind || sameAddressVerifiedOauth) && Boolean(account.vaultBindingId);
 
     const outcomes = Object.keys(row.recipientOutcomes || {}).length > 0
       ? structuredClone(row.recipientOutcomes)
@@ -446,7 +464,7 @@ export class MailOutboxService {
       allowedStatuses,
       rfc822MessageId,
       recipientOutcomes: outcomes,
-      vaultBindingId: confirmRebind && account.vaultBindingId ? account.vaultBindingId : null,
+      vaultBindingId: adoptNewBinding ? account.vaultBindingId : null,
     });
     if (!claimed) {
       const latest = this.db.getOutboxRow(outboxId);
@@ -468,7 +486,7 @@ export class MailOutboxService {
       envelopeTo: isSubsetRetry ? attemptRecipients : null,
     });
 
-    const expectedSmtpBindingId = confirmRebind ? account.vaultBindingId : row.vaultBindingId || account.vaultBindingId;
+    const expectedSmtpBindingId = adoptNewBinding ? account.vaultBindingId : row.vaultBindingId || account.vaultBindingId;
     let phase = 'pre_data';
     let mailFromResult = null;
     const observedRcpt = new Map();
@@ -610,6 +628,16 @@ export class MailOutboxService {
         };
       }
 
+      const classified = classifyMailAuthError(err, {
+        providerId: account.providerId || null,
+        authKind: account.authKind || null,
+        email: account.email || null,
+      });
+      const signInEndedCode =
+        classified && classified.isAuthError !== false && isSignInEndedCode(classified.code)
+          ? classified.code
+          : null;
+
       // RFC 2920 PIPELINING precedence: when MAIL FROM failed (`>= 400` or err.command === 'MAIL FROM'),
       // ignore any pipelined RCPT replies (e.g. `503 need MAIL command`) from this attempt and apply
       // the MAIL FROM reply directly to every recipient targeted in this attempt!
@@ -679,7 +707,11 @@ export class MailOutboxService {
             };
           }
         } else {
-          const retryable = isRetryableSendError(err, phase);
+          // An expired or revoked OAuth2 sign-in (535 / EAUTH on AUTH XOAUTH2) is not a recipient
+          // bounce: keep the mail queued so verified same-address re-sign-in sends it automatically.
+          const oauthSignInEnded =
+            account.authKind === 'oauth2' && Boolean(signInEndedCode) && rcptRejected.size === 0;
+          const retryable = oauthSignInEnded || isRetryableSendError(err, phase);
           const code = Number(err?.responseCode ?? 0);
           // Apply DATA/connection error ONLY to recipients that were NOT already rejected at RCPT.
           const remainingTargets = attemptRecipients.filter((addr) => !rcptRejected.has(addr));
@@ -695,7 +727,25 @@ export class MailOutboxService {
 
       const after = summarizeOutcomes(outcomes);
       const hasRetryable = after.retryable.length > 0 || after.pending.length > 0;
-      const code = resolveSendErrorCode(err);
+      if (signInEndedCode) {
+        const prev = this.db.getAccount(account.id) ?? account;
+        const alreadyEnded = isSignInEndedCode(prev?.lastErrorCode);
+        this.db.clearBindingVerified(account.id);
+        this.db.setAccountStatus(account.id, 'error', signInEndedCode);
+        this.onChange('sync_failed', { accountId: account.id, code: signInEndedCode });
+        if (!alreadyEnded && typeof this.notifications?.raise === 'function') {
+          try {
+            await this.notifications.raise(signInEndedNotice(account, signInEndedCode));
+          } catch (notifyErr) {
+            this.log?.write?.(
+              'warn',
+              'sign-in ended notification raise failed',
+              JSON.stringify({ accountId: account.id, error: notifyErr?.message ?? String(notifyErr) }),
+            );
+          }
+        }
+      }
+      const code = signInEndedCode || resolveSendErrorCode(err);
       const nextStatus = after.accepted.length > 0
         ? 'partial_failure'
         : hasRetryable

@@ -1108,6 +1108,13 @@ export function accountTrouble(account) {
       opens: 'setup',
     };
   }
+  if (lastErrorCode === 'reauth_required' || lastErrorCode === 'app_password_required') {
+    return {
+      text: `${account.displayName || email}: ${describeAccountError(lastErrorCode)}`,
+      action: 'Sign in again',
+      opens: 'setup',
+    };
+  }
   return {
     text: `${account.displayName || email}: ${describeAccountError(lastErrorCode)}`,
     action: 'Account settings',

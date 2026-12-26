@@ -253,7 +253,7 @@
     },
     {
       "name": "mail_accounts",
-      "description": "List configured mail accounts and sync status",
+      "description": "List configured mail accounts, sync status, and whether any account's sign-in has ended",
       "inputSchema": { "type": "object", "additionalProperties": false, "properties": {} }
     },
     {

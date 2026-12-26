@@ -3,7 +3,13 @@ import fs from 'node:fs';
 import { discoverMailConfig } from './autoconfig.mjs';
 import { ISPDB_PROVIDERS, lookupIspdbByDomain } from './ispdb-snapshot.mjs';
 import { syncWhole } from './sync-engine.mjs';
-import { classifyMailAuthError, mailSetupPlan } from './oauth-setup.mjs';
+import {
+  classifyMailAuthError,
+  isSignInEndedCode,
+  mailSetupPlan,
+  signInEndedNext,
+  signInNoticeId,
+} from './oauth-setup.mjs';
 import { canonicalPinnedMessage, computeMessageDigest, sha256Hex } from './canonical.mjs';
 import { sanitizeHtml } from './html-sanitize.mjs';
 import { generateRfc822MessageId, initRecipientOutcomes } from './outbox.mjs';
@@ -218,6 +224,13 @@ export class MailActions {
     if (Number.isFinite(sendAfterMs) && sendAfterMs > 0) {
       rows.push({ label: 'Scheduled for', value: `${new Date(sendAfterMs).toISOString().slice(0, 16).replace('T', ' ')} UTC` });
     }
+    const account = input?.accountId ? this.db.getAccount(input.accountId) : null;
+    if (account && isSignInEndedCode(account.lastErrorCode)) {
+      rows.push({
+        label: 'Account',
+        value: clip(`Sign-in ended for ${account.email} — sign in again before sending`, 380),
+      });
+    }
     return { rows: rows.slice(0, 12) };
   }
 
@@ -310,20 +323,25 @@ export class MailActions {
   mailAccounts() {
     const accounts = this.db.listAccounts();
     return {
-      accounts: accounts.map((a) => ({
-        id: a.id,
-        email: a.email,
-        displayName: a.displayName,
-        color: a.color,
-        provider: a.providerId,
-        authKind: a.authKind,
-        vaultAccountLabel: a.vaultAccountLabel,
-        status: a.status,
-        lastErrorCode: a.lastErrorCode,
-        ...mailServers(a),
-        unreadCount: a.unreadCount,
-        sendPermitted: true,
-      })),
+      accounts: accounts.map((a) => {
+        const signInEnded = isSignInEndedCode(a.lastErrorCode);
+        return {
+          id: a.id,
+          email: a.email,
+          displayName: a.displayName,
+          color: a.color,
+          provider: a.providerId,
+          authKind: a.authKind,
+          vaultAccountLabel: a.vaultAccountLabel,
+          status: a.status,
+          lastErrorCode: a.lastErrorCode,
+          ...mailServers(a),
+          unreadCount: a.unreadCount,
+          sendPermitted: !signInEnded,
+          signInEnded,
+          ...(signInEnded ? { next: signInEndedNext(a) } : {}),
+        };
+      }),
     };
   }
 
@@ -376,6 +394,7 @@ export class MailActions {
   mailAccountRemove({ accountId }) {
     this.sync?.stopIdle?.(accountId);
     this.db.removeAccount(accountId);
+    this.#clearMailNotifications([signInNoticeId(accountId)]);
     this.recordChange('account_removed', { accountId });
     return { removed: true, accountId };
   }
@@ -852,6 +871,7 @@ export class MailActions {
       this.activeComposeDraft = { draftId: saved.id, draftVersion: saved.version };
       this.recordChange('open_compose', { draftId: saved.id, draftVersion: saved.version });
     }
+    const signInEnded = isSignInEndedCode(account.lastErrorCode);
     return {
       draftId: saved.id,
       draftVersion: saved.version,
@@ -862,6 +882,13 @@ export class MailActions {
         draftVersion: saved.version,
         messageDigest,
       },
+      ...(signInEnded
+        ? {
+            signInEnded: true,
+            errorCode: account.lastErrorCode,
+            next: signInEndedNext(account),
+          }
+        : {}),
     };
   }
 
@@ -1391,7 +1418,9 @@ export class MailActions {
   #signInOf({ email, provider } = {}) {
     const address = typeof email === 'string' ? email.trim() : '';
     if (!isAddress(address)) throw actionError('INVALID_INPUT', 'mail_sign_in needs one email address');
-    const id = provider || lookupIspdbByDomain(address.split('@')[1])?.providerId;
+    const kept = this.#accountOf(address);
+    const savedProvider = kept?.providerId && Object.hasOwn(SIGN_IN_PROVIDERS, kept.providerId) ? kept.providerId : null;
+    const id = provider || savedProvider || lookupIspdbByDomain(address.split('@')[1])?.providerId;
     if (!Object.hasOwn(SIGN_IN_PROVIDERS, id ?? '')) {
       throw actionError(
         'PROVIDER_UNKNOWN',
