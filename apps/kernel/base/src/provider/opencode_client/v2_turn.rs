@@ -10,7 +10,10 @@ use crate::error::DaemonError;
 use crate::provider::AgentExecutionMode;
 use crate::session::PromptAttachment;
 
-use super::events::{OpenCodeEvent, OpenCodePermissionRequest};
+use super::events::{
+    OpenCodeEvent, OpenCodePermissionRequest, OpenCodeQuestionInfo, OpenCodeQuestionOption,
+    OpenCodeQuestionRequest,
+};
 use super::message::{OpenCodeMessage, OpenCodeMessageInfo, OpenCodePart};
 use super::session::{OpenCodeSessionStatus, RECENT_MESSAGE_LIMIT};
 use super::OpenCodeClient;
@@ -239,7 +242,10 @@ impl EventTranslation {
             return Vec::new();
         };
         let data = &event.data;
-        let Some(session) = data["sessionID"].as_str() else {
+        let Some(session) = data["sessionID"]
+            .as_str()
+            .or_else(|| data.pointer("/form/sessionID").and_then(Value::as_str))
+        else {
             return Vec::new();
         };
         let reply = data["assistantMessageID"].as_str().unwrap_or_default();
@@ -344,6 +350,9 @@ impl EventTranslation {
             "permission.asked" => vec![OpenCodeEvent::PermissionAsked {
                 request: self.permission(session, data),
             }],
+            "form.created" => parse_form_request(session, &data["form"])
+                .map(|request| vec![OpenCodeEvent::QuestionAsked { request }])
+                .unwrap_or_default(),
             _ => Vec::new(),
         }
     }
@@ -469,6 +478,122 @@ impl EventTranslation {
     }
 }
 
+fn parse_form_request(session: &str, form: &Value) -> Option<OpenCodeQuestionRequest> {
+    let id = form["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_string();
+    let session_id = form["sessionID"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(session)
+        .to_string();
+    let title = form["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let questions = form["fields"]
+        .as_array()?
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, field)| {
+            let key = field["key"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("q{idx}"));
+            let field_type = field["type"].as_str().unwrap_or("string");
+            let header = field["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let question = field["description"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .or_else(|| header.clone())?;
+            let mut options = field["options"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|option| {
+                    let label = option["label"]
+                        .as_str()
+                        .or_else(|| option["value"].as_str())
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())?
+                        .to_string();
+                    let value = option["value"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| label.clone());
+                    let description = option["description"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string);
+                    Some(OpenCodeQuestionOption {
+                        value,
+                        label,
+                        description,
+                    })
+                })
+                .collect::<Vec<_>>();
+            if field_type == "boolean" && options.is_empty() {
+                options.push(OpenCodeQuestionOption {
+                    value: "true".into(),
+                    label: "Yes".into(),
+                    description: None,
+                });
+                options.push(OpenCodeQuestionOption {
+                    value: "false".into(),
+                    label: "No".into(),
+                    description: None,
+                });
+            }
+            let parsed_field_type = match field_type {
+                "multiselect" => super::OpenCodeQuestionFieldType::MultiSelect,
+                "boolean" => super::OpenCodeQuestionFieldType::Boolean,
+                "number" => super::OpenCodeQuestionFieldType::Number,
+                _ => super::OpenCodeQuestionFieldType::String,
+            };
+            Some(OpenCodeQuestionInfo {
+                key,
+                question,
+                header,
+                options,
+                field_type: parsed_field_type,
+                multiple: parsed_field_type == super::OpenCodeQuestionFieldType::MultiSelect,
+                custom: field["custom"]
+                    .as_bool()
+                    .unwrap_or(parsed_field_type != super::OpenCodeQuestionFieldType::Boolean),
+            })
+        })
+        .collect::<Vec<_>>();
+    Some(OpenCodeQuestionRequest {
+        id,
+        session_id,
+        title,
+        questions,
+        message_id: form
+            .pointer("/metadata/tool/messageID")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        call_id: form
+            .pointer("/metadata/tool/id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
 fn status(session: &str, status: Value) -> Vec<OpenCodeEvent> {
     serde_json::from_value::<OpenCodeSessionStatus>(status)
         .map(|status| {
@@ -564,6 +689,40 @@ impl OpenCodeClient {
             &format!("/api/session/{session_id}/permission/{permission_id}/reply"),
             Some(&json!({"decision": decision})),
             "permission_reply",
+        )
+    }
+
+    pub fn v2_list_questions(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<OpenCodeQuestionRequest>, DaemonError> {
+        let listed: Vec<Value> = self.v2_data(&format!("/api/session/{session_id}/form"))?;
+        Ok(listed
+            .iter()
+            .filter_map(|item| parse_form_request(session_id, item))
+            .collect())
+    }
+
+    pub fn v2_reply_question(
+        &self,
+        session_id: &str,
+        form_id: &str,
+        answer: &serde_json::Map<String, Value>,
+    ) -> Result<(), DaemonError> {
+        self.v2_send(
+            "POST",
+            &format!("/api/session/{session_id}/form/{form_id}/reply"),
+            Some(&json!({ "answer": answer })),
+            "form_reply",
+        )
+    }
+
+    pub fn v2_reject_question(&self, session_id: &str, form_id: &str) -> Result<(), DaemonError> {
+        self.v2_send(
+            "DELETE",
+            &format!("/api/session/{session_id}/form/{form_id}"),
+            None,
+            "form_cancel",
         )
     }
 

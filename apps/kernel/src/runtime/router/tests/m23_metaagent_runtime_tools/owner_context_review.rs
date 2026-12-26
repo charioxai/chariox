@@ -258,6 +258,7 @@ async fn human_review(source_project: bool, legacy_local: bool) {
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             });
         let mut command =
             KernelCommand::from_local_request("owner-review-answer", None, None, &request);

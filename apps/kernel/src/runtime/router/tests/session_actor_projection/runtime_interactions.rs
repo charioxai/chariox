@@ -769,6 +769,7 @@ async fn respond_to_interaction_completes_promptly_while_session_lane_is_blocked
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         });
     let answer_command = KernelCommand::from_local_request_with_caller(
         "cmd-answer-under-load",
@@ -881,6 +882,7 @@ async fn respond_to_interaction_builds_at_most_one_session_snapshot() {
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         });
     let answer_command = KernelCommand::from_local_request_with_caller(
         "cmd-answer-single-snapshot",

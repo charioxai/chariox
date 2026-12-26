@@ -72,7 +72,7 @@ export interface RoomSession {
   readonly roomId: string
   readonly state: Store<RoomState>
   /** `closed`: someone else answered first or the prompt expired, which is a normal outcome and not a failure. */
-  answerInteraction(interactionId: string, choiceId: string, customReply?: string): Promise<{ readonly answered: true } | { readonly answered: false; readonly reason: string; readonly closed?: true }>
+  answerInteraction(interactionId: string, choiceId: string, customReply?: string, files?: readonly { readonly name: string; readonly contents_base64: string; readonly mime_type?: string }[]): Promise<{ readonly answered: true } | { readonly answered: false; readonly reason: string; readonly closed?: true }>
   controlSudo(entryId: string, action: "extend" | "revoke"): Promise<{ readonly done: true } | { readonly done: false; readonly reason: string }>
   /** Ends the wait a task is in. The kernel stops what the wait was for and does not wake the agent; the wait's row then says cancelled. */
   cancelWait(taskId: string, startedAtMs: number): Promise<{ readonly done: true } | { readonly done: false; readonly reason: string }>
@@ -1305,7 +1305,7 @@ export function startRoomSession(deps: {
       }
       return rawState
     },
-    async answerInteraction(interactionId, choiceId, customReply) {
+    async answerInteraction(interactionId, choiceId, customReply, files) {
       const waiting = () => state.get().interactions.some(item => item.id === interactionId)
       if (!waiting()) return { answered: false, reason: "This prompt is no longer waiting for an answer." }
       // An answer given while the Room reconnects (a kernel restart, a replaced link) is sent once the Room is back.
@@ -1314,7 +1314,7 @@ export function startRoomSession(deps: {
       if (!ready || !active) return { answered: false, reason: "The machine is not connected. The prompt is still waiting; answer it once the Room is back." }
       if (!waiting()) return { answered: false, closed: true, reason: "This prompt is no longer waiting for an answer." }
       try {
-        const response = record(await active.send<Record<string, unknown>>(respondToInteractionRequest(deps.roomId, interactionId, choiceId, customReply ?? null), { expectedFailure: (_message, code) => code === INTERACTION_CLOSED }))
+        const response = record(await active.send<Record<string, unknown>>(respondToInteractionRequest(deps.roomId, interactionId, choiceId, customReply ?? null, null, files ?? null), { expectedFailure: (_message, code) => code === INTERACTION_CLOSED }))
         if (!response || !("InteractionResponded" in response)) throw new Error("The machine did not confirm the answer.")
       } catch (error) {
         if ((error as { readonly code?: unknown }).code === INTERACTION_CLOSED) {
@@ -1406,7 +1406,7 @@ export function startRoomSession(deps: {
       // Access decisions always need a fresh passkey. Any other critical choice may rest on the owner's remember window, which only the kernel knows: it answers PASSKEY_REQUIRED when the window is closed.
       if (choice?.requiresPasskey && !answer.passkey && interaction && "freshPasskey" in interaction && interaction.freshPasskey) throw new Error(PASSKEY_REQUIRED_TEXT)
       // The passkey goes only with the choice that asks for it; the request is end-to-end encrypted to the kernel.
-      const reply = await link.send<Record<string, unknown>>({ RespondToInteraction: { session_id: deps.roomId, interaction_id: interactionId, choice_id: answer.choiceId, custom_reply: custom ? answer.reply! : null, ...(choice?.requiresPasskey && answer.passkey ? { passkey: answer.passkey } : {}) } }, { expectedFailure: (_message, code) => code === INTERACTION_CLOSED })
+      const reply = await link.send<Record<string, unknown>>({ RespondToInteraction: { session_id: deps.roomId, interaction_id: interactionId, choice_id: answer.choiceId, custom_reply: custom ? answer.reply! : null, ...(choice?.requiresPasskey && answer.passkey ? { passkey: answer.passkey } : {}), ...(answer.files && answer.files.length > 0 ? { files: answer.files } : {}) } }, { expectedFailure: (_message, code) => code === INTERACTION_CLOSED })
         .catch((error: unknown) => {
           if ((error as { readonly code?: unknown }).code === INTERACTION_CLOSED) return null
           const refusal = passkeyRefusal(error instanceof Error ? error.message : String(error)); throw refusal ? new Error(refusal.text) : error

@@ -174,6 +174,7 @@ impl Fixture {
                 custom_reply: None,
                 passkey: passkey.map(crate::local::ApprovalPasskey::new),
                 passkey_remember_minutes: remember,
+                files: None,
             });
         let command = KernelCommand::from_local_request_with_caller(
             format!("answer-{id}-{choice}-{}", rand::random::<u64>()),
@@ -237,6 +238,7 @@ impl Fixture {
                     custom_reply: reply.map(str::to_owned),
                     passkey: None,
                     passkey_remember_minutes: None,
+                    files: None,
                 },
             );
             let command = KernelCommand::from_local_request_with_caller(

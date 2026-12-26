@@ -661,6 +661,7 @@ async fn answer_reply_through_router(
             custom_reply: reply.map(str::to_owned),
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         },
     );
     let command = KernelCommand::from_local_request_with_caller(
@@ -2850,6 +2851,7 @@ async fn row1295_concurrent_question_cards_from_one_agent_stay_independent_and_d
         custom_reply: None,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     };
     let first_request =
         crate::local::LocalDaemonRequest::RespondToInteraction(first_answer.clone());
@@ -2973,6 +2975,7 @@ async fn row1295_concurrent_question_cards_from_one_agent_stay_independent_and_d
             custom_reply: None,
             passkey: None,
             passkey_remember_minutes: None,
+            files: None,
         },
     );
     let perm_err = f

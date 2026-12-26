@@ -1208,6 +1208,7 @@ mod tests {
                     custom_reply: None,
                     passkey: None,
                     passkey_remember_minutes: None,
+                    files: None,
                 },
             )),
             Some(SessionMembershipScope::SessionId("session-1".to_string()))

@@ -205,6 +205,7 @@ fn actions(card: &PersonInboxCard, person_only: &PersonOnly<'_>) -> Vec<InboxCar
                                     custom_reply: None,
                                     passkey: None,
                                     passkey_remember_minutes: None,
+                                    files: None,
                                 },
                             )),
                             takes_reply,

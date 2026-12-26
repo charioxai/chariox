@@ -72,3 +72,87 @@ for (const [route, body, expectedStatus, choice] of [
     } }])
   })
 }
+
+test("row 2409: OpenCode window POST /form/:formId/reply forwards whole answer by field key via kernel", async (t) => {
+  const forwarded: Record<string, unknown>[] = []
+  let upstreamStatus = 204
+  const client = {
+    async send(request: Record<string, unknown>) {
+      if ("NativeProviderServer" in request) {
+        forwarded.push(request)
+        return {
+          NativeProviderServer: {
+            result: { result: "response", status: upstreamStatus, body: upstreamStatus === 204 ? "" : "{\"message\":\"already settled\"}" },
+          },
+        }
+      }
+      throw new Error(`unexpected request ${Object.keys(request)}`)
+    },
+  } as unknown as LocalIpcClient
+  const proxy = await startOpenCodeProxy({
+    password: "made-up",
+    client,
+    sessionId: "home-session",
+    attachmentId: "attachment-1",
+    agentId: "agent-1",
+    inlineLocalAttachments: true,
+    debug: () => {},
+  })
+  proxy.bindProviderRun({
+    id: "run-1",
+    session_id: "home-session",
+    agent_instance_id: "agent-1",
+    adapter_key: "opencode",
+    provider: "opencode",
+    account_profile: "test",
+    model: "opencode/big-pickle",
+    variant: null,
+    usage_tokens_total: null,
+    state: "Running",
+    provider_session_id: "provider-session",
+  })
+  t.after(() => new Promise<void>((resolve) => proxy.server.close(() => resolve())))
+  const proxyAddress = proxy.server.address()
+  assert(proxyAddress && typeof proxyAddress !== "string")
+  const auth = `Basic ${Buffer.from("opencode:made-up").toString("base64")}`
+
+  // Wrong conversation returns 409 without reaching the kernel server bridge.
+  const wrong = await fetch(`http://127.0.0.1:${proxyAddress.port}/api/session/other-session/form/frm-1/reply`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: auth },
+    body: JSON.stringify({ answer: { q0: "Cobalt" } }),
+  })
+  assert.equal(wrong.status, 409)
+  assert.equal(forwarded.length, 0)
+
+  // Skipped first question, everything skipped, and custom text before option all pass through unchanged.
+  for (const payload of [
+    { answer: { q1: ["Mango"] } },
+    { answer: {} },
+    { answer: { q0: ["my text", "Mango"] } },
+  ]) {
+    const res = await fetch(`http://127.0.0.1:${proxyAddress.port}/api/session/provider-session/form/frm-1/reply`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: auth },
+      body: JSON.stringify(payload),
+    })
+    assert.equal(res.status, 204)
+  }
+  assert.deepEqual(
+    forwarded.map((req) => (req.NativeProviderServer as Record<string, unknown>).operation),
+    [
+      { operation: "request", method: "POST", path: "/api/session/provider-session/form/frm-1/reply", body: { answer: { q1: ["Mango"] } } },
+      { operation: "request", method: "POST", path: "/api/session/provider-session/form/frm-1/reply", body: { answer: {} } },
+      { operation: "request", method: "POST", path: "/api/session/provider-session/form/frm-1/reply", body: { answer: { q0: ["my text", "Mango"] } } },
+    ],
+  )
+
+  // Upstream rejection (e.g. already settled) is returned to OpenCode's window rather than faking 204.
+  upstreamStatus = 409
+  const settled = await fetch(`http://127.0.0.1:${proxyAddress.port}/api/session/provider-session/form/frm-1/reply`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: auth },
+    body: JSON.stringify({ answer: { q0: "Cobalt" } }),
+  })
+  assert.equal(settled.status, 409)
+})

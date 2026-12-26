@@ -914,6 +914,7 @@ async fn kernel_websocket_credentials_attribute_critical_approval_audits_to_thei
             custom_reply: None,
             passkey: Some(crate::local::ApprovalPasskey::new(PASSKEY)),
             passkey_remember_minutes: Some(5),
+            files: None,
         });
     let command = KernelCommand::from_local_request_with_caller(
         "remember-seed",
@@ -1064,6 +1065,7 @@ impl ClassAuditKernel {
                     custom_reply: None,
                     passkey: passkey.map(crate::local::ApprovalPasskey::new),
                     passkey_remember_minutes: None,
+                    files: None,
                 },
             ),
         });

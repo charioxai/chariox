@@ -143,7 +143,7 @@ const READS: &[&str] = &[
     "vcs/status",
 ];
 /// What the window may do in the agent's own conversation: mark it as seen, run a command of the
-/// project, shorten the conversation, answer a question of the model.
+/// project, shorten the conversation, or submit a form reply (which closes the mirrored card).
 const OWN_WRITES: &[&str] = &["command", "compact", "form/*/reply", "view"];
 /// A question asked with POST that changes nothing.
 const GOAL_READ: &str = "rpc/opencode.goal/get";

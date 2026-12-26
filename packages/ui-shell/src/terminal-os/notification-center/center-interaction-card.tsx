@@ -67,7 +67,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
   const words = confirming ? confirmTitle : appInstallNotice ? appInstallNotice.oneLine : interaction.payment ? `${asker} wants to pay at ${interaction.payment.origin.replace(/^https:\/\//, "")}` : interaction.title && requestedCommand(interaction.message) ? null : cardText(interaction)
   const sudoLabels = sudo ? [roomName ?? (machineName !== undefined ? sudo.room : null), machineName].filter((value): value is string => Boolean(value)) : []
   const time = formatRecentTimestamp(interaction.requestedAtMs, now)
-  const visibleChoices = interaction.choices.filter(choice => (!unlock || choice.unlock === null) && !(choice.id === "choose_files" && interaction.filePick && actions.grantFiles))
+  const visibleChoices = interaction.choices.filter(choice => (!unlock || choice.unlock === null) && !(choice.id === "choose_files" && interaction.filePick && actions.grantFiles) && !(choice.id === "files" && interaction.fileRequest))
   const leading = leadingChoice(interaction)
 
   const buttons: CenterCardButton[] = []
@@ -139,7 +139,7 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
   // A card with its own summary draws no menu: every button stays in the row.
   const { row, overflow } = summary ? { row: [...split.row, ...split.overflow], overflow: [] } : split
   const hasInlineReply = Boolean(interaction.customChoice && !unlock && !interaction.customChoice.secret)
-  const hasChooseFiles = Boolean(interaction.filePick && actions.grantFiles)
+  const hasChooseFiles = Boolean((interaction.filePick && actions.grantFiles) || interaction.fileRequest)
   const hasFooter = hasInlineReply || hasChooseFiles || row.length > 0 || Boolean(footer)
   return (
     <article key={interaction.id} className="center-card" data-interaction-id={interaction.id} data-interaction-level={interaction.level} data-vault-unlock-card={unlock ? true : undefined} data-vault-payment-card={interaction.payment ? true : undefined} data-app-confirmation-card={confirming ? true : undefined} aria-label={label} aria-busy={pending}>
@@ -182,14 +182,14 @@ export function renderCenterInteractionCard(ctx: InteractionCardRenderContext, p
       {summary ? (hasFooter ? <div className="center-card-foot">
         {hasInlineReply ? <InlineReply key={interaction.id} custom={interaction.customChoice!} word={replyWord(interaction)} primary={leading === undefined} disabled={held || pending} className="center-card-reply" onSend={reply => ctx.onSend({ id: interaction.customChoice!.id }, reply)} /> : null}
         {hasChooseFiles || row.length > 0 ? <div className="center-card-actions">
-          {hasChooseFiles ? <ChooseFilesButton disabled={held || pending} onChosen={ctx.onChooseFiles} /> : null}
+          {hasChooseFiles ? <ChooseFilesButton disabled={held || pending} multiple={interaction.fileRequest ? interaction.fileRequest.multiple : true} accept={interaction.fileRequest?.accept} onChosen={ctx.onChooseFiles} /> : null}
           {row.map(item => item.renderRow())}
         </div> : null}
         {footer}
       </div> : null) : <div className={`center-card-foot${hasFooter ? "" : " is-empty"}`}>
         {hasInlineReply ? <InlineReply key={interaction.id} custom={interaction.customChoice!} word={replyWord(interaction)} primary={leading === undefined} disabled={held || pending} className="center-card-reply" onSend={reply => ctx.onSend({ id: interaction.customChoice!.id }, reply)} /> : null}
         {hasChooseFiles || row.length > 0 ? <div className="center-card-actions">
-          {hasChooseFiles ? <ChooseFilesButton disabled={held || pending} onChosen={ctx.onChooseFiles} /> : null}
+          {hasChooseFiles ? <ChooseFilesButton disabled={held || pending} multiple={interaction.fileRequest ? interaction.fileRequest.multiple : true} accept={interaction.fileRequest?.accept} onChosen={ctx.onChooseFiles} /> : null}
           {row.map(item => item.renderRow())}
         </div> : null}
         {footer}

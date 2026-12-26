@@ -203,6 +203,7 @@ impl KernelRuntimeState {
             choice_id: None,
             reply: None,
             withdrawn: false,
+            files: Vec::new(),
         });
         Ok(Some(receiver))
     }

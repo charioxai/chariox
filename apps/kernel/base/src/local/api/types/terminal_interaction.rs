@@ -22,6 +22,39 @@ pub struct PollRuntimeNoticesRequest {
     pub attachment_id: String,
 }
 
+/// Protocol 1101 (row 2409): one sanitized file supplied by the person in response to an
+/// agent file-request Question card. Never carries a host path; the kernel validates the name
+/// and size, writes a private copy, and hands the agent only that copy's path and metadata.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InteractionFileReply {
+    pub name: String,
+    pub contents_base64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+impl fmt::Debug for InteractionFileReply {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InteractionFileReply")
+            .field("name", &self.name)
+            .field("contents_base64", &"[REDACTED]")
+            .field("mime_type", &self.mime_type)
+            .finish()
+    }
+}
+
+/// Protocol 1101 (row 2409): one file copy materialized by the kernel for the asking agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InteractionDeliveredFile {
+    pub name: String,
+    pub path: String,
+    pub bytes: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RespondToInteractionRequest {
     pub session_id: String,
@@ -37,6 +70,9 @@ pub struct RespondToInteractionRequest {
     /// without it for this many minutes (1 to 15). Off when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub passkey_remember_minutes: Option<u32>,
+    /// Protocol 1101 (row 2409): files chosen by the person to answer a file-request Question card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<InteractionFileReply>>,
 }
 
 /// What an accepted answer did. An answer to a decision someone already closed is an error

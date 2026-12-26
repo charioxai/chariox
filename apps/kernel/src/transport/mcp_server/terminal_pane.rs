@@ -680,6 +680,7 @@ fn answer_for(dialog: &Dialog, result: &Value) -> Option<RespondToInteractionReq
         custom_reply,
         passkey: None,
         passkey_remember_minutes: None,
+        files: None,
     };
     if let (Some(reply_choice), Some(reply)) = (reply_choice, field("reply")) {
         return Some(respond(reply_choice, Some(reply.to_string())));

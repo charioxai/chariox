@@ -55,6 +55,7 @@ fn tap(rig: &Rig, card: &(String, RuntimeInteraction), choice: &str) {
                 custom_reply: None,
                 passkey: None,
                 passkey_remember_minutes: None,
+                files: None,
             },
         ));
 }

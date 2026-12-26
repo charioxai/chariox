@@ -356,3 +356,100 @@ fn a_failure_before_a_reply_is_not_put_on_the_reply_of_the_turn_before() {
         assert_eq!(message, "Second", "{ended}");
     }
 }
+
+#[test]
+fn form_created_translates_into_question_asked_with_single_and_multi_fields() {
+    let mut translation = EventTranslation::default();
+    let payload = serde_json::json!({
+        "type": "form.created",
+        "created": 10,
+        "data": {
+            "form": {
+                "id": "frm_123",
+                "sessionID": "ses_1",
+                "title": "Questions",
+                "metadata": {
+                    "kind": "question",
+                    "tool": { "messageID": "msg_1", "id": "call_1" }
+                },
+                "fields": [
+                    {
+                        "key": "q0",
+                        "title": "Color",
+                        "description": "Pick a color?",
+                        "type": "string",
+                        "options": [
+                            { "value": "Crimson", "label": "Crimson", "description": "Warm red" },
+                            { "value": "Cobalt", "label": "Cobalt" }
+                        ],
+                        "custom": true
+                    },
+                    {
+                        "key": "q1",
+                        "title": "Fruits",
+                        "description": "Pick fruits?",
+                        "type": "multiselect",
+                        "options": [
+                            { "value": "Mango", "label": "Mango" },
+                            { "value": "Plum", "label": "Plum" }
+                        ],
+                        "custom": true
+                    },
+                    {
+                        "key": "q2",
+                        "title": "Web search",
+                        "description": "Allow OpenCode to search the web?",
+                        "type": "boolean",
+                        "custom": false
+                    },
+                    {
+                        "key": "q3",
+                        "title": "Limit",
+                        "description": "Max results?",
+                        "type": "number"
+                    }
+                ]
+            }
+        }
+    })
+    .to_string();
+    let events = translation.translate(&payload);
+    assert_eq!(events.len(), 1);
+    let OpenCodeEvent::QuestionAsked { request } = &events[0] else {
+        panic!("expected QuestionAsked, got {events:?}");
+    };
+    assert_eq!(request.id, "frm_123");
+    assert_eq!(request.session_id, "ses_1");
+    assert_eq!(request.message_id.as_deref(), Some("msg_1"));
+    assert_eq!(request.call_id.as_deref(), Some("call_1"));
+    assert_eq!(request.questions.len(), 4);
+    assert_eq!(request.questions[0].key, "q0");
+    assert_eq!(
+        request.questions[0].field_type,
+        crate::provider::opencode_client::OpenCodeQuestionFieldType::String
+    );
+    assert!(!request.questions[0].multiple);
+    assert_eq!(request.questions[0].options.len(), 2);
+    assert_eq!(
+        request.questions[0].options[0].description.as_deref(),
+        Some("Warm red")
+    );
+    assert_eq!(request.questions[1].key, "q1");
+    assert_eq!(
+        request.questions[1].field_type,
+        crate::provider::opencode_client::OpenCodeQuestionFieldType::MultiSelect
+    );
+    assert!(request.questions[1].multiple);
+    assert_eq!(request.questions[2].key, "q2");
+    assert_eq!(
+        request.questions[2].field_type,
+        crate::provider::opencode_client::OpenCodeQuestionFieldType::Boolean
+    );
+    assert!(!request.questions[2].custom);
+    assert_eq!(request.questions[2].options.len(), 2);
+    assert_eq!(request.questions[3].key, "q3");
+    assert_eq!(
+        request.questions[3].field_type,
+        crate::provider::opencode_client::OpenCodeQuestionFieldType::Number
+    );
+}

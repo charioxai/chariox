@@ -354,6 +354,7 @@ impl CodexClient {
                 choice_id: None,
                 reply: None,
                 withdrawn: false,
+                files: Vec::new(),
             }
         })
     }
@@ -678,6 +679,7 @@ mod tests {
             choice_id: None,
             reply: None,
             withdrawn: false,
+            files: Vec::new(),
         };
         assert_eq!(
             CodexClient::codex_v2_approval_decision(&resolution),

@@ -1148,6 +1148,7 @@ exit 1
                         custom_reply: Some("test-passphrase".into()),
                         passkey: None,
                         passkey_remember_minutes: None,
+                        files: None,
                     },
                 );
                 let source = crate::runtime::command::KernelCommandSource::LocalCli;

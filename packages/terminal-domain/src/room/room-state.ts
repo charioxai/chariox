@@ -105,7 +105,7 @@ export interface RoomDecision {
   readonly custom?: RoomInteractionReply
 }
 /** How the user answers a Room interaction: a fixed choice, or the custom choice with its typed reply. */
-export interface RoomAnswer { readonly choiceId: string; readonly reply?: string; readonly passkey?: string }
+export interface RoomAnswer { readonly choiceId: string; readonly reply?: string; readonly passkey?: string; readonly files?: readonly { readonly name: string; readonly contents_base64: string; readonly mime_type?: string }[] }
 export interface AgentSettings {
   readonly effort: string
   readonly serviceTier?: string
@@ -199,6 +199,8 @@ export interface RoomInteraction {
   readonly appConfirmation?: AppConfirmation
   /** An App's request for files: the browser's own file chooser answers it. */
   readonly filePick?: { readonly operationId: string; readonly installationId?: string }
+  /** Protocol 1101 (row 2409): an agent's request for one or more files on a Question card. */
+  readonly fileRequest?: { readonly multiple: boolean; readonly accept: readonly string[] }
   /** An App's request for a kernel-local folder grant: rendered from the kernel's own interaction card. */
   readonly folderPick?: { readonly operationId: string; readonly installationId?: string; readonly requestedMode?: "read_only" | "read_write" }
   /** An App's clipboard or link offer: Accept sends the dedicated request and does the action here. */
@@ -627,7 +629,14 @@ function readInteractionPresentation(raw: Record<string, unknown>): RoomInteract
   const appConfirmation = isAppConfirmationInteraction(id) ? readAppConfirmation(raw.app_confirmation) : undefined
   const appInstall = appInstallFromWire(raw.app_install)
   const sudoRequest = sudoPresentation(raw.sudo_request)
-  return { cardType: text(raw.card_type), id, agentId, shownInAgentId: text(raw.shown_in_agent_id) || agentId || text(raw.related_agent_id) || null, askerName: text(raw.asker_name) || null, kind: raw.kind === "permission" ? "permission" as const : "choice" as const, level, title: text(raw.title), message, requestedAtMs: typeof raw.requested_at_ms === "number" ? raw.requested_at_ms : 0, choices, customChoice, ...(call ? { call } : {}), ...(requester ? { requester } : {}), ...(browserRegion ? { browserRegion, ...(readRoomBrowserBinding(raw.view) ? { browserRoom: readRoomBrowserBinding(raw.view)! } : {}) } : {}), ...(browserTabId ? { browserTabId } : {}), ...(payment ? { payment } : {}), ...(appConfirmation ? { appConfirmation } : {}), ...(appInstall ? { appInstall } : {}), ...(sudoRequest ? { sudoRequest } : {}), ...readAppRequest(raw) }
+  const rawFileRequest = record(raw.file_request)
+  const fileRequest = rawFileRequest
+    ? {
+      multiple: rawFileRequest.multiple === true,
+      accept: Array.isArray(rawFileRequest.accept) ? rawFileRequest.accept.filter((item): item is string => typeof item === "string" && item.trim().length > 0) : [],
+    }
+    : undefined
+  return { cardType: text(raw.card_type), id, agentId, shownInAgentId: text(raw.shown_in_agent_id) || agentId || text(raw.related_agent_id) || null, askerName: text(raw.asker_name) || null, kind: raw.kind === "permission" ? "permission" as const : "choice" as const, level, title: text(raw.title), message, requestedAtMs: typeof raw.requested_at_ms === "number" ? raw.requested_at_ms : 0, choices, customChoice, ...(call ? { call } : {}), ...(requester ? { requester } : {}), ...(browserRegion ? { browserRegion, ...(readRoomBrowserBinding(raw.view) ? { browserRoom: readRoomBrowserBinding(raw.view)! } : {}) } : {}), ...(browserTabId ? { browserTabId } : {}), ...(payment ? { payment } : {}), ...(appConfirmation ? { appConfirmation } : {}), ...(appInstall ? { appInstall } : {}), ...(sudoRequest ? { sudoRequest } : {}), ...(fileRequest ? { fileRequest } : {}), ...readAppRequest(raw) }
 }
 
 /** The live sudo windows of one Room from the kernel's access-grant list; a malformed entry is left out. */

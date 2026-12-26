@@ -163,6 +163,9 @@ impl KernelRuntimeState {
                 let timeout = Duration::from_secs(
                     interaction.timeout_sec().unwrap_or(900).saturating_add(15),
                 );
+                let file_request = interaction.file_request().cloned();
+                let worker_session_id = session_id.to_string();
+                let worker_agent_id = agent_id.clone();
                 let runtime = self.clone();
                 tokio::spawn(async move {
                     let response = tokio::select! {
@@ -184,11 +187,35 @@ impl KernelRuntimeState {
                             }
                             _ => "timed_out",
                         };
+                        let files = if !resolution.files.is_empty() {
+                            match file_request.as_ref().map(|req| {
+                                runtime.materialize_validated_interaction_files(
+                                    &worker_session_id,
+                                    &worker_agent_id,
+                                    req,
+                                    &resolution.files,
+                                )
+                            }) {
+                                Some(Ok(delivered)) => delivered,
+                                Some(Err(error)) => {
+                                    crate::logging::error_with_fields(
+                                        "runtime.interaction",
+                                        "failed to materialize forwarded interaction files on worker",
+                                        serde_json::json!({"error": error.to_string()}),
+                                    );
+                                    Vec::new()
+                                }
+                                None => Vec::new(),
+                            }
+                        } else {
+                            Vec::new()
+                        };
                         let _ = tx.send(PendingInteractionResolution {
                             status,
                             choice_id: resolution.choice_id,
                             reply: resolution.reply,
                             withdrawn: resolution.withdrawn,
+                            files,
                         });
                     }
                 });
@@ -519,6 +546,33 @@ impl KernelRuntimeState {
         passkey_remember_minutes: Option<u32>,
         connection_class: Option<crate::local::KernelConnectionClass>,
     ) -> Result<crate::local::InteractionOutcome, DaemonError> {
+        self.answer_terminal_runtime_interaction_with_files(
+            session_id,
+            interaction_id,
+            choice_id,
+            custom_reply,
+            None,
+            caller_user_id,
+            passkey,
+            passkey_remember_minutes,
+            connection_class,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn answer_terminal_runtime_interaction_with_files(
+        &self,
+        session_id: &str,
+        interaction_id: &str,
+        choice_id: &str,
+        custom_reply: Option<&str>,
+        files: Option<&[crate::local::InteractionFileReply]>,
+        caller_user_id: Option<&str>,
+        passkey: Option<&crate::local::ApprovalPasskey>,
+        passkey_remember_minutes: Option<u32>,
+        connection_class: Option<crate::local::KernelConnectionClass>,
+    ) -> Result<crate::local::InteractionOutcome, DaemonError> {
         let agent = self.answering_agent();
         // The session passes only a person's own identity. An owner's agent driving the Room
         // through reach answers as the owner its run acts for, which the kernel set on its caller.
@@ -632,13 +686,20 @@ impl KernelRuntimeState {
         } else {
             (None, None, None)
         };
+        let delivered_files = match files {
+            Some(files) => {
+                self.materialize_interaction_files(session_id, interaction_id, choice_id, files)?
+            }
+            None => Vec::new(),
+        };
         let resolved = self
             .owned
-            .resolve_attributed_terminal_runtime_interaction(
+            .resolve_attributed_terminal_runtime_interaction_with_files(
                 session_id,
                 interaction_id,
                 choice_id,
                 custom_reply,
+                delivered_files.clone(),
                 caller_user_id,
                 authorization.verified,
                 connection_class,
@@ -648,6 +709,14 @@ impl KernelRuntimeState {
                 self.owned
                     .closed_interaction_error(session_id, interaction_id, error)
             });
+        if resolved.is_err() {
+            for file in &delivered_files {
+                let _ = std::fs::remove_file(&file.path);
+                if let Some(dir) = std::path::Path::new(&file.path).parent() {
+                    let _ = std::fs::remove_dir(dir);
+                }
+            }
+        }
         // A rejected answer leaves the Vault as it was, whichever path closed the card first.
         if let (Err(_), Some(undo)) = (&resolved, undo) {
             undo.restore();
@@ -803,6 +872,189 @@ impl KernelRuntimeState {
         )
         .await?;
         Ok(Some((reservation, vault_guard, undo)))
+    }
+
+    /// Protocol 1101 (row 2409): validate, sanitize, and write private copies of files chosen by
+    /// the person to answer an agent file-request card. Never accepts host paths or control chars.
+    fn materialize_interaction_files(
+        &self,
+        session_id: &str,
+        interaction_id: &str,
+        choice_id: &str,
+        files: &[crate::local::InteractionFileReply],
+    ) -> Result<Vec<crate::local::InteractionDeliveredFile>, DaemonError> {
+        let err = |message: String| DaemonError::LocalTransport {
+            operation: "respond_to_interaction_files",
+            message,
+        };
+        if choice_id != "files" {
+            return Err(err("Use choice_id `files` when supplying files.".into()));
+        }
+        let session = self.owned.session_store.get_session(session_id)?;
+        let interaction = session
+            .active_interactions()
+            .iter()
+            .find(|item| item.id() == interaction_id)
+            .ok_or_else(|| err("interaction is not active".into()))?;
+        let file_request = interaction
+            .file_request()
+            .ok_or_else(|| err("This card did not ask for files.".into()))?
+            .clone();
+        let agent_id = interaction
+            .agent_id()
+            .ok_or_else(|| err("File requests belong to an agent card.".into()))?
+            .to_string();
+        self.materialize_validated_interaction_files(session_id, &agent_id, &file_request, files)
+    }
+
+    pub fn materialize_validated_interaction_files(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        file_request: &crate::session::RuntimeInteractionFileRequest,
+        files: &[crate::local::InteractionFileReply],
+    ) -> Result<Vec<crate::local::InteractionDeliveredFile>, DaemonError> {
+        use crate::durable_state::app_file_grants::{MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES};
+        use base64::Engine as _;
+
+        let err = |message: String| DaemonError::LocalTransport {
+            operation: "respond_to_interaction_files",
+            message,
+        };
+        if files.is_empty() {
+            return Err(err(
+                "Choose at least one file to answer this request.".into()
+            ));
+        }
+        if !file_request.multiple && files.len() > 1 {
+            return Err(err("This request accepts only one file.".into()));
+        }
+        if files.len() > MAX_FILES {
+            return Err(err(format!("Choose at most {MAX_FILES} files.")));
+        }
+
+        let accept_entries: Vec<String> = file_request
+            .accept
+            .iter()
+            .map(|entry| entry.trim().to_ascii_lowercase())
+            .filter(|entry| !entry.is_empty())
+            .collect();
+        let mut decoded = Vec::with_capacity(files.len());
+        let mut total_bytes: usize = 0;
+        for file in files {
+            let name = file.name.trim();
+            if name.is_empty()
+                || name.len() > 255
+                || name == "."
+                || name == ".."
+                || name.contains(['/', '\\'])
+                || name.chars().any(char::is_control)
+            {
+                return Err(err("One of the selected files has an invalid name.".into()));
+            }
+            let mime_type = file
+                .mime_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| {
+                    !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+                })
+                .map(str::to_string);
+            if !accept_entries.is_empty() {
+                let lower_name = name.to_ascii_lowercase();
+                let lower_mime = mime_type.as_deref().map(str::to_ascii_lowercase);
+                let matched = accept_entries.iter().any(|entry| {
+                    if entry == "*/*" {
+                        true
+                    } else if entry.starts_with('.') {
+                        lower_name.ends_with(entry)
+                    } else if let Some(prefix) = entry.strip_suffix("/*") {
+                        lower_mime
+                            .as_deref()
+                            .is_some_and(|mime| mime.starts_with(&format!("{prefix}/")))
+                    } else if entry.contains('/') {
+                        lower_mime.as_deref() == Some(entry.as_str())
+                    } else {
+                        false
+                    }
+                });
+                if !matched {
+                    return Err(err(format!(
+                        "{name} does not match the requested file types ({}).",
+                        accept_entries.join(", ")
+                    )));
+                }
+            }
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(&file.contents_base64)
+                .map_err(|_| err(format!("Could not decode file contents for {name}.")))?;
+            if bytes.len() > MAX_FILE_BYTES {
+                return Err(err(format!(
+                    "{name} is larger than {} KB. Choose a smaller file.",
+                    MAX_FILE_BYTES / 1024
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(bytes.len());
+            if total_bytes > MAX_TOTAL_BYTES {
+                return Err(err(format!(
+                    "The selected files exceed {} KB total.",
+                    MAX_TOTAL_BYTES / 1024
+                )));
+            }
+            decoded.push((name.to_string(), bytes, mime_type));
+        }
+
+        let root =
+            crate::boundary_helpers::prompt_attachment_materialization::ensure_inline_prompt_attachment_root(
+                session_id, agent_id,
+            )
+            .map_err(|error| err(format!("Could not prepare file directory: {error}")))?;
+        let now_ms = crate::session::unix_epoch_ms();
+        let mut delivered: Vec<crate::local::InteractionDeliveredFile> =
+            Vec::with_capacity(decoded.len());
+        let mut created_dirs: Vec<std::path::PathBuf> = Vec::with_capacity(decoded.len());
+        for (index, (name, bytes, mime_type)) in decoded.into_iter().enumerate() {
+            let slot_dir = root.join(format!("card-file-{now_ms}-{index}"));
+            let path = slot_dir.join(&name);
+            let write_result = (|| -> std::io::Result<()> {
+                #[cfg(unix)]
+                {
+                    use std::io::Write as _;
+                    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+                    std::fs::DirBuilder::new().mode(0o700).create(&slot_dir)?;
+                    let mut handle = std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&path)?;
+                    handle.write_all(&bytes)?;
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::create_dir(&slot_dir)?;
+                    std::fs::write(&path, &bytes)?;
+                }
+                Ok(())
+            })();
+            if let Err(error) = write_result {
+                for existing in &delivered {
+                    let _ = std::fs::remove_file(&existing.path);
+                }
+                for dir in &created_dirs {
+                    let _ = std::fs::remove_dir(dir);
+                }
+                let _ = std::fs::remove_dir(&slot_dir);
+                return Err(err(format!("Could not save file copy for {name}: {error}")));
+            }
+            created_dirs.push(slot_dir);
+            delivered.push(crate::local::InteractionDeliveredFile {
+                name,
+                path: path.display().to_string(),
+                bytes: bytes.len(),
+                mime_type,
+            });
+        }
+        Ok(delivered)
     }
 }
 
