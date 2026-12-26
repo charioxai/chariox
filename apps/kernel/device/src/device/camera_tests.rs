@@ -616,11 +616,16 @@ async fn flash_mode_saved_by_the_app_lights_the_led_for_a_photo_taken_from_the_o
     write_tool(
         "gst-launch-1.0",
         format!(
-            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{log}'; LED='{led}'; out=; stream=0\n\
-             for a in \"$@\"; do case \"$a\" in location=*) out=\"${{a#location=}}\";; fdsink) stream=1;; esac; done\n\
-             if [ $stream = 0 ]; then\n\
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{log}'; LED='{led}'; out=; is_vf=0\n\
+             for a in \"$@\"; do case \"$a\" in location=*) out=\"${{a#location=}}\";; src::stream-role=view-finder) is_vf=1;; esac; done\n\
+             if [ $is_vf = 0 ]; then\n\
                first=$(cat \"$LED\"); sleep 0.1; echo \"photo $first $(cat \"$LED\")\" >> \"$LOG\"\n\
-               printf '\\377\\330\\377\\376\\000\\007photo\\377\\331' > \"$out\"; exit 0\n\
+               if [ -n \"$out\" ]; then\n\
+                 printf '\\377\\330\\377\\376\\000\\007photo\\377\\331' > \"$out\"\n\
+               else\n\
+                 i=0; while [ \"$i\" -lt 8 ]; do printf '\\377\\330\\377\\376\\000\\007photo\\377\\331'; i=$((i+1)); done\n\
+               fi\n\
+               exit 0\n\
              fi\n\
              trap 'exit 0' INT TERM; echo \"viewfinder $(cat \"$LED\")\" >> \"$LOG\"\n\
              while :; do printf '\\377\\330\\377\\300\\000\\013\\010\\002\\200\\001\\150\\001\\001\\021\\000\\377\\331'; sleep 0.02; done",
@@ -896,7 +901,7 @@ fn with_libcamerasrc_installed_the_capture_runs_libcamera_in_its_own_process() {
         std::fs::write(
             &capture,
             format!(
-                "#!/bin/sh\necho \"$@\" > '{}'\nfor a in \"$@\"; do case \"$a\" in location=*) out=\"${{a#location=}}\";; esac; done\nprintf 'JPEGDATA' > \"$out\"\n",
+                "#!/bin/sh\necho \"$@\" > '{}'\nout=''\nfor a in \"$@\"; do case \"$a\" in location=*) out=\"${{a#location=}}\";; esac; done\nif [ -n \"$out\" ]; then\n  printf 'JPEGDATA' > \"$out\"\nelse\n  i=0; while [ \"$i\" -lt 8 ]; do printf '\\377\\330\\377\\376\\000\\007photo\\377\\331'; i=$((i+1)); done\nfi\n",
                 args_file.display()
             ),
         )
@@ -935,10 +940,11 @@ fn with_libcamerasrc_installed_the_capture_runs_libcamera_in_its_own_process() {
                 args.contains("camera-name=/base/soc@0/cci@ac4a000/i2c-bus@1/camera@10"),
                 "{args}"
             );
-            // `libcamerasrc` has no `num-buffers` property (the pipeline would not start on the phone), and the
-            // first pictures are black: the stream ends after 8 pictures with `identity eos-after`.
+            // `libcamerasrc` has no `num-buffers` property (the pipeline would not start on the phone), and still
+            // photos stream JPEGs over `fdsink` up to the bounded ceiling so brightness can settle cleanly.
             assert!(!args.contains("num-buffers"), "{args}");
-            assert!(args.contains("identity eos-after=8"), "{args}");
+            assert!(args.contains("identity eos-after=90"), "{args}");
+            assert!(args.contains("fdsink fd=1"), "{args}");
         }
     }
 }
@@ -1054,7 +1060,7 @@ fn the_viewfinder_is_one_pipeline_per_session_that_closes_when_nobody_asks_or_a_
     write_tool(
         "gst-launch-1.0",
         &format!(
-            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nis_stream=0\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; fdsink) is_stream=1;; esac; done\nif [ \"$is_stream\" -eq 0 ]; then\n  printf 'PHOTO' > \"$loc\"\n  echo photo >> \"$LOG\"\n  exit 0\nfi\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\necho start >> \"$LOG\"\ni=0\nwhile :; do\n  printf '\\377\\330\\377\\376\\000\\015picture%04d\\377\\331' \"$i\"\n  i=$((i+1))\n  sleep 0.01\ndone",
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nis_vf=0\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; src::stream-role=view-finder) is_vf=1;; esac; done\nif [ \"$is_vf\" -eq 0 ]; then\n  if [ -n \"$loc\" ]; then printf 'PHOTO' > \"$loc\"; else i=0; while [ \"$i\" -lt 8 ]; do printf '\\377\\330\\377\\376\\000\\007photo\\377\\331'; i=$((i+1)); done; fi\n  echo photo >> \"$LOG\"\n  exit 0\nfi\ntrap 'echo closed >> \"$LOG\"; exit 0' INT TERM\necho start >> \"$LOG\"\ni=0\nwhile :; do\n  printf '\\377\\330\\377\\376\\000\\015picture%04d\\377\\331' \"$i\"\n  i=$((i+1))\n  sleep 0.01\ndone",
             log.display()
         ),
     );
@@ -1376,7 +1382,7 @@ fn viewfinder_teardown_finishes_before_photo_and_switching_to_pipewire_stops_str
     write_tool(
         "gst-launch-1.0",
         &format!(
-            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nis_stream=0\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; fdsink) is_stream=1;; esac; done\nif [ \"$is_stream\" -eq 0 ]; then\n  echo shot >> \"$LOG\"\n  printf 'JPEG' > \"$loc\"\n  exit 0\nfi\ntrap 'sleep 0.2; echo closed >> \"$LOG\"; exit 0' INT TERM\necho start >> \"$LOG\"\ni=0\nwhile :; do\n  printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n  i=$((i+1))\n  sleep 0.01\ndone",
+            "PATH=\"$PATH:/usr/bin:/bin\"\nLOG='{}'\nloc=''\nis_vf=0\nfor a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; src::stream-role=view-finder) is_vf=1;; esac; done\nif [ \"$is_vf\" -eq 0 ]; then\n  echo shot >> \"$LOG\"\n  if [ -n \"$loc\" ]; then printf 'JPEG' > \"$loc\"; else i=0; while [ \"$i\" -lt 8 ]; do printf '\\377\\330\\377\\376\\000\\007photo\\377\\331'; i=$((i+1)); done; fi\n  exit 0\nfi\ntrap 'sleep 0.2; echo closed >> \"$LOG\"; exit 0' INT TERM\necho start >> \"$LOG\"\ni=0\nwhile :; do\n  printf '\\377\\330\\377\\376\\000\\013frame%04d\\377\\331' \"$i\"\n  i=$((i+1))\n  sleep 0.01\ndone",
             log.display()
         ),
     );
@@ -2212,12 +2218,12 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
              LOG='{}'\n\
              PARGS='{}'\n\
              loc=''\n\
-             is_stream=0\n\
-             for a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; fdsink) is_stream=1;; esac; done\n\
-             if [ \"$is_stream\" -eq 0 ]; then\n\
+             is_vf=0\n\
+             for a in \"$@\"; do case \"$a\" in location=*) loc=\"${{a#location=}}\";; src::stream-role=view-finder) is_vf=1;; esac; done\n\
+             if [ \"$is_vf\" -eq 0 ]; then\n\
                echo \"$@\" > \"$PARGS\"\n\
                echo photo >> \"$LOG\"\n\
-               printf '\\377\\330\\377\\376\\000\\007photo\\377\\331' > \"$loc\"\n\
+               if [ -n \"$loc\" ]; then printf '\\377\\330\\377\\376\\000\\007photo\\377\\331' > \"$loc\"; else i=0; while [ \"$i\" -lt 8 ]; do printf '\\377\\330\\377\\376\\000\\007photo\\377\\331'; i=$((i+1)); done; fi\n\
                exit 0\n\
              fi\n\
              trap 'echo closed >> \"$LOG\"; exit 0' INT TERM\n\
@@ -2402,8 +2408,8 @@ async fn start_viewfinder_and_capture_photo_prewarm_stream_and_encode_quality_85
     assert_eq!((item.width, item.height), (720, 1280));
     let args = std::fs::read_to_string(&photo_args).unwrap();
     assert!(
-        args.contains("jpegenc quality=85") && args.contains("eos-after=8"),
-        "dedicated photo capture should encode at quality=85 with 8 settle frames: {args}"
+        args.contains("jpegenc quality=85") && args.contains("eos-after=90"),
+        "dedicated photo capture should encode at quality=85 with bounded brightness-settled stream: {args}"
     );
     let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
     while count_event("start") < 2 && std::time::Instant::now() < deadline2 {
@@ -2767,13 +2773,14 @@ fn single_stream_viewfinder_caps_size_fps_single_scaler_and_threads_without_tran
              ARGS='{}'\n\
              echo \"$@\" > \"$ARGS\"\n\
              loc=''\n\
+             is_vf=0\n\
              for a in \"$@\"; do\n\
                if [ \"$a\" = \"jpegdec\" ]; then echo transcode >> \"$LOG\"; exit 1; fi\n\
-               case \"$a\" in location=*) loc=\"${{a#location=}}\";; esac\n\
+               case \"$a\" in location=*) loc=\"${{a#location=}}\";; src::stream-role=view-finder) is_vf=1;; esac\n\
              done\n\
-             if [ -n \"$loc\" ]; then\n\
+             if [ \"$is_vf\" -eq 0 ]; then\n\
                echo dedicated_photo >> \"$LOG\"\n\
-               cat '{}' > \"$loc\"\n\
+               if [ -n \"$loc\" ]; then cat '{}' > \"$loc\"; else i=0; while [ \"$i\" -lt 8 ]; do cat '{}'; i=$((i+1)); done; fi\n\
                exit 0\n\
              fi\n\
              echo stream_start >> \"$LOG\"\n\
@@ -2784,6 +2791,7 @@ fn single_stream_viewfinder_caps_size_fps_single_scaler_and_threads_without_tran
              done\n",
             events_log.display(),
             args_log.display(),
+            prev_path.display(),
             prev_path.display(),
             prev_path.display(),
         ),
@@ -3601,4 +3609,404 @@ async fn a_changed_setting_wakes_who_waits_for_the_camera() {
     );
     changed.unwrap();
     assert!(woken.0 && woken.1 > before, "{woken:?}");
+}
+
+/// Build a valid minimal 8x8 grayscale baseline JPEG with a constant luminance `luma` (0..=255),
+/// using Q[0]=1 and minimal 1-symbol DC/AC Huffman tables so `jpeg_mean_luma` decodes exact DC.
+fn synthetic_solid_luma_jpeg(luma: u8) -> Vec<u8> {
+    let dc_val = (i32::from(luma) - 128) * 8;
+    let abs = dc_val.unsigned_abs();
+    let (s, extra_bits) = if dc_val == 0 {
+        (0u8, 0u32)
+    } else {
+        let bits = (32 - abs.leading_zeros()) as u8;
+        let encoded = if dc_val > 0 {
+            abs
+        } else {
+            ((1u32 << bits) - 1) - abs
+        };
+        (bits, encoded)
+    };
+    let mut out = vec![0xFF, 0xD8]; // SOI
+                                    // DQT: table 0, 8-bit, all 1s (Q[0] = 1)
+    out.extend_from_slice(&[0xFF, 0xDB, 0x00, 0x43, 0x00]);
+    out.extend_from_slice(&[1u8; 64]);
+    // SOF0: 8-bit, 8x8, 1 component (id=1, 1x1, qt=0)
+    out.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x08, 0x00, 0x08, 0x01, 0x01, 0x11, 0x00,
+    ]);
+    // DHT DC table 0: 1 symbol of length 1 -> code `0` maps to `s`
+    out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x00, 1]);
+    out.extend_from_slice(&[0u8; 15]);
+    out.push(s);
+    // DHT AC table 0: 1 symbol of length 1 -> code `0` maps to 0x00 (EOB)
+    out.extend_from_slice(&[0xFF, 0xC4, 0x00, 0x14, 0x10, 1]);
+    out.extend_from_slice(&[0u8; 15]);
+    out.push(0x00);
+    // SOS: 1 component (id=1, dc=0, ac=0)
+    out.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00]);
+    // Bitstream: DC huff `0` (1 bit) + extra_bits (`s` bits) + AC EOB `0` (1 bit), padded with 1s.
+    let mut bit_buf = 0u32;
+    let mut bit_len = 0u8;
+    fn push_bits(val: u32, n: u8, bit_buf: &mut u32, bit_len: &mut u8, dst: &mut Vec<u8>) {
+        for i in (0..n).rev() {
+            *bit_buf = (*bit_buf << 1) | ((val >> i) & 1);
+            *bit_len += 1;
+            if *bit_len == 8 {
+                let b = (*bit_buf & 0xFF) as u8;
+                dst.push(b);
+                if b == 0xFF {
+                    dst.push(0x00);
+                }
+                *bit_buf = 0;
+                *bit_len = 0;
+            }
+        }
+    }
+    push_bits(0, 1, &mut bit_buf, &mut bit_len, &mut out);
+    if s > 0 {
+        push_bits(extra_bits, s, &mut bit_buf, &mut bit_len, &mut out);
+    }
+    push_bits(0, 1, &mut bit_buf, &mut bit_len, &mut out);
+    if bit_len > 0 {
+        let pad = 8 - bit_len;
+        push_bits((1u32 << pad) - 1, pad, &mut bit_buf, &mut bit_len, &mut out);
+    }
+    out.extend_from_slice(&[0xFF, 0xD9]); // EOI
+    out
+}
+
+#[test]
+fn row2471_exposure_settler_recorded_series_lamplight_dark_and_already_settled() {
+    use super::camera_settle::{
+        jpeg_mean_luma, PhotoExposureSettler, SettleDecision, PHOTO_MAX_SETTLE_WAIT,
+    };
+
+    // 1. Verify pure-Rust JPEG DC luma accuracy across dark/lamplight/daylight values.
+    for expected in [17u8, 42, 117, 200] {
+        let jpg = synthetic_solid_luma_jpeg(expected);
+        let got = jpeg_mean_luma(&jpg).expect("valid baseline JPEG must decode mean luma");
+        assert!(
+            (got - f32::from(expected)).abs() <= 1.0,
+            "expected luma ~{expected}, got {got}"
+        );
+    }
+
+    // 2. Lamplight series (recorded OnePlus 6 ramp: frame 8 is ~42/255, settled is ~117/255):
+    //    must NOT stop at frame 8 and must take once brightness stands still near 117/255.
+    let lamplight = [
+        0.0f32, 0.0, 0.0, 17.0, 25.0, 34.0, 42.0, 52.0, 63.0, 75.0, 88.0, 100.0, 110.0, 115.0,
+        117.0, 117.5, 117.2, 117.1,
+    ];
+    let mut settler = PhotoExposureSettler::default();
+    let mut chosen = None;
+    for (idx, &luma) in lamplight.iter().enumerate() {
+        let frame = (idx + 1) as u32;
+        let elapsed = Duration::from_millis(u64::from(frame - 1) * 44);
+        if settler.observe(frame, elapsed, Some(luma)) == SettleDecision::TakeNow {
+            chosen = Some((frame, luma, elapsed));
+            break;
+        }
+    }
+    let (frame, luma, elapsed) = chosen.expect("lamplight series must settle");
+    assert!(
+        frame > 8 && luma >= 115.0 && elapsed < PHOTO_MAX_SETTLE_WAIT,
+        "lamplight must wait past frame 8 (42/255) until settled (~117/255): frame={frame} luma={luma} elapsed={elapsed:?}"
+    );
+
+    // 3. Already-settled series (daylight / warm sensor): must finish at frame 8 with 0 added delay.
+    let already_settled = [120.0f32, 120.4, 119.8, 120.1, 120.0, 120.2, 119.9, 120.0];
+    let mut settled_state = PhotoExposureSettler::default();
+    let mut settled_frame = None;
+    for (idx, &luma) in already_settled.iter().enumerate() {
+        let frame = (idx + 1) as u32;
+        let elapsed = Duration::from_millis(u64::from(frame - 1) * 33);
+        if settled_state.observe(frame, elapsed, Some(luma)) == SettleDecision::TakeNow {
+            settled_frame = Some(frame);
+            break;
+        }
+    }
+    assert_eq!(
+        settled_frame,
+        Some(8),
+        "already-settled scene must take at frame 8 with zero added delay"
+    );
+
+    // 4. Dark room (flat 17/255 studio black): must NOT hang, finishes cleanly <= 2.5 s.
+    let mut dark_state = PhotoExposureSettler::default();
+    let mut dark_chosen = None;
+    for frame in 1..=90u32 {
+        let luma = if frame <= 3 { 0.0 } else { 17.0 };
+        let elapsed = Duration::from_millis(u64::from(frame - 1) * 44);
+        if dark_state.observe(frame, elapsed, Some(luma)) == SettleDecision::TakeNow {
+            dark_chosen = Some((frame, elapsed));
+            break;
+        }
+    }
+    let (dark_frame, dark_elapsed) = dark_chosen.expect("dark room must not hang");
+    assert!(
+        dark_frame > 8 && dark_elapsed <= PHOTO_MAX_SETTLE_WAIT,
+        "dark room must settle cleanly within cap: frame={dark_frame} elapsed={dark_elapsed:?}"
+    );
+
+    // 5. Perpetually climbing scene: hard cap at 2.5 s takes what it has and never hangs.
+    let mut slow_state = PhotoExposureSettler::default();
+    let mut slow_chosen = None;
+    for frame in 1..=90u32 {
+        let luma = (f32::from(frame as u16) * 5.0).min(240.0);
+        let elapsed = Duration::from_millis(u64::from(frame - 1) * 150);
+        if slow_state.observe(frame, elapsed, Some(luma)) == SettleDecision::TakeNow {
+            slow_chosen = Some((frame, elapsed));
+            break;
+        }
+    }
+    let (_, slow_elapsed) = slow_chosen.expect("slow ramp must hit 2.5 s cap");
+    assert!(
+        slow_elapsed >= PHOTO_MAX_SETTLE_WAIT && slow_elapsed < Duration::from_secs(3),
+        "slow ramp must terminate at 2.5 s cap: {slow_elapsed:?}"
+    );
+}
+
+#[test]
+fn row2471_libcamerasrc_photo_waits_for_lamplight_settle_end_to_end() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use super::camera_settle::jpeg_mean_luma;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = TestTempDir::new("camera-row2471-lamplight");
+    let led = temp.path().join("led");
+    std::fs::write(&led, "0").unwrap();
+    let (tools, _seen) = fake_camera_tools(temp.path(), &led);
+    let bin = std::path::PathBuf::from(&tools);
+    let inspect = bin.join("gst-inspect-1.0");
+    std::fs::write(&inspect, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&inspect, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Write a recorded lamplight JPEG sequence: frame 8 is dark (42/255), frames 14..18 settle at 117/255.
+    let sequence = [
+        17u8, 17, 17, 22, 28, 34, 38, 42, 54, 68, 82, 96, 108, 115, 117, 117, 117, 117,
+    ];
+    let stream_file = temp.path().join("lamplight-stream.mjpg");
+    let mut stream_bytes = Vec::new();
+    for &y in &sequence {
+        stream_bytes.extend_from_slice(&synthetic_solid_luma_jpeg(y));
+    }
+    std::fs::write(&stream_file, &stream_bytes).unwrap();
+
+    let gst = bin.join("gst-launch-1.0");
+    std::fs::write(
+        &gst,
+        format!(
+            "#!/bin/sh\nPATH=\"$PATH:/usr/bin:/bin\"\ntrap 'exit 0' INT TERM\ncat '{}'\ni=0; while [ \"$i\" -lt 100 ]; do sleep 0.05; i=$((i+1)); done\n",
+            stream_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gst, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let backend = LinuxCameraBackend::new(
+        Some(temp.path().to_path_buf()),
+        Some(tools),
+        Duration::from_secs(10),
+    )
+    .with_quirks(reference_pack_quirks())
+    .with_flash_leds(Vec::new());
+    let front = backend
+        .discover_cameras()
+        .unwrap()
+        .into_iter()
+        .find(|camera| camera.name == "Front Camera (imx371)")
+        .unwrap();
+    let out_path = temp.path().join("selfie.jpg");
+    let t0 = std::time::Instant::now();
+    backend
+        .capture_photo(
+            &front,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+            &out_path,
+        )
+        .unwrap();
+    let elapsed = t0.elapsed();
+    let saved = std::fs::read(&out_path).unwrap();
+    let saved_luma = jpeg_mean_luma(&saved).expect("saved photo must be a valid JPEG");
+    assert!(
+        saved_luma >= 115.0,
+        "lamplight photo must save settled ~117/255 frame, not frame 8 (42/255): got {saved_luma}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "must stop stream as soon as brightness settles instead of waiting for sleep/EOF: {elapsed:?}"
+    );
+}
+
+#[test]
+fn row2471_review_regressions_malformed_sof_slow_cross_early_exit_and_epipe_free_teardown() {
+    use super::camera::CameraBackend;
+    use super::camera_linux::LinuxCameraBackend;
+    use super::camera_settle::{jpeg_mean_luma, PhotoExposureSettler, SettleDecision};
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. P2 #4: malformed SOF0 declaring num_comp = 5 must return None (never panic).
+    let mut bad_sof = vec![0xFF, 0xD8, 0xFF, 0xDB, 0x00, 0x43, 0x00];
+    bad_sof.extend_from_slice(&[1u8; 64]);
+    // SOF0 with 5 components (length = 2 + 6 + 5*3 = 23 = 0x0017)
+    bad_sof.extend_from_slice(&[
+        0xFF, 0xC0, 0x00, 0x17, 0x08, 0x00, 0x08, 0x00, 0x08, 0x05, 1, 0x11, 0, 2, 0x11, 0, 3,
+        0x11, 0, 4, 0x11, 0, 5, 0x11, 0,
+    ]);
+    bad_sof.extend_from_slice(&[0xFF, 0xD9]);
+    assert_eq!(
+        jpeg_mean_luma(&bad_sof),
+        None,
+        "SOF0 with num_comp > 4 must return None without panicking"
+    );
+
+    // 2. P3 #5: slow ramp crossing above PHOTO_DARK_FLOOR_LUMA (20.0) in <2.0 steps must NOT
+    //    carry over dark-floor stability and stop on the first frame > 20.0.
+    let slow_cross = [
+        17.0f32, 17.0, 17.0, 17.0, 17.0, 17.0, 18.5, 20.2, 21.8, 25.0, 35.0, 55.0, 80.0, 100.0,
+        100.5, 100.2, 100.3,
+    ];
+    let mut settler = PhotoExposureSettler::default();
+    let mut chosen = None;
+    for (idx, &luma) in slow_cross.iter().enumerate() {
+        let frame = (idx + 1) as u32;
+        let elapsed = Duration::from_millis(u64::from(frame - 1) * 44);
+        if settler.observe(frame, elapsed, Some(luma)) == SettleDecision::TakeNow {
+            chosen = Some((frame, luma));
+            break;
+        }
+    }
+    let (frame, luma) = chosen.expect("slow-crossing ramp must settle at peak");
+    assert!(
+        luma >= 99.0 && frame >= 16,
+        "must reset dark-floor stability when crossing 20.0/255: stopped early at frame={frame} luma={luma}"
+    );
+
+    // 3. P2 #3: early gst-launch-1.0 failure after emitting 2 dark frames must return Err and NOT save.
+    let temp_err = TestTempDir::new("camera-row2471-early-fail");
+    let led_err = temp_err.path().join("led");
+    std::fs::write(&led_err, "0").unwrap();
+    let (tools_err, _seen) = fake_camera_tools(temp_err.path(), &led_err);
+    let bin_err = std::path::PathBuf::from(&tools_err);
+    std::fs::write(bin_err.join("gst-inspect-1.0"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(
+        bin_err.join("gst-inspect-1.0"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let dark_two = temp_err.path().join("dark2.mjpg");
+    let mut two_bytes = synthetic_solid_luma_jpeg(17);
+    two_bytes.extend_from_slice(&synthetic_solid_luma_jpeg(17));
+    std::fs::write(&dark_two, &two_bytes).unwrap();
+    let gst_err = bin_err.join("gst-launch-1.0");
+    std::fs::write(
+        &gst_err,
+        format!(
+            "#!/bin/sh\nPATH=\"$PATH:/usr/bin:/bin\"\ncat '{}'\necho 'sensor pipeline error' >&2\nexit 1\n",
+            dark_two.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gst_err, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let backend_err = LinuxCameraBackend::new(
+        Some(temp_err.path().to_path_buf()),
+        Some(tools_err),
+        Duration::from_secs(10),
+    )
+    .with_quirks(reference_pack_quirks())
+    .with_flash_leds(Vec::new());
+    let front_err = backend_err
+        .discover_cameras()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "Front Camera (imx371)")
+        .unwrap();
+    let err_out = temp_err.path().join("should-not-exist.jpg");
+    let res = backend_err.capture_photo(
+        &front_err,
+        CameraResolution {
+            width: 1280,
+            height: 720,
+        },
+        10,
+        CameraFlashMode::Off,
+        &err_out,
+    );
+    assert!(
+        res.is_err(),
+        "early non-zero gst-launch exit after 2 dark frames must fail, not silently succeed"
+    );
+    assert!(
+        !err_out.exists(),
+        "failed early capture must not leave a saved photo on disk"
+    );
+
+    // 4. P2 #2: stdout_reader keeps draining stdout after TakeNow so child receives clean SIGINT
+    //    instead of dying from SIGPIPE/EPIPE while streaming large frames.
+    let temp_pipe = TestTempDir::new("camera-row2471-graceful-teardown");
+    let led_pipe = temp_pipe.path().join("led");
+    std::fs::write(&led_pipe, "0").unwrap();
+    let (tools_pipe, _seen) = fake_camera_tools(temp_pipe.path(), &led_pipe);
+    let bin_pipe = std::path::PathBuf::from(&tools_pipe);
+    std::fs::write(bin_pipe.join("gst-inspect-1.0"), "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(
+        bin_pipe.join("gst-inspect-1.0"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let settled_frame = temp_pipe.path().join("settled.jpg");
+    std::fs::write(&settled_frame, synthetic_solid_luma_jpeg(120)).unwrap();
+    let pad_blob = temp_pipe.path().join("pad256k.bin");
+    std::fs::write(&pad_blob, vec![0xAAu8; 256 * 1024]).unwrap();
+    let signal_log = temp_pipe.path().join("signal.log");
+    let gst_pipe = bin_pipe.join("gst-launch-1.0");
+    std::fs::write(
+        &gst_pipe,
+        format!(
+            "#!/bin/sh\nPATH=\"$PATH:/usr/bin:/bin\"\nSIGLOG='{}'\ntrap 'echo sigint >> \"$SIGLOG\"; exit 0' INT\ntrap 'echo sigpipe >> \"$SIGLOG\"; exit 141' PIPE\ni=0\nwhile [ \"$i\" -lt 8 ]; do cat '{}'; i=$((i+1)); done\n# Keep streaming >256 KiB until SIGINT arrives; an early closed pipe would trigger SIGPIPE.\nwhile :; do cat '{}' || {{ echo write_err >> \"$SIGLOG\"; exit 1; }}; sleep 0.02; done\n",
+            signal_log.display(),
+            settled_frame.display(),
+            pad_blob.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gst_pipe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let backend_pipe = LinuxCameraBackend::new(
+        Some(temp_pipe.path().to_path_buf()),
+        Some(tools_pipe),
+        Duration::from_secs(10),
+    )
+    .with_quirks(reference_pack_quirks())
+    .with_flash_leds(Vec::new());
+    let front_pipe = backend_pipe
+        .discover_cameras()
+        .unwrap()
+        .into_iter()
+        .find(|c| c.name == "Front Camera (imx371)")
+        .unwrap();
+    let pipe_out = temp_pipe.path().join("graceful.jpg");
+    backend_pipe
+        .capture_photo(
+            &front_pipe,
+            CameraResolution {
+                width: 1280,
+                height: 720,
+            },
+            10,
+            CameraFlashMode::Off,
+            &pipe_out,
+        )
+        .unwrap();
+    let sigs = std::fs::read_to_string(&signal_log).unwrap_or_default();
+    assert!(
+        sigs.contains("sigint") && !sigs.contains("sigpipe") && !sigs.contains("write_err"),
+        "stdout_reader must keep draining until SIGINT teardown completes without SIGPIPE/EPIPE: {sigs:?}"
+    );
 }
