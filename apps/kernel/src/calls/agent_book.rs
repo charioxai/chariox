@@ -709,6 +709,7 @@ impl CallService {
                 );
             }
         }
+        let (uplink_sample_rate_hz, uplink_channels) = (handle.sample_rate_hz, handle.channels);
         let (open_done_tx, open_done_rx) = tokio::sync::watch::channel(false);
         let call_id = tracked.snapshot.call_id.clone();
         self.pending_voice_opens
@@ -763,8 +764,8 @@ impl CallService {
                 parts.sink,
                 &arecord_binary,
                 &uplink_pcm,
-                handle.sample_rate_hz,
-                handle.channels,
+                uplink_sample_rate_hz,
+                uplink_channels,
                 Arc::clone(&self.bridge),
             );
         }

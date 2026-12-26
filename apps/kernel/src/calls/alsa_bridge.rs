@@ -293,7 +293,6 @@ impl UplinkLevelTap {
                 capture.terminate();
             })
             .map_err(|error| {
-                capture.terminate();
                 super::refuse(
                     "calls_audio_capture_failed",
                     format!("Cannot start uplink level monitor thread: {error}."),
