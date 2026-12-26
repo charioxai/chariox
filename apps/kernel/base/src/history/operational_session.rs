@@ -368,6 +368,43 @@ impl OperationalHistoryStore {
             })
     }
 
+    /// The latest sequence where `provider_session_id` answered `agent_id` in
+    /// `session_id` (including answers reconciled from the provider's external
+    /// transcript). Returns `None` if this session never answered or its
+    /// answers have been pruned by retention.
+    pub fn load_latest_provider_session_output_sequence(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        provider_session_id: &str,
+    ) -> Result<Option<u64>, DaemonError> {
+        self.delay_read_if_configured();
+        let connection = self.lock_read_connection(Some(session_id))?;
+        connection
+            .query_row(
+                "SELECT sequence
+                 FROM history_events
+                 WHERE session_id = ?1
+                   AND agent_id = ?2
+                   AND kind = 'provider_output'
+                   AND (
+                       json_extract(event_json, '$.provider_session_id') = ?3
+                       OR json_extract(event_json, '$.metadata.external_provider_session_id') = ?3
+                   )
+                 ORDER BY sequence DESC
+                 LIMIT 1",
+                params![session_id, agent_id, provider_session_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map(|sequence| sequence.map(|value| value as u64))
+            .map_err(|error| DaemonError::SessionHistoryFailed {
+                session_id: Some(session_id.to_string()),
+                operation: "load latest provider session output sequence",
+                message: error.to_string(),
+            })
+    }
+
     pub fn load_session_events_for_agent_sequence_range(
         &self,
         session_id: &str,
@@ -853,6 +890,29 @@ impl OperationalHistoryStore {
         agent_id: &str,
         max_bytes: usize,
     ) -> Result<(Vec<HistoryEvent>, bool), DaemonError> {
+        self.load_newest_agent_events_since(session_id, agent_id, None, max_bytes)
+    }
+
+    /// The agent's newest events strictly after `after_sequence`, oldest first,
+    /// up to about `max_bytes` of stored event data, and whether older events
+    /// after `after_sequence` were left out.
+    pub fn load_newest_agent_events_after_sequence(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        after_sequence: u64,
+        max_bytes: usize,
+    ) -> Result<(Vec<HistoryEvent>, bool), DaemonError> {
+        self.load_newest_agent_events_since(session_id, agent_id, Some(after_sequence), max_bytes)
+    }
+
+    fn load_newest_agent_events_since(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        after_sequence: Option<u64>,
+        max_bytes: usize,
+    ) -> Result<(Vec<HistoryEvent>, bool), DaemonError> {
         self.delay_read_if_configured();
         #[cfg(any(test, feature = "test-support"))]
         self.count_agent_history_load();
@@ -867,12 +927,18 @@ impl OperationalHistoryStore {
         let mut statement = connection
             .prepare(
                 "SELECT event_json FROM history_events
-                 WHERE session_id = ?1 AND agent_id = ?2
+                 WHERE session_id = ?1
+                   AND agent_id = ?2
+                   AND (?3 IS NULL OR sequence > ?3)
                  ORDER BY sequence DESC",
             )
             .map_err(failed("prepare newest operational history load"))?;
         let mut rows = statement
-            .query(params![session_id, agent_id])
+            .query(params![
+                session_id,
+                agent_id,
+                after_sequence.map(|sequence| sequence as i64)
+            ])
             .map_err(failed("load newest operational history events"))?;
         let (mut events, mut bytes) = (Vec::new(), 0);
         while let Some(row) = rows
