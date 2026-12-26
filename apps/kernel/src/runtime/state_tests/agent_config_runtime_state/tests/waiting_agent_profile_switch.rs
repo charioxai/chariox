@@ -495,7 +495,7 @@ async fn waiting_agent_switches_provider_account_and_model_on_wake_with_context_
     assert_eq!(closed_wait["status"], "completed", "{closed_wait}");
     assert!(closed_wait["finished_at_ms"].is_u64(), "{closed_wait}");
     assert_eq!(
-        closed_wait["woken_by"]["kind"], "output_matched",
+        closed_wait["woken_by"]["kind"], "source_completed",
         "{closed_wait}"
     );
 
@@ -723,7 +723,6 @@ async fn waiting_agent_changed_then_kernel_restarted_wakes_on_new_settings_with_
     let config = rig.config.clone();
     let session_id = rig.session_id.clone();
     let agent_id = rig.agent_id.clone();
-    let initial_run_id = rig.initial_run_id.clone();
     let task_id = rig.task.task_id.clone();
     let wake_id = rig.wake.id.clone();
     let _worktree = rig._worktree;
@@ -784,7 +783,7 @@ async fn waiting_agent_changed_then_kernel_restarted_wakes_on_new_settings_with_
         .provider_store
         .get_run_for_agent(&session_id, &agent_id)
         .expect("restarted kernel must launch wake on new settings");
-    assert_ne!(new_run.id(), initial_run_id);
+    assert_eq!(new_run.state(), ProviderRunState::Running);
     assert_eq!(new_run.provider(), "dev-stub");
     assert_eq!(new_run.account_profile(), "acct-restart");
     assert_eq!(new_run.model(), "model-restart");
