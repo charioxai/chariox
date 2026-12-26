@@ -312,3 +312,186 @@ fn new_standing_sends_blocks_opt_out_deletion_under_auto_reply_default() {
     };
     assert!(new_standing_sends(&current, &lower_default).is_empty());
 }
+
+#[tokio::test]
+async fn row2534_uncertain_send_settles_on_late_follow_up_and_never_resends_itself() {
+    let (_dir, store) = test_store();
+    let backend = Arc::new(MockSmsBackend::capable("Qualcomm SDM845"));
+    let service = MessagesService::new(backend.clone(), store.clone());
+
+    // 1. Late Sent answer after initial handover returns Uncertain.
+    let (tx_sent, rx_sent) = tokio::sync::oneshot::channel();
+    backend.uncertain_next_send(Some(rx_sent));
+    let (msg_sent, thread_sent) = service
+        .send_message(
+            "owner-1",
+            "+15550002534",
+            "Late sent body",
+            SmsSenderKind::Person,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(msg_sent.state, SmsDeliveryState::Uncertain);
+    assert_eq!(msg_sent.error_code.as_deref(), Some(UNCERTAIN_SMS_CODE));
+    assert_eq!(
+        msg_sent.error_message.as_deref(),
+        Some(UNCERTAIN_SMS_MESSAGE)
+    );
+    assert!(backend.deleted_paths().is_empty());
+
+    let mut rev_rx = service.subscribe_changes();
+    tx_sent.send(sms_backend::LateSmsOutcome::Sent).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), rev_rx.changed())
+        .await
+        .expect("late Sent bumps revision")
+        .unwrap();
+    let (_, msgs) = service
+        .get_thread("owner-1", &thread_sent.thread_id, None, None)
+        .unwrap();
+    assert_eq!(msgs[0].state, SmsDeliveryState::Sent);
+    assert_eq!(msgs[0].error_code, None);
+    assert_eq!(msgs[0].error_message, None);
+    assert_eq!(backend.deleted_paths().len(), 1);
+    assert_eq!(backend.sent_messages().len(), 1);
+
+    // 2. Late explicit refusal transitions Uncertain -> Failed and deletes modem slot.
+    let (tx_fail, rx_fail) = tokio::sync::oneshot::channel();
+    backend.uncertain_next_send(Some(rx_fail));
+    let (msg_fail, thread_fail) = service
+        .send_message(
+            "owner-1",
+            "+15550002535",
+            "Late refused body",
+            SmsSenderKind::Person,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(msg_fail.state, SmsDeliveryState::Uncertain);
+
+    let mut rev_rx = service.subscribe_changes();
+    tx_fail
+        .send(sms_backend::LateSmsOutcome::Failed {
+            code: "messages_send_failed".into(),
+            message: "Network rejected".into(),
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), rev_rx.changed())
+        .await
+        .expect("late Failed bumps revision")
+        .unwrap();
+    let (_, msgs) = service
+        .get_thread("owner-1", &thread_fail.thread_id, None, None)
+        .unwrap();
+    assert_eq!(msgs[0].state, SmsDeliveryState::Failed);
+    assert_eq!(msgs[0].error_code.as_deref(), Some("messages_send_failed"));
+    assert_eq!(backend.deleted_paths().len(), 2);
+    assert_eq!(backend.sent_messages().len(), 2);
+}
+
+#[tokio::test]
+async fn row2534_uncertain_send_reconciles_after_signal_and_restart_and_stays_uncertain_if_gone() {
+    let (_dir, store) = test_store();
+    let backend = Arc::new(MockSmsBackend::capable("Qualcomm SDM845"));
+    let service = MessagesService::new(backend.clone(), store.clone());
+
+    // Message A: late confirmation via Outbound signal (e.g. 60s PropertiesChanged after D-Bus NoReply).
+    backend.uncertain_next_send(None);
+    let (msg_a, thread_a) = service
+        .send_message(
+            "owner-1",
+            "+15550002536",
+            "Signal confirmed",
+            SmsSenderKind::Person,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(msg_a.state, SmsDeliveryState::Uncertain);
+    let path_a = backend.sent_messages()[0].0.clone();
+
+    let changed = service
+        .apply_outbound_modem_state(
+            "owner-1",
+            sms_backend::ModemOutboundSms {
+                dbus_path: path_a.clone(),
+                number: "+15550002536".into(),
+                text: "Signal confirmed".into(),
+                state: sms_backend::ModemOutboundSmsState::Sent,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(changed);
+    let (_, msgs_a) = service
+        .get_thread("owner-1", &thread_a.thread_id, None, None)
+        .unwrap();
+    assert_eq!(msgs_a[0].state, SmsDeliveryState::Sent);
+    assert!(backend.deleted_paths().contains(&path_a));
+
+    // Message B: stays uncertain across kernel restart; modem reports Sent when reconciled.
+    backend.uncertain_next_send(None);
+    let (msg_b, thread_b) = service
+        .send_message(
+            "owner-1",
+            "+15550002537",
+            "Reconcile sent",
+            SmsSenderKind::Person,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(msg_b.state, SmsDeliveryState::Uncertain);
+    let path_b = backend.sent_messages()[1].0.clone();
+
+    // Message C: stays uncertain across ModemManager restart where the SMS slot is gone.
+    backend.uncertain_next_send(None);
+    let (msg_c, thread_c) = service
+        .send_message(
+            "owner-1",
+            "+15550002538",
+            "Gone after restart",
+            SmsSenderKind::Person,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(msg_c.state, SmsDeliveryState::Uncertain);
+
+    // Simulate kernel restart: reopen SQLite store; B is Sent on modem, C disappeared.
+    backend.set_outbound_state(&path_b, sms_backend::ModemOutboundSmsState::Sent);
+    let path_c = backend.sent_messages()[2].0.clone();
+    backend.delete_sms(&path_c).await.unwrap();
+
+    let reopened = Arc::new(
+        DurableKernelStateStore::open(store.path().to_path_buf()).expect("reopen durable state"),
+    );
+    let restarted = MessagesService::new(backend.clone(), reopened);
+    let updated = restarted
+        .reconcile_unconfirmed_outbound("owner-1")
+        .await
+        .unwrap();
+    assert_eq!(updated, 1);
+
+    let (_, msgs_b) = restarted
+        .get_thread("owner-1", &thread_b.thread_id, None, None)
+        .unwrap();
+    assert_eq!(msgs_b[0].state, SmsDeliveryState::Sent);
+
+    let (_, msgs_c) = restarted
+        .get_thread("owner-1", &thread_c.thread_id, None, None)
+        .unwrap();
+    assert_eq!(msgs_c[0].state, SmsDeliveryState::Uncertain);
+    assert_eq!(
+        msgs_c[0].error_message.as_deref(),
+        Some(UNCERTAIN_SMS_MESSAGE)
+    );
+    // Neither restart nor reconciliation ever resent any message by itself.
+    assert_eq!(backend.sent_messages().len(), 3);
+}

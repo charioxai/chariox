@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Protocol 1040: cellular SMS Messages (row 1039), `OpenMessages` person-inbox notice action,
 //! `incoming_sms_notice_origin_kernel` and `sms_reply_approval` cards, and the `messages` kernel
 //! resource watch.
@@ -92,4 +94,48 @@ fn messages_1040_protocol_shapes_roundtrip() {
     let action_back: crate::local::PersonInboxNoticeAction =
         serde_json::from_value(action_json).expect("OpenMessages deserializes");
     assert_eq!(action_back, action);
+
+    // Local 1117 (row 2534): SmsDeliveryState::Uncertain roundtrips in MessagesResult::Sent.
+    const {
+        assert!(LOCAL_DAEMON_PROTOCOL_VERSION >= 1117);
+    };
+    let uncertain = crate::local::MessagesResult::Sent {
+        message: crate::local::SmsMessageRecord {
+            message_id: "sms-uncertain-1".into(),
+            seq: 2,
+            thread_id: "thr_example".into(),
+            peer: "+15550000100".into(),
+            direction: crate::local::SmsDirection::Outbound,
+            state: crate::local::SmsDeliveryState::Uncertain,
+            body: "On my way".into(),
+            timestamp_ms: 1_798_000_000_000,
+            read_at_ms: Some(1_798_000_000_000),
+            sent_by: crate::local::SmsSenderKind::Person,
+            agent_id: None,
+            session_id: None,
+            error_code: Some("messages_send_uncertain".into()),
+            error_message: Some("Not confirmed yet. It may still arrive.".into()),
+            text_locked: None,
+        },
+        thread: crate::local::SmsThreadSummary {
+            thread_id: "thr_example".into(),
+            peer: "+15550000100".into(),
+            can_reply: true,
+            contact_name: None,
+            last_message_preview: "On my way".into(),
+            last_message_direction: crate::local::SmsDirection::Outbound,
+            last_message_at_ms: 1_798_000_000_000,
+            unread_count: 0,
+            text_locked: None,
+        },
+    };
+    let uncertain_json = serde_json::to_value(&uncertain).expect("uncertain result serializes");
+    assert_eq!(uncertain_json["kind"], "sent");
+    assert_eq!(uncertain_json["message"]["state"], "uncertain");
+    let uncertain_back: crate::local::MessagesResult =
+        serde_json::from_value(uncertain_json.clone()).expect("uncertain result deserializes");
+    assert_eq!(
+        serde_json::to_value(uncertain_back).unwrap(),
+        uncertain_json
+    );
 }

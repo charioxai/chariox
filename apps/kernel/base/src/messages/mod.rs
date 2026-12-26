@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel SMS messaging service (row 1039): threads per contact, durable storage in
 //! `DurableKernelStateStore`, ModemManager D-Bus backend with post-commit SIM cleanup,
 //! and incoming-text rules (`off` / `ask_me` / `auto_reply`).
@@ -6,11 +8,13 @@ pub mod paid;
 pub mod sms_backend;
 
 #[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
+mod sms_delivery_tests;
+#[cfg(all(test, target_os = "linux", not(chariox_device_unsupported)))]
 mod sms_time_tests;
 #[cfg(test)]
 mod tests;
 
-use crate::durable_state::{DurableKernelStateStore, StoredSmsRecord};
+use crate::durable_state::{DurableKernelStateStore, PendingOutboundSms, StoredSmsRecord};
 use crate::error::DaemonError;
 use crate::local::{
     MessagesRules, MessagesStatus, SmsAutoReplyMode, SmsContactRule, SmsDeliveryState,
@@ -21,12 +25,18 @@ use crate::local::{
 };
 use crate::session::unix_epoch_ms;
 use normalize::{normalize_e164, normalize_inbound_peer, thread_id_for_peer};
-use sms_backend::{ModemSmsItem, ModemSmsStatus, SmsBackend, SmsSignal};
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use sms_backend::{
+    LateSmsOutcome, ModemOutboundSms, ModemOutboundSmsState, ModemSmsItem, ModemSmsStatus,
+    OnSmsHandover, SmsBackend, SmsSendHandover, SmsSignal,
+};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
+
+pub const UNCERTAIN_SMS_CODE: &str = "messages_send_uncertain";
+pub const UNCERTAIN_SMS_MESSAGE: &str = "Not confirmed yet. It may still arrive.";
 
 pub fn refuse(code: &str, message: impl Into<String>, retryable: bool) -> DaemonError {
     DaemonError::RelayTransport {
@@ -85,6 +95,7 @@ pub struct MessagesService {
     backend: Arc<dyn SmsBackend>,
     store: Arc<DurableKernelStateStore>,
     notice_lock: Mutex<()>,
+    in_flight_sends: Arc<Mutex<BTreeSet<String>>>,
     approved_sends: Mutex<VecDeque<(String, Arc<ApprovedSend>)>>,
     /// The /sudo window each text sent through another kernel left under, by its command.
     forwarded_windows: Mutex<VecDeque<(String, String)>>,
@@ -92,6 +103,20 @@ pub struct MessagesService {
     modem_reads: AtomicU64,
     revision_tx: watch::Sender<u64>,
     incoming_tx: broadcast::Sender<IncomingSmsEvent>,
+}
+
+struct InFlightSendGuard {
+    in_flight: Arc<Mutex<BTreeSet<String>>>,
+    message_id: String,
+}
+
+impl Drop for InFlightSendGuard {
+    fn drop(&mut self) {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.message_id);
+    }
 }
 
 impl MessagesService {
@@ -103,6 +128,7 @@ impl MessagesService {
             backend,
             store,
             notice_lock: Mutex::new(()),
+            in_flight_sends: Arc::new(Mutex::new(BTreeSet::new())),
             approved_sends: Mutex::new(VecDeque::new()),
             forwarded_windows: Mutex::new(VecDeque::new()),
             modem_answer: watch::Sender::new(ModemAnswer {
@@ -114,6 +140,22 @@ impl MessagesService {
             revision_tx,
             incoming_tx,
         }
+    }
+
+    /// Whether an outbound SMS handover is currently waiting on the modem.
+    pub fn has_active_sms_send(&self) -> bool {
+        !self
+            .in_flight_sends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    fn is_in_flight(&self, message_id: &str) -> bool {
+        self.in_flight_sends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(message_id)
     }
 
     /// The send a command id stands for (row 1336). Each run of the CLI is a new process, which
@@ -358,7 +400,8 @@ impl MessagesService {
     }
 
     /// Resolves `to` (either an E.164 phone number or an existing `thread_id`), sends via the
-    /// cellular modem, records the durable sent or failed message, and updates the feed revision.
+    /// cellular modem, records the durable sent, uncertain, or failed message, and updates the
+    /// feed revision.
     pub async fn send_message(
         &self,
         owner_user_id: &str,
@@ -375,26 +418,106 @@ impl MessagesService {
         let now_ms = unix_epoch_ms();
         let message_id = format!("sms-{}", Uuid::new_v4().simple());
 
-        match self.backend.send_sms(&peer, &body).await {
-            Ok(modem_sms_path) => {
-                let message = self.store.record_sms_message(StoredSmsRecord {
-                    message_id,
-                    thread_id: thread_id.clone(),
-                    owner_user_id: owner_user_id.to_string(),
-                    peer,
-                    can_reply: true,
-                    direction: SmsDirection::Outbound,
-                    state: SmsDeliveryState::Sent,
-                    body,
-                    timestamp_ms: now_ms,
-                    read_at_ms: Some(now_ms),
-                    sent_by,
-                    agent_id,
-                    session_id,
-                    modem_sms_path: Some(modem_sms_path),
-                    error_code: None,
-                    error_message: None,
-                })?;
+        self.in_flight_sends
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(message_id.clone());
+        let in_flight_guard = InFlightSendGuard {
+            in_flight: Arc::clone(&self.in_flight_sends),
+            message_id: message_id.clone(),
+        };
+
+        let handed_over = Arc::new(AtomicBool::new(false));
+        let handover_cb: OnSmsHandover = {
+            let store = Arc::clone(&self.store);
+            let revision_tx = self.revision_tx.clone();
+            let handed_over = Arc::clone(&handed_over);
+            let message_id = message_id.clone();
+            let thread_id = thread_id.clone();
+            let owner = owner_user_id.to_string();
+            let peer = peer.clone();
+            let body = body.clone();
+            let agent_id = agent_id.clone();
+            let session_id = session_id.clone();
+            Box::new(move |modem_sms_path: String| {
+                // Persist `Sending` with `modem_sms_path` before `Sms.Send()` starts so even a
+                // crash mid-send can look the message up on the modem after restart.
+                if store
+                    .record_sms_message(StoredSmsRecord {
+                        message_id,
+                        thread_id,
+                        owner_user_id: owner,
+                        peer,
+                        can_reply: true,
+                        direction: SmsDirection::Outbound,
+                        state: SmsDeliveryState::Sending,
+                        body,
+                        timestamp_ms: now_ms,
+                        read_at_ms: Some(now_ms),
+                        sent_by,
+                        agent_id,
+                        session_id,
+                        modem_sms_path: Some(modem_sms_path),
+                        error_code: None,
+                        error_message: None,
+                    })
+                    .is_ok()
+                {
+                    handed_over.store(true, Ordering::Release);
+                    bump_revision_tx(&revision_tx);
+                }
+            })
+        };
+
+        let send_outcome = self.backend.send_sms(&peer, &body, Some(handover_cb)).await;
+        drop(in_flight_guard);
+
+        match send_outcome {
+            Ok(SmsSendHandover::Sent { modem_sms_path }) => {
+                let mut message = if handed_over.load(Ordering::Acquire) {
+                    let updated = self.store.update_sms_delivery(
+                        owner_user_id,
+                        &message_id,
+                        SmsDeliveryState::Sent,
+                        Some(modem_sms_path),
+                        None,
+                        None,
+                    )?;
+                    match updated {
+                        Some(msg) => msg,
+                        None => self
+                            .store
+                            .get_sms_message(owner_user_id, &message_id)?
+                            .ok_or_else(|| {
+                                refuse(
+                                    "messages_state_error",
+                                    "Failed to read message after sending.",
+                                    false,
+                                )
+                            })?,
+                    }
+                } else {
+                    self.store.record_sms_message(StoredSmsRecord {
+                        message_id: message_id.clone(),
+                        thread_id: thread_id.clone(),
+                        owner_user_id: owner_user_id.to_string(),
+                        peer,
+                        can_reply: true,
+                        direction: SmsDirection::Outbound,
+                        state: SmsDeliveryState::Sent,
+                        body: body.clone(),
+                        timestamp_ms: now_ms,
+                        read_at_ms: Some(now_ms),
+                        sent_by,
+                        agent_id,
+                        session_id,
+                        modem_sms_path: Some(modem_sms_path),
+                        error_code: None,
+                        error_message: None,
+                    })?
+                };
+                message.body = body;
+                message.text_locked = None;
                 self.bump_revision();
                 let thread = self
                     .store
@@ -403,6 +526,112 @@ impl MessagesService {
                         refuse(
                             "messages_state_error",
                             "Failed to read message thread after sending.",
+                            false,
+                        )
+                    })?;
+                Ok((message, thread))
+            }
+            Ok(SmsSendHandover::Uncertain {
+                modem_sms_path,
+                follow_up,
+            }) => {
+                let mut message = if handed_over.load(Ordering::Acquire) {
+                    let updated = self.store.update_sms_delivery(
+                        owner_user_id,
+                        &message_id,
+                        SmsDeliveryState::Uncertain,
+                        modem_sms_path.clone(),
+                        Some(UNCERTAIN_SMS_CODE.to_string()),
+                        Some(UNCERTAIN_SMS_MESSAGE.to_string()),
+                    )?;
+                    match updated {
+                        Some(msg) => msg,
+                        None => self
+                            .store
+                            .get_sms_message(owner_user_id, &message_id)?
+                            .ok_or_else(|| {
+                                refuse(
+                                    "messages_state_error",
+                                    "Failed to read message after handover.",
+                                    false,
+                                )
+                            })?,
+                    }
+                } else {
+                    self.store.record_sms_message(StoredSmsRecord {
+                        message_id: message_id.clone(),
+                        thread_id: thread_id.clone(),
+                        owner_user_id: owner_user_id.to_string(),
+                        peer,
+                        can_reply: true,
+                        direction: SmsDirection::Outbound,
+                        state: SmsDeliveryState::Uncertain,
+                        body: body.clone(),
+                        timestamp_ms: now_ms,
+                        read_at_ms: Some(now_ms),
+                        sent_by,
+                        agent_id,
+                        session_id,
+                        modem_sms_path: modem_sms_path.clone(),
+                        error_code: Some(UNCERTAIN_SMS_CODE.to_string()),
+                        error_message: Some(UNCERTAIN_SMS_MESSAGE.to_string()),
+                    })?
+                };
+                message.body = body;
+                message.text_locked = None;
+                self.bump_revision();
+
+                if let Some(rx) = follow_up {
+                    let store = Arc::clone(&self.store);
+                    let backend = Arc::clone(&self.backend);
+                    let revision_tx = self.revision_tx.clone();
+                    let owner = owner_user_id.to_string();
+                    let tracked_id = message_id.clone();
+                    tokio::spawn(async move {
+                        let Ok(outcome) = rx.await else {
+                            return;
+                        };
+                        match outcome {
+                            LateSmsOutcome::Sent => {
+                                let _ = settle_outbound_delivery(
+                                    &store,
+                                    &backend,
+                                    &revision_tx,
+                                    &owner,
+                                    &tracked_id,
+                                    SmsDeliveryState::Sent,
+                                    modem_sms_path.as_deref(),
+                                    None,
+                                    None,
+                                )
+                                .await;
+                            }
+                            LateSmsOutcome::Failed { code, message } => {
+                                let _ = settle_outbound_delivery(
+                                    &store,
+                                    &backend,
+                                    &revision_tx,
+                                    &owner,
+                                    &tracked_id,
+                                    SmsDeliveryState::Failed,
+                                    modem_sms_path.as_deref(),
+                                    Some(code),
+                                    Some(message),
+                                )
+                                .await;
+                            }
+                            LateSmsOutcome::StillUncertain => {}
+                        }
+                    });
+                }
+
+                let thread = self
+                    .store
+                    .find_sms_thread(owner_user_id, &thread_id)?
+                    .ok_or_else(|| {
+                        refuse(
+                            "messages_state_error",
+                            "Failed to read message thread after handover.",
                             false,
                         )
                     })?;
@@ -418,28 +647,173 @@ impl MessagesService {
                         "The message could not be sent.".to_string(),
                     ),
                 };
-                self.store.record_sms_message(StoredSmsRecord {
-                    message_id,
-                    thread_id: thread_id.clone(),
-                    owner_user_id: owner_user_id.to_string(),
-                    peer,
-                    can_reply: true,
-                    direction: SmsDirection::Outbound,
-                    state: SmsDeliveryState::Failed,
-                    body,
-                    timestamp_ms: now_ms,
-                    read_at_ms: Some(now_ms),
-                    sent_by,
-                    agent_id,
-                    session_id,
-                    modem_sms_path: None,
-                    error_code: Some(code),
-                    error_message: Some(msg),
-                })?;
+                if handed_over.load(Ordering::Acquire) {
+                    let _ = self.store.update_sms_delivery(
+                        owner_user_id,
+                        &message_id,
+                        SmsDeliveryState::Failed,
+                        None,
+                        Some(code),
+                        Some(msg),
+                    )?;
+                } else {
+                    self.store.record_sms_message(StoredSmsRecord {
+                        message_id,
+                        thread_id: thread_id.clone(),
+                        owner_user_id: owner_user_id.to_string(),
+                        peer,
+                        can_reply: true,
+                        direction: SmsDirection::Outbound,
+                        state: SmsDeliveryState::Failed,
+                        body,
+                        timestamp_ms: now_ms,
+                        read_at_ms: Some(now_ms),
+                        sent_by,
+                        agent_id,
+                        session_id,
+                        modem_sms_path: None,
+                        error_code: Some(code),
+                        error_message: Some(msg),
+                    })?;
+                }
                 self.bump_revision();
                 Err(error)
             }
         }
+    }
+
+    /// Applies an outbound SMS state signal reported by ModemManager (`PropertiesChanged`).
+    /// Returns `Ok(true)` when a durable unconfirmed message transitioned to a new state.
+    pub async fn apply_outbound_modem_state(
+        &self,
+        owner_user_id: &str,
+        item: ModemOutboundSms,
+    ) -> Result<bool, DaemonError> {
+        let pending = self.store.list_unconfirmed_outbound_sms(owner_user_id)?;
+        let Some(matched) = pending.into_iter().rev().find(|entry| {
+            entry.modem_sms_path.as_deref() == Some(item.dbus_path.as_str())
+                && matches_outbound_record(entry, &item)
+        }) else {
+            return Ok(false);
+        };
+        match item.state {
+            ModemOutboundSmsState::Sent => {
+                settle_outbound_delivery(
+                    &self.store,
+                    &self.backend,
+                    &self.revision_tx,
+                    owner_user_id,
+                    &matched.message.message_id,
+                    SmsDeliveryState::Sent,
+                    Some(&item.dbus_path),
+                    None,
+                    None,
+                )
+                .await
+            }
+            ModemOutboundSmsState::NotSent => {
+                // Only settle as Failed from a state signal once the initial send handover has
+                // returned; while still in-flight, `Sms.Send()` owns its direct refusal.
+                if self.is_in_flight(&matched.message.message_id) {
+                    return Ok(false);
+                }
+                settle_outbound_delivery(
+                    &self.store,
+                    &self.backend,
+                    &self.revision_tx,
+                    owner_user_id,
+                    &matched.message.message_id,
+                    SmsDeliveryState::Failed,
+                    Some(&item.dbus_path),
+                    Some("messages_send_failed".to_string()),
+                    Some("The cellular network rejected or could not send the SMS.".to_string()),
+                )
+                .await
+            }
+            ModemOutboundSmsState::Sending => Ok(false),
+        }
+    }
+
+    /// Looks up every unconfirmed outbound SMS (`sending` / `uncertain`) on the modem after a
+    /// kernel start or modem restart/state change. If the object is gone from the modem (or reused
+    /// by another text), the message stays `Uncertain` and is never resent by itself.
+    pub async fn reconcile_unconfirmed_outbound(
+        &self,
+        owner_user_id: &str,
+    ) -> Result<usize, DaemonError> {
+        let pending = self.store.list_unconfirmed_outbound_sms(owner_user_id)?;
+        let mut updated = 0usize;
+        for entry in pending {
+            if self.is_in_flight(&entry.message.message_id) {
+                continue;
+            }
+            let modem_state = match entry.modem_sms_path.as_deref() {
+                Some(path) => self
+                    .backend
+                    .inspect_outbound_sms(path)
+                    .await?
+                    .filter(|item| matches_outbound_record(&entry, item)),
+                None => None,
+            };
+            match modem_state {
+                Some(item) if item.state == ModemOutboundSmsState::Sent => {
+                    if settle_outbound_delivery(
+                        &self.store,
+                        &self.backend,
+                        &self.revision_tx,
+                        owner_user_id,
+                        &entry.message.message_id,
+                        SmsDeliveryState::Sent,
+                        Some(&item.dbus_path),
+                        None,
+                        None,
+                    )
+                    .await?
+                    {
+                        updated += 1;
+                    }
+                }
+                Some(item) if item.state == ModemOutboundSmsState::NotSent => {
+                    if settle_outbound_delivery(
+                        &self.store,
+                        &self.backend,
+                        &self.revision_tx,
+                        owner_user_id,
+                        &entry.message.message_id,
+                        SmsDeliveryState::Failed,
+                        Some(&item.dbus_path),
+                        Some("messages_send_failed".to_string()),
+                        Some(
+                            "The cellular network rejected or could not send the SMS.".to_string(),
+                        ),
+                    )
+                    .await?
+                    {
+                        updated += 1;
+                    }
+                }
+                // Still sending on the modem, or no longer present after restart: keep Uncertain.
+                Some(_) | None => {
+                    if entry.message.state == SmsDeliveryState::Sending
+                        && self
+                            .store
+                            .update_sms_delivery(
+                                owner_user_id,
+                                &entry.message.message_id,
+                                SmsDeliveryState::Uncertain,
+                                None,
+                                Some(UNCERTAIN_SMS_CODE.to_string()),
+                                Some(UNCERTAIN_SMS_MESSAGE.to_string()),
+                            )?
+                            .is_some()
+                    {
+                        self.bump_revision();
+                        updated += 1;
+                    }
+                }
+            }
+        }
+        Ok(updated)
     }
 
     /// Commits an inbound SMS to `DurableKernelStateStore` FIRST and deletes the consumed SIM
@@ -754,4 +1128,56 @@ pub fn resolve_rule_for_peer(rules: &MessagesRules, peer: &str) -> SmsRule {
         };
     }
     rules.default_rule.clone()
+}
+
+fn bump_revision_tx(revision_tx: &watch::Sender<u64>) -> u64 {
+    let mut next = 0u64;
+    revision_tx.send_modify(|rev| {
+        *rev = rev.saturating_add(1);
+        next = *rev;
+    });
+    next
+}
+
+fn matches_outbound_record(entry: &PendingOutboundSms, item: &ModemOutboundSms) -> bool {
+    let normalized_peer =
+        normalize_e164(&item.number).unwrap_or_else(|_| item.number.trim().to_string());
+    if normalized_peer != entry.message.peer {
+        return false;
+    }
+    if entry.message.text_locked.is_none() && item.text.trim() != entry.message.body {
+        return false;
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn settle_outbound_delivery(
+    store: &DurableKernelStateStore,
+    backend: &Arc<dyn SmsBackend>,
+    revision_tx: &watch::Sender<u64>,
+    owner_user_id: &str,
+    message_id: &str,
+    state: SmsDeliveryState,
+    modem_sms_path: Option<&str>,
+    error_code: Option<String>,
+    error_message: Option<String>,
+) -> Result<bool, DaemonError> {
+    let changed = store
+        .update_sms_delivery(
+            owner_user_id,
+            message_id,
+            state,
+            modem_sms_path.map(str::to_string),
+            error_code,
+            error_message,
+        )?
+        .is_some();
+    if changed {
+        if let Some(path) = modem_sms_path {
+            let _ = backend.delete_sms(path).await;
+        }
+        bump_revision_tx(revision_tx);
+    }
+    Ok(changed)
 }
