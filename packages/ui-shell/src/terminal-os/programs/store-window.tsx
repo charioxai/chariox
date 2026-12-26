@@ -1,17 +1,17 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Chariox Store window: browse, search, inspect details, install/update on a chosen machine, and open.
-// Uninstall intentionally lives OUTSIDE the Store.
+// Chariox Store window: browse, search, inspect details, install/update on a chosen machine, open, and uninstall.
 import { SettingButton } from "../../design-system/SettingButton.js"
 import { SearchInput } from "../../design-system/SearchInput.js"
 import { ActionButton } from "../../design-system/ActionButton.js"
 import { memo, useEffect, useMemo, useRef, useState } from "react"
-import { pickDefaultStoreKernel, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { isSystemAppId, pickDefaultStoreKernel, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 import { useAppStore, type StoreInstallTracker } from "../data/use-app-store.js"
 import { AppIconArtwork } from "../app-icon.js"
 import { Icon } from "../icon.js"
 import { LiveKernelStatus } from "../kernel-status.js"
 import { OptionChooser } from "../lazy-surfaces.js"
+import type { UninstallAppTarget, WatchReinstall } from "../uninstall-app-confirm.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { useStore } from "../use-store.js"
 import { ensureStoreStyles } from "./store-styles.js"
@@ -68,12 +68,16 @@ export const StoreWindow = memo(function StoreWindow({
   initialKernelId,
   compact,
   openApp,
+  onAppUninstalled,
+  uninstallRevision = 0,
 }: {
   readonly navigator: Navigator
   readonly kernels: readonly OutlineKernel[]
   readonly initialKernelId: KernelId | null
   readonly compact: boolean
   readonly openApp: (kernelId: KernelId, installationId: string, name: string) => void
+  readonly onAppUninstalled?: (target: UninstallAppTarget, watchReinstall: WatchReinstall) => void
+  readonly uninstallRevision?: number
 }) {
   ensureStoreStyles()
   const kernelStore = useStore(navigator.kernels)
@@ -96,10 +100,12 @@ export const StoreWindow = memo(function StoreWindow({
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<FilterTab>("all")
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null)
-  const { apps, notConfigured, loading, error, actionError, detail, detailLoading, installs, installing, startInstall, retry } = useAppStore(
+  const { apps, notConfigured, loading, error, actionError, detail, detailLoading, installs, installing, uninstallingAppId, startInstall, startUninstall, retry } = useAppStore(
     navigator,
     selectedKernelId,
     selectedAppId,
+    uninstallRevision,
+    onAppUninstalled,
   )
 
   useEffect(() => {
@@ -243,24 +249,51 @@ export const StoreWindow = memo(function StoreWindow({
 
                 <div className="store-action" data-widest={`Install on ${targetKernel.name}`}>
                   {detail.status === "installed" && detail.installationId ? (
-                    <ActionButton
-                      kind="inverted"
-                      data-store-action="open"
-                      onClick={() => openApp(targetKernel.id, detail.installationId!, detail.displayName)}
-                    >
-                      Open
-                    </ActionButton>
+                    <div className="store-detail-actions">
+                      <ActionButton
+                        kind="inverted"
+                        data-store-action="open"
+                        disabled={uninstallingAppId === detail.appId}
+                        onClick={() => openApp(targetKernel.id, detail.installationId!, detail.displayName)}
+                      >
+                        Open
+                      </ActionButton>
+                      {!isSystemAppId(detail.appId) ? (
+                        <ActionButton
+                          kind="danger"
+                          data-store-action="uninstall"
+                          disabled={uninstallingAppId === detail.appId}
+                          aria-label={`Uninstall ${detail.displayName} from ${targetKernel.name}`}
+                          onClick={() => void startUninstall(detail, targetKernel.name)}
+                        >
+                          {uninstallingAppId === detail.appId ? "Uninstalling…" : "Uninstall"}
+                        </ActionButton>
+                      ) : null}
+                    </div>
                   ) : activeBusyFor(detail.appId) ? (
                     <StoreInstallRing busy={activeBusyFor(detail.appId)!} />
                   ) : detail.status === "update_available" ? (
-                    <ActionButton
-                      kind="inverted"
-                      data-store-action="update"
-                      disabled={installing}
-                      onClick={() => void startInstall(detail)}
-                    >
-                      {`Update on ${targetKernel.name}`}
-                    </ActionButton>
+                    <div className="store-detail-actions">
+                      <ActionButton
+                        kind="inverted"
+                        data-store-action="update"
+                        disabled={installing || uninstallingAppId === detail.appId}
+                        onClick={() => void startInstall(detail)}
+                      >
+                        {`Update on ${targetKernel.name}`}
+                      </ActionButton>
+                      {detail.installationId && !isSystemAppId(detail.appId) ? (
+                        <ActionButton
+                          kind="danger"
+                          data-store-action="uninstall"
+                          disabled={installing || uninstallingAppId === detail.appId}
+                          aria-label={`Uninstall ${detail.displayName} from ${targetKernel.name}`}
+                          onClick={() => void startUninstall(detail, targetKernel.name)}
+                        >
+                          {uninstallingAppId === detail.appId ? "Uninstalling…" : "Uninstall"}
+                        </ActionButton>
+                      ) : null}
+                    </div>
                   ) : (
                     <ActionButton
                       kind="inverted"
