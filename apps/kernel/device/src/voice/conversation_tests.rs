@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::broadcast;
 
-use super::{pump_actions, read_aloud, Captions, Shared};
+use super::{pump_actions, pump_session_actions, read_aloud, Captions, Shared};
 use crate::error::DaemonError;
 use crate::local::{
     VoiceCaptionSpeaker, VoiceConversationEngine, VoiceConversationFeedEvent,
@@ -17,7 +17,7 @@ use crate::voice::catalog::{FileSpec, RuntimeSpec, VoiceCatalog, VoiceSpec};
 use crate::voice::engine::{SynthesizedAudio, TtsEngine};
 use crate::voice::remote::CloudVoiceServices;
 use crate::voice::VoiceService;
-use crate::voice_capabilities::duplex::DuplexAction;
+use crate::voice_capabilities::duplex::{DuplexAction, ReplyUsage};
 use crate::voice_capabilities::DuplexMark;
 
 fn caption(event: Option<VoiceConversationFeedEvent>) -> (u64, VoiceCaptionSpeaker, String) {
@@ -1120,4 +1120,337 @@ async fn row2567_talk_gemini_sets_no_interruption_ignores_interrupted_and_preser
         .end("owner-1", &view.conversation_id, "done")
         .await
         .unwrap();
+}
+
+fn live_shared(id: &str) -> Arc<Shared> {
+    Shared::new(
+        id,
+        VoiceConversationTarget {
+            session_id: "sess-1".to_owned(),
+            agent_id: "agent-1".to_owned(),
+        },
+        "Home".to_owned(),
+        VoiceConversationEngine::Live {
+            provider_id: "openai".to_owned(),
+            stand_in: true,
+        },
+    )
+}
+
+fn drain_feed(
+    feed: &mut broadcast::Receiver<VoiceConversationFeedEvent>,
+) -> Vec<VoiceConversationFeedEvent> {
+    let mut events = Vec::new();
+    while let Ok(event) = feed.try_recv() {
+        events.push(event);
+    }
+    events
+}
+
+#[tokio::test]
+async fn mid_reply_closed_action_stops_playback_and_leaves_speaking() {
+    let shared = live_shared("conv-mid-reply-closed");
+    let mut feed = shared.feed.subscribe();
+    let (actions_tx, actions_rx) = broadcast::channel(16);
+    let pump = tokio::spawn(pump_actions(
+        Weak::new(),
+        "conv-mid-reply-closed".to_owned(),
+        actions_rx,
+        shared.clone(),
+    ));
+
+    let _ = actions_tx.send(DuplexAction::PlayAudio {
+        pcm: vec![0x11u8; 320],
+        sample_rate_hz: 24_000,
+    });
+    let _ = actions_tx.send(DuplexAction::Closed {
+        reason: Some("The voice connection dropped.".to_owned()),
+    });
+    pump.await.expect("pump finishes on Closed");
+
+    assert_eq!(shared.view().state, VoiceConversationState::Listening);
+    let events = drain_feed(&mut feed);
+    let speaking = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                VoiceConversationFeedEvent::State {
+                    state: VoiceConversationState::Speaking
+                }
+            )
+        })
+        .expect("Speaking emitted on PlayAudio");
+    let stop = events
+        .iter()
+        .position(|e| matches!(e, VoiceConversationFeedEvent::StopPlayback))
+        .expect("StopPlayback emitted on mid-reply Closed");
+    let listening = events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                VoiceConversationFeedEvent::State {
+                    state: VoiceConversationState::Listening
+                }
+            )
+        })
+        .expect("Listening emitted on mid-reply Closed");
+    assert!(
+        speaking < stop && stop < listening,
+        "expected Speaking -> StopPlayback -> Listening, got {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn mid_reply_channel_drop_stops_playback_and_leaves_speaking() {
+    let shared = live_shared("conv-mid-reply-recv-closed");
+    let mut feed = shared.feed.subscribe();
+    let (actions_tx, actions_rx) = broadcast::channel(16);
+    let pump = tokio::spawn(pump_actions(
+        Weak::new(),
+        "conv-mid-reply-recv-closed".to_owned(),
+        actions_rx,
+        shared.clone(),
+    ));
+
+    let _ = actions_tx.send(DuplexAction::PlayAudio {
+        pcm: vec![0x11u8; 320],
+        sample_rate_hz: 24_000,
+    });
+    drop(actions_tx);
+    pump.await.expect("pump finishes on RecvError::Closed");
+
+    assert_eq!(shared.view().state, VoiceConversationState::Listening);
+    let events = drain_feed(&mut feed);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, VoiceConversationFeedEvent::StopPlayback)),
+        "expected StopPlayback on RecvError::Closed: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            VoiceConversationFeedEvent::State {
+                state: VoiceConversationState::Listening
+            }
+        )),
+        "expected Listening on RecvError::Closed: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn mid_reply_drop_followed_by_reconnected_session_emits_fresh_speaking() {
+    let shared = live_shared("conv-mid-reply-reconnect");
+    let mut feed = shared.feed.subscribe();
+    let mut captions = Captions::default();
+
+    // Connection 1 begins speaking, then drops mid-reply before ResponseFinished.
+    let (tx1, mut rx1) = broadcast::channel(16);
+    let _ = tx1.send(DuplexAction::PlayAudio {
+        pcm: vec![0x22u8; 320],
+        sample_rate_hz: 24_000,
+    });
+    let _ = tx1.send(DuplexAction::Transcript {
+        role: "assistant".to_owned(),
+        text: "Interrupted answer".to_owned(),
+    });
+    let _ = tx1.send(DuplexAction::Closed {
+        reason: Some("connection reset".to_owned()),
+    });
+    let reason1 = pump_session_actions(&mut captions, &mut rx1, &shared, None).await;
+    assert_eq!(reason1, "connection reset");
+    assert_eq!(shared.view().state, VoiceConversationState::Listening);
+
+    // Connection 2 reconnects on the same conversation and plays the next reply.
+    let (tx2, mut rx2) = broadcast::channel(16);
+    let _ = tx2.send(DuplexAction::PlayAudio {
+        pcm: vec![0x33u8; 320],
+        sample_rate_hz: 24_000,
+    });
+    let _ = tx2.send(DuplexAction::Transcript {
+        role: "assistant".to_owned(),
+        text: "Fresh answer.".to_owned(),
+    });
+    let _ = tx2.send(DuplexAction::Mark(DuplexMark::ResponseFinished));
+    drop(tx2);
+    let _ = pump_session_actions(&mut captions, &mut rx2, &shared, None).await;
+
+    let events = drain_feed(&mut feed);
+    let states: Vec<VoiceConversationState> = events
+        .iter()
+        .filter_map(|e| match e {
+            VoiceConversationFeedEvent::State { state } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            VoiceConversationState::Speaking,
+            VoiceConversationState::Listening,
+            VoiceConversationState::Speaking,
+            VoiceConversationState::Listening,
+        ],
+        "reconnect after mid-reply drop must leave Speaking and emit a fresh State::Speaking on conn 2: {events:?}"
+    );
+    let voice_captions: Vec<(u64, String)> = events
+        .iter()
+        .filter_map(|e| match e {
+            VoiceConversationFeedEvent::Caption {
+                line,
+                speaker: VoiceCaptionSpeaker::Voice,
+                text,
+            } => Some((*line, text.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        voice_captions,
+        vec![
+            (0, "Interrupted answer".to_owned()),
+            (1, "Fresh answer.".to_owned()),
+        ],
+        "mid-reply drop must close the interrupted caption line before conn 2 speaks"
+    );
+}
+
+#[tokio::test]
+async fn reply_dropped_leaves_speaking_and_next_reply_emits_speaking() {
+    let shared = live_shared("conv-reply-dropped");
+    let mut feed = shared.feed.subscribe();
+    let (actions_tx, actions_rx) = broadcast::channel(16);
+    let pump = tokio::spawn(pump_actions(
+        Weak::new(),
+        "conv-reply-dropped".to_owned(),
+        actions_rx,
+        shared.clone(),
+    ));
+
+    let _ = actions_tx.send(DuplexAction::PlayAudio {
+        pcm: vec![0x44u8; 320],
+        sample_rate_hz: 24_000,
+    });
+    let _ = actions_tx.send(DuplexAction::ReplyDropped(ReplyUsage::default()));
+    let _ = actions_tx.send(DuplexAction::PlayAudio {
+        pcm: vec![0x55u8; 320],
+        sample_rate_hz: 24_000,
+    });
+    let _ = actions_tx.send(DuplexAction::Mark(DuplexMark::ResponseFinished));
+    drop(actions_tx);
+    pump.await.expect("pump finishes");
+
+    let events = drain_feed(&mut feed);
+    let states: Vec<VoiceConversationState> = events
+        .iter()
+        .filter_map(|e| match e {
+            VoiceConversationFeedEvent::State { state } => Some(*state),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        states,
+        vec![
+            VoiceConversationState::Speaking,
+            VoiceConversationState::Listening,
+            VoiceConversationState::Speaking,
+            VoiceConversationState::Listening,
+        ],
+        "ReplyDropped must leave Speaking so the next reply emits State::Speaking: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn mid_reply_drop_preserves_thinking_while_agent_tool_is_running() {
+    let shared = live_shared("conv-thinking-drop");
+    shared.set_state(VoiceConversationState::Thinking);
+    let mut feed = shared.feed.subscribe();
+    let (actions_tx, actions_rx) = broadcast::channel(16);
+    let pump = tokio::spawn(pump_actions(
+        Weak::new(),
+        "conv-thinking-drop".to_owned(),
+        actions_rx,
+        shared.clone(),
+    ));
+
+    let _ = actions_tx.send(DuplexAction::Closed {
+        reason: Some("transient drop".to_owned()),
+    });
+    pump.await.expect("pump finishes");
+
+    assert_eq!(shared.view().state, VoiceConversationState::Thinking);
+    let events = drain_feed(&mut feed);
+    assert!(
+        events.is_empty(),
+        "dropping while Thinking must not clobber Thinking with Listening: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn read_aloud_closed_mid_reply_stops_playback_and_leaves_speaking() {
+    let (_tmp, voice, _engine) = test_voice_service(Duration::from_millis(80));
+    let (replies_tx, replies_rx) = broadcast::channel(16);
+    let shared = Shared::new(
+        "read-aloud-drop",
+        VoiceConversationTarget {
+            session_id: "sess-1".to_owned(),
+            agent_id: "agent-1".to_owned(),
+        },
+        "Agent".to_owned(),
+        VoiceConversationEngine::ReadAloud {
+            service: "local".to_owned(),
+        },
+    );
+    let mut feed = shared.feed.subscribe();
+    let task = tokio::spawn(read_aloud(
+        Weak::new(),
+        "read-aloud-drop".to_owned(),
+        "owner-1".to_owned(),
+        voice.clone(),
+        None,
+        replies_rx,
+        shared.clone(),
+    ));
+
+    let _ = replies_tx.send(crate::voice::replies::ReplyText::chunk(
+        Some("m1".to_owned()),
+        "First sentence. Second sentence.".to_owned(),
+        false,
+    ));
+    // Wait until synthesis enters Speaking, then drop the replies channel mid-reply.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(
+                feed.recv().await,
+                Ok(VoiceConversationFeedEvent::State {
+                    state: VoiceConversationState::Speaking
+                })
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("read_aloud entered Speaking");
+    drop(replies_tx);
+    task.await.expect("read_aloud exits on closed channel");
+
+    assert_eq!(shared.view().state, VoiceConversationState::Listening);
+    let events = drain_feed(&mut feed);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, VoiceConversationFeedEvent::StopPlayback)),
+        "read_aloud must emit StopPlayback when channel closes mid-reply: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            VoiceConversationFeedEvent::State {
+                state: VoiceConversationState::Listening
+            }
+        )),
+        "read_aloud must emit Listening when channel closes mid-reply: {events:?}"
+    );
 }
