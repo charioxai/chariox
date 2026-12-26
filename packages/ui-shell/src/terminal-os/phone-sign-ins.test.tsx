@@ -258,3 +258,29 @@ test("a browser elsewhere never shows it and asks nothing", async t => {
   assert.equal(page.text().trim(), "")
   assert.equal(page.looks(), 0)
 })
+
+test("phone sign-ins routes requests through the data client preserving navigator receiver binding", async t => {
+  const seen: { self: unknown; kernel: KernelId }[] = []
+  const navigator = {
+    tag: "nav-receiver",
+    async requestKernel(this: { tag?: string }, id: KernelId) {
+      seen.push({ self: this, kernel: id })
+      return { Device: { result: { op: "sign_ins", sign_ins: { kind: "state", permission: "on", pin_configured: true, devices: [] } } } }
+    },
+  } as unknown as Navigator
+  const store = createDataStore({ principal: "person-1", persistence: null })
+  store.put(deviceLockResource, kernelId, undefined, {
+    pin_configured: true, pin_length: 4, locked: false, chariox_locked: false, shell_locked: false, screen_blanked: false, failed_attempts: 0,
+    enforced_for_client: true,
+  })
+  const kernels = [{ id: kernelId, name: "Sam's phone", shared: false, connectivity: { state: "connected", protocol: phoneSignInsMinimumProtocolVersion }, projects: [] }] as unknown as OutlineKernel[]
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
+  await act(async () => { root.render(<DataProvider store={store}><PhoneSignIns navigator={navigator} kernels={kernels} onOpenLock={() => {}} /></DataProvider>) })
+  await settle()
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0]?.self, navigator)
+  assert.equal(seen[0]?.kernel, kernelId)
+})

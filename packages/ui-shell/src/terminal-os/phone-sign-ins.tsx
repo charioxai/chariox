@@ -2,12 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings → Machines at the phone's own screen: signing in the person's other devices with this phone (row 1926).
 // A browser elsewhere never shows this. The PIN lives in this page's memory only until it is sent to the machine under it.
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
 import type { SignedInDevice, WaitingDevice } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
-import { kernelSignsInDevices, phoneSignInsRefusal, startPhoneSignIns, type PhoneSignInsState } from "@chariox/terminal-domain/phone-sign-ins"
+import { kernelSignsInDevices, phoneSignInsRefusal, type PhoneSignInsState } from "@chariox/terminal-domain/phone-sign-ins"
 import { useDeviceLock } from "./data/use-device-lock.js"
 import { useOwnScreenKernel } from "./data/use-lock-enforcement.js"
+import { usePhoneSignInsClient } from "./data/use-phone-sign-ins.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
 import { PinKeypad } from "./pin-keypad.js"
@@ -66,7 +67,7 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
   readonly onOpenLock: () => void
 }) {
   useHeadStyle("phone-sign-ins", phoneSignInsStyles)
-  const phone = useMemo(() => startPhoneSignIns(request => navigator.requestKernel(kernelId, request)), [navigator, kernelId])
+  const phone = usePhoneSignInsClient(navigator, kernelId)
   const [state, setState] = useState<PhoneSignInsState | null>(null)
   const [step, setStep] = useState<Step | null>(null)
   const [unread, setUnread] = useState<string | null>(null)
