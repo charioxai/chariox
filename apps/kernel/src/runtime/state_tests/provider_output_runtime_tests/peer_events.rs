@@ -133,7 +133,7 @@ async fn a_peer_event_points_at_the_exact_turn_even_without_an_answer() {
 #[tokio::test]
 async fn a_peer_event_after_a_correction_opens_the_turn_that_ended_the_task() {
     use crate::durable_state::agent_lifecycle::Registration;
-    use crate::history::{HistoryEventKind, HistoryEventRole, HistoryEventTurnContext};
+    use crate::history::{HistoryEventTurnContext, SessionHistoryEntry};
 
     let history_root =
         std::env::temp_dir().join(format!("chariox-peer-turn-{:016x}", rand::random::<u64>()));
@@ -265,25 +265,35 @@ async fn a_peer_event_after_a_correction_opens_the_turn_that_ended_the_task() {
     assert_eq!(task.prompt_id, corrected);
 
     let append = |prompt: &str, text: &str| {
-        team.runtime
-            .owned
-            .operational_history_store
-            .append_operational_event(
-                HistoryEventKind::ProviderOutput,
-                Some(HistoryEventRole::Assistant),
-                Some(text.into()),
-                Default::default(),
-                HistoryEventTurnContext {
-                    session_id: Some(team.room.clone()),
-                    agent_id: Some(peer.clone()),
-                    turn_id: Some(prompt.into()),
-                    prompt_id: Some(prompt.into()),
-                    provider_run_id: Some(first.child_run.clone()),
-                    public_history_owner_user_id: Some(owner.clone()),
-                    ..Default::default()
-                },
-            )
-            .unwrap()
+        // The public answer is selected between transcript prompt boundaries.
+        let mut start = SessionHistoryEntry::user_prompt(&team.room, prompt, &peer, "work");
+        start.merge_key = Some(format!("prompt:{prompt}"));
+        let output = SessionHistoryEntry::provider_output(
+            &team.room,
+            &first.child_run,
+            Some(&peer),
+            crate::terminal::TerminalOutputKind::ProviderOutput,
+            None,
+            text,
+        );
+        for entry in [start, output] {
+            team.runtime
+                .owned
+                .operational_history_store
+                .append_transcript(
+                    &entry,
+                    HistoryEventTurnContext {
+                        session_id: Some(team.room.clone()),
+                        agent_id: Some(peer.clone()),
+                        turn_id: Some(prompt.into()),
+                        prompt_id: Some(prompt.into()),
+                        provider_run_id: Some(first.child_run.clone()),
+                        public_history_owner_user_id: Some(owner.clone()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
     };
     append(&task_id, "the first turn, before the correction");
     append(&corrected, "the corrected turn that ended the task");
