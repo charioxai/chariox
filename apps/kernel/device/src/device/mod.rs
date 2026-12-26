@@ -100,6 +100,8 @@ pub fn modem_was_silent(error: &DaemonError) -> bool {
 }
 
 pub use event_kinds::{BatteryQuestion, DeviceCondition, DeviceEvent, DeviceSignal};
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+pub use lock::TalkStopSource;
 pub use pairing::{PairingAnswer, PairingAsk, PairingAsker, PairingQuestion, PAIRING_ANSWER_WAIT};
 pub use panel::{Followed, PanelWatch};
 use panel::{Panels, Tell};
@@ -778,6 +780,19 @@ impl DeviceServices {
 
     pub fn subscribe_talk_stop(&self) -> tokio::sync::watch::Receiver<u64> {
         self.lock.subscribe_talk_stop()
+    }
+
+    pub fn subscribe_talk_stop_event(
+        &self,
+    ) -> tokio::sync::watch::Receiver<(u64, lock::TalkStopSource)> {
+        self.lock.subscribe_talk_stop_event()
+    }
+
+    /// Signals `kiosk_screen.py` to wake the locked display for an accepted "Hey phone" turn.
+    pub fn wake_talk_screen(&self) -> bool {
+        crate::device_interface::KioskScreenFile::request_wake_talk(
+            self.environment.runtime_dir.as_deref(),
+        )
     }
 
     pub fn cancel_pin_wait(&self) {

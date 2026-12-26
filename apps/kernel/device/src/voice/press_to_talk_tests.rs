@@ -952,3 +952,61 @@ async fn a_player_that_hangs_is_ended_and_nobody_waits_for_it() {
         hangs("", 400_000)
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn row_2557_listen_with_owner_filter_drops_loud_stranger_segment_and_keeps_owner() {
+    struct LoudIsStranger;
+
+    impl CallerVoiceCheck for LoudIsStranger {
+        fn compare(
+            &self,
+            speech: Vec<u8>,
+        ) -> crate::calls::agent_loop::CallFuture<'static, VoiceMatch> {
+            Box::pin(async move {
+                let peak = speech
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|s| i16::from_le_bytes(*s).unsigned_abs())
+                    .max()
+                    .unwrap_or(0);
+                // Stranger segment uses peak 6000 (-14.7 dBFS), owner uses peak 4000 (-18.3 dBFS, within -6 dB).
+                if peak >= 5000 {
+                    Ok(VoiceMatch::AnotherVoice)
+                } else {
+                    Ok(VoiceMatch::Fits)
+                }
+            })
+        }
+    }
+
+    // Owner speaks 1.6 s (peak 4000), 0.7 s pause (< 1.2 s end-of-sentence), stranger speaks 1.6 s (peak 6000),
+    // then 2.0 s silence ends listening.
+    let parts = [
+        (ROOM, 400),
+        (4000, 1600),
+        (ROOM, 700),
+        (6000, 1600),
+        (ROOM, 2000),
+    ];
+    let (reader, _) = microphone(&parts);
+    let last = listen_with_owner_filter(
+        reader,
+        Arc::new(Phone::default()),
+        None,
+        Some(Arc::new(LoudIsStranger)),
+        |_| {},
+    )
+    .await;
+    assert_eq!(last.state, LockTalkState::Heard);
+    assert!(
+        last.words.contains("4000"),
+        "owner segment must be kept: {:?}",
+        last.words
+    );
+    assert!(
+        !last.words.contains("6000"),
+        "loud stranger segment must be dropped: {:?}",
+        last.words
+    );
+}

@@ -343,6 +343,18 @@ pub async fn listen<S: AsyncRead + Unpin>(
     owner: Option<Arc<dyn CallerVoiceCheck>>,
     show: impl Fn(LockTalk),
 ) -> LockTalk {
+    listen_with_owner_filter(recorder, transcriber, owner, None, show).await
+}
+
+/// Same as `listen`, with an optional owner-voice segment filter that drops clearly non-owner
+/// (`VoiceMatch::AnotherVoice`) segments before final transcription while never cutting the owner.
+pub async fn listen_with_owner_filter<S: AsyncRead + Unpin>(
+    recorder: S,
+    transcriber: Arc<dyn CallTranscriber>,
+    owner: Option<Arc<dyn CallerVoiceCheck>>,
+    owner_filter: Option<Arc<dyn CallerVoiceCheck>>,
+    show: impl Fn(LockTalk),
+) -> LockTalk {
     use LockTalkState::*;
     let started = Instant::now();
     let mut recorder = Some(recorder);
@@ -540,6 +552,21 @@ pub async fn listen<S: AsyncRead + Unpin>(
     }
     show(talk(Understanding, &words));
     let understand = async {
+        // When an owner voice print filter is active, drop any segments that are surely not the
+        // owner (e.g. a second person speaking at -6 dB). If nothing was dropped, keep the fast
+        // early-decoded path unchanged with zero extra transcription latency.
+        if let Some(filter) = owner_filter.as_deref() {
+            let filtered =
+                super::owner_segment_filter::filter_pcm_for_owner(heard.clone(), Some(filter))
+                    .await;
+            if filtered.segments_dropped > 0 {
+                if filtered.pcm.is_empty() {
+                    return (Ok(String::new()), voiced_at.elapsed());
+                }
+                let clean = decode_words(&transcriber, filtered.pcm).result().await;
+                return (clean, voiced_at.elapsed());
+            }
+        }
         let nothing_followed = decode.is_none() && without_words >= voiced_until;
         if !nothing_followed
             && (decoded < voiced_until || (decode.is_none() && understood < voiced_until))

@@ -389,6 +389,16 @@ impl OwnerVoice {
         }))
     }
 
+    /// Segment-level dictation filter check (`another_below = 1.0` spreads above strangers):
+    /// returns `VoiceMatch::AnotherVoice` only for speech that is surely not the owner while
+    /// returning `Fits` / `NotSure` for the owner so the owner's sentence is never cut.
+    pub fn check_for_dictation_filter(
+        self: &Arc<Self>,
+        owner: &str,
+    ) -> Option<Arc<dyn CallerVoiceCheck>> {
+        self.check_for_wake_word(owner)
+    }
+
     fn vector(&self, speech: &[f32], microphone: bool) -> Result<Zeroizing<Vec<f32>>, DaemonError> {
         self.uses.fetch_add(1, Ordering::SeqCst);
         let vector = self

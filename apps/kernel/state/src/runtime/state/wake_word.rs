@@ -9,14 +9,15 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::io::AsyncRead;
 
+use super::press_to_talk::{listening_result_reason, log_talk_end, FinishableAudio};
 use super::KernelRuntimeState;
 use crate::calls::caller_voice::CallerVoiceCheck;
-use crate::device::DeviceServices;
-use crate::local::LockTalkState;
+use crate::device::{DeviceServices, TalkStopSource};
+use crate::local::{LockTalk, LockTalkState};
 use crate::voice::press_to_talk::record_pinned;
 use crate::voice::wake_word::{
     refused_voice_spoken_for_language, wait_for_wake, BoxFuture, KwsModelPaths, PreRollAudio,
@@ -65,7 +66,7 @@ impl KernelRuntimeState {
         let mut hey_phone = device.subscribe_hey_phone_changes();
         let mut locked = device.subscribe_lock_changes();
         let mut presses = device.subscribe_talk_press();
-        let mut talk_stops = device.subscribe_talk_stop();
+        let mut talk_stops = device.subscribe_talk_stop_event();
         let mut pinned_source: Option<String> = None;
 
         loop {
@@ -320,11 +321,22 @@ impl KernelRuntimeState {
                     "used_follow_up": used_follow_up,
                 }),
             );
+            // Light the physical panel the same way double press does and show the listening page
+            // immediately while staying locked.
+            device.wake_talk_screen();
+            device.show_talk(Some(LockTalk {
+                agent: agent.name.clone(),
+                ..LockTalk::new(LockTalkState::Listening)
+            }));
 
             self.spawn_assistant_provider_prewarm(&agent.session_id, &agent.agent_id);
             let _ = *talk_stops.borrow_and_update();
             let _ = *presses.borrow_and_update();
-            let stream = PreRollAudio::new(pre_roll, recorder);
+            let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+            let mut finish_tx = Some(finish_tx);
+            let mut finished_by_button = false;
+            let listen_started = Instant::now();
+            let stream = FinishableAudio::new(PreRollAudio::new(pre_roll, recorder), finish_rx);
             // Re-verify the whole spoken sentence ("Hey phone" + request, up to 5 s) at the
             // stricter MICROPHONE threshold (z >= 3.0) in parallel with STT before sending
             // anything to the agent. Fail closed if the owner voice print disappeared.
@@ -337,24 +349,66 @@ impl KernelRuntimeState {
             let sentence_voice =
                 Some(Arc::new(PrefixedVoiceCheck::new(trigger_pcm, inner))
                     as Arc<dyn CallerVoiceCheck>);
-            let talk_result = match run_post_wake(
-                self.listen_on_lock_screen_from(&agent.name, stream, sentence_voice),
-                self.call_opens(),
-                &mut presses,
-                &mut talk_stops,
-                &mut locked,
-                true,
-                || device.show_talk(None),
-            )
-            .await
-            {
-                PostWakeOutcome::Finished(heard) => Some(heard),
-                PostWakeOutcome::ManualPress | PostWakeOutcome::CallOpened => None,
-                PostWakeOutcome::Stopped | PostWakeOutcome::Unlocked => {
-                    device.show_talk(None);
-                    None
+            let listen = self.listen_on_lock_screen_from(&agent.name, stream, sentence_voice);
+            tokio::pin!(listen);
+            let talk_result = loop {
+                match run_post_wake(
+                    &mut listen,
+                    self.call_opens(),
+                    &mut presses,
+                    &mut talk_stops,
+                    &mut locked,
+                    true,
+                    || device.show_talk(None),
+                )
+                .await
+                {
+                    PostWakeOutcome::Finished(heard) => {
+                        let reason = if finished_by_button {
+                            "button"
+                        } else {
+                            listening_result_reason(heard.state)
+                        };
+                        log_talk_end("listening", "hey_phone", reason, listen_started.elapsed());
+                        break Some(heard);
+                    }
+                    PostWakeOutcome::ManualPress => {
+                        log_talk_end(
+                            "listening",
+                            "hey_phone",
+                            "new_press",
+                            listen_started.elapsed(),
+                        );
+                        break None;
+                    }
+                    PostWakeOutcome::CallOpened => {
+                        log_talk_end("listening", "hey_phone", "call", listen_started.elapsed());
+                        break None;
+                    }
+                    PostWakeOutcome::Stopped(TalkStopSource::Button) if !finished_by_button => {
+                        finished_by_button = true;
+                        if let Some(tx) = finish_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
+                    PostWakeOutcome::Stopped(TalkStopSource::Button) => {}
+                    PostWakeOutcome::Stopped(source) => {
+                        log_talk_end(
+                            "listening",
+                            "hey_phone",
+                            source.as_str(),
+                            listen_started.elapsed(),
+                        );
+                        device.show_talk(None);
+                        break None;
+                    }
+                    PostWakeOutcome::Unlocked => {
+                        log_talk_end("listening", "hey_phone", "unlock", listen_started.elapsed());
+                        device.show_talk(None);
+                        break None;
+                    }
+                    PostWakeOutcome::ChannelClosed => return,
                 }
-                PostWakeOutcome::ChannelClosed => return,
             };
 
             if let Some(heard) = talk_result {
@@ -362,6 +416,7 @@ impl KernelRuntimeState {
                     continue;
                 }
                 if heard.state == LockTalkState::Heard {
+                    let reading_started = Instant::now();
                     let mut clear_on_unlock = device.subscribe_lock_changes();
                     match run_post_wake(
                         self.answer_aloud(&owner, &agent, heard.words),
@@ -375,11 +430,23 @@ impl KernelRuntimeState {
                     .await
                     {
                         PostWakeOutcome::Finished(()) => {
+                            log_talk_end(
+                                "reading",
+                                "hey_phone",
+                                "finished",
+                                reading_started.elapsed(),
+                            );
                             if !device.is_locked() {
                                 device.show_talk(None);
                             }
                         }
-                        PostWakeOutcome::Stopped => {
+                        PostWakeOutcome::Stopped(source) => {
+                            log_talk_end(
+                                "reading",
+                                "hey_phone",
+                                source.as_str(),
+                                reading_started.elapsed(),
+                            );
                             device.show_talk(None);
                         }
                         PostWakeOutcome::ManualPress
@@ -407,7 +474,7 @@ impl KernelRuntimeState {
                     )
                     .await
                     {
-                        PostWakeOutcome::Stopped | PostWakeOutcome::Unlocked => {
+                        PostWakeOutcome::Stopped(_) | PostWakeOutcome::Unlocked => {
                             device.show_talk(None);
                         }
                         PostWakeOutcome::Finished(())
@@ -427,7 +494,7 @@ impl KernelRuntimeState {
 enum PostWakeOutcome<T> {
     Finished(T),
     ManualPress,
-    Stopped,
+    Stopped(TalkStopSource),
     Unlocked,
     CallOpened,
     ChannelClosed,
@@ -442,7 +509,7 @@ async fn run_post_wake<T, W, C, U>(
     work: W,
     call_opens: C,
     presses: &mut tokio::sync::watch::Receiver<Option<u64>>,
-    talk_stops: &mut tokio::sync::watch::Receiver<u64>,
+    talk_stops: &mut tokio::sync::watch::Receiver<(u64, TalkStopSource)>,
     locked: &mut tokio::sync::watch::Receiver<bool>,
     stop_on_unlock: bool,
     mut on_unlock: U,
@@ -470,7 +537,7 @@ where
                 return if changed.is_err() {
                     PostWakeOutcome::ChannelClosed
                 } else {
-                    PostWakeOutcome::Stopped
+                    PostWakeOutcome::Stopped(talk_stops.borrow_and_update().1)
                 };
             }
             changed = locked.wait_for(|is_locked| !*is_locked), if !unlocked_notified => {
@@ -490,7 +557,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{run_post_wake, PostWakeOutcome};
+    use super::{run_post_wake, PostWakeOutcome, TalkStopSource};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use tokio::sync::watch;
@@ -498,7 +565,7 @@ mod tests {
     #[tokio::test]
     async fn row_1409_post_wake_yields_on_manual_talk_press_without_clearing_talk() {
         let (press_tx, mut presses) = watch::channel(None);
-        let (_stop_tx, mut stops) = watch::channel(0_u64);
+        let (_stop_tx, mut stops) = watch::channel((0_u64, TalkStopSource::Button));
         let (_lock_tx, mut locked) = watch::channel(true);
         let cleared = Arc::new(AtomicUsize::new(0));
         let cleared_hook = Arc::clone(&cleared);
@@ -532,7 +599,7 @@ mod tests {
     #[tokio::test]
     async fn row_1409_post_wake_answer_clears_on_unlock_and_yields_on_manual_press() {
         let (press_tx, mut presses) = watch::channel(None);
-        let (_stop_tx, mut stops) = watch::channel(0_u64);
+        let (_stop_tx, mut stops) = watch::channel((0_u64, TalkStopSource::Button));
         let (lock_tx, mut locked) = watch::channel(true);
         let cleared = Arc::new(AtomicUsize::new(0));
         let cleared_hook = Arc::clone(&cleared);
