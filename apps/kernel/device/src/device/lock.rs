@@ -46,6 +46,9 @@ struct PersistedLockRecord {
     /// Opt-in "Hey phone" while locked. `None` / `Some(false)` means off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     hey_phone_while_locked: Option<bool>,
+    /// The agent chosen for this device's own screen (Home bar, Talk, and power-key double press).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    talk_to: Option<crate::local::LockTalkAgent>,
     #[serde(default)]
     screen_thumbprints: BTreeSet<String>,
 }
@@ -128,8 +131,6 @@ struct LockInner {
     talk_stop: tokio::sync::watch::Sender<u64>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     talk: Mutex<Option<crate::local::LockTalk>>,
-    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    talk_to: Mutex<Option<crate::local::LockTalkAgent>>,
 }
 
 #[derive(Clone)]
@@ -177,8 +178,6 @@ impl LockController {
             talk_stop: tokio::sync::watch::channel(0u64).0,
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk: Mutex::new(None),
-            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-            talk_to: Mutex::new(None),
         }))
     }
 
@@ -261,14 +260,9 @@ impl LockController {
             .clone()
     }
 
-    /// The agent on this device's screen when it was used last.
-    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    /// The agent chosen for this device's own screen (persisted across kernel restarts).
     pub fn talk_to(&self) -> Option<crate::local::LockTalkAgent> {
-        self.0
-            .talk_to
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone()
+        self.lock_runtime().persisted.talk_to.clone()
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -580,16 +574,19 @@ impl LockController {
                 Ok(self.snapshot())
             }
             LockCommand::TalkTo { agent } => {
-                #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-                {
-                    *self
-                        .0
-                        .talk_to
-                        .lock()
-                        .unwrap_or_else(|error| error.into_inner()) = agent;
+                let changed = {
+                    let mut guard = self.lock_runtime();
+                    if guard.persisted.talk_to == agent {
+                        false
+                    } else {
+                        guard.persisted.talk_to = agent;
+                        true
+                    }
+                };
+                if changed {
+                    self.persist().await?;
+                    self.notify_state_change();
                 }
-                #[cfg(any(not(target_os = "linux"), chariox_device_unsupported))]
-                let _ = agent;
                 Ok(self.snapshot())
             }
             LockCommand::SetTalkWhileLocked { on } => {
@@ -880,6 +877,7 @@ fn snapshot_from(guard: &LockRuntime, now_ms: u64) -> LockState {
         cards: Vec::new(),
         sound: None,
         talk: None,
+        talk_to: None,
         talk_while_locked: guard.persisted.talk_while_locked,
         hey_phone_while_locked: guard.persisted.hey_phone_while_locked,
         hey_phone_status: guard.hey_phone_status.clone(),
