@@ -268,6 +268,7 @@ export function PhoneBrowserPages({
   const tileDrag = useRef<{ id: number; x: number; y: number; tile: HTMLElement; tabId: string; locked: boolean; width: number } | null>(null)
   const [portal, setPortal] = useState<{ target: HTMLElement | null; active: boolean }>({ target: null, active: false })
   const computePortalRef = useRef<(() => void) | null>(null)
+  const typedSinceFocusRef = useRef(false)
   useHeadStyle("phone-browser-pages", phoneBrowserStyles)
 
   useLayoutEffect(() => {
@@ -574,13 +575,26 @@ export function PhoneBrowserPages({
         tabIndex={editing ? 0 : -1}
         value={editing ? url : shown}
         onFocus={event => {
+          typedSinceFocusRef.current = false
           onUrlFocus(Boolean(url))
           const field = event.currentTarget
-          const initial = field.value
-          queueMicrotask(() => { if (field.ownerDocument.activeElement === field && initial && field.value === initial) field.select() })
+          // Select the current URL on tap-to-edit (after React commits the full URL over compact `shown`),
+          // while skipping selection if the user already typed or focused an empty New-tab address bar.
+          const hadUrl = Boolean(url)
+          queueMicrotask(() => {
+            if (field.ownerDocument.activeElement === field && hadUrl && !typedSinceFocusRef.current && field.value) {
+              field.select()
+            }
+          })
         }}
-        onBlur={() => onUrlBlur()}
-        onChange={event => onUrlChange(event.target.value)}
+        onBlur={() => {
+          typedSinceFocusRef.current = false
+          onUrlBlur()
+        }}
+        onChange={event => {
+          typedSinceFocusRef.current = true
+          onUrlChange(event.target.value)
+        }}
         onKeyDown={event => {
           if (event.key === "Enter" && !event.nativeEvent.isComposing) {
             event.preventDefault()
