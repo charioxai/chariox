@@ -119,6 +119,8 @@ test("row 2166: repeated rollback retries keep failedHomeVolume and retirement r
     assert.equal(resolved.failedHomeVolume, started.newHomeVolume)
     assert.equal(store.read(container).phase, "resolved")
 
+    let failNextRm = true
+    let failNextInspect = true
     const volumes = new Map([
       [oldHomeVolume, {Name: oldHomeVolume, Driver: "local", Labels: {"io.chariox.slice.id": "slice-1"}}],
       [started.newHomeVolume, {Name: started.newHomeVolume, Driver: "local", Labels: {
@@ -127,19 +129,35 @@ test("row 2166: repeated rollback retries keep failedHomeVolume and retirement r
     const docker = args => {
       const [kind, action, name] = args
       assert.equal(kind, "volume")
-      if (action === "inspect") return volumes.has(name)
-        ? {status: 0, stdout: JSON.stringify([volumes.get(name)])}
-        : {status: 1, stderr: `Error: No such volume: ${name}\n`}
+      if (action === "inspect") {
+        if (failNextInspect) { failNextInspect = false; return {status: 1, stderr: "Cannot connect to the Docker daemon\n"} }
+        return volumes.has(name)
+          ? {status: 0, stdout: JSON.stringify([volumes.get(name)])}
+          : {status: 1, stderr: `Error: No such volume: ${name}\n`}
+      }
       assert.equal(action, "rm")
+      if (failNextRm) { failNextRm = false; return {status: 1, stderr: "Error response from daemon: volume is in use\n"} }
       volumes.delete(name)
       return {status: 0}
     }
-    assert.equal(retireFailedRestoreHome(container, resolved.failedHomeVolume, resolved.ownerSliceId, docker), true)
-    assert.equal(volumes.has(started.newHomeVolume), false, "abandoned failed-restore volume must be removed")
+    // Docker inspect or removal failure throws so the broker rejects home_restore_resolve
+    // and the kernel retains the owed acknowledgement for retry, while rollback stays resolved.
+    assert.throws(() => retireFailedRestoreHome(container, resolved.failedHomeVolume, resolved.ownerSliceId, docker),
+      /inspection failed/)
+    assert.throws(() => retireFailedRestoreHome(container, resolved.failedHomeVolume, resolved.ownerSliceId, docker),
+      /removal failed/)
+    assert.equal(store.read(container).phase, "resolved", "failed retirement must never undo durable rollback resolution")
+    assert.equal(volumes.has(started.newHomeVolume), true)
+
+    // Retrying home_restore_resolve is idempotent and completes retirement once Docker succeeds.
+    const retried = controller().resolveRestore(container, rollbackDigest)
+    assert.equal(retried.failedHomeVolume, started.newHomeVolume)
+    assert.equal(retireFailedRestoreHome(container, retried.failedHomeVolume, retried.ownerSliceId, docker), true)
+    assert.equal(volumes.has(started.newHomeVolume), false, "abandoned failed-restore volume must be removed on retry")
     assert.equal(volumes.has(oldHomeVolume), true, "active rolled-back home volume must stay intact")
-    assert.equal(retireFailedRestoreHome(container, oldHomeVolume, resolved.ownerSliceId, docker), false,
-      "retireFailedRestoreHome must refuse non-generation home volumes")
-    assert.equal(retireFailedRestoreHome(container, resolved.failedHomeVolume, resolved.ownerSliceId, docker), false,
+    assert.throws(() => retireFailedRestoreHome(container, oldHomeVolume, retried.ownerSliceId, docker),
+      /invalid/, "retireFailedRestoreHome must refuse non-generation home volumes")
+    assert.equal(retireFailedRestoreHome(container, retried.failedHomeVolume, retried.ownerSliceId, docker), false,
       "repeat retirement after removal is an idempotent no-op")
   } finally {
     rmSync(root, {recursive: true, force: true})
