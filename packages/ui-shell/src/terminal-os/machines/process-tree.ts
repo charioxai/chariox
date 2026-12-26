@@ -1,6 +1,14 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { connectivityLabel, kernelRemovable, type KernelConnectivity, type KernelId, type KernelsState, type OutlineKernel } from "@chariox/terminal-domain"
+import { kernelRemovable, type KernelId, type KernelsState, type OutlineKernel } from "@chariox/terminal-domain"
+import {
+  aggregateMachineStatus,
+  kernelSupportsJobPlacement,
+  nodeIsConnected,
+  outlineKernelIsConnected,
+  outlineKernelStatus,
+  type MachineNodeStatus,
+} from "../data/machine-tree-connectivity.js"
 import { kernelTooOldForUiSurface } from "@chariox/terminal-domain/dist/ui-surface/ui-surface-minimum.js"
 import type { ExecSummary } from "@chariox/kernel-client/run-command"
 import type { DiskUsageEntry, RoomDiskUsage } from "./disk-usage.js"
@@ -20,7 +28,7 @@ export interface MachineNode {
   readonly kernelId?: KernelId
   readonly detail?: string
   readonly sinceMs?: number | null
-  readonly connectivity?: KernelConnectivity
+  readonly status?: MachineNodeStatus
   readonly state: string
   readonly disk?: readonly DiskUsageEntry[] | null
   readonly rows: readonly HealthProcess[] | null
@@ -44,11 +52,10 @@ export interface JobDestination {
 export function jobDestinations(source: MachineNode, machines: readonly MachineNode[], kernels: KernelsState): readonly JobDestination[] {
   if (source.process?.state.kind !== "held" || !source.process.process_id.startsWith("job-") || !source.target) return []
   const origin = source.target.kernel
-  const status = kernels.byId[origin]?.connectivity
-  if (status?.state !== "connected" || (status.protocol ?? 0) < enrolledJobPlacementProtocol) return []
+  if (!kernelSupportsJobPlacement(kernels, origin, enrolledJobPlacementProtocol)) return []
   return machines.flatMap(machine => {
     if (machine.children.some(kernel => kernel.kernelId === origin)) return []
-    const online = machine.children.filter(kernel => kernel.kernelId && kernel.connectivity?.state === "connected"
+    const online = machine.children.filter(kernel => kernel.kernelId && nodeIsConnected(kernel)
       && kernels.byId[kernel.kernelId]?.machinePresence === "online")
     return online.flatMap(kernel => kernel.kernelId ? [{
       kernel: kernel.kernelId,
@@ -85,7 +92,7 @@ export function machineTree(outline: readonly OutlineKernel[], kernels: KernelsS
   for (const kernel of outline) {
     outlineByNodeId.set(`kernel:${kernel.id}`, kernel)
     const now = times.get(kernel.id) ?? null
-    const known = kernel.connectivity.state === "connected" && now !== null
+    const known = outlineKernelIsConnected(kernel) && now !== null
     const rooms = order.sort(kernel.projects.flatMap(project => project.rooms.map(entry => {
       const id = roomKey(kernel.id, entry.room.id)
       const observed = samples[id]?.filter(row => !row.placement)
@@ -144,7 +151,7 @@ export function machineTree(outline: readonly OutlineKernel[], kernels: KernelsS
     })))
     const removable = kernelRemovable(kernel)
     const screenNeedsUpdate = kernelTooOldForUiSurface(kernel)
-    const node: MachineNode = {id: `kernel:${kernel.id}`, kind: "kernel", kernelId: kernel.id, label: kernel.name, ...removable ? {removable, detail: kernelLastSeenText(kernel.heartbeatAt ?? kernel.lastSeenAt, Date.now())} : {}, ...screenNeedsUpdate ? {screenNeedsUpdate} : {}, connectivity: kernel.connectivity, state: kernel.connectivityLabel, disk: known ? totalDisk(rooms) : null, rows: known ? totalRows(rooms) : null, children: [...rooms, ...remoteProcessSections(kernel, samples, now, known, order)]}
+    const node: MachineNode = {id: `kernel:${kernel.id}`, kind: "kernel", kernelId: kernel.id, label: kernel.name, ...removable ? {removable, detail: kernelLastSeenText(kernel.heartbeatAt ?? kernel.lastSeenAt, Date.now())} : {}, ...screenNeedsUpdate ? {screenNeedsUpdate} : {}, status: outlineKernelStatus(kernel), state: kernel.connectivityLabel, disk: known ? totalDisk(rooms) : null, rows: known ? totalRows(rooms) : null, children: [...rooms, ...remoteProcessSections(kernel, samples, now, known, order)]}
     const physicalId = kernels.byId[kernel.id]?.machineId
     const hostId = identity?.(kernel.id, physicalId)
     const machineId = order.machineId([...(hostId ? [hostId] : []), ...(physicalId ? [physicalId] : []), `machine:${kernel.id}`])
@@ -155,8 +162,8 @@ export function machineTree(outline: readonly OutlineKernel[], kernels: KernelsS
   return order.sort([...machines].map(([id, children]): MachineNode => {
     const first = children[0], kernel = first ? outlineByNodeId.get(first.id) : undefined
     // A machine is as reachable as its most reachable kernel.
-    const connectivity = (["connected", "reconnecting", "connecting"] as const).map(state => children.find(row => row.connectivity?.state === state)?.connectivity).find(found => found !== undefined) ?? first?.connectivity
-    return {id, kind: "machine", label: kernel?.machineName ?? kernel?.name ?? "Machine", connectivity, state: connectivity ? connectivityLabel(connectivity) : "—", disk: children.length ? totalDisk(children) : null, rows: children.length ? totalRows(children) : null, children: order.sort(children)}
+    const summary = aggregateMachineStatus(children)
+    return {id, kind: "machine", label: kernel?.machineName ?? kernel?.name ?? "Machine", ...summary, disk: children.length ? totalDisk(children) : null, rows: children.length ? totalRows(children) : null, children: order.sort(children)}
   }))
 }
 

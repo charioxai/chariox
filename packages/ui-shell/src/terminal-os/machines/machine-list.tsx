@@ -3,6 +3,7 @@
 import { MenuChoice } from "../../design-system/MenuChoice.js"
 import { memo } from "react"
 import { KernelStatusLine } from "../kernel-status.js"
+import { kernelStatusSource } from "../data/machine-tree-connectivity.js"
 import { MachineRowMenu } from "./row-menu.js"
 import type { MachineRow } from "./machine-rows.js"
 import { ActionControl } from "../action-control.js"
@@ -11,7 +12,7 @@ export const machineDetail = (row: MachineRow) =>
   row.node.children.length > 1 ? `Own · ${row.node.children.length} instances` : "Own"
 
 export const MachineState = memo(function MachineState({ row, waiting }: { readonly row: MachineRow; readonly waiting: number }) {
-  if (!waiting) return <KernelStatusLine source={row.node} />
+  if (!waiting) return <KernelStatusLine source={kernelStatusSource(row.node)} />
   return <span className="machines-status"><span className="kernel-status-dot waiting" role="img" aria-label="Waiting"/>
     <span>{row.node.state} · {waiting} waiting</span></span>
 })
