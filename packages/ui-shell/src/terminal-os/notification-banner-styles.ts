@@ -20,11 +20,14 @@ export const notificationBannerStyles = `
   pointer-events: none;
   animation: notification-banner-slide-in var(--move-duration, calc(var(--ms) * 180)) cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
+.terminal-os .shell > .notification-banner-layer {
+  position: absolute;
+}
 .terminal-os .notification-banner-layer[data-compact="true"] {
   top: calc(max(var(--phone-status-height, 0px), env(safe-area-inset-top, 0px)) + var(--system-row-h, 0px) + var(--density-gap));
   left: var(--density-gap);
   right: var(--density-gap);
-  width: auto;
+  width: min(calc(var(--px) * 392), calc(100% - var(--density-gap) * 2));
   animation: notification-banner-slide-in var(--move-duration, calc(var(--ms) * 180)) cubic-bezier(0.2, 0.8, 0.2, 1) both;
 }
 .terminal-os .notification-banner {
