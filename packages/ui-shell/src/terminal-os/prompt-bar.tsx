@@ -1838,17 +1838,26 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || dictatedOpen || hasAttachments || skills.chips.length > 0 || storageUnavailable || (panel !== null && panel !== "plus") || phoneSheetOpen || dictation.phase !== "idle")
   const phoneExpanded = !compact || expanded || dictation.phase !== "idle"
   // Row 2219: tapping a collapsed phone prompt expands it upward so the bottom controls row (including
-  // "Select model") slides directly under the finger. Guard against tap-through clicks that started in the composer.
-  const composerTapGuardRef = useRef<{ startedInComposer: boolean; sawControlPointerDown: boolean; expandGuardUntil: number }>({
+  // "Select model") slides directly under the finger. Guard against both single-tap tap-through and a rapid
+  // same-spot follow-up tap landing on the control that just slid under the collapsed composer's coordinates.
+  const composerTapGuardRef = useRef<{
+    startedInComposer: boolean
+    sawControlPointerDown: boolean
+    expandGuardUntil: number
+    collapsedTap: { x: number; y: number; until: number } | null
+  }>({
     startedInComposer: false,
     sawControlPointerDown: false,
     expandGuardUntil: 0,
+    collapsedTap: null,
   })
   const prevPhoneExpandedRef = useRef(phoneExpanded)
   useLayoutEffect(() => {
     if (compact && !prevPhoneExpandedRef.current && phoneExpanded) {
       composerTapGuardRef.current.expandGuardUntil = Date.now() + 450
       composerTapGuardRef.current.sawControlPointerDown = false
+    } else if (compact && !phoneExpanded) {
+      composerTapGuardRef.current.collapsedTap = null
     }
     prevPhoneExpandedRef.current = phoneExpanded
   }, [compact, phoneExpanded])
@@ -1961,7 +1970,14 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       const targetEl = event.target as Element | null
       if (targetEl?.closest("[data-prompt-input]")) {
         composerTapGuardRef.current.startedInComposer = true
-        if (!phoneExpanded) composerTapGuardRef.current.expandGuardUntil = Date.now() + 450
+        if (!phoneExpanded) {
+          const now = Date.now()
+          composerTapGuardRef.current.expandGuardUntil = now + 450
+          const touch = event.touches[0]
+          if (touch && (touch.clientX !== 0 || touch.clientY !== 0)) {
+            composerTapGuardRef.current.collapsedTap = { x: touch.clientX, y: touch.clientY, until: now + 350 }
+          }
+        }
       } else if (targetEl?.closest(".prompt-controls button")) {
         composerTapGuardRef.current.startedInComposer = false
         if (phoneExpanded) composerTapGuardRef.current.sawControlPointerDown = true
@@ -1975,7 +1991,13 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       if (compact) {
         if (targetEl.closest("[data-prompt-input]")) {
           composerTapGuardRef.current.startedInComposer = true
-          if (!phoneExpanded) composerTapGuardRef.current.expandGuardUntil = Date.now() + 450
+          if (!phoneExpanded) {
+            const now = Date.now()
+            composerTapGuardRef.current.expandGuardUntil = now + 450
+            if (event.clientX !== 0 || event.clientY !== 0) {
+              composerTapGuardRef.current.collapsedTap = { x: event.clientX, y: event.clientY, until: now + 350 }
+            }
+          }
         } else if (targetEl.closest(".prompt-controls button")) {
           composerTapGuardRef.current.startedInComposer = false
           if (phoneExpanded) composerTapGuardRef.current.sawControlPointerDown = true
@@ -1994,11 +2016,18 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
         return
       }
       const guard = composerTapGuardRef.current
+      const now = Date.now()
       const blockedByComposerGesture = guard.startedInComposer
-      const blockedByRecentExpand = !guard.sawControlPointerDown && event.detail > 0 && Date.now() < guard.expandGuardUntil
+      const blockedByRecentExpand = !guard.sawControlPointerDown && event.detail > 0 && now < guard.expandGuardUntil
+      const blockedBySameSpotAfterExpand =
+        event.detail > 0
+        && guard.collapsedTap !== null
+        && now < guard.collapsedTap.until
+        && (event.clientX !== 0 || event.clientY !== 0)
+        && Math.hypot(event.clientX - guard.collapsedTap.x, event.clientY - guard.collapsedTap.y) <= 28
       guard.startedInComposer = false
       guard.sawControlPointerDown = false
-      if (blockedByComposerGesture || blockedByRecentExpand) {
+      if (blockedByComposerGesture || blockedByRecentExpand || blockedBySameSpotAfterExpand) {
         event.preventDefault()
         event.stopPropagation()
         input.current?.focus()

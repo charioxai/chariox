@@ -78,20 +78,29 @@ test("row 2219: tapping typed text in collapsed phone prompt expands without tri
   // Simulate touching the typed text while collapsed: pointerdown + focus expands the bar upward
   // so [data-phone-model-trigger] slides under the finger right before the synthesized click fires.
   await act(async () => {
-    composer.dispatchEvent(new win.MouseEvent("pointerdown", { bubbles: true, cancelable: true }))
+    composer.dispatchEvent(new win.MouseEvent("pointerdown", { bubbles: true, cancelable: true, clientX: 93, clientY: 810 }))
     composer.focus()
   })
   assert.equal(bar.dataset.phoneExpanded, "true")
   await act(async () => {
-    trigger.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }))
+    trigger.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, detail: 1, clientX: 93, clientY: 810 }))
   })
   assert.equal(trigger.getAttribute("aria-expanded"), "false", "tap-through from touching typed text must not open Select model")
   assert.equal(shell.doc.activeElement, composer, "composer keeps focus so the person can edit the message")
 
-  // A subsequent intentional tap directly on [data-phone-model-trigger] while already expanded opens Select model.
+  // A rapid follow-up tap at the exact same coordinates (e.g. double-tapping typed text to edit/select a word)
+  // right after the bar expands upward must also not open Select model.
   await act(async () => {
-    trigger.dispatchEvent(new win.MouseEvent("pointerdown", { bubbles: true, cancelable: true }))
-    trigger.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, detail: 1 }))
+    trigger.dispatchEvent(new win.MouseEvent("pointerdown", { bubbles: true, cancelable: true, clientX: 96, clientY: 812 }))
+    trigger.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, detail: 2, clientX: 96, clientY: 812 }))
+  })
+  assert.equal(trigger.getAttribute("aria-expanded"), "false", "same-spot rapid follow-up tap after expand must not open Select model")
+  assert.equal(shell.doc.activeElement, composer, "composer keeps focus after guarded rapid follow-up tap")
+
+  // A subsequent intentional tap on [data-phone-model-trigger] away from the collapsed-tap spot opens Select model.
+  await act(async () => {
+    trigger.dispatchEvent(new win.MouseEvent("pointerdown", { bubbles: true, cancelable: true, clientX: 145, clientY: 810 }))
+    trigger.dispatchEvent(new win.MouseEvent("click", { bubbles: true, cancelable: true, detail: 1, clientX: 145, clientY: 810 }))
   })
   assert.equal(trigger.getAttribute("aria-expanded"), "true", "intentional tap on Select model still opens the sheet")
 })
