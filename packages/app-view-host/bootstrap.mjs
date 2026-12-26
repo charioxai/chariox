@@ -578,22 +578,29 @@ export function bootstrap() {
     void (async () => {
       await nextFrame();
       await nextFrame();
-      if (bootCallsInFlight > 0) {
-        await new Promise(resolve => {
-          const done = () => {
-            if (typeof clearTimeout === 'function') clearTimeout(timer);
-            bootCallWaiters.delete(done);
-            resolve();
-          };
-          const timer = setTimeout(done, 4000);
-          bootCallWaiters.add(done);
-          if (bootCallsInFlight === 0) done();
-        });
-      }
-      await nextFrame();
-      await nextFrame();
-      const visualDeadline = Date.now() + 1200;
-      while (!contentReadyPosted && !isVisualSettled() && Date.now() < visualDeadline) {
+      // Keep the host loading view over both late-starting boot RPCs (e.g. large ES modules
+      // that parse past the first two frames before calling chariox.call) and in-App skeleton
+      // placeholders (aria-busy / skeleton / animate-pulse) up to a bounded safety deadline.
+      const settleDeadline = Date.now() + 5500;
+      const waitBootCalls = () => new Promise(resolve => {
+        const remaining = settleDeadline - Date.now();
+        if (bootCallsInFlight === 0 || remaining <= 0) { resolve(); return; }
+        const done = () => {
+          if (typeof clearTimeout === 'function') clearTimeout(timer);
+          bootCallWaiters.delete(done);
+          resolve();
+        };
+        const timer = setTimeout(done, remaining);
+        bootCallWaiters.add(done);
+        if (bootCallsInFlight === 0) done();
+      });
+      while (!contentReadyPosted && Date.now() < settleDeadline) {
+        if (bootCallsInFlight > 0) {
+          await waitBootCalls();
+          await nextFrame();
+          continue;
+        }
+        if (isVisualSettled()) break;
         await nextFrame();
       }
       if (!contentReadyPosted) {

@@ -722,3 +722,105 @@ test('row 1433: host visibility messages mirror onto document.hidden, document.v
     channel.port1.close(); channel.port2.close();
   }
 });
+
+test('row 2254: content-ready waits past 1.2s for late-starting boot calls and skeleton overlays, then fires once real content paints', async t => {
+  const clock = createFakeClock();
+  const listeners = [];
+  const posted = [];
+  const parent = { postMessage: msg => posted.push({ at: clock.now(), msg }) };
+  let phase = 'empty'; // 'empty' -> 'skeleton' -> 'canvas'
+  const skeletonEl = { closest: sel => sel.includes('aria-busy') || sel.includes('skeleton') ? skeletonEl : null };
+  const canvasEl = { width: 390, height: 700, getBoundingClientRect: () => ({ width: 390, height: 700 }) };
+  const fakeDoc = {
+    body: {
+      get innerText() { return ''; },
+      get textContent() { return ''; },
+    },
+    elementFromPoint: () => phase === 'skeleton' ? skeletonEl : null,
+    querySelectorAll: sel => sel === 'canvas' && phase === 'canvas' ? [canvasEl] : [],
+    querySelector: () => null,
+  };
+  const sandbox = {
+    parent,
+    MessageChannel,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    Date: clock.Date,
+    innerWidth: 390,
+    innerHeight: 844,
+    document: fakeDoc,
+    addEventListener: (type, listener) => listeners.push([type, listener]),
+  };
+  vm.createContext(sandbox);
+  vm.runInContext('(' + bootstrap.toString() + ')();', sandbox);
+  const deliver = (source, data, ports) => { for (const [, listener] of listeners) listener({ source, data, ports }); };
+
+  const channel = trackChannel(t);
+  let loadCallId = null;
+  channel.port1.onmessage = event => {
+    if (event.data?.type === 'chariox.app-view.call' && event.data.method === 'load_workbook') {
+      loadCallId = event.data.id;
+    }
+  };
+  deliver(parent, portMessage, [channel.port2]);
+
+  // Simulate a large module that finishes parsing at t=120ms (after the first two 32ms frames),
+  // shows a skeleton overlay while loading, receives load_workbook at t=900ms, and paints the
+  // canvas at t=2600ms (past the old 1200ms visualDeadline).
+  let loadPromise = null;
+  clock.setTimeout(() => {
+    phase = 'skeleton';
+    loadPromise = sandbox.chariox.call('load_workbook', { offset: 0 });
+  }, 120);
+  clock.setTimeout(() => {
+    assert.notEqual(loadCallId, null, 'late boot call must reach the host port');
+    channel.port1.postMessage({ type: 'chariox.app-view.result', id: loadCallId, ok: true, result: { text: null, version: null, done: true } });
+  }, 900);
+  clock.setTimeout(() => {
+    assert.deepEqual(posted, [], 'must not post content-ready at t=2000ms while skeleton is still covering the viewport');
+  }, 2000);
+  clock.setTimeout(() => {
+    phase = 'canvas';
+  }, 2600);
+
+  await clock.flushTimers();
+  assert.deepEqual(await loadPromise, { text: null, version: null, done: true });
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].msg?.type, 'chariox.app-view.content-ready');
+  assert.ok(posted[0].at >= 2600 && posted[0].at <= 2700, `expected content-ready right after canvas painted at 2600ms, got ${posted[0].at}ms`);
+});
+
+test('row 2254: content-ready stays bounded when a page stays aria-busy forever', async t => {
+  const clock = createFakeClock();
+  const listeners = [];
+  const posted = [];
+  const parent = { postMessage: msg => posted.push({ at: clock.now(), msg }) };
+  const stuckEl = { closest: sel => sel.includes('aria-busy') ? stuckEl : null };
+  const sandbox = {
+    parent,
+    MessageChannel,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    Date: clock.Date,
+    innerWidth: 390,
+    innerHeight: 844,
+    document: {
+      body: { innerText: '', textContent: '' },
+      elementFromPoint: () => stuckEl,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+    },
+    addEventListener: (type, listener) => listeners.push([type, listener]),
+  };
+  vm.createContext(sandbox);
+  vm.runInContext('(' + bootstrap.toString() + ')();', sandbox);
+  const deliver = (source, data, ports) => { for (const [, listener] of listeners) listener({ source, data, ports }); };
+  const channel = trackChannel(t);
+  deliver(parent, portMessage, [channel.port2]);
+
+  // Run enough fake-clock ticks to cross the bounded settle deadline (5500ms / 32ms ~ 175 ticks).
+  for (let i = 0; i < 3; i += 1) await clock.flushTimers();
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].msg?.type, 'chariox.app-view.content-ready');
+  assert.ok(posted[0].at >= 5000 && posted[0].at <= 6000, `expected bounded deadline around 5.5s, got ${posted[0].at}ms`);
+});
