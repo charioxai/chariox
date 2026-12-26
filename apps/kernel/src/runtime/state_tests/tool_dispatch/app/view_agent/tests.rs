@@ -244,10 +244,15 @@ impl Rig {
             key_id: "state-key".into(),
             public_key: key.verifying_key(),
         };
-        // The view's own tools, and the function of each action.
+        // The view's own tools, each action's function, and any confirmationView previews.
         let tools: Vec<Value> = ["view_actions", "view_state"]
             .into_iter()
             .chain(actions.iter().map(|action| action.name.as_str()))
+            .chain(
+                actions
+                    .iter()
+                    .filter_map(|action| action.confirmation_view.as_deref()),
+            )
             .map(|name| {
                 let schema = actions.iter().find(|action| action.name == name).map_or(
                     json!({"type": "object", "additionalProperties": false}),

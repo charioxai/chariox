@@ -76,6 +76,10 @@ impl CommandRouter {
             return Ok(Some(response));
         }
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        self.runtime_state
+            .enforce_app_control_agent_rules(command, request)
+            .await?;
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         if let Some(response) = self
             .runtime_state
             .execute_app_control_request(command, request)

@@ -517,13 +517,20 @@ pub fn is_agent_messages_write(request: &LocalDaemonRequest) -> bool {
 }
 
 /// Requests the person's switches for agents decide: a change of a switch itself, the camera, which
-/// the Camera App's switches cover too, and Location with its own switch for agents. From an agent
-/// they never run as the person's own.
+/// the Camera App's switches cover too, Location with its own switch for agents, and App account /
+/// sign-in control requests covered by the App's switches. From an agent they never run as the
+/// person's own.
 pub fn is_decided_by_agent_switches(request: &LocalDaemonRequest) -> bool {
     is_camera_request(request)
         || matches!(
             request,
             LocalDaemonRequest::SetAppAgentRule(_)
+                | LocalDaemonRequest::StartAppOAuth(_)
+                | LocalDaemonRequest::GetAppOAuthStatus(_)
+                | LocalDaemonRequest::CancelAppOAuth(_)
+                | LocalDaemonRequest::ListAppAccounts(_)
+                | LocalDaemonRequest::GrantAppAccount(_)
+                | LocalDaemonRequest::RevokeAppAccount(_)
                 | LocalDaemonRequest::Device(crate::local::DeviceRequest {
                     command: crate::local::DeviceCommand::Location(_),
                 })

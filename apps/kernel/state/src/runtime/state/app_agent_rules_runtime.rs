@@ -126,6 +126,80 @@ impl KernelRuntimeState {
         })
     }
 
+    /// Enforces the person's `Off` switches on kernel-level App account and sign-in control
+    /// requests sent by an agent (local Room agent, Assistant, external agent, `/sudo`, or
+    /// forwarded from another machine). Never adds cards or warnings when switches are Allow/Ask.
+    pub async fn enforce_app_control_agent_rules(
+        &self,
+        command: &crate::runtime::command::KernelCommand,
+        request: &LocalDaemonRequest,
+    ) -> Result<(), crate::error::DaemonError> {
+        if !super::device_runtime::is_agent_caller(command) {
+            return Ok(());
+        }
+        let Ok(owner) = crate::runtime::app_control::owner(command) else {
+            return Ok(());
+        };
+        let (installation, security) = match request {
+            LocalDaemonRequest::StartAppOAuth(req) => (req.installation_id.clone(), true),
+            LocalDaemonRequest::GrantAppAccount(req) => (req.installation_id.clone(), true),
+            LocalDaemonRequest::RevokeAppAccount(req) => (req.installation_id.clone(), true),
+            LocalDaemonRequest::ListAppAccounts(req) => (req.installation_id.clone(), false),
+            LocalDaemonRequest::GetAppOAuthStatus(req) => {
+                let Some(snap) = self
+                    .app_control()
+                    .oauth_flows()
+                    .get_flow(&owner, &req.flow_id)
+                else {
+                    return Ok(());
+                };
+                (snap.installation_id, false)
+            }
+            LocalDaemonRequest::CancelAppOAuth(req) => {
+                let Some(snap) = self
+                    .app_control()
+                    .oauth_flows()
+                    .get_flow(&owner, &req.flow_id)
+                else {
+                    return Ok(());
+                };
+                (snap.installation_id, true)
+            }
+            _ => return Ok(()),
+        };
+        let store = self.owned.durable_state_store.clone();
+        let turned_off = tokio::task::spawn_blocking(move || {
+            let catalog = match store.active_app_event_catalog(&owner, &installation) {
+                Ok(catalog) => catalog,
+                Err(crate::durable_state::app_active_release::ActiveReleaseError::NotActive) => {
+                    return Ok(None);
+                }
+                Err(_) => return Err("STORAGE_UNAVAILABLE"),
+            };
+            let facts = AppFacts::of(catalog.app_catalog());
+            let rules = store.app_agent_rules(&owner, &installation, &facts.groups)?;
+            let blocked = if security {
+                facts.security_turned_off(&rules)
+            } else {
+                facts.overview_turned_off(&rules)
+            };
+            Ok::<_, &'static str>(blocked.map(|group| group.name.clone()))
+        })
+        .await
+        .unwrap_or(Err("STORAGE_UNAVAILABLE"))
+        .map_err(|_| crate::error::DaemonError::LocalTransport {
+            operation: "app.agent_rules",
+            message: "What the person allows could not be read; retry".into(),
+        })?;
+        if let Some(group) = turned_off {
+            return Err(super::device_runtime::refusal(
+                "TURNED_OFF",
+                turned_off_text(&group),
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn app_agent_rule_request(
         &self,
         owner: String,
