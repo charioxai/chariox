@@ -493,11 +493,11 @@ pub enum DurableWriteOperation {
         payload_json: String,
         owner_id: String,
         session_id: String,
-        agent_ids: Vec<String>,
     },
-    PurgeDeletedSessions {
+    PurgeDeletedSession {
         owner_id: String,
-        session_ids: Vec<String>,
+        session_id: String,
+        agent_ids: Vec<String>,
     },
 }
 
@@ -689,9 +689,10 @@ impl DurableKernelStateStore {
                 operation: "durable_state.wal",
                 message: error.to_string(),
             })?;
-        // Creating a table can take over a page that held texts; its old content is overwritten.
+        // Overwrite deleted cells and B-tree page-split slack with zeros so deleted
+        // conversation words never linger in freed or split pages without running VACUUM.
         connection
-            .execute_batch("PRAGMA secure_delete=FAST;")
+            .execute_batch("PRAGMA secure_delete=ON;")
             .map_err(|error| DaemonError::LocalTransport {
                 operation: "durable_state.secure_delete",
                 message: error.to_string(),
@@ -1975,6 +1976,12 @@ impl DurableStateWriter {
                 message: error.to_string(),
             })?;
         configure_durable_write_sync(&connection)?;
+        connection
+            .execute_batch("PRAGMA secure_delete=ON;")
+            .map_err(|error| DaemonError::LocalTransport {
+                operation: "durable_state.writer_secure_delete",
+                message: error.to_string(),
+            })?;
         let (sender, receiver) = mpsc::sync_channel(DURABLE_WRITE_QUEUE_CAPACITY);
         let health = Arc::new(DurableWriterHealth::default());
         let worker_health = Arc::clone(&health);
@@ -2461,44 +2468,49 @@ fn collect_ready_durable_batch(
 /// What rusqlite gives every connection.
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Runs `write` so that SQLite overwrites what it deletes with zeros instead of leaving it in the file's free space.
-/// Only for what a person can delete for good: it costs a write for every freed page.
+/// Runs `write` with `PRAGMA secure_delete=ON` so SQLite overwrites deleted cells and freed
+/// pages with zeros instead of leaving deleted words in free space or page-split slack.
 fn overwriting_deleted<T>(
     connection: &Connection,
     write: impl FnOnce() -> rusqlite::Result<T>,
 ) -> rusqlite::Result<T> {
     connection.execute_batch("PRAGMA secure_delete=ON;")?;
-    let written = write();
-    connection.execute_batch("PRAGMA secure_delete=OFF;")?;
-    written
+    write()
 }
 
 /// The write-ahead log still holds the pages as they were before a deletion. A reader in the way is not waited for:
-/// the log then empties with a later checkpoint.
-fn empty_write_ahead_log(connection: &Connection) {
+/// the log then empties with a later checkpoint. Returns `Err` with the checkpoint status when the WAL could not be
+/// truncated so conversation deletion can report the unfinished cleanup instead of silently succeeding.
+fn empty_write_ahead_log(connection: &Connection) -> Result<(), String> {
     let _ = connection.busy_timeout(Duration::from_millis(250));
     let emptied = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| {
         row.get::<_, i64>(0)
     });
     let _ = connection.busy_timeout(SQLITE_BUSY_TIMEOUT);
-    if emptied != Ok(0) {
-        crate::logging::warn_with_fields(
-            "durable_state.deleted",
-            "a deleted call or message leaves the log file with a later checkpoint",
-            serde_json::json!({ "result": format!("{emptied:?}") }),
-        );
+    if emptied == Ok(0) {
+        return Ok(());
     }
+    let detail = format!("{emptied:?}");
+    crate::logging::warn_with_fields(
+        "durable_state.deleted",
+        "a deleted conversation, call, or message could not empty the write-ahead log while a reader held it",
+        serde_json::json!({ "result": &detail }),
+    );
+    Err(detail)
 }
 
 /// After a commit that took words away for good: the state file and its log keep no earlier version of them. The
 /// answer to the writes comes after this, so "deleted" is true when it is said.
-fn clean_after_commit(connection: &Connection, batch: &[DurableWriteRequest], results: &[u64]) {
+fn clean_after_commit(
+    connection: &Connection,
+    batch: &[DurableWriteRequest],
+) -> Result<(), String> {
     let deletes_for_good = batch.iter().any(|request| match &request.operation {
         DurableWriteOperation::Call(
             calls::CallWrite::Delete { .. } | calls::CallWrite::Lock { .. },
         )
         | DurableWriteOperation::SessionDelete { .. }
-        | DurableWriteOperation::PurgeDeletedSessions { .. } => true,
+        | DurableWriteOperation::PurgeDeletedSession { .. } => true,
         DurableWriteOperation::Event {
             kind, subject_id, ..
         } => {
@@ -2513,24 +2525,13 @@ fn clean_after_commit(connection: &Connection, batch: &[DurableWriteRequest], re
             DurableWriteOperation::Call(calls::CallWrite::Rewrite)
         )
     });
-    let rewrite_for_deleted_sessions = batch.iter().zip(results).any(|(request, &count)| {
-        matches!(
-            request.operation,
-            DurableWriteOperation::SessionDelete { .. }
-        ) || (matches!(
-            request.operation,
-            DurableWriteOperation::PurgeDeletedSessions { .. }
-        ) && count > 0)
-    });
     if rewrites {
         text_lock::rewrite_file(connection);
     }
-    if rewrite_for_deleted_sessions {
-        session_purge::rewrite_file_if_safe(connection);
+    if deletes_for_good || rewrites {
+        return empty_write_ahead_log(connection);
     }
-    if deletes_for_good || rewrites || rewrite_for_deleted_sessions {
-        empty_write_ahead_log(connection);
-    }
+    Ok(())
 }
 
 fn commit_durable_write_batch(
@@ -2709,7 +2710,6 @@ fn commit_durable_write_batch(
                 payload_json,
                 owner_id,
                 session_id,
-                agent_ids,
             } => workflow_runtime::write_session_delete(
                 &transaction,
                 event_id,
@@ -2717,12 +2717,17 @@ fn commit_durable_write_batch(
                 payload_json,
                 owner_id,
                 session_id,
+            ),
+            DurableWriteOperation::PurgeDeletedSession {
+                owner_id,
+                session_id,
+                agent_ids,
+            } => session_purge::write_purge_deleted_session(
+                &transaction,
+                owner_id,
+                session_id,
                 agent_ids,
             ),
-            DurableWriteOperation::PurgeDeletedSessions {
-                owner_id,
-                session_ids,
-            } => session_purge::write_purge_deleted_sessions(&transaction, owner_id, session_ids),
         };
         match result {
             Ok(sequence) => results.push(sequence),
@@ -2751,7 +2756,7 @@ fn commit_durable_write_batch(
     }
     let committed_in = commit_started.elapsed();
     let synced_for = sync_timing::sync_us().saturating_sub(sync_started);
-    clean_after_commit(connection, &batch, &results);
+    let wal_clean = clean_after_commit(connection, &batch);
     let batch_len = batch.len() as u64;
     let max_event_sequence = batch
         .iter()
@@ -2778,7 +2783,20 @@ fn commit_durable_write_batch(
             observation.record_durable_commit(committed_in);
             observation.record_fsync(synced_for);
         }
-        let _ = request.response.send(Ok(sequence));
+        let outcome = if matches!(
+            request.operation,
+            DurableWriteOperation::PurgeDeletedSession { .. }
+        ) {
+            match &wal_clean {
+                Ok(()) => Ok(sequence),
+                Err(reason) => Err(DurableWriteError::Other(format!(
+                    "state.db-wal could not be truncated ({reason})"
+                ))),
+            }
+        } else {
+            Ok(sequence)
+        };
+        let _ = request.response.send(outcome);
     }
 }
 

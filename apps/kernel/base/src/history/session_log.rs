@@ -1020,44 +1020,6 @@ impl SessionHistoryStore {
         Ok(removed)
     }
 
-    /// Removes legacy transcript files belonging to sessions not in `surviving_sessions`.
-    pub fn purge_orphaned_session_files(
-        &self,
-        surviving_sessions: &std::collections::BTreeSet<String>,
-    ) -> Result<usize, DaemonError> {
-        if !self.root.exists() {
-            return Ok(0);
-        }
-        let entries =
-            fs::read_dir(&self.root).map_err(|error| DaemonError::SessionHistoryFailed {
-                session_id: None,
-                operation: "read legacy session history directory",
-                message: error.to_string(),
-            })?;
-        let mut removed = 0usize;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            let Some(stem) = name_str.strip_suffix(".jsonl") else {
-                continue;
-            };
-            let session_id = stem
-                .rsplit_once('-')
-                .filter(|(_, ts)| !ts.is_empty() && ts.chars().all(|c| c.is_ascii_digit()))
-                .map(|(sid, _)| sid)
-                .unwrap_or(stem);
-            if !session_id.is_empty() && !surviving_sessions.contains(session_id) {
-                let path = entry.path();
-                if fs::remove_file(&path).is_ok() {
-                    removed += 1;
-                }
-            }
-        }
-        Ok(removed)
-    }
-
     fn enforce_size_budget(
         &self,
         session: &RuntimeSession,

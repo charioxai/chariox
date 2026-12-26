@@ -368,12 +368,19 @@ async fn assistants(
             result
         }
         Request::Delete { assistant_id } => {
-            let room = runtime_state.assistant_room(&assistant_id)?;
+            let session_id = match runtime_state.assistant_room(&assistant_id) {
+                Ok(room) => room.id().to_owned(),
+                Err(error) => runtime_state
+                    .owned
+                    .durable_state_store
+                    .deleted_assistant_session_id(&assistant_id)?
+                    .ok_or(error)?,
+            };
             session_runtime
                 .dispatch_session_command(
                     command,
                     LocalDaemonRequest::DeleteSession(crate::local::DeleteSessionRequest {
-                        session_ref: room.id().to_owned(),
+                        session_ref: session_id,
                         workspace_id: None,
                     }),
                 )

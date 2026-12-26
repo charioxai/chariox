@@ -1356,6 +1356,10 @@ impl KernelRuntimeState {
         let storage_purge = self
             .purge_deleted_session_storage(&session_id, &agent_ids)
             .await;
+        // Row 2594: after scrubbing any pending outbox words, notify cross-kernel followers
+        // immediately that this Room's agents are gone (`source_lost`).
+        let _ = self.settle_lost_peer_follows(crate::session::unix_epoch_ms());
+        self.spawn_peer_agent_outcome_delivery();
         if self.detach_session_slices(&session).await.is_err() {
             tracing::warn!(
                 "MP-08/MP-10/MP-11: Room deleted; slice detachment cleanup remains incomplete"
@@ -1380,19 +1384,63 @@ impl KernelRuntimeState {
         Ok(session)
     }
 
+    /// Row 2594: finishes purging leftovers of an already-deleted conversation (confirmed by a
+    /// durable `session.deleted` mark) when the caller deletes it again by ID.
+    pub async fn purge_previously_deleted_session(
+        &self,
+        session_id: &str,
+        tombstone: crate::session::RuntimeSession,
+        agent_ids: &[String],
+    ) -> Result<crate::session::RuntimeSession, DaemonError> {
+        let removed = self
+            .purge_deleted_session_storage(session_id, agent_ids)
+            .await?;
+        if removed > 0 {
+            crate::logging::info_with_fields(
+                "session.delete",
+                "removed remaining rows for previously deleted conversation",
+                serde_json::json!({ "removed_rows": removed }),
+            );
+        } else {
+            crate::logging::info_with_fields(
+                "session.delete",
+                "nothing was left for previously deleted conversation",
+                serde_json::json!({ "removed_rows": 0 }),
+            );
+        }
+        Ok(tombstone)
+    }
+
     async fn purge_deleted_session_storage(
         &self,
         session_id: &str,
         agent_ids: &[String],
-    ) -> Result<(), DaemonError> {
+    ) -> Result<usize, DaemonError> {
+        let durable = self.owned.durable_state_store.clone();
         let history = self.owned.operational_history_store.clone();
         let config = self.owned.config_projection.snapshot();
         let session_id_owned = session_id.to_string();
         let agent_ids_owned = agent_ids.to_vec();
         tokio::task::spawn_blocking(move || {
             let mut remaining = Vec::new();
-            if let Err(error) = history.purge_session_history(&session_id_owned, &agent_ids_owned) {
-                remaining.push(format!("operational history ({}): {error}", history.path().display()));
+            let mut total_removed = 0usize;
+            match durable.purge_deleted_session_rows(
+                &config.daemon_id,
+                &session_id_owned,
+                &agent_ids_owned,
+            ) {
+                Ok(rows) => total_removed += rows,
+                Err(error) => remaining.push(format!(
+                    "durable state ({}): {error}",
+                    durable.path().display()
+                )),
+            }
+            match history.purge_session_history(&session_id_owned, &agent_ids_owned) {
+                Ok(stats) => total_removed += stats.total_rows(),
+                Err(error) => remaining.push(format!(
+                    "operational history ({}): {error}",
+                    history.path().display()
+                )),
             }
             let artifact_index = config.operational_artifact_index_path();
             if artifact_index.exists() {
@@ -1402,7 +1450,7 @@ impl KernelRuntimeState {
                 )
                 .and_then(|store| store.purge_session_artifacts(&session_id_owned))
                 {
-                    Ok(_) => {}
+                    Ok(rows) => total_removed += rows,
                     Err(error) => remaining.push(format!(
                         "session artifacts ({}): {error}",
                         artifact_index.display()
@@ -1414,7 +1462,7 @@ impl KernelRuntimeState {
                 match crate::history::SessionHistoryStore::new(legacy_root.clone())
                     .and_then(|store| store.delete_session_files(&session_id_owned))
                 {
-                    Ok(_) => {}
+                    Ok(files) => total_removed += files,
                     Err(error) => remaining.push(format!(
                         "legacy session transcript files ({}): {error}",
                         legacy_root.display()
@@ -1422,13 +1470,13 @@ impl KernelRuntimeState {
                 }
             }
             if remaining.is_empty() {
-                Ok(())
+                Ok(total_removed)
             } else {
                 Err(DaemonError::SessionHistoryFailed {
                     session_id: Some(session_id_owned),
                     operation: "purge deleted conversation",
                     message: format!(
-                        "conversation deleted from active state, but remaining stored data could not be removed and will be cleaned on next kernel start: {}",
+                        "conversation deleted from active state, but remaining stored data could not be removed; delete it again once the issue clears: {}",
                         remaining.join("; ")
                     ),
                 })
@@ -1438,7 +1486,9 @@ impl KernelRuntimeState {
         .map_err(|error| DaemonError::SessionHistoryFailed {
             session_id: Some(session_id.to_string()),
             operation: "purge deleted conversation",
-            message: format!("conversation purge task failed; stored history may remain until next kernel start: {error}"),
+            message: format!(
+                "conversation purge task failed; stored history may remain, delete it again: {error}"
+            ),
         })?
     }
 

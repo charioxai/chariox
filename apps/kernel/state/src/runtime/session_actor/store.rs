@@ -1244,9 +1244,35 @@ impl SessionRuntimeStore {
                 request.workspace_id.as_deref(),
             )
             .await?;
-        self.state
-            .ensure_room_control(&session_id, caller_user_id)?;
-        self.state.delete_session_id(&session_id).await
+        if self
+            .state
+            .owned
+            .session_store
+            .get_session(&session_id)
+            .is_ok()
+        {
+            self.state
+                .ensure_room_control(&session_id, caller_user_id)?;
+            self.state.delete_session_id(&session_id).await
+        } else {
+            let Some((tombstone, agent_ids)) = self
+                .state
+                .owned
+                .durable_state_store
+                .deleted_session_tombstone(&session_id)?
+            else {
+                return Err(DaemonError::SessionNotFound { session_id });
+            };
+            if !self.state.acts_for_room_owner(&tombstone, caller_user_id) {
+                return Err(DaemonError::SessionAccessDenied {
+                    session_id,
+                    user_id: caller_user_id.to_string(),
+                });
+            }
+            self.state
+                .purge_previously_deleted_session(&session_id, tombstone, &agent_ids)
+                .await
+        }
     }
 
     pub async fn delete_session(

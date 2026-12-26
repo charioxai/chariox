@@ -313,7 +313,7 @@ impl KernelRuntimeState {
             Err(error) => {
                 tracing::warn!(%error, folder = %folder.display(), "could not remove a deleted assistant's folder");
                 Err(refused(format!(
-                    "assistant deleted from active state, but its folder {} remains on disk: {error}",
+                    "assistant deleted from active state, but its folder {} remains on disk; delete it again once the issue clears: {error}",
                     folder.display()
                 )))
             }

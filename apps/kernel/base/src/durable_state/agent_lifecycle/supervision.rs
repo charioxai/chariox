@@ -314,6 +314,18 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             mut delivery,
             terminal,
         } => {
+            // Row 2594: if the conversation was deleted and purged while a background sweep was
+            // in flight, do not re-insert task publication or terminal outcome rows for it.
+            let task_exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE task_id = ?1 AND room_id = ?2 LIMIT 1)",
+                    params![task, room],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            if !task_exists {
+                return Ok(Outcome::Saved);
+            }
             if let Some(terminal) = terminal {
                 apply(tx, *terminal)?;
             }
@@ -328,6 +340,16 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
             Ok(Outcome::Saved)
         }
         Operation::TaskPublished { room, task, event } => {
+            let task_exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM agent_tasks WHERE task_id = ?1 AND room_id = ?2 LIMIT 1)",
+                    params![task, room],
+                    |row| row.get(0),
+                )
+                .map_err(sql)?;
+            if !task_exists {
+                return Ok(Outcome::Saved);
+            }
             if let Some(e) = event {
                 super::event(tx, e)?;
             }

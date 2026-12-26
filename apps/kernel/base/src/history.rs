@@ -35,7 +35,7 @@ mod session_log;
 pub mod usage_rates;
 
 pub use operational_archive::HistoryArchiveOutboxItem;
-pub use operational_purge::{HistoryOrphanPurgeOutcome, HistoryPurgeStats};
+pub use operational_purge::HistoryPurgeStats;
 #[cfg(unix)]
 pub use operational_session::PromptEnding;
 pub use operational_session::{
@@ -763,7 +763,6 @@ pub struct OperationalHistoryStore {
     committed_revision: Arc<AtomicU64>,
     range_cache: Arc<range_cache::RangeCache>,
     reclaim_in_progress: Arc<AtomicBool>,
-    orphaned_purge_pending: Arc<AtomicBool>,
     appended_bytes_since_size_check: Arc<AtomicU64>,
     read_delay_ms: u64,
     #[cfg(any(test, feature = "test-support"))]
@@ -927,7 +926,6 @@ impl OperationalHistoryStore {
             committed_revision,
             range_cache: Arc::default(),
             reclaim_in_progress: Arc::new(AtomicBool::new(false)),
-            orphaned_purge_pending: Arc::new(AtomicBool::new(false)),
             appended_bytes_since_size_check: Arc::new(AtomicU64::new(0)),
             read_delay_ms,
             #[cfg(any(test, feature = "test-support"))]

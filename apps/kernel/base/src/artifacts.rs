@@ -402,6 +402,11 @@ impl OperationalArtifactStore {
 
     /// Deletes all artifact metadata rows, archive outbox entries, and unreferenced blob
     /// files belonging to `session_id`, then truncates the artifact index WAL.
+    ///
+    /// Unreferenced blob paths are persisted in `pending_artifact_blob_removals` inside the
+    /// same transaction that deletes `artifacts`, and each pending row is removed only after
+    /// its blob file is unlinked (or already absent). If WAL truncation or unlink fails or is
+    /// interrupted, deleting the conversation again by ID finishes removing the remaining blobs.
     pub fn purge_session_artifacts(&self, session_id: &str) -> Result<usize, DaemonError> {
         let mut connection = self.connection.lock().map_err(|error| {
             Self::artifact_error_for_session(
@@ -417,7 +422,7 @@ impl OperationalArtifactStore {
                 error.to_string(),
             )
         })?;
-        let candidate_blobs: Vec<(String, PathBuf)> = {
+        let candidate_blobs: Vec<(String, String)> = {
             let mut stmt = tx
                 .prepare(
                     "SELECT DISTINCT sha256, operational_path FROM artifacts WHERE session_id = ?1",
@@ -431,10 +436,7 @@ impl OperationalArtifactStore {
                 })?;
             let rows = stmt
                 .query_map([session_id], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        PathBuf::from(row.get::<_, String>(1)?),
-                    ))
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })
                 .map_err(|error| {
                     Self::artifact_error_for_session(
@@ -452,19 +454,20 @@ impl OperationalArtifactStore {
                     )
                 })?
         };
-        tx.execute(
-            "DELETE FROM artifact_archive_outbox
-             WHERE artifact_id IN (SELECT artifact_id FROM artifacts WHERE session_id = ?1)
-                OR (json_valid(record_json) AND json_extract(record_json, '$.session_id') = ?1)",
-            [session_id],
-        )
-        .map_err(|error| {
-            Self::artifact_error_for_session(
-                session_id,
-                "delete artifact archive outbox",
-                error.to_string(),
+        let outbox_deleted = tx
+            .execute(
+                "DELETE FROM artifact_archive_outbox
+                 WHERE artifact_id IN (SELECT artifact_id FROM artifacts WHERE session_id = ?1)
+                    OR (json_valid(record_json) AND json_extract(record_json, '$.session_id') = ?1)",
+                [session_id],
             )
-        })?;
+            .map_err(|error| {
+                Self::artifact_error_for_session(
+                    session_id,
+                    "delete artifact archive outbox",
+                    error.to_string(),
+                )
+            })?;
         let deleted = tx
             .execute("DELETE FROM artifacts WHERE session_id = ?1", [session_id])
             .map_err(|error| {
@@ -474,8 +477,7 @@ impl OperationalArtifactStore {
                     error.to_string(),
                 )
             })?;
-        let mut blobs_to_remove = Vec::new();
-        for (sha256, blob_path) in candidate_blobs {
+        for (sha256, operational_path) in candidate_blobs {
             let still_referenced: bool = tx
                 .query_row(
                     "SELECT EXISTS(SELECT 1 FROM artifacts WHERE sha256 = ?1 LIMIT 1)",
@@ -490,9 +492,56 @@ impl OperationalArtifactStore {
                     )
                 })?;
             if !still_referenced {
-                blobs_to_remove.push(blob_path);
+                tx.execute(
+                    "INSERT OR IGNORE INTO pending_artifact_blob_removals (session_id, sha256, operational_path)
+                     VALUES (?1, ?2, ?3)",
+                    params![session_id, sha256, operational_path],
+                )
+                .map_err(|error| {
+                    Self::artifact_error_for_session(
+                        session_id,
+                        "record pending artifact blob removal",
+                        error.to_string(),
+                    )
+                })?;
             }
         }
+        let pending_blobs: Vec<(String, PathBuf)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT sha256, operational_path FROM pending_artifact_blob_removals
+                     WHERE session_id = ?1",
+                )
+                .map_err(|error| {
+                    Self::artifact_error_for_session(
+                        session_id,
+                        "prepare pending artifact blob scan",
+                        error.to_string(),
+                    )
+                })?;
+            let rows = stmt
+                .query_map([session_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        PathBuf::from(row.get::<_, String>(1)?),
+                    ))
+                })
+                .map_err(|error| {
+                    Self::artifact_error_for_session(
+                        session_id,
+                        "query pending artifact blobs",
+                        error.to_string(),
+                    )
+                })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|error| {
+                    Self::artifact_error_for_session(
+                        session_id,
+                        "read pending artifact blobs",
+                        error.to_string(),
+                    )
+                })?
+        };
         tx.commit().map_err(|error| {
             Self::artifact_error_for_session(
                 session_id,
@@ -500,30 +549,66 @@ impl OperationalArtifactStore {
                 error.to_string(),
             )
         })?;
-        let busy: i64 = connection
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
-            .map_err(|error| {
-                Self::artifact_error_for_session(
-                    session_id,
-                    "truncate artifact index write-ahead file",
-                    error.to_string(),
-                )
-            })?;
-        if busy != 0 {
-            return Err(Self::artifact_error_for_session(
-                session_id,
-                "truncate artifact index write-ahead file",
-                format!("operational-artifacts.db-wal could not be truncated (busy={busy})"),
-            ));
-        }
+        let mut removed_blobs = 0usize;
         let mut blob_errors = Vec::new();
-        for blob_path in blobs_to_remove {
-            match fs::remove_file(&blob_path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => blob_errors.push(format!("{}: {error}", blob_path.display())),
+        for (sha256, blob_path) in pending_blobs {
+            // Re-check before unlinking in case another live session stored the same sha256.
+            let still_referenced: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM artifacts WHERE sha256 = ?1 LIMIT 1)",
+                    [sha256.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(|error| {
+                    Self::artifact_error_for_session(
+                        session_id,
+                        "recheck artifact blob references",
+                        error.to_string(),
+                    )
+                })?;
+            let unlinked_or_shared = if still_referenced {
+                true
+            } else {
+                match fs::remove_file(&blob_path) {
+                    Ok(()) => {
+                        removed_blobs += 1;
+                        true
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                    Err(error) => {
+                        blob_errors.push(format!("{}: {error}", blob_path.display()));
+                        false
+                    }
+                }
+            };
+            if unlinked_or_shared {
+                connection
+                    .execute(
+                        "DELETE FROM pending_artifact_blob_removals
+                         WHERE session_id = ?1 AND sha256 = ?2",
+                        params![session_id, sha256],
+                    )
+                    .map_err(|error| {
+                        Self::artifact_error_for_session(
+                            session_id,
+                            "clear pending artifact blob removal",
+                            error.to_string(),
+                        )
+                    })?;
             }
         }
+        let _ = connection.busy_timeout(std::time::Duration::from_millis(250));
+        let checkpoint = connection.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            row.get::<_, i64>(0)
+        });
+        let _ = connection.busy_timeout(std::time::Duration::from_secs(5));
+        let busy = checkpoint.map_err(|error| {
+            Self::artifact_error_for_session(
+                session_id,
+                "truncate artifact index write-ahead file",
+                error.to_string(),
+            )
+        })?;
         if !blob_errors.is_empty() {
             return Err(Self::artifact_error_for_session(
                 session_id,
@@ -531,48 +616,14 @@ impl OperationalArtifactStore {
                 blob_errors.join("; "),
             ));
         }
-        Ok(deleted)
-    }
-
-    /// Purges orphaned session artifacts not present in `surviving_sessions` (bounded to
-    /// `max_sessions` per call so startup never stalls).
-    pub fn purge_orphaned_sessions_bounded(
-        &self,
-        surviving_sessions: &std::collections::BTreeSet<String>,
-        max_sessions: usize,
-    ) -> Result<(usize, bool), DaemonError> {
-        let orphan_ids: Vec<String> = {
-            let connection = self.lock("scan orphan artifact sessions")?;
-            let mut stmt = connection
-                .prepare(
-                    "WITH RECURSIVE sessions(sid) AS (
-                         SELECT MIN(session_id) FROM artifacts WHERE session_id IS NOT NULL
-                         UNION ALL
-                         SELECT (SELECT MIN(session_id) FROM artifacts WHERE session_id > sessions.sid)
-                         FROM sessions
-                         WHERE sessions.sid IS NOT NULL
-                     )
-                     SELECT sid FROM sessions WHERE sid IS NOT NULL",
-                )
-                .map_err(|error| artifact_sql_error("prepare orphan artifact scan", error))?;
-            let rows = stmt
-                .query_map([], |row| row.get::<_, String>(0))
-                .map_err(|error| artifact_sql_error("scan orphan artifact sessions", error))?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()
-                .map_err(|error| artifact_sql_error("read orphan artifact sessions", error))?
-                .into_iter()
-                .filter(|sid| !surviving_sessions.contains(sid))
-                .collect()
-        };
-        if orphan_ids.is_empty() || max_sessions == 0 {
-            return Ok((0, !orphan_ids.is_empty()));
+        if busy != 0 {
+            return Err(Self::artifact_error_for_session(
+                session_id,
+                "truncate artifact index write-ahead file",
+                format!("operational-artifacts.db-wal could not be truncated (busy={busy})"),
+            ));
         }
-        let has_more = orphan_ids.len() > max_sessions;
-        let mut deleted_total = 0usize;
-        for session_id in orphan_ids.into_iter().take(max_sessions) {
-            deleted_total += self.purge_session_artifacts(&session_id)?;
-        }
-        Ok((deleted_total, has_more))
+        Ok(deleted + outbox_deleted + removed_blobs)
     }
 }
 
@@ -655,6 +706,13 @@ CREATE TABLE IF NOT EXISTS artifact_archive_outbox (
 
 CREATE INDEX IF NOT EXISTS idx_artifact_archive_outbox_pending
     ON artifact_archive_outbox(archived_at_ms, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS pending_artifact_blob_removals (
+    session_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    operational_path TEXT NOT NULL,
+    PRIMARY KEY (session_id, sha256)
+);
 "#;
 
 #[cfg(test)]

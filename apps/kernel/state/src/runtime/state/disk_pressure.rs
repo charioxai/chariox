@@ -91,13 +91,7 @@ impl KernelRuntimeState {
         loop {
             self.tend_disk(&mut pace).await;
             self.remove_left_words(&mut pace).await;
-            self.continue_orphaned_conversation_purge().await;
-            let wait = if pace.storage_pressure_active
-                || self
-                    .owned
-                    .operational_history_store
-                    .has_pending_orphaned_purge()
-            {
+            let wait = if pace.storage_pressure_active {
                 PRESSURE_CHECK_EVERY
             } else {
                 CHECK_EVERY
@@ -230,70 +224,6 @@ impl KernelRuntimeState {
             "the state file could not be written anew after deleted texts; trying again later",
             serde_json::json!({ "reason": reason }),
         );
-    }
-
-    /// Row 2594: finishes any leftover deleted-conversation purge that exceeded the
-    /// bounded startup budget on a large database, in small non-blocking chunks.
-    pub async fn continue_orphaned_conversation_purge(&self) {
-        if !self
-            .owned
-            .operational_history_store
-            .has_pending_orphaned_purge()
-        {
-            return;
-        }
-        let state = self.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let live_sessions: std::collections::BTreeSet<String> = state
-                .owned
-                .session_store
-                .list_all_sessions()
-                .into_iter()
-                .map(|session| session.id().to_string())
-                .collect();
-            let config = state.owned.config_projection.snapshot();
-            let Ok(surviving) = state
-                .owned
-                .durable_state_store
-                .surviving_session_ids(&config.daemon_id, &live_sessions)
-            else {
-                return;
-            };
-            let mut has_more = false;
-            match state
-                .owned
-                .operational_history_store
-                .purge_orphaned_sessions_bounded(&surviving, 5_000, Duration::from_millis(500))
-            {
-                Ok(outcome) => has_more |= outcome.has_more,
-                Err(_) => has_more = true,
-            }
-            match state
-                .owned
-                .durable_state_store
-                .purge_deleted_sessions_leftovers(&config.daemon_id, &surviving, 64)
-            {
-                Ok(outcome) => has_more |= outcome.has_more,
-                Err(_) => has_more = true,
-            }
-            let artifact_index = config.operational_artifact_index_path();
-            if artifact_index.exists() {
-                match crate::artifacts::OperationalArtifactStore::open(
-                    config.operational_artifact_root(),
-                    artifact_index,
-                )
-                .and_then(|store| store.purge_orphaned_sessions_bounded(&surviving, 64))
-                {
-                    Ok((_, more)) => has_more |= more,
-                    Err(_) => has_more = true,
-                }
-            }
-            state
-                .owned
-                .operational_history_store
-                .set_pending_orphaned_purge(has_more);
-        })
-        .await;
     }
 
     pub fn maintain_durable_storage(&self) -> StorageMaintenanceRun {
