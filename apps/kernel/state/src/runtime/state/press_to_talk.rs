@@ -228,9 +228,12 @@ impl KernelRuntimeState {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub async fn run_press_to_talk(&self) {
         self.keep_speech_loaded();
+        // Single microphone owner shared across double-press / Talk and "Hey phone" so the two
+        // listeners never open competing pw-record streams or overlap spoken notices.
+        let mic_owner = tokio::sync::Mutex::new(());
         tokio::join!(
-            self.listen_to_presses(),
-            self.listen_for_hey_phone(),
+            self.listen_to_presses(&mic_owner),
+            self.listen_for_hey_phone(&mic_owner),
             self.load_speech_while_locked()
         );
     }
@@ -269,23 +272,41 @@ impl KernelRuntimeState {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn listen_to_presses(&self) {
+    async fn listen_to_presses(&self, mic_owner: &tokio::sync::Mutex<()>) {
         let device = self.device_services();
         let mut presses = device.subscribe_talk_press();
+        let mut talk_stops = device.subscribe_talk_stop();
         loop {
             let pressed = *presses.borrow_and_update();
-            if pressed.is_some_and(is_fresh) && !self.owned.calls.call_open() {
-                tokio::select! {
-                    biased;
-                    changed = presses.changed() => {
-                        if changed.is_err() {
-                            return;
+            if let Some(pressed_ms) = pressed {
+                if is_fresh(pressed_ms) && !self.owned.calls.call_open() {
+                    let _ = *talk_stops.borrow_and_update();
+                    let mut interrupted_by_press_change = false;
+                    tokio::select! {
+                        biased;
+                        changed = presses.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            interrupted_by_press_change = true;
                         }
+                        changed = talk_stops.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                        }
+                        () = self.call_opens() => {}
+                        () = self.talk_on_lock_screen(mic_owner) => {}
+                    }
+                    if interrupted_by_press_change {
+                        device.clear_talk_press_if(pressed_ms);
                         continue;
                     }
-                    () = self.call_opens() => {}
-                    () = self.talk_on_lock_screen() => {}
                 }
+                // Always clear handled, ignored, or call/stop-interrupted presses (even when
+                // Hey phone is disabled) so a stale talk_press never blocks later short power
+                // presses from locking the screen after the grace period.
+                device.clear_talk_press_if(pressed_ms);
             }
             device.show_talk(None);
             if presses.changed().await.is_err() {
@@ -326,7 +347,7 @@ impl KernelRuntimeState {
 
     /// Ends once the phone is unlocked and nothing is left to say.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn talk_on_lock_screen(&self) {
+    async fn talk_on_lock_screen(&self, mic_owner: &tokio::sync::Mutex<()>) {
         let device = self.device_services();
         device.lock_to_talk().await;
         let unlocked = async {
@@ -364,7 +385,10 @@ impl KernelRuntimeState {
         let mut unlocked = std::pin::pin!(unlocked);
         let heard = tokio::select! {
             () = &mut unlocked => return,
-            heard = self.listen_on_lock_screen(&agent.name, voice) => heard,
+            heard = async {
+                let _mic_guard = mic_owner.lock().await;
+                self.listen_on_lock_screen(&agent.name, voice).await
+            } => heard,
         };
         let answer = async {
             if heard.state == LockTalkState::Heard {
@@ -643,7 +667,10 @@ impl KernelRuntimeState {
     }
 
     /// Best-effort speaks a short plain notice aloud on the phone speaker while locked
-    /// (for PIN prompts or whole-sentence voice refusals). Silently skips without `pw-play`.
+    /// (for PIN prompts, offline/failure lines, or whole-sentence voice refusals).
+    /// Silently skips without `pw-play`. Callers must race this inside cancellation checks
+    /// (`run_post_wake` / `listen_to_presses`) so Stop, a ring, or a new Talk press aborts
+    /// playback immediately without overwriting the display with a stale status.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub(super) async fn speak_locked_notice_aloud(&self, owner: &str, sentence: &str) {
         if self.device_services().sound_tool("pw-play").is_none() {
@@ -655,6 +682,33 @@ impl KernelRuntimeState {
         let _ = self
             .say_sentences(owner, rx, std::time::Instant::now())
             .await;
+    }
+
+    /// Shows `Answering`, speaks `line`, and transitions to `final_state` only if the future is
+    /// not dropped by cancellation (Stop, incoming call, new Talk press, or unlock).
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub(super) async fn speak_locked_status_aloud(
+        &self,
+        owner: &str,
+        agent: &TalkAgent,
+        words: &str,
+        final_state: LockTalkState,
+        line: &str,
+    ) {
+        let device = self.device_services();
+        let show = |state| {
+            if device.is_locked() {
+                device.show_talk(Some(LockTalk {
+                    words: words.to_owned(),
+                    agent: agent.name.clone(),
+                    answer: line.to_owned(),
+                    ..LockTalk::new(state)
+                }));
+            }
+        };
+        show(LockTalkState::Answering);
+        self.speak_locked_notice_aloud(owner, line).await;
+        show(final_state);
     }
 
     /// Says each sentence with the person's voice service, or with the phone's own voice when that fails. Without any,

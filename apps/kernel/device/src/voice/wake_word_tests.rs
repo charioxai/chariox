@@ -57,6 +57,19 @@ impl KwsPipe for DuplexKwsPipe {
         &mut self.stdout
     }
 
+    fn split(
+        &mut self,
+    ) -> (
+        Option<&mut (dyn AsyncWrite + Send + Unpin)>,
+        &mut (dyn AsyncRead + Send + Unpin),
+    ) {
+        let stdin = self
+            .stdin
+            .as_mut()
+            .map(|writer| writer as &mut (dyn AsyncWrite + Send + Unpin));
+        (stdin, &mut self.stdout)
+    }
+
     fn close_stdin(&mut self) {
         self.stdin = None;
         self.stdin_closed.store(true, Ordering::SeqCst);
@@ -165,6 +178,7 @@ fn fast_timings() -> WakeTimings {
         source_retry_interval: Duration::from_millis(25),
         extra_voice_bytes: 1_280,
         extra_voice_timeout: Duration::from_millis(500),
+        ..WakeTimings::default()
     }
 }
 
@@ -876,5 +890,272 @@ fn row_1409_cumulative_progress_and_concurrent_download_serialization() {
         shared_hits.load(Ordering::SeqCst),
         1,
         "concurrent callers must serialize and reuse the verified file instead of racing on .part"
+    );
+}
+
+#[tokio::test]
+async fn row_2536_listed_source_stall_recovers_instead_of_going_deaf() {
+    let monitor = ScriptedSourceMonitor::new("alsa_input.mic1", &["alsa_input.mic1"]);
+    // First recorder delivers one frame then stalls silently forever while source stays listed.
+    let (mut rec1_tx, rec1_rx) = tokio::io::duplex(4096);
+    rec1_tx
+        .write_all(&vec![1u8; VAD_FRAME_BYTES])
+        .await
+        .unwrap();
+    monitor.push_recorder(rec1_rx);
+
+    // Second recorder delivers audio cleanly and allows wake to succeed.
+    let (mut rec2_tx, rec2_rx) = tokio::io::duplex(8192);
+    rec2_tx
+        .write_all(&vec![2u8; VAD_FRAME_BYTES * 2])
+        .await
+        .unwrap();
+    monitor.push_recorder(rec2_rx);
+
+    let factory = ScriptedWorkerFactory::new();
+    let (mut w1_stdin_r, w1_stdin_w) = tokio::io::duplex(4096);
+    let (w1_stdout_r, mut w1_stdout_w) = tokio::io::duplex(4096);
+    w1_stdout_w.write_all(&READY_FRAME).await.unwrap();
+    tokio::spawn(async move {
+        let mut sink = [0u8; 1024];
+        while matches!(w1_stdin_r.read(&mut sink).await, Ok(n) if n > 0) {}
+    });
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w1_stdin_w),
+        stdout: w1_stdout_r,
+        stdin_closed: Arc::new(AtomicBool::new(false)),
+    });
+
+    let (mut w2_stdin_r, w2_stdin_w) = tokio::io::duplex(4096);
+    let (w2_stdout_r, mut w2_stdout_w) = tokio::io::duplex(4096);
+    w2_stdout_w.write_all(&READY_FRAME).await.unwrap();
+    let trigger = vec![3u8; 640];
+    let mut frame = Vec::with_capacity(8 + trigger.len());
+    frame.extend_from_slice(&HEARD_FRAME);
+    frame.extend_from_slice(&(trigger.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&trigger);
+    tokio::spawn(async move {
+        let mut sink = [0u8; 640];
+        let _ = w2_stdin_r.read(&mut sink).await;
+        let _ = w2_stdout_w.write_all(&frame).await;
+        let mut drain = [0u8; 1024];
+        while matches!(w2_stdin_r.read(&mut drain).await, Ok(n) if n > 0) {}
+    });
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w2_stdin_w),
+        stdout: w2_stdout_r,
+        stdin_closed: Arc::new(AtomicBool::new(false)),
+    });
+
+    let voice = ScriptedVoice::new([VoiceMatch::Fits]);
+    let mut pinned = None;
+    let timings = WakeTimings {
+        ready_timeout: Duration::from_millis(200),
+        source_check_interval: Duration::from_millis(15),
+        source_retry_interval: Duration::from_millis(15),
+        audio_stall_timeout: Duration::from_millis(80),
+        worker_write_timeout: Duration::from_millis(80),
+        max_worker_retry_interval: Duration::from_millis(200),
+        worker_healthy_reset: Duration::from_secs(10),
+        extra_voice_bytes: 0,
+        extra_voice_timeout: Duration::from_millis(50),
+    };
+
+    let res = tokio::time::timeout(
+        Duration::from_millis(700),
+        wait_for_wake(&mut pinned, &monitor, &factory, voice, timings, |_| {}),
+    )
+    .await;
+    drop(rec1_tx);
+    drop(rec2_tx);
+    assert!(
+        matches!(res, Ok(WakeOutcome::Woke { .. })),
+        "stalled recorder on a still-listed source must recover and reopen, got: {:?}",
+        res.is_ok()
+    );
+    assert_eq!(monitor.opened_targets().len(), 2);
+}
+
+#[tokio::test]
+async fn row_2536_worker_write_stall_recovers_instead_of_deadlocking() {
+    let monitor = ScriptedSourceMonitor::new("alsa_input.mic1", &["alsa_input.mic1"]);
+    // First recorder keeps feeding audio into a worker whose stdin is never read (tiny 64B pipe).
+    let (mut rec1_tx, rec1_rx) = tokio::io::duplex(4096);
+    rec1_tx
+        .write_all(&vec![4u8; VAD_FRAME_BYTES * 2])
+        .await
+        .unwrap();
+    monitor.push_recorder(rec1_rx);
+
+    let (mut rec2_tx, rec2_rx) = tokio::io::duplex(8192);
+    rec2_tx
+        .write_all(&vec![5u8; VAD_FRAME_BYTES * 2])
+        .await
+        .unwrap();
+    monitor.push_recorder(rec2_rx);
+
+    let factory = ScriptedWorkerFactory::new();
+    // Stalled worker 1: emits RDY0, holds stdin read half open without ever reading.
+    let (_w1_stdin_r, w1_stdin_w) = tokio::io::duplex(64);
+    let (w1_stdout_r, mut w1_stdout_w) = tokio::io::duplex(4096);
+    w1_stdout_w.write_all(&READY_FRAME).await.unwrap();
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w1_stdin_w),
+        stdout: w1_stdout_r,
+        stdin_closed: Arc::new(AtomicBool::new(false)),
+    });
+
+    // Healthy worker 2: emits RDY0, drains stdin, emits HRD0.
+    let (mut w2_stdin_r, w2_stdin_w) = tokio::io::duplex(4096);
+    let (w2_stdout_r, mut w2_stdout_w) = tokio::io::duplex(4096);
+    w2_stdout_w.write_all(&READY_FRAME).await.unwrap();
+    let trigger = vec![6u8; 640];
+    let mut frame = Vec::with_capacity(8 + trigger.len());
+    frame.extend_from_slice(&HEARD_FRAME);
+    frame.extend_from_slice(&(trigger.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&trigger);
+    tokio::spawn(async move {
+        let mut sink = [0u8; 640];
+        let _ = w2_stdin_r.read(&mut sink).await;
+        let _ = w2_stdout_w.write_all(&frame).await;
+        let mut drain = [0u8; 1024];
+        while matches!(w2_stdin_r.read(&mut drain).await, Ok(n) if n > 0) {}
+    });
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w2_stdin_w),
+        stdout: w2_stdout_r,
+        stdin_closed: Arc::new(AtomicBool::new(false)),
+    });
+
+    let voice = ScriptedVoice::new([VoiceMatch::Fits]);
+    let mut pinned = None;
+    let timings = WakeTimings {
+        ready_timeout: Duration::from_millis(200),
+        source_check_interval: Duration::from_millis(15),
+        source_retry_interval: Duration::from_millis(15),
+        audio_stall_timeout: Duration::from_millis(80),
+        worker_write_timeout: Duration::from_millis(80),
+        max_worker_retry_interval: Duration::from_millis(200),
+        worker_healthy_reset: Duration::from_secs(10),
+        extra_voice_bytes: 0,
+        extra_voice_timeout: Duration::from_millis(50),
+    };
+
+    let res = tokio::time::timeout(
+        Duration::from_millis(700),
+        wait_for_wake(&mut pinned, &monitor, &factory, voice, timings, |_| {}),
+    )
+    .await;
+    drop(rec1_tx);
+    drop(rec2_tx);
+    assert!(
+        matches!(res, Ok(WakeOutcome::Woke { .. })),
+        "stalled KWS worker stdin write must time out and recover on next worker, got: {:?}",
+        res.is_ok()
+    );
+    assert_eq!(factory.starts.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn row_2536_repeated_worker_write_stalls_back_off_instead_of_tight_reloading() {
+    assert_eq!(
+        worker_retry_delay(Duration::from_millis(500), Duration::from_secs(30), 1),
+        Duration::from_millis(500)
+    );
+    assert_eq!(
+        worker_retry_delay(Duration::from_millis(500), Duration::from_secs(30), 2),
+        Duration::from_secs(1)
+    );
+    assert_eq!(
+        worker_retry_delay(Duration::from_millis(500), Duration::from_secs(30), 3),
+        Duration::from_secs(2)
+    );
+    assert_eq!(
+        worker_retry_delay(Duration::from_millis(500), Duration::from_secs(30), 8),
+        Duration::from_secs(30)
+    );
+
+    let monitor = ScriptedSourceMonitor::new("alsa_input.mic1", &["alsa_input.mic1"]);
+    let factory = ScriptedWorkerFactory::new();
+    let mut rec_senders = Vec::new();
+    let mut stalled_readers = Vec::new();
+    let mut stalled_writers = Vec::new();
+    for _ in 0..3 {
+        let (mut r_tx, r_rx) = tokio::io::duplex(4096);
+        r_tx.write_all(&vec![7u8; VAD_FRAME_BYTES * 2])
+            .await
+            .unwrap();
+        monitor.push_recorder(r_rx);
+        rec_senders.push(r_tx);
+
+        let (stdin_r, stdin_w) = tokio::io::duplex(64);
+        let (stdout_r, mut stdout_w) = tokio::io::duplex(4096);
+        stdout_w.write_all(&READY_FRAME).await.unwrap();
+        stalled_readers.push(stdin_r);
+        stalled_writers.push(stdout_w);
+        factory.push_pipe(DuplexKwsPipe {
+            stdin: Some(stdin_w),
+            stdout: stdout_r,
+            stdin_closed: Arc::new(AtomicBool::new(false)),
+        });
+    }
+
+    // 4th worker is healthy and wakes cleanly after 3 backed-off stall restarts.
+    let (mut r4_tx, r4_rx) = tokio::io::duplex(8192);
+    r4_tx
+        .write_all(&vec![8u8; VAD_FRAME_BYTES * 2])
+        .await
+        .unwrap();
+    monitor.push_recorder(r4_rx);
+    let (mut w4_stdin_r, w4_stdin_w) = tokio::io::duplex(4096);
+    let (w4_stdout_r, mut w4_stdout_w) = tokio::io::duplex(4096);
+    w4_stdout_w.write_all(&READY_FRAME).await.unwrap();
+    let trigger = vec![9u8; 640];
+    let frame = make_heard_frame(&trigger);
+    tokio::spawn(async move {
+        let mut sink = [0u8; 640];
+        let _ = w4_stdin_r.read(&mut sink).await;
+        let _ = w4_stdout_w.write_all(&frame).await;
+        let mut drain = [0u8; 1024];
+        while matches!(w4_stdin_r.read(&mut drain).await, Ok(n) if n > 0) {}
+    });
+    factory.push_pipe(DuplexKwsPipe {
+        stdin: Some(w4_stdin_w),
+        stdout: w4_stdout_r,
+        stdin_closed: Arc::new(AtomicBool::new(false)),
+    });
+
+    let voice = ScriptedVoice::new([VoiceMatch::Fits]);
+    let mut pinned = None;
+    let timings = WakeTimings {
+        ready_timeout: Duration::from_millis(200),
+        source_check_interval: Duration::from_millis(15),
+        source_retry_interval: Duration::from_millis(25),
+        audio_stall_timeout: Duration::from_secs(2),
+        worker_write_timeout: Duration::from_millis(30),
+        max_worker_retry_interval: Duration::from_millis(120),
+        worker_healthy_reset: Duration::from_secs(10),
+        extra_voice_bytes: 0,
+        extra_voice_timeout: Duration::from_millis(50),
+    };
+
+    let started = Instant::now();
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        wait_for_wake(&mut pinned, &monitor, &factory, voice, timings, |_| {}),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    drop(rec_senders);
+    drop(r4_tx);
+    drop(stalled_readers);
+    drop(stalled_writers);
+    assert!(matches!(res, Ok(WakeOutcome::Woke { .. })));
+    assert_eq!(factory.starts.load(Ordering::SeqCst), 4);
+    // Expected minimum: 3 * 30ms write stalls + backoff (25 + 50 + 100 = 175ms) = 265ms.
+    // Without backoff (3 * 25 = 75ms) total would be ~165ms.
+    assert!(
+        elapsed >= Duration::from_millis(220),
+        "repeated worker write stalls must back off exponentially instead of tight reloading (elapsed={elapsed:?})"
     );
 }

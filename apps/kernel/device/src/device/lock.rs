@@ -129,6 +129,8 @@ struct LockInner {
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     talk: Mutex<Option<crate::local::LockTalk>>,
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    last_talk_ended_at: Mutex<Option<std::time::Instant>>,
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     talk_to: Mutex<Option<crate::local::LockTalkAgent>>,
 }
 
@@ -177,6 +179,8 @@ impl LockController {
             talk_stop: tokio::sync::watch::channel(0u64).0,
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk: Mutex::new(None),
+            #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+            last_talk_ended_at: Mutex::new(None),
             #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
             talk_to: Mutex::new(None),
         }))
@@ -252,6 +256,46 @@ impl LockController {
         }
     }
 
+    /// Clears a handled, ignored, or interrupted Talk press only if it is still the same
+    /// timestamp (never clobbering a newer concurrent press and never emitting a spurious Stop).
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn clear_talk_press_if(&self, pressed_ms: u64) -> bool {
+        let mut cleared = false;
+        self.0.talk_press.send_if_modified(|known| {
+            if *known == Some(pressed_ms) {
+                *known = None;
+                cleared = true;
+                true
+            } else {
+                false
+            }
+        });
+        if cleared {
+            *self
+                .0
+                .last_talk_ended_at
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(std::time::Instant::now());
+        }
+        cleared
+    }
+
+    /// True while Talk is active, a Talk press is pending, or Talk ended within `grace`.
+    /// Prevents double-press Talk from accidentally locking the screen while letting a later
+    /// short power press lock cleanly once an ignored/interrupted Talk press has been cleared
+    /// and the grace period has elapsed.
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    pub fn talk_active_or_just_ended(&self, grace: std::time::Duration) -> bool {
+        if self.talk().is_some() || self.0.talk_press.borrow().is_some() {
+            return true;
+        }
+        self.0
+            .last_talk_ended_at
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some_and(|ended_at| ended_at.elapsed() < grace)
+    }
+
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     pub fn talk(&self) -> Option<crate::local::LockTalk> {
         self.0
@@ -284,8 +328,17 @@ impl LockController {
             .talk
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let ended = known.is_some() && talk.is_none();
         let changed = *known != talk;
         *known = talk;
+        drop(known);
+        if ended {
+            *self
+                .0
+                .last_talk_ended_at
+                .lock()
+                .unwrap_or_else(|error| error.into_inner()) = Some(std::time::Instant::now());
+        }
         changed
     }
 
@@ -1323,6 +1376,7 @@ pub mod linux {
     const EV_KEY: u16 = 1;
     const KEY_POWER: u16 = 116;
     pub const POWER_SHORT_PRESS_MAX: std::time::Duration = std::time::Duration::from_millis(1500);
+    pub const POWER_KEY_TALK_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum PowerKeyEvent {
@@ -1332,7 +1386,7 @@ pub mod linux {
 
     #[derive(Debug, Default)]
     pub struct PowerKeyTracker {
-        pressed_at: Option<(std::time::Instant, bool)>,
+        pressed_at: Option<(std::time::Instant, bool, bool)>,
     }
 
     impl PowerKeyTracker {
@@ -1345,16 +1399,31 @@ pub mod linux {
             at: std::time::Instant,
             screen_blanked: bool,
         ) -> bool {
+            self.on_event_with_talk(event, at, screen_blanked, false)
+        }
+
+        /// Same as [`Self::on_event`], also suppressing lock transitions while Talk is active or
+        /// within its post-end grace window.
+        pub fn on_event_with_talk(
+            &mut self,
+            event: PowerKeyEvent,
+            at: std::time::Instant,
+            screen_blanked: bool,
+            talking: bool,
+        ) -> bool {
             match event {
                 PowerKeyEvent::Press => {
-                    self.pressed_at = Some((at, screen_blanked));
+                    self.pressed_at = Some((at, screen_blanked, talking));
                     false
                 }
                 PowerKeyEvent::Release => {
-                    let Some((down_at, was_blanked)) = self.pressed_at.take() else {
+                    let Some((down_at, was_blanked, was_talking)) = self.pressed_at.take() else {
                         return false;
                     };
-                    !was_blanked && at.saturating_duration_since(down_at) < POWER_SHORT_PRESS_MAX
+                    !was_blanked
+                        && !was_talking
+                        && !talking
+                        && at.saturating_duration_since(down_at) < POWER_SHORT_PRESS_MAX
                 }
             }
         }
@@ -1503,10 +1572,11 @@ pub mod linux {
                         if filled == event_len {
                             filled = 0;
                             if let Some(ev) = parse_input_event_power_key(&buf) {
-                                let should_lock = tracker.on_event(
+                                let should_lock = tracker.on_event_with_talk(
                                     ev,
                                     std::time::Instant::now(),
                                     controller.is_screen_blanked(),
+                                    controller.talk_active_or_just_ended(POWER_KEY_TALK_GRACE),
                                 );
                                 if should_lock && controller.lock_from_power_or_sleep().await {
                                     log_info(
@@ -1933,5 +2003,80 @@ mod row_1409_talk_stop_tests {
             talk_stop.has_changed().unwrap(),
             "stopping a Hey phone turn must fire talk_stop even when talk_press was None"
         );
+    }
+
+    #[tokio::test]
+    async fn row_2536_clearing_interrupted_press_allows_short_power_key_lock_after_grace_with_hey_phone_off(
+    ) {
+        let dir = TestTempDir::new("chariox-row2536-power-key-after-talk");
+        let lock = LockController::new(dir.path().join("lock.json"));
+        assert!(
+            !lock.hey_phone_while_locked(),
+            "test exercises the Hey phone disabled path"
+        );
+
+        // Talk press starts, then an incoming ring interrupts Talk and clears show_talk(None).
+        let pressed_ms = 42_000_u64;
+        lock.set_talk_press(Some(pressed_ms));
+        lock.set_talk(Some(LockTalk::new(LockTalkState::Listening)));
+        lock.set_talk(None);
+
+        // Before clearing the interrupted press, talk_active_or_just_ended stays permanently true
+        // and blocks a short power press from locking even after the grace window.
+        let grace = std::time::Duration::from_millis(25);
+        assert!(lock.talk_active_or_just_ended(grace));
+
+        // Clearing the interrupted press (even with Hey phone off) starts the grace window
+        // without emitting a spurious talk_stop.
+        let mut talk_stop = lock.subscribe_talk_stop();
+        let _ = *talk_stop.borrow_and_update();
+        assert!(lock.clear_talk_press_if(pressed_ms));
+        assert!(!talk_stop.has_changed().unwrap());
+
+        // Inside the grace window, short power press is still suppressed.
+        let mut tracker = linux::PowerKeyTracker::default();
+        let t0 = std::time::Instant::now();
+        assert!(!tracker.on_event_with_talk(
+            linux::PowerKeyEvent::Press,
+            t0,
+            false,
+            lock.talk_active_or_just_ended(grace),
+        ));
+        assert!(!tracker.on_event_with_talk(
+            linux::PowerKeyEvent::Release,
+            t0 + std::time::Duration::from_millis(5),
+            false,
+            lock.talk_active_or_just_ended(grace),
+        ));
+
+        // After the grace window elapses, the next short power press cleanly locks the screen.
+        tokio::time::sleep(grace + std::time::Duration::from_millis(15)).await;
+        assert!(!lock.talk_active_or_just_ended(grace));
+        let t1 = std::time::Instant::now();
+        assert!(!tracker.on_event_with_talk(
+            linux::PowerKeyEvent::Press,
+            t1,
+            false,
+            lock.talk_active_or_just_ended(grace),
+        ));
+        assert!(tracker.on_event_with_talk(
+            linux::PowerKeyEvent::Release,
+            t1 + std::time::Duration::from_millis(120),
+            false,
+            lock.talk_active_or_just_ended(grace),
+        ));
+    }
+
+    #[tokio::test]
+    async fn row_2536_clear_talk_press_if_does_not_clobber_newer_press() {
+        let dir = TestTempDir::new("chariox-row2536-clear-if");
+        let lock = LockController::new(dir.path().join("lock.json"));
+        let presses = lock.subscribe_talk_press();
+        lock.set_talk_press(Some(100));
+        lock.set_talk_press(Some(200));
+        assert!(!lock.clear_talk_press_if(100));
+        assert_eq!(*presses.borrow(), Some(200));
+        assert!(lock.clear_talk_press_if(200));
+        assert_eq!(*presses.borrow(), None);
     }
 }
