@@ -26,6 +26,7 @@ import { redactHiddenInstructions } from "./hidden-instructions.js"
 import { WindowAgent } from "./opencode-agent.js"
 import {
   openCodeNativePermissionChoice,
+  resolveActiveOpenCodeFormInteraction,
   resolveActiveOpenCodePermissionInteraction,
 } from "./opencode-permission.js"
 import {
@@ -141,8 +142,9 @@ async function handleProxyRequest(
   const session = target.pathname.match(/^\/api\/session\/([^/]+)(\/.*)?$/)
   const route = session ? `${method} ${session[2] ?? ""}` : ""
   const permissionReply = route.match(/^POST \/permission\/([^/]+)\/reply$/)
+  const formReply = route.match(/^POST \/form\/([^/]+)\/reply$/)
   // These belong to the kernel, and only for the conversation of this agent.
-  if (session && (permissionReply || ["POST /prompt", "POST /model", "POST /agent", "POST /interrupt"].includes(route))
+  if (session && (permissionReply || formReply || ["POST /prompt", "POST /model", "POST /agent", "POST /interrupt"].includes(route))
     && session[1] !== state.providerSessionId) {
     sendJson(response, 409, { message: "This OpenCode client belongs to another conversation." })
     return
@@ -158,9 +160,41 @@ async function handleProxyRequest(
     sendEmpty(response)
     return
   }
+  if (formReply) {
+    const body = await readRequestJson<Record<string, unknown>>(request).catch(() => ({}))
+    const resolved = await resolveActiveOpenCodeFormInteraction(
+      options.client,
+      options.sessionId,
+      options.agentId,
+      formReply[1]!,
+      body,
+    )
+    if (!resolved) {
+      sendJson(response, 409, { message: "This question is no longer open in Chariox." })
+      return
+    }
+    sendEmpty(response)
+    return
+  }
   if (route === "POST /agent") {
     // The kernel sets OpenCode's agent from the mode of the Chariox agent.
     await readRequestBuffer(request)
+    sendEmpty(response)
+    return
+  }
+  if (formReply) {
+    const body = await readRequestJson<Record<string, unknown>>(request).catch(() => ({}))
+    const resolved = await resolveActiveOpenCodeFormInteraction(
+      options.client,
+      options.sessionId,
+      options.agentId,
+      formReply[1]!,
+      body,
+    )
+    if (!resolved) {
+      sendJson(response, 409, { message: "This question is no longer open in Chariox." })
+      return
+    }
     sendEmpty(response)
     return
   }
@@ -182,6 +216,22 @@ async function handleProxyRequest(
       return
     }
     const resolved = await resolveActiveOpenCodePermissionInteraction(options.client, options.sessionId, options.agentId, choiceId, permissionReply[1]!)
+    if (!resolved) {
+      sendJson(response, 409, { message: "This question is no longer open in Chariox." })
+      return
+    }
+    sendEmpty(response)
+    return
+  }
+  if (formReply) {
+    const body = await readRequestJson<Record<string, unknown>>(request).catch(() => ({}))
+    const resolved = await resolveActiveOpenCodeFormInteraction(
+      options.client,
+      options.sessionId,
+      options.agentId,
+      formReply[1]!,
+      body,
+    )
     if (!resolved) {
       sendJson(response, 409, { message: "This question is no longer open in Chariox." })
       return

@@ -247,7 +247,6 @@ impl KernelRuntimeOwnedState {
 
     /// Carries the authenticated answering connection into the locked resolver.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn resolve_attributed_terminal_runtime_interaction(
         &self,
         session_id: &str,

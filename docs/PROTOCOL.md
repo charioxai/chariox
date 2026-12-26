@@ -10293,3 +10293,11 @@ inside that place. The page paints that colour over the video (the hole) and dec
 Focused checks: `cargo test -p chariox-kernel --lib row1363`, `cargo test -p chariox-kernel-display --features
 native-display below`, `kernel-browser-film-below.test.mjs`, `browser-mirror2-film-below.test.ts` and
 `browser-mirror2-film-hole.browser-test.mjs`, and `native-capture-film.test.mjs` for the one copy.
+
+
+### Agent file-request cards and OpenCode forms (protocol 1101 / relay peer 482)
+
+- `RuntimeInteraction` gains optional `file_request: { multiple?: boolean, accept?: string[] }` for agent `request_popup` cards asking the person for one or more files. Each `accept` entry is validated when the agent asks and must be `*/*`, a file extension (`.ext`), a MIME wildcard (`type/*`), or a MIME type (`type/subtype`).
+- `RespondToInteraction` gains optional `files: [{ name, contents_base64, mime_type? }]` (valid only with `choice_id: "files"` on an active card with `file_request`). The kernel enforces file count (`1..=8`, or `1` when `!multiple`), safe filenames (`1..=255` bytes, no `.`, `..`, `/`, `\`, or control chars), optional `accept` matching, base64 decoding, and `512 KiB` per-file/total caps, then writes `0600` private copies inside per-delivery `0700` subdirectories of the agent's inline attachment root and returns `files: [{ name, path, bytes, mime_type? }]` to the agent.
+- `RelayPeerResponse::NativeInteractionResolved` (`ProviderNativeInteractionResolution`) gains optional `files: InteractionFileReply[]` (peer protocol 482) so a home kernel carries validated file payloads back over the encrypted peer link and the worker kernel running a leased agent materializes the private `0600` copies locally.
+- OpenCode v2 `form.created` events bridge into kernel `Question` cards (or `card_action` when `custom: false` with preset choices), routing native window `POST /api/session/:id/form/:formId/reply` through `RespondToInteraction` and withdrawing the card cleanly if OpenCode settles or cancels the form elsewhere.

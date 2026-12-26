@@ -655,7 +655,14 @@ pub use workspace_write_fence::{
 };
 
 #[cfg(any(test, feature = "test-support"))]
-pub use opencode_runtime::assert_native_non_retryability as assert_opencode_native_non_retryability;
+pub use opencode_client::{
+    OpenCodeQuestionFieldType, OpenCodeQuestionInfo, OpenCodeQuestionOption,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use opencode_runtime::{
+    assert_native_non_retryability as assert_opencode_native_non_retryability,
+    build_question_interaction as build_opencode_question_interaction,
+};
 
 #[cfg(test)]
 mod tests {

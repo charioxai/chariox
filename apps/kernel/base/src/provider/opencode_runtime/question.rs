@@ -1,9 +1,11 @@
-//! OpenCode native `question` tool bridging into kernel `Question` cards.
+//! OpenCode native `question` / `Form.ask` bridging into kernel interaction cards.
 
 use std::sync::Arc;
 
 use crate::error::DaemonError;
-use crate::provider::opencode_client::{OpenCodeQuestionInfo, OpenCodeQuestionRequest};
+use crate::provider::opencode_client::{
+    OpenCodeQuestionFieldType, OpenCodeQuestionInfo, OpenCodeQuestionRequest,
+};
 use crate::provider::run_actor::ProviderNativeInteractionBridge;
 use crate::provider::{OpenCodeClient, RuntimeProviderRun};
 use crate::session::{
@@ -38,13 +40,13 @@ pub fn handle_question_request(
     );
     let client = OpenCodeClient::new(provider_run_id, state.base_url())?;
     let Some(bridge) = native_interaction_bridge else {
-        return client.reject_question(state.session_id(), &request.id);
+        return reject_if_still_pending(&client, state.session_id(), &request.id);
     };
     let Some(agent_id) = run.agent_instance_id() else {
-        return client.reject_question(state.session_id(), &request.id);
+        return reject_if_still_pending(&client, state.session_id(), &request.id);
     };
     if request.questions.is_empty() {
-        return client.reject_question(state.session_id(), &request.id);
+        return reject_if_still_pending(&client, state.session_id(), &request.id);
     }
 
     let origin = question_origin(run, state, request);
@@ -52,7 +54,7 @@ pub fn handle_question_request(
     let mut answer_map = serde_json::Map::with_capacity(total);
     for (index, question) in request.questions.iter().enumerate() {
         let card_prefix = format!("opencode-question-{}-{index}", request.id);
-        match ask_single_question(
+        let outcome = ask_single_question(
             bridge.as_ref(),
             run.session_id(),
             &card_prefix,
@@ -61,18 +63,22 @@ pub fn handle_question_request(
             question,
             index,
             total,
-        )? {
-            Some(values) => {
-                let entry = if question.multiple {
-                    serde_json::Value::Array(
-                        values.into_iter().map(serde_json::Value::String).collect(),
-                    )
-                } else {
-                    serde_json::Value::String(values.into_iter().next().unwrap_or_default())
-                };
-                answer_map.insert(question.key.clone(), entry);
-            }
-            None => {
+            provider_run_id,
+            state.base_url(),
+            state.session_id(),
+            &request.id,
+        );
+        match outcome {
+            Ok(QuestionOutcome::Answered(values)) => match encode_field_answer(question, values) {
+                Some(entry) => {
+                    answer_map.insert(question.key.clone(), entry);
+                }
+                None => {
+                    let _ = reject_if_still_pending(&client, state.session_id(), &request.id);
+                    return Ok(());
+                }
+            },
+            Ok(QuestionOutcome::Cancelled) => {
                 crate::logging::debug_with_fields(
                     "provider.opencode.question",
                     "cancelling opencode form request",
@@ -82,8 +88,24 @@ pub fn handle_question_request(
                         "form_id": request.id,
                     }),
                 );
-                let _ = client.reject_question(state.session_id(), &request.id);
+                let _ = reject_if_still_pending(&client, state.session_id(), &request.id);
                 return Ok(());
+            }
+            Ok(QuestionOutcome::SettledElsewhere) => {
+                crate::logging::debug_with_fields(
+                    "provider.opencode.question",
+                    "opencode form already settled elsewhere",
+                    serde_json::json!({
+                        "provider_run_id": provider_run_id,
+                        "session_id": state.session_id(),
+                        "form_id": request.id,
+                    }),
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                let _ = reject_if_still_pending(&client, state.session_id(), &request.id);
+                return Err(error);
             }
         }
     }
@@ -98,7 +120,75 @@ pub fn handle_question_request(
             "answer_count": answer_map.len(),
         }),
     );
-    client.reply_question(state.session_id(), &request.id, &answer_map)
+    match client.reply_question(state.session_id(), &request.id, &answer_map) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            if !form_is_still_pending(&client, state.session_id(), &request.id) {
+                return Ok(());
+            }
+            let _ = client.reject_question(state.session_id(), &request.id);
+            Err(error)
+        }
+    }
+}
+
+enum QuestionOutcome {
+    Answered(Vec<String>),
+    Cancelled,
+    SettledElsewhere,
+}
+
+fn form_is_still_pending(client: &OpenCodeClient, session_id: &str, form_id: &str) -> bool {
+    match client.list_questions(session_id) {
+        Ok(forms) => forms.iter().any(|form| form.id == form_id),
+        // Treat a transient read failure as still pending so we do not prematurely withdraw a card.
+        Err(_) => true,
+    }
+}
+
+fn reject_if_still_pending(
+    client: &OpenCodeClient,
+    session_id: &str,
+    form_id: &str,
+) -> Result<(), DaemonError> {
+    if !form_is_still_pending(client, session_id, form_id) {
+        return Ok(());
+    }
+    client.reject_question(session_id, form_id)
+}
+
+fn encode_field_answer(
+    question: &OpenCodeQuestionInfo,
+    values: Vec<String>,
+) -> Option<serde_json::Value> {
+    match question.field_type {
+        OpenCodeQuestionFieldType::MultiSelect => Some(serde_json::Value::Array(
+            values.into_iter().map(serde_json::Value::String).collect(),
+        )),
+        OpenCodeQuestionFieldType::Boolean => {
+            let raw = values.into_iter().next().unwrap_or_default();
+            let normalized = raw.trim().to_ascii_lowercase();
+            match normalized.as_str() {
+                "true" | "yes" | "y" | "1" => Some(serde_json::Value::Bool(true)),
+                "false" | "no" | "n" | "0" => Some(serde_json::Value::Bool(false)),
+                _ => None,
+            }
+        }
+        OpenCodeQuestionFieldType::Number => {
+            let raw = values.into_iter().next().unwrap_or_default();
+            let trimmed = raw.trim();
+            if let Ok(integer) = trimmed.parse::<i64>() {
+                Some(serde_json::Value::Number(integer.into()))
+            } else if let Ok(float) = trimmed.parse::<f64>() {
+                serde_json::Number::from_f64(float).map(serde_json::Value::Number)
+            } else {
+                None
+            }
+        }
+        OpenCodeQuestionFieldType::String => Some(serde_json::Value::String(
+            values.into_iter().next().unwrap_or_default(),
+        )),
+    }
 }
 
 fn question_origin(
@@ -144,7 +234,11 @@ fn ask_single_question(
     question: &OpenCodeQuestionInfo,
     index: usize,
     total: usize,
-) -> Result<Option<Vec<String>>, DaemonError> {
+    provider_run_id: &str,
+    base_url: &str,
+    provider_session_id: &str,
+    form_id: &str,
+) -> Result<QuestionOutcome, DaemonError> {
     let mut chosen = Vec::<String>::new();
     for round in 0.. {
         let interaction = build_question_interaction(
@@ -156,16 +250,40 @@ fn ask_single_question(
             &chosen,
         )
         .with_native_origin(origin.clone());
-        let resolution = bridge.request_blocking(session_id, interaction)?;
+        let watch_run_id = provider_run_id.to_string();
+        let watch_base_url = base_url.to_string();
+        let watch_session_id = provider_session_id.to_string();
+        let watch_form_id = form_id.to_string();
+        let still_pending: Box<dyn Fn() -> bool + Send + Sync> = Box::new(move || {
+            let Ok(client) = OpenCodeClient::new(&watch_run_id, &watch_base_url) else {
+                return true;
+            };
+            form_is_still_pending(&client, &watch_session_id, &watch_form_id)
+        });
+        let resolution = bridge.request_blocking_while(session_id, interaction, still_pending)?;
+        if resolution.withdrawn {
+            let Ok(client) = OpenCodeClient::new(provider_run_id, base_url) else {
+                return Ok(QuestionOutcome::Cancelled);
+            };
+            if !form_is_still_pending(&client, provider_session_id, form_id) {
+                return Ok(QuestionOutcome::SettledElsewhere);
+            }
+            return Ok(QuestionOutcome::Cancelled);
+        }
         let reply = resolution
             .reply
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty());
         match (resolution.explicit_choice(), reply) {
-            (Some(CANCEL_CHOICE_ID), _) => return Ok(None),
+            (Some(CANCEL_CHOICE_ID), _) => return Ok(QuestionOutcome::Cancelled),
             (Some(DONE_CHOICE_ID), _) => break,
             (Some(choice_id), Some(reply)) => {
+                if question.field_type == OpenCodeQuestionFieldType::Number
+                    && encode_field_answer(question, vec![reply.to_string()]).is_none()
+                {
+                    continue;
+                }
                 chosen.push(reply.to_string());
                 if !question.multiple
                     || choice_id == OTHER_ANSWER_ID
@@ -174,13 +292,13 @@ fn ask_single_question(
                     break;
                 }
             }
-            _ => return Ok(None),
+            _ => return Ok(QuestionOutcome::Cancelled),
         }
     }
-    Ok(Some(chosen))
+    Ok(QuestionOutcome::Answered(chosen))
 }
 
-fn build_question_interaction(
+pub fn build_question_interaction(
     id: String,
     agent_id: &str,
     question: &OpenCodeQuestionInfo,
@@ -231,6 +349,31 @@ fn build_question_interaction(
         CANCEL_CHOICE_ID,
         Some(RuntimeInteractionChoiceStyle::Secondary),
     ));
+    let allow_free_text = question.custom || question.options.is_empty();
+    let custom_choice = if allow_free_text {
+        let placeholder = if question.field_type == OpenCodeQuestionFieldType::Number {
+            Some("Enter a number".to_string())
+        } else {
+            None
+        };
+        Some(RuntimeInteractionCustomChoice::new(
+            OTHER_ANSWER_ID,
+            "Other",
+            placeholder,
+            Some(1),
+            Some(OTHER_ANSWER_MAX_CHARS),
+        ))
+    } else {
+        None
+    };
+    // Registered card rule: `Question` cards always carry a free-text reply box; closed-choice
+    // forms (`custom: false` with options, such as OpenCode's web-search consent) use `card_action`
+    // so card_registry admits them cleanly without adding a free-text box or sudo auto-approval.
+    let card_type = if allow_free_text {
+        "Question"
+    } else {
+        "card_action"
+    };
     RuntimeInteraction::new(
         id,
         agent_id,
@@ -239,21 +382,11 @@ fn build_question_interaction(
         title,
         message,
         choices,
-        if question.custom {
-            Some(RuntimeInteractionCustomChoice::new(
-                OTHER_ANSWER_ID,
-                "Other",
-                None,
-                Some(1),
-                Some(OTHER_ANSWER_MAX_CHARS),
-            ))
-        } else {
-            None
-        },
+        custom_choice,
         None,
         None,
     )
-    .with_card_type("Question")
+    .with_card_type(card_type)
 }
 
 #[cfg(test)]
@@ -264,10 +397,11 @@ mod tests {
     use std::collections::VecDeque;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     struct ScriptedBridge {
-        replies: Mutex<VecDeque<ProviderNativeInteractionResolution>>,
+        replies: Mutex<VecDeque<Result<ProviderNativeInteractionResolution, DaemonError>>>,
         seen: Mutex<Vec<RuntimeInteraction>>,
     }
 
@@ -278,61 +412,127 @@ mod tests {
             interaction: RuntimeInteraction,
         ) -> Result<ProviderNativeInteractionResolution, DaemonError> {
             self.seen.lock().unwrap().push(interaction);
-            Ok(self.replies.lock().unwrap().pop_front().unwrap_or(
-                ProviderNativeInteractionResolution {
+            self.replies.lock().unwrap().pop_front().unwrap_or_else(|| {
+                Ok(ProviderNativeInteractionResolution {
                     status: "timed_out".into(),
                     choice_id: None,
                     reply: None,
+                    files: Vec::new(),
                     withdrawn: true,
-                },
-            ))
+                })
+            })
+        }
+
+        fn request_blocking_while(
+            &self,
+            session_id: &str,
+            interaction: RuntimeInteraction,
+            still_pending: Box<dyn Fn() -> bool + Send + Sync>,
+        ) -> Result<ProviderNativeInteractionResolution, DaemonError> {
+            if !still_pending() {
+                self.seen.lock().unwrap().push(interaction);
+                return Ok(ProviderNativeInteractionResolution {
+                    status: "timed_out".into(),
+                    choice_id: None,
+                    reply: None,
+                    files: Vec::new(),
+                    withdrawn: true,
+                });
+            }
+            self.request_blocking(session_id, interaction)
         }
     }
 
-    fn spawn_capture_server() -> (String, std::thread::JoinHandle<(String, String)>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut raw = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let header_end = loop {
-                let n = stream.read(&mut chunk).unwrap();
-                if n == 0 {
-                    break raw.len();
-                }
-                raw.extend_from_slice(&chunk[..n]);
-                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-            };
-            let header_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
-            let content_len = header_text
-                .lines()
-                .find_map(|line| {
-                    let (k, v) = line.split_once(':')?;
-                    if k.eq_ignore_ascii_case("content-length") {
-                        v.trim().parse::<usize>().ok()
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(0);
-            while raw.len() < header_end + content_len {
-                let n = stream.read(&mut chunk).unwrap();
-                if n == 0 {
-                    break;
-                }
-                raw.extend_from_slice(&chunk[..n]);
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String) {
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break raw.len();
             }
-            let first_line = header_text.lines().next().unwrap_or_default().to_string();
-            let body =
-                String::from_utf8_lossy(&raw[header_end..raw.len().min(header_end + content_len)])
-                    .into_owned();
-            let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
-            (first_line, body)
+            raw.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_text = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+        let content_len = header_text
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-length") {
+                    v.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while raw.len() < header_end + content_len {
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        let first_line = header_text.lines().next().unwrap_or_default().to_string();
+        let body =
+            String::from_utf8_lossy(&raw[header_end..raw.len().min(header_end + content_len)])
+                .into_owned();
+        (first_line, body)
+    }
+
+    type FormServerHandle = (
+        String,
+        Arc<Mutex<Vec<(String, String)>>>,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<()>,
+    );
+
+    /// Mock OpenCode server that serves `GET /api/session/{id}/form` (reporting `form_id` while
+    /// `pending` is true) and records all non-GET mutations (`POST .../reply`, `DELETE ...`).
+    fn spawn_form_server(form_id: &'static str, pending: Arc<AtomicBool>) -> FormServerHandle {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_loop = Arc::clone(&stop);
+        let mutations = Arc::new(Mutex::new(Vec::new()));
+        let mutations_loop = Arc::clone(&mutations);
+        let handle = std::thread::spawn(move || {
+            while !stop_loop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        let (first_line, body) = read_http_request(&mut stream);
+                        if first_line.starts_with("GET /api/session/") {
+                            let json = if pending.load(Ordering::Relaxed) {
+                                format!(
+                                    r#"{{"data":[{{"id":"{form_id}","sessionID":"ses_1","fields":[{{"key":"q0","title":"Q","type":"string"}}]}}]}}"#
+                                )
+                            } else {
+                                r#"{"data":[]}"#.to_string()
+                            };
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                                json.len(),
+                                json
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        } else {
+                            mutations_loop.lock().unwrap().push((first_line, body));
+                            let _ = stream
+                                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n");
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
         });
-        (format!("http://{addr}"), handle)
+        (format!("http://{addr}"), mutations, stop, handle)
     }
 
     fn test_run_and_state(base_url: String) -> (RuntimeProviderRun, OpenCodeRuntimeState) {
@@ -393,6 +593,7 @@ mod tests {
                             description: None,
                         },
                     ],
+                    field_type: OpenCodeQuestionFieldType::String,
                     multiple: false,
                     custom: true,
                 },
@@ -417,6 +618,7 @@ mod tests {
                             description: None,
                         },
                     ],
+                    field_type: OpenCodeQuestionFieldType::MultiSelect,
                     multiple: true,
                     custom: true,
                 },
@@ -424,36 +626,30 @@ mod tests {
         }
     }
 
+    fn answered(
+        choice_id: &str,
+        reply: &str,
+    ) -> Result<ProviderNativeInteractionResolution, DaemonError> {
+        Ok(ProviderNativeInteractionResolution {
+            status: "answered".into(),
+            choice_id: Some(choice_id.into()),
+            reply: Some(reply.into()),
+            files: Vec::new(),
+            withdrawn: false,
+        })
+    }
+
     #[test]
     fn multi_question_and_multiselect_replies_with_opencode_form_answer_map() {
-        let (base_url, server) = spawn_capture_server();
+        let pending = Arc::new(AtomicBool::new(true));
+        let (base_url, mutations, stop, server) = spawn_form_server("frm_1", pending);
         let (run, state) = test_run_and_state(base_url);
         let bridge = Arc::new(ScriptedBridge {
             replies: Mutex::new(VecDeque::from([
-                ProviderNativeInteractionResolution {
-                    status: "answered".into(),
-                    choice_id: Some("option-1".into()),
-                    reply: Some("Cobalt".into()),
-                    withdrawn: false,
-                },
-                ProviderNativeInteractionResolution {
-                    status: "answered".into(),
-                    choice_id: Some("option-0".into()),
-                    reply: Some("Mango".into()),
-                    withdrawn: false,
-                },
-                ProviderNativeInteractionResolution {
-                    status: "answered".into(),
-                    choice_id: Some("option-2".into()),
-                    reply: Some("Plum".into()),
-                    withdrawn: false,
-                },
-                ProviderNativeInteractionResolution {
-                    status: "answered".into(),
-                    choice_id: Some("done".into()),
-                    reply: Some("Done".into()),
-                    withdrawn: false,
-                },
+                answered("option-1", "Cobalt"),
+                answered("option-0", "Mango"),
+                answered("option-2", "Plum"),
+                answered("done", "Done"),
             ])),
             seen: Mutex::new(Vec::new()),
         });
@@ -466,6 +662,8 @@ mod tests {
             &sample_request("frm_1"),
         )
         .expect("question request should reply cleanly");
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
 
         let seen = bridge.seen.lock().unwrap();
         assert_eq!(seen.len(), 4);
@@ -474,12 +672,16 @@ mod tests {
         assert_eq!(seen[1].title(), Some("Fruits (2/2)"));
         assert!(seen[2].message().contains("Chosen: Mango"));
 
-        let (request_line, body) = server.join().unwrap();
+        let recorded = mutations.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
         assert!(
-            request_line.starts_with("POST /api/session/ses_1/form/frm_1/reply "),
-            "unexpected request line: {request_line}"
+            recorded[0]
+                .0
+                .starts_with("POST /api/session/ses_1/form/frm_1/reply "),
+            "unexpected request line: {}",
+            recorded[0].0
         );
-        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&recorded[0].1).unwrap();
         assert_eq!(
             parsed,
             serde_json::json!({
@@ -493,15 +695,11 @@ mod tests {
 
     #[test]
     fn cancelling_question_card_cancels_opencode_form() {
-        let (base_url, server) = spawn_capture_server();
+        let pending = Arc::new(AtomicBool::new(true));
+        let (base_url, mutations, stop, server) = spawn_form_server("frm_cancel", pending);
         let (run, state) = test_run_and_state(base_url);
         let bridge = Arc::new(ScriptedBridge {
-            replies: Mutex::new(VecDeque::from([ProviderNativeInteractionResolution {
-                status: "answered".into(),
-                choice_id: Some("cancel".into()),
-                reply: Some("cancel".into()),
-                withdrawn: false,
-            }])),
+            replies: Mutex::new(VecDeque::from([answered("cancel", "cancel")])),
             seen: Mutex::new(Vec::new()),
         });
 
@@ -513,11 +711,155 @@ mod tests {
             &sample_request("frm_cancel"),
         )
         .expect("cancel should finish cleanly");
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
 
-        let (request_line, _) = server.join().unwrap();
+        let recorded = mutations.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
         assert!(
-            request_line.starts_with("DELETE /api/session/ses_1/form/frm_cancel "),
-            "unexpected cancel request line: {request_line}"
+            recorded[0]
+                .0
+                .starts_with("DELETE /api/session/ses_1/form/frm_cancel "),
+            "unexpected cancel request line: {}",
+            recorded[0].0
+        );
+    }
+
+    #[test]
+    fn closed_boolean_and_number_forms_use_card_action_and_send_typed_json_values() {
+        let pending = Arc::new(AtomicBool::new(true));
+        let (base_url, mutations, stop, server) = spawn_form_server("frm_typed", pending);
+        let (run, state) = test_run_and_state(base_url);
+        let bridge = Arc::new(ScriptedBridge {
+            replies: Mutex::new(VecDeque::from([
+                answered("option-0", "true"),
+                answered("other", "42"),
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let request = OpenCodeQuestionRequest {
+            id: "frm_typed".into(),
+            session_id: "ses_1".into(),
+            title: Some("Web search".into()),
+            message_id: None,
+            call_id: None,
+            questions: vec![
+                OpenCodeQuestionInfo {
+                    key: "allow".into(),
+                    question: "Allow OpenCode to search the web?".into(),
+                    header: Some("Web search".into()),
+                    options: vec![
+                        OpenCodeQuestionOption {
+                            value: "true".into(),
+                            label: "Yes".into(),
+                            description: None,
+                        },
+                        OpenCodeQuestionOption {
+                            value: "false".into(),
+                            label: "No".into(),
+                            description: None,
+                        },
+                    ],
+                    field_type: OpenCodeQuestionFieldType::Boolean,
+                    multiple: false,
+                    custom: false,
+                },
+                OpenCodeQuestionInfo {
+                    key: "limit".into(),
+                    question: "Max results?".into(),
+                    header: Some("Limit".into()),
+                    options: Vec::new(),
+                    field_type: OpenCodeQuestionFieldType::Number,
+                    multiple: false,
+                    custom: false,
+                },
+            ],
+        };
+
+        handle_question_request(&run, &state, "run-q", Some(bridge.clone()), &request)
+            .expect("typed boolean + number form should succeed");
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        let seen = bridge.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        // Closed-choice form uses card_action with no custom_choice so card_registry admits it.
+        assert_eq!(seen[0].card_type(), "card_action");
+        assert!(seen[0].custom_choice().is_none());
+        // Number form with no preset options keeps a free-text input under Question.
+        assert_eq!(seen[1].card_type(), "Question");
+        assert!(seen[1].custom_choice().is_some());
+
+        let recorded = mutations.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        let parsed: serde_json::Value = serde_json::from_str(&recorded[0].1).unwrap();
+        assert_eq!(
+            parsed,
+            serde_json::json!({
+                "answer": {
+                    "allow": true,
+                    "limit": 42
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn bridge_error_cancels_pending_opencode_form_instead_of_hanging() {
+        let pending = Arc::new(AtomicBool::new(true));
+        let (base_url, mutations, stop, server) = spawn_form_server("frm_err", pending);
+        let (run, state) = test_run_and_state(base_url);
+        let bridge = Arc::new(ScriptedBridge {
+            replies: Mutex::new(VecDeque::from([Err(DaemonError::LocalTransport {
+                operation: "test",
+                message: "simulated card admission refusal".into(),
+            })])),
+            seen: Mutex::new(Vec::new()),
+        });
+
+        let err = handle_question_request(
+            &run,
+            &state,
+            "run-q",
+            Some(bridge),
+            &sample_request("frm_err"),
+        )
+        .expect_err("bridge error should propagate");
+        assert!(err.to_string().contains("simulated card admission refusal"));
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        let recorded = mutations.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0]
+            .0
+            .starts_with("DELETE /api/session/ses_1/form/frm_err "));
+    }
+
+    #[test]
+    fn form_settled_elsewhere_closes_cleanly_without_sending_late_reply_or_cancel() {
+        let pending = Arc::new(AtomicBool::new(false));
+        let (base_url, mutations, stop, server) = spawn_form_server("frm_settled", pending);
+        let (run, state) = test_run_and_state(base_url);
+        let bridge = Arc::new(ScriptedBridge {
+            replies: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+        });
+
+        handle_question_request(
+            &run,
+            &state,
+            "run-q",
+            Some(bridge),
+            &sample_request("frm_settled"),
+        )
+        .expect("already-settled form should return Ok without error");
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+
+        assert!(
+            mutations.lock().unwrap().is_empty(),
+            "must not send a late POST or DELETE to an already-settled OpenCode form"
         );
     }
 }

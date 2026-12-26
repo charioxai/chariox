@@ -115,6 +115,7 @@ impl KernelRuntimeState {
             choice_id: Some("allow_once".into()),
             reply: None,
             withdrawn: false,
+            files: Vec::new(),
         })
     }
 }

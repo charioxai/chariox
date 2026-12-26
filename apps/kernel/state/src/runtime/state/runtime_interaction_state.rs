@@ -163,6 +163,9 @@ impl KernelRuntimeState {
                 let timeout = Duration::from_secs(
                     interaction.timeout_sec().unwrap_or(900).saturating_add(15),
                 );
+                let file_request = interaction.file_request().cloned();
+                let worker_session_id = session_id.to_string();
+                let worker_agent_id = agent_id.clone();
                 let runtime = self.clone();
                 tokio::spawn(async move {
                     let response = tokio::select! {
@@ -184,12 +187,35 @@ impl KernelRuntimeState {
                             }
                             _ => "timed_out",
                         };
+                        let files = if !resolution.files.is_empty() {
+                            match file_request.as_ref().map(|req| {
+                                runtime.materialize_validated_interaction_files(
+                                    &worker_session_id,
+                                    &worker_agent_id,
+                                    req,
+                                    &resolution.files,
+                                )
+                            }) {
+                                Some(Ok(delivered)) => delivered,
+                                Some(Err(error)) => {
+                                    crate::logging::error_with_fields(
+                                        "runtime.interaction",
+                                        "failed to materialize forwarded interaction files on worker",
+                                        serde_json::json!({"error": error.to_string()}),
+                                    );
+                                    Vec::new()
+                                }
+                                None => Vec::new(),
+                            }
+                        } else {
+                            Vec::new()
+                        };
                         let _ = tx.send(PendingInteractionResolution {
                             status,
                             choice_id: resolution.choice_id,
                             reply: resolution.reply,
                             withdrawn: resolution.withdrawn,
-                            files: Vec::new(),
+                            files,
                         });
                     }
                 });
@@ -857,9 +883,6 @@ impl KernelRuntimeState {
         choice_id: &str,
         files: &[crate::local::InteractionFileReply],
     ) -> Result<Vec<crate::local::InteractionDeliveredFile>, DaemonError> {
-        use crate::durable_state::app_file_grants::{MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES};
-        use base64::Engine as _;
-
         let err = |message: String| DaemonError::LocalTransport {
             operation: "respond_to_interaction_files",
             message,
@@ -881,7 +904,23 @@ impl KernelRuntimeState {
             .agent_id()
             .ok_or_else(|| err("File requests belong to an agent card.".into()))?
             .to_string();
+        self.materialize_validated_interaction_files(session_id, &agent_id, &file_request, files)
+    }
 
+    pub fn materialize_validated_interaction_files(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        file_request: &crate::session::RuntimeInteractionFileRequest,
+        files: &[crate::local::InteractionFileReply],
+    ) -> Result<Vec<crate::local::InteractionDeliveredFile>, DaemonError> {
+        use crate::durable_state::app_file_grants::{MAX_FILES, MAX_FILE_BYTES, MAX_TOTAL_BYTES};
+        use base64::Engine as _;
+
+        let err = |message: String| DaemonError::LocalTransport {
+            operation: "respond_to_interaction_files",
+            message,
+        };
         if files.is_empty() {
             return Err(err(
                 "Choose at least one file to answer this request.".into()
@@ -925,7 +964,9 @@ impl KernelRuntimeState {
                 let lower_name = name.to_ascii_lowercase();
                 let lower_mime = mime_type.as_deref().map(str::to_ascii_lowercase);
                 let matched = accept_entries.iter().any(|entry| {
-                    if entry.starts_with('.') {
+                    if entry == "*/*" {
+                        true
+                    } else if entry.starts_with('.') {
                         lower_name.ends_with(entry)
                     } else if let Some(prefix) = entry.strip_suffix("/*") {
                         lower_mime
@@ -965,7 +1006,7 @@ impl KernelRuntimeState {
 
         let root =
             crate::boundary_helpers::prompt_attachment_materialization::ensure_inline_prompt_attachment_root(
-                session_id, &agent_id,
+                session_id, agent_id,
             )
             .map_err(|error| err(format!("Could not prepare file directory: {error}")))?;
         let now_ms = crate::session::unix_epoch_ms();

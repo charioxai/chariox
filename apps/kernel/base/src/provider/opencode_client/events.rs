@@ -33,6 +33,14 @@ pub enum OpenCodeEvent {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenCodeQuestionFieldType {
+    String,
+    MultiSelect,
+    Boolean,
+    Number,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenCodeQuestionOption {
     pub value: String,
@@ -46,6 +54,7 @@ pub struct OpenCodeQuestionInfo {
     pub question: String,
     pub header: Option<String>,
     pub options: Vec<OpenCodeQuestionOption>,
+    pub field_type: OpenCodeQuestionFieldType,
     pub multiple: bool,
     pub custom: bool,
 }

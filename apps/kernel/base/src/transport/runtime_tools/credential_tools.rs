@@ -631,7 +631,8 @@ pub fn credential_runtime_tool_specs() -> Vec<RuntimeToolSpec> {
                             "accept": {
                                 "type": "array",
                                 "maxItems": 16,
-                                "items": {"type": "string", "minLength": 1, "maxLength": 64}
+                                "items": {"type": "string", "minLength": 1, "maxLength": 64},
+                                "description": "Optional file type filters: file extensions like \".txt\" or \".pdf\", MIME types like \"application/pdf\", MIME wildcards like \"image/*\", or \"*/*\"."
                             }
                         },
                         "additionalProperties": false,

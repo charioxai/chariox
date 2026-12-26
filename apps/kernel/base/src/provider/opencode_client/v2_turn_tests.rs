@@ -394,6 +394,19 @@ fn form_created_translates_into_question_asked_with_single_and_multi_fields() {
                             { "value": "Plum", "label": "Plum" }
                         ],
                         "custom": true
+                    },
+                    {
+                        "key": "q2",
+                        "title": "Web search",
+                        "description": "Allow OpenCode to search the web?",
+                        "type": "boolean",
+                        "custom": false
+                    },
+                    {
+                        "key": "q3",
+                        "title": "Limit",
+                        "description": "Max results?",
+                        "type": "number"
                     }
                 ]
             }
@@ -409,8 +422,12 @@ fn form_created_translates_into_question_asked_with_single_and_multi_fields() {
     assert_eq!(request.session_id, "ses_1");
     assert_eq!(request.message_id.as_deref(), Some("msg_1"));
     assert_eq!(request.call_id.as_deref(), Some("call_1"));
-    assert_eq!(request.questions.len(), 2);
+    assert_eq!(request.questions.len(), 4);
     assert_eq!(request.questions[0].key, "q0");
+    assert_eq!(
+        request.questions[0].field_type,
+        crate::provider::opencode_client::OpenCodeQuestionFieldType::String
+    );
     assert!(!request.questions[0].multiple);
     assert_eq!(request.questions[0].options.len(), 2);
     assert_eq!(
@@ -418,5 +435,21 @@ fn form_created_translates_into_question_asked_with_single_and_multi_fields() {
         Some("Warm red")
     );
     assert_eq!(request.questions[1].key, "q1");
+    assert_eq!(
+        request.questions[1].field_type,
+        crate::provider::opencode_client::OpenCodeQuestionFieldType::MultiSelect
+    );
     assert!(request.questions[1].multiple);
+    assert_eq!(request.questions[2].key, "q2");
+    assert_eq!(
+        request.questions[2].field_type,
+        crate::provider::opencode_client::OpenCodeQuestionFieldType::Boolean
+    );
+    assert!(!request.questions[2].custom);
+    assert_eq!(request.questions[2].options.len(), 2);
+    assert_eq!(request.questions[3].key, "q3");
+    assert_eq!(
+        request.questions[3].field_type,
+        crate::provider::opencode_client::OpenCodeQuestionFieldType::Number
+    );
 }

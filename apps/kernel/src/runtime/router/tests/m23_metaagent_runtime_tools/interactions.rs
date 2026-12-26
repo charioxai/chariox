@@ -490,4 +490,219 @@ async fn row_2409_agent_file_request_card_validates_sanitizes_and_delivers_files
     if let Some(dir) = std::path::Path::new(saved_path).parent() {
         let _ = std::fs::remove_dir(dir);
     }
+
+    // Invalid accept filters (such as bare "pdf") must be rejected when the agent asks.
+    let bad_accept = router
+        .dispatch_authenticated_runtime_tool_call(
+            &token,
+            crate::transport::runtime_tools::REQUEST_POPUP_TOOL,
+            serde_json::json!({
+                "title": "Bad filter",
+                "message": "Attach a pdf",
+                "choices": [],
+                "file_request": { "multiple": false, "accept": ["pdf"] }
+            }),
+        )
+        .await
+        .expect_err("bare extension without dot must be rejected at request_popup time");
+    assert!(
+        bad_accept.to_string().contains("\".txt\""),
+        "unexpected error: {bad_accept}"
+    );
+
+    // Wildcard "*/*" must accept any file type.
+    let any_router = Arc::clone(&router);
+    let any_token = token.clone();
+    let any_call = tokio::spawn(async move {
+        any_router
+            .dispatch_authenticated_runtime_tool_call(
+                &any_token,
+                crate::transport::runtime_tools::REQUEST_POPUP_TOOL,
+                serde_json::json!({
+                    "title": "Any file",
+                    "message": "Share any file",
+                    "choices": [],
+                    "file_request": { "multiple": false, "accept": ["*/*"] }
+                }),
+            )
+            .await
+    });
+    let any_card = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(found) = app
+                .lock()
+                .await
+                .sessions()
+                .get_session(session.id())
+                .expect("session should exist")
+                .active_interactions()
+                .iter()
+                .find(|card| card.agent_id() == Some(agent.id()) && card.id() != interaction.id())
+                .cloned()
+            {
+                break found;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("wildcard file_request card should appear");
+    let any_reply = vec![crate::local::InteractionFileReply {
+        name: "archive.bin".into(),
+        contents_base64: base64::engine::general_purpose::STANDARD.encode(b"\x01\x02\x03"),
+        mime_type: Some("application/octet-stream".into()),
+    }];
+    router
+        .runtime_state
+        .answer_terminal_runtime_interaction_with_files(
+            session.id(),
+            any_card.id(),
+            "files",
+            None,
+            Some(&any_reply),
+            None,
+            None,
+            None,
+            Some(crate::local::KernelConnectionClass::Terminal),
+        )
+        .await
+        .expect("*/* must accept any file");
+    let any_result = any_call
+        .await
+        .expect("wildcard call joins")
+        .expect("wildcard call succeeds");
+    let any_path = any_result.payload["files"][0]["path"].as_str().unwrap();
+    assert_eq!(std::fs::read(any_path).unwrap(), b"\x01\x02\x03");
+    let _ = std::fs::remove_file(any_path);
+    if let Some(dir) = std::path::Path::new(any_path).parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+
+    // Forwarded/leased file_request carries file bytes over ProviderNativeInteractionResolution
+    // and materializes a private copy on the worker kernel.
+    let forwarded_card = crate::session::RuntimeInteraction::new(
+        "forwarded-file-2409",
+        agent.id(),
+        RuntimeInteractionKind::Choice,
+        RuntimeInteractionLevel::Info,
+        Some("Leased upload".into()),
+        "Upload a text file for the leased worker.",
+        vec![
+            RuntimeInteractionChoice::new(
+                "files",
+                "Choose file",
+                "files",
+                Some(RuntimeInteractionChoiceStyle::Primary),
+            ),
+            RuntimeInteractionChoice::new(
+                "cancel",
+                "Cancel",
+                "cancel",
+                Some(RuntimeInteractionChoiceStyle::Secondary),
+            ),
+        ],
+        Some(crate::session::RuntimeInteractionCustomChoice::new(
+            "reply",
+            "",
+            None,
+            Some(1),
+            None,
+        )),
+        None,
+        None,
+    )
+    .with_card_type("Question")
+    .with_file_request(crate::session::RuntimeInteractionFileRequest {
+        multiple: false,
+        accept: vec![".txt".into()],
+    });
+    let forwarding_ctx = crate::transport::relay_peer::RemoteNativeInteractionContext {
+        home_session_id: session.id().to_string(),
+        home_agent_id: agent.id().to_string(),
+        leased_agent_id: agent.id().to_string(),
+        worker_provider_run_id: run.id().to_string(),
+        home_prompt_id: None,
+    };
+    let home_state = router.runtime_state.clone();
+    let home_session = session.id().to_string();
+    let home_task = tokio::spawn(async move {
+        crate::runtime::native_interaction_bridge::request_runtime_interaction_holding(
+            &home_state,
+            &home_session,
+            forwarded_card,
+            "test_forwarded_file_request",
+            Some(&forwarding_ctx),
+            None,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if app
+                .lock()
+                .await
+                .sessions()
+                .get_session(session.id())
+                .expect("session exists")
+                .active_interactions()
+                .iter()
+                .any(|card| card.id() == "forwarded-file-2409")
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("forwarded file card should appear on home");
+    let leased_reply = vec![crate::local::InteractionFileReply {
+        name: "leased.txt".into(),
+        contents_base64: base64::engine::general_purpose::STANDARD.encode(b"leased-worker-bytes"),
+        mime_type: Some("text/plain".into()),
+    }];
+    router
+        .runtime_state
+        .answer_terminal_runtime_interaction_with_files(
+            session.id(),
+            "forwarded-file-2409",
+            "files",
+            None,
+            Some(&leased_reply),
+            None,
+            None,
+            None,
+            Some(crate::local::KernelConnectionClass::Terminal),
+        )
+        .await
+        .expect("home answers forwarded file card");
+    let wire_res = home_task
+        .await
+        .expect("home task joins")
+        .expect("forwarded resolution succeeds");
+    assert_eq!(wire_res.status, "answered");
+    assert_eq!(wire_res.choice_id.as_deref(), Some("files"));
+    assert_eq!(wire_res.files.len(), 1);
+    assert_eq!(wire_res.files[0].name, "leased.txt");
+    let worker_delivered = router
+        .runtime_state
+        .materialize_validated_interaction_files(
+            session.id(),
+            agent.id(),
+            &crate::session::RuntimeInteractionFileRequest {
+                multiple: false,
+                accept: vec![".txt".into()],
+            },
+            &wire_res.files,
+        )
+        .expect("worker materializes received peer files");
+    assert_eq!(worker_delivered.len(), 1);
+    assert_eq!(
+        std::fs::read_to_string(&worker_delivered[0].path).unwrap(),
+        "leased-worker-bytes"
+    );
+    let _ = std::fs::remove_file(&worker_delivered[0].path);
+    if let Some(dir) = std::path::Path::new(&worker_delivered[0].path).parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
 }

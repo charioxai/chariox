@@ -287,12 +287,9 @@ impl KernelRuntimeState {
                 let mut accept = Vec::with_capacity(request.accept.len());
                 for raw in request.accept {
                     let trimmed = raw.trim();
-                    if trimmed.is_empty()
-                        || trimmed.len() > 64
-                        || trimmed.chars().any(char::is_control)
-                    {
+                    if !crate::session::is_valid_file_request_accept_entry(trimmed) {
                         return Err(popup_error(
-                            "each file_request.accept entry must be 1–64 non-control bytes",
+                            "each file_request.accept entry must be a file extension like \".txt\", a MIME type like \"application/pdf\", a wildcard like \"image/*\", or \"*/*\"",
                         ));
                     }
                     accept.push(trimmed.to_string());
@@ -580,6 +577,7 @@ impl KernelRuntimeState {
                 }
                 None => crate::transport::relay_ports::PeerRequestTimeout::None,
             };
+            let forwarded_file_request = interaction.file_request().cloned();
             let response = self
                 .owned
                 .relay_peer_client
@@ -609,15 +607,29 @@ impl KernelRuntimeState {
                     });
                 }
             };
-            return Ok(crate::transport::runtime_tools::RuntimeToolResult {
-                ok: true,
-                payload: serde_json::json!({
-                    "interaction_id": interaction_id,
-                    "status": popup_status(&resolution.status, resolution.choice_id.as_deref()),
-                    "choice_id": resolution.choice_id,
-                    "reply": resolution.reply,
-                }),
+            let delivered_files = if !resolution.files.is_empty() {
+                let Some(file_req) = forwarded_file_request.as_ref() else {
+                    return Err(popup_error("remote popup returned unexpected files"));
+                };
+                self.materialize_validated_interaction_files(
+                    &session_id,
+                    agent_id,
+                    file_req,
+                    &resolution.files,
+                )?
+            } else {
+                Vec::new()
+            };
+            let mut payload = serde_json::json!({
+                "interaction_id": interaction_id,
+                "status": popup_status(&resolution.status, resolution.choice_id.as_deref()),
+                "choice_id": resolution.choice_id,
+                "reply": resolution.reply,
             });
+            if !delivered_files.is_empty() {
+                payload["files"] = serde_json::to_value(&delivered_files).unwrap_or_default();
+            }
+            return Ok(crate::transport::runtime_tools::RuntimeToolResult { ok: true, payload });
         }
         let card_type = if interaction.view().is_some() {
             "popup_browser_region"

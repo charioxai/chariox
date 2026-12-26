@@ -559,13 +559,22 @@ fn parse_form_request(session: &str, form: &Value) -> Option<OpenCodeQuestionReq
                     description: None,
                 });
             }
+            let parsed_field_type = match field_type {
+                "multiselect" => super::OpenCodeQuestionFieldType::MultiSelect,
+                "boolean" => super::OpenCodeQuestionFieldType::Boolean,
+                "number" => super::OpenCodeQuestionFieldType::Number,
+                _ => super::OpenCodeQuestionFieldType::String,
+            };
             Some(OpenCodeQuestionInfo {
                 key,
                 question,
                 header,
                 options,
-                multiple: field_type == "multiselect",
-                custom: field["custom"].as_bool().unwrap_or(true),
+                field_type: parsed_field_type,
+                multiple: parsed_field_type == super::OpenCodeQuestionFieldType::MultiSelect,
+                custom: field["custom"]
+                    .as_bool()
+                    .unwrap_or(parsed_field_type != super::OpenCodeQuestionFieldType::Boolean),
             })
         })
         .collect::<Vec<_>>();

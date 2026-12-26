@@ -318,6 +318,7 @@ impl KernelRuntimeState {
                         choice_id: resolution.choice_id,
                         reply: resolution.reply,
                         withdrawn: false,
+                        files: Vec::new(),
                     }
                 };
                 if resolution.status

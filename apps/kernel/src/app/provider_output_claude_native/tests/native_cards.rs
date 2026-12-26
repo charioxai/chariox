@@ -31,6 +31,7 @@ impl AnsweringBridge {
                 choice_id: choice_id.map(str::to_string),
                 reply: reply.map(str::to_string),
                 withdrawn: false,
+                files: Vec::new(),
             },
         }
     }
@@ -227,6 +228,7 @@ fn a_card_is_withdrawn_only_when_it_closed_unanswered_before_its_deadline() {
         choice_id: None,
         reply: None,
         withdrawn: false,
+        files: Vec::new(),
     };
     let wait =
         std::time::Duration::from_secs(crate::provider::CLAUDE_NATIVE_PERMISSION_TIMEOUT_SECS);
@@ -242,6 +244,7 @@ fn a_card_is_withdrawn_only_when_it_closed_unanswered_before_its_deadline() {
         choice_id: Some("option-0".to_string()),
         reply: Some("Red".to_string()),
         withdrawn: false,
+        files: Vec::new(),
     };
     assert!(!claude_card_withdrawn(&answered, open_for_a_full_wait));
 }
@@ -336,6 +339,7 @@ impl ProviderNativeInteractionBridge for ScriptedBridge {
             choice_id: Some(choice_id),
             reply: Some(reply),
             withdrawn: false,
+            files: Vec::new(),
         })
     }
 }

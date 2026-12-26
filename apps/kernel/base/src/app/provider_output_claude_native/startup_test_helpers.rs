@@ -55,6 +55,7 @@ impl StartupTrustBridge {
                 choice_id: Some(choice_id.to_string()),
                 reply: Some(reply.to_string()),
                 withdrawn: false,
+                files: Vec::new(),
             });
         wake.notify_all();
     }
@@ -69,6 +70,7 @@ impl StartupTrustBridge {
                 choice_id: Some("deny".to_string()),
                 reply: Some("deny".to_string()),
                 withdrawn: false,
+                files: Vec::new(),
             });
         wake.notify_all();
     }
@@ -83,6 +85,7 @@ impl StartupTrustBridge {
                 choice_id: None,
                 reply: None,
                 withdrawn: true,
+                files: Vec::new(),
             });
         wake.notify_all();
     }

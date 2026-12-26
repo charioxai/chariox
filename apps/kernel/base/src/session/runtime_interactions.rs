@@ -497,6 +497,35 @@ pub struct RuntimeInteractionFileRequest {
     pub accept: Vec<String>,
 }
 
+/// Validates one HTML-style `accept` filter entry on a `file_request`:
+/// `*/*`, `.ext`, `type/*`, or `type/subtype` (1..=64 ASCII non-control bytes).
+pub fn is_valid_file_request_accept_entry(entry: &str) -> bool {
+    let trimmed = entry.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    if trimmed == "*/*" {
+        return true;
+    }
+    let is_token_char =
+        |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'+' | b'.' | b'_');
+    if let Some(ext) = trimmed.strip_prefix('.') {
+        return !ext.is_empty()
+            && !ext.starts_with('.')
+            && !ext.ends_with('.')
+            && ext.bytes().all(is_token_char);
+    }
+    if let Some((kind, subtype)) = trimmed.split_once('/') {
+        if kind.is_empty() || subtype.is_empty() || subtype.contains('/') {
+            return false;
+        }
+        let kind_ok = kind.bytes().all(is_token_char);
+        let subtype_ok = subtype == "*" || subtype.bytes().all(is_token_char);
+        return kind_ok && subtype_ok;
+    }
+    false
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeInteractionView {
     /// Kernel-validated Room authority for both the region and its later controls.

@@ -32,7 +32,8 @@ pub use runtime_interactions::{
     VAULT_PAYMENT_DECISION_PREFIX,
 };
 pub use runtime_interactions::{
-    NativeInteractionOrigin, RuntimeInteractionFileRequest, RuntimeInteractionRoomBrowser,
+    is_valid_file_request_accept_entry, NativeInteractionOrigin, RuntimeInteractionFileRequest,
+    RuntimeInteractionRoomBrowser,
 };
 pub use runtime_interactions::{
     HANDOFF_CHANGE_LINE_MAX_CHARS, HANDOFF_CHANGE_MAX_LINES, HANDOFF_EXPLANATION_MAX_CHARS,
