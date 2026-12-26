@@ -11,12 +11,14 @@ import { Icon } from "../icon.js"
 import {
   getBrowserKeyboardTarget,
   getCurrentMirrorKeyboardTarget,
+  requestPhoneFieldDictation,
   setPhoneKeyboardActive,
   setPhoneKeyboardDictateActive,
   setPhoneKeyboardVisible,
   subscribeBrowserHardwareKey,
   subscribeBrowserKeyboardFocus,
   subscribeBrowserKeyboardTap,
+  type BrowserDictationKey,
   type BrowserKeyboardContext,
   type BrowserKeyboardTarget,
 } from "../../kernel-browser/phone-keyboard-sink.js"
@@ -31,6 +33,7 @@ import {
 import {
   closestModalDialog,
   deleteBeforeCaret,
+  dictationKeyForField,
   enterLabelForField,
   getCaretRange,
   insertTextAtCaret,
@@ -123,8 +126,12 @@ function readTargetContext(target: ActiveTarget | null): BrowserKeyboardContext 
       mode: preferredModeForField(field),
       enterLabel: enterLabelForField(field),
       autocapitalizeOff: smartTextDisabled || autoCap === "off" || autoCap === "none",
+      dictationKey: dictationKeyForField(field),
     }
   }
+  const browserDictationKey: BrowserDictationKey = target.target.dictate
+    ? "dictate"
+    : (target.target.dictationKey ?? "at")
   return target.target.readContext?.() ?? {
     value: "",
     caret: 0,
@@ -133,7 +140,14 @@ function readTargetContext(target: ActiveTarget | null): BrowserKeyboardContext 
     mode: "alpha",
     enterLabel: "↵",
     autocapitalizeOff: true,
+    dictationKey: browserDictationKey,
   }
+}
+
+function dictateKeyKindFor(standalone: boolean, target: ActiveTarget | null): BrowserDictationKey {
+  if (standalone) return "at"
+  if (target?.kind === "browser" && target.target.dictate) return "dictate"
+  return readTargetContext(target)?.dictationKey ?? (target?.kind === "browser" ? (target.target.dictationKey ?? "at") : "dictate")
 }
 
 function sendBrowserReplace(target: BrowserKeyboardTarget, deleteCount: number, text: string): void {
@@ -163,15 +177,13 @@ const KeyboardKeyRows = memo(function KeyboardKeyRows({
   lang,
   shift,
   enterLabel,
-  standalone,
-  isBrowserTarget,
+  dictateKeyKind,
 }: {
   readonly mode: KeyboardMode
   readonly lang: KeyboardLang
   readonly shift: ShiftState
   readonly enterLabel: string
-  readonly standalone: boolean
-  readonly isBrowserTarget: boolean
+  readonly dictateKeyKind: BrowserDictationKey
 }) {
   const rows = getLayoutRows(mode, lang)
   const upperAlpha = mode === "alpha" && shift !== "off"
@@ -192,15 +204,18 @@ const KeyboardKeyRows = memo(function KeyboardKeyRows({
             // Keep multi-character enter labels (e.g. "Done") inside the narrow 1.1-col alpha Enter key without clipping.
             const enterCompactIcon = isEnter && label.length > 1 && key.span < 1.3 ? (label === "Done" ? "check" : null) : null
             const enterDisplayLabel = isEnter && label.length > 1 && key.span < 1.3 ? "↵" : label
+            const showAt = key.action === "dictate" && dictateKeyKind === "at"
+            const showMic = key.action === "dictate" && dictateKeyKind === "dictate"
             return (
               <div
                 key={key.id}
                 className="phone-inapp-kbd-key"
-                role={icon || enterCompactIcon || (key.action === "dictate" && !(standalone || isBrowserTarget)) ? "img" : undefined}
-                aria-label={icon ? keyIconLabels[icon] : key.action === "dictate" && !(standalone || isBrowserTarget) ? "Dictate" : isEnter && label.length > 1 ? label : undefined}
+                role={icon || enterCompactIcon || showMic ? "img" : undefined}
+                aria-label={icon ? keyIconLabels[icon] : showMic ? "Dictate" : isEnter && label.length > 1 ? label : undefined}
                 data-key-id={key.id}
                 data-key-action={key.action}
-                data-key-value={key.value}
+                data-key-value={showAt ? "@" : key.value}
+                data-dictate-key={key.action === "dictate" ? dictateKeyKind : undefined}
                 data-kind={isEnter ? "enter" : isFn ? "fn" : "char"}
                 data-active={isActive ? "true" : undefined}
                 style={{
@@ -209,7 +224,7 @@ const KeyboardKeyRows = memo(function KeyboardKeyRows({
                 }}
               >
                 {icon ? <Icon name={icon} /> : enterCompactIcon ? <Icon name={enterCompactIcon} /> : key.action === "dictate" ? (
-                  standalone || isBrowserTarget ? "@" : <Icon name="mic" />
+                  showAt ? "@" : <Icon name="mic" />
                 ) : key.action === "space" || key.action === "lang" || key.action === "mode-symbols" || key.action === "mode-symbols2" || key.action === "mode-alpha" || (isEnter && enterDisplayLabel.length > 1) ? (
                   <small>{enterDisplayLabel}</small>
                 ) : (
@@ -950,22 +965,36 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
         break
       }
       case "dictate": {
-        if (standalone) {
+        const keyKind = dictateKeyKindFor(standalone, target)
+        if (keyKind === "at") {
           commitCharacter("@", true)
           break
         }
         if (target?.kind === "browser") {
-          if (target.target.dictate) target.target.dictate()
-          else commitCharacter("@", true)
+          if (target.target.dictate) {
+            target.target.dictate()
+          } else if (requestPhoneFieldDictation({ kind: "browser", target: target.target })) {
+            closeKeyboard(false)
+          }
           break
         }
         const doc = rootRef.current?.ownerDocument
         const field = target?.kind === "field" ? target.field : null
-        const micSelector = '[data-action="toggle-microphone"], [data-action="dictate"], [aria-label*="microphone"], [aria-label*="Dictate"]'
-        const activeBtn = field?.closest(".prompt-bar, .messages-compose, .mail-compose")?.querySelector<HTMLButtonElement>(micSelector)
-          ?? doc?.querySelector<HTMLButtonElement>(`.prompt-bar ${micSelector}`)
-        if (activeBtn) {
-          activeBtn.click()
+        const micSelector = '[data-action="toggle-microphone"], [data-action="dictate"], [data-action="messages-compose-mic"], [data-action="messages-reply-mic"], [aria-label*="microphone"], [aria-label*="Dictate"]'
+        const ownBtn = field?.closest(".prompt-bar, [data-messages-compose], .messages-composer, .mail-compose")?.querySelector<HTMLButtonElement>(micSelector)
+        if (ownBtn) {
+          ownBtn.click()
+          break
+        }
+        if (field && !field.closest(".prompt-bar")) {
+          if (requestPhoneFieldDictation({ kind: "field", field })) {
+            closeKeyboard(false)
+          }
+          break
+        }
+        const promptBtn = doc?.querySelector<HTMLButtonElement>(`.prompt-bar ${micSelector}`)
+        if (promptBtn) {
+          promptBtn.click()
         } else {
           const promptBar = doc?.querySelector<HTMLElement>(".prompt-bar")
           if (promptBar && doc) {
@@ -1372,8 +1401,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
           lang={lang}
           shift={shift}
           enterLabel={enterLabel}
-          standalone={standalone}
-          isBrowserTarget={activeTarget?.kind === "browser" && !activeTarget.target.dictate}
+          dictateKeyKind={dictateKeyKindFor(standalone, activeTarget)}
         />
       </div>
     </div>

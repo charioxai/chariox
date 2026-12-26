@@ -269,6 +269,8 @@ export function captureRecoveryTyping(frame: HTMLIFrameElement, container: HTMLE
     sendText: value => { if (value) hold({ kind: "text", text: value }) },
     sendKey: key => hold({ kind: "key", key }),
     isConnected: () => sink.isConnected,
+    isFocused: () => sink.isConnected && doc.activeElement === sink,
+    dictationKey: "dictate",
     dismiss: () => sink.blur(),
   })
   if (ownsFocus) sink.focus({preventScroll:true})

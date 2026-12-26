@@ -492,7 +492,10 @@ export class BrowserMirror2Renderer {
           return
         }
         this.syncRange()
-        this.enqueueText(text)
+        const chunks = this.textChunks(text)
+        const echoed = chunks.length ? this.applyLocalTextEcho(el, text, chunks.length) : undefined
+        if (!echoed) this.supersedeLocalEcho()
+        for (const chunk of chunks) this.enqueue({ kind: 'text', text: chunk }, echoed)
       },
       sendKey: key => {
         if (this.disposed || !this.acceptsInput || !key) return
@@ -507,7 +510,13 @@ export class BrowserMirror2Renderer {
         const isFormField = tag === 'input' || tag === 'textarea'
         const orig = (el.getAttribute('data-chariox-orig-inputmode') ?? el.getAttribute('inputmode') ?? '').toLowerCase()
         const type = tag === 'input' ? ((el as HTMLInputElement).type || 'text').toLowerCase() : ''
-        const sensitiveType = type === 'password' || type === 'email' || type === 'url' || type === 'number' || type === 'tel'
+        const autocomplete = (el.getAttribute('autocomplete') ?? '').toLowerCase()
+        // Mirror2 rewrites <input type="password"> to type="text" with inert chariox-password="1"
+        // (never emitting type="password" to the viewer while preserving login input[type=text] CSS).
+        const isPassword = type === 'password'
+          || (tag === 'input' && el.getAttribute('chariox-password') === '1')
+          || /(?:^|\s)(?:current-password|new-password|one-time-code)(?:\s|$)/.test(autocomplete)
+        const sensitiveType = isPassword || type === 'email' || type === 'url' || type === 'number' || type === 'tel'
         const sensitiveMode = orig === 'email' || orig === 'url' || orig === 'numeric' || orig === 'decimal' || orig === 'tel'
         const smartTextDisabled = !isFormField || this.currentProtected || sensitiveType || sensitiveMode
           || el.getAttribute('autocorrect') === 'off' || el.getAttribute('spellcheck') === 'false'
@@ -527,6 +536,7 @@ export class BrowserMirror2Renderer {
           }
         }
         const autoCap = (el.getAttribute('autocapitalize') ?? '').toLowerCase()
+        const dictationKey = this.currentProtected || isPassword || type === 'email' || orig === 'email' ? 'at' : 'dictate'
         return {
           value: smartTextDisabled ? '' : field.value,
           caret,
@@ -535,9 +545,11 @@ export class BrowserMirror2Renderer {
           mode,
           enterLabel,
           autocapitalizeOff: smartTextDisabled || autoCap === 'off' || autoCap === 'none',
+          dictationKey,
         }
       },
       isConnected: () => !this.disposed && el.isConnected,
+      isFocused: () => !this.disposed && el.isConnected && this.phoneKeyboardTarget === target && this.active() === el,
       dismiss: () => { el.blur?.() },
     }
     this.phoneKeyboardTarget = target
@@ -1856,7 +1868,7 @@ export class BrowserMirror2Renderer {
     for (let cur: Node | null | undefined = node, depth = 0; cur && depth < 512; depth++) {
       const id = this.ids.get(cur)
       if (id && this.records.get(id)?.kind === 'mask') return true
-      if (cur.nodeType === 1 && (cur as Element).localName === 'input' && ((cur as HTMLInputElement).type || '').toLowerCase() === 'password') return true
+      if (cur.nodeType === 1 && (cur as Element).localName === 'input' && (((cur as HTMLInputElement).type || '').toLowerCase() === 'password' || (cur as Element).getAttribute('chariox-password') === '1')) return true
       cur = (cur as Element | Text).assignedSlot ?? cur.parentNode ?? (cur.nodeType === 11 ? (cur as ShadowRoot).host ?? null : null)
     }
     return false
@@ -2526,7 +2538,7 @@ export class BrowserMirror2Renderer {
         setTimeout(() => {
           if (this.disposed || this.phoneKeyboardTarget !== prevTarget) return
           const parentActive = this.container.ownerDocument.activeElement
-          if (parentActive && (parentActive === this.frame || parentActive.closest?.('[data-phone-keyboard]'))) {
+          if (parentActive && (parentActive === this.frame || parentActive.closest?.('[data-phone-keyboard], [data-phone-field-dictation]'))) {
             const active = this.active()
             if (active && this.editableMirrorControl(active)) return
           }
@@ -4085,6 +4097,11 @@ export class BrowserMirror2Renderer {
         if (op.name === 'chariox-density' && record.res !== undefined && element.localName === 'img') this.image(op.id, element, record.res)
         if (op.name === 'chariox-intrinsic' && record.res !== undefined && element.localName === 'img' && !this.resources.has(record.res)) this.image(op.id, element, record.res)
         if (op.name !== 'style' && record.kind === 'tile' && this.tileUrls.has(op.id)) this.paintTile(op.id, element as HTMLElement)
+        if ((op.name === 'chariox-password' || op.name === 'type' || op.name === 'autocomplete' || op.name === 'inputmode')
+          && this.phoneKeyboardTarget?.element === element
+          && this.active() === element) {
+          notifyBrowserKeyboardFocus(this.phoneKeyboardTarget)
+        }
         break
       }
       case 'text': node.textContent = op.text; this.records.get(op.id)!.text = op.text; break
