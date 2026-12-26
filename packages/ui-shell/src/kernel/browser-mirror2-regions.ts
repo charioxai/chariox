@@ -24,7 +24,7 @@ export const pageRegionMinimumProtocolVersion = 529
 /** Sends a claimed region input; resolves with the kernel's acceptance, rejects when it is refused. */
 export type Mirror2RegionSend = () => Promise<void>
 export type Mirror2RegionGeometry = { x: number; y: number; width: number; height: number; scale: 1 | 2; layered?: true }
-export type Mirror2RegionPresentation = {sequence:number;stream:number;exact?:boolean;receivedAt?:number;decodedAt?:number;writtenAt?:number;mediaTimestamp?:number;videoFrame?:VideoFrame;snapshot?:(context:CanvasRenderingContext2D)=>boolean|void;writeFrame?:(frame:VideoFrame)=>void}
+export type Mirror2RegionPresentation = {sequence:number;stream:number;exact?:boolean;deviceScaleFactor?:1|2;receivedAt?:number;decodedAt?:number;writtenAt?:number;mediaTimestamp?:number;videoFrame?:VideoFrame;snapshot?:(context:CanvasRenderingContext2D)=>boolean|void;writeFrame?:(frame:VideoFrame)=>void}
 export type Mirror2RegionSurface = {
   canvas: HTMLCanvasElement
   present(source: HTMLCanvasElement, geometry: Mirror2RegionGeometry, presentation?:Mirror2RegionPresentation): void
@@ -47,7 +47,7 @@ export type Mirror2RegionSlot = {
 }
 export type Mirror2RegionBinding = {
   source_kind: string; binding_id: string; generation: number; document_id: string; sequence: number
-  device_scale_factor: number; css_width: number; css_height: number; region_offset?: { x: number; y: number }
+  device_scale_factor: number; viewer_scale?: number; css_width: number; css_height: number; region_offset?: { x: number; y: number }
   /** The pixels are cut out of the screen: what the page draws over the region is in them. */
   layers_included?: boolean
 }
@@ -69,14 +69,15 @@ const hostNeverBinds = (error: unknown): boolean =>
   error instanceof Error && /\bnative_worker_native_codec_incompatible\b/.test(error.message)
 type Entry = { abort: AbortController; slot: Mirror2RegionSlot; sequence: number; surface?: Mirror2RegionSurface; display?: RegionDisplay; film?: Mirror2FilmBelow; geometry?: Mirror2RegionGeometry; done: Promise<void>; retryAt: number; retired: boolean; presented: boolean }
 
-function geometry(binding: Mirror2RegionBinding | undefined, entry: Entry, tab: BrowserBinding): Mirror2RegionGeometry {
+function geometry(binding: Mirror2RegionBinding | undefined, entry: Entry, tab: BrowserBinding, presentation?: Mirror2RegionPresentation): Mirror2RegionGeometry {
   const offset = binding?.region_offset, [width, height] = entry.slot.size
   if (!binding || binding.source_kind !== 'region' || !binding.binding_id || binding.generation !== tab.generation ||
       binding.document_id !== entry.slot.document_id || binding.sequence !== entry.sequence || binding.device_scale_factor !== entry.slot.device_scale_factor ||
       !offset || !Number.isFinite(offset.x) || !Number.isFinite(offset.y) || !Number.isFinite(binding.css_width) || !Number.isFinite(binding.css_height) || offset.x < 0 || offset.y < 0 ||
       binding.css_width <= 0 || binding.css_height <= 0 || offset.x + binding.css_width > width || offset.y + binding.css_height > height)
     throw Error('invalid page region placement')
-  return { x: offset.x, y: offset.y, width: binding.css_width, height: binding.css_height, scale: entry.slot.device_scale_factor, ...(binding.layers_included ? { layered: true as const } : {}) }
+  const scale: 1 | 2 = presentation?.exact === true && presentation.deviceScaleFactor === 2 && binding.viewer_scale === 2 ? 2 : entry.slot.device_scale_factor
+  return { x: offset.x, y: offset.y, width: binding.css_width, height: binding.css_height, scale, ...(binding.layers_included ? { layered: true as const } : {}) }
 }
 
 export class Mirror2RegionConsumer {
@@ -199,11 +200,12 @@ export class Mirror2RegionConsumer {
       entry.sequence = slot.sequence
       const target = { kind: 'region' as const, mirror_subscription_id: slot.mirror_subscription_id, document_id: slot.document_id, sequence: entry.sequence, region_id: slot.region_id }
       attaching = true
-      entry.display = await this.attach({ ...this.tab, device_scale_factor: slot.device_scale_factor, target }, entry.surface.canvas, (binding,presentation) => {
+      const subscribeScale: 1 | 2 = this.tab.device_scale_factor === 2 || slot.device_scale_factor === 2 ? 2 : 1
+      entry.display = await this.attach({ ...this.tab, device_scale_factor: subscribeScale, target }, entry.surface.canvas, (binding,presentation) => {
         if (!this.current(entry)) return
         entry.presented = true
         this.backoff.delete(this.backoffKey(slot))
-        entry.geometry = geometry(binding ?? entry.display?.region, entry, this.tab)
+        entry.geometry = geometry(binding ?? entry.display?.region, entry, this.tab, presentation)
         entry.surface!.present(entry.surface!.canvas, entry.geometry,presentation)
         if (slot.video) this.motion.frame(slot, entry.geometry)
         entry.film?.presented()

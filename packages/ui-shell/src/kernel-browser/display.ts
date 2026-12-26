@@ -187,7 +187,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
    if(frame.reveal===true)switchReceived=true
    viewport={width:frame.css_width,height:frame.css_height}
   },
-  onPresented:(frame:{document_id:string;css_width:number;css_height:number;sequence:number;kind:string;codec?:string;stripes?:Array<{codec:string}>},timing?:{decodedAt:number;committedAt?:number;writtenAt?:number;mediaTimestamp?:number})=>{
+  onPresented:(frame:{document_id:string;css_width:number;css_height:number;device_scale_factor?:number;sequence:number;kind:string;codec?:string;stripes?:Array<{codec:string}>},timing?:{decodedAt:number;committedAt?:number;writtenAt?:number;mediaTimestamp?:number})=>{
    // A canvas projected later than its paint shows a new-size frame stretched for a frame (live resize).
    callbacks?.presentedSize?.({width:frame.css_width,height:frame.css_height})
    documentId=frame.document_id;switchShown=switchReceived;if(switchShown)switchPainted?.()
@@ -195,7 +195,9 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
    if(presentedSubId&&canvas.dataset.displaySubId!==presentedSubId)canvas.dataset.displaySubId=presentedSubId
    const received=Reflect.get(frame,displayReceivedAtSymbol)
    const videoFrame=regionDirectVideo&&frame.kind==='video'?displayRef?.presenter?.videoSink?.last??undefined:undefined
-   callbacks?.presented?.(negotiatedBinding,{sequence:frame.sequence,stream,exact:frame.kind==='png'||frame.kind==='tiles',decodedAt:timing?.decodedAt,...(timing?.writtenAt!==undefined?{writtenAt:timing.writtenAt}:{}),...(Number.isSafeInteger(timing?.mediaTimestamp)?{mediaTimestamp:timing!.mediaTimestamp}:{}),...(Number.isFinite(received)?{receivedAt:received}:{}),...(videoFrame?{videoFrame}:{}),...(regionSnapshot?{snapshot:regionSnapshot}:{}),...(regionWriteFrame?{writeFrame:regionWriteFrame}:{})})
+   const deviceScaleFactor: 1 | 2 | undefined = frame.device_scale_factor === 2 ? 2 : frame.device_scale_factor === 1 ? 1 : undefined
+   const activeBinding = displayRef?.binding ?? negotiatedBinding
+   callbacks?.presented?.(activeBinding,{sequence:frame.sequence,stream,exact:frame.kind==='png'||frame.kind==='tiles',...(deviceScaleFactor!==undefined?{deviceScaleFactor}:{}),decodedAt:timing?.decodedAt,...(timing?.writtenAt!==undefined?{writtenAt:timing.writtenAt}:{}),...(Number.isSafeInteger(timing?.mediaTimestamp)?{mediaTimestamp:timing!.mediaTimestamp}:{}),...(Number.isFinite(received)?{receivedAt:received}:{}),...(videoFrame?{videoFrame}:{}),...(regionSnapshot?{snapshot:regionSnapshot}:{}),...(regionWriteFrame?{writeFrame:regionWriteFrame}:{})})
 
    paint++;wake()
    if(canvas.dataset.streamKind!==frame.kind)canvas.dataset.streamKind=frame.kind
@@ -282,7 +284,7 @@ export async function attachBrowserDisplay(client:UserAppKernelClient,binding:Br
  return {
   get documentId(){return documentId},
   get viewport(){return viewport},
-  get region(){return negotiatedBinding?.source_kind==='region'?negotiatedBinding:undefined},
+  get region(){const active=displayRef?.binding??negotiatedBinding;return active?.source_kind==='region'?active:undefined},
   generation:(display as unknown as {binding?:{generation?:number}}).binding?.generation,
   async next(){
    const deadline=performance.now()+1000

@@ -36,10 +36,10 @@ export function nativePatchable(stream,sample,producer=stream.producer,now=perfo
 // viewport falls back to the page-density exact.
 export async function displayCreditViewerStill(host,tab,stream,binding){
  const c=stream.viewerStill;
- if(c&&c.source===binding.source&&c.document===binding.document&&c.pixels===binding.pixels&&c.epoch===binding.epoch&&c.policy===binding.policy)return c.still;
+ if(c&&c.source===binding.source&&c.document===binding.document&&c.pixels===binding.pixels&&c.epoch===binding.epoch&&c.policy===binding.policy&&c.cropRevision===binding.cropRevision)return c.still;
  const still=await viewerDensityStill({host,tab,compositor:binding.source,stream}).catch(error=>{if(error?.busy)throw error;return null;});
  // A refusal is kept too: that picture goes back to the page-density path until the page changes.
- stream.viewerStill={source:binding.source,document:binding.document,pixels:binding.pixels,epoch:binding.epoch,policy:binding.policy,still};
+ stream.viewerStill={source:binding.source,document:binding.document,pixels:binding.pixels,epoch:binding.epoch,policy:binding.policy,cropRevision:binding.cropRevision,still};
  return still;
 }
 // Row 487: a resize_rebind visible page waits while the kernel admits it on the resized window (bounded by its hold), also
@@ -167,11 +167,12 @@ async function displayCreditOnce(host, stream, command, signal) {
     // frame serial: the clip-scale capture itself repaints the page, and a new serial for the
     // same pixels must not restart it.
     const policy=host.protection;
-    const viewerPending=viewerStillPending(stream,{source:compositor,document:tab.document_id,epoch,policy,sample});
+    const cropRevision=typeof stream.regionCropRevision==='function'?stream.regionCropRevision():undefined;
+    const viewerPending=viewerStillPending(stream,{source:compositor,document:tab.document_id,epoch,policy,sample,cropRevision});
     // The pixels are read only once the page is quiet (the refiner waits for that too); a moving page keys on its serial.
     const quiet=performance.now()-Math.max(compositor.changedAt,host.inputChangedAt.get(tab.tab_id)??-Infinity)>=(stream.refiner.quietNativeMs??0);
     const pixels=viewerPending?(quiet?viewerPixels(sample):`serial:${sample.serial}`):undefined;
-    const binding={source:compositor,document:tab.document_id,policy,epoch,serial:sample.serial,...(typeof stream.regionCropRevision==='function'?{cropRevision:stream.regionCropRevision()}:{}),...(viewerPending?{pixels}:{}),...((stream.previousDensity??stream.device_scale_factor)!==stream.device_scale_factor?{whole:true}:{}),scale:stream.device_scale_factor,native:compositor.attested===true&&Boolean(sample.raw),sample,repairLimit:exactPatchLimit(stream.bitrate),encoder:stream.encoder.nativeSession,nativeDelivered:stream.encoder.nativeDeliveredRevision};
+    const binding={source:compositor,document:tab.document_id,policy,epoch,serial:sample.serial,...(cropRevision!==undefined?{cropRevision}:{}),...(viewerPending?{pixels}:{}),...((stream.previousDensity??stream.device_scale_factor)!==stream.device_scale_factor?{whole:true}:{}),scale:stream.device_scale_factor,native:compositor.attested===true&&Boolean(sample.raw),sample,repairLimit:exactPatchLimit(stream.bitrate),encoder:stream.encoder.nativeSession,nativeDelivered:stream.encoder.nativeDeliveredRevision};
     // Always run the deadline/epoch-aware verifier before unchanged reuse.
     // A lossy JPEG fingerprint cannot rule out fine native RGB damage.
     // Row 341 (A): for a viewer above the page's density a page-density exact canvas is not final; the still at the

@@ -170,13 +170,15 @@ test('row 341 A: a page-density exact canvas is upgraded by the viewer-density s
   } finally { await stream.close(); }
 });
 
-test('row 341 A: only the whole-page video of a viewer that accepts stills at its density asks for them', async () => {
+test('row 341 A / row 1106: whole-page and page-region displays of a viewer that accepts stills at its density ask for them', async () => {
   const { regionViewerScale } = await import('./kernel-browser-region-display.mjs');
-  const page = { kind: 'visible_page' }, command = { device_scale_factor: 2, viewer_density_stills: true };
+  const page = { kind: 'visible_page' }, region = { kind: 'region' }, command = { device_scale_factor: 2, viewer_density_stills: true };
   assert.deepEqual(regionViewerScale(page, command), { viewer_scale: 2 });
+  assert.deepEqual(regionViewerScale(region, command), { viewer_scale: 2 }, 'page-element regions refine to viewer density at rest');
   assert.deepEqual(regionViewerScale(page, { device_scale_factor: 2 }), {}, 'a viewer that did not ask keeps the page density');
   assert.deepEqual(regionViewerScale(page, { ...command, tab_display: true }), {}, 'a navigation preview keeps the page density');
-  assert.deepEqual(regionViewerScale({ kind: 'region' }, command), {}, 'element crops keep the page density');
+  assert.deepEqual(regionViewerScale({ kind: 'browser_chrome' }, command), {}, 'Chrome UI keeps the page density');
+  assert.deepEqual(regionViewerScale({ kind: 'browser_auxiliary' }, command), {}, 'auxiliary UI keeps the page density');
 });
 
 // #1706 review P2: after a delivered DPR2 still, a changed page can reach the refiner before any video frame. Its page-density
@@ -257,4 +259,53 @@ test('Row 1449: viewerDensityStill rejects mid-capture pinch zoom and non-PNG pa
   const result = await viewerDensityStill({ host: badMagicHost, tab: { tab_id: 't', target_id: 'target' }, stream: { viewer_scale: 2, css_width: 128, css_height: 64 } });
   assert.equal(result, null);
   assert.deepEqual(outcomes, ['dimensions']);
+});
+
+test('Row 1106: viewerDensityStill captures page-region crops at pageLeft/pageTop with 2x scale and fails closed on move or retirement', async () => {
+  const { viewerDensityStill, viewerStillPending } = await import('./kernel-browser-viewer-still.mjs');
+  const clips = [];
+  const baseRegion = { pageLeft: 62, pageTop: 158, css_width: 312, css_height: 234 };
+  let cropRev = 3;
+  let alive = true;
+  const host = {
+    scales: new Map([['t', 1]]),
+    timing: { event() {} },
+    screenshot: async (_tab, clip) => { clips.push(clip); return { data_base64: png(624, 468), protected_regions: [] }; },
+  };
+  const compositor = { connection: { send: async () => ({ cssVisualViewport: { pageX: 0, pageY: 1200, scale: 1 } }) }, sessionId: 's' };
+  const stream = {
+    device_scale_factor: 1, viewer_scale: 2, css_width: 312, css_height: 234,
+    regionTarget: { kind: 'region' },
+    regionSource: { region: baseRegion },
+    regionLease: { isAlive: () => alive },
+    regionCropRevision: () => cropRev,
+  };
+  const still = await viewerDensityStill({ host, tab: { tab_id: 't', target_id: 'tg' }, compositor, stream });
+  assert.equal(still?.viewer_density, 2);
+  assert.equal(still?.width, 624);
+  assert.equal(still?.height, 468);
+  assert.equal(still?.crop_revision, 3);
+  assert.deepEqual(clips, [{ x: 62, y: 158, width: 312, height: 234, scale: 2, origin: { pageX: 0, pageY: 1200, scale: 1 } }]);
+
+  // Mid-capture moveRegionCrop bumps cropRevision and replaces regionSource.region -> must throw busy:true
+  const movedHost = {
+    ...host,
+    screenshot: async () => { cropRev = 4; stream.regionSource.region = { ...baseRegion, pageTop: 80 }; return { data_base64: png(624, 468), protected_regions: [] }; },
+  };
+  await assert.rejects(
+    viewerDensityStill({ host: movedHost, tab: { tab_id: 't', target_id: 'tg' }, compositor, stream }),
+    error => error?.busy === true,
+  );
+
+  // Retired lease or missing pageLeft/pageTop returns null (falls back to page density)
+  alive = false;
+  assert.equal(await viewerDensityStill({ host, tab: { tab_id: 't', target_id: 'tg' }, compositor, stream }), null);
+  alive = true;
+  assert.equal(await viewerDensityStill({ host, tab: { tab_id: 't', target_id: 'tg' }, compositor, stream: { ...stream, regionSource: {} } }), null);
+
+  // viewerStillPending retries when cropRevision changes after a prior refusal
+  const sample = { serial: 1, signature: 'sig1' };
+  stream.viewerStill = { source: compositor, document: 'd1', epoch: 0, policy: 'p1', cropRevision: 3, pixels: 'sig1', still: null };
+  assert.equal(viewerStillPending(stream, { source: compositor, document: 'd1', epoch: 0, policy: 'p1', sample, cropRevision: 3 }), false);
+  assert.equal(viewerStillPending(stream, { source: compositor, document: 'd1', epoch: 0, policy: 'p1', sample, cropRevision: 4 }), true);
 });

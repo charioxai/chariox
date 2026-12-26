@@ -77,6 +77,7 @@ async function prepareMirrorRegion(host,tab,window,reference,generation,scope,{s
  }catch(error){await lease.close();throw error;}
 }
 function attachRegionMoveCrop(stream,page,scale,placement,setCurrentRect) {
+ stream.regionCropRevision=()=>stream.regionSource?.cropEpoch??0;
  stream.moveRegionCrop=async now=>{
   const source=stream.regionSource;
   if(!source||typeof source.moveCrop!=='function')return false;
@@ -93,6 +94,7 @@ function attachRegionMoveCrop(stream,page,scale,placement,setCurrentRect) {
   if(!await source.moveCrop({left:physLeft,top:physTop}))return false;
   setCurrentRect({left:physLeft,top:physTop,width:newWidth,height:newHeight});
   stream.regionOffset=newOffset;
+  stream.refiner?.invalidate();
   return true;
  };
 }

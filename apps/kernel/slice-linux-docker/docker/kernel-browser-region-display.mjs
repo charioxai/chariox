@@ -12,9 +12,9 @@ async function bindingCurrent(window,lease){
  try{return window.isCurrent()&&await lease.isCurrent();}
  catch{return window.isCurrent()&&lease.isAlive?.()!==false;}
 }
-// Row 341 (A), allocated 1015: the whole-page video (the visible page, not a navigation's Tab display preview) of a viewer
-// that accepts stills at its own density comes to rest at that density; element crops and previews keep the page density.
-export const regionViewerScale=(target,command)=>target?.kind==='visible_page'&&command.tab_display!==true&&command.viewer_density_stills===true?{viewer_scale:command.device_scale_factor}:{};
+// Row 341 (A) / Row 1106: whole-page video and page-element region crops (not navigation Tab display previews or Chrome UI)
+// of a viewer that accepts stills at its own density come to rest at that density; previews and Chrome UI keep page density.
+export const regionViewerScale=(target,command)=>(target?.kind==='visible_page'||target?.kind==='region')&&command.tab_display!==true&&command.viewer_density_stills===true?{viewer_scale:command.device_scale_factor}:{};
 // Row 487: a region's capture source, its render hold and its lease checks, opened for one window binding. A display opens
 // one at subscribe; a visible page that follows a resize opens another for the new window and swaps it in (rebindRegion).
 export async function openRegionSource({host,target,lease,args,window,tab,policy,generation,overlayTab=null,connection:windowConnection=null,Capture}){
