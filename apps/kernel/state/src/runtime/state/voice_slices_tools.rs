@@ -64,6 +64,26 @@ pub enum VoiceCommandArgs {
         #[serde(default)]
         machine: Option<String>,
     },
+    /// Phone call live voice choice (`mode: "auto"` for Live, `"off"` for Standard).
+    SetLiveVoice {
+        mode: crate::voice_capabilities::LiveVoiceMode,
+        #[serde(default)]
+        provider: Option<String>,
+        #[serde(default)]
+        voice: Option<String>,
+        #[serde(default)]
+        machine: Option<String>,
+    },
+    /// Talk conversation live voice choice (`mode: "auto"` for Live, `"off"` for Standard).
+    SetTalkLiveVoice {
+        mode: crate::voice_capabilities::LiveVoiceMode,
+        #[serde(default)]
+        provider: Option<String>,
+        #[serde(default)]
+        voice: Option<String>,
+        #[serde(default)]
+        machine: Option<String>,
+    },
     DownloadModel {
         #[serde(default)]
         target: VoiceTarget,

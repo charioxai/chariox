@@ -95,6 +95,40 @@ impl CommandRouter {
                 None,
                 Some(VoiceCommand::SetVoice { voice }),
             ),
+            VoiceCommandArgs::SetLiveVoice {
+                mode,
+                provider,
+                voice,
+                machine,
+            } => (
+                VoiceTarget::Voice,
+                machine,
+                None,
+                Some(VoiceCommand::SetLiveVoice {
+                    live_voice: crate::voice_capabilities::LiveVoiceSettings {
+                        mode,
+                        provider,
+                        voice,
+                    },
+                }),
+            ),
+            VoiceCommandArgs::SetTalkLiveVoice {
+                mode,
+                provider,
+                voice,
+                machine,
+            } => (
+                VoiceTarget::Voice,
+                machine,
+                None,
+                Some(VoiceCommand::SetTalkLiveVoice {
+                    live_voice: crate::voice_capabilities::LiveVoiceSettings {
+                        mode,
+                        provider,
+                        voice,
+                    },
+                }),
+            ),
             VoiceCommandArgs::DownloadModel { target, machine } => (
                 target,
                 machine,

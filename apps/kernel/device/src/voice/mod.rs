@@ -61,6 +61,7 @@ struct Settings {
     voices: HashMap<String, BTreeMap<VoiceProvider, String>>,
     languages: HashMap<String, String>,
     live_voices: HashMap<String, LiveVoiceSettings>,
+    talk_live_voices: HashMap<String, LiveVoiceSettings>,
     /// The live voice services that already talked on a call of each owner (row 1965).
     live_voices_used: HashMap<String, std::collections::BTreeSet<String>>,
 }
@@ -410,6 +411,12 @@ impl VoiceService {
                 .get(owner)
                 .cloned()
                 .unwrap_or_default(),
+            talk_live_voice: inner
+                .settings
+                .talk_live_voices
+                .get(owner)
+                .cloned()
+                .unwrap_or_default(),
             owner_voice: None,
         }
     }
@@ -565,11 +572,21 @@ impl VoiceService {
         Ok(self.status(owner, vault))
     }
 
-    /// The person's live voice choice (the default when they made none).
+    /// The person's live voice choice for phone calls (the default when they made none).
     pub fn live_voice(&self, owner: &str) -> LiveVoiceSettings {
         self.lock()
             .settings
             .live_voices
+            .get(owner)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The person's live voice choice for Talk conversations (the default when they made none).
+    pub fn talk_live_voice(&self, owner: &str) -> LiveVoiceSettings {
+        self.lock()
+            .settings
+            .talk_live_voices
             .get(owner)
             .cloned()
             .unwrap_or_default()
@@ -609,6 +626,25 @@ impl VoiceService {
             let mut inner = self.lock();
             let mut next = inner.settings.clone();
             next.live_voices.insert(owner.to_string(), live_voice);
+            self.save_settings(&next)?;
+            inner.settings = next;
+        }
+        Ok(self.status(owner, vault))
+    }
+
+    pub fn set_talk_live_voice(
+        &self,
+        owner: &str,
+        live_voice: LiveVoiceSettings,
+        vault: Option<&UserCredentialVaultConfig>,
+    ) -> Result<VoiceStatus, DaemonError> {
+        let live_voice = live_voice
+            .normalized()
+            .map_err(|reason| refuse("voice_live_provider_invalid", &reason, false))?;
+        {
+            let mut inner = self.lock();
+            let mut next = inner.settings.clone();
+            next.talk_live_voices.insert(owner.to_string(), live_voice);
             self.save_settings(&next)?;
             inner.settings = next;
         }

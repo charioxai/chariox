@@ -510,3 +510,84 @@ fn row_1409_a_person_records_and_deletes_how_they_sound_and_nobody_else_sees_it(
     assert_eq!(recorded("alice"), None);
     assert!(files_with_print(&state, &marks).is_empty());
 }
+
+#[test]
+fn row_2518_calls_and_talk_live_voice_settings_are_independent_and_owner_isolated() {
+    use crate::voice_capabilities::{LiveVoiceMode, LiveVoiceSettings};
+
+    let harness = LocalRouterTestHarness::new();
+    let VoiceResult::Status { status } = voice(&harness, "alice", VoiceCommand::Status) else {
+        panic!("expected voice status");
+    };
+    assert_eq!(status.live_voice, LiveVoiceSettings::default());
+    assert_eq!(status.talk_live_voice, LiveVoiceSettings::default());
+
+    let VoiceResult::Status { status } = voice(
+        &harness,
+        "alice",
+        VoiceCommand::SetLiveVoice {
+            live_voice: LiveVoiceSettings {
+                mode: LiveVoiceMode::Auto,
+                provider: Some("openai".into()),
+                voice: Some("marin".into()),
+            },
+        },
+    ) else {
+        panic!("expected voice status");
+    };
+    assert_eq!(status.live_voice.mode, LiveVoiceMode::Auto);
+    assert_eq!(status.live_voice.provider.as_deref(), Some("openai"));
+    assert_eq!(
+        status.talk_live_voice,
+        LiveVoiceSettings::default(),
+        "setting call live voice must leave Talk live voice untouched"
+    );
+
+    let VoiceResult::Status { status } = voice(
+        &harness,
+        "alice",
+        VoiceCommand::SetTalkLiveVoice {
+            live_voice: LiveVoiceSettings {
+                mode: LiveVoiceMode::Off,
+                provider: None,
+                voice: None,
+            },
+        },
+    ) else {
+        panic!("expected voice status");
+    };
+    assert_eq!(status.talk_live_voice.mode, LiveVoiceMode::Off);
+    assert_eq!(
+        status.live_voice.mode,
+        LiveVoiceMode::Auto,
+        "turning Talk live voice off must keep calls live voice on"
+    );
+
+    let VoiceResult::Status { status: bob } = voice(&harness, "bob", VoiceCommand::Status) else {
+        panic!("expected bob status");
+    };
+    assert_eq!(
+        bob.talk_live_voice,
+        LiveVoiceSettings::default(),
+        "alice's Talk live voice must not leak to bob"
+    );
+
+    let error = harness
+        .dispatch_as_user(
+            "alice",
+            LocalDaemonRequest::Voice(VoiceRequest {
+                command: VoiceCommand::SetTalkLiveVoice {
+                    live_voice: LiveVoiceSettings {
+                        mode: LiveVoiceMode::Auto,
+                        provider: Some("elevenlabs".into()),
+                        voice: None,
+                    },
+                },
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&error, crate::error::DaemonError::RelayTransport { code, .. } if code == "voice_live_provider_invalid"),
+        "{error:?}"
+    );
+}

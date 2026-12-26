@@ -27,8 +27,12 @@ pub enum VoiceCommand {
     SetVoice { voice: Option<String> },
     /// Selects a per-owner ISO 639-1 language code (`None` resets to default).
     SetLanguage { language: Option<String> },
-    /// Sets the person's live voice choice for calls and conversations (row 1053).
+    /// Sets the person's live voice choice for phone calls (row 1053).
     SetLiveVoice {
+        live_voice: crate::voice_capabilities::LiveVoiceSettings,
+    },
+    /// Sets the person's live voice choice for Talk conversations (row 2518).
+    SetTalkLiveVoice {
         live_voice: crate::voice_capabilities::LiveVoiceSettings,
     },
     /// Synthesizes text (stripped to spoken prose unless `raw` is true) and buffers PCM chunks.
@@ -85,6 +89,8 @@ impl VoiceRequest {
                 | VoiceCommand::ClearService
                 | VoiceCommand::SetVoice { .. }
                 | VoiceCommand::SetLanguage { .. }
+                | VoiceCommand::SetLiveVoice { .. }
+                | VoiceCommand::SetTalkLiveVoice { .. }
         )
     }
 }

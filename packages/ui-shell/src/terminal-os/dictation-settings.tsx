@@ -30,6 +30,7 @@ import { ActionControl } from "./action-control.js"
 import { BetterDictationModel } from "./better-dictation-model.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { ChoiceRow } from "./choice-row.js"
+import { TalkVoiceRow } from "./talk-voice-row.js"
 import { Icon } from "./icon.js"
 import { SecretKeyInput } from "./secret-key-input.js"
 import { SETTINGS_COMMAND_EVENT, type SettingsCommandEnvelope } from "./ui-actions/settings-commands.js"
@@ -117,10 +118,12 @@ const voiceLabel = (status: VoiceStatus | null): string => {
 
 const formatSize = (bytes: number) => `${Math.round(bytes / 1_048_576)} MiB`
 
-export const DictationSettings = memo(function DictationSettings({ dictation, voice, voiceNavigator, microphone, storage, principal, vaults, kernels, focus }: {
+export const DictationSettings = memo(function DictationSettings({ dictation, voice, voiceNavigator, callNavigator, openVault, microphone, storage, principal, vaults, kernels, focus }: {
   readonly dictation: KernelDictation
   readonly voice?: KernelVoice | undefined
   readonly voiceNavigator?: Pick<Navigator, "openViewLink"> | undefined
+  readonly callNavigator?: Pick<Navigator, "requestKernel"> | undefined
+  readonly openVault?: (() => void) | undefined
   readonly microphone?: DictationRecorder | undefined
   readonly storage?: ClientStorage | undefined
   readonly principal?: string | null | undefined
@@ -142,6 +145,7 @@ export const DictationSettings = memo(function DictationSettings({ dictation, vo
     {kernel ? <>
       <KernelSettings key={`dictation:${kernel.id}`} root={root} dictation={dictation} vaults={vaults} kernel={kernel} focus={focus} />
       {voice ? <KernelVoiceSettings key={`voice:${kernel.id}`} voice={voice} microphone={microphone} vaults={vaults} kernel={kernel} /> : null}
+      {callNavigator ? <TalkVoiceRow key={`talk-voice:${kernel.id}`} navigator={callNavigator} kernelId={kernel.id} machineName={kernel.name} openVault={openVault} /> : null}
       {voiceNavigator ? <VoiceCallsSettings key={kernel.id} voiceNavigator={voiceNavigator} kernel={kernel} /> : null}
     </> : null}
     {voice && storage && principal ? <>

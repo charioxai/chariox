@@ -10,6 +10,7 @@ import { ActionNoticeProvider } from "../../data/data-context.js"
 import { readLiveVoice, type LiveVoiceChoice, type LiveVoiceStatus } from "../../data/live-voice.js"
 import { id } from "../../shell-test-support.js"
 import { CallVoiceRow } from "./call-voice-row.js"
+import { TalkVoiceRow } from "../../talk-voice-row.js"
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
 const noCredit = "Live voice was unavailable: Your OpenAI account has no API credit. Add credit at platform.openai.com, or remove the key in Settings → Voice. The phone's voice was used."
@@ -20,8 +21,8 @@ const agentCall = (started_at_ms: number, voice_fallback?: string) => ({
 
 /** A machine that keeps the choice, and the row on it; `show` mounts the row anew, as a reload does. */
 function machine(t: TestContext) {
-  const state = { live: { mode: "auto", provider: "openai", voice: "marin" } as LiveVoiceChoice | null, keyed: ["openai"], unlocked: true, path: "/vault", awaiting_passphrase: false, old: false, refuses: false, calls: [] as unknown[], sent: [] as LiveVoiceChoice[], said: [] as string[], vaultOpened: 0 }
-  const status = () => ({ Voice: { result: { event: "status", status: { configured: true, ...(state.live ? { live_voice: state.live } : {}) } } } })
+  const state = { live: { mode: "auto", provider: "openai", voice: "marin" } as LiveVoiceChoice | null, talk: { mode: "auto", provider: "openai", voice: "marin" } as LiveVoiceChoice | null, keyed: ["openai"], unlocked: true, path: "/vault", awaiting_passphrase: false, old: false, refuses: false, calls: [] as unknown[], sent: [] as LiveVoiceChoice[], sentTalk: [] as LiveVoiceChoice[], said: [] as string[], vaultOpened: 0 }
+  const status = () => ({ Voice: { result: { event: "status", status: { configured: true, ...(state.live ? { live_voice: state.live } : {}), ...(state.talk ? { talk_live_voice: state.talk } : {}) } } } })
   const answer = (command: { readonly op: string; readonly live_voice?: LiveVoiceChoice }) => {
     if (state.old) throw new Error("unknown variant `Voice`")
     if (command.op === "status") return status()
@@ -30,6 +31,12 @@ function machine(t: TestContext) {
       { id: "elevenlabs", display_name: "ElevenLabs", capabilities: ["listen", "speak"], configured: true },
       { id: "gemini", display_name: "Gemini", capabilities: ["duplex"], configured: state.keyed.includes("gemini") },
     ] } } }
+    if (command.op === "set_talk_live_voice") {
+      state.sentTalk.push(command.live_voice!)
+      if (state.refuses) throw new Error("The choice could not be saved.")
+      state.talk = command.live_voice!
+      return status()
+    }
     assert.equal(command.op, "set_live_voice")
     state.sent.push(command.live_voice!)
     if (state.refuses) throw new Error("The choice could not be saved.")
@@ -71,7 +78,7 @@ test("the agent's voice in calls is sent, shown and still there after a reload, 
   const page = await show()
   assert.equal(page.shown(), "Live")
   assert.equal(page.note(), null)
-  assert.equal(page.host.querySelector("[data-call-agent-voice-scope]")?.textContent, "Also used when you talk with an agent.")
+  assert.equal(page.host.querySelector("[data-call-agent-voice-scope]"), null, "calls and Talk have separate settings rows")
   await page.choose("off")
   assert.equal(page.shown(), "Standard", "shown at once")
   await settle()
@@ -160,4 +167,32 @@ test("the row looks for the key that the machine would use", async t => {
   assert.deepEqual(await found(null, [], { ...locked, awaiting_passphrase: true }), ["missing", "OpenAI"], "a Vault that is not set up yet holds no key")
   state.awaiting_passphrase = false
   assert.deepEqual(await found(null, [], { unlocked: false, path: "" }), ["missing", "OpenAI"], "a Vault without a file has no lock")
+})
+
+test("Row 2518: Voice in Talk reads and saves talk_live_voice independently of Agent voice in calls", async t => {
+  const { state, navigator } = machine(t)
+  const host = document.body.appendChild(document.createElement("div")), root = createRoot(host)
+  const close = async () => { await act(async () => { root.unmount() }); host.remove() }
+  t.after(close)
+  await act(async () => root.render(
+    <ActionNoticeProvider notify={text => { state.said.push(text) }}>
+      <TalkVoiceRow navigator={navigator} kernelId={id("phone-k1")} machineName="Phone" openVault={() => { state.vaultOpened++ }} />
+      <CallVoiceRow navigator={navigator} kernelId={id("phone-k1")} machineName="Phone" openVault={() => { state.vaultOpened++ }} openCalls={0} />
+    </ActionNoticeProvider>,
+  ))
+  await settle()
+  const talkRow = () => host.querySelector<HTMLButtonElement>("[data-talk-voice]")
+  const callRow = () => host.querySelector<HTMLButtonElement>("[data-call-agent-voice]")
+  assert.equal(talkRow()?.querySelector(".nav-row-count")?.textContent, "Live")
+  assert.equal(callRow()?.querySelector(".nav-row-count")?.textContent, "Live")
+
+  await act(async () => talkRow()!.click())
+  await act(async () => document.querySelector<HTMLButtonElement>(`[aria-label="Voice in Talk choices"] [data-choice=off]`)!.click())
+  await settle()
+  assert.deepEqual(state.sentTalk, [{ mode: "off", provider: "openai", voice: "marin" }])
+  assert.deepEqual(state.sent, [], "changing Voice in Talk must not touch calls live_voice")
+  assert.equal(talkRow()?.querySelector(".nav-row-count")?.textContent, "Standard")
+  assert.equal(callRow()?.querySelector(".nav-row-count")?.textContent, "Live")
+  assert.equal(state.live?.mode, "auto")
+  assert.equal(state.talk?.mode, "off")
 })

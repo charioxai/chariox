@@ -931,6 +931,20 @@ mod voice_settings_admission_tests {
             voice(VoiceCommand::SetLanguage {
                 language: Some("es".into()),
             }),
+            voice(VoiceCommand::SetLiveVoice {
+                live_voice: crate::voice_capabilities::LiveVoiceSettings {
+                    mode: crate::voice_capabilities::LiveVoiceMode::Off,
+                    provider: None,
+                    voice: None,
+                },
+            }),
+            voice(VoiceCommand::SetTalkLiveVoice {
+                live_voice: crate::voice_capabilities::LiveVoiceSettings {
+                    mode: crate::voice_capabilities::LiveVoiceMode::Off,
+                    provider: None,
+                    voice: None,
+                },
+            }),
         ];
         let person_only = [
             dictation(DictationCommand::AppendAudio {

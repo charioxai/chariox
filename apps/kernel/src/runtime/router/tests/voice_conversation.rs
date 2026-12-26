@@ -119,6 +119,71 @@ fn without_a_live_voice_key_the_person_talks_on_the_step_by_step_voices_and_is_t
 }
 
 #[test]
+fn row_2518_talk_uses_step_by_step_when_talk_live_voice_is_off_even_if_calls_live_voice_is_auto() {
+    use crate::local::{VoiceCommand, VoiceRequest};
+    use crate::voice_capabilities::{LiveVoiceMode, LiveVoiceSettings};
+
+    let temp = crate::test_temp_dir::TestTempDir::new("voice-conversation-talk-off");
+    let harness = unlocked_vault_harness(&temp);
+    let vault = harness.runtime_state().credential_vault_config();
+    crate::secret::RuntimeSecretService::with_vault_config(Vec::new(), &vault)
+        .unwrap()
+        .set_vault_secret(
+            &crate::voice_capabilities::duplex_vault_key(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "openai",
+            ),
+            "synthetic-live-voice-key",
+        )
+        .unwrap();
+    let (session_id, agent_id) = owners_room(&harness);
+
+    // Keep Calls live voice Auto (Live), while setting Talk live voice Off (Standard).
+    harness
+        .dispatch(LocalDaemonRequest::Voice(VoiceRequest {
+            command: VoiceCommand::SetLiveVoice {
+                live_voice: LiveVoiceSettings {
+                    mode: LiveVoiceMode::Auto,
+                    provider: Some("openai".into()),
+                    voice: None,
+                },
+            },
+        }))
+        .unwrap();
+    harness
+        .dispatch(LocalDaemonRequest::Voice(VoiceRequest {
+            command: VoiceCommand::SetTalkLiveVoice {
+                live_voice: LiveVoiceSettings {
+                    mode: LiveVoiceMode::Off,
+                    provider: None,
+                    voice: None,
+                },
+            },
+        }))
+        .unwrap();
+
+    // Even with a locked or missing live key — and even if a key were saved — Talk respects
+    // `talk_live_voice = off` and runs step-by-step with no missing-key fallback reason.
+    let VoiceConversationResult::Conversation { conversation: talk } =
+        conversation(&harness, None, start(&session_id, &agent_id)).unwrap()
+    else {
+        panic!("expected the started conversation");
+    };
+    let _device = watched(&harness, &talk.conversation_id);
+    let crate::local::VoiceConversationEngine::StepByStep { reason } = &talk.engine else {
+        panic!(
+            "expected step-by-step Talk when talk_live_voice is off, got {:?}",
+            talk.engine
+        );
+    };
+    assert!(
+        reason.contains("Live voice is off"),
+        "explicit Talk Standard (off) must report live voice is off, got: {reason}"
+    );
+    conversation_ended(&harness, &talk.conversation_id);
+}
+
+#[test]
 fn a_locked_vault_asks_for_the_unlock_and_without_it_talks_step_by_step() {
     let harness = LocalRouterTestHarness::new();
     let (session_id, agent_id) = owners_room(&harness);

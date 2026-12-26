@@ -82,7 +82,6 @@ export const CallVoiceRow = memo(function CallVoiceRow({ navigator, kernelId, ma
       options={options}
       change={next => { if (next !== mode) void choose.run({ ...choice, mode: next as Mode }) }}
     />
-    <p className="call-agent-settings-note" data-call-agent-voice-scope>Also used when you talk with an agent.</p>
     {mode === "off" ? null : locked ? <>
       <p className="call-agent-settings-note" data-call-agent-voice-note>Standard is used until the Vault is unlocked.</p>
       {openVault ? <button type="button" className="button-secondary" data-action="unlock-call-voice-vault" onClick={openVault}>{runtimeCardCopy.vault_unlock.phone_unlock}</button> : null}
