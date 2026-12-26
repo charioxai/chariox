@@ -247,3 +247,62 @@ async fn row2000_the_key_in_a_visitors_page_is_for_this_kernels_own_gateway() {
     };
     assert_eq!(page.ingress_id, key(&made));
 }
+
+#[tokio::test]
+async fn row2208_room_collaborator_with_full_collaboration_cannot_update_owners_agent_trigger() {
+    let (_root, runtime, room, agent, _, _, _) = runtime_with_active_prompt().await;
+    let made = create(&runtime, &room, &agent);
+    let mut session = runtime.owned.session_store.get_session(&room).unwrap();
+    session.add_member(
+        "collaborator",
+        None,
+        crate::session::CollaborationLevel::Full,
+    );
+    runtime.owned.session_store.write().restore_session(session);
+    let session = runtime.owned.session_store.get_session(&room).unwrap();
+    assert!(
+        runtime
+            .owned
+            .can_prompt_agent_owned_by(&session, "collaborator", "local"),
+        "Full collaborator can prompt the agent, so prompt access alone must not authorize trigger changes"
+    );
+
+    let mut turn_on_files = update(&room, &made, false);
+    turn_on_files.visitor_access = Some([("change_files".to_string(), true)].into());
+    let mut disable = update(&room, &made, false);
+    disable.enabled = Some(false);
+    for request in [turn_on_files.clone(), update(&room, &made, true), disable] {
+        let err = runtime
+            .update_agent_trigger(request, "collaborator")
+            .await
+            .expect_err("Room collaborator must not update the owner's agent trigger");
+        assert!(
+            matches!(err, DaemonError::OwnershipAccessDenied { .. }),
+            "expected OwnershipAccessDenied, got {err:?}"
+        );
+    }
+    let renew_err = runtime
+        .renew_agent_address(&room, made.id(), "collaborator")
+        .expect_err("Room collaborator must not renew the owner's address key");
+    assert!(
+        matches!(renew_err, DaemonError::OwnershipAccessDenied { .. }),
+        "expected OwnershipAccessDenied, got {renew_err:?}"
+    );
+    let stored = runtime.owned.session_snapshot(&room).unwrap().agent_triggers()[0].clone();
+    assert_eq!(key(&stored), key(&made));
+    assert!(stored.enabled());
+    assert!(
+        !stored.visitor_access().unwrap().change_files,
+        "visitor access must remain unchanged"
+    );
+
+    // Owner still succeeds.
+    let LocalDaemonResponse::AgentTriggerUpdated { trigger, .. } = runtime
+        .update_agent_trigger(turn_on_files, "local")
+        .await
+        .expect("owner may update their own agent's trigger")
+    else {
+        panic!("expected AgentTriggerUpdated");
+    };
+    assert!(trigger.visitor_access().unwrap().change_files);
+}

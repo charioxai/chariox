@@ -183,7 +183,7 @@ impl KernelRuntimeState {
         request: crate::local::UpdateAgentTriggerRequest,
         caller_user_id: &str,
     ) -> Result<crate::local::LocalDaemonResponse, DaemonError> {
-        self.ensure_agent_trigger_access(
+        self.ensure_agent_trigger_owner_access(
             &request.session_id,
             &request.trigger_id,
             caller_user_id,
@@ -238,7 +238,7 @@ impl KernelRuntimeState {
         trigger_id: &str,
         owner_user_id: &str,
     ) -> Result<AgentTrigger, DaemonError> {
-        self.ensure_agent_trigger_access(
+        self.ensure_agent_trigger_owner_access(
             session_id,
             trigger_id,
             owner_user_id,
@@ -444,19 +444,18 @@ impl KernelRuntimeState {
         Ok((trigger, session))
     }
 
-    /// Whoever may prompt an agent may arm, change and remove its triggers.
-    pub fn ensure_agent_trigger_access(
+    fn find_mutable_agent_trigger(
         &self,
         session_id: &str,
         trigger_id: &str,
-        caller_user_id: &str,
         operation: &'static str,
-    ) -> Result<(), DaemonError> {
+    ) -> Result<AgentTrigger, DaemonError> {
         let session = self.owned.session_store.get_session(session_id)?;
         let Some(trigger) = session
             .agent_triggers()
             .iter()
             .find(|trigger| trigger.id() == trigger_id)
+            .cloned()
         else {
             return Err(DaemonError::LocalTransport {
                 operation: "agent trigger",
@@ -473,6 +472,34 @@ impl KernelRuntimeState {
                 message: "this trigger follows a workflow's responsible agent; change who is responsible for the workflow instead".into(),
             });
         }
+        Ok(trigger)
+    }
+
+    /// Only who acts for the trigger's agent's owner may change its settings, address key, or
+    /// what its visitors may use. Full room collaboration lets a member prompt the agent, never
+    /// change its trigger.
+    pub fn ensure_agent_trigger_owner_access(
+        &self,
+        session_id: &str,
+        trigger_id: &str,
+        caller_user_id: &str,
+        operation: &'static str,
+    ) -> Result<(), DaemonError> {
+        let trigger = self.find_mutable_agent_trigger(session_id, trigger_id, operation)?;
+        self.owned
+            .ensure_agent_owner(trigger.agent_id(), caller_user_id, operation)
+            .map(|_| ())
+    }
+
+    /// Whoever may prompt an agent may arm, invoke, read and remove its triggers.
+    pub fn ensure_agent_trigger_access(
+        &self,
+        session_id: &str,
+        trigger_id: &str,
+        caller_user_id: &str,
+        operation: &'static str,
+    ) -> Result<(), DaemonError> {
+        let trigger = self.find_mutable_agent_trigger(session_id, trigger_id, operation)?;
         match self
             .owned
             .ensure_agent_prompt_access(trigger.agent_id(), caller_user_id, operation)
