@@ -16,6 +16,12 @@ import type { KernelRetryPolicy } from "../navigator/kernel-retry-policy.js"
 import type { AcknowledgeResult } from "../navigator/navigator.js"
 import { announcesMissedEvents, detachFromSession, isAttachmentGoneError, refusedByKernel, type KernelEventRecord, type KernelEventSource, type KernelId, type KernelLink, type KernelLinkStatus } from "../platform/kernel-link.js"
 import { isKernelAwayMessage } from "../failure/plain-kernel-failure.js"
+import { createStore, type Store } from "../store.js"
+import { getSessionHistoryOutlineRequest, type SessionHistoryOutline, type SessionHistoryOutlineAgent, type SessionHistoryOutlineCursor, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type SessionHistoryBlobContent } from "@chariox/kernel-transport/session-history-requests"
+import { parseSessionHistoryOutlineResponse } from "./history.js"
+import { historyBlobReader } from "./history-blob-reader.js"
+import { unfinishedLatestMessages } from "./long-message.js"
+import { readRoomSnapshot, record, records, text, type RoomAgent, type RoomSetupStep } from "./room-state.js"
 
 function linkStatusError(status: KernelLinkStatus): string {
   if (status.state === "access-expired") {
@@ -26,12 +32,9 @@ function linkStatusError(status: KernelLinkStatus): string {
   if (status.state === "needs-update") return "This machine needs an update, so this Room cannot be opened. Update Chariox on this machine."
   return "reason" in status ? status.reason : "Connecting to the machine…"
 }
-import { createStore, type Store } from "../store.js"
-import { getSessionHistoryOutlineRequest, type SessionHistoryOutline, type SessionHistoryOutlineAgent, type SessionHistoryOutlineCursor, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type SessionHistoryBlobContent } from "@chariox/kernel-transport/session-history-requests"
-import { parseSessionHistoryOutlineResponse } from "./history.js"
-import { historyBlobReader } from "./history-blob-reader.js"
-import { unfinishedLatestMessages } from "./long-message.js"
-import { readRoomSnapshot, record, records, text, type RoomAgent, type RoomSetupStep } from "./room-state.js"
+
+const terminalLinkState = (state: KernelLinkStatus["state"] | undefined): boolean =>
+  state === "unreachable" || state === "needs-update" || state === "access-expired"
 
 export interface RoomTranscript {
   readonly turns: readonly SessionHistoryOutlineTurn[]
@@ -1113,7 +1116,7 @@ export function startRoomSession(deps: {
     // The kernel answers again: a retry still pausing from the outage runs now.
     else {
       if (state.get().manualRetry) set({ manualRetry: false })
-      if ((back && retryWanted) || (connected && (!link || link.status().state === "unreachable"))) {
+      if ((back && retryWanted) || (connected && (!link || terminalLinkState(link.status().state)))) {
         cancelRetry?.(); cancelRetry = null
         if (link?.status().state === "ready") void refresh()
         else void replaceLink()
@@ -1208,7 +1211,7 @@ export function startRoomSession(deps: {
     // The person asked: the pause after a failed read does not hold this read back.
     readAllowedAt = 0; cancelPausedRead?.(); cancelPausedRead = null; pausedRead = null
     void refreshSudo()
-    if (!link || link.status().state === "unreachable" || link.status().state === "access-expired" || (link.status().state !== "ready" && deps.retry?.delay() === null)) {
+    if (!link || terminalLinkState(link.status().state) || (link.status().state !== "ready" && deps.retry?.delay() === null)) {
       set({ manualRetry: false })
       deps.reconnect?.()
       await replaceLink()
