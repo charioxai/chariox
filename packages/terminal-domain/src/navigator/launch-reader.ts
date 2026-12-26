@@ -335,8 +335,15 @@ export function startLaunchReader(deps: LaunchReaderDeps): LaunchReader {
     warm,
     linkReturned() { lastCatalogRevision = null; forgive(); warm() },
     hear(event) {
-      // Unlocking the device screen only retries reads that failed or were withheld while locked; already-confirmed catalog and defaults stay quiet.
-      if (announcesUnlock(event)) { forgive(); warm(); return }
+      // Unlocking the device screen only retries reads that failed, were withheld, or are still in flight (about to fail with device_locked); already-confirmed catalog and defaults stay quiet.
+      if (announcesUnlock(event)) {
+        forgive()
+        for (const part of flights) again.add(part)
+        for (const key of scopeFlights) scopeAgain.add(key)
+        for (const workspace of workspaceFlights) workspaceAgain.add(workspace)
+        warm()
+        return
+      }
       if (event.event === "client_catalog_changed") {
         const rawRevision = (event as { readonly revision?: unknown }).revision
         const revision = typeof rawRevision === "number" ? rawRevision : null
