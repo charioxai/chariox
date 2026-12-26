@@ -7,7 +7,7 @@ import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { createDataStore, type KernelId, type Navigator, type OutlineKernel, type OutlineRoom } from "@chariox/terminal-domain"
 import { DataProvider } from "./data/data-context.js"
-import { RoomContentsFlyout } from "./room-contents-flyout.js"
+import { RoomContentsFlyout, stackedHoverSwitchMs } from "./room-contents-flyout.js"
 
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -175,12 +175,14 @@ test("row 2592: moving pointer down across sibling rows into stacked secondary/t
   assert.equal(secondary.getAttribute("aria-label"), "Agents")
   assert.ok(Number.parseFloat(secondary.style.top) >= primary.getBoundingClientRect().bottom, `secondary stacks below primary on 390px (got top=${secondary.style.top}, primary bottom=${primary.getBoundingClientRect().bottom})`)
 
-  // Move mouse downward across Workflows and Collaborators toward the stacked Agents submenu.
+  // Move mouse downward across Workflows and Collaborators into the stacked Agents submenu.
   await act(async () => {
     pointerEnter(workflowsBtn, agentsBtn)
     pointerEnter(collabBtn, workflowsBtn)
+    pointerEnter(secondary, collabBtn)
   })
-  assert.equal(shell.querySelector<HTMLElement>(".session-flyout-secondary")?.getAttribute("aria-label"), "Agents", "crossing Workflows/Collaborators must preserve stacked Agents submenu")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, stackedHoverSwitchMs + 40)) })
+  assert.equal(shell.querySelector<HTMLElement>(".session-flyout-secondary")?.getAttribute("aria-label"), "Agents", "crossing Workflows/Collaborators into secondary must preserve stacked Agents submenu even past dwell time")
 
   // Hover agent-1 -> opens tertiary details submenu stacked below secondary.
   const agent1Btn = secondary.querySelector<HTMLElement>('[data-sidebar-flyout-agent="a-1"]')!
@@ -197,18 +199,29 @@ test("row 2592: moving pointer down across sibling rows into stacked secondary/t
   assert.equal(tertiary.getAttribute("aria-label"), "agent-1 details")
   assert.ok(Number.parseFloat(tertiary.style.top) >= secondary.getBoundingClientRect().bottom, "tertiary stacks below secondary on 390px")
 
-  // Move mouse downward across agent-2 toward stacked agent-1 details -> preserves agent-1 details!
-  await act(async () => { pointerEnter(agent2Btn, agent1Btn) })
-  assert.equal(shell.querySelector<HTMLElement>(".session-flyout-tertiary")?.getAttribute("aria-label"), "agent-1 details", "crossing agent-2 must preserve stacked agent-1 details")
+  // Move mouse downward across agent-2 into stacked agent-1 details -> preserves agent-1 details!
+  await act(async () => {
+    pointerEnter(agent2Btn, agent1Btn)
+    pointerEnter(tertiary, agent2Btn)
+  })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, stackedHoverSwitchMs + 40)) })
+  assert.equal(shell.querySelector<HTMLElement>(".session-flyout-tertiary")?.getAttribute("aria-label"), "agent-1 details", "crossing agent-2 into tertiary must preserve stacked agent-1 details even past dwell time")
 
-  // Deliberate click on Workflows still switches stacked branch immediately.
-  await act(async () => { workflowsBtn.click() })
-  assert.equal(shell.querySelector<HTMLElement>(".session-flyout-secondary")?.getAttribute("aria-label"), "Workflows", "clicking Workflows switches stacked branch")
+  // Returning from tertiary and deliberately resting pointer on agent-2 switches tertiary to agent-2 details!
+  await act(async () => { pointerEnter(agent2Btn, tertiary) })
+  assert.equal(shell.querySelector<HTMLElement>(".session-flyout-tertiary")?.getAttribute("aria-label"), "agent-1 details", "agent-2 does not switch instantaneously on enter while stacked")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, stackedHoverSwitchMs + 40)) })
+  assert.equal(shell.querySelector<HTMLElement>(".session-flyout-tertiary")?.getAttribute("aria-label"), "agent-2 details", "deliberate hover on agent-2 switches stacked details to agent-2")
 
-  // 2. Wide 1440px viewport: side-by-side hover still switches branches immediately.
+  // Deliberate hover on Workflows also switches stacked primary branch; click switches immediately.
+  await act(async () => { pointerEnter(workflowsBtn, agent2Btn) })
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, stackedHoverSwitchMs + 40)) })
+  assert.equal(shell.querySelector<HTMLElement>(".session-flyout-secondary")?.getAttribute("aria-label"), "Workflows", "deliberate hover on Workflows switches stacked branch")
+
+  // 2. Wide 1440px viewport: side-by-side hover still switches branches immediately (no dwell delay).
   Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 })
   Object.defineProperty(window, "innerHeight", { configurable: true, value: 900 })
   await flushResize()
   await act(async () => { pointerEnter(agentsBtn, workflowsBtn) })
-  assert.equal(shell.querySelector<HTMLElement>(".session-flyout-secondary")?.getAttribute("aria-label"), "Agents", "wide viewport switches back to Agents on pointer enter")
+  assert.equal(shell.querySelector<HTMLElement>(".session-flyout-secondary")?.getAttribute("aria-label"), "Agents", "wide viewport switches back to Agents immediately on pointer enter")
 })
