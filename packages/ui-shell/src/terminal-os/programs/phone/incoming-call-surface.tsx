@@ -1155,6 +1155,11 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                     </button>
                   </div>
                 </div>
+                {entry.actionError ? (
+                  <p className="call-guidance-note" role="alert" data-call-action-error>
+                    {entry.actionError}
+                  </p>
+                ) : null}
               </div>
             )
           })}

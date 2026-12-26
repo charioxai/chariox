@@ -4086,6 +4086,7 @@ test("row 2390: a locked phone with an active agent call unlocks with the normal
       if (command.op === "status") return { Call: { result: { event: "status", status: { modem: { state: "watching", modem_id: "0" }, open_calls: open.map(call => ({ call, lines: [] })) } } } } as T
       if (command.op === "history") return { Call: { result: { event: "history", calls: [] } } } as T
       if (command.op === "read") return { Call: { result: { event: "call", call: open[0], lines: [], next_seq: 0 } } } as T
+      if (command.op === "hangup") throw new Error("This phone could not end the call. Try again.")
     }
     return send<T>(request)
   }
@@ -4139,4 +4140,13 @@ test("row 2390: a locked phone with an active agent call unlocks with the normal
   await settle()
   assert.ok(!agentScreen(), "Use phone returns to open phone")
   assert.ok(doc.querySelector("[data-agent-call-dock='call-agent-2390']"), "call stays docked")
+
+  // 5. A rejected Hang up from the docked agent call surfaces entry.actionError inside the dock.
+  await click("[data-agent-call-dock='call-agent-2390'] [data-action='dock-agent-hangup']")
+  for (let i = 0; i < 20 && !doc.querySelector("[data-agent-call-dock='call-agent-2390'] [data-call-action-error]"); i++) await settle()
+  const dockError = doc.querySelector<HTMLElement>("[data-agent-call-dock='call-agent-2390'] [data-call-action-error]")
+  assert.ok(dockError, "docked agent call renders actionError when hangup fails")
+  assert.equal(dockError!.getAttribute("role"), "alert")
+  assert.match(dockError!.textContent ?? "", /could not end the call/i)
+  assert.ok(doc.querySelector("[data-agent-call-dock='call-agent-2390']"), "call stays docked after failed hangup")
 })
