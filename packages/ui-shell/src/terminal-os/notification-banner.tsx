@@ -221,14 +221,13 @@ function moveOut(layer: HTMLElement, host: Element, leaving: Set<() => void>): v
   else void Promise.allSettled(movements.map(movement => movement.finished)).then(gone)
 }
 
-export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, talkRunning = false, hidden, compact, targets }: {
+export const NotificationBanners = memo(function NotificationBanners({ waiting, entries, loadedKernels, doNotDisturb, quietKernels, preferences, hidden, compact, targets }: {
   readonly waiting: readonly InboxSnapshot[]
   readonly entries: readonly InboxEntry[]
   readonly loadedKernels: ReadonlySet<KernelId>
   readonly doNotDisturb: boolean
   readonly quietKernels: ReadonlySet<KernelId>
   readonly preferences?: NotificationDeliveryPreferences
-  readonly talkRunning?: boolean
   readonly hidden: boolean
   readonly compact: boolean
   readonly targets: BannerTargets
@@ -249,8 +248,7 @@ export const NotificationBanners = memo(function NotificationBanners({ waiting, 
   const queued = queue.queue.flatMap(key => entries.find(item => item.key === key) ?? [])
   const held = holding ? queued.filter(item => !isUrgentBanner(item)) : []
   const entry = queued.find(item => !held.includes(item))
-  const activeTalkAudio = useSyncExternalStore(subscribeActiveTalkAudio, isActiveTalkAudio, isActiveTalkAudio)
-  const talkSilent = talkRunning || activeTalkAudio
+  const talkSilent = useSyncExternalStore(subscribeActiveTalkAudio, isActiveTalkAudio, isActiveTalkAudio)
   const quiet = !entry || isQuietEntry(entry, { doNotDisturb, quietKernels })
   const audible = Boolean(entry && !hidden && !quiet && !talkSilent && shouldPlayNotificationSound(entry, preferences, { doNotDisturb, quietKernels }))
   const soundedArrivals = useRef<Set<string>>(new Set())

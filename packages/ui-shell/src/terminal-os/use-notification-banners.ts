@@ -10,7 +10,6 @@ import { useNotificationPreferences } from "./data/use-notification-preferences.
 import type { InboxEntry } from "./data/use-person-inbox.js"
 import { useHolders } from "./data/use-resource.js"
 import { deferredChunk } from "./deferred-chunk.js"
-import { isActiveTalkAudio, isLockTalkRunning, subscribeActiveTalkAudio } from "./talk-audio-state.js"
 
 type NotificationBanners = typeof import("./notification-banner.js")
 export type InboxSnapshot = { readonly entries: readonly InboxEntry[]; readonly loadedKernels: ReadonlySet<KernelId>; readonly doNotDisturb: boolean; readonly quietKernels: ReadonlySet<KernelId>; readonly preferences?: NotificationDeliveryPreferences }
@@ -31,8 +30,6 @@ export function useNotificationBanners(entries: readonly InboxEntry[], loadedKer
   const banners = useSyncExternalStore(notificationBanners.subscribe, notificationBanners.state, notificationBanners.state)
   const [preferences] = useNotificationPreferences(storage, principal)
   const locks = useHolders(deviceLockResource)
-  const liveTalkAudio = useSyncExternalStore(subscribeActiveTalkAudio, isActiveTalkAudio, isActiveTalkAudio)
-  const talkRunning = liveTalkAudio || locks.some(holder => isLockTalkRunning(holder.data.talk))
   const quietKey = locks.flatMap(holder => holder.kernel !== null && holder.data.do_not_disturb === true ? [holder.kernel] : []).sort().join("\n")
   const quietKernels = useMemo<ReadonlySet<KernelId>>(() => new Set(quietKey ? quietKey.split("\n") as KernelId[] : []), [quietKey])
   const doNotDisturb = deviceKernel !== null && quietKernels.has(deviceKernel)
@@ -43,5 +40,5 @@ export function useNotificationBanners(entries: readonly InboxEntry[], loadedKer
     if (waiting.current.at(-1)?.loadedKernels.size) void notificationBanners.load().catch(() => {})
     waiting.current.push({ entries, loadedKernels, doNotDisturb, quietKernels, preferences })
   }, [ready, entries, loadedKernels, doNotDisturb, quietKernels, preferences])
-  return ready ? { Host: banners.NotificationBanners, waiting: waiting.current, doNotDisturb, quietKernels, preferences, talkRunning } : null
+  return ready ? { Host: banners.NotificationBanners, waiting: waiting.current, doNotDisturb, quietKernels, preferences } : null
 }

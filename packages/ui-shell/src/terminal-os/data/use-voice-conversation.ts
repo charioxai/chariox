@@ -79,7 +79,6 @@ export interface VoiceConversationController {
 interface Session {
   kernelId: KernelId
   conversationId: string
-  listens: boolean
   closed: boolean
   micMuted: boolean
   speaker: boolean
@@ -179,22 +178,12 @@ export function useVoiceConversation(
       setEnded("The machine did not start the conversation.")
       return
     }
-    const syncReadAloudClaim = (session: Session, speaking: boolean) => {
-      if (session.listens) return
-      if (speaking && session.speaker && !session.closed) {
-        session.releaseTalkAudio ??= claimActiveTalkAudio()
-      } else {
-        session.releaseTalkAudio?.()
-        session.releaseTalkAudio = null
-      }
-    }
     const session: Session = {
-      kernelId, conversationId: view.conversation_id, listens, closed: false, micMuted: false, speaker: view.speaker,
+      kernelId, conversationId: view.conversation_id, closed: false, micMuted: false, speaker: view.speaker,
       nextSeq: 0, inFlight: 0, pending: new Float32Array(0), downlink: null, stopFeed: null, stopUplink: null,
       releaseTalkAudio: pendingClaim,
     }
     pendingClaim = null
-    syncReadAloudClaim(session, view.state === "speaking")
     sessionRef.current = session
     setActive({ kernelId, view, state: view.state, captions: [], micMuted: false, speaker: view.speaker, micError: null })
     const update = (change: (current: ActiveVoiceConversation) => ActiveVoiceConversation) =>
@@ -208,11 +197,9 @@ export function useVoiceConversation(
         if (!event) return
         switch (event.kind) {
           case "ready":
-            syncReadAloudClaim(session, event.conversation.state === "speaking")
             update(current => ({ ...current, view: event.conversation, state: event.conversation.state, speaker: event.conversation.speaker }))
             return
           case "state":
-            syncReadAloudClaim(session, event.state === "speaking")
             update(current => ({ ...current, state: event.state }))
             return
           case "caption":
@@ -225,12 +212,10 @@ export function useVoiceConversation(
             return
           case "audio":
             if (!session.speaker) return
-            syncReadAloudClaim(session, true)
             try { playback().playFrame(pcm16LeBase64ToFloat32(event.pcm_base64), event.sample_rate_hz) } catch { /* one malformed frame is skipped */ }
             return
           case "stop_playback":
             // The person talked over the voice, or turned the speaker off: drop what is still queued.
-            syncReadAloudClaim(session, false)
             session.downlink?.stop()
             session.downlink = null
             return
@@ -309,14 +294,7 @@ export function useVoiceConversation(
     const session = sessionRef.current
     if (!session) return
     session.speaker = speaker
-    if (!speaker) {
-      session.downlink?.stop()
-      session.downlink = null
-      if (!session.listens) {
-        session.releaseTalkAudio?.()
-        session.releaseTalkAudio = null
-      }
-    }
+    if (!speaker) { session.downlink?.stop(); session.downlink = null }
     setActive(current => current && { ...current, speaker })
     const view = readVoiceConversationResponse(
       await navigator.requestKernel(session.kernelId, voiceConversationSetSpeakerRequest(session.conversationId, speaker)).catch(() => undefined),

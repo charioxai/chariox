@@ -1,15 +1,14 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Notification banners stay visible during Talk (live voice conversation, active read-aloud speech,
-// or double-press Talk), while notification chimes stay silent so they never sound into the agent's
-// voice or microphone.
+// Notification banners stay visible during Talk (live voice conversation or active read-aloud speech,
+// including in a popped-out window on the same origin), while notification chimes stay silent so they
+// never sound into the agent's voice or microphone.
 import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
-import { deviceLockResource, type DeviceLockState, type LockTalk } from "@chariox/terminal-domain"
 import type { LiveAudioDriver } from "./data/browser-live-audio.js"
-import { id, mount, type FakeKernel } from "./shell-test-support.js"
+import { mount, type FakeKernel } from "./shell-test-support.js"
 
 const connected = { state: "ready", protocol: 1068 } as const
 const settle = (ms = 40) => act(async () => { await new Promise(resolve => setTimeout(resolve, ms)) })
@@ -51,6 +50,36 @@ function installChimeSpy(t: { after(run: () => unknown): void }) {
   return { count: () => chimes }
 }
 
+function installFakeBroadcastChannel(t: { after(run: () => unknown): void }) {
+  const globals = globalThis as { BroadcastChannel?: unknown }
+  const real = globals.BroadcastChannel
+  const channels = new Map<string, Set<FakeChannel>>()
+  class FakeChannel {
+    readonly name: string
+    onmessage: ((event: MessageEvent) => void) | null = null
+    constructor(name: string) {
+      this.name = name
+      let set = channels.get(name)
+      if (!set) { set = new Set(); channels.set(name, set) }
+      set.add(this)
+    }
+    postMessage(data: unknown) {
+      const peers = channels.get(this.name)
+      if (!peers) return
+      for (const peer of [...peers]) {
+        if (peer === this) continue
+        peer.onmessage?.({ data } as MessageEvent)
+      }
+    }
+    close() {
+      channels.get(this.name)?.delete(this)
+    }
+  }
+  globals.BroadcastChannel = FakeChannel
+  t.after(() => { globals.BroadcastChannel = real })
+  return FakeChannel
+}
+
 let noticeSeq = 0
 function makeNotice(id: string, title: string): Record<string, unknown> {
   noticeSeq += 1
@@ -89,20 +118,6 @@ async function pushNotices(kernel: FakeKernel, notices: Record<string, unknown>[
   kernel.notices = notices
   await act(async () => { await kernel.pushResources() })
   await settle(40)
-}
-
-function lockWithTalk(state?: LockTalk["state"]): DeviceLockState {
-  return {
-    locked: false,
-    chariox_locked: false,
-    shell_locked: false,
-    screen_blanked: false,
-    failed_attempts: 0,
-    enforced_for_client: true,
-    pin_configured: true,
-    do_not_disturb: false,
-    ...(state ? { talk: { state, agent: "Assistant" } } : {}),
-  }
 }
 
 test("Live Talk silences queued notification chimes while keeping banners visible, and never chimes retroactively when Talk ends", async t => {
@@ -157,50 +172,45 @@ test("Live Talk silences queued notification chimes while keeping banners visibl
   assert.equal(chimes.count(), 2, "notice after Live Talk plays its chime")
 })
 
-test("Double-press Talk (listening/thinking/answering) silences notification chimes while keeping banners visible, and resumes once answered", async t => {
+test("Talk in a popped-out window silences notification chimes in the main window over BroadcastChannel", async t => {
+  const FakeChannel = installFakeBroadcastChannel(t)
   const chimes = installChimeSpy(t)
   const shell = await mount(t, { voiceAudioDriver: fakeAudioDriver() })
   await act(async () => { shell.kernel.setStatus(connected) })
   await settle(60)
 
   // Baseline notice loads the banner host and chimes once.
-  const n1 = makeNotice("dp-base", "DP Baseline")
+  const n1 = makeNotice("pop-base", "Popout Baseline")
   await pushNotices(shell.kernel, [n1])
-  await waitForBanner(shell.doc, /DP Baseline/)
+  await waitForBanner(shell.doc, /Popout Baseline/)
   assert.equal(chimes.count(), 1)
   await act(async () => { shell.doc.querySelector<HTMLElement>("[data-action='close-notification-banner']")?.click() })
   await settle(30)
 
-  // Double-press Talk enters listening -> answering on the unlocked device.
-  await act(async () => { shell.data.put(deviceLockResource, id("k1"), undefined, lockWithTalk("listening")) })
+  // A popped-out Room document starts Talk and announces it on the shared channel.
+  const popoutChannel = new FakeChannel("chariox:active-talk-audio")
+  t.after(() => { popoutChannel.close() })
+  await act(async () => { popoutChannel.postMessage({ kind: "talk-audio", tabId: "popout-room-1", active: true }) })
   await settle(30)
-  const n2 = makeNotice("dp-listen", "DP Listening Notice")
+
+  const n2 = makeNotice("pop-during", "During Popout Talk")
   await pushNotices(shell.kernel, [n1, n2])
-  const b2 = await waitForBanner(shell.doc, /DP Listening Notice/)
-  assert.equal(b2.dataset.bannerSound, "muted", "banner during double-press listening is muted")
-  assert.equal(chimes.count(), 1, "no chime during double-press listening")
+  const b2 = await waitForBanner(shell.doc, /During Popout Talk/)
+  assert.equal(b2.dataset.bannerSound, "muted", "main window banner is muted while pop-out Talk is active")
+  assert.equal(chimes.count(), 1, "main window plays no chime while pop-out Talk is active")
 
-  await act(async () => { shell.doc.querySelector<HTMLElement>("[data-action='close-notification-banner']")?.click() })
-  await act(async () => { shell.data.put(deviceLockResource, id("k1"), undefined, lockWithTalk("answering")) })
+  // Pop-out ends Talk (or closes): earlier notice does not chime retroactively, new notice chimes again.
+  await act(async () => { popoutChannel.postMessage({ kind: "talk-audio", tabId: "popout-room-1", active: false }) })
   await settle(30)
-  const n3 = makeNotice("dp-answer", "DP Answering Notice")
+  assert.equal(chimes.count(), 1, "ending pop-out Talk does not chime retroactively")
+  await act(async () => { shell.doc.querySelector<HTMLElement>("[data-action='close-notification-banner']")?.click() })
+  await settle(30)
+
+  const n3 = makeNotice("pop-after", "After Popout Talk")
   await pushNotices(shell.kernel, [n1, n2, n3])
-  const b3 = await waitForBanner(shell.doc, /DP Answering Notice/)
-  assert.equal(b3.dataset.bannerSound, "muted", "banner during double-press answering is muted")
-  assert.equal(chimes.count(), 1, "no chime during double-press answering")
-
-  // Double-press Talk finishes (answered): earlier notices do not chime, new notices chime again.
-  await act(async () => { shell.data.put(deviceLockResource, id("k1"), undefined, lockWithTalk("answered")) })
-  await settle(30)
-  assert.equal(chimes.count(), 1, "reaching answered does not chime retroactively")
-  await act(async () => { shell.doc.querySelector<HTMLElement>("[data-action='close-notification-banner']")?.click() })
-  await settle(30)
-
-  const n4 = makeNotice("dp-after", "DP After Notice")
-  await pushNotices(shell.kernel, [n1, n2, n3, n4])
-  const b4 = await waitForBanner(shell.doc, /DP After Notice/)
-  assert.equal(b4.dataset.bannerSound, "on", "notice after double-press Talk is audible again")
-  assert.equal(chimes.count(), 2, "notice after double-press Talk chimes")
+  const b3 = await waitForBanner(shell.doc, /After Popout Talk/)
+  assert.equal(b3.dataset.bannerSound, "on", "main window banner is audible again after pop-out Talk ends")
+  assert.equal(chimes.count(), 2, "new notice after pop-out Talk chimes")
 })
 
 test("Read-aloud silences notification chimes only while speaking, not while speaker stays idle", async t => {

@@ -1510,7 +1510,6 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
           doNotDisturb={banners.doNotDisturb}
           quietKernels={banners.quietKernels}
           preferences={banners.preferences}
-          talkRunning={banners.talkRunning}
           hidden={Boolean(enforcedLock || popouts.child)}
           compact={compact}
           targets={bannerTargets}
