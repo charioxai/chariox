@@ -7,13 +7,15 @@
 // measures them (`readStoreInstalls`), whichever page started them: a reload finds its install again.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
-  desktopAppsResource, storeAppDetailResource, storeCatalogResource, type DesktopApp, type KernelId, type Navigator, type StoreAppDetail, type StoreAppSummary, type StoreCatalogListing,
+  desktopAppsResource, storeAppDetailResource, storeCatalogResource, uninstallInstalledApp, type DesktopApp, type KernelId, type Navigator, type StoreAppDetail, type StoreAppSummary, type StoreCatalogListing,
 } from "@chariox/terminal-domain"
+import { appInstallationsResource } from "@chariox/terminal-domain/dist/data/app-dev-mode-resource.js"
 import {
   getStoreApp, installStoreApp, listStoreApps, readStoreInstalls, storeInstallFraction, type StoreInstallProgress, type StoreInstallStep,
 } from "@chariox/terminal-domain/app-store"
 import { appInstallFailureReason } from "@chariox/terminal-domain/passkeys/app-install-follow"
 import { reportBackgroundReadError } from "../ui-error.js"
+import type { UninstallAppTarget, WatchReinstall } from "../uninstall-app-confirm.js"
 import { useOptionalDataStore } from "./data-context.js"
 import { useAction } from "./use-action.js"
 import { useOptionalResource } from "./use-resource.js"
@@ -130,6 +132,7 @@ export function useAppStore(
   kernelId: KernelId | null,
   selectedAppId: string | null,
   refreshRevision = 0,
+  onAppUninstalled?: (target: UninstallAppTarget, watchReinstall: WatchReinstall) => void,
 ) {
   const dataStore = useOptionalDataStore()
   const catalogView = useOptionalResource(storeCatalogResource, kernelId, undefined)
@@ -157,6 +160,9 @@ export function useAppStore(
   const [readErrorByScope, setReadErrorByScope] = useState<{ readonly scope: string; readonly message: string } | null>(null)
   const [actionErrorByScope, setActionErrorByScope] = useState<{ readonly scope: string; readonly appId: string; readonly message: string } | null>(null)
   const [installs, setInstalls] = useState<readonly StoreInstallTracker[]>([])
+  const [uninstallingScope, setUninstallingScope] = useState<{ readonly kernelId: KernelId; readonly appId: string } | null>(null)
+  const onAppUninstalledRef = useRef(onAppUninstalled)
+  onAppUninstalledRef.current = onAppUninstalled
 
   const activeKernelRef = useRef<KernelId | null>(kernelId)
   const activeAppRef = useRef<string | null>(selectedAppId)
@@ -418,6 +424,62 @@ export function useAppStore(
     [installAction],
   )
 
+  const uninstallAction = useAction("store.uninstall", async (app: StoreAppDetail, kernelName: string) => {
+    const targetKernelId = activeKernelRef.current
+    if (!targetKernelId || !app.installationId || installing) return
+    setUninstallingScope({ kernelId: targetKernelId, appId: app.appId })
+    setActionErrorByScope(null)
+    try {
+      const outcome = await uninstallInstalledApp(navigator, {
+        kernelId: targetKernelId,
+        installationId: app.installationId,
+        appId: app.appId,
+        ...(app.generation ? { generation: app.generation } : {}),
+        deleteData: false,
+      })
+      if (!outcome.ok) {
+        if (activeKernelRef.current === targetKernelId) {
+          setActionErrorByScope({
+            scope: `${targetKernelId}\u0000${activeAppRef.current ?? ""}`,
+            appId: app.appId,
+            message: outcome.message,
+          })
+        }
+        return
+      }
+      const target: UninstallAppTarget = {
+        kernelId: targetKernelId,
+        kernelName,
+        installationId: app.installationId,
+        appId: app.appId,
+        name: app.displayName,
+        channel: "release",
+        ...(app.generation ? { generation: app.generation } : {}),
+      }
+      onAppUninstalledRef.current?.(target, dismiss => navigator.watchKernelResource(targetKernelId, appInstallationsResource, undefined, {}, listed => {
+        const restored = listed.some(entry => {
+          if (!entry.hasActiveRelease || entry.appId !== target.appId) return false
+          if (entry.installationId !== target.installationId) return false
+          return entry.generation !== undefined && BigInt(entry.generation) > BigInt(outcome.removedGeneration)
+        })
+        if (restored) dismiss()
+      }))
+      await loadCatalog(targetKernelId)
+      if (activeKernelRef.current === targetKernelId && activeAppRef.current === app.appId) {
+        await loadDetail(targetKernelId, app.appId)
+      }
+    } finally {
+      setUninstallingScope(prev => (prev && prev.kernelId === targetKernelId && prev.appId === app.appId ? null : prev))
+    }
+  })
+
+  const startUninstall = useCallback(
+    async (app: StoreAppDetail, kernelName: string) => {
+      await uninstallAction.run(app, kernelName)
+    },
+    [uninstallAction],
+  )
+
   const retry = useCallback(() => {
     if (!kernelId) return
     setActionErrorByScope(null)
@@ -448,5 +510,6 @@ export function useAppStore(
     ? { appId: actionErrorByScope.appId, message: actionErrorByScope.message }
     : null
 
-  return { apps, notConfigured, loading, error, actionError, detail, detailLoading, installs, installing, startInstall, retry }
+  const uninstallingAppId = uninstallingScope && uninstallingScope.kernelId === kernelId ? uninstallingScope.appId : null
+  return { apps, notConfigured, loading, error, actionError, detail, detailLoading, installs, installing, uninstallingAppId, startInstall, startUninstall, retry }
 }

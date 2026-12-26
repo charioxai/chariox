@@ -11,7 +11,7 @@ import { AppIconArtwork } from "../app-icon.js"
 import { Icon } from "../icon.js"
 import { LiveKernelStatus } from "../kernel-status.js"
 import { OptionChooser } from "../lazy-surfaces.js"
-import type { UninstallAppTarget } from "../uninstall-app-confirm.js"
+import type { UninstallAppTarget, WatchReinstall } from "../uninstall-app-confirm.js"
 import { useFastTouchTap } from "../use-fast-touch-tap.js"
 import { useStore } from "../use-store.js"
 import { ensureStoreStyles } from "./store-styles.js"
@@ -68,7 +68,7 @@ export const StoreWindow = memo(function StoreWindow({
   initialKernelId,
   compact,
   openApp,
-  onUninstallApp,
+  onAppUninstalled,
   uninstallRevision = 0,
 }: {
   readonly navigator: Navigator
@@ -76,7 +76,7 @@ export const StoreWindow = memo(function StoreWindow({
   readonly initialKernelId: KernelId | null
   readonly compact: boolean
   readonly openApp: (kernelId: KernelId, installationId: string, name: string) => void
-  readonly onUninstallApp?: (target: UninstallAppTarget) => void
+  readonly onAppUninstalled?: (target: UninstallAppTarget, watchReinstall: WatchReinstall) => void
   readonly uninstallRevision?: number
 }) {
   ensureStoreStyles()
@@ -100,11 +100,12 @@ export const StoreWindow = memo(function StoreWindow({
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<FilterTab>("all")
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null)
-  const { apps, notConfigured, loading, error, actionError, detail, detailLoading, installs, installing, startInstall, retry } = useAppStore(
+  const { apps, notConfigured, loading, error, actionError, detail, detailLoading, installs, installing, uninstallingAppId, startInstall, startUninstall, retry } = useAppStore(
     navigator,
     selectedKernelId,
     selectedAppId,
     uninstallRevision,
+    onAppUninstalled,
   )
 
   useEffect(() => {
@@ -252,26 +253,20 @@ export const StoreWindow = memo(function StoreWindow({
                       <ActionButton
                         kind="inverted"
                         data-store-action="open"
+                        disabled={uninstallingAppId === detail.appId}
                         onClick={() => openApp(targetKernel.id, detail.installationId!, detail.displayName)}
                       >
                         Open
                       </ActionButton>
-                      {onUninstallApp && !isSystemAppId(detail.appId) ? (
+                      {!isSystemAppId(detail.appId) ? (
                         <ActionButton
                           kind="danger"
                           data-store-action="uninstall"
+                          disabled={uninstallingAppId === detail.appId}
                           aria-label={`Uninstall ${detail.displayName} from ${targetKernel.name}`}
-                          onClick={() => onUninstallApp({
-                            kernelId: targetKernel.id,
-                            kernelName: targetKernel.name,
-                            installationId: detail.installationId!,
-                            appId: detail.appId,
-                            name: detail.displayName,
-                            channel: "release",
-                            ...(detail.generation ? { generation: detail.generation } : {}),
-                          })}
+                          onClick={() => void startUninstall(detail, targetKernel.name)}
                         >
-                          Uninstall
+                          {uninstallingAppId === detail.appId ? "Uninstalling…" : "Uninstall"}
                         </ActionButton>
                       ) : null}
                     </div>
@@ -282,28 +277,20 @@ export const StoreWindow = memo(function StoreWindow({
                       <ActionButton
                         kind="inverted"
                         data-store-action="update"
-                        disabled={installing}
+                        disabled={installing || uninstallingAppId === detail.appId}
                         onClick={() => void startInstall(detail)}
                       >
                         {`Update on ${targetKernel.name}`}
                       </ActionButton>
-                      {onUninstallApp && detail.installationId && !isSystemAppId(detail.appId) ? (
+                      {detail.installationId && !isSystemAppId(detail.appId) ? (
                         <ActionButton
                           kind="danger"
                           data-store-action="uninstall"
-                          disabled={installing}
+                          disabled={installing || uninstallingAppId === detail.appId}
                           aria-label={`Uninstall ${detail.displayName} from ${targetKernel.name}`}
-                          onClick={() => onUninstallApp({
-                            kernelId: targetKernel.id,
-                            kernelName: targetKernel.name,
-                            installationId: detail.installationId!,
-                            appId: detail.appId,
-                            name: detail.displayName,
-                            channel: "release",
-                            ...(detail.generation ? { generation: detail.generation } : {}),
-                          })}
+                          onClick={() => void startUninstall(detail, targetKernel.name)}
                         >
-                          Uninstall
+                          {uninstallingAppId === detail.appId ? "Uninstalling…" : "Uninstall"}
                         </ActionButton>
                       ) : null}
                     </div>

@@ -163,7 +163,7 @@ test("Store window browses, searches, inspects Details (no Uninstall when not in
   assert.equal(shell.doc.querySelectorAll("[data-store-action-error]").length, 1)
 })
 
-test("row 2428: Store App page puts Uninstall beside Open (and Update) for installed non-system Apps, opens confirmation, and refreshes back to Install", async t => {
+test("row 2428: Store App page puts Uninstall beside Open (and Update) for installed non-system Apps, uninstalls directly without confirmation barrier, and refreshes back to Install", async t => {
   const shell = await mount(t, {})
   const original = shell.kernel.send.bind(shell.kernel)
   let todoStatus: "installed" | "not_installed" = "installed"
@@ -282,7 +282,7 @@ test("row 2428: Store App page puts Uninstall beside Open (and Update) for insta
   await shell.click("[data-store-back]")
   await settle()
 
-  // 3) Installed non-system App (Todo) shows Uninstall beside Open -> clicking opens shared confirm -> uninstalls & refreshes to Install
+  // 3) Installed non-system App (Todo) shows Uninstall beside Open -> clicking uninstalls directly (no barrier) & refreshes to Install
   await shell.click("[data-store-card='com.chariox.todo']")
   for (let i = 0; i < 50 && !shell.doc.querySelector("[data-store-detail='com.chariox.todo']"); i++) await settle()
   assert.ok(shell.doc.querySelector("[data-store-action='open']") !== null, "installed App shows Open")
@@ -291,13 +291,9 @@ test("row 2428: Store App page puts Uninstall beside Open (and Update) for insta
   assert.equal(uninstallBtn.textContent, "Uninstall")
 
   await shell.click("[data-store-action='uninstall']")
-  for (let i = 0; i < 50 && !shell.doc.querySelector("[data-uninstall-app-confirm='inst-todo']"); i++) await settle()
-  assert.ok(shell.doc.querySelector("[data-uninstall-app-confirm='inst-todo']") !== null, "shared UninstallAppConfirm dialog opened")
-
-  await shell.click("[data-action='confirm-uninstall-app']")
   for (let i = 0; i < 60 && !shell.doc.querySelector("[data-store-action='install']"); i++) await settle()
+  assert.equal(shell.doc.querySelector("[data-uninstall-app-confirm]"), null, "no confirmation barrier popup on Store Uninstall")
   assert.deepEqual(uninstallRequests, [{ installation_id: "inst-todo", expected_generation: "7" }])
-  assert.equal(shell.doc.querySelector("[data-uninstall-app-confirm='inst-todo']"), null, "confirm dialog closed after uninstall")
   assert.ok(shell.doc.querySelector("[data-store-action='install']") !== null, "Store detail refreshed to Install after uninstall")
   assert.equal(shell.doc.querySelector("[data-store-action='uninstall']"), null, "Uninstall button gone once App is removed")
 })
