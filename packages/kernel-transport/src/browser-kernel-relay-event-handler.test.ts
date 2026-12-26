@@ -63,6 +63,26 @@ test("relay event handler reports a subscription the kernel ended, and keeps it 
   assert.equal(subscription.lastReceivedEventId, 5)
 })
 
+test("row 2335: suppresses duplicate wire transport_resumed echoing the exact resumed cursor while delivering cursorless resumes", async () => {
+  let payload = JSON.stringify({ event: "transport_resumed", session_id: "session-1", resumed_from_event_id: 42 } satisfies KernelEvent)
+  const harness = relayEventHandlerHarness({
+    decryptPayload: async () => payload,
+  })
+  const subscription = sessionSubscription()
+  ;(subscription as { expectedKernelResumeFromEventId?: number | null }).expectedKernelResumeFromEventId = 42
+  harness.directory.set(subscription)
+  harness.directory.bindRelay(subscription, fakeRelayKeypair(), "sender")
+
+  await harness.handler.handle(eventFrame({ eventId: 43 }), "event")
+  assert.equal(harness.events.length, 0, "matching wire cursor echo must be suppressed")
+  assert.equal(subscription.lastReceivedEventId, 43, "cursor still advances on suppressed echo")
+
+  ;(subscription as { expectedKernelResumeFromEventId?: number | null }).expectedKernelResumeFromEventId = 43
+  payload = JSON.stringify({ event: "transport_resumed", session_id: "session-1", resumed_from_event_id: null } satisfies KernelEvent)
+  await harness.handler.handle(eventFrame({ eventId: 44 }), "event")
+  assert.equal(harness.events.length, 1, "cursorless kernel resume must still be delivered")
+})
+
 test("relay event handler quietly expires unknown subscription bindings", async () => {
   const harness = relayEventHandlerHarness()
 
