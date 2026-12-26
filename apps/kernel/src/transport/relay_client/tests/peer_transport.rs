@@ -1607,3 +1607,186 @@ async fn leased_agents_are_spawned_and_destroyed_through_peer_transport() {
     let _ = server_shutdown_tx.send(());
     server_task.await.expect("server task should join");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn real_relay_peer_refusal_keeps_unpinned_key_and_stale_key_evicts_it() {
+    let _relay_test_guard = relay_client_test_guard().await;
+    let server = RelayServer::new(RelayConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        shared_token: Some("secret".to_string()),
+    });
+    let listener = server
+        .bind_listener()
+        .await
+        .expect("relay listener should bind");
+    let addr = listener.local_addr().expect("listener should have addr");
+    let server = Arc::new(RelayServer::new(RelayConfig {
+        host: addr.ip().to_string(),
+        port: addr.port(),
+        shared_token: Some("secret".to_string()),
+    }));
+    let registry = server.registry();
+    let (server_shutdown_tx, server_shutdown_rx) = oneshot::channel::<()>();
+    let server_task = {
+        let server = Arc::clone(&server);
+        tokio::spawn(async move {
+            server
+                .run_listener_until(listener, async {
+                    let _ = server_shutdown_rx.await;
+                })
+                .await
+                .expect("relay server should run");
+        })
+    };
+
+    let mut config_home = DaemonConfig::for_tests();
+    config_home.daemon_id = "daemon-home-row2378".to_string();
+    config_home.host_machine_id = "machine-home-row2378".to_string();
+    config_home.relay_url = Some(format!("ws://{}:{}", addr.ip(), addr.port()));
+    config_home.relay_token = Some("secret".to_string());
+    config_home.relay_heartbeat_ms = 50;
+    let app_home = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(config_home.clone()).expect("home daemon should bootstrap"),
+    ));
+    let state_home = Arc::new(RwLock::new(RelayClientState::default()));
+    let (shutdown_home_tx, shutdown_home_rx) = watch::channel(false);
+    let connector_home = tokio::spawn(run_daemon_relay_connector(
+        Arc::clone(&app_home),
+        Arc::clone(&state_home),
+        shutdown_home_rx,
+    ));
+
+    let mut config_worker = DaemonConfig::for_tests();
+    config_worker.daemon_id = "daemon-worker-row2378".to_string();
+    config_worker.host_machine_id = "machine-worker-row2378".to_string();
+    config_worker.relay_url = Some(format!("ws://{}:{}", addr.ip(), addr.port()));
+    config_worker.relay_token = Some("secret".to_string());
+    config_worker.relay_heartbeat_ms = 50;
+    let app_worker = Arc::new(Mutex::new(
+        DaemonApp::bootstrap(config_worker.clone()).expect("worker daemon should bootstrap"),
+    ));
+    let state_worker = Arc::new(RwLock::new(RelayClientState::default()));
+    let (shutdown_worker_tx, shutdown_worker_rx) = watch::channel(false);
+    let connector_worker = tokio::spawn(run_daemon_relay_connector(
+        Arc::clone(&app_worker),
+        Arc::clone(&state_worker),
+        shutdown_worker_rx,
+    ));
+
+    wait_for_daemon_registration(registry.clone(), &config_home.daemon_id).await;
+    wait_for_daemon_registration(registry.clone(), &config_worker.daemon_id).await;
+
+    let worker_target = || ClientTarget {
+        daemon_id: Some(config_worker.daemon_id.clone()),
+        daemon_alias: None,
+    };
+
+    // 1. First request over the real relay discovers the worker key (unpinned) and gets a
+    //    decrypted peer refusal (`leased_agent_not_found`, non-retryable). The unpinned cached key
+    //    must stay cached (without becoming pinned) so follow-up requests do not re-discover.
+    let err = send_peer_request_via_relay(
+        &app_home,
+        &state_home,
+        worker_target(),
+        RelayPeerRequest::CancelLeasedPrompt {
+            leased_agent_id: "leased-agent-absent-row2378".to_string(),
+            home_prompt_id: "home-prompt-row2378".to_string(),
+            worker_provider_run_id: "worker-run-row2378".to_string(),
+        },
+    )
+    .await
+    .expect_err("absent leased agent stop must return a peer refusal");
+    assert!(
+        matches!(
+            err,
+            crate::error::DaemonError::RelayTransport {
+                ref code,
+                retryable: false,
+                ..
+            } if code == "leased_agent_not_found"
+        ),
+        "expected non-retryable leased_agent_not_found refusal, got {err:?}"
+    );
+    assert_eq!(
+        state_home
+            .read()
+            .await
+            .peer_public_key(&config_worker.daemon_id)
+            .as_deref(),
+        Some(config_worker.relay_public_key.as_str()),
+        "decrypted peer refusal over a real relay must keep the unpinned cached key"
+    );
+    assert!(
+        state_home
+            .read()
+            .await
+            .pinned_peer_public_key(&config_worker.daemon_id)
+            .is_none(),
+        "an error response must never pin an unpinned peer key"
+    );
+
+    // 2. When the unpinned cache holds a stale/wrong key, the real worker fails decryption and
+    //    returns `invalid_request`, which must evict the stale key so the next call recovers.
+    let stale_key = DaemonConfig::for_tests().relay_public_key;
+    state_home
+        .write()
+        .await
+        .remember_peer_public_key(config_worker.daemon_id.clone(), stale_key);
+    let decrypt_err = send_peer_request_via_relay(
+        &app_home,
+        &state_home,
+        worker_target(),
+        RelayPeerRequest::CancelLeasedPrompt {
+            leased_agent_id: "leased-agent-absent-row2378".to_string(),
+            home_prompt_id: "home-prompt-row2378".to_string(),
+            worker_provider_run_id: "worker-run-row2378".to_string(),
+        },
+    )
+    .await
+    .expect_err("stale key must fail decryption at the worker");
+    assert!(
+        matches!(
+            decrypt_err,
+            crate::error::DaemonError::RelayTransport {
+                ref code,
+                retryable: false,
+                ..
+            } if code == "invalid_request"
+        ),
+        "expected invalid_request on worker decrypt failure, got {decrypt_err:?}"
+    );
+    assert!(
+        state_home
+            .read()
+            .await
+            .peer_public_key(&config_worker.daemon_id)
+            .is_none(),
+        "worker decrypt failure (`invalid_request`) must evict the stale unpinned key"
+    );
+
+    // 3. The next request re-discovers the real worker key over the real relay and succeeds.
+    let pong = send_peer_request_via_relay(
+        &app_home,
+        &state_home,
+        worker_target(),
+        RelayPeerRequest::Ping {
+            value: "recovered-after-stale-key".to_string(),
+        },
+    )
+    .await
+    .expect("re-discovered worker key must succeed over the real relay");
+    assert!(matches!(
+        pong,
+        RelayPeerResponse::Pong { value, .. } if value == "recovered-after-stale-key"
+    ));
+
+    let _ = shutdown_home_tx.send(true);
+    let _ = shutdown_worker_tx.send(true);
+    connector_home.await.expect("home connector should join");
+    connector_worker
+        .await
+        .expect("worker connector should join");
+    let _ = server_shutdown_tx.send(());
+    server_task.await.expect("server task should join");
+}
