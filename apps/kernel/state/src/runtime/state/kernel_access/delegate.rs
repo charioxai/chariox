@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! An external agent answers the person's cards on their behalf under the access the person
 //! already gave it. Secret entry, Vault unlock, passkeys and payments stay the person's own
 //! (`PendingInteraction::person_only`).
@@ -101,7 +103,12 @@ impl KernelRuntimeState {
                 } else {
                     self.owner_card(owner, &id, &pending)?
                 };
-                if !crate::runtime::state::provider_stall::listed_with_cards(&interaction) {
+                let listed = crate::runtime::state::provider_stall::listed_with_cards(&interaction)
+                    || (pending.kernel_operation_owner.is_some()
+                        && crate::runtime::state::agent_deadline_status::is_deadline_status_decision(
+                            &interaction,
+                        ));
+                if !listed {
                     return None;
                 }
                 let reply_choice = interaction.custom_choice().filter(|custom| {
