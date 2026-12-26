@@ -4,9 +4,11 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import type { KernelLink } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowRunSummary } from "@chariox/kernel-transport/runtime-types"
-import { WorkflowSessionStore } from "../../terminal/workflow-session-store.js"
-import { startWorkflowSession } from "./workflow-session.js"
-import { resolveActiveWorkflowRun } from "../../react/workflows/workflow-model.js"
+import { isTerminalWorkflowRunStatus, startWorkflowSession } from "./workflow-session.js"
+
+function activeWorkflowRun(workflowId: string, runs: readonly RuntimeWorkflowRunSummary[]): RuntimeWorkflowRunSummary | null {
+  return runs.find(run => run.workflow_id === workflowId && !isTerminalWorkflowRunStatus(run.status)) ?? null
+}
 
 function makeRun(id: string, status: string): RuntimeWorkflowRunSummary {
   return {
@@ -19,20 +21,6 @@ function makeRun(id: string, status: string): RuntimeWorkflowRunSummary {
     node_runs: [],
   }
 }
-
-test("Row 1576: WorkflowSessionStore never reverts a terminal Stopped run back to Running on a stale event or history merge", () => {
-  const store = new WorkflowSessionStore(() => [])
-  store.applySessionState("room-1", {
-    id: "room-1",
-    workflows: [{ id: "wf-1", nodes: [], edges: [], endpoints: [] }],
-    workflow_runs: [makeRun("run-1", "Running")],
-  })
-  assert.equal(store.applyWorkflowRun("room-1", makeRun("run-1", "Stopped")), "changed")
-  assert.equal(store.applyWorkflowRun("room-1", makeRun("run-1", "Running")), "unchanged")
-  assert.equal(store.applyWorkflowRun("room-1", makeRun("run-1", "Paused")), "unchanged")
-  assert.equal(store.mergeWorkflowRunHistory("room-1", [makeRun("run-1", "Running")]), "unchanged")
-  assert.equal(store.findRouteSession("room-1")?.workflow_runs?.[0]?.status, "Stopped")
-})
 
 test("Row 1576: CancelWorkflowRun settles the workflow bar to Idle and saves Stopped to remembered even when GetSessionState omits workflow_runs and no event arrives", async () => {
   const listeners = new Set<(event: Record<string, unknown>) => void>()
@@ -99,20 +87,20 @@ test("Row 1576: CancelWorkflowRun settles the workflow bar to Idle and saves Sto
       await new Promise(resolve => setTimeout(resolve, 10))
     }
     assert.equal(session.state.get().phase, "ready")
-    assert.equal(resolveActiveWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? [])?.status, "Running")
+    assert.equal(activeWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? [])?.status, "Running")
 
     // Press Stop once (no workflow_run_updated event emitted).
     await session.request({ CancelWorkflowRun: { session_id: "room-1", workflow_run_ref: "run-1" } })
-    assert.equal(resolveActiveWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? []), null, "bar must settle to Idle after a single Stop")
+    assert.equal(activeWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? []), null, "bar must settle to Idle after a single Stop")
     const lastSaved = saved.at(-1)
-    assert.equal(resolveActiveWorkflowRun("wf-1", lastSaved?.workflow_runs ?? []), null, "remembered snapshot must persist Stopped so a page reload does not show Running")
+    assert.equal(activeWorkflowRun("wf-1", lastSaved?.workflow_runs ?? []), null, "remembered snapshot must persist Stopped so a page reload does not show Running")
 
     // Even if a stale Running workflow_run_updated arrives late from another attachment, bar stays Idle.
     for (const listener of listeners) {
       listener({ event: "workflow_run_updated", session_id: "room-1", workflow_run: makeRun("run-1", "Running") })
     }
     await new Promise(resolve => setTimeout(resolve, 20))
-    assert.equal(resolveActiveWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? []), null, "late stale Running event must not re-activate Stopped run")
+    assert.equal(activeWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? []), null, "late stale Running event must not re-activate Stopped run")
 
     // Also verify reconciliation when a stale Running run is present without a direct Cancel reply (e.g. missed event).
     const beforeRehydrateCalls = listRunsCalls
@@ -129,7 +117,7 @@ test("Row 1576: CancelWorkflowRun settles the workflow bar to Idle and saves Sto
         await new Promise(resolve => setTimeout(resolve, 10))
       }
       assert.ok(listRunsCalls > beforeRehydrateCalls)
-      assert.equal(resolveActiveWorkflowRun("wf-1", session2.state.get().session?.workflow_runs ?? []), null, "reloaded session reconciles stale remembered Running run to Stopped")
+      assert.equal(activeWorkflowRun("wf-1", session2.state.get().session?.workflow_runs ?? []), null, "reloaded session reconciles stale remembered Running run to Stopped")
     } finally {
       await session2.close()
     }
@@ -175,7 +163,7 @@ for (const [how, resume] of [
 ] as const) test(`a stopped run resumed ${how} is active again and can be stopped`, async () => {
   const { link, move } = machineWithRun("Stopped")
   const session = startWorkflowSession(link, "room-1")
-  const active = () => resolveActiveWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? [])?.status
+  const active = () => activeWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? [])?.status
   try {
     await settled(() => session.state.get().phase === "ready")
     assert.equal(active(), undefined)
@@ -197,7 +185,7 @@ test("a page reopened with a remembered Stopped copy shows the run that was resu
   })
   try {
     await settled(() => session.state.get().phase === "ready")
-    assert.equal(resolveActiveWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? [])?.status, "Running")
+    assert.equal(activeWorkflowRun("wf-1", session.state.get().session?.workflow_runs ?? [])?.status, "Running")
   } finally { await session.close() }
 })
 

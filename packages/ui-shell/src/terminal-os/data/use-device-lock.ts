@@ -5,6 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   deviceLockRefusal,
+  deviceLockRequest,
   deviceLockResource,
   kernelRefusesDeviceLock,
   kernelSupportsDeviceLock,
@@ -415,4 +416,22 @@ export function useOwnerVoiceRecorded(navigator: Navigator, kernelId: KernelId |
     return () => { cancelled = true }
   }, [navigator, kernelId])
   return hasVoicePrint
+}
+
+/** Sends a lock-screen media pause/resume request without unlocking the device. */
+export async function sendDeviceLockSound(
+  navigator: Pick<Navigator, "requestKernel">,
+  kernelId: KernelId,
+  action: "pause_sound" | "resume_sound",
+): Promise<void> {
+  await navigator.requestKernel(kernelId, deviceLockRequest({ action }) as unknown as Record<string, unknown>)
+}
+
+/** Tells a phone which agent is open on its screen for talk-while-locked. */
+export async function sendTalkWhileLockedTarget(
+  navigator: Pick<Navigator, "requestKernel">,
+  kernelId: KernelId,
+  target: { readonly agent?: { readonly session_id: string; readonly agent_id: string } },
+): Promise<void> {
+  await navigator.requestKernel(kernelId, deviceLockRequest({ action: "talk_to", ...target }) as unknown as Record<string, unknown>)
 }

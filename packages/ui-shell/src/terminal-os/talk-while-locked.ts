@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1409: what the page of a phone's own screen does for talking to the locked phone while it is still unlocked.
 import { useEffect, useState } from "react"
-import { deviceLockRequest, deviceLockResource, kernelTalksWhileLocked, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { deviceLockResource, kernelTalksWhileLocked, type KernelId, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 
+import { sendTalkWhileLockedTarget } from "./data/use-device-lock.js"
 import { useOptionalResource } from "./data/use-resource.js"
 import { reportUiError } from "./ui-error.js"
 
@@ -36,7 +37,7 @@ export function useTalkWhileLocked(
   useEffect(() => {
     if (!phone || !unlocked || told === now) return
     const target = sessionId && agentId ? { agent: { session_id: sessionId, agent_id: agentId } } : {}
-    navigator.requestKernel(phone, deviceLockRequest({ action: "talk_to", ...target }) as unknown as Record<string, unknown>)
+    sendTalkWhileLockedTarget(navigator, phone, target)
       .then(() => setTold(now), error => reportUiError("device.lock.talk_to", error))
   }, [navigator, phone, unlocked, told, now, sessionId, agentId])
   // A machine that started again no longer knows it.

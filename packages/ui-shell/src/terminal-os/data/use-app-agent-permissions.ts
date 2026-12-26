@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Row 1473: the kept Always/Deny answers of an App's first-use card, read when Settings > Apps shows the App and revoked from there.
 import { useEffect, useMemo, useRef } from "react"
-import { listAppAgentPermissionsRequest, revokeAppAgentPermissionRequest } from "@chariox/kernel-client/notifications"
+import { listAppAgentPermissionsRequest, revokeAppAgentPermissionRequest, setAppAgentPermissionRequest } from "@chariox/kernel-client/notifications"
 import type { AppAgentPermission, KernelId, Navigator } from "@chariox/terminal-domain"
 import { appAgentPermissionsFromReply, appAgentPermissionsResource } from "@chariox/terminal-domain/dist/data/app-agent-permissions-resource.js"
 import { useDataStore } from "./data-context.js"
@@ -43,4 +43,26 @@ export function useAppAgentPermissions(navigator: Pick<Navigator, "requestKernel
     return () => { live = false }
   }, [navigator, kernelId, installationId, store, params])
   return { permissions: view.state === "data" ? view.data : noPermissions, revoke: revoke.run }
+}
+
+/** Reads agent IDs already granted permanent ("always") permission for an App on a machine. */
+export async function readAllowedAppAgentIds(
+  navigator: Pick<Navigator, "requestKernel">,
+  kernelId: KernelId,
+  installationId: string,
+): Promise<ReadonlySet<string>> {
+  const reply = await navigator.requestKernel(kernelId, listAppAgentPermissionsRequest(installationId))
+  const kept = appAgentPermissionsFromReply(reply)
+  return new Set(kept?.filter(entry => entry.decision === "always").map(entry => entry.agentId))
+}
+
+/** Persists an "always" permission for an App to reach one agent and returns the raw kernel reply for refusal checks. */
+export function grantAppAgentPermission(
+  navigator: Pick<Navigator, "requestKernel">,
+  kernelId: KernelId,
+  installationId: string,
+  agentId: string,
+  elsewhere?: { readonly machineId: string; readonly agentLabel: string },
+): Promise<unknown> {
+  return navigator.requestKernel(kernelId, setAppAgentPermissionRequest(installationId, agentId, "always", elsewhere))
 }

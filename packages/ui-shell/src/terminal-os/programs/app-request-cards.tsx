@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // What an App asks of the person (files, a folder, a link, a text to copy, a file to save), on its own window: the cards of the machine's Inbox.
 // They stand above the App's page, which begins below them; on the phone each is a sheet, one after the other.
-import { customReplyProblem, grantAppFiles, takeAppFile, takeAppHostAction, type KernelId, type Navigator } from "@chariox/terminal-domain"
+import { customReplyProblem, type KernelId, type Navigator } from "@chariox/terminal-domain"
 import { memo, useContext, useMemo, useState } from "react"
 import { ActionControl } from "../action-control.js"
 import type { OfferNotice } from "../app-offers.js"
@@ -11,7 +11,8 @@ import { answerInboxCard } from "../data/use-inbox-answer.js"
 import type { InboxEntry } from "../data/use-person-inbox.js"
 import { ChooseFilesButton, InteractionCards, type InteractionCardRenderContext } from "../interaction-cards.js"
 import type { InteractionActions } from "../interaction-stripes.js"
-import { keepNotice, offerActions } from "../offer-actions.js"
+import { kernelOfferActions } from "../data/app-offers.js"
+import { keepNotice } from "../offer-actions.js"
 import { OfferNotices } from "../offer-notices.js"
 import { Overlay } from "../overlay.js"
 import { cancelPhoneField } from "../phone-sheet.js"
@@ -52,21 +53,12 @@ const AppRequestSheet = memo(function AppRequestSheet({ context, onClose }: { re
 const AppRequestCard = memo(function AppRequestCard({ navigator, entry, phone, keep, putAside }: { readonly navigator: Navigator; readonly entry: InboxEntry; readonly phone: boolean; readonly keep: (notice: OfferNotice) => void; readonly putAside: (key: string) => void }) {
   const kioskLink = useContext(KioskLinkContext)
   const { card, kernel } = entry
-  const actions = useMemo<InteractionActions>(() => {
-    const send = (request: Record<string, unknown>) => navigator.requestKernel(kernel.id, request as Parameters<typeof navigator.requestKernel>[1])
-    return {
-      passkey: () => false,
-      sudo: async () => {},
-      answer: (_interaction, choiceId, reply) => answerInboxCard(navigator, entry, choiceId, reply),
-      ...offerActions({
-        kioskLink,
-        grant: (operationId, files) => grantAppFiles(send, card.roomId, operationId, files),
-        take: operationId => takeAppHostAction(send, card.roomId, operationId),
-        takeFile: operationId => takeAppFile(send, card.roomId, operationId),
-        keep,
-      }),
-    }
-  }, [navigator, entry, kernel.id, card.roomId, kioskLink, keep])
+  const actions = useMemo<InteractionActions>(() => ({
+    passkey: () => false,
+    sudo: async () => {},
+    answer: (_interaction, choiceId, reply) => answerInboxCard(navigator, entry, choiceId, reply),
+    ...kernelOfferActions(navigator, kernel.id, card.roomId, { kioskLink, keep }),
+  }), [navigator, entry, kernel.id, card.roomId, kioskLink, keep])
   return card.kind === "needs_you" ? <InteractionCards roomId={card.roomId} interactions={[card.interaction]} actions={actions} {...(phone ? { renderCard: context => <AppRequestSheet key={entry.key} context={context} onClose={() => putAside(entry.key)} /> } : {})} /> : null
 })
 
