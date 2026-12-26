@@ -106,7 +106,7 @@ export const AppsLauncher = memo(function AppsLauncher({ kernel, kept, badges, o
       </div>)}
       {kernel ? apps.map(app => <LauncherInstalledTile key={app.installationId} app={app} onOpen={openInstalled} onMenu={setMenu} />) : null}
     </div>
-    {menu && menuId && grid.current ? <TileMenu order={kept} move={keep} menu={menu} host={grid.current.closest<HTMLElement>("[role='dialog']")!} kept={menuId === settingsApp.id || kept.includes(menuId)} removable={removableFromDock(menuId)} open={open.has(menuId)}
+    {menu && menuId && grid.current ? <TileMenu order={kept} move={keep} menu={menu} host={compact ? grid.current.closest<HTMLElement>("[role='dialog']")! : (grid.current.closest<HTMLElement>(".shell-overlay") ?? grid.current.closest<HTMLElement>("[role='dialog']")!)} kept={menuId === settingsApp.id || kept.includes(menuId)} removable={removableFromDock(menuId)} open={open.has(menuId)}
       onOpen={() => { if (menu.kind === "installed") openInstalled(menu.app); else choose(menu.app) }}
       onKeep={() => keep(menuId)} onRemove={() => remove(menuId)}
       onDelete={menu.kind === "installed" && onDeleteApp ? () => onDeleteApp(menu.app) : undefined}
