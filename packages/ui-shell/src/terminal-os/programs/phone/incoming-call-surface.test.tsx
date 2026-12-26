@@ -376,8 +376,9 @@ test("row 2224: pressing Let agent answer when kernel re-opens card with agent_u
     host.querySelector<HTMLButtonElement>("[data-incoming-call-fullscreen='call-ring-2224'] [data-choice-id='agent_answers']")!.click()
   })
   assert.deepEqual(answered, ["agent_answers"])
-  // Card closes briefly while kernel checks live voice, then re-opens with agent_unavailable.
-  await renderWith([])
+  // Card closes briefly (unmounting IncomingCallSurface just like index.tsx) while the kernel
+  // probes live voice, then re-opens with agent_unavailable.
+  await act(async () => { root.render(null) })
   await renderWith([makeEntry(true)])
   const why = host.querySelector<HTMLElement>("[data-incoming-call-fullscreen='call-ring-2224'] [data-call-agent-why]")
   assert.ok(why, "reason must appear immediately after kernel re-opens card with agent_unavailable")
