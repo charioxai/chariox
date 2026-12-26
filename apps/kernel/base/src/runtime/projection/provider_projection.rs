@@ -513,6 +513,12 @@ pub struct ProviderCatalogProjectionStore {
     /// failure back. Joining and finishing take this lock, so a failure is kept exactly when
     /// an agent joined before the discovery ended.
     refresh_in_progress: Arc<StdMutex<BTreeMap<String, FailureKept>>>,
+    /// Scopes currently hydrating from stored caches only (zero provider spawns).
+    /// Kept separate from `refresh_in_progress` so passive hydration never swallows
+    /// a concurrent live picker or agent refresh for the same scope.
+    stored_hydration_in_progress: Arc<StdMutex<BTreeSet<String>>>,
+    #[cfg(any(test, feature = "test-support"))]
+    refresh_finished: Arc<tokio::sync::Notify>,
     generation: Arc<std::sync::atomic::AtomicU64>,
     /// How the last completed discovery of a scope failed, until one succeeds: a caller that
     /// never waits for discovery is told why instead of being told to wait again.
@@ -524,12 +530,25 @@ pub struct ProviderCatalogProjectionStore {
 #[derive(Clone)]
 struct CachedProviderCatalogProjection {
     cached_at: Instant,
+    #[cfg(any(test, feature = "test-support"))]
+    aged_by: Duration,
     generation: u64,
     executable_revision: Option<String>,
     catalog: OpenCodeProviderCatalog,
     /// The kernel's own warm-up copy: it answers from memory but is never fresh,
     /// so the first client read revalidates it.
     provisional: bool,
+}
+
+impl CachedProviderCatalogProjection {
+    fn age(&self) -> Duration {
+        let mut age = self.cached_at.elapsed();
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            age = age.saturating_add(self.aged_by);
+        }
+        age
+    }
 }
 
 impl ProviderCatalogProjectionStore {
@@ -588,7 +607,7 @@ impl ProviderCatalogProjectionStore {
         }
         if !cached.provisional
             && cached.generation == self.invalidation_generation()
-            && cached.cached_at.elapsed() < ttl
+            && cached.age() < ttl
         {
             Some(cached.catalog)
         } else {
@@ -641,6 +660,8 @@ impl ProviderCatalogProjectionStore {
                 cache_key.to_string(),
                 CachedProviderCatalogProjection {
                     cached_at: Instant::now(),
+                    #[cfg(any(test, feature = "test-support"))]
+                    aged_by: Duration::ZERO,
                     generation: self.invalidation_generation(),
                     executable_revision: None,
                     catalog,
@@ -651,6 +672,45 @@ impl ProviderCatalogProjectionStore {
         };
         if changed {
             self.changed();
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn age_all_for_test(&self, age: Duration) {
+        let mut catalogs = self
+            .catalogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for entry in catalogs.values_mut() {
+            entry.aged_by = entry.aged_by.saturating_add(age);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn any_refresh_in_flight(&self) -> bool {
+        let live_running = !self
+            .refresh_in_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        let stored_running = !self
+            .stored_hydration_in_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty();
+        live_running || stored_running
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn wait_for_refreshes_to_finish(&self) {
+        loop {
+            let notified = self.refresh_finished.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.any_refresh_in_flight() {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -698,6 +758,30 @@ impl ProviderCatalogProjectionStore {
             .map(|cached| cached.catalog.clone())
     }
 
+    /// Returns any held catalog for `cache_key` whose generation and
+    /// executable/account revision still match, regardless of age or warmup
+    /// provisional status. Passive snapshot reads (unlock / returning page)
+    /// use this so unlocking never starts a provider server; opening the model
+    /// choice (`GetProviderCatalog`) still revalidates provisional copies.
+    pub fn cached_valid_for_revision(
+        &self,
+        cache_key: &str,
+        executable_revision: &str,
+    ) -> Option<OpenCodeProviderCatalog> {
+        self.catalogs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(cache_key)
+            .filter(|cached| {
+                cached.generation == self.invalidation_generation()
+                    && cached
+                        .executable_revision
+                        .as_deref()
+                        .is_none_or(|stored| stored == executable_revision)
+            })
+            .map(|cached| cached.catalog.clone())
+    }
+
     /// Records that a background discovery of `cache_key`, started under `generation`, failed.
     /// A discovery against settings an account change has since replaced says nothing about
     /// the new ones, so its failure is dropped. Checked under the failures lock, which
@@ -726,6 +810,32 @@ impl ProviderCatalogProjectionStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(cache_key)
             .cloned()
+    }
+
+    /// Starts a passive stored-only hydration of `cache_key`, or returns `None` if one is already
+    /// running. Separate from `refresh_in_progress` so a passive read never swallows live
+    /// discovery for the same scope.
+    pub fn begin_stored_hydration(&self, cache_key: &str) -> Option<u64> {
+        let mut running = self
+            .stored_hydration_in_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !running.insert(cache_key.to_string()) {
+            return None;
+        }
+        Some(self.invalidation_generation())
+    }
+
+    pub fn finish_stored_hydration(&self, cache_key: &str, generation: u64) {
+        self.stored_hydration_in_progress
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(cache_key);
+        #[cfg(any(test, feature = "test-support"))]
+        self.refresh_finished.notify_waiters();
+        if generation != self.invalidation_generation() {
+            self.changed();
+        }
     }
 
     /// Starts a background discovery of `cache_key`, or joins the one that runs. An agent's
@@ -783,6 +893,8 @@ impl ProviderCatalogProjectionStore {
             cache_key.to_string(),
             CachedProviderCatalogProjection {
                 cached_at: Instant::now(),
+                #[cfg(any(test, feature = "test-support"))]
+                aged_by: Duration::ZERO,
                 generation,
                 executable_revision,
                 catalog,
@@ -841,11 +953,10 @@ impl ProviderCatalogProjectionStore {
                 });
             same_revision
                 && ((!previous.provisional && previous.generation == generation)
-                    || previous
-                        .catalog
-                        .all
-                        .iter()
-                        .any(|kept| !catalog.all.iter().any(|offered| offered.id == kept.id)))
+                    || previous.catalog.all.iter().any(|kept| {
+                        !catalog.all.iter().any(|offered| offered.id == kept.id)
+                            && (!previous.provisional || !kept.models.is_empty())
+                    }))
         }) {
             return true;
         }
@@ -856,6 +967,8 @@ impl ProviderCatalogProjectionStore {
             cache_key.to_string(),
             CachedProviderCatalogProjection {
                 cached_at: Instant::now(),
+                #[cfg(any(test, feature = "test-support"))]
+                aged_by: Duration::ZERO,
                 generation,
                 executable_revision,
                 catalog,
@@ -898,6 +1011,8 @@ impl ProviderCatalogProjectionStore {
             cache_key.to_string(),
             CachedProviderCatalogProjection {
                 cached_at: Instant::now(),
+                #[cfg(any(test, feature = "test-support"))]
+                aged_by: Duration::ZERO,
                 generation,
                 executable_revision,
                 catalog,
@@ -921,6 +1036,8 @@ impl ProviderCatalogProjectionStore {
             self.record_load_failure(cache_key, error, generation);
         }
         drop(running);
+        #[cfg(any(test, feature = "test-support"))]
+        self.refresh_finished.notify_waiters();
         // A change during discovery needs one fresh attempt after this gate
         // opens. Ordinary completion/failure never creates a polling loop.
         if generation != self.invalidation_generation() {

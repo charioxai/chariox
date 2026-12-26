@@ -3,7 +3,7 @@
 // Read-only kernel facts shared by the System and Prompt bars.
 import type { KernelLink, KernelRequest } from "./platform/kernel-link.js"
 import { createStore } from "./store.js"
-import { PROVIDER_ACCOUNTS_PROTOCOL, USAGE_SNAPSHOT_PROTOCOL, type UsageReading, type UsageReference } from "./usage-link.js"
+import { PROVIDER_ACCOUNTS_PROTOCOL, USAGE_SNAPSHOT_PROTOCOL, type UsageReading, type UsageReference, type UsageRefreshOptions } from "./usage-link.js"
 
 export {
   PROVIDER_ACCOUNTS_PROTOCOL,
@@ -118,7 +118,7 @@ export function providerUsageReference(link: KernelLink): UsageReference<readonl
     const accounts = record(response.ProviderUsageSnapshot)?.accounts
     if (!validUsageAccounts(accounts)) throw new Error("The machine did not return provider usage.")
     return accounts
-  })
+  }, { ListProviderAccountProfiles: {} })
 }
 export function agentUsageReference(link: KernelLink, sessionId: string, agentId: string): UsageReference<AgentUsageSnapshot> {
   return observe(link, USAGE_SNAPSHOT_PROTOCOL, { GetAgentUsageSnapshot: { session_id: sessionId, agent_id: agentId } }, response => {
@@ -221,16 +221,23 @@ function validConsumption(value: unknown): boolean {
 }
 function count(value: unknown): value is number { return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 }
 function record(value: unknown): Record<string, unknown> | null { return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null }
-function observe<T>(link: KernelLink, minimumProtocol: number, request: KernelRequest, read: (response: Record<string, unknown>) => T): UsageReference<T> {
+function observe<T>(link: KernelLink, minimumProtocol: number, request: KernelRequest, read: (response: Record<string, unknown>) => T, activePrepRequest?: KernelRequest): UsageReference<T> {
   const state = createStore<UsageReading<T>>({ snapshot: null, error: null })
-  let closed = false, pending = false, again = false, generation = 0, unsupported = false
+  let closed = false, pending = false, again = false, againActive = false, generation = 0, unsupported = false
   const supported = () => { const status = link.status(); return status.state === "ready" && (status.protocol === null || status.protocol >= minimumProtocol) }
-  const refresh = async () => {
+  const refresh = async (options?: UsageRefreshOptions) => {
     if (closed || unsupported || !supported()) return
-    if (pending) { again = true; return }
+    const active = options?.active === true
+    if (pending) { again = true; if (active) againActive = true; return }
     pending = true
     const reading = generation
     try {
+      if (active && activePrepRequest) {
+        // Explicit panel open (Usage menu / Settings → Accounts) asks the kernel to renew
+        // stale usage and check for outside logins before reading the usage snapshot.
+        await link.send<Record<string, unknown>>(activePrepRequest, { timeoutMs: 5_000 }).catch(() => {})
+        if (closed || reading !== generation) return
+      }
       const response = await link.send<Record<string, unknown>>(request, { timeoutMs: 5_000 })
       if (closed || reading !== generation) return
       state.update(() => ({ snapshot: read(response), error: null }))
@@ -241,11 +248,11 @@ function observe<T>(link: KernelLink, minimumProtocol: number, request: KernelRe
       else state.update(shown => ({ snapshot: shown.snapshot, error: reason }))
     } finally {
       pending = false
-      if (again) { again = false; void refresh() }
+      if (again) { const nextActive = againActive; again = false; againActive = false; void refresh(nextActive ? { active: true } : undefined) }
     }
   }
   // A reply that left before a disconnect describes a link that is gone; the last answer stays until a new one arrives.
   const stopStatus = link.onStatus(() => { generation++; unsupported = false; void refresh() })
   void refresh()
-  return { state, refresh() { void refresh() }, close() { closed = true; generation++; stopStatus() } }
+  return { state, refresh(options) { void refresh(options) }, close() { closed = true; generation++; stopStatus() } }
 }

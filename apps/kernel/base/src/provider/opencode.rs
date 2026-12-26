@@ -19,9 +19,14 @@ mod settings_folder;
 mod sign_ins;
 pub mod window;
 
+#[cfg(any(test, feature = "test-support"))]
 pub use catalog_cache::{
-    get_cached_opencode_skills, load_or_fetch_opencode_catalog, opencode_cache_profile_generation,
-    store_cached_opencode_skills, CachedOpenCodeSkills,
+    age_opencode_catalog_cache_for_test, expire_opencode_catalog_cache_for_test,
+};
+pub use catalog_cache::{
+    get_cached_opencode_skills, load_or_fetch_opencode_catalog_with_max_age,
+    load_stored_opencode_catalog, opencode_cache_profile_generation, store_cached_opencode_skills,
+    CachedOpenCodeSkills,
 };
 pub use catalog_endpoint::opencode_catalog_endpoint;
 pub use catalog_endpoint::OpenCodeCatalogStartup;

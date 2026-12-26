@@ -104,18 +104,29 @@ impl CommandRouter {
             return Err(unexpected_response());
         };
         // A Room collaborator sees none of the owner's accounts: their feed names no account.
-        let accounts = match self
-            .session_view_component(
-                command,
-                "pane-accounts",
-                LocalDaemonRequest::ListProviderAccountProfiles(
-                    ListProviderAccountProfilesRequest { provider: None },
-                ),
-            )
-            .await
-        {
-            Ok(LocalDaemonResponse::ProviderAccountProfilesListed { profiles, .. }) => profiles,
-            Ok(_) => return Err(unexpected_response()),
+        // Pane feeds refresh passively on Room open/reconnect without starting provider discovery
+        // or usage probes (unlike an explicit Settings → Accounts / Usage panel open).
+        let accounts = match self.authorize_relay_collaborator_request(
+            command,
+            &LocalDaemonRequest::ListProviderAccountProfiles(ListProviderAccountProfilesRequest {
+                provider: None,
+            }),
+        ) {
+            Ok(()) => {
+                let owner_user_id = self
+                    .runtime_state
+                    .provider_account_authority_owner_user_id(&command_caller_user_id(command));
+                let registry = self
+                    .runtime_state
+                    .provider_account_profile_registry()
+                    .clone();
+                tokio::task::spawn_blocking(move || registry.list(&owner_user_id, None))
+                    .await
+                    .map_err(|error| DaemonError::LocalTransport {
+                        operation: "read pane feed provider accounts",
+                        message: error.to_string(),
+                    })??
+            }
             Err(DaemonError::OwnershipAccessDenied { .. }) => Vec::new(),
             Err(error) => return Err(error),
         };

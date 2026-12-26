@@ -2213,3 +2213,122 @@ fn row537_provider_alias_and_app_turn_evaluation_fire_registered_inbox_notices()
         "expected account spend alert notice, got: {cards:?}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn row2336_unlock_usage_snapshot_starts_no_provider() {
+    use std::os::unix::fs::PermissionsExt;
+
+    crate::test_support::isolated_env_test!();
+    let temp = crate::test_support::TestTempDir::new("row2336-usage-unlock");
+    let starts_log = temp.path().join("opencode-starts.log");
+    let opencode_bin = temp.path().join("opencode");
+    std::fs::write(
+        &opencode_bin,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{}'\ncase \"$1\" in\n  --version) echo 'opencode v2.6.7' ;;\n  auth) echo '[{{\"id\":\"cred_openai\",\"integrationID\":\"openai\",\"label\":\"API key\",\"active\":true,\"value\":{{\"type\":\"key\",\"key\":\"sk-test\"}}}}]' ;;\n  stats) echo '{{\"tokens\":{{\"input\":100,\"output\":20,\"reasoning\":3}}}}' ;;\n  *) exit 0 ;;\nesac\n",
+            starts_log.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&opencode_bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&opencode_bin, perms).unwrap();
+    std::env::set_var("CHARIOX_OPENCODE_BIN", &opencode_bin);
+    std::env::set_var("CHARIOX_CLAUDE_BIN", temp.path().join("no-claude"));
+    std::env::set_var("CHARIOX_CODEX_BIN", temp.path().join("no-codex"));
+    std::env::set_var("CHARIOX_ANTIGRAVITY_BIN", temp.path().join("no-agy"));
+
+    let harness = LocalRouterTestHarness::new();
+    let stale_observed_at = crate::session::unix_epoch_ms().saturating_sub(10 * 60_000);
+    harness.with_app(|app| {
+        let registry = app.provider_account_profile_registry();
+        let profile = registry
+            .create_managed(crate::session::DEFAULT_LOCAL_USER_ID, "opencode", "Usage")
+            .unwrap();
+        registry
+            .update_observation(
+                crate::session::DEFAULT_LOCAL_USER_ID,
+                "opencode",
+                &profile.profile_id,
+                crate::account_profile::ProviderAccountAuthState::Authenticated,
+                Some("usage@example.com".into()),
+                None,
+                None,
+                Some(
+                    serde_json::from_value(serde_json::json!({
+                        "profile_id": profile.profile_id,
+                        "provider": "opencode",
+                        "availability": "available",
+                        "source": "opencode",
+                        "observed_at_ms": stale_observed_at,
+                        "meters": [{
+                            "meter_id": "local/tokens",
+                            "label": "Local token usage",
+                            "kind": "token_usage",
+                            "scope": "account",
+                            "used": 10.0,
+                            "unit": "tokens",
+                            "state": "healthy",
+                            "source": "opencode",
+                            "observed_at_ms": stale_observed_at
+                        }]
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .unwrap();
+    });
+
+    let response = harness
+        .dispatch(LocalDaemonRequest::GetProviderUsageSnapshot(
+            crate::local::GetProviderUsageSnapshotRequest {},
+        ))
+        .unwrap();
+    assert!(matches!(
+        response,
+        crate::local::LocalDaemonResponse::ProviderUsageSnapshot { .. }
+    ));
+    let starts = std::fs::read_to_string(&starts_log).unwrap_or_default();
+    assert!(
+        starts.trim().is_empty(),
+        "unlock GetProviderUsageSnapshot must start 0 provider binaries, got:\n{starts}"
+    );
+
+    // Opening Accounts / Usage sends ListProviderAccountProfiles before reading the snapshot,
+    // which renews stale usage (> 5 min) once.
+    let listed = harness
+        .dispatch(LocalDaemonRequest::ListProviderAccountProfiles(
+            crate::local::ListProviderAccountProfilesRequest { provider: None },
+        ))
+        .unwrap();
+    assert!(matches!(
+        listed,
+        crate::local::LocalDaemonResponse::ProviderAccountProfilesListed { .. }
+    ));
+    let starts_after_open = std::fs::read_to_string(&starts_log).unwrap_or_default();
+    assert!(
+        starts_after_open.contains("stats"),
+        "opening Accounts/Usage must renew stale OpenCode usage via `opencode stats`, got:\n{starts_after_open}"
+    );
+    let renewed = match harness
+        .dispatch(LocalDaemonRequest::GetProviderUsageSnapshot(
+            crate::local::GetProviderUsageSnapshotRequest {},
+        ))
+        .unwrap()
+    {
+        crate::local::LocalDaemonResponse::ProviderUsageSnapshot { accounts } => accounts,
+        other => panic!("unexpected {other:?}"),
+    };
+    let used = renewed
+        .iter()
+        .find(|acct| acct.provider == "opencode")
+        .and_then(|acct| {
+            acct.usage
+                .meters
+                .iter()
+                .find(|m| m.meter_id == "local/tokens")
+        })
+        .and_then(|m| m.used);
+    assert_eq!(used, Some(123.0), "renewed usage reading must be visible");
+}

@@ -129,7 +129,7 @@ export interface Navigator {
   readonly launch: Store<LaunchState>
   /** Reads what a New Room needs from the kernel (defaults, catalog with accounts, worktrees) once its link is ready, and follows its changes; defaults and worktrees read less than `launchFreshMs` ago are not read again. */
   /** Ask for a kernel's launch defaults and provider catalog now; `force` bypasses backoff when opened by the user. */
-  warmLaunch(kernelId: KernelId, scope?: LaunchCatalogScope, workspaceId?: string, options?: { readonly force?: boolean }): void
+  warmLaunch(kernelId: KernelId, scope?: LaunchCatalogScope, workspaceId?: string, options?: { readonly force?: boolean; readonly refresh?: boolean }): void
   /** A person chose this kernel: try it even when directory presence is stale. */
   reconnectKernel(kernelId: KernelId): void
   rememberAgentConfiguration(agent: AgentRef, config: PromptAgentConfiguration): void
