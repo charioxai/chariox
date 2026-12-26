@@ -20,6 +20,7 @@ import { NotSavingContext } from "./kernel-status.js"
 import { PhoneSheet } from "./phone-sheet.js"
 import { useSelectedMachine } from "./selected-machine.js"
 import { SettingsRow } from "./settings-row.js"
+import { reportUiError } from "./ui-error.js"
 import { useChoiceMenu } from "./use-choice-menu.js"
 import { useCompact } from "./use-compact.js"
 import { useFastTouchTap } from "./use-fast-touch-tap.js"
@@ -69,14 +70,70 @@ const versions = ({ entry }: ComponentUpdateLine) => [entry.installedVersion, en
 const charioxReleaseUrl = (version: string | null) =>
   version ? `https://github.com/charioxai/chariox/releases/tag/v${encodeURIComponent(version)}` : "https://github.com/charioxai/chariox/releases"
 
-function countSummary(readyCount: number, applyingCount: number): string {
-  if (readyCount > 0 && applyingCount > 0) {
-    return `${readyCount} ${readyCount === 1 ? "update" : "updates"} ready · ${applyingCount} updating`
+function countSummary(autoReadyCount: number, manualCount: number, applyingCount: number): string {
+  const parts: string[] = []
+  if (autoReadyCount > 0) {
+    parts.push(`${autoReadyCount} ${autoReadyCount === 1 ? "update" : "updates"} ready`)
   }
-  if (readyCount > 0) {
-    return `${readyCount} ${readyCount === 1 ? "update" : "updates"} ready`
+  if (manualCount > 0) {
+    parts.push(
+      autoReadyCount > 0
+        ? `${manualCount} manual`
+        : `${manualCount} ${manualCount === 1 ? "manual update" : "manual updates"}`,
+    )
   }
-  return "Updating…"
+  if (applyingCount > 0) {
+    parts.push(parts.length > 0 ? `${applyingCount} updating` : "Updating…")
+  }
+  return parts.join(" · ") || "Updating…"
+}
+
+const CopyManualCommandButton = memo(function CopyManualCommandButton({
+  command,
+  name,
+  className,
+}: {
+  readonly command: string
+  readonly name: string
+  readonly className: string
+}) {
+  const [copied, setCopied] = useState(false)
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => { if (timer.current !== null) clearTimeout(timer.current) }, [])
+  const copy = () => {
+    const clipboard = globalThis.navigator?.clipboard
+    if (!clipboard || typeof clipboard.writeText !== "function") {
+      reportUiError("software-update.copy", new Error("This browser does not let Chariox copy."))
+      return
+    }
+    void clipboard.writeText(command).then(() => {
+      setCopied(true)
+      if (timer.current !== null) clearTimeout(timer.current)
+      timer.current = setTimeout(() => { setCopied(false); timer.current = null }, 2000)
+    }, error => { reportUiError("software-update.copy", error) })
+  }
+  return (
+    <button
+      type="button"
+      className={className}
+      data-action="copy-manual-update"
+      aria-label={`Copy update command for ${name}`}
+      onClick={copy}
+    >
+      {copied ? "Copied" : "Copy command"}
+    </button>
+  )
+})
+
+function manualUpdateDetail(entry: ComponentUpdateLine["entry"]): ReactNode {
+  const instruction = entry.manualInstruction?.trim() || null
+  return (
+    <span className="software-update-manual" data-update-manual={entry.installId}>
+      {instruction
+        ? <>Update manually: <code>{instruction}</code></>
+        : "Update manually on this machine — cannot be updated from Software Update."}
+    </span>
+  )
 }
 
 /** The notice of a machine that can no longer save sends the person here to look for this one thing. */
@@ -116,12 +173,14 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
   const charioxRunning = charioxLine ? busy(charioxLine) : false
   const charioxFailure = charioxLine ? failureOf(charioxLine) : null
   const charioxHasPrimary = Boolean(charioxLine && !charioxRunning && (charioxFailure || charioxLine.entry.status === "available"))
+  const charioxManual = Boolean(charioxLine && !charioxRunning && !charioxFailure && charioxLine.entry.status === "manual")
+  const charioxManualInstruction = charioxManual ? charioxLine?.entry.manualInstruction?.trim() || null : null
   const charioxAllMachines = charioxLine ? matchingUpdatesAcrossMachines(view.lines, [charioxLine], busy) : []
 
-  const providerReady = providerLines.filter(line => !busy(line))
   const providerAutoWaiting = providerLines.filter(line => updatable(line.entry) && !busy(line))
+  const providerManualWaiting = providerLines.filter(line => line.entry.status === "manual" && !busy(line))
   const providerAllMachinesWaiting = matchingUpdatesAcrossMachines(view.lines, providerLines, busy)
-  const providerApplying = providerLines.length - providerReady.length
+  const providerApplying = providerLines.filter(busy).length
 
   const lineActions = (line: ComponentUpdateLine, primary: boolean) => {
     const { entry } = line
@@ -186,6 +245,15 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
         </div>
       )
     }
+    if (entry.status === "manual") {
+      const instruction = entry.manualInstruction?.trim() || null
+      return rowMenu || instruction ? (
+        <div className="software-update-actions">
+          {rowMenu}
+          {instruction ? <CopyManualCommandButton command={instruction} name={name} className={buttonClass} /> : null}
+        </div>
+      ) : null
+    }
     return rowMenu ? <div className="software-update-actions">{rowMenu}</div> : null
   }
 
@@ -193,11 +261,12 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
     const { entry } = line
     const name = componentName(entry.componentId)
     const failure = failureOf(line)
+    const manual = !busy(line) && !failure && entry.status === "manual"
     return (
       <SettingsRow
         key={entry.installId}
         label={`${name} ${versions(line)}`}
-        detail={failure ? <span role="status" className="software-update-error" data-update-failure={entry.installId}>{failure}</span> : undefined}
+        detail={failure ? <span role="status" className="software-update-error" data-update-failure={entry.installId}>{failure}</span> : manual ? manualUpdateDetail(entry) : undefined}
         action={lineActions(line, false)}
         className="settings-kernel-management-row software-update-row"
         data-update-line={entry.installId}
@@ -290,12 +359,16 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
                       >
                         {charioxFailure ? "Retry" : "Update"}
                       </ActionButton>
+                    ) : charioxManualInstruction ? (
+                      <CopyManualCommandButton command={charioxManualInstruction} name="Chariox" className="button-secondary" />
                     ) : null}
                   </div>
                 )}
               </div>
               {charioxFailure ? (
                 <span role="status" className="software-update-error" data-update-failure={charioxLine.entry.installId}>{charioxFailure}</span>
+              ) : charioxManual ? (
+                <p className="software-update-note">{manualUpdateDetail(charioxLine.entry)}</p>
               ) : (
                 <p className="software-update-note">The machine restarts Chariox; running agents continue.</p>
               )}
@@ -313,7 +386,7 @@ export const SoftwareUpdate = memo(function SoftwareUpdate({
               <h3 className="choice-section-label device-settings-section">Providers</h3>
               <div className="settings-kernels" aria-label="Providers">
                 <SettingsRow
-                  label={countSummary(providerReady.length, providerApplying)}
+                  label={countSummary(providerAutoWaiting.length, providerManualWaiting.length, providerApplying)}
                   action={providerLines.some(line => updatable(line.entry)) ? (
                     <div className="software-update-actions">
                       {ownMachinesCount > 1 ? (
