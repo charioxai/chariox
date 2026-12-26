@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Brokered coding harness supervisor (`capabilities.harnesses`).
 //!
 //! Supports two Stage 1 execution scopes:
@@ -2507,5 +2510,330 @@ mod teardown_failure_tests {
                 other => panic!("{label}: expected SyncBackPartialFailure, got {other:?}"),
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn row_2456_linux_busy_machine_churn_does_not_fail_teardown_or_shadow_abnormal_subreaper() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ProcessChurnGuard {
+            stop: Arc<AtomicBool>,
+            workers: Vec<std::thread::JoinHandle<()>>,
+        }
+
+        impl ProcessChurnGuard {
+            fn start(worker_count: usize) -> Self {
+                let stop = Arc::new(AtomicBool::new(false));
+                let mut workers = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    let stop_worker = Arc::clone(&stop);
+                    workers.push(std::thread::spawn(move || {
+                        while !stop_worker.load(Ordering::Relaxed) {
+                            if let Ok(mut child) = std::process::Command::new("/bin/true").spawn() {
+                                let _ = child.wait();
+                            }
+                        }
+                    }));
+                }
+                std::thread::sleep(Duration::from_millis(30));
+                Self { stop, workers }
+            }
+        }
+
+        impl Drop for ProcessChurnGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                for worker in self.workers.drain(..) {
+                    let _ = worker.join();
+                }
+            }
+        }
+
+        struct PidCleanupGuard(Option<u32>);
+        impl Drop for PidCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        let _churn = ProcessChurnGuard::start(6);
+
+        let tmp = ScopedTmp::new("row2456-busy-churn");
+        let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+        let workspace = tmp.path().join("workspace");
+        let staging_root = tmp.path().join("staging");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let grant = grants
+            .create_grant(CreateFolderGrant {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                label: "Busy Machine Churn".to_string(),
+                root_path: workspace.clone(),
+                access_mode: FolderAccessMode::ReadWrite,
+            })
+            .unwrap();
+        let supervisor = HarnessSupervisor::new(grants, staging_root).unwrap();
+
+        // Part A: Normal harness with a detached `setsid()` helper cancelled under heavy
+        // unrelated process churn must still tear down cleanly.
+        let normal_script = concat!(
+            "use POSIX qw(setsid); ",
+            "my $p = fork(); die unless defined $p; ",
+            "if ($p == 0) { ",
+            "  setsid(); ",
+            "  my $g = fork(); die unless defined $g; ",
+            "  if ($g == 0) { ",
+            "    open my $fh, '>', 'helper.pid' or die; ",
+            "    print $fh $$; close $fh; ",
+            "    exec '/bin/sleep', '30'; ",
+            "  } ",
+            "  exit 0; ",
+            "} ",
+            "exec '/bin/sleep', '30';"
+        );
+        let normal_handle = supervisor
+            .launch(HarnessRunRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                scope: HarnessScope::ApprovedFolders,
+                grant_id: Some(grant.grant_id.clone()),
+                requires_write: true,
+                app_data_dir: None,
+                program: PathBuf::from("/usr/bin/perl"),
+                args: vec!["-e".to_string(), normal_script.to_string()],
+                env: vec![],
+            })
+            .unwrap();
+        let helper_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < helper_deadline && !workspace.join("helper.pid").exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            workspace.join("helper.pid").exists(),
+            "detached helper should have started before cancellation"
+        );
+        supervisor
+            .cancel_run(&normal_handle.run_id)
+            .expect("normal cancel_run under unrelated process churn must succeed");
+
+        // Part B: Exact Row 2456 path — abnormal subreaper death with adopted descendant
+        // under active unrelated process churn MUST retain `"subreaper exited abnormally"`
+        // across cancel_run and revoke_grant retries (never failing with
+        // `"disappearing candidates"`).
+        let perl_script = concat!(
+            "use POSIX qw(setsid); ",
+            "my $p = fork(); die unless defined $p; ",
+            "if ($p == 0) { ",
+            "  setsid(); ",
+            "  my $g = fork(); die unless defined $g; ",
+            "  if ($g == 0) { ",
+            "    open my $fh, '>', 'orphan.pid' or die; ",
+            "    print $fh $$; close $fh; ",
+            "    exec '/bin/sleep', '30'; ",
+            "  } ",
+            "  exit 0; ",
+            "} ",
+            "while (!-s 'orphan.pid') { select(undef, undef, undef, 0.01); } ",
+            "exit 0;"
+        );
+        let handle = supervisor
+            .launch(HarnessRunRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                scope: HarnessScope::ApprovedFolders,
+                grant_id: Some(grant.grant_id.clone()),
+                requires_write: true,
+                app_data_dir: None,
+                program: PathBuf::from("/usr/bin/perl"),
+                args: vec!["-e".to_string(), perl_script.to_string()],
+                env: vec![],
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut orphan_pid: Option<u32> = None;
+        while Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(workspace.join("orphan.pid")) {
+                if let Ok(p) = raw.trim().parse::<u32>() {
+                    orphan_pid = Some(p);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _orphan_cleanup = PidCleanupGuard(Some(
+            orphan_pid.expect("detached descendant wrote orphan.pid"),
+        ));
+        std::thread::sleep(Duration::from_millis(60));
+
+        let sr_pid = {
+            let run_state = supervisor
+                .runs
+                .lock()
+                .unwrap()
+                .get(&handle.run_id)
+                .cloned()
+                .unwrap();
+            let lc = run_state.lifecycle.lock().unwrap();
+            let RunLifecycle::Running { process, .. } = &*lc else {
+                panic!("expected Running lifecycle");
+            };
+            let domain = process.domain();
+            domain.clear_cgroup_for_test();
+            domain
+                .subreaper_pid_for_test()
+                .expect("subreaper pid present")
+        };
+        assert_eq!(
+            unsafe { libc::kill(sr_pid as libc::pid_t, libc::SIGKILL) },
+            0
+        );
+        std::thread::sleep(Duration::from_millis(50));
+
+        let err1 = supervisor.cancel_run(&handle.run_id).unwrap_err();
+        assert!(
+            err1.to_string().contains("subreaper exited abnormally"),
+            "first cancel_run under churn must fail closed with abnormal subreaper death, got: {err1}"
+        );
+        let err2 = supervisor.cancel_run(&handle.run_id).unwrap_err();
+        assert!(
+            err2.to_string().contains("subreaper exited abnormally"),
+            "retry cancel_run under churn must retain abnormal subreaper failure, got: {err2}"
+        );
+        let err3 = supervisor
+            .revoke_grant("owner-1", &grant.grant_id)
+            .unwrap_err();
+        assert!(
+            err3.to_string().contains("subreaper exited abnormally"),
+            "retry revoke_grant under churn must retain abnormal subreaper failure, got: {err3}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn row_2456_linux_abnormal_subreaper_retry_retains_reason_even_when_domain_scan_fails() {
+        struct PidCleanupGuard(Option<u32>);
+        impl Drop for PidCleanupGuard {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0.take() {
+                    unsafe {
+                        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+
+        let tmp = ScopedTmp::new("row2456-abnormal-retry-scan-fail");
+        let grants = FolderGrantStore::open(&tmp.path().join("grants.sqlite")).unwrap();
+        let workspace = tmp.path().join("workspace");
+        let staging_root = tmp.path().join("staging");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let grant = grants
+            .create_grant(CreateFolderGrant {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                label: "Abnormal Subreaper Scan Fail".to_string(),
+                root_path: workspace.clone(),
+                access_mode: FolderAccessMode::ReadWrite,
+            })
+            .unwrap();
+        let supervisor = HarnessSupervisor::new(grants, staging_root).unwrap();
+
+        let perl_script = concat!(
+            "use POSIX qw(setsid); ",
+            "my $p = fork(); die unless defined $p; ",
+            "if ($p == 0) { ",
+            "  setsid(); ",
+            "  my $g = fork(); die unless defined $g; ",
+            "  if ($g == 0) { ",
+            "    open my $fh, '>', 'orphan.pid' or die; ",
+            "    print $fh $$; close $fh; ",
+            "    exec '/bin/sleep', '30'; ",
+            "  } ",
+            "  exit 0; ",
+            "} ",
+            "while (!-s 'orphan.pid') { select(undef, undef, undef, 0.01); } ",
+            "exit 0;"
+        );
+        let handle = supervisor
+            .launch(HarnessRunRequest {
+                owner_id: "owner-1".to_string(),
+                installation_id: "inst-1".to_string(),
+                scope: HarnessScope::ApprovedFolders,
+                grant_id: Some(grant.grant_id.clone()),
+                requires_write: true,
+                app_data_dir: None,
+                program: PathBuf::from("/usr/bin/perl"),
+                args: vec!["-e".to_string(), perl_script.to_string()],
+                env: vec![],
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut orphan_pid: Option<u32> = None;
+        while Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(workspace.join("orphan.pid")) {
+                if let Ok(p) = raw.trim().parse::<u32>() {
+                    orphan_pid = Some(p);
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _orphan_cleanup = PidCleanupGuard(Some(
+            orphan_pid.expect("detached descendant wrote orphan.pid"),
+        ));
+        std::thread::sleep(Duration::from_millis(60));
+
+        let sr_pid = {
+            let run_state = supervisor
+                .runs
+                .lock()
+                .unwrap()
+                .get(&handle.run_id)
+                .cloned()
+                .unwrap();
+            let lc = run_state.lifecycle.lock().unwrap();
+            let RunLifecycle::Running { process, .. } = &*lc else {
+                panic!("expected Running lifecycle");
+            };
+            let domain = process.domain();
+            domain.clear_cgroup_for_test();
+            domain
+                .subreaper_pid_for_test()
+                .expect("subreaper pid present")
+        };
+        assert_eq!(
+            unsafe { libc::kill(sr_pid as libc::pid_t, libc::SIGKILL) },
+            0
+        );
+        std::thread::sleep(Duration::from_millis(50));
+
+        let err1 = supervisor.cancel_run(&handle.run_id).unwrap_err();
+        assert!(
+            err1.to_string().contains("subreaper exited abnormally"),
+            "first cancel_run must record abnormal subreaper death, got: {err1}"
+        );
+
+        // Even if a subsequent domain scan fails (e.g. transient /proc error or surviving
+        // process), retries MUST still fail closed and retain the abnormal subreaper reason.
+        set_teardown_failure(&supervisor, &handle.run_id, true);
+        let err2 = supervisor.cancel_run(&handle.run_id).unwrap_err();
+        assert!(
+            err2.to_string().contains("subreaper exited abnormally"),
+            "retry cancel_run must retain abnormal subreaper failure despite domain scan error, got: {err2}"
+        );
+        let err3 = supervisor
+            .revoke_grant("owner-1", &grant.grant_id)
+            .unwrap_err();
+        assert!(
+            err3.to_string().contains("subreaper exited abnormally"),
+            "retry revoke_grant must retain abnormal subreaper failure despite domain scan error, got: {err3}"
+        );
     }
 }

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -148,6 +151,12 @@ struct DomainScan {
     unverified_reason: Option<String>,
 }
 
+struct ProcessSnapshot {
+    processes: BTreeMap<u32, ProcInfo>,
+    unstable: bool,
+    disappeared_pids: HashSet<u32>,
+}
+
 impl DomainScan {
     fn is_clean_and_stable(&self) -> bool {
         self.members.is_empty() && !self.unstable && self.unverified_reason.is_none()
@@ -178,12 +187,12 @@ impl ExecutionDomainHandle {
         let mut root_started = None;
         let mut subreaper_started = None;
         let mut ignored_zombies = HashSet::new();
-        if let Some((snapshot, _)) = snapshot_processes(&mut ignored_zombies) {
-            if let Some(root) = snapshot.get(&root_pid) {
+        if let Some(snapshot) = snapshot_processes(&mut ignored_zombies) {
+            if let Some(root) = snapshot.processes.get(&root_pid) {
                 root_started = Some(root.started.clone());
                 known_members.insert(root_pid, root.started.clone());
             }
-            if let Some(sr) = snapshot.get(&subreaper_pid) {
+            if let Some(sr) = snapshot.processes.get(&subreaper_pid) {
                 subreaper_started = Some(sr.started.clone());
             }
         }
@@ -209,8 +218,8 @@ impl ExecutionDomainHandle {
         let mut known_members = HashMap::new();
         let mut root_started = None;
         let mut ignored_zombies = HashSet::new();
-        if let Some((snapshot, _)) = snapshot_processes(&mut ignored_zombies) {
-            if let Some(root) = snapshot.get(&root_pid) {
+        if let Some(snapshot) = snapshot_processes(&mut ignored_zombies) {
+            if let Some(root) = snapshot.processes.get(&root_pid) {
                 root_started = Some(root.started.clone());
                 known_members.insert(root_pid, root.started.clone());
             }
@@ -530,7 +539,7 @@ impl ExecutionDomainHandle {
                 };
             }
         }
-        let Some((processes, unstable)) = snapshot_processes(known_dead_zombies) else {
+        let Some(snapshot) = snapshot_processes(known_dead_zombies) else {
             let mut fallback = Vec::new();
             if include_root && !root_reaped {
                 let state = self.state.lock().expect("domain lock poisoned");
@@ -575,8 +584,9 @@ impl ExecutionDomainHandle {
         self.collect_live_members_from_snapshot(
             include_root,
             root_reaped,
-            &processes,
-            unstable,
+            &snapshot.processes,
+            snapshot.unstable,
+            &snapshot.disappeared_pids,
             post_scan_root_valid,
             post_scan_subreaper_valid,
             pid_still_matches_started,
@@ -590,6 +600,7 @@ impl ExecutionDomainHandle {
         root_reaped: bool,
         processes: &BTreeMap<u32, ProcInfo>,
         mut unstable: bool,
+        disappeared_pids: &HashSet<u32>,
         post_scan_root_valid: bool,
         post_scan_subreaper_valid: bool,
         mut validate_parent: F,
@@ -598,7 +609,7 @@ impl ExecutionDomainHandle {
         F: FnMut(u32, &str) -> bool,
     {
         #[cfg(not(target_os = "linux"))]
-        let _ = post_scan_subreaper_valid;
+        let _ = (post_scan_subreaper_valid, disappeared_pids);
 
         let self_pid = std::process::id();
         let mut state = self.state.lock().expect("domain lock poisoned");
@@ -630,6 +641,10 @@ impl ExecutionDomainHandle {
         let mut root_owns_pgid = false;
         if !root_reaped {
             if let Some(rpid) = root_pid {
+                #[cfg(target_os = "linux")]
+                if disappeared_pids.contains(&rpid) {
+                    unstable = true;
+                }
                 if let Some(root_info) = processes.get(&rpid) {
                     let matches_live_root = !root_info.is_zombie
                         && state
@@ -659,6 +674,9 @@ impl ExecutionDomainHandle {
         #[cfg(target_os = "linux")]
         {
             if let Some(sr) = subreaper_pid {
+                if disappeared_pids.contains(&sr) {
+                    unstable = true;
+                }
                 if let Some(sr_info) = processes.get(&sr) {
                     let matches_live_sr = !sr_info.is_zombie
                         && state
@@ -677,6 +695,9 @@ impl ExecutionDomainHandle {
             if let Some(cg) = &state.cgroup {
                 for pid in cg.read_pids() {
                     if pid > 1 && pid != self_pid && Some(pid) != subreaper_pid {
+                        if disappeared_pids.contains(&pid) {
+                            unstable = true;
+                        }
                         domain_pids.insert(pid);
                     }
                 }
@@ -701,6 +722,10 @@ impl ExecutionDomainHandle {
         //    (completely independent of retired numeric root/subreaper PID/PGID anchors).
         for (&pid, expected_started) in &state.known_members {
             if pid > 1 && pid != self_pid {
+                #[cfg(target_os = "linux")]
+                if disappeared_pids.contains(&pid) {
+                    unstable = true;
+                }
                 if let Some(info) = processes.get(&pid) {
                     if info.started == *expected_started {
                         domain_pids.insert(pid);
@@ -1387,7 +1412,7 @@ mod platform {
                     let reason = reason.clone();
                     self.domain.retire_subreaper_anchor();
                     self.domain.retire_root_anchor();
-                    self.domain.terminate_all()?;
+                    let _ = self.domain.terminate_all();
                     if self.domain.has_verified_empty_cgroup() {
                         self.subreaper_state = SubreaperState::ReapedClean;
                         return Ok(self.build_saved_output());
@@ -3494,12 +3519,13 @@ fn macos_pid_in_seatbelt_domain(
     }
 }
 
-/// Snapshots live processes, returning `(process_map, unstable)` where `unstable == true`
-/// indicates an enumerated process disappeared or newly transitioned into a zombie before
-/// metadata/policy inspection could confirm quiescence.
-fn snapshot_processes(
-    known_dead_zombies: &mut HashSet<(u32, String)>,
-) -> Option<(BTreeMap<u32, ProcInfo>, bool)> {
+/// Snapshots live processes, returning `ProcessSnapshot` where `unstable == true`
+/// indicates an unreadable/malformed process record or (on macOS) a disappeared or newly
+/// transitioned zombie candidate. On Linux, PIDs that vanish cleanly (`ENOENT`/`ESRCH`)
+/// between `/proc` enumeration and reading `/proc/<pid>/stat` are reported in
+/// `disappeared_pids` so unrelated host process churn does not poison quiescence while
+/// disappearing tracked domain anchors/members still force a rescan.
+fn snapshot_processes(known_dead_zombies: &mut HashSet<(u32, String)>) -> Option<ProcessSnapshot> {
     #[cfg(not(target_os = "macos"))]
     let _ = known_dead_zombies;
 
@@ -3568,7 +3594,11 @@ fn snapshot_processes(
                 },
             );
         }
-        Some((out, unstable))
+        Some(ProcessSnapshot {
+            processes: out,
+            unstable,
+            disappeared_pids: HashSet::new(),
+        })
     }
 
     #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
@@ -3616,14 +3646,19 @@ fn snapshot_processes(
                 },
             );
         }
-        Some((out, false))
+        Some(ProcessSnapshot {
+            processes: out,
+            unstable: false,
+            disappeared_pids: HashSet::new(),
+        })
     }
 }
 
 #[cfg(target_os = "linux")]
-fn snapshot_linux_proc_root(proc_root: &Path) -> Option<(BTreeMap<u32, ProcInfo>, bool)> {
+fn snapshot_linux_proc_root(proc_root: &Path) -> Option<ProcessSnapshot> {
     let mut out = BTreeMap::new();
     let mut unstable = false;
+    let mut disappeared_pids = HashSet::new();
     for entry in std::fs::read_dir(proc_root).ok()? {
         let Ok(entry) = entry else {
             unstable = true;
@@ -3638,10 +3673,20 @@ fn snapshot_linux_proc_root(proc_root: &Path) -> Option<(BTreeMap<u32, ProcInfo>
         };
         let stat_bytes = match std::fs::read(proc_root.join(pid.to_string()).join("stat")) {
             Ok(bytes) => bytes,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || err.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                // Process exited and vanished between `/proc` directory enumeration and
+                // reading `stat`. Track its PID so disappearing members of THIS execution
+                // domain still mark the scan unstable, without letting unrelated short-lived
+                // host processes prevent quiescence.
+                disappeared_pids.insert(pid);
+                continue;
+            }
             Err(_) => {
-                // Either the enumerated PID disappeared mid-scan or its metadata was
-                // unreadable: mark unstable so teardown rescans / fails closed instead
-                // of mistaking an uninspected PID for quiescence.
+                // Non-vanished read error (e.g. EACCES, EPERM, EMFILE, EIO): fail closed so
+                // an unreadable live process is never mistaken for quiescence.
                 unstable = true;
                 continue;
             }
@@ -3652,7 +3697,11 @@ fn snapshot_linux_proc_root(proc_root: &Path) -> Option<(BTreeMap<u32, ProcInfo>
             unstable = true;
         }
     }
-    Some((out, unstable))
+    Some(ProcessSnapshot {
+        processes: out,
+        unstable,
+        disappeared_pids,
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -4288,8 +4337,9 @@ mod tests {
         let zombie_id = zombie_id.expect("unreaped child must become a macOS zombie");
 
         let mut known_dead_zombies = HashSet::new();
-        let (_, unstable_first) =
-            snapshot_processes(&mut known_dead_zombies).expect("first macOS process snapshot");
+        let unstable_first = snapshot_processes(&mut known_dead_zombies)
+            .expect("first macOS process snapshot")
+            .unstable;
         assert!(
             unstable_first,
             "first scan observing a newly-transitioned zombie PID {zpid} must mark unstable = true"
@@ -4304,8 +4354,9 @@ mod tests {
         // case an unrelated background process happens to exit at the same millisecond).
         let mut settled = false;
         for _ in 0..5 {
-            let (_, unstable_next) =
-                snapshot_processes(&mut known_dead_zombies).expect("follow-up snapshot");
+            let unstable_next = snapshot_processes(&mut known_dead_zombies)
+                .expect("follow-up snapshot")
+                .unstable;
             if !unstable_next {
                 settled = true;
                 break;
@@ -4337,7 +4388,9 @@ mod tests {
         let survivor_pid = survivor.id();
 
         let mut zombies = HashSet::new();
-        let (snap, _) = snapshot_processes(&mut zombies).expect("snapshot");
+        let snap = snapshot_processes(&mut zombies)
+            .expect("snapshot")
+            .processes;
         let survivor_started = snap
             .get(&survivor_pid)
             .expect("survivor in snapshot")
@@ -4571,11 +4624,13 @@ mod tests {
         // Post-scan revalidation detects `root_pid` no longer matches `root_started`
         // (`post_scan_root_valid == false`): MUST NOT seed `unrelated_pid` AND MUST mark
         // `unstable == true` so teardown rescans instead of declaring quiescence.
+        let no_disappeared = HashSet::new();
         let scan = domain.collect_live_members_from_snapshot(
             true,
             false,
             &processes,
             false,
+            &no_disappeared,
             false,
             false,
             |_, _| false,
@@ -4609,6 +4664,7 @@ mod tests {
                 false,
                 &processes,
                 false,
+                &no_disappeared,
                 true,
                 false,
                 |pid, started| pid == root_pid && started == test_started_ts(1000),
@@ -4721,11 +4777,13 @@ mod tests {
 
         // Post-scan validation: `root_pid` still matches ts 1000, while `mid_pid` no longer
         // matches ts 1500 (exited & PID reused mid-scan!).
+        let no_disappeared = HashSet::new();
         let scan = domain.collect_live_members_from_snapshot(
             true,
             false,
             &processes,
             false,
+            &no_disappeared,
             true,
             false,
             |pid, started| pid == root_pid && started == test_started_ts(1000),
@@ -4774,6 +4832,7 @@ mod tests {
             false,
             &processes,
             false,
+            &no_disappeared,
             true,
             false,
             |pid, started| {
@@ -4878,14 +4937,16 @@ mod tests {
             b"55555 (bad\xff\xfe)comm) S 123 456 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 987654321 0 0\n"
                 .to_vec();
         std::fs::write(pid_dir.join("stat"), &raw_stat).unwrap();
-        let (map, unstable) =
-            snapshot_linux_proc_root(&fake_proc).expect("snapshot fake proc root");
+        let snapshot = snapshot_linux_proc_root(&fake_proc).expect("snapshot fake proc root");
         let _ = std::fs::remove_dir_all(&fake_proc);
         assert!(
-            !unstable,
+            !snapshot.unstable,
             "non-UTF-8 comm bytes in /proc/<pid>/stat must NOT mark scan unstable"
         );
-        let info = map.get(&55555).expect("parsed non-UTF-8 stat entry");
+        let info = snapshot
+            .processes
+            .get(&55555)
+            .expect("parsed non-UTF-8 stat entry");
         assert_eq!(info.ppid, 123);
         assert_eq!(info.started, "987654321");
         assert!(!info.is_zombie);
@@ -5426,6 +5487,235 @@ mod tests {
                 && final_reaped.contains(&5002)
                 && final_reaped.contains(&5003),
             "all handed-off PIDs must be reaped: {final_reaped:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn row_2456_linux_domain_terminate_all_succeeds_under_unrelated_process_churn() {
+        struct ProcessChurnGuard {
+            stop: Arc<AtomicBool>,
+            workers: Vec<std::thread::JoinHandle<()>>,
+        }
+
+        impl ProcessChurnGuard {
+            fn start(worker_count: usize) -> Self {
+                let stop = Arc::new(AtomicBool::new(false));
+                let mut workers = Vec::with_capacity(worker_count);
+                for _ in 0..worker_count {
+                    let stop_worker = Arc::clone(&stop);
+                    workers.push(std::thread::spawn(move || {
+                        while !stop_worker.load(Ordering::Relaxed) {
+                            if let Ok(mut child) = std::process::Command::new("/bin/true").spawn() {
+                                let _ = child.wait();
+                            }
+                        }
+                    }));
+                }
+                std::thread::sleep(Duration::from_millis(30));
+                Self { stop, workers }
+            }
+        }
+
+        impl Drop for ProcessChurnGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                for worker in self.workers.drain(..) {
+                    let _ = worker.join();
+                }
+            }
+        }
+
+        let _churn = ProcessChurnGuard::start(6);
+
+        // A Linux execution domain whose anchors are retired and that has zero live members
+        // (e.g., retry after teardown failure or non-subreaper scan) MUST achieve a stable
+        // quiescent scan under heavy unrelated host process churn instead of failing with
+        // `(disappearing candidates)`.
+        let domain = ExecutionDomainHandle {
+            state: Arc::new(Mutex::new(ExecutionDomainState {
+                root_pid: None,
+                subreaper_pid: None,
+                subreaper_started: None,
+                subreaper_reaped_clean: false,
+                cgroup: None,
+                root_started: None,
+                known_members: HashMap::new(),
+                fail_teardown_for_test: false,
+                false_empty_scan_for_test: false,
+            })),
+        };
+        domain
+            .terminate_all()
+            .expect("empty Linux domain teardown must succeed under unrelated host process churn");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn row_2456_linux_proc_disappearance_classification_and_unreadable_stat_fail_closed() {
+        let fake_proc =
+            std::env::temp_dir().join(format!("chariox-row2456-fake-proc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_proc);
+
+        // 1. Live PID 55555 + disappeared PID 66666 (directory present, `stat` missing -> ENOENT):
+        //    `snapshot_linux_proc_root` must NOT mark global `unstable = true`, and must record
+        //    66666 in `disappeared_pids`.
+        std::fs::create_dir_all(fake_proc.join("55555")).unwrap();
+        std::fs::create_dir_all(fake_proc.join("66666")).unwrap();
+        std::fs::write(
+            fake_proc.join("55555").join("stat"),
+            b"55555 (live) S 1 55555 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 1000 0 0\n",
+        )
+        .unwrap();
+
+        let snap = snapshot_linux_proc_root(&fake_proc).expect("snapshot fake proc");
+        assert!(
+            !snap.unstable,
+            "ENOENT on an enumerated /proc/<pid>/stat must not mark global snapshot unstable"
+        );
+        assert!(
+            snap.disappeared_pids.contains(&66666),
+            "disappeared PID 66666 must be tracked in disappeared_pids"
+        );
+        assert!(snap.processes.contains_key(&55555));
+
+        // 2. When 66666 is unrelated to the domain, `collect_live_members_from_snapshot` stays
+        //    stable (`unstable == false`); when 66666 is a tracked domain anchor/member, the
+        //    scan MUST still be marked `unstable == true`.
+        let unrelated_domain = ExecutionDomainHandle {
+            state: Arc::new(Mutex::new(ExecutionDomainState {
+                root_pid: None,
+                subreaper_pid: None,
+                subreaper_started: None,
+                subreaper_reaped_clean: false,
+                cgroup: None,
+                root_started: None,
+                known_members: HashMap::new(),
+                fail_teardown_for_test: false,
+                false_empty_scan_for_test: false,
+            })),
+        };
+        let unrelated_scan = unrelated_domain.collect_live_members_from_snapshot(
+            true,
+            false,
+            &snap.processes,
+            snap.unstable,
+            &snap.disappeared_pids,
+            false,
+            false,
+            |_, _| false,
+        );
+        assert!(
+            !unrelated_scan.unstable,
+            "unrelated disappeared PID 66666 must not mark domain scan unstable"
+        );
+
+        let mut known_members = HashMap::new();
+        known_members.insert(66666, "900".to_string());
+        let tracked_member_domain = ExecutionDomainHandle {
+            state: Arc::new(Mutex::new(ExecutionDomainState {
+                root_pid: None,
+                subreaper_pid: None,
+                subreaper_started: None,
+                subreaper_reaped_clean: false,
+                cgroup: None,
+                root_started: None,
+                known_members,
+                fail_teardown_for_test: false,
+                false_empty_scan_for_test: false,
+            })),
+        };
+        let tracked_scan = tracked_member_domain.collect_live_members_from_snapshot(
+            true,
+            false,
+            &snap.processes,
+            snap.unstable,
+            &snap.disappeared_pids,
+            false,
+            false,
+            |_, _| false,
+        );
+        assert!(
+            tracked_scan.unstable,
+            "disappearing tracked known_member PID 66666 must mark domain scan unstable"
+        );
+
+        let root_domain = ExecutionDomainHandle {
+            state: Arc::new(Mutex::new(ExecutionDomainState {
+                root_pid: Some(66666),
+                subreaper_pid: None,
+                subreaper_started: None,
+                subreaper_reaped_clean: false,
+                cgroup: None,
+                root_started: Some("900".to_string()),
+                known_members: HashMap::new(),
+                fail_teardown_for_test: false,
+                false_empty_scan_for_test: false,
+            })),
+        };
+        let root_scan = root_domain.collect_live_members_from_snapshot(
+            true,
+            false,
+            &snap.processes,
+            snap.unstable,
+            &snap.disappeared_pids,
+            false,
+            false,
+            |_, _| false,
+        );
+        assert!(
+            root_scan.unstable,
+            "disappearing root anchor PID 66666 must mark domain scan unstable"
+        );
+
+        let subreaper_domain = ExecutionDomainHandle {
+            state: Arc::new(Mutex::new(ExecutionDomainState {
+                root_pid: None,
+                subreaper_pid: Some(66666),
+                subreaper_started: Some("900".to_string()),
+                subreaper_reaped_clean: false,
+                cgroup: None,
+                root_started: None,
+                known_members: HashMap::new(),
+                fail_teardown_for_test: false,
+                false_empty_scan_for_test: false,
+            })),
+        };
+        let sr_scan = subreaper_domain.collect_live_members_from_snapshot(
+            true,
+            false,
+            &snap.processes,
+            snap.unstable,
+            &snap.disappeared_pids,
+            false,
+            false,
+            |_, _| false,
+        );
+        assert!(
+            sr_scan.unstable,
+            "disappearing subreaper anchor PID 66666 must mark domain scan unstable"
+        );
+
+        // 3. Non-ENOENT/non-ESRCH read failure (EISDIR when `stat` is a directory, working
+        //    deterministically even as root) MUST still mark global snapshot `unstable = true`.
+        std::fs::create_dir_all(fake_proc.join("77777").join("stat")).unwrap();
+        let unreadable_snap =
+            snapshot_linux_proc_root(&fake_proc).expect("snapshot unreadable fake proc");
+        assert!(
+            unreadable_snap.unstable,
+            "non-ENOENT/ESRCH error reading /proc/<pid>/stat must still mark scan unstable"
+        );
+
+        // 4. Malformed `/proc/<pid>/stat` MUST still mark global snapshot `unstable = true`.
+        let _ = std::fs::remove_dir_all(fake_proc.join("77777"));
+        std::fs::create_dir_all(fake_proc.join("77777")).unwrap();
+        std::fs::write(fake_proc.join("77777").join("stat"), b"corrupt-stat").unwrap();
+        let malformed_snap =
+            snapshot_linux_proc_root(&fake_proc).expect("snapshot malformed fake proc");
+        let _ = std::fs::remove_dir_all(&fake_proc);
+        assert!(
+            malformed_snap.unstable,
+            "malformed /proc/<pid>/stat must still mark scan unstable"
         );
     }
 }
