@@ -440,7 +440,7 @@ fn invalid_request(
     (in_flight >= CONNECTION_INBOUND_REQUEST_LIMIT).then(|| {
         relay_error(
             "target_backpressure",
-            "local browser request queue is full",
+            "This machine is busy. Try again.",
             true,
         )
     })
@@ -552,5 +552,33 @@ mod tests {
         changing_deadline(false).await;
         eprintln!("case mp11_pending_io_observes_shortened_lease");
         changing_deadline(true).await;
+    }
+
+    #[test]
+    fn row_2579_local_browser_backpressure_uses_plain_wording() {
+        super::super::tests::large_stack(async {
+            let kernel = super::super::tests::Kernel::new();
+            let target = ClientTarget {
+                daemon_id: Some(kernel.direct.router.relay_config_snapshot().daemon_id),
+                daemon_alias: None,
+            };
+            assert!(invalid_request(
+                &kernel.direct,
+                "req-below-limit",
+                &target,
+                CONNECTION_INBOUND_REQUEST_LIMIT - 1,
+            )
+            .is_none());
+            let error = invalid_request(
+                &kernel.direct,
+                "req-at-limit",
+                &target,
+                CONNECTION_INBOUND_REQUEST_LIMIT,
+            )
+            .expect("saturated local browser connection should refuse with backpressure");
+            assert_eq!(error.code, "target_backpressure");
+            assert!(error.retryable);
+            assert_eq!(error.message, "This machine is busy. Try again.");
+        });
     }
 }

@@ -370,7 +370,7 @@ export class FakeKernel implements KernelLink {
   }
   private async respond<T>(request: KernelRequest): Promise<T> {
     this.requests.push(request)
-    if (this.busy) throw new KernelRefusal("local browser request queue is full")
+    if (this.busy) throw new KernelRefusal("This machine is busy. Try again.")
     if ("GrantAppAccount" in request) {
       // The kernel answers a refused grant with a resolved `AppRequestFailed`, and a bound one with the installation's account list.
       if (this.refuseAccount) return { AppRequestFailed: { code: "invalid_request" } } as T
