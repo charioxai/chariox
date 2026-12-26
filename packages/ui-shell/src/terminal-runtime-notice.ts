@@ -15,31 +15,17 @@ const terminalFailureNoticePatterns = [
   /^(?:unauthorized|invalid api key|api key (?:is )?invalid)\b/i,
 ]
 
+// Internal kernel plumbing and legacy single-word task-transition lines stay out of the conversation;
+// every other runtime notice the kernel writes is shown to the person as status unless it is an error or corrective reply.
 const terminalPaneSuppressedNoticePatterns = [
   /^A queued message from attachment `[^`]+` was added to agent `[^`]+` in session `[^`]+` as `[^`]+`\. Queue depth is now \d+\.$/i,
+  /^Attachment `[^`]+` (?:queued prompt|steered queued prompt|cancelled queued prompt|updated queued prompt|requested cancellation of active (?:remote )?prompt|updated configuration for session) /i,
+  /^Recovered accepted queued steer `[^`]+` from its exact worker receipt\.$/i,
+  /^Agent inbox: event \d+ from /i,
+  /^Event \d+ is durable and pending:/i,
+  // Task state is projected from agent_work (chip, goal bar, summary), so bare "<agent>: <state>." lines must not linger beside it.
+  /^.+: (?:Working|Waiting|Done|Paused|Idle)\.$/i,
 ]
-
-// G17: kernel lifecycle notices are public status.
-const terminalTaskStatusNoticePatterns = [
-  /^Blocked: /i,
-  /^Stopped from Health\.$/i,
-  /^.+: Worker connection (?:uncertain\. (?:Chariox|The kernel) is checking for reconnection\.|restored\.)$/i,
-  // A change of the agent's own settings: "Model changed to X, continuing." or "Model changes to X when this turn ends."
-  /^(?:provider|account|model|effort|mode|permission|directory) changed to .+(?:, continuing)?\.$/i,
-  /^(?:provider|account|model|effort|mode|permission|directory) changes to .+ when this turn ends\.$/i,
-  // Row 1809: an agent lost an account whose sign-in never worked.
-  /^Account ".+" could not sign in and was removed\. /,
-  // Row 325: turn-less Room and workspace notices from the kernel.
-  /^Chariox trusted .+ for Claude Code\.$/,
-  /^\/sudo <prompt> replaces \/meta\./,
-  /^Kernel storage (?:is full|has space again)\./,
-  /^The kernel stopped saving changes after a save whose outcome it could not confirm\./,
-  // Row 2144: the first start with OpenCode tools of the person's own takes minutes.
-  /^OpenCode is being prepared: /,
-]
-
-// The kernel narrates each task transition as "<agent>: <state>." Task state is projected from agent_work
-// (chip, goal bar, summary), so a transition line must not linger in the status strip beside it.
 
 // Nobody can say whether the agent has the message above it. The kernel's sentences stand in steer_delivery_notes.rs.
 const terminalSteerDeliveryNoticePatterns = [
@@ -68,15 +54,13 @@ export function terminalRuntimeNoticeEffect(message: string): TerminalRuntimeNot
     : "info"
 }
 
+function terminalRuntimeNoticeIsSuppressed(message: string): boolean {
+  return terminalPaneSuppressedNoticePatterns.some((pattern) => pattern.test(message))
+}
+
 export function terminalRuntimeNoticeShouldRenderInAgentPane(message: string): boolean {
   const trimmed = message.trim()
-  return trimmed.length > 0
-    && (terminalRuntimeNoticeEffect(trimmed) === "failure"
-      || terminalWorkflowCorrectiveOutcomePatterns.some((pattern) => pattern.test(trimmed))
-      || terminalRuntimeNoticeIsSteerDelivery(trimmed)
-      || terminalRuntimeNoticeIsPromptDelivery(trimmed)
-      || terminalRuntimeNoticeIsTaskStatus(trimmed))
-    && !terminalPaneSuppressedNoticePatterns.some((pattern) => pattern.test(trimmed))
+  return trimmed.length > 0 && !terminalRuntimeNoticeIsSuppressed(trimmed)
 }
 
 /** The machine names a permission by its stored value; the menus call the two "Full access" and "Ask first". */
@@ -85,7 +69,12 @@ export function terminalRuntimeNoticeText(message: string): string {
 }
 
 export function terminalRuntimeNoticeIsTaskStatus(message: string): boolean {
-  return terminalTaskStatusNoticePatterns.some((pattern) => pattern.test(message.trim()))
+  const trimmed = message.trim()
+  return trimmed.length > 0
+    && !terminalRuntimeNoticeIsSuppressed(trimmed)
+    && terminalRuntimeNoticeEntryRole(trimmed) === "status"
+    && !terminalRuntimeNoticeIsSteerDelivery(trimmed)
+    && !terminalRuntimeNoticeIsPromptDelivery(trimmed)
 }
 
 export function terminalRuntimeNoticeIsSteerDelivery(message: string): boolean {

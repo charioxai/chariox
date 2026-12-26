@@ -371,6 +371,40 @@ test("Row 1643: the conversation says a permission change in the words of the me
   assert.match(html, /Leave my word yolo alone/, "what a person wrote stays as written")
 })
 
+test("Row 2175: kernel notices about cost, time limits, sudo, sign-in and lost context render in the conversation while internal plumbing stays hidden", () => {
+  const notice = (entry_index: number, text: string) => ({ entry_index, entry: { kind: "notice", text } })
+  const turn = {
+    turn_id: "turn-2175", started_at_ms: Date.now() - 60_000, lifecycle: "completed",
+    user_prompt: { entry_index: 3, entry: { kind: "user_prompt", text: "Continue the work" } },
+    entries: [
+      notice(4, "Agent worker's time limit ends in about 5 minutes."),
+      notice(5, "Claude compaction failed. The next turn will start a new native session with the protected conversation handoff."),
+      notice(6, "Attachment `att-1` queued prompt `p1` for agent `a1`."),
+      notice(7, "Agent inbox: event 9 from parent (message)"),
+    ],
+  } as unknown as SessionHistoryOutlineTurn
+  const html = renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      transcript={{
+        turns: [turn],
+        notices: [
+          notice(1, "Instructions changed by you."),
+          notice(2, "Kernel restart ended a sudo window (fail closed); it may already have ended before restart. Any open work continues as a regular agent. Enter /sudo again with a fresh passkey to re-elevate."),
+        ],
+        blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null,
+      } as never}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  assert.match(html, /data-room-notices[^]*Instructions changed by you\./)
+  assert.match(html, /Kernel restart ended a sudo window/)
+  assert.match(html, /time limit ends in about 5 minutes\./)
+  assert.match(html, /Claude compaction failed\./)
+  assert.doesNotMatch(html, /Attachment `att-1` queued prompt/)
+  assert.doesNotMatch(html, /Agent inbox: event 9/)
+})
+
 test("row 1509: failed unresponsive turn explains why in plain words and clears running tool indicators at once", () => {
   const now = Date.now()
   const failedTurn = {
