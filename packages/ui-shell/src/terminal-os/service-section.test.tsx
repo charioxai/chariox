@@ -44,3 +44,10 @@ test("row 1869: phone ServiceSection row renders a trailing disclosure chevron s
     window.matchMedia = prevMatchMedia
   }
 })
+
+test("row 2124: phone Settings back button leaves room for its focus outline so neither the left nor bottom edge clips it", () => {
+  const backRule = phoneServiceStyles.match(/\.terminal-os \.settings-shell \[data-phone-page-back\] \{([^}]*)\}/)?.[1] ?? ""
+  assert.ok(backRule, "expected .settings-shell [data-phone-page-back] rule")
+  assert.match(backRule, /\bmargin:\s*var\(--density-pad-block\)\s+var\(--density-gap\);/, "back button keeps inset margin away from the left and bottom clip edges")
+  assert.match(phoneServiceStyles, /\.settings-shell \[data-phone-page-back\]:focus-visible \{[^}]*outline-offset:\s*calc\(var\(--px\)\s*\*\s*-2\)/, "inset focus outline never clips outside the back button")
+})

@@ -41,7 +41,8 @@ export const phoneServiceStyles = `
   .terminal-os .shell .settings-shell .status-row.software-update-row { min-height: calc(var(--px) * 44); }
   .terminal-os .shell .settings-shell .inner-panel-head { flex: none; }
   .terminal-os .settings-shell .inner-panel-tabs { flex: 1; min-height: 0; align-content: start; grid-auto-rows: max-content; overflow: auto; padding-bottom: var(--phone-prompt-reserve,4rem); }
-  .terminal-os .settings-shell [data-phone-page-back] { display: inline-flex; width: auto; align-self: flex-start; align-items: center; gap: var(--density-gap); flex: none; padding: 0 calc(var(--density-gap) * 2); margin: var(--density-pad-block) 0 0; background: transparent; color: var(--muted); font-weight: 500; }
+  .terminal-os .settings-shell [data-phone-page-back] { display: inline-flex; width: auto; align-self: flex-start; align-items: center; gap: var(--density-gap); flex: none; padding: 0 var(--density-gap); margin: var(--density-pad-block) var(--density-gap); background: transparent; color: var(--muted); font-weight: 500; }
+  .terminal-os .settings-shell [data-phone-page-back]:focus-visible { outline-offset: calc(var(--px) * -2); }
   .terminal-os .settings-shell [data-phone-page-back] .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); }
   .terminal-os [data-phone-page-back] .icon { transform: rotate(180deg); }
   .terminal-os .shell .settings-shell :is(.nav-row,.nav-row-trailing-action,.theme-card,summary,.settings-accounts-kernel,button:not(.settings-app-action),.button-compact.button-compact,input:not([type=checkbox]),select,.device-switch-row) { min-height: var(--touch-target); max-width: 100%; }
