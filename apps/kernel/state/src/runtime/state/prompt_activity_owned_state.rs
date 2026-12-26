@@ -1291,6 +1291,7 @@ impl KernelRuntimeOwnedState {
             }
         }
         self.active_turns.clear(provider_run_id);
+        crate::runtime::process_resources::set_open_tools_for_key(provider_run_id, false, false);
         let released_claim = self.prompt_workspace_claims.remove(provider_run_id);
         // Prompt state is mirrored before settlement history is appended. The active turn is
         // the reporter's barrier across that window, so publish a second change only after the
@@ -1525,10 +1526,13 @@ impl KernelRuntimeOwnedState {
             let mut prompt_activity = self.prompt_activity.write();
             if let Some(state) = prompt_activity.get_mut(provider_run_id) {
                 let opened = state.observe_provider_tool(merge_key, bytes);
+                let has_open_tools = !state.active_tools.is_empty();
                 drop(prompt_activity);
-                if opened {
-                    crate::runtime::process_resources::wake_for_key(provider_run_id);
-                }
+                crate::runtime::process_resources::set_open_tools_for_key(
+                    provider_run_id,
+                    has_open_tools,
+                    opened,
+                );
                 return;
             }
         }
@@ -1548,7 +1552,7 @@ impl KernelRuntimeOwnedState {
                     .map(|prompt| prompt.id().to_owned())
             });
         if let Some(prompt_id) = active_prompt_id {
-            let opened = {
+            let (opened, has_open_tools) = {
                 let mut prompt_activity = self.prompt_activity.write();
                 let entry = prompt_activity
                     .entry(provider_run_id.to_string())
@@ -1556,11 +1560,14 @@ impl KernelRuntimeOwnedState {
                 if entry.prompt_id.is_none() {
                     entry.prompt_id = Some(prompt_id);
                 }
-                entry.observe_provider_tool(merge_key, bytes)
+                let opened = entry.observe_provider_tool(merge_key, bytes);
+                (opened, !entry.active_tools.is_empty())
             };
-            if opened {
-                crate::runtime::process_resources::wake_for_key(provider_run_id);
-            }
+            crate::runtime::process_resources::set_open_tools_for_key(
+                provider_run_id,
+                has_open_tools,
+                opened,
+            );
         }
     }
 

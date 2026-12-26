@@ -384,6 +384,11 @@ impl ActiveTurnStore {
             (turn, replaced)
         };
         for replaced_turn in replaced {
+            crate::runtime::process_resources::set_open_tools_for_key(
+                &replaced_turn.provider_run_id,
+                false,
+                false,
+            );
             record_active_turn_clear(replaced_turn);
         }
         crate::runtime::process_resources::wake_for_key(&turn.provider_run_id);
@@ -487,6 +492,7 @@ impl ActiveTurnStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(provider_run_id);
+        crate::runtime::process_resources::set_open_tools_for_key(provider_run_id, false, false);
         if let Some(turn) = removed {
             record_active_turn_clear(turn);
         }
@@ -526,6 +532,11 @@ impl ActiveTurnStore {
         };
         let removed_count = removed.len();
         for turn in removed {
+            crate::runtime::process_resources::set_open_tools_for_key(
+                &turn.provider_run_id,
+                false,
+                false,
+            );
             record_active_turn_clear(turn);
         }
         removed_count

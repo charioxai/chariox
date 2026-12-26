@@ -1312,3 +1312,89 @@ fn row_2383_observe_provider_tool_signals_only_newly_opened_tools() {
     assert!(!activity.observe_provider_tool(Some("call-1"), &done_1));
     assert!(activity.observe_provider_tool(Some("call-2"), &open_2));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn row_2383_open_tool_caps_backoff_and_catches_late_busy_child() {
+    assert_eq!(
+        watch_interval_capped(u8::MAX, OPEN_TOOL_MAX_INTERVAL),
+        OPEN_TOOL_MAX_INTERVAL
+    );
+
+    let key = format!("open-tool-late-{:016x}", rand::random::<u64>());
+    let dir = crate::test_support::TestTempDir::new("open-tool-late");
+    let fifo = dir.path().join("go.fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(status.success(), "mkfifo failed");
+    // Blocking on a FIFO keeps the shell completely quiet (0% CPU, no child spawns)
+    // while waiting past IDLE_BACKOFF_TICKS, then starts a busy child once signalled.
+    let script = format!("read -r _ < {:?}; sh -c 'while :; do :; done' & wait", fifo);
+    let prepared = PreparedDomain::watchdog("open-tool-late-test", None, roomy());
+    let mut child = std::process::Command::new("/bin/sh")
+        .args(["-c", &script])
+        .spawn()
+        .unwrap();
+    let domain = prepared.start(child.id()).unwrap();
+    domain.bind_key(&key);
+    set_open_tools_for_key(&key, true, true);
+
+    let ready_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while samples_for_key(&key).is_empty() && std::time::Instant::now() < ready_deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Wait past IDLE_BACKOFF_TICKS so the watch reaches its capped 1 s
+    // open-tool backoff instead of 15 s.
+    std::thread::sleep(Duration::from_secs(5));
+    let capped_baseline = samples_for_key(&key)
+        .iter()
+        .map(|sample| sample.sampled_at_ms)
+        .max()
+        .unwrap_or(0);
+    let capped_count =
+        count_distinct_samples_after(&key, capped_baseline, Duration::from_millis(3200));
+    assert!(
+        (2..=5).contains(&capped_count),
+        "quiet open-tool watch should sample around 1 Hz cap (saw {capped_count} samples in 3.2s)"
+    );
+    let before_pids = samples_for_key(&key)
+        .into_iter()
+        .map(|sample| sample.pid)
+        .collect::<std::collections::BTreeSet<_>>();
+
+    // Now start a late busy child inside the open tool with no external wake.
+    let started_at = std::time::Instant::now();
+    std::fs::write(&fifo, "go\n").unwrap();
+    let detect_deadline = started_at + Duration::from_secs(2);
+    while !samples_for_key(&key)
+        .iter()
+        .any(|sample| !before_pids.contains(&sample.pid))
+    {
+        assert!(
+            std::time::Instant::now() < detect_deadline,
+            "open-tool watch failed to notice late-starting child within 2 s"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    // Once the late busy child starts, the watch snaps back to full 250 ms cadence.
+    let busy_baseline = samples_for_key(&key)
+        .iter()
+        .map(|sample| sample.sampled_at_ms)
+        .max()
+        .unwrap_or(0);
+    let seen = count_distinct_samples_after(&key, busy_baseline, Duration::from_millis(1600));
+
+    set_open_tools_for_key(&key, false, false);
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(domain);
+
+    assert!(
+        seen >= 4,
+        "watch did not hold full cadence after late busy child started (saw {seen} samples in 1.6s)"
+    );
+}
