@@ -201,6 +201,10 @@ struct CallServiceState {
     /// New modem calls that got no card because an answer ran and they might be its call listed again. Looked at once
     /// more when the answer is over.
     held_back: BTreeMap<(String, String), ModemCall>,
+    /// True when a modem signal reconciled while a tracked call had `acting == true` and therefore
+    /// skipped it. Cleared on the next reconcile so actions that finish afterward look at the modem
+    /// again and never leave a caller hang-up stuck as active (row 2094).
+    reconcile_skipped_acting: bool,
 }
 
 /// A ringing call whose card is not up yet, until this is dropped.
@@ -619,6 +623,7 @@ impl CallService {
                 modem_ended: BTreeSet::new(),
                 kernel_ended: BTreeSet::new(),
                 held_back: BTreeMap::new(),
+                reconcile_skipped_acting: false,
             }),
             changes: Default::default(),
             raising_cards: tokio::sync::watch::Sender::new(0),
