@@ -192,14 +192,29 @@ impl DaemonApp {
         change: &crate::git_observer::WorkspaceLiveSyncChange,
         target_results: &[WorkspaceLiveSyncTargetResult],
     ) {
+        let has_issue = target_results.iter().any(|target| {
+            target.path_results.iter().any(|path| {
+                matches!(
+                    path.status,
+                    crate::git_observer::WorkspaceLiveSyncApplyStatus::SkippedConflict
+                        | crate::git_observer::WorkspaceLiveSyncApplyStatus::FailedIo
+                )
+            })
+        });
+        let kind = if has_issue {
+            crate::history::RuntimeNoticeKind::Status
+        } else {
+            crate::history::RuntimeNoticeKind::Internal
+        };
         for message in crate::workspace_live_sync_journal::workspace_live_sync_notice_messages(
             change,
             target_results,
         ) {
-            self.record_notice(
+            self.record_notice_with_kind(
                 &change.session_id,
                 Some(&change.provider_run_id),
                 Vec::new(),
+                kind,
                 message,
             );
         }

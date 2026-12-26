@@ -721,7 +721,9 @@ async fn a_leased_turn_whose_provider_goes_quiet(next_home_prompt: &str) {
         ..
     } = event;
     assert!(
-        notices.iter().all(|notice| !notice.contains(" stopped: ")),
+        notices
+            .iter()
+            .all(|notice| !notice.message.contains(" stopped: ")),
         "the home tells it: {notices:?}"
     );
     assert!(

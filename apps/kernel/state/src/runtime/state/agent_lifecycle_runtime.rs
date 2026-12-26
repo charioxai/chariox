@@ -1333,7 +1333,7 @@ impl KernelRuntimeState {
                 serde_json::json!({"session_id": session.id(), "error": error.to_string()}),
             );
         }
-        self.owned.record_notice_for_agent(
+        self.owned.record_internal_notice_for_agent(
             target_room,
             None,
             Some(target.id()),
@@ -1463,7 +1463,7 @@ impl KernelRuntimeState {
                 Err(error) => {
                     let redacted =
                         crate::secret_redaction::redact_secrets(&error.to_string()).into_owned();
-                    state.owned.record_notice_for_agent(
+                    state.owned.record_internal_notice_for_agent(
                         &room,
                         None,
                         Some(&agent),
@@ -1891,7 +1891,7 @@ impl KernelRuntimeState {
                         .map(|(_, reason)| format!("{name} stopped: {reason}"))
                 })
                 .unwrap_or_else(|| super::agent_task_projection::task_status_notice(&task, &name));
-            self.owned.record_notice_for_agent(
+            self.owned.record_internal_notice_for_agent(
                 &task.room_id,
                 None,
                 Some(&task.agent_id),
@@ -2100,7 +2100,7 @@ impl KernelRuntimeState {
                     continue;
                 }
             };
-            self.owned.record_notice_for_agent(
+            self.owned.record_internal_notice_for_agent(
                 &task.room_id,
                 None,
                 Some(&task.agent_id),

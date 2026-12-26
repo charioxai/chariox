@@ -90,16 +90,19 @@ test("cli polling controller appends runtime notices", async () => {
   ])
 })
 
-test("cli polling controller suppresses queued prompt lifecycle notices", async () => {
+test("cli polling controller suppresses internal notices by notice_kind", async () => {
   const harness = createHarness({
     pollRuntimeNotices: async () => [
       {
-        message: "A queued message from attachment `attachment-4` was added to agent `agent-1` in session `session-1` as `prompt-7`. Queue depth is now 1.",
+        notice_kind: "internal",
+        message: "Attachment `attachment-4` queued prompt `prompt-7` for agent `agent-1`.",
       },
       {
+        notice_kind: "internal",
         message: "Attachment `attachment-1` steered queued prompt `prompt-4` to agent `agent-1`.",
       },
       {
+        notice_kind: "error",
         message: "Provider prompt dispatch failed: denied",
       },
     ],
@@ -227,7 +230,7 @@ function createHarness(options: {
   nextSession?: RuntimeSession
   providerRun?: RuntimeProviderRun | null
   pumpTerminalOutput?: () => Promise<TerminalOutputRecord[]>
-  pollRuntimeNotices?: () => Promise<{ message: string }[]>
+  pollRuntimeNotices?: () => Promise<{ notice_kind?: "status" | "error" | "internal"; message: string }[]>
   shouldRefreshAgentPanesForSessionChange?: (session: RuntimeSession) => boolean
   tryGetProviderRun?: (providerRunId: string) => Promise<RuntimeProviderRun | null>
   getWorkspaceLiveSyncStatus?: (sessionId: string) => Promise<WorkspaceLiveSyncStatus>

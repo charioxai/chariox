@@ -377,7 +377,7 @@ impl KernelRuntimeState {
         dispatch: &crate::app::KernelPromptAbortDispatch,
         error: &DaemonError,
     ) {
-        self.owned.record_notice(
+        self.owned.record_error_notice(
             &dispatch.session_id,
             Some(&dispatch.provider_run_id),
             self.owned

@@ -3270,6 +3270,8 @@ pub struct EventSubmitReceipt {
     pub stale: bool,
     /// Client-visible receipt, present only when this job recorded it.
     pub notice: Option<String>,
+    /// Classification of `notice` (`internal` for routine acceptance/pending receipts, `error` for steer conflict).
+    pub notice_kind: Option<crate::history::RuntimeNoticeKind>,
     /// The event, when the provider refused it and it is pending again.
     pub refused: Option<InboxEvent>,
 }
@@ -3294,6 +3296,7 @@ pub fn finish_provider_event_submit(
             steered: event.target_prompt_id.is_some(),
             stale: true,
             notice: None,
+            notice_kind: None,
             refused: None,
         }));
     }
@@ -3303,6 +3306,7 @@ pub fn finish_provider_event_submit(
             steered,
             stale: false,
             notice: None,
+            notice_kind: None,
             refused: None,
         }));
     }
@@ -3323,6 +3327,15 @@ pub fn finish_provider_event_submit(
         Outcome::Event(settled) => {
             let retired_refusal = settled.state == "expired" && state == "rejected";
             let refused = settled.state == "pending" || retired_refusal;
+            let notice_kind = (!retired_refusal).then(|| {
+                if state == "failed" {
+                    crate::history::RuntimeNoticeKind::Error
+                } else if matches!(settled.state.as_str(), "accepted" | "pending") {
+                    crate::history::RuntimeNoticeKind::Internal
+                } else {
+                    crate::history::RuntimeNoticeKind::Status
+                }
+            });
             Ok(Some(EventSubmitReceipt {
                 steered,
                 stale: false,
@@ -3333,6 +3346,7 @@ pub fn finish_provider_event_submit(
                         receipt_notice(&settled)
                     }
                 }),
+                notice_kind,
                 refused: refused.then_some(settled),
             }))
         }

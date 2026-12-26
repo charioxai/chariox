@@ -283,7 +283,7 @@ impl ProviderRunLivenessNotices {
         message: String,
     ) {
         let recipients = app.attachments.list_session_attachment_ids(session_id);
-        app.record_notice(session_id, Some(provider_run_id), recipients, message);
+        app.record_error_notice(session_id, Some(provider_run_id), recipients, message);
     }
 }
 

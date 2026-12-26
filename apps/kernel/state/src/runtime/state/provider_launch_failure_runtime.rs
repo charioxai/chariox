@@ -130,7 +130,7 @@ impl KernelRuntimeState {
                 let recipients = owned
                     .attachment_store
                     .list_session_attachment_ids(started.run.session_id());
-                owned.record_notice(
+                owned.record_error_notice(
                     started.run.session_id(),
                     Some(started.run.id()),
                     recipients,
@@ -210,7 +210,7 @@ impl KernelRuntimeState {
                                 let recipients = owned
                                     .attachment_store
                                     .list_session_attachment_ids(started.run.session_id());
-                                owned.record_notice(
+                                owned.record_error_notice(
                                     started.run.session_id(),
                                     Some(started.run.id()),
                                     recipients,

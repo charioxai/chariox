@@ -149,7 +149,7 @@ export function createCliPollingController(deps: CliPollingControllerDeps) {
         deps.recordDaemonActivity("runtime_notices")
         const safeNotices = Array.isArray(notices) ? notices : []
         for (const notice of safeNotices) {
-          if (!runtimeNoticeShouldRenderInAgentPane(notice.message)) {
+          if (!runtimeNoticeShouldRenderInAgentPane(notice)) {
             continue
           }
           if (deps.consumeHydratedNotice?.(notice.message)) {

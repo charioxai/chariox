@@ -461,7 +461,9 @@ fn remote_runtime_projection_records_output_and_completion_on_home_session() {
                     merge_key: Some("assistant-1".to_string()),
                     bytes: b"remote output".to_vec(),
                 }],
-                notices: vec!["remote notice".to_string()],
+                notices: vec![crate::transport::relay_peer::RelayProjectedNotice::status(
+                    "remote notice",
+                )],
                 completions: vec![projected_completion.clone(), projected_completion],
             },
         )

@@ -352,7 +352,7 @@ impl KernelRuntimeOwnedState {
                 .get_session(session_id)?
                 .active_provider_run_id()
                 .map(str::to_string);
-            self.record_notice(
+            self.record_internal_notice(
                 session_id,
                 active_provider_run_id.as_deref(),
                 recipient_attachment_ids,

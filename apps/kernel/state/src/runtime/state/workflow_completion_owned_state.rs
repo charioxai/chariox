@@ -409,7 +409,7 @@ impl KernelRuntimeOwnedState {
                     workflow_run_id,
                     workflow_node_run_id,
                 );
-                self.record_notice(
+                self.record_error_notice(
                     session_id,
                     provider_run_id,
                     self.attachment_store
@@ -458,6 +458,7 @@ impl KernelRuntimeOwnedState {
             self.workflow_record_failure(session_id, workflow_run_id, &failure);
             completion_notices.push((
                 None,
+                crate::history::RuntimeNoticeKind::Status,
                 format!(
                     "Workflow handoff validation warning on edge `{}`: {}",
                     warning.edge_id, warning.message
@@ -494,6 +495,7 @@ impl KernelRuntimeOwnedState {
             );
             completion_notices.push((
                 provider_run_id.map(str::to_string),
+                crate::history::RuntimeNoticeKind::Error,
                 format!(
                     "Workflow run `{workflow_run_id}` failed handoff validation on edge `{}`: {}",
                     failure.edge_id, failure.message
@@ -513,6 +515,7 @@ impl KernelRuntimeOwnedState {
             );
             completion_notices.push((
                 provider_run_id.map(str::to_string),
+                crate::history::RuntimeNoticeKind::Error,
                 format!(
                     "Workflow run `{workflow_run_id}` failed final output validation: {}",
                     failure.message
@@ -532,6 +535,7 @@ impl KernelRuntimeOwnedState {
             );
             completion_notices.push((
                 provider_run_id.map(str::to_string),
+                crate::history::RuntimeNoticeKind::Error,
                 format!(
                     "Workflow run `{workflow_run_id}` failed because the provider produced no structured output."
                 ),
@@ -573,11 +577,12 @@ impl KernelRuntimeOwnedState {
         let notice_recipient_ids = self
             .attachment_store
             .list_session_attachment_ids(session_id);
-        for (notice_provider_run_id, message) in completion_notices {
-            self.record_notice(
+        for (notice_provider_run_id, notice_kind, message) in completion_notices {
+            self.record_notice_with_kind(
                 session_id,
                 notice_provider_run_id.as_deref(),
                 notice_recipient_ids.clone(),
+                notice_kind,
                 message,
             );
         }
@@ -604,7 +609,7 @@ impl KernelRuntimeOwnedState {
                 |_| update.workflow_run.status_notice_suffix(),
                 |run| run.status_notice_suffix(),
             );
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             None,
             self.attachment_store

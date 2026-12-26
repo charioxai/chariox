@@ -3,19 +3,19 @@
 import type {
   TerminalOutputEntry,
 } from "./runtime-state.js"
-import { terminalRuntimeNoticeIsTaskStatus } from "../terminal-runtime-notice.js"
 
-type RenderableEntry = Pick<TerminalOutputEntry, "role" | "noticeReason" | "source" | "externalObservation" | "key" | "text">
+type RenderableEntry = Pick<TerminalOutputEntry, "role" | "noticeKind" | "noticeReason" | "source" | "externalObservation" | "key" | "text">
 
 export function terminalOutputEntryShouldRenderInAgentPane(
   entry: RenderableEntry,
 ): boolean {
-  return entry.role !== "status"
-    || entry.noticeReason !== undefined
-    || (entry.source !== "local_terminal_status"
-      && !entry.externalObservation
-      && entry.key.startsWith("runtime-notice:")
-      && terminalRuntimeNoticeIsTaskStatus(entry.text))
+  if (!entry || typeof entry !== "object") {
+    return false
+  }
+  if (entry.noticeKind !== undefined) {
+    return entry.noticeKind !== "internal"
+  }
+  return entry.role !== "status" || entry.noticeReason !== undefined
 }
 
 export function terminalOutputEntryShouldRenderInTurn(

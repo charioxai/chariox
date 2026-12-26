@@ -1118,7 +1118,7 @@ impl KernelRuntimeOwnedState {
         );
         self.note_prompt_settlement_requested(provider_run.id());
         let recipients = self.other_attachment_ids(session_id, attachment_id);
-        self.record_notice(
+        self.record_internal_notice(
             session_id,
             Some(provider_run.id()),
             recipients,

@@ -1,14 +1,9 @@
-const suppressedAgentPaneNoticePatterns = [
-  /^A queued message from attachment `[^`]+` was added to agent `[^`]+` in session `[^`]+` as `[^`]+`\. Queue depth is now \d+\.$/i,
-  /^Attachment `[^`]+` steered queued prompt `[^`]+` to agent `[^`]+`\.$/i,
-  /^Attachment `[^`]+` cancelled queued prompt `[^`]+` for agent `[^`]+`\.$/i,
-  /^Attachment `[^`]+` updated queued prompt `[^`]+` for agent `[^`]+`\.$/i,
-]
+import type { RuntimeNoticeRecord } from "./cli-types.js"
 
-export function runtimeNoticeShouldRenderInAgentPane(message: string): boolean {
-  const trimmed = message.trim()
-  return trimmed.length > 0
-    && !suppressedAgentPaneNoticePatterns.some((pattern) => pattern.test(trimmed))
+export function runtimeNoticeShouldRenderInAgentPane(
+  notice: Pick<RuntimeNoticeRecord, "message" | "notice_kind">,
+): boolean {
+  return notice.message.trim().length > 0 && notice.notice_kind !== "internal"
 }
 
 export type HydratedNoticeDeduplicator = {

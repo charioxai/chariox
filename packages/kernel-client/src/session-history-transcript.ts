@@ -266,6 +266,7 @@ export function hydrateSessionHistoryTranscriptEntries(
         })
         break
       case "notice":
+        if (pageEntry.entry.notice_kind === "internal") break
         appendTranscriptEntry("notice", pageEntry.entry.text, {
           ...entryOptions,
           ...identityOptions,

@@ -14,7 +14,7 @@ impl KernelRuntimeOwnedState {
     ) -> Result<WorkflowPromptDispatches, DaemonError> {
         let mut prepared = WorkflowPromptDispatches::default();
         for dispatch in dispatches {
-            self.record_notice(
+            self.record_internal_notice(
                 session_id,
                 None,
                 self.attachment_store

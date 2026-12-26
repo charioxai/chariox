@@ -279,7 +279,7 @@ export function createKernelEventController(deps: KernelEventControllerDeps) {
   const applyRuntimeNotices = (notices: RuntimeNoticeRecord[]) => {
     deps.recordDaemonActivity("kernel_runtime_notices")
     for (const notice of notices) {
-      if (!runtimeNoticeShouldRenderInAgentPane(notice.message)) {
+      if (!runtimeNoticeShouldRenderInAgentPane(notice)) {
         continue
       }
       if (deps.consumeHydratedNotice?.(notice.message)) {

@@ -1725,7 +1725,7 @@ impl KernelRuntimeOwnedState {
                     },
                     dispatches,
                 )) => {
-                    self.record_notice(
+                    self.record_internal_notice(
                         session_id,
                         None,
                         self.attachment_store

@@ -177,7 +177,9 @@ fn assert_home_run_identity(native: bool) {
                     merge_key: Some("worker-output".into()),
                     bytes: b"worker answer".to_vec(),
                 }],
-                notices: vec!["worker notice".into()],
+                notices: vec![crate::transport::relay_peer::RelayProjectedNotice::status(
+                    "worker notice",
+                )],
                 completions: if native {
                     vec![]
                 } else {

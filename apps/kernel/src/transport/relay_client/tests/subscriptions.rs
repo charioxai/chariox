@@ -2140,6 +2140,7 @@ async fn row_1362_relay_idle_and_non_replayable_events_do_not_grow_relay_events_
         agent_id: None,
         recipient_attachment_ids: vec![attachment_id.clone()],
         pending_recipient_attachment_ids: Vec::new(),
+        notice_kind: crate::history::RuntimeNoticeKind::Status,
         message,
     };
     super::super::events::emit_relay_event(
@@ -2306,6 +2307,7 @@ async fn row_1362_relay_event_runtime_bounds_oversized_relay_events_jsonl_on_sta
                     agent_id: None,
                     recipient_attachment_ids: vec!["attachment-a".to_string()],
                     pending_recipient_attachment_ids: Vec::new(),
+                    notice_kind: crate::history::RuntimeNoticeKind::Status,
                     message: payload.clone(),
                 }],
             },

@@ -62,6 +62,8 @@ function sessionHistoryFragmentIdentityMetadataMatches(
     && nullableField(left.observed_at_ms) === nullableField(right.observed_at_ms)
     && normalizedExternalObservation(left) === normalizedExternalObservation(right)
     && nullableField(left.source_attachment_id) === nullableField(right.source_attachment_id)
+    && nullableField(left.notice_kind) === nullableField(right.notice_kind)
+    && nullableField(left.notice_reason) === nullableField(right.notice_reason)
     && nullableField(left.timestamp_ms) === nullableField(right.timestamp_ms)
 }
 
@@ -96,6 +98,8 @@ export function cloneSessionHistoryEntry(entry: SessionHistoryEntry): SessionHis
     ...(entry.external_observation !== undefined ? { external_observation: entry.external_observation } : {}),
     ...(entry.source_attachment_id !== undefined ? { source_attachment_id: entry.source_attachment_id } : {}),
     ...(entry.attachments !== undefined ? { attachments: cloneSessionHistoryPromptAttachments(entry.attachments) } : {}),
+    ...(entry.notice_kind !== undefined ? { notice_kind: entry.notice_kind } : {}),
+    ...(entry.notice_reason !== undefined ? { notice_reason: entry.notice_reason } : {}),
     ...(entry.timestamp_ms !== undefined ? { timestamp_ms: entry.timestamp_ms } : {}),
   }
 }

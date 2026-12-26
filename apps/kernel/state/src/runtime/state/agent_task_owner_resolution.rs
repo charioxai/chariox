@@ -245,7 +245,7 @@ impl KernelRuntimeState {
                 "blocked_revision": task.blocked_revision, "error": error,
             }),
         );
-        self.owned.record_notice_for_agent(
+        self.owned.record_error_notice_for_agent(
             &task.room_id,
             None,
             Some(&task.agent_id),

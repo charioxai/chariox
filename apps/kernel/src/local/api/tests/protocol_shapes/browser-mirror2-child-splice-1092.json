@@ -3,8 +3,8 @@
     "MP-08",
     "MP-10"
   ],
-  "local_protocol": 1100,
-  "peer_protocol": 481,
+  "local_protocol": 1106,
+  "peer_protocol": 482,
   "allocation": "Local 1092 (relay peer unchanged): additive child_splice (a changed long list of children travels as the changed stretch)",
   "subscribe": {
     "KernelBrowser": {

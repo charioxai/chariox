@@ -104,3 +104,60 @@ fn deadline_notice_reason_survives_operational_history_and_wire_projection() {
         "acdd8edbb2ec54bfc38e4c79c42c000af67e4165691812f536e719b0575c2f9f"
     );
 }
+
+#[test]
+fn row2174_notice_kind_and_delivery_reasons_survive_operational_history_and_wire_projection() {
+    use crate::history::{
+        HistoryEvent, HistoryEventTurnContext, RuntimeNoticeKind, SessionHistoryEntry,
+        SessionHistoryNoticeReason,
+    };
+
+    let cases = [
+        (RuntimeNoticeKind::Status, None, "status", None),
+        (RuntimeNoticeKind::Error, None, "error", None),
+        (RuntimeNoticeKind::Internal, None, "internal", None),
+        (
+            RuntimeNoticeKind::Status,
+            Some(SessionHistoryNoticeReason::SteerUnconfirmed),
+            "status",
+            Some("steer_unconfirmed"),
+        ),
+        (
+            RuntimeNoticeKind::Status,
+            Some(SessionHistoryNoticeReason::PromptUnconfirmed),
+            "status",
+            Some("prompt_unconfirmed"),
+        ),
+    ];
+
+    for (index, (kind, reason, expected_kind, expected_reason)) in cases.into_iter().enumerate() {
+        let mut notice = SessionHistoryEntry::notice(
+            "room",
+            None,
+            Some("worker"),
+            "A message from agent-1 is waiting for worker, which you stopped.",
+        )
+        .with_notice_kind(kind);
+        if let Some(reason) = reason {
+            notice = notice.with_notice_reason(reason);
+        }
+        let recorded = HistoryEvent::transcript(
+            (index + 1) as u64,
+            &notice,
+            HistoryEventTurnContext {
+                session_id: Some("room".into()),
+                ..Default::default()
+            },
+        );
+        let restored = recorded.to_session_history_entry().unwrap();
+        assert_eq!(restored.notice_kind, Some(kind));
+        assert_eq!(restored.notice_reason, reason);
+        let wire = serde_json::to_value(restored).unwrap();
+        assert_eq!(wire["kind"], "notice");
+        assert_eq!(wire["notice_kind"], expected_kind);
+        assert_eq!(
+            wire.get("notice_reason").and_then(|v| v.as_str()),
+            expected_reason
+        );
+    }
+}
