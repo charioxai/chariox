@@ -790,92 +790,41 @@ impl KernelRuntimeState {
                 prepared.prompt.target_agent_id(),
             )?;
             owned.validate_goal_prompt(&prepared, agent_user)?;
-            // Row 2058: track pre-start prompt preparation so a Stop arriving while account or
-            // model discovery runs cancels promptly instead of waiting behind the whole start.
-            let mut prep_guard = (!prepared.force_queue
-                && !self.agent_has_active_prompt(
-                    &prepared.session_id,
-                    prepared.prompt.target_agent_id(),
-                )?)
-            .then(|| {
-                self.owned.provider_store.begin_preparing_prompt_start(
-                    &prepared.session_id,
-                    prepared.prompt.target_agent_id(),
-                )
-            });
-            let prep_cancel = prep_guard
-                .as_ref()
-                .map(|guard| guard.cancellation().clone());
-            let mut stopped_start = None;
-            let pre_start_result = async {
-                self.refresh_unknown_prompt_account(
-                    &prepared.session_id,
-                    prepared.prompt.target_agent_id(),
-                )
-                .await?;
-                self.resolve_prompt_agent_selection(
-                    &prepared.session_id,
-                    prepared.prompt.target_agent_id(),
-                )
-                .await
-            };
-            if let Some(cancel) = prep_cancel.as_ref() {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        stopped_start = prep_guard.as_ref().and_then(|guard| guard.stopped_by());
-                    }
-                    result = pre_start_result => {
-                        result?;
-                    }
-                }
-            } else {
-                pre_start_result.await?;
-            }
-            if stopped_start.is_none() {
-                stopped_start = prep_guard.as_ref().and_then(|guard| guard.stopped_by());
-            }
-            authorize()?;
-            // A submit that may queue never waits for a person: when the Vault is locked the
-            // prompt waits in the queue on the Room's unlock card.
-            let vault_use = if allow_queue {
-                super::runtime_vault_unlock_state::VAULT_ADMIT_PROMPT
-            } else {
-                "launch provider run"
-            };
-            let launch_wait = self
-                .owned
-                .prompt_state_owner
-                .provider_launch_wait()
-                .filter(|_| {
-                    !prepared.force_queue
-                        && self
-                            .owned
-                            .agent_store
-                            .get_agent(prepared.prompt.target_agent_id())
-                            .is_ok_and(|agent| agent.remote_execution().is_none())
+            let delegated_parent = self.delegated_prompt_parent()?;
+            // Admit the prompt's task before pre-start preparation so an early Stop cancels the
+            // task and returns AgentWorkUpdated (matching Stop during provider startup) instead of
+            // NothingToStop. A02 below withdraws the task if preparation or submission fails.
+            let admitted = self.owned.admit_agent_task(&prepared)?;
+            // Boxed: keeps the outer submission future small on deep call stacks.
+            let submission = Box::pin(async {
+                // Row 2058: track pre-start prompt preparation so a Stop arriving while account or
+                // model discovery runs cancels promptly instead of waiting behind the whole start.
+                let mut prep_guard = (!prepared.force_queue
+                    && !self.agent_has_active_prompt(
+                        &prepared.session_id,
+                        prepared.prompt.target_agent_id(),
+                    )?)
+                .then(|| {
+                    self.owned.provider_store.begin_preparing_prompt_start(
+                        &prepared.session_id,
+                        prepared.prompt.target_agent_id(),
+                    )
                 });
-            let awaiting_vault = if stopped_start.is_some() {
-                false
-            } else if launch_wait.is_some() {
-                prepared.prompt.set_launch_wait(launch_wait);
-                false
-            } else {
-                let prep_maintenance = async {
-                    self.limit_local_run_for_next_turn(
+                let prep_cancel = prep_guard
+                    .as_ref()
+                    .map(|guard| guard.cancellation().clone());
+                let mut stopped_start = None;
+                let pre_start_result = async {
+                    self.refresh_unknown_prompt_account(
                         &prepared.session_id,
                         prepared.prompt.target_agent_id(),
                     )
                     .await?;
-                    if !prepared.force_queue {
-                        self.retire_stale_local_run_for_next_turn(
-                            &prepared.session_id,
-                            prepared.prompt.target_agent_id(),
-                            true,
-                        )
-                        .await?;
-                    }
-                    Ok::<(), DaemonError>(())
+                    self.resolve_prompt_agent_selection(
+                        &prepared.session_id,
+                        prepared.prompt.target_agent_id(),
+                    )
+                    .await
                 };
                 if let Some(cancel) = prep_cancel.as_ref() {
                     tokio::select! {
@@ -883,58 +832,112 @@ impl KernelRuntimeState {
                         _ = cancel.cancelled() => {
                             stopped_start = prep_guard.as_ref().and_then(|guard| guard.stopped_by());
                         }
-                        result = prep_maintenance => {
+                        result = pre_start_result => {
                             result?;
                         }
                     }
                 } else {
-                    prep_maintenance.await?;
+                    pre_start_result.await?;
                 }
                 if stopped_start.is_none() {
                     stopped_start = prep_guard.as_ref().and_then(|guard| guard.stopped_by());
                 }
-                if stopped_start.is_some() {
+                authorize()?;
+                // A submit that may queue never waits for a person: when the Vault is locked the
+                // prompt waits in the queue on the Room's unlock card.
+                let vault_use = if allow_queue {
+                    super::runtime_vault_unlock_state::VAULT_ADMIT_PROMPT
+                } else {
+                    "launch provider run"
+                };
+                let launch_wait = self
+                    .owned
+                    .prompt_state_owner
+                    .provider_launch_wait()
+                    .filter(|_| {
+                        !prepared.force_queue
+                            && self
+                                .owned
+                                .agent_store
+                                .get_agent(prepared.prompt.target_agent_id())
+                                .is_ok_and(|agent| agent.remote_execution().is_none())
+                    });
+                let awaiting_vault = if stopped_start.is_some() {
+                    false
+                } else if launch_wait.is_some() {
+                    prepared.prompt.set_launch_wait(launch_wait);
                     false
                 } else {
-                    let refreshed = self
-                        .with_external_command_authority(authority)
-                        .refresh_project_prompt_provider(
+                    let prep_maintenance = async {
+                        self.limit_local_run_for_next_turn(
                             &prepared.session_id,
                             prepared.prompt.target_agent_id(),
-                            vault_use,
                         )
-                        .await;
-                    match refreshed {
-                        Err(error)
-                            if allow_queue
-                                && super::runtime_vault_unlock_state::is_vault_unlock_card_open(
-                                    &error,
-                                ) =>
-                        {
-                            true
+                        .await?;
+                        if !prepared.force_queue {
+                            self.retire_stale_local_run_for_next_turn(
+                                &prepared.session_id,
+                                prepared.prompt.target_agent_id(),
+                                true,
+                            )
+                            .await?;
                         }
-                        refreshed => {
-                            if let Some(PromptProviderStart::Stopped(by)) = refreshed? {
-                                stopped_start = Some(by);
+                        Ok::<(), DaemonError>(())
+                    };
+                    if let Some(cancel) = prep_cancel.as_ref() {
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => {
+                                stopped_start = prep_guard.as_ref().and_then(|guard| guard.stopped_by());
                             }
-                            false
+                            result = prep_maintenance => {
+                                result?;
+                            }
+                        }
+                    } else {
+                        prep_maintenance.await?;
+                    }
+                    if stopped_start.is_none() {
+                        stopped_start = prep_guard.as_ref().and_then(|guard| guard.stopped_by());
+                    }
+                    if stopped_start.is_some() {
+                        false
+                    } else {
+                        let refreshed = self
+                            .with_external_command_authority(authority)
+                            .refresh_project_prompt_provider(
+                                &prepared.session_id,
+                                prepared.prompt.target_agent_id(),
+                                vault_use,
+                            )
+                            .await;
+                        match refreshed {
+                            Err(error)
+                                if allow_queue
+                                    && super::runtime_vault_unlock_state::is_vault_unlock_card_open(
+                                        &error,
+                                    ) =>
+                            {
+                                true
+                            }
+                            refreshed => {
+                                if let Some(PromptProviderStart::Stopped(by)) = refreshed? {
+                                    stopped_start = Some(by);
+                                }
+                                false
+                            }
                         }
                     }
-                }
-            };
-            authorize()?;
-            let admitted = self.owned.admit_agent_task(&prepared)?;
-            let goal_waits = self.owned.goal_prompt_waits_in_queue(
-                &prepared,
-                awaiting_vault || prepared.prompt.launch_wait().is_some(),
-            )?;
-            // Until this submission ends, a Resume of the goal it starts must wait for it.
-            let _first_message = self.owned.goal_first_messages.send(prepared.prompt.id());
-            self.owned
-                .admit_goal_prompt(&mut prepared, goal_waits, agent_user)?;
-            let delegated_parent = self.delegated_prompt_parent()?;
-            // Boxed: keeps the outer submission future small on deep call stacks.
-            let submission = Box::pin(async {
+                };
+                authorize()?;
+                let goal_waits = self.owned.goal_prompt_waits_in_queue(
+                    &prepared,
+                    awaiting_vault || prepared.prompt.launch_wait().is_some(),
+                )?;
+                // Until this submission ends, a Resume of the goal it starts must wait for it.
+                let _first_message = self.owned.goal_first_messages.send(prepared.prompt.id());
+                self.owned
+                    .admit_goal_prompt(&mut prepared, goal_waits, agent_user)?;
                 authorize()?;
                 if let Some(stopped_by) = stopped_start
                     .or_else(|| prep_guard.as_ref().and_then(|guard| guard.stopped_by()))
