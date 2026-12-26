@@ -1,5 +1,26 @@
 # Pure workflow entry gates (MP-08 / MP-09 / MP-10 / MP-11)
 
+## Filter workflow entries in source
+
+Use `gate.when` for a simple filter. The kernel supplies the filter and computes its
+digests. The same source can be exported and applied on another kernel without a module upload.
+
+```js
+workflow.define({
+  alias: "triage",
+  gate: {when: {kind: "app_event", data: {priority: "high"}}}
+})
+```
+
+Specify a trigger kind (`app_event`, `workflow_notification`, `http`, `schedule` or
+`manual`), a nonempty object of data fields, or both. All conditions must match.
+Each named top-level field must be present and have the exact JSON value given.
+Extra fields are allowed. A match routes the original trigger data and prompt to
+the first entry node of the invoked endpoint. Other entries are recorded as
+dropped. Inspect the decision with `/workflow gate entry <workflow> <entry-id>`.
+
+## Write a custom WebAssembly gate
+
 `advisory` is an import-free Rust gate. It routes public critical/high facts to
 its first allowed entry node; other facts join a fixed summary window and the
 flush selects its second entry node. `batch_window_ms` is revisioned configuration.

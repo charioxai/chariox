@@ -36,6 +36,23 @@ pub fn cpu_limit_seconds(limits: &WorkflowCodeLimitsConfig) -> u64 {
     limits.script_timeout_ms.div_ceil(1000).max(1)
 }
 
+// The shorthand belongs to workflow source only. Stored workflows and clients still see
+// the same revisioned module/config pair as any other entry gate.
+fn parse_compiler_output(text: &str) -> serde_json::Result<WorkflowCodeCompilerOutput> {
+    use serde::de::Error;
+    let mut output: serde_json::Value = serde_json::from_str(text)?;
+    if let Some(gate) = output.pointer_mut("/definition/workflow/gate") {
+        if let Some(config) = gate.as_object_mut().filter(|g| g.contains_key("when")) {
+            let definition = chariox_app_runtime::workflow_gate::when::definition(std::mem::take(config))
+                .map_err(|e| serde_json::Error::custom(format!(
+                    "invalid workflow gate ({e}): use when with a trigger kind or nonempty data fields"
+                )))?;
+            *gate = serde_json::to_value(definition)?;
+        }
+    }
+    serde_json::from_value(output)
+}
+
 fn exited_due_to_cpu_cap(
     status: std::process::ExitStatus,
     cpu_time: Option<Duration>,
@@ -204,22 +221,21 @@ pub fn compile_workflow_code_source_with_parameters_and_schema_import_root(
             return Err(compiler_exit_error(output.status, &stderr, &stdout, limits));
         }
 
-        let compiler_output = serde_json::from_str::<WorkflowCodeCompilerOutput>(stdout.trim())
-            .map_err(|error| {
-                let error = error.to_string();
-                // Skills v2 removed the skill grant; a script written before that still names one.
-                let next_step = if error.contains("unknown variant `skill`") {
-                    ": delete the old entry and republish the script without the skill"
-                } else {
-                    ""
-                };
-                crate::DaemonError::LocalTransport {
-                    operation: "workflow_code.compile",
-                    message: format!(
-                        "failed to parse Node workflow-code compiler output: {error}{next_step}"
-                    ),
-                }
-            })?;
+        let compiler_output = parse_compiler_output(stdout.trim()).map_err(|error| {
+            let error = error.to_string();
+            // Skills v2 removed the skill grant; a script written before that still names one.
+            let next_step = if error.contains("unknown variant `skill`") {
+                ": delete the old entry and republish the script without the skill"
+            } else {
+                ""
+            };
+            crate::DaemonError::LocalTransport {
+                operation: "workflow_code.compile",
+                message: format!(
+                    "failed to parse Node workflow-code compiler output: {error}{next_step}"
+                ),
+            }
+        })?;
         if !compiler_output.schema_requests.is_empty() {
             if round == MAX_SCHEMA_RESOLUTION_ROUNDS {
                 break;
