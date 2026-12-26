@@ -2254,7 +2254,8 @@ export class Mirror2 {
     // so unused italic/weight preloads never stall required fonts or visible above-the-fold images.
     // A jumbo font (over two quiet packets even after subsetting, e.g. Google Symbols) follows the images too.
     const activeFontsBySlot = new Map();
-    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && entry.triedAt !== counts;
+    const now = Date.now();
+    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && (entry.triedAt !== counts || (entry.pendingUntil > 0 && now >= entry.pendingUntil));
     if (!kind || kind === 'font') {
       for (const [slot, world] of worlds) {
         const fontKeys = new Set();
@@ -2338,8 +2339,10 @@ export class Mirror2 {
   async resourceBody(world, url, maxBytes = RESOURCE_BYTES) {
     return this.host.browser?.responseBodies?.read(world, url, maxBytes) ?? null;
   }
-  resourcePending(world, url) {
-    return this.host.browser?.responseBodies?.isPending?.(world, url) === true;
+  resourcePendingUntil(world, url) {
+    const rb = this.host.browser?.responseBodies;
+    if (typeof rb?.pendingUntil === 'function') return rb.pendingUntil(world, url);
+    return rb?.isPending?.(world, url) === true ? Date.now() + 4_000 : 0;
   }
   async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false } = {}) {
     // Top-document element images: near the view first; the rest wait.
@@ -2352,7 +2355,8 @@ export class Mirror2 {
       // The view is re-measured only after a root/container scroll, a packet or a page load:
       // an idle long poll does not walk the page's images twice a second.
       const margin = viewportOnly ? 0 : NEAR_PX;
-      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}`;
+      const expiredPending = due.some(entry => entry.state === 'waiting' && entry.pendingUntil > 0 && Date.now() >= entry.pendingUntil);
+      stamp = `${stream.pageScroll}|${stream.scrollEpoch ?? 0}|${stream.issued}|${stream.loadedCount}|${stream.resources.size}|${Date.now() - stream.movedAt < SETTLE_MS}|${expiredPending}`;
       if (stamp === stream[stampKey]) return [];
       const view = await this.evaluate(world, `${world.ref}.nearImages(${margin})`);
       const elements = new Set(view.all), sized = list => list.map(([key, width, height]) => [key, [width, height]]);
@@ -2502,9 +2506,15 @@ export class Mirror2 {
     let body = await this.resourceBody(world, entry.url) ?? (unhashedUrl !== entry.url ? await this.resourceBody(world, unhashedUrl) : null);
     if (body) return body;
     // Do not fall back to Page.getResourceContent while the frame still has an in-flight
-    // response for this URL: Chromium returns partial bytes (e.g. a truncated progressive JPEG)
-    // that would pass magic-byte sniffing and stay cached permanently.
-    if (this.resourcePending(world, entry.url) || (unhashedUrl !== entry.url && this.resourcePending(world, unhashedUrl))) return undefined;
+    // response for this URL (bounded to INFLIGHT_FALLBACK_WAIT_MS and excluding endless
+    // multipart/x-mixed-replace streams): Chromium returns partial bytes (e.g. a truncated
+    // progressive JPEG) that would pass magic-byte sniffing and stay cached permanently.
+    const pendingUntil = Math.max(
+      this.resourcePendingUntil(world, entry.url),
+      unhashedUrl !== entry.url ? this.resourcePendingUntil(world, unhashedUrl) : 0,
+    );
+    if (pendingUntil > 0) { entry.pendingUntil = pendingUntil; return undefined; }
+    entry.pendingUntil = 0;
     // The response index itself proves this exact frame/document fetched
     // the URL. A cache miss retains the existing Resource Timing/tree gate.
     const loadedKeys = await page.loaded(), frameMap = loadedKeys.has(entry.key) ? null : await page.frames();

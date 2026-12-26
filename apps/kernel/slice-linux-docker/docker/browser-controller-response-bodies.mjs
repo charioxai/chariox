@@ -2,6 +2,10 @@
 // Bodies stay in Chromium until requested. No new fetch, headers or credentials.
 const MAX = 4096;
 export const MAX_RESPONSE_BODY_BYTES = 4 * 1024 * 1024;
+// Bound how long Mirror2 holds off Page.getResourceContent fallback for an in-flight
+// response: long enough for real progressive JPEGs to finish, short enough that a
+// stalled server still falls back to whatever bytes Chromium already buffered.
+export const INFLIGHT_FALLBACK_WAIT_MS = 4_000;
 // Chromium's default response cache is much larger than our reader. Keep two
 // readable bodies per session; eviction already uses the ordinary resource path.
 export const responseBufferLimits = Object.freeze({
@@ -12,6 +16,16 @@ const key = (...parts) => JSON.stringify(parts);
 const url = value => typeof value === 'string' && value.length <= 8192 && /^https?:\/\//.test(value);
 const cacheableStatus = status => status === undefined || (status >= 200 && status < 300 && status !== 204 && status !== 205 && status !== 206) || status === 304;
 const cacheableMethod = method => method !== 'HEAD' && method !== 'OPTIONS';
+const isEndlessStream = response => {
+  if (!response || typeof response !== 'object') return false;
+  if (typeof response.mimeType === 'string' && response.mimeType.toLowerCase().trimStart().startsWith('multipart/x-mixed-replace')) return true;
+  if (response.headers && typeof response.headers === 'object') {
+    for (const [name, value] of Object.entries(response.headers)) {
+      if (name.toLowerCase() === 'content-type' && typeof value === 'string' && value.toLowerCase().trimStart().startsWith('multipart/x-mixed-replace')) return true;
+    }
+  }
+  return false;
+};
 export class BrowserResponseBodies {
   constructor() { this.requests = new Map(); this.loaded = new Map(); this.frames = new Map(); this.settled = 0; }
   clear() { this.requests.clear(); this.loaded.clear(); this.frames.clear(); }
@@ -118,11 +132,15 @@ export class BrowserResponseBodies {
     if (typeof p?.requestId !== 'string') return;
     const id = key(sessionId, p.requestId);
     if (method === 'Network.requestWillBeSent' || method === 'Network.responseReceived') {
-      const entry = this.requests.get(id) ?? { sessionId, requestId: p.requestId, urls: new Set() };
+      const entry = this.requests.get(id) ?? { sessionId, requestId: p.requestId, urls: new Set(), startedAt: Date.now() };
       const address = p.request?.url ?? p.response?.url;
       if (url(address) && entry.urls.size < 8) entry.urls.add(address);
       if (typeof p.request?.method === 'string') entry.method = p.request.method.toUpperCase();
       if (typeof p.response?.status === 'number') entry.status = p.response.status;
+      if (method === 'Network.responseReceived' && !entry.stream && isEndlessStream(p.response)) {
+        entry.stream = true;
+        this.settled++;
+      }
       if (typeof p.frameId === 'string') entry.frameId = p.frameId;
       if (typeof p.loaderId === 'string') entry.loaderId = p.loaderId;
       if (typeof p.type === 'string') entry.type = p.type;
@@ -173,17 +191,23 @@ export class BrowserResponseBodies {
     if (!documentId || typeof world?.frame?.id !== 'string') return [];
     return [{ frameId: world.frame.id, loaderId: documentId }, ...this.sameOriginChildren(world).reverse()];
   }
-  isPending(world, address) {
+  pendingUntil(world, address, now = Date.now(), maxWaitMs = INFLIGHT_FALLBACK_WAIT_MS) {
     const list = this.candidates(world);
-    if (!list.length) return false;
+    if (!list.length) return 0;
     const allowed = new Set(list.map(c => key(c.frameId, c.loaderId)));
+    let until = 0;
     for (const entry of this.requests.values()) {
       if (entry.sessionId !== world.sessionId || !entry.frameId || !entry.loaderId) continue;
-      if (!cacheableMethod(entry.method) || !cacheableStatus(entry.status)) continue;
+      if (entry.stream || !cacheableMethod(entry.method) || !cacheableStatus(entry.status)) continue;
       if (!allowed.has(key(entry.frameId, entry.loaderId))) continue;
-      if (entry.urls.has(address)) return true;
+      if (!entry.urls.has(address)) continue;
+      const expiresAt = (entry.startedAt ?? now) + maxWaitMs;
+      if (expiresAt > now && expiresAt > until) until = expiresAt;
     }
-    return false;
+    return until;
+  }
+  isPending(world, address, now = Date.now(), maxWaitMs = INFLIGHT_FALLBACK_WAIT_MS) {
+    return this.pendingUntil(world, address, now, maxWaitMs) > 0;
   }
   async read(world, address, maxBytes = MAX_RESPONSE_BODY_BYTES) {
     const candidates = this.candidates(world);

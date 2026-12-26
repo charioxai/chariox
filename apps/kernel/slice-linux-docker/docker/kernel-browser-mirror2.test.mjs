@@ -9094,4 +9094,36 @@ test('materialize waits while an image request is in-flight instead of caching p
   assert.equal(afterFinish.length, 1, 'must emit image once loadingFinished arrives');
   assert.equal(Buffer.from(afterFinish[0].data_base64, 'base64').equals(fullJpeg), true, 'must emit complete JPEG bytes');
   assert.equal(getResourceContentCalls, 0);
+
+  // A hung download (loadingFinished never arrives) falls back to Page.getResourceContent once pendingUntil expires,
+  // even when loadedCount and settled never change.
+  const hungPhoto = 'https://www.debian.org/Pics/hung_photo.jpg';
+  stream.resources.set('r2', { key: 'r2', kind: 'image', url: hungPhoto, state: 'new', tries: 0, sent: false });
+  world.connection.send = async (method) => {
+    if (method === 'Page.getResourceTree') return { frameTree: { frame: { id: 'F' }, resources: [{ url: hungPhoto }] } };
+    if (method === 'Page.getResourceContent') {
+      getResourceContentCalls++;
+      return { base64Encoded: true, content: partialJpeg.toString('base64') };
+    }
+    throw new Error(`unexpected ${method}`);
+  };
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.loadedCount()')) return 3;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.nearImages(')) return { near: [['r2', 684, 420, 287280]], all: ['r2'], hidden: [] };
+    throw new Error(`unexpected eval ${expr}`);
+  };
+  obs('Network.requestWillBeSent', { requestId: 'req-hung', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: hungPhoto, method: 'GET' } });
+  obs('Network.responseReceived', { requestId: 'req-hung', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: hungPhoto, status: 200, mimeType: 'image/jpeg' } });
+  const beforeExpiry = await mirror.materialize(world, stream, null, 3);
+  assert.equal(beforeExpiry.length, 0, 'hung request still waits before bounded expiry');
+  assert.ok(stream.resources.get('r2').pendingUntil > Date.now(), 'waiting entry records pendingUntil');
+  // Expire the request timestamp and verify materialize retries and delivers the partial fallback bytes.
+  const reqEntry = [...bodies.requests.values()].find(e => e.requestId === 'req-hung');
+  reqEntry.startedAt = Date.now() - 10_000;
+  stream.resources.get('r2').pendingUntil = Date.now() - 1;
+  const afterExpiry = await mirror.materialize(world, stream, null, 3);
+  assert.equal(afterExpiry.length, 1, 'hung request must fall back after bounded wait instead of waiting forever');
+  assert.equal(Buffer.from(afterExpiry[0].data_base64, 'base64').equals(partialJpeg), true);
+  assert.equal(getResourceContentCalls, 1);
 });

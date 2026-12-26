@@ -115,3 +115,137 @@ test("streaming image waits for Network.loadingFinished instead of caching parti
   assert.equal(gotJpeg.length, FULL_JPEG.length, `expected complete ${FULL_JPEG.length} B JPEG, got ${gotJpeg.length} B`);
   assert.equal(gotJpeg.equals(FULL_JPEG), true, "mirrored JPEG bytes must match the complete response");
 });
+
+test("hung image download falls back to partial Page.getResourceContent bytes after bounded wait instead of staying empty forever", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "inflight-hung-")), apps = await mkdtemp(path.join(tmpdir(), "inflight-hung-apps-"));
+  let chunk1Sent;
+  const chunk1Ready = new Promise(resolve => { chunk1Sent = resolve; });
+  let activeResponse = null;
+  const server = createServer((request, response) => {
+    if (request.url === "/hung.jpg") {
+      activeResponse = response;
+      response.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": String(FULL_JPEG.length) });
+      // Send only the first 10 KB and never end the response (simulates a stalled/hung server).
+      response.write(FULL_JPEG.subarray(0, 10000), () => chunk1Sent());
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/html" });
+    response.end('<!doctype html><body><div id="holder">ready</div></body>');
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const host = new KernelBrowserHost(root, { appStorageRoot: apps });
+  t.after(async () => {
+    if (activeResponse && !activeResponse.destroyed) activeResponse.destroy();
+    await host.stop();
+    server.closeAllConnections();
+    server.close();
+    await rm(root, { recursive: true, force: true });
+    await rm(apps, { recursive: true, force: true });
+  });
+
+  const opened = await host.request({ op: "open", url: `http://127.0.0.1:${port}/` });
+  const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(opened.tab_id).target_id);
+  for (let i = 0; i < 200; i++) {
+    const ready = await connection.send("Runtime.evaluate", { expression: "location.protocol === 'http:' && document.readyState === 'complete'", returnByValue: true }, sessionId).catch(() => null);
+    if (ready?.result?.value === true) break;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  const { subscription_id } = await host.request({ op: "mirror_subscribe", tab_id: opened.tab_id, generation: opened.generation, device_scale_factor: 1, wire: 2 });
+  let sequence = 0, stream = Buffer.alloc(0);
+  const slices = new Map();
+  let gotJpeg = null;
+  const pull = async wait_ms => {
+    let packet = await host.request({ op: "mirror_next", subscription_id, generation: opened.generation, after_sequence: sequence, drift_nodes: [], wait_ms });
+    if (packet.sequence === sequence) return null;
+    sequence = packet.sequence;
+    if (packet.reset) stream = Buffer.alloc(0);
+    if (packet.encoding === "deflate") {
+      stream = Buffer.concat([stream, Buffer.from(packet.packet_base64, "base64")]);
+      const bytes = inflateRawSync(stream, { finishFlush: constants.Z_SYNC_FLUSH });
+      packet = { ...JSON.parse(bytes.subarray(bytes.length - packet.packet_bytes)), resources: packet.resources ?? [] };
+    }
+    for (const r of packet.resources ?? []) {
+      if (r.mime_type !== "image/jpeg") continue;
+      const prev = slices.get(r.key) ?? "";
+      const joined = r.offset ? prev + r.data_base64 : r.data_base64;
+      slices.set(r.key, joined);
+      if (!r.total || joined.length >= r.total) {
+        gotJpeg = Buffer.from(joined, "base64");
+        break;
+      }
+    }
+    return packet;
+  };
+
+  await pull(1000);
+  await connection.send("Runtime.evaluate", {
+    expression: '(() => { const img = document.createElement("img"); img.src = "/hung.jpg"; img.width = 320; img.height = 240; document.getElementById("holder").appendChild(img); })()',
+  }, sessionId);
+  await chunk1Ready;
+  await new Promise(r => setTimeout(r, 200));
+
+  // Wait past the 4 s bounded fallback window (while the TCP stream remains open forever).
+  for (const end = Date.now() + 9_000; Date.now() < end && !gotJpeg;) await pull(400);
+  assert.ok(gotJpeg, "hung image must fall back to buffered bytes after bounded wait instead of staying empty forever");
+  assert.equal(gotJpeg.length, 10000, `expected 10000 B partial JPEG fallback, got ${gotJpeg.length} B`);
+});
+
+test("multipart/x-mixed-replace endless stream is not held pending by in-flight guard", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "inflight-mjpeg-")), apps = await mkdtemp(path.join(tmpdir(), "inflight-mjpeg-apps-"));
+  let frameSent;
+  const frameReady = new Promise(resolve => { frameSent = resolve; });
+  let activeResponse = null;
+  const server = createServer((request, response) => {
+    if (request.url === "/webcam.mjpeg") {
+      activeResponse = response;
+      response.writeHead(200, { "Content-Type": "multipart/x-mixed-replace; boundary=frame", "Cache-Control": "no-cache" });
+      const part = Buffer.concat([
+        Buffer.from("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + BASE_JPEG.length + "\r\n\r\n"),
+        BASE_JPEG,
+        Buffer.from("\r\n--frame\r\n"),
+      ]);
+      response.write(part, () => frameSent());
+      return;
+    }
+    response.writeHead(200, { "Content-Type": "text/html" });
+    response.end('<!doctype html><body><div id="holder">ready</div></body>');
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const host = new KernelBrowserHost(root, { appStorageRoot: apps });
+  t.after(async () => {
+    if (activeResponse && !activeResponse.destroyed) activeResponse.destroy();
+    await host.stop();
+    server.closeAllConnections();
+    server.close();
+    await rm(root, { recursive: true, force: true });
+    await rm(apps, { recursive: true, force: true });
+  });
+
+  const opened = await host.request({ op: "open", url: `http://127.0.0.1:${port}/` });
+  const { connection, sessionId } = await host.browser.resolvePageTarget(host.tabs.get(opened.tab_id).target_id);
+  for (let i = 0; i < 200; i++) {
+    const ready = await connection.send("Runtime.evaluate", { expression: "location.protocol === 'http:' && document.readyState === 'complete'", returnByValue: true }, sessionId).catch(() => null);
+    if (ready?.result?.value === true) break;
+    await new Promise(r => setTimeout(r, 25));
+  }
+  const { subscription_id } = await host.request({ op: "mirror_subscribe", tab_id: opened.tab_id, generation: opened.generation, device_scale_factor: 1, wire: 2 });
+  let sequence = 0;
+  const pull = async wait_ms => {
+    const packet = await host.request({ op: "mirror_next", subscription_id, generation: opened.generation, after_sequence: sequence, drift_nodes: [], wait_ms });
+    if (packet.sequence !== sequence) sequence = packet.sequence;
+    return packet;
+  };
+  await pull(1000);
+  await connection.send("Runtime.evaluate", {
+    expression: '(() => { const img = document.createElement("img"); img.src = "/webcam.mjpeg"; img.width = 64; img.height = 64; document.getElementById("holder").appendChild(img); })()',
+  }, sessionId);
+  await frameReady;
+  await new Promise(r => setTimeout(r, 250));
+  await pull(400);
+  const rb = host.browser?.responseBodies;
+  const world = host.mirror?.streams?.get?.(subscription_id)?.world;
+  const url = `http://127.0.0.1:${port}/webcam.mjpeg`;
+  assert.equal(rb.isPending(world, url), false, "multipart/x-mixed-replace stream must not stay pending");
+});

@@ -192,4 +192,24 @@ test('isPending tracks in-flight GET responses per document and settled incremen
  obs('Network.loadingFailed',{requestId:'r2'});
  assert.equal(c.isPending(w,photo),false,'loadingFailed clears pending state');
  assert.ok(c.settled>settled1,'loadingFailed advances settled counter');
+
+ // Endless multipart/x-mixed-replace stream (e.g. MJPEG webcam) never fires loadingFinished:
+ // responseReceived must clear pending state immediately and bump settled.
+ const webcam='https://www.debian.org/webcam.mjpeg';
+ obs('Network.requestWillBeSent',{requestId:'rcam',frameId:'F',loaderId:'D1',type:'Image',request:{url:webcam,method:'GET'}});
+ assert.equal(c.isPending(w,webcam),true);
+ const settledBeforeStream=c.settled;
+ obs('Network.responseReceived',{requestId:'rcam',frameId:'F',loaderId:'D1',type:'Image',response:{url:webcam,status:200,mimeType:'multipart/x-mixed-replace',headers:{'Content-Type':'multipart/x-mixed-replace; boundary=frame'}}});
+ assert.equal(c.isPending(w,webcam),false,'multipart/x-mixed-replace stream must not stay pending');
+ assert.ok(c.settled>settledBeforeStream,'stream classification advances settled counter');
+
+ // Stalled/hung download stops being pending once the bounded fallback wait elapses.
+ const hung='https://www.debian.org/hung.jpg';
+ obs('Network.requestWillBeSent',{requestId:'rhung',frameId:'F',loaderId:'D1',type:'Image',request:{url:hung,method:'GET'}});
+ obs('Network.responseReceived',{requestId:'rhung',frameId:'F',loaderId:'D1',type:'Image',response:{url:hung,status:200,mimeType:'image/jpeg'}});
+ const until=c.pendingUntil(w,hung);
+ assert.ok(until>Date.now(),'hung request returns future pendingUntil timestamp');
+ assert.equal(c.isPending(w,hung,until-1),true,'still pending before bounded wait expires');
+ assert.equal(c.isPending(w,hung,until),false,'pending expires once bounded wait elapses');
+ assert.equal(c.pendingUntil(w,hung,until),0);
 });
