@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::*;
 use crate::config::UserCredentialConfig;
 use crate::config::UserCredentialVaultConfig;
@@ -862,7 +865,7 @@ fn locked_vault_status_survives_cold_restart() {
     assert_eq!(before_locked.cause, VaultLockCause::ManualLock);
 
     // Simulate a cold kernel restart: in-memory unlock and lock-reason caches start empty.
-    clear_all_chariox_encrypted_vault_unlocks().expect("clear in-memory state");
+    clear_chariox_encrypted_vault_unlock(&path).expect("clear in-memory state");
 
     let after = chariox_encrypted_vault_status(&path).expect("status after cold restart");
     assert!(!after.unlocked);
@@ -879,7 +882,7 @@ fn locked_vault_status_survives_cold_restart() {
         VaultUnlockLease::TtlMinutes(30),
     )
     .expect("vault should re-unlock");
-    clear_all_chariox_encrypted_vault_unlocks().expect("simulate cold restart while unlocked");
+    clear_chariox_encrypted_vault_unlock(&path).expect("simulate cold restart while unlocked");
     let after_restart =
         chariox_encrypted_vault_status(&path).expect("status after cold restart while unlocked");
     assert!(!after_restart.unlocked);
@@ -895,7 +898,7 @@ fn locked_vault_status_survives_cold_restart() {
             .locked,
         Some(restarted_locked)
     );
-    clear_all_chariox_encrypted_vault_unlocks().expect("simulate second cold restart");
+    clear_chariox_encrypted_vault_unlock(&path).expect("simulate second cold restart");
     assert_eq!(
         chariox_encrypted_vault_status(&path)
             .expect("status after second cold restart")
@@ -911,7 +914,7 @@ fn locked_vault_status_survives_cold_restart() {
     )
     .expect("vault should unlock before expiry");
     expire_chariox_encrypted_vault_for_test(&path);
-    clear_all_chariox_encrypted_vault_unlocks().expect("simulate cold restart after expiry");
+    clear_chariox_encrypted_vault_unlock(&path).expect("simulate cold restart after expiry");
     let after_expired =
         chariox_encrypted_vault_status(&path).expect("status after cold restart post-expiry");
     assert!(!after_expired.unlocked);
@@ -1071,7 +1074,10 @@ fn http_credential_echo_scrubs_every_injection_and_encoding() {
                     "base64": base64::engine::general_purpose::STANDARD.encode(secret_copy.as_bytes()),
                     "hex": hex_bytes(secret_copy.as_bytes()),
                     "url": url::form_urlencoded::byte_serialize(secret_copy.as_bytes()).collect::<String>()}).to_string();
-                let response = format!("HTTP/1.1 {status} Echo\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let response = format!(
+                    "HTTP/1.1 {status} Echo\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 stream.write_all(response.as_bytes()).unwrap();
                 request
             });

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
@@ -48,7 +51,7 @@ pub use vault::VaultLockReason;
 pub use vault::{adopt_vault_unlocks, hand_over_vault_unlocks};
 pub use vault::{
     change_chariox_encrypted_vault_passphrase, chariox_encrypted_vault_status,
-    chariox_vault_single_use_unlocked, clear_all_chariox_encrypted_vault_unlocks,
+    chariox_vault_single_use_unlocked, clear_chariox_encrypted_vault_unlock,
     clear_vault_unlock_at_start, create_or_reopen_vault_from_key_seed_marked,
     create_vault_from_key_seed, export_transferred_vault_snapshot,
     export_transferred_vault_snapshot_filtered, export_vault_key_seed,
@@ -851,7 +854,7 @@ impl RuntimeSecretService {
                 return Err(secret_error(
                     "credential_policy",
                     "a workspace secret needs a command or file destination".into(),
-                ))
+                ));
             }
         };
         let credential = self.credential(credential_id)?;
@@ -1150,7 +1153,9 @@ impl RuntimeSecretService {
         if !bound_origin_matches || binding.value_kind != crate::config::VaultValueKind::Secret {
             return Err(secret_error(
                 "credential_policy",
-                format!("this sign-in takes a Vault entry bound to the site {origin}; pick or create that one"),
+                format!(
+                    "this sign-in takes a Vault entry bound to the site {origin}; pick or create that one"
+                ),
             ));
         }
         // A person's entry allows Browser use; one `copy_for_use` made for the site allows Http.

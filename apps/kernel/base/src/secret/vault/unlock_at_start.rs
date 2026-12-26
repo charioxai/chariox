@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Machine-sealed "unlock at kernel start" for always-on kernels (phone, servers).
 //!
 //! When the owner explicitly approves unlock-at-start from a client, this module seals
@@ -418,7 +421,7 @@ mod tests {
         );
 
         // Simulate cold kernel restart: drop in-memory unlock table without revoking disk file.
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        clear_chariox_encrypted_vault_unlock(&vault_path).unwrap();
         assert!(
             !chariox_encrypted_vault_status(&vault_path)
                 .unwrap()
@@ -451,7 +454,7 @@ mod tests {
         unlock_chariox_encrypted_vault(&vault_path, passphrase, VaultUnlockLease::KernelShutdown)
             .unwrap();
         seal_vault_unlock_at_start(&vault_path, kernel_id, &private_key).unwrap();
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        clear_chariox_encrypted_vault_unlock(&vault_path).unwrap();
 
         // Wrong kernel_id -> fail closed
         assert!(restore_vault_unlock_at_start(&vault_path, "other-kernel", &private_key).is_err());
@@ -523,7 +526,7 @@ mod tests {
 
         // Replaying the old pre-rotation envelope against the rotated Vault must also fail closed
         fs::write(&envelope_path, &original).unwrap();
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        clear_chariox_encrypted_vault_unlock(&vault_path).unwrap();
         assert!(restore_vault_unlock_at_start(&vault_path, kernel_id, &private_key).is_err());
         assert!(
             !chariox_encrypted_vault_status(&vault_path)
