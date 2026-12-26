@@ -141,6 +141,23 @@ impl DaemonApp {
         )
     }
 
+    pub fn record_notice_with_kind(
+        &mut self,
+        session_id: &str,
+        provider_run_id: Option<&str>,
+        recipient_attachment_ids: Vec<String>,
+        notice_kind: crate::history::RuntimeNoticeKind,
+        message: impl Into<String>,
+    ) -> RuntimeNoticeRecord {
+        ProviderOutputFanout::new(self).record_notice_with_kind(
+            session_id,
+            provider_run_id,
+            recipient_attachment_ids,
+            notice_kind,
+            message,
+        )
+    }
+
     pub fn record_internal_notice(
         &mut self,
         session_id: &str,
