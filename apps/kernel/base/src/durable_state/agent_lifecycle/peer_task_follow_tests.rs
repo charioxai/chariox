@@ -216,6 +216,7 @@ fn peer_turn_ended_notifies_peer_followers_without_closing_delegate_obligations(
 #[test]
 fn peer_turn_ended_does_not_settle_or_fail_non_peer_recover_source() {
     let f = Fixture::new();
+    f.begin("p");
     // Record a failed PeerTurnEnded before a non-peer same-room subscription or unbound delegate.
     f.apply(Operation::PeerTurnEnded {
         room: "room".into(),
@@ -227,13 +228,17 @@ fn peer_turn_ended_does_not_settle_or_fail_non_peer_recover_source() {
     });
     // Non-peer subscribe on "child" must NOT recover the peer_only row.
     f.apply(Operation::Subscribe {
-        task: "task-1".into(),
-        prompt: "p1".into(),
-        registration: "non-peer-sub".into(),
-        source: "child".into(),
-        source_cursor: 0,
-        peer: false,
-        obligation: None,
+        task: "p".into(),
+        prompt: "p".into(),
+        registration: Registration {
+            id: "non-peer-sub".into(),
+            task_id: "p".into(),
+            source_id: "child".into(),
+            obligation_id: None,
+            source_cursor: 0,
+            live: true,
+            peer: false,
+        },
     });
     assert!(
         f.store
@@ -266,13 +271,17 @@ fn peer_turn_ended_does_not_settle_or_fail_non_peer_recover_source() {
         now: 11,
     });
     f.apply(Operation::Subscribe {
-        task: "task-1".into(),
-        prompt: "p1".into(),
-        registration: "non-peer-sub-after".into(),
-        source: "child".into(),
-        source_cursor: 0,
-        peer: false,
-        obligation: None,
+        task: "p".into(),
+        prompt: "p".into(),
+        registration: Registration {
+            id: "non-peer-sub-after".into(),
+            task_id: "p".into(),
+            source_id: "child".into(),
+            obligation_id: None,
+            source_cursor: 0,
+            live: true,
+            peer: false,
+        },
     });
     assert!(
         !f.store
