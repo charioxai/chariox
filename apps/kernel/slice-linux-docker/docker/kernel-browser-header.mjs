@@ -5,6 +5,12 @@ const MAX_RETRY_MS = 5000;
 const MAX_ENTRY_DOC_TARGETS = 64;
 const MAX_ENTRY_DOCS_PER_TARGET = 128;
 
+export function validFaviconPngBase64(value) {
+  return typeof value === 'string' && value.length >= 44 && value.length <= 21848 && /^iVBORw0KGgo[A-Za-z0-9+/]*={0,2}$/.test(value)
+    ? value
+    : null;
+}
+
 export function liveCommittedDocumentId(browser, targetId) {
   const doc = browser?.committedPageDocument?.(targetId)?.document_id
     ?? browser?.currentPageFrame?.(targetId)?.frame?.loaderId
@@ -43,17 +49,23 @@ export function knownCrossDocumentHistoryUrl(browser, targetId, candidateEntry, 
 }
 
 export class BrowserHeaderState {
-  constructor(changed, { tabHistory = null, isDeferred = null, onHistoryChanged = null } = {}) {
+  constructor(changed, { tabHistory = null, isDeferred = null, isLazyDeferred = null, deferredFavicon = null, onHistoryChanged = null, onFaviconChanged = null } = {}) {
     this.changed = changed;
     this.tabHistory = tabHistory;
     this.isDeferred = isDeferred;
+    this.isLazyDeferred = isLazyDeferred;
+    this.deferredFavicon = deferredFavicon;
     this.onHistoryChanged = onHistoryChanged;
+    this.onFaviconChanged = onFaviconChanged;
     this.tabs = new Map();
   }
   clear() { this.tabs.clear(); }
   invalidate(tabId) {
     const entry = this.tabs.get(tabId);
-    if (entry) entry.checked = -Infinity;
+    if (entry) {
+      entry.checked = -Infinity;
+      entry.iconChecked = -Infinity;
+    }
   }
   read(tab) { return this.tabs.get(tab.tab_id)?.value ?? empty(); }
   history(tabId) { return this.tabs.get(tabId)?.history; }
@@ -82,6 +94,25 @@ export class BrowserHeaderState {
       const key = JSON.stringify([tab.target_id, tab.document_id, tab.url]);
       let entry = this.tabs.get(tab.tab_id);
       if (entry?.key !== key) { entry = { key, checked: -Infinity, iconChecked: -Infinity, historyPending: false, iconPending: false, retry: null, retryMs: FIRST_RETRY_MS, value: empty() }; this.tabs.set(tab.tab_id, entry); }
+      const deferred = this.isDeferred?.(tab.tab_id) === true;
+      if (deferred) {
+        // Row 2372: unloaded deferred tabs never attach CDP sessions or poll tabGroups.favicon;
+        // serve their persisted icon and saved back/forward state directly.
+        const savedNav = this.isLazyDeferred?.(tab.tab_id) === true && this.tabHistory?.savedNavigationState
+          ? this.tabHistory.savedNavigationState(tab.tab_id)
+          : { can_go_back: false, can_go_forward: false };
+        const savedIcon = validFaviconPngBase64(this.deferredFavicon?.(tab.tab_id)) ?? null;
+        entry.checked = -Infinity;
+        entry.iconChecked = -Infinity;
+        Object.assign(entry.value, {
+          can_go_back: savedNav.can_go_back,
+          can_go_forward: savedNav.can_go_forward,
+          back_url: null,
+          forward_url: null,
+          favicon_png_base64: savedIcon,
+        });
+        continue;
+      }
       const interval = tab.tab_id === active ? 250 : 5000;
       const now = performance.now();
       // History is independent of a slow icon. Retired documents discard late
@@ -152,11 +183,23 @@ export class BrowserHeaderState {
         }
       }
       if (!entry.iconPending && now - entry.iconChecked >= interval) {
-        entry.iconPending = true;
-        entry.iconChecked = now;
-        void Promise.resolve().then(() => groups?.favicon?.(tab.target_id) ?? null)
-          .then(value => this.commit(tab.tab_id, entry, { favicon_png_base64: value }), () => {})
-          .finally(() => { entry.iconPending = false; });
+        const fallbackIcon = validFaviconPngBase64(this.deferredFavicon?.(tab.tab_id)) ?? null;
+        if (entry.value.favicon_png_base64 === null && fallbackIcon !== null) {
+          entry.value.favicon_png_base64 = fallbackIcon;
+        }
+        if (typeof groups?.favicon === 'function') {
+          entry.iconPending = true;
+          entry.iconChecked = now;
+          void Promise.resolve().then(() => groups.favicon(tab.target_id) ?? null)
+            .then(value => {
+              const nextIcon = value ?? validFaviconPngBase64(this.deferredFavicon?.(tab.tab_id)) ?? null;
+              const validLive = validFaviconPngBase64(value);
+              const prevIcon = entry.value.favicon_png_base64;
+              this.commit(tab.tab_id, entry, { favicon_png_base64: nextIcon });
+              if (validLive && validLive !== prevIcon) this.onFaviconChanged?.(tab.tab_id, validLive);
+            }, () => {})
+            .finally(() => { entry.iconPending = false; });
+        }
       }
     }
   }

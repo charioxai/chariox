@@ -120,7 +120,11 @@ export async function resolveDisplayTarget(host, command, native = false, wait =
  if(host.tabs.get(command.tab_id).document_id!==document_id){
   const {targetInfo}=await connection.send('Target.getTargetInfo',{targetId:target});current();
   const url=targetInfo.url||frame?.frame?.url||'';
-  Object.assign(host.tabs.get(command.tab_id),{document_id,url,title:targetInfo.title});await host.save();
+  if(host.deferredRestoreTabs?.has(command.tab_id)&&(!url||url==='about:blank')){
+   host.tabs.get(command.tab_id).document_id=document_id;
+  }else{
+   Object.assign(host.tabs.get(command.tab_id),{document_id,url,title:targetInfo.title});await host.save();
+  }
  }
  current();return {...host.tabs.get(command.tab_id),document_id};
 }

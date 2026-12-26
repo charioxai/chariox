@@ -7669,3 +7669,373 @@ test("Row 1764: over the machine's own line a sound request can be cancelled, a 
   input.end();
   await running;
 }));
+
+test("Row 2372: 8-tab cold start loads only front tab, keeps saved title/icon/history/mute/order without background CDP churn, and loads lazily for person or agent", () => using(async ({ host, sent, pages, connection }, root) => {
+  const icon1 = encodePng(16, 16, Buffer.alloc(16 * 16 * 4, 0x22));
+  const icon2 = encodePng(16, 16, Buffer.alloc(16 * 16 * 4, 0x44));
+  const icon5 = encodePng(16, 16, Buffer.alloc(16 * 16 * 4, 0xaa));
+  const icon8 = encodePng(16, 16, Buffer.alloc(16 * 16 * 4, 0xee));
+  const ids = Array.from({ length: 8 }, (_, i) => `host-tab-row2372-${i + 1}`);
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 4,
+    active_tab_id: ids[7],
+    groups: [{ tab_id: ids[3], label: "researcher" }],
+    window_layout: { width: 800, height: 600 },
+    tabs: [
+      { tab_id: ids[0], url: "https://site1.example/a", title: "Site One", favicon_png_base64: icon1, history_back: ["https://site1.example/prev"], history_forward: ["https://site1.example/next"] },
+      { tab_id: ids[1], url: "https://site2.example/video", title: "Muted Video", favicon_png_base64: icon2, muted: true },
+      { tab_id: ids[2], url: "https://site3.example/popup", title: "Popup Child", opener_tab_id: ids[0], favicon_png_base64: "not-a-valid-png" },
+      { tab_id: ids[3], url: "https://site4.example/agent", title: "Grouped Tab" },
+      { tab_id: ids[4], url: "https://site5.example/docs", title: "Docs Five", favicon_png_base64: icon5 },
+      { tab_id: ids[5], url: "https://site6.example/news", title: "News Six" },
+      { tab_id: ids[6], url: "https://site7.example/closeme", title: "Close Seven" },
+      { tab_id: ids[7], url: "https://site8.example/front", title: "Front Eight", favicon_png_base64: icon8 },
+    ],
+  }));
+
+  const attachedTargets = [];
+  const origFactory = host.browserFactory;
+  host.browserFactory = conn => {
+    const browser = origFactory(conn);
+    const origEnsure = browser.ensureTargetSession.bind(browser);
+    browser.ensureTargetSession = async (c, targetId, opts) => {
+      attachedTargets.push(targetId);
+      return origEnsure(c, targetId, opts);
+    };
+    const origResolve = browser.resolvePageTarget.bind(browser);
+    browser.resolvePageTarget = async (targetId, opts) => {
+      attachedTargets.push(targetId);
+      return origResolve(targetId, opts);
+    };
+    return browser;
+  };
+
+  await host.start();
+  let nativeActiveTarget = host.tabs.get(ids[7])?.target_id ?? null;
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === "Target.activateTarget" && params?.targetId) nativeActiveTarget = params.targetId;
+    return origSend(method, params, session);
+  };
+  const faviconCalls = [];
+  host.tabGroups = {
+    active: async () => nativeActiveTarget,
+    favicon: async targetId => { faviconCalls.push(targetId); return targetId === host.tabs.get(ids[7])?.target_id ? icon8 : null; },
+    sync: async () => {},
+    setMuted: async (_target, muted) => Boolean(muted),
+  };
+
+  const state = await host.request({ op: "state" });
+  const navUrls = () => sent.filter(m => m.method === "Page.navigate").map(m => m.params.url);
+
+  // 1. Only the front tab (#8) navigated at cold start; background tabs 1-7 stayed inert at about:blank.
+  assert.deepEqual(navUrls(), ["https://site8.example/front"], "only front tab #8 should load at cold start");
+  assert.deepEqual(state.tabs.map(t => t.tab_id), ids, "tab strip order must be preserved");
+  assert.equal(state.active_tab_id, ids[7], "active tab must be #8");
+
+  const bgTargets = new Set(ids.slice(0, 7).map(id => host.tabs.get(id).target_id));
+  const bgAttached = attachedTargets.filter(t => bgTargets.has(t));
+  assert.deepEqual(bgAttached, [], "cold start and state/window_layout restore must not attach CDP sessions to deferred background tabs");
+  assert.deepEqual(faviconCalls.filter(t => bgTargets.has(t)), [], "deferred background tabs must not poll tabGroups.favicon");
+
+  // 2. Saved title, valid icon, history bounds, mute, and opener metadata are preserved in state.
+  const t1 = state.tabs.find(t => t.tab_id === ids[0]);
+  const t2 = state.tabs.find(t => t.tab_id === ids[1]);
+  const t3 = state.tabs.find(t => t.tab_id === ids[2]);
+  const t5 = state.tabs.find(t => t.tab_id === ids[4]);
+  assert.equal(t1.url, "https://site1.example/a");
+  assert.equal(t1.title, "Site One");
+  assert.equal(t1.favicon_png_base64, icon1, "deferred tab must show saved favicon_png_base64");
+  assert.equal(t1.can_go_back, true, "deferred tab must keep saved can_go_back");
+  assert.equal(t1.can_go_forward, true, "deferred tab must keep saved can_go_forward");
+  assert.equal(t2.muted, true, "deferred tab must keep muted state");
+  assert.equal(t2.favicon_png_base64, icon2);
+  assert.equal(t3.opener_tab_id, ids[0], "deferred tab must keep opener_tab_id");
+  assert.equal(t3.favicon_png_base64, null, "invalid saved favicon must be rejected");
+  assert.equal(t5.favicon_png_base64, icon5);
+
+  // 3. Background media-pause / idle-freeze sweeps skip unloaded deferred tabs without touching CDP.
+  host.unwatchedMediaPauseMs = 0;
+  host.backgroundFreezeMs = 0;
+  for (const id of ids.slice(0, 7)) host.tabUnwatchedAt.set(id, Date.now() - 60_000);
+  await host.pauseUnwatchedMedia();
+  await host.freezeIdleBackground();
+  assert.deepEqual(attachedTargets.filter(t => bgTargets.has(t)), [], "idle background maintenance must skip unloaded deferred tabs");
+
+  // 4. tabs.json retains all saved URLs, titles, favicons, history, mute, and groups before visiting background tabs.
+  const persisted = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+  assert.equal(persisted.tabs.find(t => t.tab_id === ids[0])?.favicon_png_base64, icon1);
+  assert.deepEqual(persisted.tabs.find(t => t.tab_id === ids[0])?.history_back, ["https://site1.example/prev"]);
+  assert.equal(persisted.tabs.find(t => t.tab_id === ids[1])?.muted, true);
+  assert.equal(persisted.tabs.find(t => t.tab_id === ids[4])?.title, "Docs Five");
+
+  // 5. Closing an unvisited deferred tab (#7) never loads it.
+  await host.request({ op: "close", tab_id: ids[6], generation: state.generation });
+  assert.equal(navUrls().includes("https://site7.example/closeme"), false);
+
+  // 6. Person chooses deferred tab #2 via show_tab -> loads ONLY tab #2, keeps muted=true, leaves others unloaded.
+  await host.request({ op: "show_tab", tab_id: ids[1], generation: state.generation });
+  assert.equal(navUrls().includes("https://site2.example/video"), true, "show_tab loads chosen deferred tab");
+  assert.equal(host.tabs.get(ids[1]).muted, true, "resumed tab stays muted");
+  assert.equal(pages.get(host.tabs.get(ids[4]).target_id)?.url, "about:blank", "unvisited sibling #5 stays unloaded");
+
+  // 7. Agent snapshot on deferred tab #5 loads ONLY tab #5 and binds to committed document_id.
+  const t5Target = host.tabs.get(ids[4]).target_id;
+  const t5Blank = host.tabs.get(ids[4]).document_id;
+  let snapBinding = null;
+  const origNav = host.browser.navigate.bind(host.browser);
+  host.browser.navigate = async (...args) => {
+    const res = await origNav(...args);
+    const nextDoc = `${t5Blank}-committed`;
+    pages.get(t5Target).document_id = nextDoc;
+    return { ...res, document_id: nextDoc };
+  };
+  const origSnap = host.browser.snapshot.bind(host.browser);
+  host.browser.snapshot = async binding => { snapBinding = binding; return origSnap(binding); };
+  await host.request({ op: "snapshot", tab_id: ids[4], generation: state.generation, _agent_input: true });
+  assert.equal(pages.get(t5Target)?.url, "https://site5.example/docs");
+  assert.equal(snapBinding?.document_id, `${t5Blank}-committed`);
+  assert.equal(pages.get(host.tabs.get(ids[0]).target_id)?.url, "about:blank", "tab #1 still unloaded");
+}));
+
+test("Row 2372: real BrowserCdpClient keeps deferred background targets unattached across cold start, state polls, and close, then attaches on demand", () => using(async ({ host, sent, pages, connection }, root) => {
+  const icon = encodePng(16, 16, Buffer.alloc(16 * 16 * 4, 0x77));
+  const frontId = "host-tab-realcdp-front";
+  const bg1Id = "host-tab-realcdp-bg1";
+  const bg2Id = "host-tab-realcdp-bg2";
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 2,
+    active_tab_id: frontId,
+    tabs: [
+      { tab_id: frontId, url: "https://front.example/home", title: "Front Home" },
+      { tab_id: bg1Id, url: "https://bg1.example/stay", title: "Stay Deferred", favicon_png_base64: icon },
+      { tab_id: bg2Id, url: "https://bg2.example/close", title: "Close Deferred" },
+    ],
+  }));
+
+  await host.start();
+  const state1 = await host.request({ op: "state" });
+  const state2 = await host.request({ op: "state" });
+  const bg1Target = host.tabs.get(bg1Id).target_id;
+  const bg2Target = host.tabs.get(bg2Id).target_id;
+  const attachedIds = () => sent.filter(m => m.method === "Target.attachToTarget").map(m => m.params.targetId);
+
+  assert.equal(attachedIds().includes(bg1Target), false, "real BrowserCdpClient must not attach deferred bg1 during cold start or state polls");
+  assert.equal(attachedIds().includes(bg2Target), false, "real BrowserCdpClient must not attach deferred bg2 during cold start or state polls");
+  assert.equal(state2.tabs.find(t => t.tab_id === bg1Id)?.favicon_png_base64, icon);
+  assert.equal(state2.tabs.find(t => t.tab_id === bg1Id)?.title, "Stay Deferred");
+
+  // Closing bg2 works cleanly with its deferred document_id and never attaches a CDP session.
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    const res = await origSend(method, params, session);
+    return method === "Target.closeTarget" ? { success: true, ...res } : res;
+  };
+  await host.request({ op: "close", tab_id: bg2Id, generation: state1.generation });
+  assert.equal(pages.has(bg2Target), false, "deferred bg2 closes cleanly");
+  assert.equal(attachedIds().includes(bg2Target), false, "closing deferred bg2 must not attach a CDP session");
+
+  // Showing bg1 attaches and navigates it on demand.
+  await host.request({ op: "show_tab", tab_id: bg1Id, generation: state1.generation });
+  assert.equal(attachedIds().includes(bg1Target), true, "show_tab attaches deferred bg1 on demand");
+  assert.equal(sent.some(m => m.method === "Page.navigate" && m.params?.url === "https://bg1.example/stay"), true);
+}, { realCdp: true }));
+
+test("Row 2372: live favicon arrival persists to tabs.json and redacted secret URL persists neither title nor favicon", () => using(async ({ host, pages }, root) => {
+  const icon = encodePng(16, 16, Buffer.alloc(16 * 16 * 4, 0x33));
+  const secretIcon = encodePng(16, 16, Buffer.alloc(16 * 16 * 4, 0x99));
+  await host.protect({ values: ["super-secret-token"], targets: [], unknown: false });
+  const pub = await host.request({ op: "open", url: "https://public.example/page" });
+  const sec = await host.request({ op: "open", url: "https://secret.example/?token=super-secret-token" });
+  const pubTarget = host.tabs.get(pub.tab_id).target_id;
+  const secTarget = host.tabs.get(sec.tab_id).target_id;
+  pages.get(pubTarget).title = "Public Page";
+  pages.get(secTarget).title = "Secret Title";
+  host.tabGroups = {
+    active: async () => secTarget,
+    favicon: async targetId => (targetId === pubTarget ? icon : secretIcon),
+  };
+  await host.request({ op: "state" });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  await host.save();
+  const saved = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+  const savedPub = saved.tabs.find(t => t.tab_id === pub.tab_id);
+  const savedSec = saved.tabs.find(t => t.tab_id === sec.tab_id);
+  assert.equal(savedPub.favicon_png_base64, icon, "live favicon is persisted to tabs.json");
+  assert.equal(savedPub.title, "Public Page");
+  assert.equal(savedSec.url, "about:blank", "redacted URL saves as about:blank");
+  assert.equal(savedSec.title, undefined, "redacted URL must not persist title");
+  assert.equal(savedSec.favicon_png_base64, undefined, "redacted URL must not persist favicon");
+}));
+
+test("Row 2372: background display_subscribe never wakes deferred tab, crash mid-load preserves saved URL/title/icon, and waitForCommit handles deferred.navigated and concurrent joiner", () => using(async ({ host, sent, pages, connection }, root) => {
+  const prevDisplay = process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+  process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = "1";
+  try {
+    const iconA = encodePng(16, 16, Buffer.alloc(16 * 16 * 4, 0x55));
+    const tFront = "host-tab-edge-front";
+    const tBg = "host-tab-edge-bg";
+    const tSlow = "host-tab-edge-slow";
+    const tJoin = "host-tab-edge-join";
+    await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+      generation: 7,
+      active_tab_id: tFront,
+      tabs: [
+        { tab_id: tFront, url: "https://front.example/page", title: "Front" },
+        { tab_id: tBg, url: "https://bg.example/film", title: "BG Film", favicon_png_base64: iconA },
+        { tab_id: tSlow, url: "https://slow.example/page", title: "Slow Page" },
+        { tab_id: tJoin, url: "https://join.example/page", title: "Join Page" },
+      ],
+    }));
+
+    const state = await host.request({ op: "start" });
+    const bgTab = host.tabs.get(tBg);
+
+    // 1. Background display_subscribe must not wake or navigate deferred tBg.
+    let wakeCalls = 0;
+    const origWake = host.wakeTarget.bind(host);
+    host.wakeTarget = async targetId => {
+      if (targetId === bgTab.target_id) wakeCalls++;
+      return origWake(targetId);
+    };
+    const sub = await host.request({
+      op: "display_subscribe",
+      tab_id: tBg,
+      generation: state.generation,
+      codecs: ["png"],
+      bitrate: 1_000_000,
+      device_scale_factor: 1,
+    });
+    assert.equal(wakeCalls, 0, "background display_subscribe must not wake deferred tab");
+    assert.equal(sent.some(m => m.method === "Page.navigate" && m.params?.url === "https://bg.example/film"), false);
+    await host.request({ op: "unsubscribe", subscription_id: sub.subscription_id, generation: state.generation });
+
+    // 2. Crash/save mid-load before commit preserves saved URL, title, and icon in tabs.json.
+    const slowTab = host.tabs.get(tSlow);
+    const slowBlankDoc = slowTab.document_id;
+    host.browser.documentIdsByTarget ??= new Map();
+    host.browser.documentIdsByTarget.set(slowTab.target_id, slowBlankDoc);
+    const origSend = connection.send.bind(connection);
+    connection.send = async (method, params = {}, sessionId) => {
+      if (method === "Page.navigate" && sessionId === `session-${slowTab.target_id}`) {
+        return { frameId: slowTab.target_id, loaderId: "pending-loader" };
+      }
+      return origSend(method, params, sessionId);
+    };
+    await host.resumeDeferredRestore(tSlow);
+    assert.equal(host.deferredRestoreTabs.get(tSlow)?.navigated, true);
+    assert.equal(pages.get(slowTab.target_id)?.url, "about:blank");
+    await host.save();
+    const midLoadSaved = JSON.parse(await readFile(path.join(root, "tabs.json"), "utf8"));
+    assert.equal(midLoadSaved.tabs.find(t => t.tab_id === tSlow)?.url, "https://slow.example/page");
+    assert.equal(midLoadSaved.tabs.find(t => t.tab_id === tSlow)?.title, "Slow Page");
+
+    // 3. Snapshot arriving while deferred.navigated awaits whenDocumentMoves and binds to committed doc.
+    const moveCalls = [];
+    let resolveMove;
+    host.browser.whenDocumentMoves = (targetId, beforeDoc) => {
+      moveCalls.push([targetId, beforeDoc]);
+      return { promise: new Promise(resolve => { resolveMove = resolve; }), cancel() {} };
+    };
+    let snapBinding = null;
+    const origSnap = host.browser.snapshot.bind(host.browser);
+    host.browser.snapshot = async binding => { snapBinding = binding; return origSnap(binding); };
+    const pSnap = host.request({ op: "snapshot", tab_id: tSlow, generation: state.generation, _agent_input: true });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.deepEqual(moveCalls, [[slowTab.target_id, slowBlankDoc]]);
+    const committedSlowDoc = `${slowBlankDoc}-committed`;
+    pages.get(slowTab.target_id).url = "https://slow.example/page";
+    pages.get(slowTab.target_id).document_id = committedSlowDoc;
+    host.browser.documentIdsByTarget.set(slowTab.target_id, committedSlowDoc);
+    resolveMove(committedSlowDoc);
+    await pSnap;
+    assert.equal(snapBinding?.document_id, committedSlowDoc);
+
+    // 4. Concurrent waitForCommit joiner on a pending browser.navigate() commit must not stall in whenDocumentMoves.
+    moveCalls.length = 0;
+    const joinTab = host.tabs.get(tJoin);
+    const joinBlankDoc = joinTab.document_id;
+    host.browser.documentIdsByTarget.set(joinTab.target_id, joinBlankDoc);
+    let releaseJoinNav;
+    const origNav = host.browser.navigate.bind(host.browser);
+    host.browser.navigate = async (params, opts) => {
+      if (params.target_id === joinTab.target_id) {
+        await new Promise(resolve => { releaseJoinNav = resolve; });
+        const res = await origNav(params, opts);
+        const committed = `${joinBlankDoc}-committed`;
+        pages.get(joinTab.target_id).document_id = committed;
+        host.browser.documentIdsByTarget.set(joinTab.target_id, committed);
+        return { ...res, document_id: committed };
+      }
+      return origNav(params, opts);
+    };
+    let joinSnapBinding = null;
+    host.browser.snapshot = async binding => { joinSnapBinding = binding; return origSnap(binding); };
+    const pFirst = host.resumeDeferredRestore(tJoin, { waitForCommit: true });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    const t0 = Date.now();
+    const pJoin = host.request({ op: "snapshot", tab_id: tJoin, generation: state.generation, _agent_input: true });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    releaseJoinNav();
+    await Promise.all([pFirst, pJoin]);
+    assert.deepEqual(moveCalls, [], "post-commit pending joiner must not wait in whenDocumentMoves");
+    assert.ok(Date.now() - t0 < 1000, "post-commit pending joiner must not stall");
+    assert.equal(joinSnapBinding?.document_id, `${joinBlankDoc}-committed`);
+  } finally {
+    if (prevDisplay === undefined) delete process.env.CHARIOX_KERNEL_BROWSER_DISPLAY;
+    else process.env.CHARIOX_KERNEL_BROWSER_DISPLAY = prevDisplay;
+  }
+}));
+
+test("Row 2372: across restart, background playing audio stops without auto-resuming at cold start while mute state stays intact before and after lazy load", () => using(async ({ host, sent, pages, connection }, root) => {
+  const frontId = "host-tab-sound-front";
+  const loudBgId = "host-tab-sound-loud";
+  const mutedBgId = "host-tab-sound-muted";
+  await writeFile(path.join(root, "tabs.json"), JSON.stringify({
+    generation: 3,
+    active_tab_id: frontId,
+    tabs: [
+      { tab_id: frontId, url: "https://front.example/article", title: "Front Article" },
+      { tab_id: loudBgId, url: "https://music.example/stream", title: "Music Stream" },
+      { tab_id: mutedBgId, url: "https://video.example/muted", title: "Muted Stream", muted: true },
+    ],
+  }));
+
+  await host.start();
+  let nativeActive = host.tabs.get(frontId).target_id;
+  const mutedTargets = new Set([host.tabs.get(mutedBgId).target_id]);
+  const origSend = connection.send.bind(connection);
+  connection.send = async (method, params, session) => {
+    if (method === "Target.activateTarget" && params?.targetId) nativeActive = params.targetId;
+    return origSend(method, params, session);
+  };
+  host.tabGroups = {
+    active: async () => nativeActive,
+    audioStates: async () => ({ muted: [...mutedTargets], audible: [] }),
+    setMuted: async (targetId, muted) => {
+      if (muted) mutedTargets.add(targetId);
+      else mutedTargets.delete(targetId);
+      return Boolean(muted);
+    },
+    sync: async () => {},
+  };
+
+  // Cold start: neither background audio tab navigates; audible is false; mute flags are preserved.
+  const state = await host.request({ op: "state" });
+  const navUrls = () => sent.filter(m => m.method === "Page.navigate").map(m => m.params.url);
+  assert.deepEqual(navUrls(), ["https://front.example/article"]);
+  const loudBefore = state.tabs.find(t => t.tab_id === loudBgId);
+  const mutedBefore = state.tabs.find(t => t.tab_id === mutedBgId);
+  assert.equal(loudBefore.muted, false, "unmuted audio tab keeps muted=false");
+  assert.equal(loudBefore.audible, false, "stopped background audio tab is silent after restart");
+  assert.equal(mutedBefore.muted, true, "muted audio tab stays muted");
+  assert.equal(mutedBefore.audible, false);
+
+  // Choosing the unmuted music tab loads it on demand and preserves muted=false; muted sibling stays unloaded and muted.
+  await host.request({ op: "show_tab", tab_id: loudBgId, generation: state.generation });
+  assert.equal(navUrls().includes("https://music.example/stream"), true);
+  assert.equal(navUrls().includes("https://video.example/muted"), false);
+  const afterShow = await host.request({ op: "state" });
+  assert.equal(afterShow.tabs.find(t => t.tab_id === loudBgId)?.muted, false);
+  assert.equal(afterShow.tabs.find(t => t.tab_id === mutedBgId)?.muted, true);
+}));
