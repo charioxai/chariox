@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use std::collections::BTreeMap;
 use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::PermissionsExt as _;
@@ -100,9 +102,29 @@ fn build_signed_bundle(
     extra_unsigned_file: Option<(&str, &[u8])>,
     inject_symlink: bool,
 ) -> SignedBundle {
+    build_signed_bundle_with(
+        version,
+        platform,
+        kernel_bytes,
+        key,
+        extra_unsigned_file,
+        inject_symlink,
+        &[],
+    )
+}
+
+fn build_signed_bundle_with(
+    version: &str,
+    platform: &str,
+    kernel_bytes: &[u8],
+    key: &SigningKey,
+    extra_unsigned_file: Option<(&str, &[u8])>,
+    inject_symlink: bool,
+    more_files: &[String],
+) -> SignedBundle {
     let cli_bytes = b"#!/bin/sh\nexit 0\n";
     let setup_bytes = b"#!/bin/sh\nexit 0\n";
-    let manifest_json = serde_json::json!({
+    let mut manifest_json = serde_json::json!({
         "schema": BUNDLE_SCHEMA,
         "version": version,
         "platform": platform,
@@ -114,6 +136,10 @@ fn build_signed_bundle(
             { "path": "bin/chariox-setup", "size": setup_bytes.len(), "sha256": sha256_hex(setup_bytes), "mode": "0755" },
         ]
     });
+    let files = manifest_json["files"].as_array_mut().unwrap();
+    for path in more_files {
+        files.push(serde_json::json!({ "path": path, "size": path.len(), "sha256": sha256_hex(path.as_bytes()), "mode": "0644" }));
+    }
     let manifest_bytes = serde_json::to_vec_pretty(&manifest_json).unwrap();
     let manifest_sha = sha256_hex(&manifest_bytes);
     let sig_hex = sign_hex(key, &manifest_bytes);
@@ -134,6 +160,9 @@ fn build_signed_bundle(
         add_file(&mut tar, "bin/chariox", cli_bytes);
         add_file(&mut tar, "bin/chariox-kernel", kernel_bytes);
         add_file(&mut tar, "bin/chariox-setup", setup_bytes);
+        for path in more_files {
+            add_file(&mut tar, path, path.as_bytes());
+        }
         if let Some((rel, data)) = extra_unsigned_file {
             add_file(&mut tar, rel, data);
         }
@@ -460,6 +489,78 @@ fn c1042_3_stage_activate_rollback_and_security_refusals() {
     assert_eq!(
         fs::read(root.join("install.json")).unwrap(),
         old_marker_bytes
+    );
+}
+
+/// v0.1.0 shipped 5,782 files and a manifest of 1,429,196 bytes, more than its own kernel accepted.
+#[test]
+fn row_2306_a_release_bigger_than_v0_1_0_installs() {
+    let temp = TestTempDir::new("chariox-real-size");
+    let parent = temp.path().join("machines");
+    fs::create_dir_all(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let (key, pub_hex) = test_signing_key(33);
+    let platform = current_platform().unwrap_or("linux-x64");
+    let (root, exe, _) = create_setup_install(&parent, "local", "0.18.0", platform, &key, &pub_hex);
+    let (setup, _) = detect_setup_install_for_platform(&exe, platform).unwrap();
+    let server = BinaryHttpServer::start();
+
+    let files: Vec<String> = (0..6_500)
+        .map(|index| {
+            format!("share/chariox/slice-build-context/apps/kernel/src/runtime/state/{index}.rs")
+        })
+        .collect();
+    let bundle = build_signed_bundle_with(
+        "0.19.0",
+        platform,
+        &stub_kernel_script(1037, crate::hot_reload::HANDOVER_FORMAT),
+        &key,
+        None,
+        false,
+        &files,
+    );
+    assert!(bundle.manifest_bytes.len() > 1_429_196);
+    publish_feed(&server, "0.19.0", platform, &bundle, &key);
+
+    stage_and_activate(&format!("{}/latest.json", server.base), &setup, "0.19.0").unwrap();
+    assert_eq!(
+        fs::read_link(root.join("current")).unwrap(),
+        PathBuf::from(format!("releases/{}", bundle.manifest_sha))
+    );
+    assert!(root.join("current").join(&files[6_499]).is_file());
+}
+
+/// Staging numbers its releases `0.1.1-staging.1`; its machines take the same way as everyone's.
+#[test]
+fn row_2317_a_staging_machine_updates_to_the_next_staging_release() {
+    let temp = TestTempDir::new("chariox-staging-number");
+    let parent = temp.path().join("machines");
+    fs::create_dir_all(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let (key, pub_hex) = test_signing_key(34);
+    let platform = current_platform().unwrap_or("linux-x64");
+    let (old, new) = ("0.1.0-staging.16", "0.1.1-staging.1");
+    let (root, exe, _) = create_setup_install(&parent, "local", old, platform, &key, &pub_hex);
+    let (setup, installed) = detect_setup_install_for_platform(&exe, platform).unwrap();
+    assert_eq!(installed.as_deref(), Some(old));
+    let server = BinaryHttpServer::start();
+    let bundle = build_signed_bundle(
+        new,
+        platform,
+        &stub_kernel_script(1037, crate::hot_reload::HANDOVER_FORMAT),
+        &key,
+        None,
+        false,
+    );
+    publish_feed(&server, new, platform, &bundle, &key);
+    let feed_url = format!("{}/latest.json", server.base);
+
+    let latest = latest_release(&feed_url, &setup).unwrap();
+    assert!(crate::provider_updates::newer(&latest, old));
+    stage_and_activate(&feed_url, &setup, &latest).unwrap();
+    assert_eq!(
+        fs::read_link(root.join("current")).unwrap(),
+        PathBuf::from(format!("releases/{}", bundle.manifest_sha))
     );
 }
 

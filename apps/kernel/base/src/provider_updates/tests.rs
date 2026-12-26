@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The kernels of one machine share each install's release check and skip, and the person is
 //! offered a newer release only where the install method allows it.
 use std::collections::BTreeMap;
@@ -270,6 +272,37 @@ fn only_a_higher_dotted_release_is_newer() {
     assert!(!newer("2.1.300", "2.1.327"));
     assert!(!newer("0.178.0-alpha.1", "0.170.0"));
     assert!(!newer("1.0.0", "unknown"));
+}
+
+#[test]
+fn row_2317_versions_with_an_ending_are_ranked_among_themselves() {
+    let ascending = [
+        "0.1.0-staging.9",
+        "0.1.0-staging.16",
+        "0.1.0",
+        "0.1.1-staging.1",
+        "0.1.1-staging.1.1",
+        "0.1.1",
+    ];
+    for (index, lower) in ascending.iter().enumerate() {
+        assert!(!newer(lower, lower), "{lower}");
+        for higher in &ascending[index + 1..] {
+            assert!(!newer(lower, higher), "{lower} over {higher}");
+            // Who runs a plain release is never offered a pre-release.
+            let offered = !higher.contains('-') || lower.contains('-');
+            assert_eq!(newer(higher, lower), offered, "{higher} over {lower}");
+        }
+    }
+    for unreadable in [
+        "0.1.1-",
+        "0.1.1-staging..1",
+        "0.1.1-a/b",
+        "-staging.1",
+        "0.1.x",
+    ] {
+        assert!(!newer(unreadable, "0.1.0-staging.1"), "{unreadable}");
+        assert!(!newer("9.0.0", unreadable), "{unreadable}");
+    }
 }
 
 #[test]

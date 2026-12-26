@@ -1,11 +1,14 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import { createHash, generateKeyPairSync, sign } from "node:crypto"
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import test from "node:test"
 import { buildFeed, FEED_SCHEMA, verifyFeed, verifyFeedBytes } from "./release-feed.mjs"
+import { kernelUpdateLimits } from "./release-limits.mjs"
 
 const sha256 = bytes => createHash("sha256").update(bytes).digest("hex")
 
@@ -16,7 +19,7 @@ function generateEd25519() {
   return { publicKey, privateKey, pubHex, privPem }
 }
 
-async function makeSignedBundleFixture(dir, { version, platform, privateKey }) {
+async function makeSignedBundleFixture(dir, { version, platform, privateKey, setupSize = 15 }) {
   const manifest = {
     schema: "chariox.release-bundle.v1",
     version,
@@ -25,7 +28,7 @@ async function makeSignedBundleFixture(dir, { version, platform, privateKey }) {
     files: [
       { path: "bin/chariox", size: 10, sha256: "1".repeat(64), mode: "0755" },
       { path: "bin/chariox-kernel", size: 20, sha256: "2".repeat(64), mode: "0755" },
-      { path: "bin/chariox-setup", size: 15, sha256: "3".repeat(64), mode: "0755" },
+      { path: "bin/chariox-setup", size: setupSize, sha256: "3".repeat(64), mode: "0755" },
     ],
   }
   const manifestPath = join(dir, `chariox-${version}-${platform}.manifest.json`)
@@ -112,4 +115,39 @@ test("C1042-1: release-feed builds multi-platform feed (linux-x64, linux-arm64, 
     bundles: [rogueBundle],
   }), /signature/)
   assert.equal(sha256(feedBytes), summary.feedSha256)
+})
+
+test("Row 2306: a release whose archive passes half of what the Update button downloads gets no feed", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-release-feed-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const key = generateEd25519()
+  const bundle = await makeSignedBundleFixture(dir, { version: "0.19.0", platform: "linux-x64", privateKey: key.privateKey })
+  const { archiveBytes } = await kernelUpdateLimits()
+  await truncate(bundle.archivePath, archiveBytes / 2 + 1)
+  await assert.rejects(
+    buildFeed({ version: "0.19.0", publishedAt: "2026-12-11T15:00:00Z", publicKeyHex: key.pubHex, bundles: [bundle] }),
+    /archiveBytes 1073741825, more than half .*Update button/,
+  )
+})
+
+test("Row 2306: a release that unpacks to more than half of what the Update button accepts gets no feed", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-release-feed-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const key = generateEd25519()
+  const { unpackedBytes } = await kernelUpdateLimits()
+  const bundle = await makeSignedBundleFixture(dir, { version: "0.19.0", platform: "linux-x64", privateKey: key.privateKey, setupSize: unpackedBytes / 2 })
+  await assert.rejects(
+    buildFeed({ version: "0.19.0", publishedAt: "2026-12-11T15:00:00Z", publicKeyHex: key.pubHex, bundles: [bundle] }),
+    /unpackedBytes \d+, more than half .*Update button/,
+  )
+})
+
+test("Row 2317: staging's numbers with an ending get a feed, unreadable ones do not", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "chariox-release-feed-"))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const key = generateEd25519()
+  const feedOf = async version => buildFeed({ version, publishedAt: "2026-12-11T15:00:00Z", publicKeyHex: key.pubHex,
+    bundles: [await makeSignedBundleFixture(dir, { version, platform: "linux-x64", privateKey: key.privateKey })] })
+  assert.equal((await feedOf("0.1.1-staging.1")).feed.version, "0.1.1-staging.1")
+  for (const version of ["0.1.1-", "0.1.1-staging..1", "0.1.1-staging_1", "0.1.1-staging.1\n"]) await assert.rejects(feedOf(version), /dotted numeric/)
 })

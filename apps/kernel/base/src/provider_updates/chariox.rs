@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1042: Chariox's own signed latest-release feed and Setup-installed self-update.
 //!
 //! Setup-installed kernels (`~/.local/share/chariox/machines/<installId>/`) carry their pinned
@@ -41,11 +43,14 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_FEED_BYTES: u64 = 256 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 1024;
-const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_INSTALL_MARKER_BYTES: u64 = 64 * 1024;
-const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_UNPACKED_BYTES: u64 = 1024 * 1024 * 1024;
-const MAX_ARCHIVE_FILES: usize = 4096;
+// Row 2306: scripts/release-limits.mjs reads these four and refuses to build a release that passes
+// half of one. An installed kernel keeps the values it was built with, so raising them here does
+// not let it install a bigger release.
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_UNPACKED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_ARCHIVE_FILES: usize = 50_000;
 const MIN_SETUP_PROTOCOL: u64 = 479;
 
 /// A verified Setup-installed Chariox kernel on disk.
@@ -384,7 +389,7 @@ fn fetch_verified_feed(feed_url: &str, public_key_hex: &str) -> Result<LatestRel
             feed.schema
         ));
     }
-    if !is_dotted_numeric(&feed.version) {
+    if !is_release_version(&feed.version) {
         return Err(format!(
             "invalid Chariox release version `{}`",
             feed.version
@@ -872,7 +877,7 @@ fn read_manifest_version(path: &Path) -> Option<String> {
         version: Option<String>,
     }
     let parsed: MinimalManifest = serde_json::from_slice(&bytes).ok()?;
-    parsed.version.filter(|version| is_dotted_numeric(version))
+    parsed.version.filter(|version| is_release_version(version))
 }
 
 fn decode_verifying_key(hex: &str) -> Result<VerifyingKey, String> {
@@ -980,10 +985,8 @@ fn is_valid_install_id(value: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-fn is_dotted_numeric(version: &str) -> bool {
-    let mut parts = version.split('.');
-    let count = version.split('.').count();
-    count >= 2 && parts.all(|part| part.parse::<u64>().is_ok())
+fn is_release_version(version: &str) -> bool {
+    super::rank(version).is_some_and(|(numbers, ..)| numbers.len() >= 2)
 }
 
 #[cfg(unix)]
