@@ -8256,3 +8256,144 @@ test('stale pipelined credits after byte_budget fallback wait for mirror_close i
   await assert.rejects(pending, /stale or foreign mirror/);
   assert.equal(stream.issued, 3, 'cancelled stale credit must never issue a duplicate fallback packet');
 });
+
+test('observer morph() only reuses detached nodes with matching id and class', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  let moCallback = null;
+  class FakeMutationObserver {
+    constructor(cb) { moCallback = cb; }
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    return {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, parentElement: null, childNodes: [],
+      get children() { return this.childNodes.filter(c => c.nodeType === 1); },
+      isConnected: true, baseURI: 'https://example.test/',
+      get attributes() { return [...map.entries()].map(([name, value]) => ({ name, value })); },
+      getAttribute: name => (map.has(name) ? map.get(name) : null),
+      setAttribute: (name, value) => { map.set(name, String(value)); },
+      hasAttribute: name => map.has(name),
+      matches: () => false,
+      addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 100, top: 0, left: 0, right: 100, bottom: 100 }),
+    };
+  };
+  const mkText = data => ({ nodeType: 3, data, parentNode: null, isConnected: true, ownerDocument: null });
+  const attach = (parent, ...kids) => {
+    for (const k of kids) {
+      k.parentNode = parent;
+      if (k.nodeType === 1) k.parentElement = parent;
+      k.ownerDocument = doc;
+      parent.childNodes.push(k);
+    }
+  };
+  const html = mkEl('html'), head = mkEl('head'), body = mkEl('body');
+  const host = mkEl('div', { id: 'host' });
+  const skelA = mkEl('div', { class: '_9wgqyv wb-view' });
+  const skelB = mkEl('div', { class: '_izxg20 wb-view' });
+  const panelOld = mkEl('div', { id: 'panel-a', class: 'box' });
+  const listWrap = mkEl('div', { class: 'suggestions' });
+  const itemOld = mkEl('div', { class: 'item' });
+  const itemTextOld = mkText('Ada');
+  const all = [html, head, body, host, skelA, skelB, panelOld, listWrap, itemOld];
+  const doc = {
+    nodeType: 9, documentElement: html, body, childNodes: [html], title: 'T', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: { size: 0, [Symbol.iterator]: function* () {}, addEventListener() {} },
+    styleSheets: [], adoptedStyleSheets: [], activeElement: body,
+    createElement: tag => mkEl(tag),
+    getSelection: () => null, getElementsByTagName: () => all,
+    addEventListener() {}, removeEventListener() {},
+  };
+  html.parentNode = doc; html.ownerDocument = doc;
+  attach(html, head, body);
+  attach(body, host, listWrap);
+  attach(host, skelA, skelB, panelOld);
+  attach(listWrap, itemOld);
+  attach(itemOld, itemTextOld);
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+    CSSLayerStatementRule: class {},
+    devicePixelRatio: 1, innerWidth: 768, innerHeight: 842, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    matchMedia: () => ({ matches: true }),
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif' }),
+    addEventListener() {}, removeEventListener() {}, URL,
+    setTimeout: () => 1, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression('s-morph-id'), win);
+  const obs = win.__charioxMirror2.get('s-morph-id');
+  try {
+    const snap = obs.snapshot([], { density: 1 });
+    const recOf = pred => snap.nodes.find(pred);
+    const hostRec = recOf(n => n.attrs?.id === 'host');
+    const skelARec = recOf(n => n.attrs?.class === '_9wgqyv wb-view');
+    const skelBRec = recOf(n => n.attrs?.class === '_izxg20 wb-view');
+    const panelRec = recOf(n => n.attrs?.id === 'panel-a');
+    const itemRec = recOf(n => n.attrs?.class === 'item');
+    assert.ok(hostRec && skelARec && skelBRec && panelRec && itemRec, 'initial nodes mirrored');
+
+    // 1. Replacing skeleton divs with different-class banner divs and a different-id panel must NOT morph.
+    skelA.isConnected = false; skelB.isConnected = false; panelOld.isConnected = false;
+    const bannerA = mkEl('div', { class: '_7bs28v wb-view' });
+    const bannerB = mkEl('div', { class: '_7bs28v wb-view' });
+    const panelNew = mkEl('div', { id: 'panel-b', class: 'box' });
+    host.childNodes = [];
+    attach(host, bannerA, bannerB, panelNew);
+    moCallback([{ type: 'childList', target: host, removedNodes: [skelA, skelB, panelOld], addedNodes: [bannerA, bannerB, panelNew] }]);
+    const d1 = obs.drain();
+    const hostCh = d1.ops.find(o => o.op === 'children' && o.id === hostRec.id);
+    assert.ok(hostCh, 'host children op emitted');
+    assert.ok(!hostCh.children.includes(skelARec.id), 'different-class banner must not reuse skeleton A node id');
+    assert.ok(!hostCh.children.includes(skelBRec.id), 'different-class banner must not reuse skeleton B node id');
+    assert.ok(!hostCh.children.includes(panelRec.id), 'different-id panel must not reuse old panel node id');
+    assert.equal(hostCh.nodes.filter(n => n.tag === 'div').length, 3, 'all 3 replacement divs serialize as fresh nodes');
+
+    // 2. Rebuilding a suggestion item with the SAME id and class still morphs in place (same id, only text op).
+    itemOld.isConnected = false; itemTextOld.isConnected = false;
+    const itemNew = mkEl('div', { class: 'item' });
+    const itemTextNew = mkText('Bob');
+    attach(itemNew, itemTextNew);
+    listWrap.childNodes = [];
+    attach(listWrap, itemNew);
+    moCallback([{ type: 'childList', target: listWrap, removedNodes: [itemOld], addedNodes: [itemNew] }]);
+    const d2 = obs.drain();
+    assert.ok(d2.ops.some(o => o.op === 'text' && o.text === 'Bob'), 'same-class suggestion item still morphs text in place');
+    assert.ok(!d2.ops.some(o => o.op === 'children' && o.nodes?.length), 'same-class morph emits no fresh element nodes');
+
+    // 3. Recursive morph: same-class wrapper morphs, but a different-class child inside it gets a fresh node id.
+    itemNew.isConnected = false; itemTextNew.isConnected = false;
+    const subSkel = mkEl('div', { class: 'sub-skel' });
+    const itemWithChild = mkEl('div', { class: 'item' });
+    attach(itemWithChild, subSkel);
+    listWrap.childNodes = [];
+    attach(listWrap, itemWithChild);
+    moCallback([{ type: 'childList', target: listWrap, removedNodes: [itemNew], addedNodes: [itemWithChild] }]);
+    const d3 = obs.drain();
+    const subSkelRec = d3.ops.find(o => o.op === 'children' && o.id === itemRec.id)?.nodes?.find(n => n.attrs?.class === 'sub-skel');
+    assert.ok(subSkelRec, 'nested child serialized under morphed wrapper');
+    itemWithChild.isConnected = false; subSkel.isConnected = false;
+    const itemWithReal = mkEl('div', { class: 'item' });
+    const subReal = mkEl('div', { class: 'sub-real' });
+    attach(itemWithReal, subReal);
+    listWrap.childNodes = [];
+    attach(listWrap, itemWithReal);
+    moCallback([{ type: 'childList', target: listWrap, removedNodes: [itemWithChild], addedNodes: [itemWithReal] }]);
+    const d4 = obs.drain();
+    const itemCh = d4.ops.find(o => o.op === 'children' && o.id === itemRec.id);
+    assert.ok(itemCh, 'wrapper kept its id while swapping child');
+    assert.ok(!itemCh.children.includes(subSkelRec.id), 'different-class nested child must not reuse detached skeleton id');
+    assert.equal(itemCh.nodes.filter(n => n.attrs?.class === 'sub-real').length, 1, 'different-class nested child serializes fresh');
+  } finally {
+    obs.dispose();
+  }
+});

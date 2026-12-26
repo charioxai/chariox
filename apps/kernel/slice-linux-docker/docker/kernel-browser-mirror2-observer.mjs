@@ -2328,15 +2328,18 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const imageOp = (node, id, ops, key) => { if ((key ?? null) === (resOf.get(id) ?? null)) return; if (key) resOf.set(id, key); else resOf.delete(id); ops.push({ op: 'res', id, res: key }); };
     // Morph (keystroke/typeahead bytes): a page that rebuilds a subtree with the
     // same shape (innerHTML of a suggestion list) keeps the viewer's nodes. A new
-    // node of the same kind takes over a removed node's id; only attribute, text
-    // and image differences travel. Special kinds (masks, form fields, frames,
-    // styles, opaque or custom elements, shadow hosts) are never morphed.
+    // node of the same kind, id and class takes over a removed node's id; only
+    // attribute, text and image differences travel. Different id or class signals
+    // a component swap (e.g. skeleton to content): reusing the detached node's id
+    // would invent layout shifts and CSS transitions in the viewer. Special kinds
+    // (masks, form fields, frames, styles, opaque or custom elements, shadow hosts)
+    // are never morphed.
     let rebound = [];
     const morphable = node => node.nodeType === 3 ? node.parentNode?.localName !== 'style' : node.nodeType === 1 && !node.shadowRoot && !node.localName.includes('-') && !secretElement(node) && !closedHosts.has(node)
       && (node.namespaceURI === HTML ? !DROP.has(node.localName) && !OPAQUE.has(node.localName) && !['style', 'link', 'iframe'].includes(node.localName) && !formControl(node) : node.namespaceURI === SVG && SVG_TAGS.has(node.localName) && !['style', 'image', 'use'].includes(node.localName));
     const morph = (oldId, node, ops, depth) => {
       const old = nodes.get(oldId), kind = kindOf.get(oldId);
-      if (!old || old.isConnected || depth > DEPTH || !morphable(node) || node.nodeType !== old.nodeType || (node.nodeType === 3 ? kind !== 'text' : kind !== 'element' || node.localName !== old.localName || node.namespaceURI !== old.namespaceURI || (kids.get(oldId) ?? []).some(child => kindOf.get(child) === 'shadow'))) return false;
+      if (!old || old.isConnected || depth > DEPTH || !morphable(node) || node.nodeType !== old.nodeType || (node.nodeType === 3 ? kind !== 'text' : kind !== 'element' || node.localName !== old.localName || node.namespaceURI !== old.namespaceURI || (old.getAttribute('id') ?? '') !== (node.getAttribute('id') ?? '') || (old.getAttribute('class') ?? '') !== (node.getAttribute('class') ?? '') || (kids.get(oldId) ?? []).some(child => kindOf.get(child) === 'shadow'))) return false;
       rebound.push(oldId);
       if (node.nodeType === 3) { if (node.data !== old.data) ops.push({ op: 'text', id: oldId, text: node.data }); }
       else {
