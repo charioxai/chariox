@@ -1266,28 +1266,31 @@ async fn person_asked_owner_agent_disables_wifi_without_pre_card_while_guest_ext
     );
     assert!(phone.world.0.lock().unwrap().wifi_enabled);
 
-    // 3) Guest-owned agent still gets the pre-change card even with an active prompt.
+    // 3) Guest-owned top-level agent (`works_for_a_guest = false`, `owner_user_id = "guest-user"`)
+    //    prompted by the owner still gets the pre-change card on Airplane disable (which bypasses
+    //    the Wi-Fi owner check).
     let guest_agent_id = {
         let mut app = f.app.lock().await;
         let mut req =
             crate::agent::CreateAgentRequest::new(f.request.session_id.clone(), "dev-stub");
         req.alias = Some("guest-conn-agent".to_string());
         req.owner_user_id = "guest-user".to_string();
-        req.works_for_a_guest = true;
+        req.works_for_a_guest = false;
         let guest_agent = app.spawn_agent(req).unwrap();
         let turn = crate::session::PromptQueueItem::new(
             app.sessions_mut().reserve_prompt_id(),
             &f.request.attachment_id,
             guest_agent.id(),
-            "turn off Wi-Fi",
+            "turn on airplane mode",
             crate::session::PromptStatus::Queued,
         );
         app.prompt_owner_submit_prepared_prompt(&f.request.session_id, turn, false)
             .unwrap();
         guest_agent.id().to_string()
     };
+    let airplane_cmd = DeviceCommand::Airplane(AirplaneCommand::SetEnabled { enabled: true });
     let guest_caller = caller_for(
-        &cmd,
+        &airplane_cmd,
         KernelConnectionClass::KernelAgent,
         Some(&guest_agent_id),
         true,
@@ -1310,13 +1313,13 @@ async fn person_asked_owner_agent_disables_wifi_without_pre_card_while_guest_ext
             Arc::clone(&phone.services),
             &guest_caller,
             true,
-            cmd.clone(),
+            airplane_cmd,
         ),
         deny_guest
     );
     assert!(
         guest_res.is_err(),
-        "guest agent must still hit approval card"
+        "guest-owned top-level agent must still hit approval card even when owner prompted it"
     );
     assert!(phone.world.0.lock().unwrap().wifi_enabled);
 
