@@ -431,7 +431,7 @@ fn row_1801_without_a_call_agent_the_ringing_card_says_so_and_names_the_setting(
     );
     // The locked screen says no more than that the agent cannot answer.
     let LocalDaemonResponse::PersonInbox { cards, .. } =
-        crate::runtime::person_inbox::locked_incoming_call_inbox_response(
+        crate::runtime::person_inbox::locked_call_inbox_response(
             &harness.runtime_state(),
             &client("phone"),
         )

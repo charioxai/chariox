@@ -547,29 +547,30 @@ impl super::CallService {
         call_id: &str,
         actor: crate::local::CallActor,
     ) -> Result<crate::local::CallSnapshot, DaemonError> {
-        let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
-            (
-                crate::local::CallState::Active
-                | crate::local::CallState::Dialing
-                | crate::local::CallState::RingingOut,
-                crate::local::CallHandler::Agent { .. },
-            ) => Ok(()),
-            (
-                crate::local::CallState::Active
-                | crate::local::CallState::Dialing
-                | crate::local::CallState::RingingOut,
-                _,
-            ) => Err(refuse(
-                "call_not_agent",
-                "No agent is talking on this call.",
-                false,
-            )),
-            _ => Err(refuse(
-                "call_not_active",
-                "Only an active or outgoing call can be taken over.",
-                false,
-            )),
-        })?;
+        let tracked =
+            self.begin_preemptable_action(call_id, |call| match (&call.state, &call.handler) {
+                (
+                    crate::local::CallState::Active
+                    | crate::local::CallState::Dialing
+                    | crate::local::CallState::RingingOut,
+                    crate::local::CallHandler::Agent { .. },
+                ) => Ok(()),
+                (
+                    crate::local::CallState::Active
+                    | crate::local::CallState::Dialing
+                    | crate::local::CallState::RingingOut,
+                    _,
+                ) => Err(refuse(
+                    "call_not_agent",
+                    "No agent is talking on this call.",
+                    false,
+                )),
+                _ => Err(refuse(
+                    "call_not_active",
+                    "Only an active or outgoing call can be taken over.",
+                    false,
+                )),
+            })?;
         let Some(conversation) = self.conversation(call_id) else {
             self.finish_action(call_id, None);
             return Err(refuse(
@@ -595,6 +596,9 @@ impl super::CallService {
         // Stop the agent's voice loop first so it releases capture/playback cleanly; handset mic stays cut.
         conversation.end(super::agent_call::ConversationEnd::PersonTookOver);
         self.join_voice(call_id).await;
+        if self.call_is_ending_or_ended(call_id) {
+            return Err(refuse("call_not_found", "The call ended.", false));
+        }
 
         let session = match self
             .start_remote_session(call_id, handle, tracked.snapshot.audio.muted)
@@ -606,6 +610,10 @@ impl super::CallService {
                 return Err(error);
             }
         };
+        if self.call_is_ending_or_ended(call_id) {
+            self.stop_remote_audio(call_id, "call_ended");
+            return Err(refuse("call_not_found", "The call ended.", false));
+        }
         conversation.note("The person took over the call on another device.");
         let mut snapshot = tracked.snapshot;
         snapshot.handler = crate::local::CallHandler::Person;
@@ -613,8 +621,11 @@ impl super::CallService {
             stream_id: session.stream_id.clone(),
         });
         let _ = actor;
-        self.finish_action(call_id, Some(snapshot))
-            .ok_or_else(|| refuse("call_not_found", "The call ended.", false))
+        let Some(snapshot) = self.finish_action(call_id, Some(snapshot)) else {
+            self.stop_remote_audio(call_id, "call_ended");
+            return Err(refuse("call_not_found", "The call ended.", false));
+        };
+        Ok(snapshot)
     }
 
     /// Attaches exclusive remote call audio to an already-active person call (cutting the phone handset mic).

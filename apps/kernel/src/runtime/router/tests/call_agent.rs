@@ -6703,3 +6703,190 @@ fn row_2214_incoming_call_from_blocked_number_is_still_declined() {
     assert!(rig.open_calls().is_empty());
     assert!(rig.card("incoming_call").is_none());
 }
+
+#[test]
+fn row_2279_locked_phone_receives_and_answers_agent_hand_over_without_reason_or_standing_notice() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("row-2279-locked-hand-over");
+    let phone_thumbprint = "phone-locked-hand-over-2279";
+    rig.harness
+        .runtime_state()
+        .device_services()
+        .record_device_screen_thumbprint(phone_thumbprint);
+    let mut phone_screen = crate::runtime::command::KernelCaller::default()
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    phone_screen.public_key_thumbprint = Some(phone_thumbprint.into());
+
+    let ringing = rig.ring("+15550100101");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: String::new(),
+        },
+    });
+
+    for cmd in [
+        crate::local::LockCommand::SetPin {
+            current_pin: None,
+            new_pin: crate::local::DevicePin::new("271828"),
+        },
+        crate::local::LockCommand::Lock,
+    ] {
+        rig.harness
+            .dispatch_with_caller(
+                LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                    command: crate::local::DeviceCommand::Lock(cmd),
+                }),
+                phone_screen.clone(),
+            )
+            .expect("lock device");
+    }
+
+    let secret_reason = "The caller asks for the door code PRIVATE-2279.";
+    let declined = rig.tool(
+        "chariox.call.hand_over",
+        serde_json::json!({"reason": secret_reason}),
+    );
+    rig.until("call_hand_over", || rig.card("call_hand_over").is_some());
+
+    // The locked phone receives the call_hand_over card with its reason stripped and only
+    // locked-answerable choices.
+    let LocalDaemonResponse::PersonInbox { cards, .. } =
+        crate::runtime::person_inbox::locked_call_inbox_response(
+            &rig.harness.runtime_state(),
+            &phone_screen,
+        )
+        .expect("locked call inbox")
+    else {
+        panic!("expected PersonInbox");
+    };
+    assert_eq!(
+        cards.len(),
+        1,
+        "expected only the hand-over card: {cards:?}"
+    );
+    let raw_card = serde_json::to_string(&cards[0]).unwrap();
+    assert!(
+        !raw_card.contains("PRIVATE-2279") && !raw_card.contains("door code"),
+        "locked hand-over card must not expose the agent's reason: {raw_card}"
+    );
+    let PersonInboxCardBody::NeedsYou { interaction } = &cards[0].body else {
+        panic!("expected NeedsYou");
+    };
+    assert_eq!(interaction.card_type(), "call_hand_over");
+    assert_eq!(interaction.message(), "Take over the call?");
+    let choices: Vec<&str> = interaction
+        .choices()
+        .iter()
+        .map(|choice| choice.id())
+        .collect();
+    assert_eq!(choices, vec!["take_over", "decline"]);
+    let card_scope = cards[0].session_id.clone();
+    let card_id = interaction.id().to_owned();
+
+    // No standing notice or lock-screen card is added for the live call hand-over request.
+    let LocalDaemonResponse::Device {
+        result: crate::local::DeviceResult::Lock { lock },
+    } = rig
+        .harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::Device(crate::local::DeviceRequest {
+                command: crate::local::DeviceCommand::Lock(crate::local::LockCommand::Status),
+            }),
+            phone_screen.clone(),
+        )
+        .expect("lock status")
+    else {
+        panic!("expected Lock status");
+    };
+    assert!(lock.locked && lock.enforced_for_client);
+    assert!(
+        lock.notifications.is_empty(),
+        "hand-over card must not leave a standing lock-screen notification summary: {:?}",
+        lock.notifications
+    );
+    assert!(
+        lock.cards.is_empty(),
+        "hand-over card must not add a standing lock-screen card: {:?}",
+        lock.cards
+    );
+
+    // Full GetPersonInbox stays refused while locked.
+    let inbox_err = rig
+        .harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::GetPersonInbox(GetPersonInboxRequest),
+            phone_screen.clone(),
+        )
+        .expect_err("full inbox stays refused while locked");
+    assert!(
+        inbox_err.to_string().contains("locked"),
+        "unexpected error: {inbox_err}"
+    );
+
+    // Declining from the locked screen tells the agent and keeps the agent on the call.
+    rig.harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                session_id: card_scope.clone(),
+                interaction_id: card_id.clone(),
+                choice_id: "decline".into(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+            }),
+            phone_screen.clone(),
+        )
+        .expect("locked phone can decline hand-over");
+    assert_eq!(rig.finish(declined).unwrap()["outcome"], "declined");
+    assert!(
+        matches!(rig.open_calls()[0].handler, CallHandler::Agent { .. }),
+        "agent keeps the call after decline"
+    );
+
+    // A second request with a custom_reply stays refused while locked; a plain Take over transfers
+    // the call directly to the person in one request without unlocking.
+    let accepted = rig.tool(
+        "chariox.call.hand_over",
+        serde_json::json!({"reason": secret_reason}),
+    );
+    rig.until("second call_hand_over", || {
+        rig.card("call_hand_over").is_some()
+    });
+    let custom_err = rig
+        .harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                session_id: card_scope.clone(),
+                interaction_id: card_id.clone(),
+                choice_id: "take_over".into(),
+                custom_reply: Some("extra".into()),
+                passkey: None,
+                passkey_remember_minutes: None,
+            }),
+            phone_screen.clone(),
+        )
+        .expect_err("custom_reply must stay refused while locked");
+    assert!(
+        custom_err.to_string().contains("locked"),
+        "unexpected error: {custom_err}"
+    );
+    rig.harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::RespondToInteraction(RespondToInteractionRequest {
+                session_id: card_scope,
+                interaction_id: card_id,
+                choice_id: "take_over".into(),
+                custom_reply: None,
+                passkey: None,
+                passkey_remember_minutes: None,
+            }),
+            phone_screen,
+        )
+        .expect("locked phone can take over in one press");
+    assert_eq!(rig.finish(accepted).unwrap()["outcome"], "accepted");
+    let call = rig.open_calls().remove(0);
+    assert_eq!(call.handler, CallHandler::Person);
+    assert_eq!(call.audio_owner, Some(crate::local::CallAudioOwner::Phone));
+    assert_eq!(call.state, CallState::Active);
+}

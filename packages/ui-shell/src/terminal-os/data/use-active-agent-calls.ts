@@ -13,6 +13,7 @@ import {
   readPhoneActionResponse,
   type CallSnapshot,
   type KernelId,
+  type KernelRequest,
   type Navigator,
   type OutlineKernel,
   type PhoneStatus,
@@ -62,6 +63,9 @@ const agentCallFailureFallback = (action: "hangup" | "take_over"): string =>
 
 /** Pending key used while switching mute/speaker on an agent call so Hang up remains actionable. */
 export const agentCallAudioPendingKey = (entryKey: string): string => `${entryKey}\u0000audio`
+export const agentCallAudioControlPendingKey = (entryKey: string, control: "mute" | "speaker"): string => `${entryKey}\u0000audio\u0000${control}`
+/** Pending key set only while Hang up itself is in flight, so Take over or reconnect never spins Hang up. */
+export const agentCallHangupPendingKey = (entryKey: string): string => `${entryKey}\u0000hangup`
 
 /** How long a failed action/audio line on a running agent call stays before clearing (row 2241). */
 export const agentCallErrorDismissMs = 5_000
@@ -227,6 +231,16 @@ export function useActiveAgentCalls(
   const [disconnectedSince, setDisconnectedSince] = useState<ReadonlyMap<KernelId, number>>(new Map())
   const [now, setNow] = useState(() => Date.now())
   const [pending, setPending] = useState<ReadonlySet<string>>(() => new Set())
+  const pendingRef = useRef(pending)
+  pendingRef.current = pending
+  const queuedHangupsRef = useRef<Map<string, {
+    readonly entry: ActiveAgentCallEntry
+    readonly kernelId: KernelId
+    readonly callId: string
+    readonly onCall?: ((call: CallSnapshot) => void) | undefined
+  }>>(new Map())
+  const kernelsRef = useRef(kernels)
+  kernelsRef.current = kernels
   const [actionErrors, setActionErrors] = useState<ReadonlyMap<string, string>>(() => new Map())
   const [audioErrors, setAudioErrors] = useState<ReadonlyMap<string, string>>(() => new Map())
   const actionErrorTimersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>())
@@ -368,18 +382,56 @@ export function useActiveAgentCalls(
     return () => clearTimeout(timer)
   }, [nextExpiry, now])
 
+  const flushQueuedHangupRef = useRef<(kernelId: KernelId, status: PhoneStatus) => void>(() => {})
+
   useEffect(() => {
+    let active = true
     const ids = connectedOwnIds.split("\n").filter(Boolean) as KernelId[]
-    const stops = ids.map(kernelId =>
-      navigator.watchKernelResource(kernelId, phoneStatusResource, undefined, {}, status => {
+    const stops = ids.map(kernelId => {
+      // Synchronous cache hydration during watchKernelResource replays pre-disconnect PhoneStatus;
+      // never flush offline-queued hangups until fresh post-reconnect status arrives from the kernel.
+      let hydrating = true
+      const stop = navigator.watchKernelResource(kernelId, phoneStatusResource, undefined, {}, status => {
         setByKernel(previous => {
           const next = new Map(previous)
           next.set(kernelId, status)
           return next
         })
-      }),
-    )
+        if (!hydrating) flushQueuedHangupRef.current(kernelId, status)
+      })
+      hydrating = false
+      let hasQueued = false
+      for (const queued of queuedHangupsRef.current.values()) {
+        if (queued.kernelId === kernelId) { hasQueued = true; break }
+      }
+      if (hasQueued) {
+        const statusReq: KernelRequest = { Call: { command: { op: "status" } } }
+        void (async () => {
+          for (let attempt = 0; attempt < 4 && active; attempt++) {
+            let stillQueued = false
+            for (const queued of queuedHangupsRef.current.values()) {
+              if (queued.kernelId === kernelId) { stillQueued = true; break }
+            }
+            if (!stillQueued) return
+            try {
+              const response = await navigator.requestKernel(kernelId, statusReq)
+              if (!active || !response || typeof response !== "object" || !("Call" in response)) return
+              const fresh = phoneStatusResource.sanitize((response as { readonly Call: unknown }).Call)
+              if (fresh) {
+                flushQueuedHangupRef.current(kernelId, fresh)
+                return
+              }
+              return
+            } catch {
+              if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 250))
+            }
+          }
+        })()
+      }
+      return stop
+    })
     return () => {
+      active = false
       for (const stop of stops) stop()
     }
   }, [navigator, connectedOwnIds])
@@ -393,6 +445,23 @@ export function useActiveAgentCalls(
     const liveKeys = new Set(activeEntryKeys.split("\n").filter(Boolean))
     setActionErrors(current => pruneMapByKeys(current, liveKeys))
     setAudioErrors(current => pruneMapByKeys(current, liveKeys))
+    // If a disconnected call expires from the screen before reconnect, drop any queued hangup for it.
+    const expiredHangupKeys: string[] = []
+    for (const [entryKey, queued] of queuedHangupsRef.current) {
+      if (liveKeys.has(entryKey)) continue
+      const kernel = kernelsRef.current.find(k => k.id === queued.kernelId)
+      if (!kernel || kernel.connectivity.state !== "connected") {
+        queuedHangupsRef.current.delete(entryKey)
+        expiredHangupKeys.push(agentCallHangupPendingKey(entryKey))
+      }
+    }
+    if (expiredHangupKeys.length > 0) {
+      setPending(current => {
+        const next = new Set(current)
+        for (const key of expiredHangupKeys) next.delete(key)
+        return next
+      })
+    }
   }, [activeEntryKeys])
   const entries = useMemo(() => {
     if (actionErrors.size === 0 && audioErrors.size === 0) return baseEntries
@@ -439,15 +508,14 @@ export function useActiveAgentCalls(
     })
   }, [dataStore])
 
-  const actOnCall = useKeyedAction<[ActiveAgentCallEntry, "hangup" | "take_over", ((call: CallSnapshot) => void)?]>(
+  const takeOverCall = useKeyedAction<[ActiveAgentCallEntry, ((call: CallSnapshot) => void)?]>(
     "phone.agent-call",
-    (entry, _action, _onCall) => entry.key,
-    async (entry, action, onCall) => {
+    (entry, _onCall) => entry.key,
+    async (entry, onCall) => {
       setPending(current => new Set(current).add(entry.key))
       clearTimedError(actionErrorTimersRef.current, setActionErrors, entry.key)
       try {
-        const request = action === "hangup" ? callHangupRequest(entry.call.call_id) : callTakeOverRequest(entry.call.call_id)
-        const response = await navigator.requestKernel(entry.kernel.id, request)
+        const response = await navigator.requestKernel(entry.kernel.id, callTakeOverRequest(entry.call.call_id))
         if (!response || typeof response !== "object" || !("Call" in response)) {
           throw new Error("The machine did not confirm the call action.")
         }
@@ -459,7 +527,7 @@ export function useActiveAgentCalls(
           // Live `calls` feed will still deliver the updated snapshot.
         }
       } catch (error) {
-        const message = formatRollbackReason(agentCallFailureFallback(action), error, { machineName: entry.kernel.name })
+        const message = formatRollbackReason(agentCallFailureFallback("take_over"), error, { machineName: entry.kernel.name })
         setTimedError(actionErrorTimersRef.current, setActionErrors, entry.key, message)
         throw error
       } finally {
@@ -471,10 +539,105 @@ export function useActiveAgentCalls(
       }
     },
     {
-      failureMessage: (_entry, action) => agentCallFailureFallback(action),
+      failureMessage: () => agentCallFailureFallback("take_over"),
       failureDetails: entry => ({ machineName: entry.kernel.name }),
       ...(notify ? { notify } : {}),
     },
+  )
+
+  const hangupCall = useKeyedAction<[ActiveAgentCallEntry, ((call: CallSnapshot) => void)?]>(
+    "phone.agent-call.hangup",
+    (entry, _onCall) => entry.key,
+    async (entry, onCall) => {
+      const hangupKey = agentCallHangupPendingKey(entry.key)
+      setPending(current => new Set(current).add(hangupKey))
+      clearTimedError(actionErrorTimersRef.current, setActionErrors, entry.key)
+      try {
+        const response = await navigator.requestKernel(entry.kernel.id, callHangupRequest(entry.call.call_id))
+        if (!response || typeof response !== "object" || !("Call" in response)) {
+          throw new Error("The machine did not confirm the call action.")
+        }
+        try {
+          const updated = readPhoneActionResponse(response).detail.call
+          applyCallSnapshot(entry.kernel.id, updated)
+          onCall?.(updated)
+        } catch {
+          // Live `calls` feed will still deliver the updated snapshot.
+        }
+      } catch (error) {
+        const message = formatRollbackReason(agentCallFailureFallback("hangup"), error, { machineName: entry.kernel.name })
+        setTimedError(actionErrorTimersRef.current, setActionErrors, entry.key, message)
+        throw error
+      } finally {
+        setPending(current => {
+          const next = new Set(current)
+          next.delete(hangupKey)
+          return next
+        })
+      }
+    },
+    {
+      failureMessage: () => agentCallFailureFallback("hangup"),
+      failureDetails: entry => ({ machineName: entry.kernel.name }),
+      ...(notify ? { notify } : {}),
+    },
+  )
+
+  flushQueuedHangupRef.current = (kernelId, status) => {
+    const ready: Array<{
+      readonly entryKey: string
+      readonly queued: {
+        readonly entry: ActiveAgentCallEntry
+        readonly kernelId: KernelId
+        readonly callId: string
+        readonly onCall?: ((call: CallSnapshot) => void) | undefined
+      }
+    }> = []
+    for (const [entryKey, queued] of queuedHangupsRef.current) {
+      if (queued.kernelId === kernelId) ready.push({ entryKey, queued })
+    }
+    if (ready.length === 0) return
+    const droppedKeys: string[] = []
+    for (const { entryKey, queued } of ready) {
+      queuedHangupsRef.current.delete(entryKey)
+      const liveCall = status.open_calls.find(call => call.call_id === queued.callId && call.state !== "ended")
+      if (liveCall) {
+        void hangupCall.run({ ...queued.entry, call: liveCall, reconnecting: false }, queued.onCall)
+      } else {
+        droppedKeys.push(agentCallHangupPendingKey(entryKey))
+      }
+    }
+    if (droppedKeys.length > 0) {
+      setPending(current => {
+        const next = new Set(current)
+        for (const key of droppedKeys) next.delete(key)
+        return next
+      })
+    }
+  }
+
+  const runCallAction = useCallback(
+    (entry: ActiveAgentCallEntry, action: "hangup" | "take_over", onCall?: (call: CallSnapshot) => void): Promise<boolean> => {
+      if (action === "take_over") return takeOverCall.run(entry, onCall)
+      const hangupKey = agentCallHangupPendingKey(entry.key)
+      if (pendingRef.current.has(hangupKey) || queuedHangupsRef.current.has(entry.key)) {
+        return Promise.resolve(false)
+      }
+      const liveKernel = kernelsRef.current.find(k => k.id === entry.kernel.id)
+      const disconnected = entry.reconnecting === true || (liveKernel !== undefined && liveKernel.connectivity.state !== "connected")
+      if (disconnected) {
+        queuedHangupsRef.current.set(entry.key, {
+          entry,
+          kernelId: entry.kernel.id,
+          callId: entry.call.call_id,
+          onCall,
+        })
+        setPending(current => new Set(current).add(hangupKey))
+        return Promise.resolve(true)
+      }
+      return hangupCall.run(entry, onCall)
+    },
+    [takeOverCall, hangupCall],
   )
 
   const setAudioRoute = useKeyedAction(
@@ -482,7 +645,13 @@ export function useActiveAgentCalls(
     (entry: ActiveAgentCallEntry, _muted: boolean, _speaker: boolean) => entry.key,
     async (entry: ActiveAgentCallEntry, muted: boolean, speaker: boolean) => {
       const pendingKey = agentCallAudioPendingKey(entry.key)
-      setPending(current => new Set(current).add(pendingKey))
+      const controlKey = agentCallAudioControlPendingKey(entry.key, muted !== entry.call.muted ? "mute" : "speaker")
+      setPending(current => {
+        const next = new Set(current)
+        next.add(pendingKey)
+        next.add(controlKey)
+        return next
+      })
       clearTimedError(audioErrorTimersRef.current, setAudioErrors, entry.key)
       try {
         const response = await navigator.requestKernel(
@@ -506,6 +675,7 @@ export function useActiveAgentCalls(
         setPending(current => {
           const next = new Set(current)
           next.delete(pendingKey)
+          next.delete(controlKey)
           return next
         })
       }
@@ -525,5 +695,5 @@ export function useActiveAgentCalls(
     },
   )
 
-  return { entries, answered, remoteCalls, voiceCapable, nonVoice, pending, run: actOnCall.run, setAudioRoute: setAudioRoute.run, guide: guideCall.run }
+  return { entries, answered, remoteCalls, voiceCapable, nonVoice, pending, run: runCallAction, setAudioRoute: setAudioRoute.run, guide: guideCall.run }
 }

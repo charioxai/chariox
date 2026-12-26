@@ -203,6 +203,7 @@ export interface CenterCallBannerAction {
   readonly label: string
   readonly tone: "primary" | "secondary" | "danger"
   readonly disabled?: boolean
+  readonly busy?: boolean
   readonly onClick: () => void
 }
 
@@ -258,6 +259,7 @@ export const CenterCallBanner = memo(function CenterCallBanner({
                 className={isDanger ? "button-danger" : `work-icon-action work-choice${isPrimary ? " primary" : ""}`}
                 data-solid={isDanger ? "true" : undefined}
                 data-choice-id={action.id}
+                aria-busy={action.busy || undefined}
                 disabled={pending || action.disabled}
                 onClick={action.onClick}
               >
