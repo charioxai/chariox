@@ -2299,9 +2299,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return false;
     };
     const styleKind = raw => { const s = String(raw || '').trim().toLowerCase(); return s.startsWith('italic') || s.startsWith('oblique') ? 'italic' : 'normal'; };
+    const viewportFilled = root => {
+      if (root?.readyState !== 'loading') return true;
+      const vh = root.defaultView?.innerHeight || 0;
+      const box = (root.body ?? root.documentElement)?.getBoundingClientRect?.();
+      return Boolean(vh > 0 && box && box.bottom >= vh);
+    };
     const viewportFontFaces = root => {
       const view = root?.defaultView;
-      if (!view || typeof view.getComputedStyle !== 'function' || !root.fonts || root.readyState === 'loading') return null;
+      if (!view || typeof view.getComputedStyle !== 'function' || !root.fonts || !viewportFilled(root)) return null;
       const vw = view.innerWidth, vh = view.innerHeight;
       if (!(vw > 0 && vh > 0)) return null;
       const loadedFaces = [];
@@ -2394,15 +2400,15 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!fonts) return null;
       let count = 0;
       for (const font of fonts) if (font.status === 'loaded' || font.status === 'loading') count++;
-      const status = fonts.status, readyState = root.readyState;
-      if (viewportFontCache && viewportFontCache.status === status && viewportFontCache.count === count && viewportFontCache.readyState === readyState) return viewportFontCache.faces;
+      const status = fonts.status, readyState = root.readyState, filled = viewportFilled(root);
+      if (viewportFontCache && viewportFontCache.status === status && viewportFontCache.count === count && viewportFontCache.readyState === readyState && viewportFontCache.filled === filled) return viewportFontCache.faces;
       const faces = viewportFontFaces(root);
       if (!faces) {
         if (status === 'loaded' && readyState !== 'loading') clearViewportFontOnly();
-        else viewportFontCache = { status, count, readyState, faces: null };
+        else viewportFontCache = { status, count, readyState, filled, faces: null };
         return null;
       }
-      viewportFontCache = { status, count, readyState, faces };
+      viewportFontCache = { status, count, readyState, filled, faces };
       return faces;
     };
     const expandFontRequirements = () => { clearViewportFontOnly(); return true; };
@@ -3996,10 +4002,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!fontFaceDescriptors.size) return { active: [], viewport: [] };
       if (viewportFontOnly && viewportFontScrolled()) clearViewportFontOnly();
       const active = new Set(), viewport = new Set();
-      let narrowed = false;
+      let narrowed = false, loading = false;
       for (const doc of resourceDocuments()) {
         const vpFaces = resolveViewportFaces(doc);
         if (vpFaces) narrowed = true;
+        else if (viewportFontOnly && doc === document && doc.readyState === 'loading' && !viewportFilled(doc)) loading = true;
         for (const font of doc.fonts ?? []) {
           if (font.status !== 'loaded' && font.status !== 'loading') continue;
           const desc = fontFaceKey(font);
@@ -4007,7 +4014,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if (!vpFaces || vpFaces.has(font)) viewport.add(desc);
         }
       }
-      if (!active.size) return { active: [], viewport: [] };
+      if (!active.size) return { active: [], viewport: [], ...(loading ? { loading: true } : {}) };
       const keys = [], viewportKeys = [];
       for (const [key, descriptors] of fontFaceDescriptors) {
         let inActive = false, inViewport = false;
@@ -4018,7 +4025,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (inActive) keys.push(key);
         if (inViewport) viewportKeys.push(key);
       }
-      return { active: keys, viewport: narrowed && viewportKeys.length ? viewportKeys : keys };
+      return { active: keys, viewport: narrowed && viewportKeys.length ? viewportKeys : keys, ...(loading ? { loading: true } : {}) };
     };
     const loaded = () => { const names = new Set([...timed, ...resourceEntries().map(entry => entry.name)]); for (const img of resourceImages()) if (img.complete && img.naturalWidth && img.currentSrc) { names.add(img.currentSrc); try { names.add(new URL(imageSource(img), img.baseURI).href); } catch {} }
       const files = new Set([...names].map(unhashed)), keys = [];

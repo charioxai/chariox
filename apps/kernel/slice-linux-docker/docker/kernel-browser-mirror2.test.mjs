@@ -8643,19 +8643,65 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
   assert.equal(rectReads, readsAfterSnap, 'non-narrowed viewport_first page must auto-clear viewportFontOnly and never re-scan layout on subsequent drains');
   obs2.dispose();
 
-  // Cache key includes root.readyState: a snapshot taken while readyState === 'loading' with cached loaded fonts
-  // must re-evaluate once readyState advances to 'complete' instead of sticking on cached null.
+  // Cache key includes root.readyState and viewportFilled:
+  // 1) A streaming SSR document (readyState === 'loading') whose body already fills the viewport
+  //    (body.bottom >= innerHeight) must narrow viewport fonts immediately instead of waiting for load.
+  // 2) While readyState === 'loading' and body.bottom < innerHeight, activeFontKeys reports loading: true
+  //    and re-evaluates once body fills or readyState advances to 'complete'.
+  let loadingBottom = 200;
+  body.getBoundingClientRect = () => ({ x: 0, y: 0, width: 768, height: loadingBottom, top: 0, left: 0, right: 768, bottom: loadingBottom });
+  doc.readyState = 'loading';
+  const obsLoad = win.__charioxMirror2.get('vp-load');
+  const [loadFontKeys] = obsLoad.sheetKeys([{
+    urls: [
+      ['https://example.test/inter-latin.woff2', 'https://example.test/', 'font', fLatin],
+      ['https://example.test/inter-cyr.woff2', 'https://example.test/', 'font', fCyr],
+      ['https://example.test/inter-italic.woff2', 'https://example.test/', 'font', fItalic],
+    ],
+    imageSets: '', values: [],
+  }]);
+  obsLoad.snapshot([], { viewport_first: true });
+  const kUnfilled = obsLoad.activeFontKeys();
+  assert.equal(kUnfilled.loading, true, 'unfilled loading document must signal loading: true so materialize does not disarm viewport narrowing');
+  assert.equal(kUnfilled.viewport.length, 3, 'unfilled loading document must not prematurely narrow');
+  loadingBottom = 1600;
+  const kFilledLoading = obsLoad.activeFontKeys();
+  assert.equal(kFilledLoading.loading, undefined, 'filled streaming SSR document must narrow immediately while readyState is still loading');
+  assert.deepEqual([...kFilledLoading.viewport], [loadFontKeys[0]], 'filled streaming SSR document narrows to viewport-visible Latin face only');
+  doc.readyState = 'complete';
+  obsLoad.dispose();
+
   doc2.readyState = 'loading';
+  body2.getBoundingClientRect = () => { rectReads++; return { x: 0, y: 0, width: 768, height: 100, top: 0, left: 0, right: 768, bottom: 100 }; };
   const obs3 = win2.__charioxMirror2.get('vp3');
   obs3.snapshot([], { viewport_first: true });
   const readsWhileLoading = rectReads;
   doc2.readyState = 'complete';
+  body2.getBoundingClientRect = () => { rectReads++; return { x: 0, y: 0, width: 768, height: 842, top: 0, left: 0, right: 768, bottom: 842 }; };
   obs3.drain();
   assert.ok(rectReads > readsWhileLoading, 'advancing readyState from loading to complete must invalidate viewportFontCache and re-evaluate');
   const readsAfterComplete = rectReads;
   obs3.drain();
   assert.equal(rectReads, readsAfterComplete, 'after re-evaluating at complete, non-narrowed page auto-clears viewportFontOnly');
   obs3.dispose();
+
+  // Unfilled loading reply (`loading: true`) must NOT advance viewportFontSeq or allow premature expansion.
+  const loadGuardMirror = new Mirror2({ host: { protection: 'p', generation: 1, pageSize, scales: new Map(), tabs: new Map() }, require: () => {}, streams: new Map() });
+  loadGuardMirror.evaluate = async (_, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1', 'r2'], loading: true };
+    if (expr.includes('.loadedCount()')) return 1;
+    return null;
+  };
+  const loadGuardStream = {
+    issued: 1, resetAt: 1, acked: 1, bulkSeq: 1, viewportFirst: true, fontRequirements: true,
+    viewportFontSeq: 0, viewportFontsPending: false, viewportFontsExpanded: false,
+    resources: new Map([['r1', makeEntry('r1')], ['r2', makeEntry('r2')]]),
+    frameSlots: new Map(), movedAt: 0, inputAt: 0,
+  };
+  await loadGuardMirror.materialize(world, loadGuardStream, 'font', 1, true, true);
+  assert.equal(loadGuardStream.viewportFontSeq, 0, 'loading: true must not advance viewportFontSeq to resetAt');
+  assert.equal(loadGuardMirror.canExpandViewportFonts(loadGuardStream), false, 'must not expand viewport fonts while loading: true and fonts remain due');
+  loadGuardMirror.fontSubsets.close();
 
   // In-flight font in responseBodies.isLoading() must not trigger cached() (Network.loadNetworkResource)
   // and must keep viewportFontsPending true until finished, then retry via hasLoaded() even if loadedCount is unchanged.
@@ -8830,4 +8876,118 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
   assert.ok((wPkt.ops ?? []).some(op => op.op === 'fonts'), 'woken packet carries op:fonts');
   assert.deepEqual((wPkt.resources ?? []).map(r => r.key), ['r1'], 'woken packet delivers newly loaded viewport font in the same packet as op:fonts');
   wMirror.fontSubsets.close();
+
+  // Unused prunedFull CSS must stay held while a viewport font is still in flight (viewportFontsPending),
+  // rather than shipping a 99 KB bulk CSS packet ahead of the font; stylingDelta still flushes prunedFull.
+  const prunedHoldStream = {
+    id: 'ph', wire: 2, tab_id: 't', scope: 'viewer', issued: 2, resetAt: 1, acked: 2, bulkSeq: 1,
+    viewportFirst: true, fontRequirements: true, viewportFontSeq: 2, viewportFontsPending: true, viewportFontsExpanded: false,
+    document_id: 'D1', policy: wPolicy, fallback: null, world: wWorld,
+    header: { snapshot_complete: 'false', snapshot_viewport_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+    sentScroll: [0, 0], pageScroll: '[0,0]',
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'font', url: 'https://example.test/r1.woff2', state: 'waiting', triedAt: 5, sent: false, tries: 1 }],
+      ['r2', makeEntry('r2')],
+    ]),
+    attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', movedAt: 0, inputAt: 0, deferredAt: Date.now(),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}', prunedFull: true }],
+  };
+  const phHost = {
+    generation: 1, pageSize, scales: new Map([['t', 1]]), protection: wPolicy,
+    browser: {
+      connection: wWorld.connection, documentIdsByTarget: new Map([['T', 'D1']]), appTabs: { flushDrafts: async () => false },
+      responseBodies: {
+        fontListeners: new Set(),
+        isLoading: (_w, u) => u.endsWith('/r1.woff2'),
+        hasLoaded: () => false,
+        read: async () => null,
+      },
+    },
+    mirrorTarget: async () => wTab, timing: Object.assign(() => {}, { event() {} }),
+  };
+  const phMirror = new Mirror2({ host: phHost, require: () => prunedHoldStream, streams: new Map([['ph', prunedHoldStream]]) });
+  prunedHoldStream.layoutKey = phMirror.layoutKey('t');
+  phMirror.world = async () => wWorld;
+  phMirror.syncScriptFonts = async () => {};
+  phMirror.tiles = async () => [];
+  let phOps = [];
+  let phWaitDrains = 0;
+  phMirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1'] };
+    if (expr.includes('.loadedCount()')) return 5;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.drain(')) {
+      return { ops: phOps, sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: false, snapshot_viewport_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, loaded: 5 };
+    }
+    if (expr.includes('.waitDrain(')) {
+      phWaitDrains++;
+      return { ops: [{ op: 'text', id: 'n2', value: 'hello' }], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: false, snapshot_viewport_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, loaded: 5 };
+    }
+    return [];
+  };
+  const phPkt1 = await phMirror.packet(prunedHoldStream, { subscription_id: 'ph', generation: 1, after_sequence: 2 }, 'viewer', undefined, Date.now() + 2000);
+  assert.equal(phWaitDrains, 1, 'empty drain with held prunedFull must park in waitDrain instead of spinning empty packets');
+  assert.equal((phPkt1.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), false, 'prunedFull CSS must stay held while viewportFontsPending is true on non-styling deltas');
+  assert.equal(prunedHoldStream.deferredSheets.length, 1, 'prunedFull stays queued until viewport font arrives');
+  phOps = [{ op: 'attr', id: 'n2', name: 'class', value: 'hydrated' }];
+  const phPkt2 = await phMirror.packet(prunedHoldStream, { subscription_id: 'ph', generation: 1, after_sequence: 3 }, 'viewer', undefined, Date.now() + 2000);
+  assert.equal((phPkt2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'stylingDelta still flushes prunedFull immediately even while viewportFontsPending is true');
+  assert.equal(prunedHoldStream.deferredSheets.length, 0, 'flushed prunedFull is removed from deferredSheets');
+  phMirror.fontSubsets.close();
+
+  // Non-narrowed stream (all active fonts visible -> hasViewportFonts false) with an in-flight active font
+  // still sets activeFontsPending and wakes on BrowserResponseBodies.fontListeners.
+  const activeWakeListeners = new Set();
+  const activeWoke = [];
+  let activeReady = false;
+  const awStream = {
+    id: 'aws', wire: 2, tab_id: 't', scope: 'viewer', issued: 2, resetAt: 1, acked: 2, bulkSeq: 1,
+    viewportFirst: true, fontRequirements: true, viewportFontSeq: 1, viewportFontsPending: false, activeFontsPending: false, viewportFontsExpanded: false,
+    document_id: 'D1', policy: wPolicy, fallback: null, world: wWorld,
+    header: { snapshot_complete: 'false', snapshot_viewport_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+    sentScroll: [0, 0], pageScroll: '[0,0]',
+    resources: new Map([['r1', { key: 'r1', kind: 'font', url: 'https://example.test/r1.woff2', state: 'new', sent: false, tries: 0 }]]),
+    attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', movedAt: 0, inputAt: 0, deferredSheets: [],
+  };
+  const awHost = {
+    generation: 1, pageSize, scales: new Map([['t', 1]]), protection: wPolicy,
+    browser: {
+      connection: wWorld.connection, documentIdsByTarget: new Map([['T', 'D1']]), appTabs: { flushDrafts: async () => false },
+      responseBodies: {
+        fontListeners: activeWakeListeners,
+        isLoading: (_w, u) => !activeReady && u.endsWith('/r1.woff2'),
+        hasLoaded: (_w, u) => activeReady && u.endsWith('/r1.woff2'),
+        read: async (_w, u) => activeReady && u.endsWith('/r1.woff2') ? woff2Stub : null,
+      },
+    },
+    mirrorTarget: async () => wTab, timing: Object.assign(() => {}, { event() {} }),
+  };
+  const awMirror = new Mirror2({ host: awHost, require: () => awStream, streams: new Map([['aws', awStream]]) });
+  awStream.layoutKey = awMirror.layoutKey('t');
+  awMirror.world = async () => wWorld;
+  awMirror.syncScriptFonts = async () => {};
+  awMirror.tiles = async () => [];
+  awMirror.wake = s => { activeWoke.push(s.id); };
+  awMirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1'], viewport: ['r1'] };
+    if (expr.includes('.loadedCount()')) return 5;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.expandFontRequirements()')) return true;
+    if (expr.includes('.drain(')) {
+      return { ops: [], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: false, snapshot_viewport_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, loaded: 5 };
+    }
+    if (expr.includes('.waitDrain(')) {
+      assert.equal(awStream.activeFontsPending, true, 'activeFontsPending must be true for non-narrowed in-flight active font');
+      activeReady = true;
+      for (const fn of activeWakeListeners) fn('S1', 'F', 'D1');
+      return { ops: [{ op: 'fonts', id: 'n1', required: ['h1'] }], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: false, snapshot_viewport_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, loaded: 5 };
+    }
+    return [];
+  };
+  const awPkt = await awMirror.packet(awStream, { subscription_id: 'aws', generation: 1, after_sequence: 2 }, 'viewer', undefined, Date.now() + 2000);
+  assert.deepEqual(activeWoke, ['aws'], 'non-narrowed stream must wake on font completion via activeFontsPending');
+  assert.deepEqual((awPkt.resources ?? []).map(r => r.key), ['r1'], 'non-narrowed woken packet delivers active font immediately');
+  awMirror.fontSubsets.close();
 });

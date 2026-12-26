@@ -613,7 +613,7 @@ export class Mirror2 {
     this.fontHooked.add(bodies);
     bodies.fontListeners.add((sessionId, frameId, loaderId) => {
       for (const stream of this.service?.streams?.values?.() ?? []) {
-        if (stream.disposed || stream.wire !== 2 || !stream.viewportFontsPending) continue;
+        if (stream.disposed || stream.wire !== 2 || !(stream.viewportFontsPending || stream.activeFontsPending)) continue;
         const topMatch = stream.world?.sessionId === sessionId && (stream.document_id === loaderId || stream.world.frame?.loaderId === loaderId || bodies.sameOriginChildren?.(stream.world)?.some(c => c.frameId === frameId && c.loaderId === loaderId));
         const childMatch = !topMatch && [...(stream.frameSlots?.values?.() ?? [])].some(entry => entry.child?.sessionId === sessionId && (entry.child.documentId === loaderId || entry.child.frame?.loaderId === loaderId));
         if (topMatch || childMatch) this.wake(stream);
@@ -1341,16 +1341,17 @@ export class Mirror2 {
         this.register(stream, expanded); source = this.merge(source, expanded);
         return false;
       };
+      const sheetsReady = () => this.sheetsDue(stream) && !((stream.viewportFontsPending || stream.activeFontsPending) && this.prunedDeferredOnly(stream));
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
-      while (!reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !(yieldable && stream.regionWaiting > 0) && !moved()) {
+      while (!reset && !resources.length && this.empty(stream, source) && !sheetsReady() && Date.now() < deadline && stream.hurry === hurry && !(yieldable && stream.regionWaiting > 0) && !moved()) {
         const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, burst = (stream.inputAt ?? 0) + 250 - now;
         const refine = Math.min(settle > 0 && (this.refinePending(stream) || stream.scrollTilesPending) ? settle + 1 : 500, burst > 0 ? burst + 1 : 500);
         await this.syncScriptFonts(world, tab);
         // Re-check kernel-side bulk eligibility after awaiting syncScriptFonts so a viewer ack that
         // arrived during the await delivers pending sheets or resources immediately instead of parking.
         if (await expandViewportFonts()) break;
-        if (this.sheetsDue(stream)) break;
+        if (sheetsReady()) break;
         if (this.bulkReady(stream) && !this.inputBurst(stream)) {
           resources = await this.materialize(world, stream, null, source.loaded);
           if (resources.length) break;
@@ -1375,7 +1376,7 @@ export class Mirror2 {
           if (!this.inputBurst(stream)) await this.refreshFonts(stream, world);
           prunedOnly = this.prunedSheetsOnly(stream, source);
           resources = this.bulkReady(stream) && !this.inputBurst(stream) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, more.loaded, prunedOnly) : (this.bulkReady(stream) || this.initialFontsReady(stream)) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', more.loaded, !this.bulkReady(stream), !this.bulkReady(stream)) : [];
-        } else if (!this.inputBurst(stream) && this.fontsDue(stream) && (this.bulkReady(stream) || this.initialFontsReady(stream)) && (stream.viewportFontsPending || (more.ops ?? []).some(op => op.op === 'fonts'))) {
+        } else if (!this.inputBurst(stream) && this.fontsDue(stream) && (this.bulkReady(stream) || this.initialFontsReady(stream)) && (stream.viewportFontsPending || stream.activeFontsPending || (more.ops ?? []).some(op => op.op === 'fonts'))) {
           prunedOnly = this.prunedSheetsOnly(stream, source);
           resources = await this.materialize(world, stream, 'font', more.loaded, !this.bulkReady(stream) || prunedOnly, !this.bulkReady(stream));
         }
@@ -1383,7 +1384,7 @@ export class Mirror2 {
       }
       // If a long-poll woke with a focus/selection-only change during an active click hold, finish the hold.
       if (!this.empty(stream, source)) await holdPressed();
-      yielded = yieldable && stream.regionWaiting > 0 && !reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !moved();
+      yielded = yieldable && stream.regionWaiting > 0 && !reset && !resources.length && this.empty(stream, source) && !sheetsReady() && Date.now() < deadline && stream.hurry === hurry && !moved();
     } catch (error) {
       assertNotCancelled(signal);
       assertDocument();
@@ -1431,13 +1432,7 @@ export class Mirror2 {
         const stylingDelta = this.hasStylingDomOps(source.ops);
         const prunedPending = stream.deferredSheets.length > 0 || stream.fullPending > 0;
         const activeFontsRiding = resources.length > 0 && stream.activeFontSeq === stream.issued + 1;
-        const prunedDeferredOnly = prunedPending
-          && !this.recentInput(stream)
-          && !(stream.deferredSheets ?? []).some(op => !op.prunedFull)
-          && !this.frames.hasPendingSheets?.(stream)
-          && (stream.movedAt ?? 0) <= (stream.deferredAt ?? 0)
-          && Date.now() - (stream.deferredAt ?? 0) < 1500;
-        const holdPrunedForFonts = activeFontsRiding && prunedDeferredOnly && !stylingDelta;
+        const holdPrunedForFonts = (activeFontsRiding || stream.viewportFontsPending || stream.activeFontsPending) && this.prunedDeferredOnly(stream) && !stylingDelta;
         const sheetBudget = stylingDelta && !this.recentInput(stream) ? 4 * RESOURCE_PACKET_BYTES : this.packetBytes(stream);
         if (!holdPrunedForFonts && ((this.sheetsDue(stream) && !(prunedOnly && resources.length)) || (stylingDelta && prunedPending))) {
           sheets.push(...await this.dueSheets(world, stream, replaced, stylingDelta ? sheetBudget : undefined, stylingDelta));
@@ -1561,7 +1556,7 @@ export class Mirror2 {
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
     // Row 1870: which copy of the page the viewer saw at which sequence, and what changed in it since.
     if (reset && stream.snapshotCopy !== undefined) stream.copies = [...(stream.copies ?? []), { sequence, copy: stream.snapshotCopy, introduced: stream.introduced, identity: stream.identity, lists: stream.lists }].slice(-3);
-    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.viewportFontSeq = 0; stream.viewportFontsPending = false; stream.viewportFontsExpanded = false; stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
+    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.viewportFontSeq = 0; stream.viewportFontsPending = false; stream.activeFontsPending = false; stream.viewportFontsExpanded = false; stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
     stream.header = sent; stream.sentScroll = header.scroll;
     if (reset) stream.pageScroll = JSON.stringify(header.scroll);
     // A position the viewer did not set has reached it: echoes count again.
@@ -1797,6 +1792,14 @@ export class Mirror2 {
     return !this.fontsDue(stream) && (stream.acked ?? 0) >= stream.resetAt;
   }
   sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
+  prunedDeferredOnly(stream) {
+    return (stream.deferredSheets?.length > 0 || stream.fullPending > 0)
+      && !this.recentInput(stream)
+      && !(stream.deferredSheets ?? []).some(op => !op.prunedFull)
+      && !this.frames.hasPendingSheets?.(stream)
+      && (stream.movedAt ?? 0) <= (stream.deferredAt ?? 0)
+      && Date.now() - (stream.deferredAt ?? 0) < 1500;
+  }
   // Pruned first-paint full copies already have every active selector on the viewer; let ready
   // fonts and in-viewport images complete handover before shipping unused full CSS rules.
   // Any author-visible attribute or structural DOM op flushes prunedFull immediately so newly
@@ -1921,6 +1924,7 @@ export class Mirror2 {
     };
     const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && (entry.triedAt !== counts || isLoadedInBodies(entry));
     const isPendingFont = entry => isDue(entry) || (entry.state === 'waiting' && isLoadingInBodies(entry));
+    let viewportNarrowingLoading = false;
     if (!kind || kind === 'font') {
       for (const [slot, world] of worlds) {
         const fontKeys = new Set();
@@ -1932,6 +1936,7 @@ export class Mirror2 {
         }
         if (!hasDueFont) continue;
         const reply = await this.evaluate(world, `${world.ref}.activeFontKeys()`).catch(() => null);
+        if (reply?.loading === true) viewportNarrowingLoading = true;
         const list = Array.isArray(reply?.active) ? reply.active : null;
         if (list?.length) {
           const matched = list.map(key => slot ? `r${slot * 1e6 + Number(String(key).slice(1))}` : key).filter(key => fontKeys.has(key));
@@ -1982,11 +1987,25 @@ export class Mirror2 {
         Boolean(viewport ? viewport.has(entry.key) : (!active || active.has(entry.key)))
       );
     });
+    const hasInFlightActiveFonts = () => (!kind || kind === 'font') && [...worlds.keys()].some(slot => {
+      const active = activeFontsBySlot.get(slot);
+      return [...stream.resources.values()].some(entry =>
+        (entry.slot ?? 0) === slot && entry.kind === 'font' && !entry.jumbo && entry.state === 'waiting' && isLoadingInBodies(entry) &&
+        (!active || active.has(entry.key))
+      );
+    });
     const pendingViewport = hasPendingViewportFonts();
     const hasDueViewportFonts = hasViewportFonts && [...worlds.keys()].some(slot => dueFor(slot, 'viewport-font').length > 0);
-    if ((!hasViewportFonts || !pendingViewport) && stream.viewportFirst && !stream.viewportFontsExpanded && (stream.resetAt ?? 0) > 0) {
+    if (!viewportNarrowingLoading && (!hasViewportFonts || !pendingViewport) && stream.viewportFirst && !stream.viewportFontsExpanded && (stream.resetAt ?? 0) > 0) {
       stream.viewportFontsPending = false;
       stream.viewportFontSeq = Math.max(stream.viewportFontSeq ?? 0, stream.resetAt);
+    } else if (pendingViewport && stream.viewportFirst) {
+      stream.viewportFontsPending = true;
+      this.hookFontLoads(bodies);
+    }
+    if (!kind || kind === 'font') {
+      stream.activeFontsPending = hasInFlightActiveFonts();
+      if (stream.activeFontsPending) this.hookFontLoads(bodies);
     }
     if (viewportOnlyFonts && !hasDueViewportFonts) return out;
     const activePasses = (hasDueViewportFonts || pendingViewport) && stream.viewportFirst
@@ -2022,6 +2041,10 @@ export class Mirror2 {
         if (pass === 'viewport-font') {
           stream.viewportFontsPending = hasPendingViewportFonts();
           if (stream.viewportFontsPending) this.hookFontLoads(bodies);
+        }
+        if (pass === 'viewport-font' || pass === 'active-font' || pass === 'font') {
+          stream.activeFontsPending = hasInFlightActiveFonts();
+          if (stream.activeFontsPending) this.hookFontLoads(bodies);
         }
       }
     }
