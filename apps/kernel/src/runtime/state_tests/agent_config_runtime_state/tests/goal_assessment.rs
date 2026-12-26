@@ -2091,6 +2091,14 @@ async fn assessment_keeps_recorded_work_across_continuations_and_fences_edits() 
         task: task.task_id.clone(),
         owner: "owner".into(),
         revision: task.revision,
+        action: "pause".into(),
+        value: None,
+        now: 7,
+    });
+    let task = apply(Operation::ControlGoal {
+        task: task.task_id.clone(),
+        owner: "owner".into(),
+        revision: task.revision,
         action: "edit".into(),
         value: Some("New objective".into()),
         now: 8,

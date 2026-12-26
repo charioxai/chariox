@@ -1585,8 +1585,10 @@ cancelled.
 Owner controls use the existing `SubmitPrompt` frame:
 `/goal pause|resume|cancel|interval|edit <goal-id> <task-revision> [value]`.
 The TUI binds short commands to its displayed goal revision; web buttons send
-the same command. Stale/foreign controls fail. Pause/edit suspend looping while
-retaining obligations; edit fences prior evaluations. Resume revalidates retained
+the same command. Stale/foreign controls fail. Pause suspends looping while
+retaining obligations; edit fences prior evaluations, continues a running goal
+automatically with the updated objective, and keeps a paused or blocked goal
+paused/blocked. Resume revalidates retained
 resources and admits one continuation without renewing sudo. Source events and
 reconnect cannot resume a blocked goal. All clients read the same home goal row.
 

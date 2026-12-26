@@ -344,7 +344,9 @@ fn a12_owner_revision_pause_edit_and_cancel_fence_late_checks() {
         now: 4,
     });
     let edited = f.task();
+    assert_eq!(edited.state, ExecutionState::Working);
     assert_eq!(edited.goal.as_ref().unwrap().objective_revision, 2);
+    assert!(edited.pending_prompt_id.is_some());
     f.apply(Operation::EvaluateGoal {
         task: "p".into(),
         prompt: id,
@@ -358,6 +360,16 @@ fn a12_owner_revision_pause_edit_and_cancel_fence_late_checks() {
         task: "p".into(),
         owner: "owner".into(),
         revision: edited.revision,
+        action: "pause".into(),
+        value: None,
+        now: 5,
+    });
+    let paused = f.task();
+    assert_eq!(paused.state, ExecutionState::Blocked);
+    f.apply(Operation::ControlGoal {
+        task: "p".into(),
+        owner: "owner".into(),
+        revision: paused.revision,
         action: "resume".into(),
         value: None,
         now: 6,
@@ -365,7 +377,7 @@ fn a12_owner_revision_pause_edit_and_cancel_fence_late_checks() {
     let resumed = f.task();
     assert_eq!(
         resumed.goal.as_ref().unwrap().continuation_sequence,
-        edited.goal.as_ref().unwrap().continuation_sequence + 1
+        paused.goal.as_ref().unwrap().continuation_sequence + 1
     );
     assert!(resumed.pending_prompt_id.is_some());
     assert!(f
@@ -373,7 +385,7 @@ fn a12_owner_revision_pause_edit_and_cancel_fence_late_checks() {
         .agent_lifecycle(Operation::ControlGoal {
             task: "p".into(),
             owner: "owner".into(),
-            revision: edited.revision,
+            revision: paused.revision,
             action: "resume".into(),
             value: None,
             now: 6
@@ -1457,4 +1469,359 @@ fn a_plain_yield_without_a_deadline_waits_the_default_timeout() {
         task.wait.unwrap().deadline_ms,
         Some(2 + super::DEFAULT_WAIT_TIMEOUT_MS)
     );
+}
+
+#[test]
+fn editing_a_running_goal_continues_without_pausing_and_ignores_old_turn_cancel() {
+    let f = Fixture::new();
+    goal(&f, 10);
+    let before = f.task();
+    f.apply(Operation::ControlGoal {
+        task: "p".into(),
+        owner: "owner".into(),
+        revision: before.revision,
+        action: "edit".into(),
+        value: Some("Updated running objective".into()),
+        now: 5,
+    });
+    let edited = f.task();
+    assert_eq!(edited.state, ExecutionState::Working);
+    let g = edited.goal.as_ref().unwrap();
+    assert!(!g.paused);
+    assert_eq!(g.objective, "Updated running objective");
+    assert_eq!(g.objective_revision, 2);
+    assert_eq!(g.continuation_sequence, 1);
+    let next_prompt = edited
+        .pending_prompt_id
+        .clone()
+        .expect("editing a running goal must schedule its continuation automatically");
+
+    // Cancelling the interrupted old turn must not cancel or block the edited goal.
+    f.apply(Operation::NoteTurnCancel {
+        task: "p".into(),
+        initiator: CancelInitiator::Agent,
+    });
+    let Outcome::Settled {
+        task: settled,
+        correction,
+    } = f.apply(Operation::Settle {
+        room: "room".into(),
+        agent: "parent".into(),
+        prompt: "p".into(),
+        run: "run".into(),
+        has_answer: false,
+        cancelled: true,
+        now: 6,
+    })
+    else {
+        panic!("old cancelled turn must settle cleanly");
+    };
+    assert!(!correction);
+    assert_eq!(settled.state, ExecutionState::Working);
+    assert_eq!(
+        settled.pending_prompt_id.as_deref(),
+        Some(next_prompt.as_str())
+    );
+    assert!(!settled.goal.as_ref().unwrap().paused);
+    assert_eq!(
+        settled.reason,
+        "Owner edited objective; continuing with the updated objective"
+    );
+
+    // Even if the interrupted old turn ends with a provider error, the edited continuation stays intact.
+    f.apply(Operation::EndFailedTurn {
+        task: "p".into(),
+        prompt: "p".into(),
+        reason: "aborted provider stream".into(),
+    });
+    let after_failed_old = f.task();
+    assert_eq!(after_failed_old.state, ExecutionState::Working);
+    assert_eq!(
+        after_failed_old.pending_prompt_id.as_deref(),
+        Some(next_prompt.as_str())
+    );
+
+    // The continuation begins cleanly and a late cancellation settlement of the original turn is ignored.
+    f.begin(&next_prompt);
+    assert_eq!(f.task().prompt_id, next_prompt);
+    assert!(f.task().pending_prompt_id.is_none());
+    let Outcome::Settled { task: late, .. } = f.apply(Operation::Settle {
+        room: "room".into(),
+        agent: "parent".into(),
+        prompt: "p".into(),
+        run: "run".into(),
+        has_answer: false,
+        cancelled: true,
+        now: 7,
+    }) else {
+        panic!("late settlement of superseded original turn must be ignored");
+    };
+    assert_eq!(late.state, ExecutionState::Working);
+    assert_eq!(late.prompt_id, next_prompt);
+}
+
+#[test]
+fn editing_a_waiting_goal_continues_immediately_without_pausing() {
+    let f = Fixture::new();
+    goal(&f, 10);
+    f.register();
+    f.subscribe();
+    f.apply(yield_op(Some(60_000)));
+    f.settle("p", true);
+    let check_id = f.task().pending_prompt_id.unwrap();
+    f.begin(&check_id);
+    f.apply(Operation::EvaluateGoal {
+        task: "p".into(),
+        prompt: check_id,
+        result: serde_json::json!({
+            "status": "waiting",
+            "reason": "waiting on source",
+            "registration_ids": ["reg"],
+            "deadline_ms": 60_000,
+        })
+        .to_string(),
+        now: 10,
+    });
+    let waiting = f.task();
+    assert_eq!(waiting.state, ExecutionState::Waiting);
+    assert!(waiting.wait.is_some());
+
+    f.apply(Operation::ControlGoal {
+        task: "p".into(),
+        owner: "owner".into(),
+        revision: waiting.revision,
+        action: "edit".into(),
+        value: Some("Updated waiting objective".into()),
+        now: 12,
+    });
+    let edited = f.task();
+    assert_eq!(edited.state, ExecutionState::Working);
+    assert!(edited.wait.is_none());
+    assert!(edited.pending_prompt_id.is_some());
+    let g = edited.goal.as_ref().unwrap();
+    assert!(!g.paused);
+    assert_eq!(g.objective, "Updated waiting objective");
+    assert_eq!(g.objective_revision, 2);
+}
+
+#[test]
+fn editing_a_paused_or_blocked_goal_only_changes_objective_and_stays_paused() {
+    let f = Fixture::new();
+    goal(&f, 10);
+    let started = f.task();
+    f.apply(Operation::ControlGoal {
+        task: "p".into(),
+        owner: "owner".into(),
+        revision: started.revision,
+        action: "pause".into(),
+        value: None,
+        now: 5,
+    });
+    let paused = f.task();
+    assert_eq!(paused.state, ExecutionState::Blocked);
+    assert!(paused.goal.as_ref().unwrap().paused);
+
+    f.apply(Operation::ControlGoal {
+        task: "p".into(),
+        owner: "owner".into(),
+        revision: paused.revision,
+        action: "edit".into(),
+        value: Some("Updated while paused".into()),
+        now: 6,
+    });
+    let edited = f.task();
+    assert_eq!(edited.state, ExecutionState::Blocked);
+    assert!(edited.pending_prompt_id.is_none());
+    assert!(edited.blocked_revision > paused.blocked_revision);
+    let g = edited.goal.as_ref().unwrap();
+    assert!(g.paused);
+    assert_eq!(g.objective, "Updated while paused");
+    assert_eq!(g.objective_revision, 2);
+    assert_eq!(g.continuation_sequence, 0);
+}
+
+#[test]
+fn editing_running_goal_twice_does_not_create_phantom_tasks_on_late_settlement() {
+    let f = Fixture::new();
+    let task_id = "prompt-2495";
+    f.begin(task_id);
+    f.apply(Operation::StartGoal {
+        task: task_id.into(),
+        owner: "owner".into(),
+        objective: "Initial objective".into(),
+        minutes: 10,
+        now: 1,
+    });
+
+    // First edit while running -> continuation 1 starts.
+    let before1 = f.store.agent_task(task_id).unwrap().unwrap();
+    f.apply(Operation::ControlGoal {
+        task: task_id.into(),
+        owner: "owner".into(),
+        revision: before1.revision,
+        action: "edit".into(),
+        value: Some("Objective v2".into()),
+        now: 2,
+    });
+    let next1 = f
+        .store
+        .agent_task(task_id)
+        .unwrap()
+        .unwrap()
+        .pending_prompt_id
+        .unwrap();
+    f.begin(&next1);
+
+    // Second edit while continuation 1 is running -> continuation 2 starts.
+    let before2 = f.store.agent_task(task_id).unwrap().unwrap();
+    f.apply(Operation::ControlGoal {
+        task: task_id.into(),
+        owner: "owner".into(),
+        revision: before2.revision,
+        action: "edit".into(),
+        value: Some("Objective v3".into()),
+        now: 3,
+    });
+    let next2 = f
+        .store
+        .agent_task(task_id)
+        .unwrap()
+        .unwrap()
+        .pending_prompt_id
+        .unwrap();
+    f.begin(&next2);
+
+    // Late Begin and Settle for superseded continuation 1 must resolve to the existing task,
+    // never admitting a phantom task.
+    let Outcome::Task(late_begin) = f.apply(Operation::Begin {
+        owner: "owner".into(),
+        room: "room".into(),
+        agent: "parent".into(),
+        prompt: next1.clone(),
+        run: Some("run".into()),
+        now: 4,
+    }) else {
+        panic!("expected Task outcome");
+    };
+    assert_eq!(late_begin.task_id, task_id);
+    assert_eq!(late_begin.prompt_id, next2);
+
+    let Outcome::Settled {
+        task: late_settle, ..
+    } = f.apply(Operation::Settle {
+        room: "room".into(),
+        agent: "parent".into(),
+        prompt: next1,
+        run: "run".into(),
+        has_answer: false,
+        cancelled: true,
+        now: 5,
+    })
+    else {
+        panic!("expected Settled outcome");
+    };
+    assert_eq!(late_settle.task_id, task_id);
+    assert_eq!(late_settle.prompt_id, next2);
+
+    // Rapid back-to-back edits while next2 is active: next3 is superseded by next4 before beginning.
+    let before3 = f.store.agent_task(task_id).unwrap().unwrap();
+    f.apply(Operation::ControlGoal {
+        task: task_id.into(),
+        owner: "owner".into(),
+        revision: before3.revision,
+        action: "edit".into(),
+        value: Some("Objective v4".into()),
+        now: 6,
+    });
+    let after3 = f.store.agent_task(task_id).unwrap().unwrap();
+    let next3 = after3.pending_prompt_id.clone().unwrap();
+    f.apply(Operation::ControlGoal {
+        task: task_id.into(),
+        owner: "owner".into(),
+        revision: after3.revision,
+        action: "edit".into(),
+        value: Some("Objective v5".into()),
+        now: 7,
+    });
+    let after4 = f.store.agent_task(task_id).unwrap().unwrap();
+    let next4 = after4.pending_prompt_id.clone().unwrap();
+    assert_ne!(next3, next4);
+
+    let Outcome::Settled {
+        task: superseded_settle,
+        ..
+    } = f.apply(Operation::Settle {
+        room: "room".into(),
+        agent: "parent".into(),
+        prompt: next3,
+        run: "run".into(),
+        has_answer: false,
+        cancelled: true,
+        now: 8,
+    })
+    else {
+        panic!("expected Settled outcome for superseded pending continuation");
+    };
+    assert_eq!(superseded_settle.task_id, task_id);
+    assert_eq!(
+        superseded_settle.pending_prompt_id.as_deref(),
+        Some(next4.as_str())
+    );
+
+    let tasks = f.store.agent_tasks(Some("room"), Some("parent")).unwrap();
+    assert_eq!(
+        tasks.len(),
+        1,
+        "late settlement of superseded continuations must never create phantom tasks: {tasks:?}"
+    );
+}
+
+#[test]
+fn retry_continuation_refuses_superseded_turn_and_sweep_blocks_unexecuted_pending_edit() {
+    let f = Fixture::new();
+    goal(&f, 10);
+    let before = f.task();
+    f.apply(Operation::ControlGoal {
+        task: "p".into(),
+        owner: "owner".into(),
+        revision: before.revision,
+        action: "edit".into(),
+        value: Some("Edited objective".into()),
+        now: 5,
+    });
+    let edited = f.task();
+    let pending = edited.pending_prompt_id.clone().unwrap();
+
+    // A retryable provider failure on the superseded old turn must not overwrite the edit's continuation.
+    let err = f
+        .store
+        .agent_lifecycle(Operation::RetryGoalContinuation {
+            task: "p".into(),
+            prompt: "p".into(),
+            attempt: 1,
+            max_attempts: 3,
+            reason: "HTTP 503".into(),
+            now: 6,
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("no longer active for retry"),
+        "{err}"
+    );
+    assert_eq!(
+        f.task().pending_prompt_id.as_deref(),
+        Some(pending.as_str())
+    );
+
+    // Supervision sweep ending a missing executor passes the pending continuation id, which blocks cleanly.
+    let blocked = super::end_failed_prompt_turn(
+        &f.store,
+        &edited,
+        &pending,
+        "Interrupted before it finished.".into(),
+    )
+    .unwrap()
+    .expect("sweep must block unexecuted edited continuation");
+    assert_eq!(blocked.state, ExecutionState::Blocked);
+    assert!(blocked.pending_prompt_id.is_none());
 }

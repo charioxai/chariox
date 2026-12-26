@@ -3027,9 +3027,11 @@ impl KernelRuntimeState {
                         "error": crate::secret_redaction::redact_secrets(&error.to_string())}),
                 ),
             }
-            if let Some(ended) = ledger::end_failed_turn(
+            let failed_prompt = task.pending_prompt_id.as_deref().unwrap_or(&task.prompt_id);
+            if let Some(ended) = ledger::end_failed_prompt_turn(
                 &self.owned.durable_state_store,
                 &task,
+                failed_prompt,
                 "Interrupted before it finished. Resume it to continue where it stopped, or cancel it.".into(),
             )? {
                 // The sweep found no live executor for a Working turn and no answer to settle it with.
