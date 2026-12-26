@@ -688,6 +688,30 @@ fn row_2121_a_reloaded_tab_with_a_new_connection_id_keeps_its_sound_past_grace()
     assert_eq!(sounds.hears(third).as_deref(), Some(ME));
     assert_eq!(sounds.place(ME), on("cloud-3"));
 
+    // Reloading tab-a where the replacement watch arrives BEFORE the old relay feed finishes closing:
+    // does not steal while third is still open, then hands playback over as soon as third closes.
+    let fourth = sounds.listens(on("cloud-4"), Some("tab-a".into()));
+    assert_eq!(
+        sounds.hears(fourth),
+        None,
+        "replacement waits until old feed closes"
+    );
+    assert_eq!(sounds.hears(third).as_deref(), Some(ME));
+    assert_eq!(sounds.place(ME), on("cloud-3"));
+    sounds.leaves(third);
+    assert_eq!(
+        sounds.hears(fourth).as_deref(),
+        Some(ME),
+        "closing old feed transfers playback to waiting reload"
+    );
+    assert_eq!(sounds.place(ME), on("cloud-4"));
+    assert_eq!(
+        sounds.gone(third),
+        [],
+        "old feed grace timer must not pause the replacement page"
+    );
+    assert_eq!(sounds.status(ME, APP)["state"], "playing");
+
     // Another person with the same tab id cannot move ME's sound.
     let stranger = sounds.listens(
         Place {
@@ -697,19 +721,19 @@ fn row_2121_a_reloaded_tab_with_a_new_connection_id_keeps_its_sound_past_grace()
         Some("tab-a".into()),
     );
     assert_eq!(sounds.hears(stranger), None);
-    assert_eq!(sounds.hears(third).as_deref(), Some(ME));
+    assert_eq!(sounds.hears(fourth).as_deref(), Some(ME));
 
     // Reloading a different idle tab does not steal the sound from tab-a.
     sounds.leaves(other_tab);
     let other_reloaded = sounds.listens(on("cloud-other-2"), Some("tab-b".into()));
     assert_eq!(sounds.gone(other_tab), []);
     assert_eq!(sounds.hears(other_reloaded), None);
-    assert_eq!(sounds.hears(third).as_deref(), Some(ME));
-    assert_eq!(sounds.place(ME), on("cloud-3"));
+    assert_eq!(sounds.hears(fourth).as_deref(), Some(ME));
+    assert_eq!(sounds.place(ME), on("cloud-4"));
 
     // Closing tab-a for good still pauses after grace.
-    sounds.leaves(third);
-    let paused = sounds.gone(third);
+    sounds.leaves(fourth);
+    let paused = sounds.gone(fourth);
     assert!(matches!(&paused[..], [(user, later)] if user == ME && *later > run));
     assert_eq!(sounds.status(ME, APP)["state"], "paused");
     assert_eq!(sounds.status(ME, APP)["reason"], "no_screen");
