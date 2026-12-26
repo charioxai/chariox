@@ -27,6 +27,8 @@ pub enum TrunkRule {
     OptionalLeadingOne,
     /// Russia / Kazakhstan (`+7`): 10-digit national number or 11 digits with leading `'8'` (or `'7'`).
     OptionalLeadingEight,
+    /// Fixed multi-digit domestic trunk prefix (e.g. Hungary `+36` uses `"06"`).
+    DropPrefix(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +72,7 @@ pub fn country_for_mcc(mcc: &str) -> Option<CountryDialRule> {
         "206" => Some(rule("32", DROP_ZERO, 8, 9)),        // Belgium
         "208" => Some(rule("33", DROP_ZERO, 9, 9)),        // France
         "214" => Some(rule("34", CLOSED_NO_ZERO, 9, 9)),   // Spain
-        "216" => Some(rule("36", DROP_ZERO, 8, 9)),        // Hungary
+        "216" => Some(rule("36", TrunkRule::DropPrefix("06"), 8, 9)), // Hungary (trunk 06)
         "219" => Some(rule("385", DROP_ZERO, 8, 9)),       // Croatia
         "222" => Some(rule("39", CLOSED_ALLOW_ZERO, 6, 11)), // Italy (keeps leading 0 on landlines)
         "226" => Some(rule("40", DROP_ZERO, 9, 9)),        // Romania
@@ -121,7 +123,7 @@ pub fn country_for_mcc(mcc: &str) -> Option<CountryDialRule> {
         "450" => Some(rule("82", DROP_ZERO, 8, 10)),                       // South Korea
         "452" => Some(rule("84", DROP_ZERO, 9, 10)),                       // Vietnam
         "454" => Some(rule("852", CLOSED_NO_ZERO, 8, 8)),                  // Hong Kong
-        "460" | "461" => Some(rule("86", DROP_ZERO, 10, 11)),              // China
+        "460" | "461" => Some(rule("86", DROP_ZERO_OPT, 10, 11)),          // China
         "466" => Some(rule("886", DROP_ZERO, 8, 9)),                       // Taiwan
         "502" => Some(rule("60", DROP_ZERO, 8, 10)),                       // Malaysia
         "505" => Some(rule("61", DROP_ZERO, 9, 9)),                        // Australia
@@ -146,7 +148,7 @@ pub fn country_for_calling_code(code: &str) -> Option<CountryDialRule> {
         "32" => Some(rule("32", DROP_ZERO, 8, 9)),
         "33" => Some(rule("33", DROP_ZERO, 9, 9)),
         "34" => Some(rule("34", CLOSED_NO_ZERO, 9, 9)),
-        "36" => Some(rule("36", DROP_ZERO, 8, 9)),
+        "36" => Some(rule("36", TrunkRule::DropPrefix("06"), 8, 9)),
         "39" => Some(rule("39", CLOSED_ALLOW_ZERO, 6, 11)),
         "40" => Some(rule("40", DROP_ZERO, 9, 9)),
         "41" => Some(rule("41", DROP_ZERO, 9, 9)),
@@ -173,7 +175,7 @@ pub fn country_for_calling_code(code: &str) -> Option<CountryDialRule> {
         "81" => Some(rule("81", DROP_ZERO, 9, 10)),
         "82" => Some(rule("82", DROP_ZERO, 8, 10)),
         "84" => Some(rule("84", DROP_ZERO, 9, 10)),
-        "86" => Some(rule("86", DROP_ZERO, 10, 11)),
+        "86" => Some(rule("86", DROP_ZERO_OPT, 10, 11)),
         "90" => Some(rule("90", DROP_ZERO_OPT, 10, 10)),
         "91" => Some(rule("91", DROP_ZERO_OPT, 10, 10)),
         "351" => Some(rule("351", CLOSED_NO_ZERO, 9, 9)),
@@ -204,12 +206,10 @@ pub fn country_for_calling_code(code: &str) -> Option<CountryDialRule> {
 /// Extracts a validated 3-digit MCC from a PLMN operator code (`"24405"`), IMSI (`"24405..."`), or bare MCC (`"244"`).
 pub fn extract_mcc(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
-    if trimmed.len() < 3 {
-        return None;
-    }
-    let mcc = &trimmed[..3];
-    if mcc.bytes().all(|b| b.is_ascii_digit()) && mcc != "000" {
-        Some(mcc)
+    let prefix = trimmed.as_bytes().get(..3)?;
+    if prefix.iter().all(u8::is_ascii_digit) && prefix != b"000" {
+        // Safe: verified first 3 bytes are ASCII digits, so byte index 3 is a UTF-8 char boundary.
+        Some(&trimmed[..3])
     } else {
         None
     }
@@ -344,6 +344,22 @@ fn format_with_home_country(digits: &str, home: CountryDialRule) -> Option<Strin
             }
             None
         }
+        TrunkRule::DropPrefix(prefix) => {
+            if let Some(rest) = digits.strip_prefix(prefix) {
+                if !rest.starts_with('0') && in_nsn_range(rest) {
+                    return Some(format!("+{cc}{rest}"));
+                }
+                return None;
+            }
+            if digits.len() > home.max_nsn_len {
+                if let Some(rest) = digits.strip_prefix(cc) {
+                    if !rest.starts_with('0') && in_nsn_range(rest) {
+                        return Some(format!("+{digits}"));
+                    }
+                }
+            }
+            None
+        }
     }
 }
 
@@ -452,6 +468,26 @@ mod tests {
             Some("roaming"),
         );
         assert_eq!(qualify_for_dial("600555019", &modem, None), "600555019");
+    }
+
+    #[test]
+    fn hungary_strips_06_trunk_prefix_and_extract_mcc_handles_multibyte_utf8() {
+        let hu_sim = modem_with(&[], Some("21630"), Some("26201"), Some("roaming"));
+        assert_eq!(qualify_for_dial("0612345678", &hu_sim, None), "+3612345678");
+        assert_eq!(
+            qualify_for_dial("06301234567", &hu_sim, None),
+            "+36301234567"
+        );
+        // Single leading 0 without 06 is not a Hungarian trunk number -> dial as saved.
+        assert_eq!(qualify_for_dial("012345678", &hu_sim, None), "012345678");
+
+        let hu_own = modem_with(&["+36301234567"], None, Some("26201"), Some("roaming"));
+        assert_eq!(qualify_for_dial("0612345678", &hu_own, None), "+3612345678");
+
+        // Multi-byte UTF-8 string crossing byte index 3 must never panic.
+        assert_eq!(extract_mcc("äöü"), None);
+        assert_eq!(extract_mcc("€1234"), None);
+        assert_eq!(extract_mcc("24405"), Some("244"));
     }
 
     #[test]
