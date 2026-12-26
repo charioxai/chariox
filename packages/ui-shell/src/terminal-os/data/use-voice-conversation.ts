@@ -5,10 +5,10 @@
 // sends down: state, captions, audio, barge-in and the end. Nothing is buffered beyond the playback lead.
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
+  MonoStreamResampler,
   REMOTE_CALL_AUDIO_FRAME_SAMPLES,
   float32ToPcm16LeBase64,
   pcm16LeBase64ToFloat32,
-  resampleMonoFloat32,
 } from "@chariox/terminal-domain/phone/call-audio-pcm"
 import {
   deviceLockRefusal,
@@ -30,7 +30,7 @@ import {
   type VoiceConversationState,
   type VoiceConversationView,
 } from "@chariox/terminal-domain/voice"
-import { createBrowserLiveAudioDriver, type LiveAudioDriver } from "./browser-live-audio.js"
+import { createBrowserLiveAudioDriver, recordLiveVoiceStopPlayback, type LiveAudioDriver } from "./browser-live-audio.js"
 import { useScreenLocked } from "../screen-lock-context.js"
 
 /** The newest caption lines the pill shows. */
@@ -201,9 +201,15 @@ export function useVoiceConversation(
             try { playback().playFrame(pcm16LeBase64ToFloat32(event.pcm_base64), event.sample_rate_hz) } catch { /* one malformed frame is skipped */ }
             return
           case "stop_playback":
-            // The person talked over the voice, or turned the speaker off: drop what is still queued.
-            session.downlink?.stop()
-            session.downlink = null
+            // The person talked over the voice, or turned the speaker off: flush queued audio while keeping the
+            // downlink AudioContext alive when supported so the browser's echo canceller never loses delay lock.
+            recordLiveVoiceStopPlayback()
+            if (session.downlink?.flush) {
+              session.downlink.flush()
+            } else {
+              session.downlink?.stop()
+              session.downlink = null
+            }
             return
           case "ended":
             teardown(session, event.reason)
@@ -217,10 +223,11 @@ export function useVoiceConversation(
     })
 
     if (!listens) return
+    const uplinkResampler = new MonoStreamResampler()
     try {
       const uplink = await driverRef.current.startUplink((chunk, inputRate) => {
         if (session.closed || session.micMuted) return
-        const resampled = inputRate === VOICE_CONVERSATION_INPUT_RATE_HZ ? chunk : resampleMonoFloat32(chunk, inputRate, VOICE_CONVERSATION_INPUT_RATE_HZ)
+        const resampled = inputRate === VOICE_CONVERSATION_INPUT_RATE_HZ ? chunk : uplinkResampler.process(chunk, inputRate, VOICE_CONVERSATION_INPUT_RATE_HZ)
         const combined = new Float32Array(session.pending.length + resampled.length)
         combined.set(session.pending, 0)
         combined.set(resampled, session.pending.length)
@@ -252,6 +259,7 @@ export function useVoiceConversation(
         return
       }
       session.stopUplink = () => uplink.stop()
+      if (session.speaker && !session.downlink) playback()
     } catch (error) {
       if (session.closed || screenLockedRef.current) return
       update(current => ({ ...current, micError: error instanceof Error ? error.message : "Allow microphone access to talk on this device." }))

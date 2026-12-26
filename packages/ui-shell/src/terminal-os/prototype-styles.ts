@@ -514,7 +514,7 @@ dialog.call-layer :where(*),
 dialog.call-layer :where(*),
 .shell :where(:not(.agent-terminal, .agent-terminal *)) { font-family: var(--ui-font) !important; }
 .device-lock-screen :is(.device-lock-date, .device-lock-machine, .device-lock-notice, .device-lock-key-action, .device-lock-shell-only),
-dialog.call-layer :is(small, time, .phone-pill-tab-label, .voice-pill-state, .voice-pill-mode, .voice-pill-captions, .voice-pill-error),
+dialog.call-layer :is(small, time, .phone-pill-tab-label),
 .shell :is(
   .sub-agent-reason,
   .arrangement-tray-label,
@@ -579,11 +579,7 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label, .voice-pill-state, .vo
   .files-sync-peer,
   .files-sync-note,
   .files-sync-field,
-  .slices-sub,
-  .voice-pill-state,
-  .voice-pill-mode,
-  .voice-pill-captions,
-  .voice-pill-error
+  .slices-sub
 ) {
   font-size: var(--ui-text-small) !important;
   line-height: 1.33;

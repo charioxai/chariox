@@ -150,3 +150,51 @@ test("row 1360: non-setup read-aloud ended reasons like voice_quota report onErr
   f.feeds.get("voice-2")!.snapshot({ kind: "ended", reason: "The speaker follows another agent now." }, "2")
   assert.equal(errors.length, 1, "expected speaker handoff end stays silent")
 })
+
+test("Row 1248: swiping Home mid-answer lets the running answer finish, then switches to Home when Home answers", async () => {
+  const f = fakes()
+  const resolvers: Array<() => void> = []
+  f.player.play = async (pcm: Uint8Array) => {
+    f.played.push(pcm.length)
+    await new Promise<void>(resolve => { resolvers.push(resolve) })
+  }
+  const home = { kernelId, sessionId: "home-1", agentId: "assistant" }
+  const speaker = createVoiceSpeakerController({ navigator: f.navigator, player: f.player })
+  speaker.setMuted(false)
+  speaker.setFocusedAgent(ada)
+  await settle()
+
+  const adaFeed = f.feeds.get("voice-1")!
+  adaFeed.snapshot({ kind: "state", state: "speaking" }, "1")
+  adaFeed.snapshot({ kind: "audio", seq: 0, sample_rate_hz: 22_050, pcm_base64: "AAAAAA==" }, "2")
+  await settle()
+  assert.equal(speaker.isSpeaking(), true)
+  const stopsBeforeSwipe = f.stops()
+
+  // Swiping Home focuses Home Assistant while Ada is still speaking: Ada's reading MUST continue.
+  speaker.setFocusedAgent(home)
+  await settle()
+  assert.equal(f.stops(), stopsBeforeSwipe, "focusing Home mid-answer must not stop audio playback")
+  assert.equal(f.sent.length, 1, "focusing Home mid-answer must not end Ada's read_aloud stream yet")
+
+  // Subsequent sentence of Ada's ongoing answer still plays cleanly.
+  adaFeed.snapshot({ kind: "audio", seq: 1, sample_rate_hz: 22_050, pcm_base64: "BBBBBB==" }, "3")
+  await settle()
+  assert.equal(f.played.length, 2, "later sentences of the running answer still play after swiping Home")
+
+  // Once Ada finishes its answer (state=listening + scheduled audio completes), speaker hands over to Home.
+  adaFeed.snapshot({ kind: "state", state: "listening" }, "4")
+  while (resolvers.length > 0) resolvers.shift()!()
+  await settle()
+  await settle()
+  assert.deepEqual(f.sent.slice(1), [
+    { op: "end", conversation_id: "voice-1" },
+    { op: "read_aloud", target: { session_id: "home-1", agent_id: "assistant" } },
+  ])
+
+  // When Home then answers, Home is read aloud.
+  f.feeds.get("voice-2")!.snapshot({ kind: "audio", seq: 0, sample_rate_hz: 22_050, pcm_base64: "CCCCCC==" }, "1")
+  await settle()
+  assert.equal(f.played.length, 3, "Home's answer is read aloud once Ada finished")
+  while (resolvers.length > 0) resolvers.shift()!()
+})
