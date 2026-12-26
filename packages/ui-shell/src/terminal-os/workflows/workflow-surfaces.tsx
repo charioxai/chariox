@@ -54,7 +54,8 @@ const RoomEndedRun = memo(function RoomEndedRun({ stopped, runs, roomId, control
       .then(answer => { keep("WorkflowRunInvoked" in answer ? { state: "started" } : { state: "waiting", queued: (answer.WorkflowPromptEnqueued as { readonly queued_prompt?: { readonly id?: string } } | undefined)?.queued_prompt?.id }) }, error => { keep(null); throw error }))
   } : null
   const started = asked?.state === "started" || (asked?.queued != null && runs?.some(other => other.queue_item_id === asked.queued))
-  return <div className="workflow-trigger-row" data-room-ended-run><span role="status">{started ? "Started again." : asked?.state === "waiting" ? "Waiting to start." : "Stopped because the Room was ended."}</span>
+  const notStarted = Boolean(stopped.queue_item_id) && !stopped.started_at_ms && !(stopped.node_runs?.length)
+  return <div className="workflow-trigger-row" data-room-ended-run><span role="status">{started ? "Started again." : asked?.state === "waiting" ? "Waiting to start." : notStarted ? "Not started: the Room was ended." : "Stopped because the Room was ended."}</span>
     {again && (!asked || asked.state === "starting") ? <span><ActionControl action="workflow.run"><button type="button" className="button-secondary button-compact" data-action="run-again" disabled={asked != null} onClick={again}>Run again</button></ActionControl></span> : null}</div>
 })
 

@@ -270,7 +270,7 @@ impl KernelRuntimeState {
             let Some(id) = receipt.resource_id.as_deref() else {
                 continue;
             };
-            let Some(run) = self.owned.agent_workflow_source(&session, id)? else {
+            let Some(run) = self.owned.agent_workflow_run_of(&session, id)? else {
                 continue;
             };
             if !matches!(
