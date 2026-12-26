@@ -158,3 +158,66 @@ test('Row 1449: cleanupSession tolerates concurrent close() and restart clears p
   await Promise.all([cleanupPromise, closePromise]);
   assert.equal(handlersB.size, 0);
 });
+
+test('Row 2414: completed download from browserUser spool is published as a new kernel-owned 0600 file and unlinks spool', async () => {
+  const { stat, symlink, mkdir, mkdtemp, rm } = await import('node:fs/promises');
+  const handlers = new Set();
+  const ownerRoot = randomUUID();
+  const downloads = new HostDownloads({ ownerRoot, notify: () => {} });
+  // Place spool on the same filesystem as downloads.root (like Linux root kernel's /var/tmp or /root on /)
+  // so rename() would succeed in place and preserve chariox-browser's UID if finish() did not copy into a fresh inode.
+  await mkdir(path.dirname(downloads.directory), { recursive: true, mode: 0o700 });
+  const spoolRoot = await mkdtemp(path.join(path.dirname(downloads.directory), '.r2414-spool-'));
+  const connection = {
+    browserUser: {
+      uid: 99999,
+      gid: 99999,
+      directory: async name => {
+        const dir = path.join(spoolRoot, name);
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        return dir;
+      },
+    },
+    subscribe: f => { handlers.add(f); return () => handlers.delete(f); },
+    send: async () => {},
+  };
+  const browser = { targetsByFrame: new Map([['fa', 'ta']]), targetsByDownload: new Map() };
+  try {
+    await downloads.start(connection, browser);
+    downloads.bind({ tab_id: 'a', target_id: 'ta' }, 'room-a');
+    const emit = (method, params) => { for (const h of handlers) h({ method: `Browser.${method}`, params }); };
+
+    // 1. Regular download in browserUser spool must be copied into a fresh inode (not renamed in place)
+    //    so ownership belongs to the kernel/agent account (not chariox-browser) and mode is 0600.
+    const payload = 'assistant sample download 29!';
+    const spoolFile = path.join(downloads.spool, 'dl-owned');
+    await writeFile(spoolFile, payload);
+    const spoolIno = (await stat(spoolFile)).ino;
+    emit('downloadWillBegin', { guid: 'dl-owned', frameId: 'fa', suggestedFilename: 'asst-test-sample.txt' });
+    emit('downloadProgress', { guid: 'dl-owned', state: 'completed', receivedBytes: Buffer.byteLength(payload), totalBytes: Buffer.byteLength(payload) });
+    await downloads.settle();
+
+    const done = downloads.state().find(d => d.download_id === 'dl-owned');
+    assert.equal(done?.state, 'done');
+    assert.equal(await readFile(done.path, 'utf8'), payload);
+    const destStat = await stat(done.path);
+    assert.notEqual(destStat.ino, spoolIno, 'browserUser download must publish a fresh kernel-owned inode rather than renaming the browser-owned file');
+    assert.equal(destStat.mode & 0o777, 0o600);
+    if (typeof process.geteuid === 'function') assert.equal(destStat.uid, process.geteuid());
+    await assert.rejects(access(spoolFile), 'spool file must be removed after publishing');
+
+    // 2. A symlink planted in the browserUser spool must be refused (never followed).
+    const outsideFile = path.join(spoolRoot, 'secret.txt');
+    await writeFile(outsideFile, 'do-not-read');
+    await symlink(outsideFile, path.join(downloads.spool, 'dl-link'));
+    emit('downloadWillBegin', { guid: 'dl-link', frameId: 'fa', suggestedFilename: 'leak.txt' });
+    emit('downloadProgress', { guid: 'dl-link', state: 'completed', receivedBytes: 11, totalBytes: 11 });
+    await downloads.settle();
+    const refused = downloads.state().find(d => d.download_id === 'dl-link');
+    assert.equal(refused?.state, 'failed');
+    assert.equal(refused?.path, null);
+  } finally {
+    await downloads.close();
+    await rm(spoolRoot, { recursive: true, force: true });
+  }
+});

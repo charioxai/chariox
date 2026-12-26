@@ -1,5 +1,6 @@
 // MP-08/MP-10/MP-11: one CDP download spool, with completed files owned by a Room.
-import { mkdir, lstat, rename, rm, copyFile, unlink, chmod } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { mkdir, open, rename, rm, unlink, chmod } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { userInfo } from 'node:os';
@@ -18,6 +19,82 @@ const safeName = suggested => {
 };
 const sessionKey = session => createHash('sha256').update(session).digest('hex');
 const failure = (code, message) => Object.assign(new Error(message), {code});
+const COPY_CHUNK_BYTES = 64 * 1024;
+const OPEN_SOURCE_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+const OPEN_DEST_FLAGS = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+
+async function copyFromHandle(src, destination, expectedBytes) {
+  let dst = null;
+  try {
+    dst = await open(destination, OPEN_DEST_FLAGS, 0o600);
+    const buffer = Buffer.allocUnsafe(Math.min(Math.max(expectedBytes, 1), COPY_CHUNK_BYTES));
+    let written = 0;
+    while (true) {
+      const { bytesRead } = await src.read(buffer, 0, buffer.length, null);
+      if (bytesRead === 0) break;
+      if (written + bytesRead > expectedBytes) throw failure('download_file_invalid', 'download file is unavailable');
+      let offset = 0;
+      while (offset < bytesRead) {
+        const result = await dst.write(buffer, offset, bytesRead - offset);
+        offset += result.bytesWritten;
+      }
+      written += bytesRead;
+    }
+    if (written !== expectedBytes) throw failure('download_file_invalid', 'download file is unavailable');
+    await dst.chmod(0o600);
+  } catch (error) {
+    if (dst) {
+      await dst.close().catch(() => {});
+      dst = null;
+      await unlink(destination).catch(() => {});
+    }
+    throw error;
+  } finally {
+    if (dst) await dst.close();
+  }
+}
+
+// Row 2414: when Chrome runs under the unprivileged browserUser account, renaming its
+// spool file preserves browserUser ownership on a 0600 inode, which confined agents
+// (running under the kernel UID with dropped CAP_DAC_OVERRIDE) cannot read. Copy from
+// an O_NOFOLLOW handle into a fresh kernel-owned 0600 file and unlink the spool entry.
+async function publishDownload(source, destination, expectedBytes, { copyOwned }) {
+  let src = await open(source, OPEN_SOURCE_FLAGS);
+  try {
+    const metadata = await src.stat();
+    if (!metadata.isFile() || metadata.size !== expectedBytes) {
+      throw failure('download_file_invalid', 'download file is unavailable');
+    }
+    const needsOwnedCopy = copyOwned || (typeof process.geteuid === 'function' && metadata.uid !== process.geteuid());
+    if (needsOwnedCopy) {
+      await copyFromHandle(src, destination, expectedBytes);
+      await src.close();
+      src = null;
+      await unlink(source);
+      return;
+    }
+    await src.close();
+    src = null;
+    try {
+      await rename(source, destination);
+    } catch (error) {
+      if (error.code !== 'EXDEV') throw error;
+      src = await open(source, OPEN_SOURCE_FLAGS);
+      const retryMeta = await src.stat();
+      if (!retryMeta.isFile() || retryMeta.size !== expectedBytes) {
+        throw failure('download_file_invalid', 'download file is unavailable');
+      }
+      await copyFromHandle(src, destination, expectedBytes);
+      await src.close();
+      src = null;
+      await unlink(source);
+      return;
+    }
+    await chmod(destination, 0o600);
+  } finally {
+    if (src) await src.close().catch(() => {});
+  }
+}
 
 export class HostDownloads {
   constructor({ ownerRoot, notify, completed, maxFileBytes = 256 * 1024 * 1024, maxSessionBytes = 1024 * 1024 * 1024 } = {}) {
@@ -110,16 +187,11 @@ export class HostDownloads {
   async finish(record, state) {
     try {
       if (state === 'completed' && !record.reason) {
-        const source = path.join(this.spool,record.download_id), metadata = await lstat(source);
-        if (!metadata.isFile() || metadata.size !== record.bytes) throw failure('download_file_invalid','download file is unavailable');
-        const directory = path.join(this.root,sessionKey(record.session),record.download_id);
-        await mkdir(directory,{recursive:true,mode:0o700});
-        const destination = path.join(directory,record.name);
-        try {await rename(source,destination);} catch(error) {
-          if(error.code!=='EXDEV')throw error;
-          await copyFile(source,destination,1); await unlink(source);
-        }
-        await chmod(destination,0o600);
+        const source = path.join(this.spool, record.download_id);
+        const directory = path.join(this.root, sessionKey(record.session), record.download_id);
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        const destination = path.join(directory, record.name);
+        await publishDownload(source, destination, record.bytes, { copyOwned: Boolean(this.connection?.browserUser) });
         record.path = destination;
         record.state = 'done';
         this.completed();
