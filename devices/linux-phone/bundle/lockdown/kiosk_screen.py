@@ -511,7 +511,7 @@ class ScreenController:
         if not self.page_reports:
             return not self._lock_paint_confirmed and not self.ringing_in
         if self.page_call:
-            return False
+            return not self.in_call
         # Only a ringing call needs its own screen. A running one may be on the lock screen or behind it.
         return self.ringing_in or not self._lock_paint_confirmed
 
@@ -651,6 +651,9 @@ class ScreenController:
             return None
         self._cover_release_deadline = None
         if self.locked and self.page_reports:
+            if self.page_call and not self.in_call:
+                self._go_neutral(now)
+                return "neutral"
             if self.page_lock:
                 self._lock_paint_confirmed = True
             elif not self.page_call:
@@ -711,7 +714,9 @@ class ScreenController:
                 self._schedule_cover_release(self.lock_cover_wake_paint_secs)
             return None
         if self._waits_for_page():
-            if self._cover_release_deadline is None and not self.cover_neutral:
+            if self.cover_neutral:
+                self._cancel_release()
+            elif self._cover_release_deadline is None:
                 self._hold_for_page(now)
             return None
         self._release_when_drawn(now)
@@ -914,9 +919,14 @@ class ScreenController:
             return "hold_awake"
         if self.cover_neutral:
             self._show_neutral(False)
-        if self.cover_visible and not self.screen_off and self.page_reports and not self._waits_for_page():
-            self._release_when_drawn(now)
-            return "drawn"
+        if self.cover_visible and not self.screen_off and self.page_reports:
+            if not self._waits_for_page():
+                self._release_when_drawn(now)
+                return "drawn"
+            if self.cover_neutral:
+                self._cancel_release()
+            elif self._cover_release_deadline is None or self.page_call:
+                self._hold_for_page(now)
         if self._may_go_dark():
             self._arm_idle(now)
             return "arm_idle"

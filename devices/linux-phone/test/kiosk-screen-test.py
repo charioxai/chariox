@@ -1658,6 +1658,49 @@ class KioskScreenTests(unittest.TestCase):
             finally:
                 ks.time.monotonic = orig_monotonic
 
+    def test_row_2394_cover_never_uncovers_ended_call_screen_when_hung_page_wakes(self):
+        # Locked phone, page hangs during an answered call -> neutral cover -> call ends.
+        # When the waking page briefly reports page_call=True (over the lock screen), the cover
+        # must stay up until the page drops page_call and shows only the lock screen.
+        ctrl, events, _scheduled, releases = self._make_controller()
+        ctrl.on_page_shows((False, False), 0.0)
+        ctrl.on_lock_changed(True, True, 1.0)
+        ctrl.on_call_state(True, False, 5.0)
+        ctrl.on_cover_release_timeout(5.0 + ks.NEUTRAL_AFTER_SECS)
+        self.assertTrue(ctrl.cover_visible)
+        self.assertTrue(ctrl.cover_neutral)
+        ctrl.on_call_state(False, True, 7.0)
+        ctrl.on_call_state(False, False, 10.0)
+        events.clear()
+
+        self.assertIsNone(ctrl.on_page_shows((True, True), 11.0))
+        self.assertTrue(ctrl.cover_visible, "must not uncover while page still reports an ended call")
+        ctrl.on_cover_release_timeout(12.5)
+        self.assertTrue(ctrl.cover_visible, "timeout must stay covered while ended call is still on the page")
+        self.assertNotIn("hide_cover", events)
+
+        self.assertEqual(ctrl.on_page_shows((True, False), 11.2), "drawn")
+        self.assertEqual(ctrl.on_cover_release_timeout(11.2 + releases[-1][1]), "hide_cover")
+        self.assertFalse(ctrl.cover_visible)
+
+        # If the call ends while the cover is up and the hung page already had page_call=True,
+        # on_call_state(False, False) must also keep the cover up until page_call clears.
+        ctrl2, events2, _scheduled2, releases2 = self._make_controller()
+        ctrl2.on_page_shows((True, True), 0.0)
+        ctrl2.on_call_state(False, True, 1.0)
+        ctrl2.on_lock_changed(True, True, 2.0)
+        ctrl2.on_power_key(1, 3.0)
+        ctrl2.on_power_key(0, 3.1)
+        ctrl2.on_touch(True, 5.0)
+        self.assertTrue(ctrl2.cover_visible)
+        events2.clear()
+        self.assertNotEqual(ctrl2.on_call_state(False, False, 5.05), "drawn")
+        ctrl2.on_cover_release_timeout(6.5)
+        self.assertTrue(ctrl2.cover_visible, "ended call still on glass stays covered")
+        self.assertNotIn("hide_cover", events2)
+        self.assertEqual(ctrl2.on_page_shows((True, False), 6.6), "drawn")
+        self.assertEqual(ctrl2.on_cover_release_timeout(6.6 + releases2[-1][1]), "hide_cover")
+
 
 if __name__ == "__main__":
     unittest.main()
