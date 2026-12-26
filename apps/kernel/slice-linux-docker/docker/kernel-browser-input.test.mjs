@@ -1170,3 +1170,29 @@ test('row 2099: a mirror input whose copy ended is refused before anything of it
     assert.equal(refusedAt, all);
   }
 });
+
+test('row 2488: direct agent pointer move dispatches mouseMoved without pressing a button and enforces viewport and document fences', async () => {
+  const f = fixture();
+  let checked = 0;
+  await inputHostTab(f.browser, tab, { kind: 'move', x: 180, y: 110 }, {
+    viewport: { css_width: 432, css_height: 768 },
+    inputGuard: async () => { checked++; },
+  });
+  assert.equal(checked, 1, 'direct agent move checks the observed document fence');
+  assert.deepEqual(
+    f.sent.filter(c => c.method === 'Input.dispatchMouseEvent').map(c => c.params),
+    [{ type: 'mouseMoved', x: 180, y: 110, button: 'none', buttons: 0 }],
+    'dispatches only mouseMoved with no button press',
+  );
+  await assert.rejects(
+    inputHostTab(f.browser, tab, { kind: 'move', x: 500, y: 110 }, { viewport: { css_width: 432, css_height: 768 } }),
+    /outside|viewport/i,
+  );
+  await assert.rejects(
+    inputHostTab(f.browser, tab, { kind: 'move', x: 180, y: 110 }, {
+      viewport: { css_width: 432, css_height: 768 },
+      inputGuard: async () => { throw new Error('stale_document_reference'); },
+    }),
+    /stale_document_reference/,
+  );
+});
