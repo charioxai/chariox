@@ -3,6 +3,7 @@
 //! (`PendingInteraction::person_only`).
 use super::*;
 use crate::runtime::command::KernelCaller;
+use crate::runtime::state::pending_runtime_state::CardDelegate;
 use crate::runtime::state::PendingInteraction;
 
 /// An answer an external agent gives for the person: its local grant, the same agent forwarded
@@ -24,11 +25,9 @@ fn owner_decision(pending: &PendingInteraction, interaction: &RuntimeInteraction
 impl KernelRuntimeState {
     /// The name of the agent answering for the person in this state, if one is.
     pub fn answering_agent(&self) -> Option<String> {
-        let answerer = self
-            .interaction_answerer
-            .as_ref()
-            .filter(|answerer| answers_for_person(answerer))?;
-        Some(self.outside_agent_name(answerer))
+        self.forwarded_answering_assistant
+            .clone()
+            .or_else(|| self.asking_agent(self.interaction_answerer.as_ref()?))
     }
 
     /// The agent behind a request, by the name the person knows; `None` when the request comes
@@ -77,6 +76,31 @@ impl KernelRuntimeState {
 
     /// The person's open cards, oldest first, each with why only the person answers it, if so.
     pub fn list_owner_interactions(&self, owner: &str) -> Vec<OwnerInteraction> {
+        self.owner_interactions_for(owner, CardDelegate::Ordinary)
+    }
+
+    pub(super) fn local_card_delegate(&self, reach: &str) -> CardDelegate {
+        self.owner_assistant(reach)
+            .map(|(reach, _)| CardDelegate::LocalAssistant(reach.agent_id))
+            .unwrap_or_default()
+    }
+
+    pub fn list_owner_interactions_for(
+        &self,
+        owner: &str,
+        command: &crate::runtime::command::KernelCommand,
+    ) -> Vec<OwnerInteraction> {
+        let delegate = if let Some(id) = command.reach_caller_id() {
+            self.local_card_delegate(&id)
+        } else if self.is_owner_assistant(command) {
+            CardDelegate::RemoteAssistant
+        } else {
+            CardDelegate::Ordinary
+        };
+        self.owner_interactions_for(owner, delegate)
+    }
+
+    fn owner_interactions_for(&self, owner: &str, delegate: CardDelegate) -> Vec<OwnerInteraction> {
         let now = std::time::Instant::now();
         let pending = self
             .owned
@@ -128,7 +152,9 @@ impl KernelRuntimeState {
                         reply_choice_description: reply_choice
                             .and_then(|choice| choice.description())
                             .map(str::to_owned),
-                        person_only: pending.person_only(&interaction).map(str::to_owned),
+                        person_only: pending
+                            .person_only_for(&interaction, &delegate)
+                            .map(str::to_owned),
                     },
                 ))
             })
@@ -190,7 +216,14 @@ impl KernelRuntimeState {
         let interaction = owner
             .and_then(|owner| self.owner_card(owner, interaction_id, &pending))
             .ok_or_else(|| error("this card is not the person's you act for"))?;
-        if let Some(reason) = pending.person_only(&interaction) {
+        let delegate = match &self.interaction_answerer {
+            Some(caller) if caller.connection_class == Some(KernelConnectionClass::KernelAgent) => {
+                self.local_card_delegate(&caller.caller_id)
+            }
+            _ if self.forwarded_answering_assistant.is_some() => CardDelegate::RemoteAssistant,
+            _ => CardDelegate::Ordinary,
+        };
+        if let Some(reason) = pending.person_only_for(&interaction, &delegate) {
             return Err(error(format!(
                 "the person must answer this card in a Chariox client: {reason}"
             )));

@@ -26,6 +26,15 @@ pub struct OnBehalfOf {
     pub person_asked: bool,
 }
 
+impl OnBehalfOf {
+    pub fn is_owner_assistant(&self) -> bool {
+        self.assistant
+            && self
+                .grant_id
+                .starts_with(crate::boundary_constants::REACH_PREFIX)
+    }
+}
+
 /// A kernel that reads `OnBehalfOf.person_asked`; an older one refuses a request that carries it.
 pub const PERSON_ASKED_CAPABILITY: &str = "person_asked_v1";
 

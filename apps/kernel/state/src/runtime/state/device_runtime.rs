@@ -902,7 +902,10 @@ impl KernelRuntimeState {
         if matches!(command, L::Status {}) {
             return services.location_for(command, None).await;
         }
-        if caller.is_terminal_caller() {
+        if caller.is_terminal_caller()
+            || (matches!(command, L::SetEnabled { .. } | L::SetAgents { .. })
+                && self.is_owner_assistant(caller))
+        {
             if matches!(command, L::Current {} | L::Summary {} | L::Track { .. })
                 && !caller.same_computer
             {

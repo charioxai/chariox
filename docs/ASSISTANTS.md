@@ -67,9 +67,13 @@ CLI in its shell, `--kernel` through the gateway):
   external agent (`RequestKernelAccess`, `CoverKernelAccessProcess`, `CoverKernelAccessJob`, `/sudo` and external-agent
   access cards), and unlocking or revealing the Vault (passphrase entry, raw credential/secret reads and Vault-unlock
   cards) stay with the person. Everything else an assistant may do as the person.
-- Cards: it answers the person's cards exactly as an external agent may (`interaction list` / `RespondToInteraction`);
-  person-only cards stay the person's: payments, accepting an external agent (access grants and `/sudo`), Vault unlock,
-  secret input, passkey approvals, agent time limits, critical decisions.
+- The Assistant can manage App permissions and rules, change location settings, use voice, dictation and notes, and
+  link an existing Vault entry to a Project secret by its handle. It can set automatic replies to ordinary numbers.
+  A contact exception for a number that may cost extra still requires the person.
+- The Assistant lists and answers decisions in other Rooms through `ListOwnerInteractions` and
+  `RespondToInteraction`. It can decide another agent's native provider permission, such as a file edit, even when
+  marked critical. The same check applies when listing and answering. The Assistant cannot approve its own critical
+  permission, extend its own deadline, supply a passkey or answer a protected decision.
 - Events: it registers for any agent's events with the Room agent tools (`chariox.events.subscribe` with `room` and
   `kernel`, `chariox.events.yield`) and wakes when they fire, exactly as an agent does.
 

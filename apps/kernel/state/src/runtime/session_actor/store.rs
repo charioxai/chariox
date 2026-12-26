@@ -90,8 +90,11 @@ impl SessionRuntimeStore {
     pub fn with_interaction_answerer(
         &self,
         caller: &crate::runtime::command::KernelCaller,
+        forwarded_assistant_origin: Option<String>,
     ) -> Self {
-        Self::new(self.state.with_interaction_answerer(caller))
+        let mut state = self.state.with_interaction_answerer(caller);
+        state.forwarded_answering_assistant = forwarded_assistant_origin;
+        Self::new(state)
     }
 
     pub fn with_room_request_origin(

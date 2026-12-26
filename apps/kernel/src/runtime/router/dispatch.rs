@@ -467,7 +467,7 @@ impl CommandRouter {
         if command.caller.connection_class == Some(crate::local::KernelConnectionClass::KernelAgent)
             && matches!(&request, LocalDaemonRequest::RespondToInteraction(answer)
                 if command.reach_caller_id().is_none()
-                    || self.runtime_state.reach_answer_person_only(answer))
+                    || self.runtime_state.reach_answer_person_only_for(answer, command.reach_caller_id().as_deref()))
         {
             return Err(crate::runtime::kernel_access::error(
                 "agents cannot answer approvals; the user answers in a Chariox terminal",
