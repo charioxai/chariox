@@ -23,6 +23,7 @@ import type { OutlineKernel, PersonAgentTotals, RoomsState, Store } from "@chari
 import { phoneShellStyles } from "./phone-shell-styles.js"
 import type { TopBarExtensionItem, TopBarSlotContext } from "./extensions.js"
 import { outOfReach } from "./out-of-reach.js"
+import { isFullscreenAvailable } from "./use-fullscreen.js"
 
 warmHeadStyle("phone-shell", phoneShellStyles)
 
@@ -208,7 +209,7 @@ const PhoneBar = memo(function PhoneBar({ desk, name, frame, usage, machine, cam
         {frame && <ActionControl action="window.close"><button className="nav-row" role="menuitem" data-action="phone-close-window" onClick={() => choose(() => onClose(frame.id))}>Close window</button></ActionControl>}
       </> : <>
         <ActionControl action="shortcuts.open"><button className="nav-row" role="menuitem" onClick={() => choose(shortcuts)}>Shortcuts</button></ActionControl>
-        {document.fullscreenEnabled && <ActionControl action="shell.fullscreen"><button className="nav-row" role="menuitem" onClick={() => choose(toggleFullscreen)}>{fullscreen ? "Exit full screen" : "Enter full screen"}</button></ActionControl>}
+        {isFullscreenAvailable() && <ActionControl action="shell.fullscreen"><button className="nav-row" role="menuitem" onClick={() => choose(toggleFullscreen)}>{fullscreen ? "Exit full screen" : "Enter full screen"}</button></ActionControl>}
       </>}
     </div>}
     {switcherPhase !== "closed" && desk && <PhoneSwitcherWithRooms prewarm={switcherPhase === "prewarm"} desk={desk} name={name} dismiss={dismissSwitcher} onDesk={handleSwitcherDesk}

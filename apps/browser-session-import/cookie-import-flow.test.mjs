@@ -20,7 +20,11 @@ test('source collection feeds destination validation without changing cookie for
   },remove:async () => {stored=[];}};
   const result = await applyCookieImport({source:collected.cookies,scope,store,
     authorize:async () => true,runExclusive:async fn => fn()});
-  assert.deepEqual(result,{cookieCount:1,domains:['example.test']});
+  assert.deepEqual(result,{
+    cookieCount:1,
+    domains:['example.test'],
+    results:[{domain:'example.test',status:'imported',cookie_count:1}],
+  });
   assert.equal(stored[0].httpOnly,true);
   assert.equal(source[0].storeId,'normal');
 });

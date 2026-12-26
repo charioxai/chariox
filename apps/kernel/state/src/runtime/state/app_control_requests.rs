@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Caller-scoped App worker control and automation configuration.
 //! Room collaborators configure only targets they control, under the Room's App owner.
 use super::{
@@ -385,10 +387,17 @@ impl KernelRuntimeState {
             LocalDaemonRequest::ListAppAgentRules(_) | LocalDaemonRequest::SetAppAgentRule(_)
         ) {
             let by_agent = super::device_runtime::is_agent_caller(command);
+            let owner_agent_asked = self.owner_agent_asked_by_person(command);
             return Some(
-                self.app_agent_rule_request(owner, installation, by_agent, request.clone())
-                    .await
-                    .unwrap_or_else(failed),
+                self.app_agent_rule_request(
+                    owner,
+                    installation,
+                    by_agent,
+                    owner_agent_asked,
+                    request.clone(),
+                )
+                .await
+                .unwrap_or_else(failed),
             );
         }
         Some(

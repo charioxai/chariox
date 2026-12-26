@@ -141,6 +141,25 @@ impl SpeakerProfileSwitcher {
         Ok(parse_endpoint_names(&stdout))
     }
 
+    /// Makes the call's ear or loudspeaker the sound service's default output, and reads it back.
+    pub(super) fn set_call_sink(&self, speaker: bool) -> Result<(), DaemonError> {
+        const CODE: &str = "calls_audio_output_refused";
+        let name = if speaker { "Speaker" } else { "Earpiece" };
+        let end = format!(".Voice_Call__{name}__sink");
+        let missing =
+            |what: &str| super::refuse(CODE, format!("{} {what}.", route_label(speaker)), true);
+        let sink = self
+            .endpoints("sinks")?
+            .into_iter()
+            .find(|sink| sink.ends_with(&end))
+            .ok_or_else(|| missing("is no output of the sound service"))?;
+        self.run_pactl(&["set-default-sink", &sink], route_label(speaker), CODE)?;
+        let now = self.run_pactl(&["get-default-sink"], route_label(speaker), CODE)?;
+        (now.trim() == sink)
+            .then_some(())
+            .ok_or_else(|| missing("did not become the default output"))
+    }
+
     /// Reads the current default PipeWire/PulseAudio audio source name.
     pub fn default_source(&self) -> Result<String, DaemonError> {
         let stdout = self.run_pactl(
@@ -254,30 +273,43 @@ impl SpeakerProfileSwitcher {
         describe: &str,
         code: &'static str,
     ) -> Result<String, DaemonError> {
-        let mut command = crate::process_spawn::command(&self.pactl);
-        command.args(args).env("LC_ALL", "C");
-        let output = command
-            .output_with_deadline(PACTL_TIMEOUT)
-            .map_err(|error| {
-                super::refuse(
-                    code,
-                    format!("pactl could not perform {describe}: {error}."),
-                    true,
-                )
-            })?;
-        if !output.status.success() {
-            return Err(super::refuse(
-                code,
-                format!(
-                    "pactl failed for {describe} ({}): {}.",
-                    output.status,
-                    String::from_utf8_lossy(&output.stderr).trim()
-                ),
-                true,
-            ));
-        }
-        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        run_sound_tool(&self.pactl, args, describe, code)
     }
+}
+
+/// Runs one of the sound service's own programs, for a bounded time.
+pub(super) fn run_sound_tool(
+    program: &str,
+    args: &[&str],
+    describe: &str,
+    code: &'static str,
+) -> Result<String, DaemonError> {
+    let name = std::path::Path::new(program)
+        .file_name()
+        .map_or(program.into(), |name| name.to_string_lossy());
+    let output = crate::process_spawn::command(program)
+        .args(args)
+        .env("LC_ALL", "C")
+        .output_with_deadline(PACTL_TIMEOUT)
+        .map_err(|error| {
+            super::refuse(
+                code,
+                format!("{name} could not perform {describe}: {error}."),
+                true,
+            )
+        })?;
+    if !output.status.success() {
+        return Err(super::refuse(
+            code,
+            format!(
+                "{name} failed for {describe} ({}): {}.",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            true,
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn route_label(speaker: bool) -> &'static str {

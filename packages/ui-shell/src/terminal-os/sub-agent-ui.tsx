@@ -158,7 +158,7 @@ function SubAgentList({
               </button></ActionControl>
               <span className="project-tree-actions">
                 <span className="project-session-count">
-                  <span className={`agent-dot ${iconState}`} role="img" aria-label={status} data-tooltip={status !== "running" && status !== "done" && status !== "waiting" ? status : undefined}>{iconState === "error" ? "E" : ""}</span>
+                  <span className={`agent-dot ${iconState}`} role="img" aria-label={status} data-tooltip={status !== "running" && status !== "done" && status !== "waiting" ? status : undefined} />
                 </span>
                 {!row.roomId ? <ActionControl action="agent.reparent"><ToolbarButton className="project-disclosure" data-action="move-sub-agent" data-tooltip="Move under another agent" label={`Move ${row.name} under another agent`} aria-haspopup="menu" aria-expanded={moving?.id === row.id} onClick={event => setMoving(moving?.id === row.id ? null : { id: row.id, anchor: event.currentTarget })}><Icon name="branch" /></ToolbarButton></ActionControl> : null}
                 {children.length > 0
@@ -320,7 +320,7 @@ export const RoomSubAgentTree = memo(function RoomSubAgentTree({
                     <span className="compact-item-initial" aria-hidden="true">{(root.name[0] ?? "?").toUpperCase()}</span>
                     <span className="sub-agent-tree-name">{root.name}</span>
                     <span className="sub-agent-tree-state">
-                      <span className={`agent-dot ${root.icon}`} role="img" aria-label={root.label}>{root.icon === "error" ? "E" : ""}</span>
+                      <span className={`agent-dot ${root.icon}`} role="img" aria-label={root.label} />
                     </span>
                   </OpenArea></ActionControl>
                   {root.rows.length > 0 ? (
@@ -371,7 +371,7 @@ export const RoomSubAgentTree = memo(function RoomSubAgentTree({
                     <span className="compact-item-initial" aria-hidden="true">{(row.name[0] ?? "?").toUpperCase()}</span>
                     <span className="sub-agent-tree-name">{row.name}</span>
                     <span className="sub-agent-tree-state">
-                      <span className={`agent-dot ${row.icon}`} role="img" aria-label={row.label}>{row.icon === "error" ? "E" : ""}</span>
+                      <span className={`agent-dot ${row.icon}`} role="img" aria-label={row.label} />
                     </span>
                   </OpenArea></ActionControl>
                 </div>
@@ -426,7 +426,7 @@ function SubAgentTreeBranch({
                 <span className="compact-item-initial" aria-hidden="true">{(row.name[0] ?? "?").toUpperCase()}</span>
                 <span className="sub-agent-tree-name">{row.name}</span>
                 <span className="sub-agent-tree-state">
-                  <span className={`agent-dot ${iconState}`} role="img" aria-label={label}>{iconState === "error" ? "E" : ""}</span>
+                  <span className={`agent-dot ${iconState}`} role="img" aria-label={label} />
                 </span>
               </OpenArea></ActionControl>
               {row.children.length > 0 ? (

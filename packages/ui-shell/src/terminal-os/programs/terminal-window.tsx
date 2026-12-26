@@ -4,7 +4,7 @@
 import { WindowTabButton } from "../../design-system/WindowTabButton.js"
 import { ToolbarButton } from "../../design-system/ToolbarButton.js"
 import { memo, useEffect, useState, useSyncExternalStore } from "react"
-import { kernelTerminalsResource, type KernelLinkStatus, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
+import { kernelTerminalsResource, type DictationRecorder, type KernelId, type KernelLinkStatus, type Navigator, type OutlineKernel } from "@chariox/terminal-domain"
 
 import type { RoomBrowserHost } from "@chariox/ui-web-platform/room-browser-host"
 import { ChunkLoadFailed } from "../chunk-load-failed.js"
@@ -49,7 +49,7 @@ export const RememberedTerminalShell = memo(function RememberedTerminalShell({ n
 })
 
 /** Row 1026: one Terminal window that follows the machine chosen in the top bar; `kernels` are the machines whose terminals it keeps listed for a quick switch back. */
-export const TerminalWindow = memo(function TerminalWindow({ navigator, host, kernel, kernels, title, deskActive }: { readonly navigator: Navigator; readonly host: RoomBrowserHost | undefined; readonly kernel: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly title: string; readonly deskActive: boolean }) {
+export const TerminalWindow = memo(function TerminalWindow({ navigator, host, kernel, kernels, title, deskActive, dictationRecorder, openDictationSettings }: { readonly navigator: Navigator; readonly host: RoomBrowserHost | undefined; readonly kernel: OutlineKernel | null; readonly kernels: readonly OutlineKernel[]; readonly title: string; readonly deskActive: boolean; readonly dictationRecorder?: DictationRecorder | undefined; readonly openDictationSettings?: ((kernelId: KernelId | null) => void) | undefined }) {
   const chunk = useDeferredChunk(roomTerminalChunk)
   const needsUpdate = useSyncExternalStore(
     navigator.kernels.subscribe,
@@ -60,6 +60,6 @@ export const TerminalWindow = memo(function TerminalWindow({ navigator, host, ke
     return <PlaceholderView icon="code" title={title} line="Update Chariox on this machine to use its terminals." data-terminal-window />
   }
   return <section className="workspace-surface workspace-terminal-window" data-terminal-window>
-    {chunk === "loading" ? <RememberedTerminalShell navigator={navigator} kernel={kernel} /> : chunk === "failed" ? <ChunkLoadFailed message="Terminal did not load." /> : <chunk.MachineTerminal navigator={navigator} host={host} selected={kernel} kernels={kernels} visible={deskActive} />}
+    {chunk === "loading" ? <RememberedTerminalShell navigator={navigator} kernel={kernel} /> : chunk === "failed" ? <ChunkLoadFailed message="Terminal did not load." /> : <chunk.MachineTerminal navigator={navigator} host={host} selected={kernel} kernels={kernels} visible={deskActive} dictationRecorder={dictationRecorder} openDictationSettings={openDictationSettings} />}
   </section>
 })

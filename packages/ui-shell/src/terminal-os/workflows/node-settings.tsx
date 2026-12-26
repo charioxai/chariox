@@ -24,6 +24,7 @@ import { useStopTurn } from "../use-stop-turn.js"
 import { useWorkflowCommands, type WorkflowInspectorTab } from "./workflow-commands.js"
 import type { WorkflowSession } from "./workflow-session.js"
 import { nextEndpointAlias } from "./workflow-alias.js"
+import { workflowNodeAgentName, workflowNodeCustomAlias, workflowNodeDisplayName } from "./workflow-node-name.js"
 import { terminalContextMeterState } from "../../terminal-context-usage.js"
 import { readPromptFiles } from "../prompt-attachments.js"
 import { SchemaControl } from "./schema-control.js"
@@ -36,7 +37,9 @@ export const NodeSettings = memo(function NodeSettings({ node, workflow, agent, 
   const hostRef = useRef<HTMLDivElement>(null)
   const [tab, setTab] = useState<string>(() => requestedTab?.tab ?? "configuration")
   useEffect(() => { if (requestedTab) setTab(requestedTab.tab) }, [requestedTab?.id])
-  const [alias, setAlias] = useState(node.public_label || node.id)
+  const customAlias = workflowNodeCustomAlias(node)
+  const agentDisplayName = workflowNodeAgentName(agent?.alias, node.agent_id)
+  const [alias, setAlias] = useState(customAlias)
   const [instructions, setInstructions] = useState(node.instructions ?? "")
   const [maxTurns, setMaxTurns] = useState(node.max_turns?.toString() ?? "")
   const turnLimit = maxTurns.trim() === "" ? null : Number(maxTurns)
@@ -50,7 +53,7 @@ export const NodeSettings = memo(function NodeSettings({ node, workflow, agent, 
   const fileInput = useRef<HTMLInputElement>(null)
   const workflowState = useStore(controller.state)
   const context = terminalContextMeterState(node.agent_id ? workflowState.providerRuns.get(node.agent_id) ?? null : null, null)
-  useEffect(() => { setAlias(node.public_label || node.id) }, [node.public_label, node.id])
+  useEffect(() => { setAlias(customAlias) }, [customAlias, node.id])
   useEffect(() => { setInstructions(node.instructions ?? "") }, [node.instructions])
   useEffect(() => { setMaxTurns(node.max_turns?.toString() ?? "") }, [node.max_turns])
   useEffect(() => {
@@ -132,10 +135,10 @@ export const NodeSettings = memo(function NodeSettings({ node, workflow, agent, 
     <div role="tabpanel" aria-label={tab === "configuration" ? "Node configuration" : "Node traces"}>
       {tab === "configuration" ? <>
         <dl className="workflow-node-parameters" aria-label="Agent parameters">{parameters.map(([label, value]) => <Parameter key={label} label={label!} value={value!} />)}</dl>
-        <label className="workflow-inspector-text"><span>Alias</span><input className="ui-input" data-node-field="aliasDraft" value={alias} onChange={event => setAlias(event.target.value)} /></label>
+        <label className="workflow-inspector-text"><span>Alias</span><input className="ui-input" data-node-field="aliasDraft" value={alias} placeholder={agentDisplayName || undefined} onChange={event => setAlias(event.target.value)} /></label>
         <div className="workflow-node-field-actions">
           <ActionControl action="workflow.node"><button type="button" className="button-inverted" disabled={busy} onClick={() => patch({ label: alias.trim() || null }, "Alias saved")}>Save alias</button></ActionControl>
-          <ActionControl action="workflow.endpoint"><button type="button" className="button-secondary" disabled={busy} onClick={() => void act(() => controller.design({ kind: "endpoint_add", workflow_id: workflow.id, endpoint: { id: crypto.randomUUID(), alias: nextEndpointAlias(alias, (workflow.endpoints ?? []).map(endpoint => endpoint.alias)), entry_node_id: node.id } }), "Entry point added to this node")}><Icon name="plus" /><span>Add entry point</span></button></ActionControl>
+          <ActionControl action="workflow.endpoint"><button type="button" className="button-secondary" disabled={busy} onClick={() => void act(() => controller.design({ kind: "endpoint_add", workflow_id: workflow.id, endpoint: { id: crypto.randomUUID(), alias: nextEndpointAlias(alias.trim() || agentDisplayName || node.id, (workflow.endpoints ?? []).map(endpoint => endpoint.alias)), entry_node_id: node.id } }), "Entry point added to this node")}><Icon name="plus" /><span>Add entry point</span></button></ActionControl>
         </div>
         <label className="workflow-inspector-text"><span>Internal instructions</span><textarea className="ui-textarea" data-node-field="instructionsDraft" rows={6} placeholder="Node-specific prompt or instructions" value={instructions} onChange={event => setInstructions(event.target.value)} /></label>
         <div className="workflow-node-field-actions"><ActionControl action="workflow.node"><button type="button" className="button-inverted" disabled={busy} onClick={() => patch({ instructions: instructions.trim() || null }, "Instructions saved")}>Save instructions</button></ActionControl></div>
@@ -148,7 +151,7 @@ export const NodeSettings = memo(function NodeSettings({ node, workflow, agent, 
         <div className="workflow-node-field-actions"><ActionControl action="workflow.node"><button type="button" className="button-inverted" disabled={busy || !turnLimitValid} onClick={() => patch({ max_turns: turnLimit }, "Turn limit saved")}>Save max turns</button></ActionControl></div>
         <div className="workflow-node-delete">{confirmDelete ? <><p>Delete this node from the workflow? The agent stays in the room.</p><div className="workflow-node-field-actions"><ActionControl action="workflow.node"><button type="button" className="button-secondary" onClick={() => setConfirmDelete(false)}>Cancel</button></ActionControl><ActionControl action="workflow.node"><button type="button" className="button-danger" data-solid="true" data-danger="true" disabled={busy} onClick={() => void act(async () => { await controller.design({ kind: "node_remove", workflow_id: workflow.id, node_id: node.id }) }, "Node deleted")}><Icon name="trash" /><span>Delete node</span></button></ActionControl></div></> : <ActionControl action="workflow.node"><button type="button" className="button-danger" data-danger="true" onClick={() => setConfirmDelete(true)}><Icon name="trash" /><span>Delete node</span></button></ActionControl>}</div>
       </> : <section className="workflow-node-traces" aria-label="Selected model trace">
-        <header><span>{agent?.alias || node.public_label || node.id}</span><span className="workflow-node-trace-status">{roomAgent?.status ?? "idle"}</span></header>
+        <header><span>{workflowNodeDisplayName(node, agent?.alias, "Agent")}</span><span className="workflow-node-trace-status">{roomAgent?.status ?? "idle"}</span></header>
         <div className="workflow-node-transcript">{node.agent_id && state.transcripts[node.agent_id] ? <RoomTranscript agentId={node.agent_id} transcript={state.transcripts[node.agent_id]!} session={room} /> : null}</div>
         <div className="workflow-node-trace-config" aria-label="Read-only trace configuration">{parameters.filter(([key]) => key !== "Machine" && key !== "Account").map(([key, value]) => <span key={key} title={`${key}: ${value} · Read-only`}>{value}</span>)}</div>
         <label className="workflow-inspector-text"><span>Steer this node agent</span><textarea className="ui-textarea" data-node-field="steeringDraft" rows={3} placeholder="Steer this node agent" value={steering} onChange={event => setSteering(event.target.value)} onKeyDown={event => { if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && (steering.trim() || attachments.length)) { event.preventDefault(); event.currentTarget.closest(".workflow-node-traces")?.querySelector<HTMLButtonElement>("button[data-node-steer]")?.click() } }} /></label>

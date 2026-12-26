@@ -178,7 +178,19 @@ impl KernelRuntimeState {
         if self.ensure_notification_home_role().is_err() {
             return Vec::new();
         }
-        self.renew_stale_inventory().await;
+        // Never trust a cached empty peer list: another machine of the same owner may have
+        // restarted and reconnected within the inventory freshness window.
+        if self.cached_other_home_kernels().is_empty() {
+            if self.owned.relay_peer_client.is_connected().await {
+                self.renew_inventory_now().await;
+            }
+        } else {
+            self.renew_stale_inventory().await;
+        }
+        self.cached_other_home_kernels()
+    }
+
+    fn cached_other_home_kernels(&self) -> Vec<String> {
         let home = self.owned.config_projection.snapshot().daemon_id;
         let (_, kernels) = self.owned.notification_inventory_projection.snapshot();
         kernels
@@ -202,18 +214,22 @@ impl KernelRuntimeState {
             .is_fresh(crate::session::unix_epoch_ms(), stale_after_ms);
         // As the machine list: only a connected kernel has a list to renew from.
         if stale && self.owned.relay_peer_client.is_connected().await {
-            // A renewal slower than the budget goes on; the peers of the last list are asked.
-            let _ = tokio::time::timeout(
-                TIMEOUT,
-                self.owned
-                    .relay_peer_client
-                    .refresh_remote_inventory_projection(
-                        self.owned.config_projection.clone(),
-                        self.owned.notification_inventory_projection.clone(),
-                    ),
-            )
-            .await;
+            self.renew_inventory_now().await;
         }
+    }
+
+    async fn renew_inventory_now(&self) {
+        // A renewal slower than the budget goes on; the peers of the last list are asked.
+        let _ = tokio::time::timeout(
+            TIMEOUT,
+            self.owned
+                .relay_peer_client
+                .refresh_remote_inventory_projection(
+                    self.owned.config_projection.clone(),
+                    self.owned.notification_inventory_projection.clone(),
+                ),
+        )
+        .await;
     }
 
     pub async fn refresh_notification_sources(&self, owner: &str) -> Result<(), DaemonError> {

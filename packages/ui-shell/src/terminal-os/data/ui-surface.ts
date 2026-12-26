@@ -16,6 +16,7 @@ import { getBrowserChromeState, subscribeBrowserChrome } from "../ui-actions/bro
 import { setAgentSetting } from "../ui-actions/agent-setting-action.js"
 import { agentPresence } from "../ui-actions/agent-presence-chunk.js"
 import type { CarryControls } from "../carry-state.js"
+import type { LinkCarrier } from "../link-developer-tool.js"
 import { sendSettingsCommand } from "../ui-actions/settings-commands.js"
 import type { ShellUiContext } from "../ui-actions/shell-ui-actions.js"
 import { createShellUiHost } from "../ui-actions/shell-ui-host.js"
@@ -32,6 +33,10 @@ export function uiSurfaceKernels(outline: readonly OutlineKernel[]): readonly Ke
   return outline.filter(kernel => !kernel.shared && kernel.connectivity.state === "connected"
     && (kernel.connectivity.protocol ?? 0) >= uiSurfaceMinimumProtocolVersion).map(kernel => kernel.id)
 }
+
+const emptyLinkCarriers: readonly LinkCarrier[] = []
+const noLinkSubscribe = () => () => {}
+const noLinkSnapshot = () => emptyLinkCarriers
 
 export type ShellUiSnapshot = Omit<ShellUiStateInput, "identity" | "focusedAtMs" | "viewport" | "panel"> & { readonly panel: Omit<ShellUiStateInput["panel"], "shows"> }
 
@@ -200,6 +205,8 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
 
   const shows = useStore(panelShows)
   const browserChrome = useSyncExternalStore(subscribeBrowserChrome, getBrowserChromeState, getBrowserChromeState)
+  const linkCarriers = context?.linkCarriers
+  const links = useSyncExternalStore(linkCarriers ? linkCarriers.subscribe : noLinkSubscribe, linkCarriers ? linkCarriers.snapshot : noLinkSnapshot, noLinkSnapshot)
   // Defer shellUiState assembly and JSON diffing to a post-paint effect so tap/transition renders never serialize state synchronously.
   const lastPublishedRef = useRef<{ readonly hub: typeof hub; readonly stateKey: string } | null>(null)
   useEffect(() => {
@@ -208,11 +215,11 @@ export const UiSurface = memo(function UiSurface({ host, navigator, outline, ena
       return
     }
     if (view.document.hidden) return
-    const uiState = shellUiState({ ...snapshot, notice: snapshot.notice ?? roomNotice, panel: { ...snapshot.panel, shows }, browsers: browserChrome.browsers, browserRegions: browserChrome.regions, identity, focusedAtMs, viewport })
+    const uiState = shellUiState({ ...snapshot, notice: snapshot.notice ?? roomNotice, panel: { ...snapshot.panel, shows }, browsers: browserChrome.browsers, browserRegions: browserChrome.regions, linkCarriers: links, identity, focusedAtMs, viewport })
     const stateKey = JSON.stringify(uiState)
     if (lastPublishedRef.current?.hub === hub && lastPublishedRef.current.stateKey === stateKey) return
     lastPublishedRef.current = { hub, stateKey }
     hub.setState(uiState)
-  }, [hub, snapshot, roomNotice, shows, browserChrome, identity, focusedAtMs, viewport, visibleRev, view])
+  }, [hub, snapshot, roomNotice, shows, browserChrome, links, identity, focusedAtMs, viewport, visibleRev, view])
   return null
 })

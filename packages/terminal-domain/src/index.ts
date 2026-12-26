@@ -325,6 +325,7 @@ export {
   deviceLockStateOf,
   kernelRefusesDeviceLock,
   kernelSupportsDeviceLock,
+  kernelSupportsHeyPhoneWhileLocked,
   kernelTalksWhileLocked,
   parseDeviceLockState,
   startKernelDeviceLock,

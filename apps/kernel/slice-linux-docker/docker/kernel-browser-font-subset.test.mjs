@@ -113,3 +113,62 @@ test('row 1449: font subset worker rejects empty/invalid inputs cleanly without 
     await worker.terminate();
   }
 });
+
+test('Row 2271: playback DOM ticks do not dirty fonts or run textCodePoints, while new glyphs and styling/element changes still refresh subsets', async () => {
+  let shown = 'Hello world', codePointReads = 0;
+  const mirror = new Mirror2({ host: { browser: { responseBodies: { async read() { return liberation; } } } } });
+  const world = { connection: { async send() { throw Error('unrelated document resources are still loading'); } }, sessionId: 'S', frame: { id: 'F', loaderId: 'D' }, ref: 'observer' };
+  mirror.evaluate = async (_world, expression) => {
+    if (expression.includes('textCodePoints')) { codePointReads++; return text(shown); }
+    return expression.includes('nearImages') ? { near: [], all: [] } : ['r1'];
+  };
+  const entry = { key: 'r1', url: 'https://public.example/a.woff2', kind: 'font', state: 'new', tries: 0, sent: false };
+  const stream = { issued: 0, movedAt: 0, loadedCount: 1, knownFonts: new Set(), resources: new Map([['r1', entry]]), frameSlots: new Map() };
+  try {
+    await mirror.materializeWorld(world, [entry], 0, 1 << 22, stream);
+    assert.equal(codePointReads, 1);
+
+    // Playback ticks (progress bar style, slider aria-value*, ASCII clock text, scroll, size, ASCII text child, removal) must not trigger textCodePoints().
+    mirror.register(stream, {
+      ops: [
+        { op: 'attr', id: 'n2', name: 'style', value: 'transform: scaleX(0.42); width: 42%' },
+        { op: 'attr', id: 'n3', name: 'aria-valuenow', value: '42' },
+        { op: 'attr', id: 'n3', name: 'aria-valuetext', value: '0 Minutes 42 Seconds of 5 Minutes 20 Seconds' },
+        { op: 'text', id: 'n4', text: '0:42 / 5:20' },
+        { op: 'scroll', id: 'n1', scroll: [0, 120] },
+        { op: 'size', id: 'n5', size: [432, 243] },
+        { op: 'children', id: 'n6', children: ['n7'], nodes: [{ id: 'n7', kind: 'text', text: '1:05' }] },
+        { op: 'children', id: 'n6', children: [], nodes: [] },
+        { op: 'form', id: 'n11', form: { value: '42' } },
+        { op: 'form', id: 'n12', form: { checked: true } },
+      ],
+    });
+    stream.fontsCheckedAt = 0;
+    assert.equal(await mirror.refreshFonts(stream, world), false);
+    assert.equal(codePointReads, 1, 'non-glyph playback ops (including ASCII/boolean form ops) must not run textCodePoints()');
+
+    // Non-ASCII text, non-ASCII form value, class/style-var/element/css changes still trigger textCodePoints() and re-subset when needed.
+    shown = 'Hello world Привет';
+    mirror.register(stream, { ops: [{ op: 'text', id: 'n4', text: 'Привет' }] });
+    stream.fontsCheckedAt = 0;
+    assert.equal(await mirror.refreshFonts(stream, world), true, 'new non-ASCII text must trigger re-subset');
+    assert.equal(codePointReads, 2);
+    entry.sent = true;
+
+    for (const op of [
+      { op: 'form', id: 'n11', form: { value: 'Ωμέγα' } },
+      { op: 'attr', id: 'n2', name: 'class', value: 'icon-play' },
+      { op: 'attr', id: 'n2', name: 'style', value: '--glyph: "\\e901"' },
+      { op: 'children', id: 'n6', children: ['n8'], nodes: [{ id: 'n8', kind: 'element', tag: 'span', attrs: { class: 'ico' } }] },
+      { op: 'css', id: 'n9', css: '.ico::before{content:"\\e902"}' },
+    ]) {
+      const before = codePointReads;
+      mirror.register(stream, { ops: [op] });
+      stream.fontsCheckedAt = 0;
+      await mirror.refreshFonts(stream, world);
+      assert.equal(codePointReads, before + 1, `glyph-capable op ${JSON.stringify(op)} must check textCodePoints()`);
+    }
+  } finally {
+    mirror.fontSubsets.close();
+  }
+});

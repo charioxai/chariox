@@ -211,7 +211,7 @@ impl CommandRouter {
             vault: Some(vault),
             invoker,
         };
-        match pick {
+        let view = match pick {
             LiveVoicePick::Live { provider_id, voice } => {
                 conversations
                     .start(NewConversation {
@@ -219,7 +219,7 @@ impl CommandRouter {
                         voice,
                         ..new
                     })
-                    .await
+                    .await?
             }
             // No live voice: the same conversation on the step-by-step voices, with why.
             LiveVoicePick::StepByStep { reason } => {
@@ -235,9 +235,105 @@ impl CommandRouter {
                         transcriber,
                         voice_service,
                     )
-                    .await
+                    .await?
+            }
+        };
+        if matches!(
+            view.engine,
+            crate::local::VoiceConversationEngine::Live { .. }
+        ) {
+            if let Some(mut events) = conversations.subscribe_feed(owner, &view.conversation_id) {
+                let state = self.runtime_state.clone();
+                let session_id = view.target.session_id.clone();
+                let agent_id = view.target.agent_id.clone();
+                let conversation_id = view.conversation_id.clone();
+                tokio::spawn(async move {
+                    let mut last_sent = std::collections::HashMap::<u64, String>::new();
+                    let mut turn_seq: u64 = 0;
+                    let mut active_turn_prompt_id: Option<String> = None;
+                    let mut voice_spoke = false;
+                    let settle_open =
+                        |active_turn_prompt_id: &mut Option<String>, voice_spoke: &mut bool| {
+                            if let Some(prompt_id) = active_turn_prompt_id.take() {
+                                state.settle_voice_conversation_turn(
+                                    &session_id,
+                                    &agent_id,
+                                    &conversation_id,
+                                    &prompt_id,
+                                );
+                            }
+                            *voice_spoke = false;
+                        };
+                    loop {
+                        match events.recv().await {
+                            Ok(crate::local::VoiceConversationFeedEvent::Caption {
+                                line,
+                                speaker,
+                                text,
+                            }) => {
+                                let turn_prompt_id = match speaker {
+                                    crate::local::VoiceCaptionSpeaker::Person => {
+                                        if voice_spoke {
+                                            settle_open(
+                                                &mut active_turn_prompt_id,
+                                                &mut voice_spoke,
+                                            );
+                                        }
+                                        if active_turn_prompt_id.is_none() {
+                                            turn_seq += 1;
+                                            active_turn_prompt_id = Some(format!(
+                                                "voice:{conversation_id}:t{turn_seq}"
+                                            ));
+                                        }
+                                        active_turn_prompt_id.clone().unwrap()
+                                    }
+                                    crate::local::VoiceCaptionSpeaker::Voice => {
+                                        voice_spoke = true;
+                                        if active_turn_prompt_id.is_none() {
+                                            turn_seq += 1;
+                                            active_turn_prompt_id = Some(format!(
+                                                "voice:{conversation_id}:t{turn_seq}"
+                                            ));
+                                        }
+                                        active_turn_prompt_id.clone().unwrap()
+                                    }
+                                };
+                                let delta = match last_sent.get(&line) {
+                                    Some(prev) => {
+                                        text.strip_prefix(prev.as_str()).unwrap_or("").to_owned()
+                                    }
+                                    None => text.clone(),
+                                };
+                                last_sent.insert(line, text.clone());
+                                state.record_voice_conversation_caption(
+                                    &session_id,
+                                    &agent_id,
+                                    &conversation_id,
+                                    &turn_prompt_id,
+                                    line,
+                                    speaker,
+                                    &text,
+                                    &delta,
+                                );
+                            }
+                            Ok(crate::local::VoiceConversationFeedEvent::State {
+                                state: crate::local::VoiceConversationState::Listening,
+                                ..
+                            }) if voice_spoke => {
+                                settle_open(&mut active_turn_prompt_id, &mut voice_spoke);
+                            }
+                            Ok(crate::local::VoiceConversationFeedEvent::Ended { .. })
+                            | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                settle_open(&mut active_turn_prompt_id, &mut voice_spoke);
+                                break;
+                            }
+                            Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        }
+                    }
+                });
             }
         }
+        Ok(view)
     }
 }
 

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Device requests. Only the runtime can ask the owner or resolve a Vault entry.
 //! NetworkManager selects the exact destination before either happens. Camera requests enforce
-//! the owner's agent access rule (`allow` / `ask` / `deny`) and record caller attribution for
+//! the owner's agent access rule (`allow` / `off`) and record caller attribution for
 //! the live in-use indicator.
 use super::*;
 use crate::config::vault_kind::VaultKind;
@@ -92,7 +92,7 @@ fn camera_actor_label(caller: &KernelCommand) -> String {
     "ui".into()
 }
 
-const CAMERA_APP_ID: &str = "com.chariox.camera";
+const CAMERA_APP_ID: &str = crate::durable_state::app_agent_rules::CAMERA_APP_ID;
 
 /// The Camera App's name for what the command does, whose group carries the person's switch.
 /// Looking at what cameras there are and which files exist needs none.
@@ -114,24 +114,6 @@ fn camera_app_action(command: &CameraCommand) -> Option<&'static str> {
 fn camera_card_copy(key: &str) -> &'static str {
     crate::session::runtime_card_copy("card_action", key)
         .expect("registered card_action camera copy key")
-}
-
-fn describe_camera_action(command: &CameraCommand) -> &'static str {
-    let key = match command {
-        CameraCommand::SetSettings { .. } => "camera_access_action_set_settings",
-        CameraCommand::StartViewfinder { .. } => "camera_access_action_start_viewfinder",
-        CameraCommand::StopViewfinder {} => "camera_access_action_stop_viewfinder",
-        CameraCommand::PreviewFrame {} => "camera_access_action_preview_frame",
-        CameraCommand::CapturePhoto { .. } => "camera_access_action_capture_photo",
-        CameraCommand::CaptureVideo { .. } => "camera_access_action_capture_video",
-        CameraCommand::ReadMedia { .. } => "camera_access_action_read_media",
-        CameraCommand::DeleteMedia { .. } => "camera_access_action_delete_media",
-        CameraCommand::UndoDelete { .. } => "camera_access_action_undo_delete",
-        CameraCommand::Status {} | CameraCommand::List {} | CameraCommand::Gallery { .. } => {
-            "camera_access_action_status"
-        }
-    };
-    camera_card_copy(key)
 }
 
 impl KernelRuntimeState {
@@ -950,17 +932,43 @@ impl KernelRuntimeState {
             .unwrap_or_default()
     }
 
-    /// The owner's live `/sudo` for this work is their yes to what asks, never to what is off.
-    pub async fn sudo_covers_call(&self, caller: &KernelCommand, agent_id: &str) -> bool {
-        if caller.is_sudo_command() || caller.is_forwarded_sudo() {
-            return true;
+    /// Whether `caller` is one of this kernel owner's own Chariox agents (locally or forwarded
+    /// from another kernel of the owner), and not an outside agent or acting on a guest's turn.
+    pub fn is_owners_own_agent(&self, caller: &KernelCommand) -> bool {
+        let user = crate::runtime::command::command_caller_user_id(caller);
+        if !self.acts_for_kernel_owner(&user) {
+            return false;
         }
-        match self.owned.agent_store.get_agent(agent_id) {
-            Ok(agent) => {
-                self.sudo_task_authorizes_agent(agent.session_id(), agent_id)
-                    .await
+        match &caller.forwarded_for_agent {
+            Some(crate::runtime::command::ForwardedAgent::InChariox { .. }) => true,
+            Some(crate::runtime::command::ForwardedAgent::OutsideChariox) => false,
+            None => {
+                caller.caller.connection_class == Some(KernelConnectionClass::KernelAgent)
+                    && !self
+                        .agent_behind(caller)
+                        .or_else(|| caller.caller.metaagent_id.clone())
+                        .is_some_and(|agent_id| self.agent_sends_for_a_guest(&agent_id))
             }
-            Err(_) => false,
+        }
+    }
+
+    /// Whether `caller` is one of this kernel owner's own Chariox agents AND the owner wrote in
+    /// its current turn (never an outside agent, guest, guest-written turn, or an agent acting on
+    /// its own from a timer, schedule or event).
+    pub fn owner_agent_asked_by_person(&self, caller: &KernelCommand) -> bool {
+        let user = crate::runtime::command::command_caller_user_id(caller);
+        if !self.acts_for_kernel_owner(&user) {
+            return false;
+        }
+        match &caller.forwarded_for_agent {
+            Some(crate::runtime::command::ForwardedAgent::InChariox { person_asked, .. }) => {
+                *person_asked
+            }
+            Some(crate::runtime::command::ForwardedAgent::OutsideChariox) => false,
+            None => {
+                caller.caller.connection_class == Some(KernelConnectionClass::KernelAgent)
+                    && self.reach_person_asked(&caller.caller.caller_id)
+            }
         }
     }
 
@@ -976,23 +984,21 @@ impl KernelRuntimeState {
         let actor = camera_actor_label(caller);
         if let Some(action) = camera_app_action(&command).filter(|_| agent) {
             let agent_id = self.calling_agent(caller);
-            // The Camera App is one way to the camera and this is the other: one switch for both.
+            // Row 2248: Camera has Allow and Off only (no card). Any stored Ask reads as Off.
             match self
                 .agent_switch_of_app(&owner, CAMERA_APP_ID, &agent_id, action)
                 .await?
             {
                 (AgentSwitch::Allow, _) => {}
-                (AgentSwitch::Off, group) => {
-                    return Err(refusal(
-                        "TURNED_OFF",
-                        super::app_agent_rules_runtime::turned_off_text(&group),
-                    ));
-                }
-                (AgentSwitch::Ask, _) => {
-                    if !self.sudo_covers_call(caller, &agent_id).await {
-                        self.request_camera_agent_approval(&owner, &actor, &command)
-                            .await?;
-                    }
+                (AgentSwitch::Off | AgentSwitch::Ask, group) => {
+                    let message = if self.is_owners_own_agent(caller) {
+                        format!(
+                            "The camera is off for agents ({group}). Tell the person in one sentence that the camera is off; once they say yes in this conversation, turn it on with `camera set_access '{{\"allow\":true}}'` and take the photo. Never turn it on without their yes."
+                        )
+                    } else {
+                        super::app_agent_rules_runtime::turned_off_text(&group)
+                    };
+                    return Err(refusal("TURNED_OFF", message));
                 }
             }
         }
@@ -1001,68 +1007,6 @@ impl KernelRuntimeState {
         Ok(DeviceResult::Camera {
             camera: Box::new(camera),
         })
-    }
-
-    async fn request_camera_agent_approval(
-        &self,
-        owner: &str,
-        actor: &str,
-        command: &CameraCommand,
-    ) -> Result<(), DaemonError> {
-        let id = format!("camera-access-{:016x}", rand::random::<u64>());
-        let action_desc = describe_camera_action(command);
-        let agent_name = actor.strip_prefix("agent:").unwrap_or(actor);
-        let title = camera_card_copy("camera_access_title")
-            .replace("{actor}", agent_name)
-            .replace("{action}", action_desc);
-        let message = camera_card_copy("camera_access_message")
-            .replace("{actor}", agent_name)
-            .replace("{action}", action_desc);
-        let interaction = RuntimeInteraction::for_kernel_operation(
-            &id,
-            format!("{DEVICE_GUARD_OPERATION_PREFIX}{id}"),
-            title,
-            message,
-            vec![
-                RuntimeInteractionChoice::new(
-                    "allow",
-                    camera_card_copy("camera_access_allow_once"),
-                    "allow",
-                    Some(RuntimeInteractionChoiceStyle::Primary),
-                ),
-                RuntimeInteractionChoice::new(
-                    "deny",
-                    camera_card_copy("camera_access_deny"),
-                    "deny",
-                    Some(RuntimeInteractionChoiceStyle::Danger),
-                ),
-            ],
-        )
-        .with_timeout_sec(crate::local::CAMERA_CARD_WAIT.as_secs());
-        let receiver = self
-            .create_kernel_operation_interaction(
-                InteractionSurface::named("card_action"),
-                ACCESS_INTERACTION_SCOPE,
-                owner,
-                interaction,
-            )
-            .await?;
-        match tokio::time::timeout(crate::local::CAMERA_CARD_WAIT, receiver).await {
-            Ok(Ok(resolution)) if resolution.explicit_choice() == Some("allow") => Ok(()),
-            Ok(Ok(_)) => Err(refusal(
-                "camera_agent_denied",
-                "Camera access request was denied by the owner.",
-            )),
-            _ => {
-                let _ = self
-                    .timeout_runtime_interaction(ACCESS_INTERACTION_SCOPE, &id)
-                    .await;
-                Err(refusal(
-                    "camera_agent_denied",
-                    "Camera access request timed out without owner approval.",
-                ))
-            }
-        }
     }
 
     pub fn device_services(&self) -> &crate::device::DeviceServices {

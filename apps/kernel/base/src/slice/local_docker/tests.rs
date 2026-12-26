@@ -4003,3 +4003,244 @@ fn a_slice_update_is_read_from_the_provisioners_own_line() {
     .unwrap_err();
     assert!(!updated());
 }
+
+#[cfg(unix)]
+#[test]
+fn row_2416_stop_and_destroy_work_without_provisioner_only_when_nothing_exists() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _environment = crate::env_lock::lock();
+    let root = test_root("row-2416-stop-destroy-no-provisioner");
+    let bin = root.join("bin");
+    let docker = bin.join("docker");
+    let missing_provisioner = root.join("missing-provisioner.sh");
+    let mode_file = root.join("docker-mode");
+    std::fs::create_dir_all(&bin).expect("fake Docker directory should create");
+
+    std::fs::write(
+        &docker,
+        r##"#!/bin/sh
+mode="$(cat "$DOCKER_TEST_MODE" 2>/dev/null || printf 'absent')"
+case "$1 $2" in
+  "container inspect")
+    case "$mode" in
+      running)
+        printf 'true\n'
+        exit 0
+        ;;
+      stopped)
+        printf 'false\n'
+        exit 0
+        ;;
+      daemon-down)
+        printf 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n' >&2
+        exit 1
+        ;;
+      permission-denied)
+        printf 'permission denied while trying to connect to the Docker daemon socket\n' >&2
+        exit 1
+        ;;
+      *)
+        printf 'Error response from daemon: No such container: %s\n' "$5" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+  "volume inspect")
+    case "$mode:$3" in
+      home-volume:chariox-slice-dev-home|workspace-volume:chariox-slice-dev-workspace)
+        printf '[{"Name":"%s"}]\n' "$3"
+        exit 0
+        ;;
+      daemon-down:*)
+        printf 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\n' >&2
+        exit 1
+        ;;
+      permission-denied:*)
+        printf 'permission denied while trying to connect to the Docker daemon socket\n' >&2
+        exit 1
+        ;;
+      *)
+        printf 'Error response from daemon: get %s: no such volume\n' "$3" >&2
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+exit 0
+"##,
+    )
+    .expect("fake Docker should write");
+    std::fs::set_permissions(&docker, std::fs::Permissions::from_mode(0o700))
+        .expect("fake Docker should become executable");
+
+    struct RestoreEnv {
+        vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
+        root: PathBuf,
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            for (name, value) in self.vars.drain(..) {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+    let previous_path = std::env::var_os("PATH");
+    let _restore = RestoreEnv {
+        vars: [
+            "PATH",
+            "CHARIOX_SLICE_DOCKER_PROVISIONER",
+            "CHARIOX_SLICE_DOCKER_BROKER_SOCKET",
+            "CHARIOX_SLICE_DOCKER_BROKER_FD",
+            "CHARIOX_SLICE_DOCKER_BROKER_REQUIRED",
+            "DOCKER_TEST_MODE",
+        ]
+        .into_iter()
+        .map(|name| (name, std::env::var_os(name)))
+        .collect(),
+        root: root.clone(),
+    };
+    let mut joined_path = bin.as_os_str().to_os_string();
+    if let Some(existing) = previous_path {
+        joined_path.push(":");
+        joined_path.push(existing);
+    }
+    std::env::set_var("PATH", joined_path);
+    std::env::set_var("CHARIOX_SLICE_DOCKER_PROVISIONER", &missing_provisioner);
+    std::env::remove_var("CHARIOX_SLICE_DOCKER_BROKER_SOCKET");
+    std::env::remove_var("CHARIOX_SLICE_DOCKER_BROKER_FD");
+    std::env::remove_var("CHARIOX_SLICE_DOCKER_BROKER_REQUIRED");
+    std::env::set_var("DOCKER_TEST_MODE", &mode_file);
+
+    let record = test_record();
+    let options = LocalDockerSliceOptions {
+        root: root.clone(),
+        ..test_options()
+    };
+
+    // 1. Neither container nor volumes exist: stop and destroy succeed without the script.
+    std::fs::write(&mode_file, "absent").unwrap();
+    run_local_docker_slice_action(
+        &record,
+        LocalDockerSliceAction::Stop,
+        None,
+        None,
+        None,
+        &options,
+    )
+    .expect("stop without provisioner should succeed when no container exists");
+    run_local_docker_slice_action(
+        &record,
+        LocalDockerSliceAction::Destroy,
+        None,
+        None,
+        None,
+        &options,
+    )
+    .expect("destroy without provisioner should succeed when no container or volumes exist");
+
+    // 2. Stopped container exists: stop is a no-op, destroy must still fail to avoid orphaning it.
+    std::fs::write(&mode_file, "stopped").unwrap();
+    run_local_docker_slice_action(
+        &record,
+        LocalDockerSliceAction::Stop,
+        None,
+        None,
+        None,
+        &options,
+    )
+    .expect("stop without provisioner should succeed when container is already stopped");
+    let err = run_local_docker_slice_action(
+        &record,
+        LocalDockerSliceAction::Destroy,
+        None,
+        None,
+        None,
+        &options,
+    )
+    .expect_err("destroy without provisioner must not orphan a stopped container")
+    .to_string();
+    assert!(err.contains("slice Docker provisioner not found"), "{err}");
+
+    // 3. Running container exists: both stop and destroy must fail clearly.
+    std::fs::write(&mode_file, "running").unwrap();
+    for action in [
+        LocalDockerSliceAction::Stop,
+        LocalDockerSliceAction::Destroy,
+    ] {
+        let err = run_local_docker_slice_action(&record, action, None, None, None, &options)
+            .expect_err("running container must not be skipped without the provisioner")
+            .to_string();
+        assert!(err.contains("slice Docker provisioner not found"), "{err}");
+    }
+
+    // 4. Home or owned workspace volume exists: destroy must not orphan it.
+    for mode in ["home-volume", "workspace-volume"] {
+        std::fs::write(&mode_file, mode).unwrap();
+        let err = run_local_docker_slice_action(
+            &record,
+            LocalDockerSliceAction::Destroy,
+            None,
+            None,
+            None,
+            &options,
+        )
+        .expect_err("existing volume must not be orphaned without the provisioner")
+        .to_string();
+        assert!(
+            err.contains("slice Docker provisioner not found"),
+            "{mode}: {err}"
+        );
+    }
+
+    // 5. Permission denied on Docker socket: never assume absent.
+    std::fs::write(&mode_file, "permission-denied").unwrap();
+    for action in [
+        LocalDockerSliceAction::Stop,
+        LocalDockerSliceAction::Destroy,
+    ] {
+        let err = run_local_docker_slice_action(&record, action, None, None, None, &options)
+            .expect_err("permission denied must never be treated as absent")
+            .to_string();
+        assert!(err.contains("slice Docker provisioner not found"), "{err}");
+    }
+
+    // 6. Docker daemon is down: stop succeeds; destroy succeeds only for a slice that never ran.
+    std::fs::write(&mode_file, "daemon-down").unwrap();
+    run_local_docker_slice_action(
+        &record,
+        LocalDockerSliceAction::Stop,
+        None,
+        None,
+        None,
+        &options,
+    )
+    .expect("stop should succeed when Docker daemon is not running");
+    run_local_docker_slice_action(
+        &record,
+        LocalDockerSliceAction::Destroy,
+        None,
+        None,
+        None,
+        &options,
+    )
+    .expect("destroy should succeed for an unstarted slice when Docker daemon is not running");
+
+    let mut previously_started = record.clone();
+    previously_started.worker_kernel_id = Some("worker-1".to_string());
+    let err = run_local_docker_slice_action(
+        &previously_started,
+        LocalDockerSliceAction::Destroy,
+        None,
+        None,
+        None,
+        &options,
+    )
+    .expect_err("previously started slice must not be orphaned while Docker daemon is down")
+    .to_string();
+    assert!(err.contains("slice Docker provisioner not found"), "{err}");
+}

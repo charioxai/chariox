@@ -43,6 +43,7 @@ export interface DeviceLockController {
   /** Starts or stops listening on the locked screen. It never makes the PIN field wait. */
   readonly talk: (on: boolean) => Promise<DeviceLockMutationResult>
   readonly setTalkWhileLocked: (on: boolean) => Promise<DeviceLockMutationResult>
+  readonly setHeyPhoneWhileLocked: (on: boolean) => Promise<DeviceLockMutationResult>
   readonly setPin: (params: { readonly currentPin?: string; readonly newPin: string }) => Promise<DeviceLockMutationResult>
   readonly clearPin: (currentPin: string) => Promise<DeviceLockMutationResult>
   readonly setAutoLock: (seconds: number | null) => Promise<DeviceLockMutationResult>
@@ -166,6 +167,9 @@ export function useDeviceLock(
   const talkWhileLockedAction = useAction("device.lock.talk_while_locked", async (on: boolean) => {
     latestResult.current = await runMutation(api => api.setTalkWhileLocked(on))
   })
+  const heyPhoneWhileLockedAction = useAction("device.lock.hey_phone_while_locked", async (on: boolean) => {
+    latestResult.current = await runMutation(api => api.setHeyPhoneWhileLocked(on))
+  })
   const setPinAction = useAction("device.lock.set_pin", async (params: { readonly currentPin?: string; readonly newPin: string }) => {
     latestResult.current = await runMutation(api => api.setPin(params))
   })
@@ -178,7 +182,7 @@ export function useDeviceLock(
 
   const state = view.state === "data" ? view.data : null
   const loading = Boolean(active && kernelId && state === null && error === null)
-  const busy = refreshAction.busy || lockAction.busy || unlockAction.busy || setPinAction.busy || clearPinAction.busy || autoLockAction.busy || talkWhileLockedAction.busy
+  const busy = refreshAction.busy || lockAction.busy || unlockAction.busy || setPinAction.busy || clearPinAction.busy || autoLockAction.busy || talkWhileLockedAction.busy || heyPhoneWhileLockedAction.busy
 
   return {
     state,
@@ -204,6 +208,11 @@ export function useDeviceLock(
     setTalkWhileLocked: async on => {
       latestResult.current = { ok: false }
       await talkWhileLockedAction.run(on)
+      return latestResult.current
+    },
+    setHeyPhoneWhileLocked: async on => {
+      latestResult.current = { ok: false }
+      await heyPhoneWhileLockedAction.run(on)
       return latestResult.current
     },
     setPin: async params => {
@@ -382,4 +391,28 @@ export function useLockEmergencyCall(
       await audioAction.run({ callId: activeCall.call_id, muted: nextMuted, speaker: nextSpeaker })
     },
   }
+}
+
+/** Reads whether the kernel has a recorded owner voice print for "Hey phone" while locked. */
+export function useOwnerVoiceRecorded(navigator: Navigator, kernelId: KernelId | null): boolean {
+  const [hasVoicePrint, setHasVoicePrint] = useState(false)
+  useEffect(() => {
+    if (!kernelId) {
+      setHasVoicePrint(false)
+      return
+    }
+    let cancelled = false
+    void navigator.requestKernel(kernelId, { Voice: { command: { op: "status" } } })
+      .then(reply => {
+        if (cancelled) return
+        const voice = (reply as { Voice?: { result?: { status?: { owner_voice?: { recorded_at_ms?: number | null } } } } })
+          ?.Voice?.result?.status?.owner_voice
+        setHasVoicePrint(typeof voice?.recorded_at_ms === "number")
+      })
+      .catch(() => {
+        if (!cancelled) setHasVoicePrint(false)
+      })
+    return () => { cancelled = true }
+  }, [navigator, kernelId])
+  return hasVoicePrint
 }

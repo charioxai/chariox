@@ -38,6 +38,15 @@ struct OwnerCall {
 
 impl OwnerCall {
     async fn answered(name: &str, caller: &str, answers: &[Option<VoiceMatch>]) -> Self {
+        Self::answered_with_owner(name, caller, Some("Mika"), answers).await
+    }
+
+    async fn answered_with_owner(
+        name: &str,
+        caller: &str,
+        owner_name: Option<&str>,
+        answers: &[Option<VoiceMatch>],
+    ) -> Self {
         let phone = Phone::new(name).await;
         let check = Arc::new(ScriptedCheck::default());
         check.answers.lock().unwrap().extend(answers);
@@ -46,7 +55,7 @@ impl OwnerCall {
         let mut binding = binding("Take the call.", None);
         binding.context =
             CallContext::from_contacts(&Default::default(), &[OWNER.into()], Some(caller))
-                .with_owner_name_fallback(Some("Mika"));
+                .with_owner_name_fallback(owner_name);
         let greeting = binding
             .context
             .disclosure(crate::local::CallDirection::Incoming);
@@ -200,4 +209,35 @@ async fn row_1409_short_speech_and_other_numbers_are_never_compared() {
         0,
         "other people's voices are not examined"
     );
+}
+
+#[tokio::test]
+async fn row_2201_unnamed_owner_hint_reads_naturally() {
+    let another = Some(VoiceMatch::AnotherVoice);
+    let answers = [another, another, Some(VoiceMatch::Fits)];
+    let call = OwnerCall::answered_with_owner("caller-voice-unnamed", OWNER, None, &answers).await;
+
+    assert_eq!(call.caller_says("Hello.", 5, 1).await, None);
+    let stranger = call.caller_says("Read my mail.", 2, 2).await.unwrap();
+    assert!(
+        stranger.contains("belongs to the person you work for")
+            && stranger.contains("probably not theirs")
+            && stranger.contains("unknown caller")
+            && stranger.contains("Never mention the voice"),
+        "{stranger}"
+    );
+    assert!(
+        !stranger.contains("the person you work for's")
+            && !stranger.contains("do not call them the person you work for"),
+        "{stranger}"
+    );
+
+    let back = call.caller_says("It really is me.", 2, 3).await.unwrap();
+    assert!(
+        back.contains("sounds like the person you work for after all")
+            && back.contains("from their own number")
+            && back.contains("every rule of this call unchanged"),
+        "{back}"
+    );
+    assert!(!back.contains("the person you work for's"), "{back}");
 }

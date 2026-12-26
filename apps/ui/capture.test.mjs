@@ -261,3 +261,111 @@ test("a corner shape the capture does not know is refused", async t => {
   await loadCapture(page)
   assert.equal(await page.evaluate(captureAlone, cornerArea), "Couldn't capture this area exactly — try scrolling it into view")
 })
+
+test("tiled windows with asymmetric corners and nested cards stay opaque under ANGLE compositing", async t => {
+  if (!executablePath && !process.env.REQUIRE_BROWSER_TESTS) { t.skip("No local browser installed"); return }
+  assert.ok(executablePath)
+  const browser = await chromium.launch({
+    executablePath,
+    headless: true,
+    args: ["--disable-dev-shm-usage", "--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+  })
+  t.after(() => browser.close())
+  const page = await browser.newPage({ viewport: { width: 1280, height: 760 } })
+  await page.route("**/*", route => {
+    const url = new URL(route.request().url())
+    const path = join(import.meta.dirname, "dist", url.pathname === "/terminal" ? "index.html" : url.pathname)
+    return url.origin === origin && existsSync(path) ? route.fulfill({ path }) : route.abort()
+  })
+  await page.goto(origin + "/terminal")
+  await page.locator('[data-terminal-boot="ready"]').waitFor({ state: "attached", timeout: 15_000 })
+  await page.waitForFunction(() => getComputedStyle(document.querySelector(".shell")).backgroundImage.includes("url("))
+  await page.getByText("Connect an account").waitFor()
+  await loadModules(page, 'export * from "@chariox/ui-shell/terminal-os/theme-paint"')
+
+  const frameLayers = await page.evaluate(() => {
+    const desktop = document.querySelector(".desktop")
+    const frame = document.querySelector(".desktop-home[inert] + .window-layer > .window-frame:not([data-floating])")
+    if (!desktop || !frame) return null
+    const read = el => { const cs = getComputedStyle(el); return { filter: cs.filter, willChange: cs.willChange, backdropFilter: cs.backdropFilter } }
+    const activeVisible = read(frame)
+
+    frame.setAttribute("hidden", "")
+    const hiddenFrame = read(frame)
+    frame.removeAttribute("hidden")
+
+    const prevDeskActive = desktop.getAttribute("data-desk-active")
+    desktop.setAttribute("data-desk-active", "false")
+    const inactiveDesk = read(frame)
+    if (prevDeskActive === null) desktop.removeAttribute("data-desk-active")
+    else desktop.setAttribute("data-desk-active", prevDeskActive)
+
+    return { activeVisible, hiddenFrame, inactiveDesk }
+  })
+  assert.deepEqual(
+    frameLayers,
+    {
+      activeVisible: { filter: "none", willChange: "transform", backdropFilter: "none" },
+      hiddenFrame: { filter: "none", willChange: "auto", backdropFilter: "none" },
+      inactiveDesk: { filter: "none", willChange: "auto", backdropFilter: "none" },
+    },
+    "only active visible tiled frames must promote via will-change: transform without a filter pass",
+  )
+
+  // Paint a nested asymmetric card (like Notification center's .center-card) inside the tiled frame
+  // so ANGLE/SwiftShader exercises both outer-frame alpha (a) and nested-card backing-store integrity (b).
+  const probeArea = await page.evaluate(() => {
+    const frame = document.querySelector(".desktop-home[inert] + .window-layer > .window-frame:not([data-floating])")
+    const host = frame?.querySelector(".window-body") ?? frame
+    const card = document.createElement("div")
+    card.className = "center-card"
+    card.setAttribute("data-angle-nested-card-probe", "true")
+    card.style.cssText = "position:relative;margin:24px 20px;padding:14px 16px;border-radius:var(--pane-curve, 13px 13px 4px 4px);background:var(--panel);border:1px solid var(--edge);color:var(--ink);"
+    card.innerHTML = '<span class="center-filter-chevron" style="display:inline-block;transform:rotate(90deg);margin-right:8px;">›</span><strong>Nested asymmetric card</strong>'
+    host.prepend(card)
+    const fr = frame.getBoundingClientRect()
+    const cr = card.getBoundingClientRect()
+    return {
+      frameLeft: Math.round(fr.left + 12),
+      frameTop: Math.round(fr.top + 8),
+      frameWidth: Math.min(220, Math.round(fr.width - 24)),
+      frameHeight: Math.max(12, Math.min(20, Math.round(cr.top - fr.top - 10))),
+    }
+  })
+
+  for (const id of ["original", "catppuccin-mocha", "dracula"]) {
+    await wear(page, id)
+    const screen = await page.screenshot({ caret: "initial" })
+    const result = await page.evaluate(async ({ base64, probe }) => {
+      const bytes = Uint8Array.from(atob(base64), char => char.charCodeAt(0))
+      const image = await createImageBitmap(new Blob([bytes]))
+      const canvas = new OffscreenCanvas(image.width, image.height), context = canvas.getContext("2d")
+      context.drawImage(image, 0, 0)
+      const data = context.getImageData(0, 0, image.width, image.height).data
+      let cleared = 0
+      for (let i = 3; i < data.length; i += 4) if (data[i] < 250) cleared++
+      const strip = context.getImageData(probe.frameLeft, probe.frameTop, probe.frameWidth, probe.frameHeight).data
+      let stripCleared = 0, sumR = 0, sumG = 0, sumB = 0
+      const stripPixels = strip.length / 4
+      for (let i = 0; i < strip.length; i += 4) {
+        if (strip[i + 3] < 250) stripCleared++
+        sumR += strip[i]; sumG += strip[i + 1]; sumB += strip[i + 2]
+      }
+      return {
+        transparentPct: 100 * cleared / (image.width * image.height),
+        stripClearedPct: 100 * stripCleared / stripPixels,
+        stripMeanB: sumB / stripPixels,
+        stripMeanR: sumR / stripPixels,
+        stripMeanG: sumG / stripPixels,
+      }
+    }, { base64: screen.toString("base64"), probe: probeArea })
+    assert.equal(result.transparentPct, 0, `${id} left ${result.transparentPct.toFixed(2)}% of the desktop transparent`)
+    assert.equal(result.stripClearedPct, 0, `${id} left ${result.stripClearedPct.toFixed(2)}% of the tiled frame transparent around the nested card`)
+    if (id === "original") {
+      assert.ok(
+        result.stripMeanB >= 170,
+        `original tiled frame dropped its frosted backing store around the nested asymmetric card (mean RGB ${result.stripMeanR.toFixed(0)},${result.stripMeanG.toFixed(0)},${result.stripMeanB.toFixed(0)})`,
+      )
+    }
+  }
+})

@@ -7,13 +7,13 @@ export class NativeRefiner {
  // 20Hz wheel events. Its native preparation delays input/readback, then the
  // next input invalidates that work. Wait through wheel and typing gaps;
  // protected live frames keep their existing fences and continue immediately.
- constructor(capture,{pixels=new PixelWorker(),now=()=>performance.now(),quietMs=300,quietNativeMs=150,verifyMs=250,prepareTiles=false,timing=()=>{}}={}){Object.assign(this,{capture,pixels,now,quietMs,quietNativeMs,verifyMs,prepareTiles,timing});this.latest=null;this.active=null;this.closed=false;this.verifiedAt=-Infinity;this.revision=0;this.prepared=null;}
- same(a,b){return a&&b&&a.source===b.source&&a.document===b.document&&a.policy===b.policy&&a.epoch===b.epoch&&(a.pixels!==undefined||b.pixels!==undefined?a.pixels===b.pixels:a.serial===b.serial)&&a.native===b.native&&a.nativeDelivered===b.nativeDelivered&&Boolean(a.whole)===Boolean(b.whole);}
+ constructor(capture,{pixels=new PixelWorker(),now=()=>performance.now(),quietMs=300,quietNativeMs=150,prepareTiles=false,timing=()=>{}}={}){Object.assign(this,{capture,pixels,now,quietMs,quietNativeMs,prepareTiles,timing});this.latest=null;this.active=null;this.closed=false;this.revision=0;this.prepared=null;}
+ same(a,b){return a&&b&&a.source===b.source&&a.document===b.document&&a.policy===b.policy&&a.epoch===b.epoch&&(a.pixels!==undefined||b.pixels!==undefined?a.pixels===b.pixels:a.serial===b.serial)&&a.cropRevision===b.cropRevision&&a.native===b.native&&a.nativeDelivered===b.nativeDelivered&&Boolean(a.whole)===Boolean(b.whole);}
  request(binding,changedAt,valid){
   if(this.closed)throw Error('MD-DISPLAY: refiner closed');
   if(this.failure)throw this.failure;
   if(!this.same(this.wanted,binding)){this.wanted=binding;this.latest=null;this.revision++}
-  if(!this.active&&this.now()-changedAt>=(binding.native?this.quietNativeMs:this.quietMs)&&(!this.latest||(!binding.native&&this.now()-this.verifiedAt>=this.verifyMs))){
+  if(!this.active&&!this.latest&&this.now()-changedAt>=(binding.native?this.quietNativeMs:this.quietMs)){
    const revision=this.revision;
    this.active=(async()=>{
     let at=timestamp();
@@ -52,13 +52,13 @@ export class NativeRefiner {
      this.timing('exact_tiles_prepare',at);
     }
     if(!this.closed&&revision===this.revision&&this.same(this.wanted,binding)&&valid()){
-     this.latest={...source,pixels,repair_tiles,settled_verified:true,refinement_serial:binding.serial};this.verifiedAt=this.now();
+     this.latest={...source,pixels,repair_tiles,settled_verified:true,refinement_serial:binding.serial};
      if(repair_tiles&&pixels?.pixels)this.prepared={pixels,tiles:repair_tiles};
     }
    })().catch(error=>{if(!error?.busy&&!this.closed&&revision===this.revision&&valid())this.failure=Error('MD-DISPLAY: exact verification failed')}).finally(()=>{this.active=null});
   }
   return this.same(this.wanted,binding)?this.latest:null;
  }
- invalidate(){this.revision++;this.latest=null;this.wanted=null;this.prepared=null;this.verifiedAt=-Infinity;}
+ invalidate(){this.revision++;this.latest=null;this.wanted=null;this.prepared=null;}
  close(){if(this.closing)return this.closing;this.closed=true;this.invalidate();return this.closing=(async()=>{await this.active;await this.pixels.close();})();}
 }
