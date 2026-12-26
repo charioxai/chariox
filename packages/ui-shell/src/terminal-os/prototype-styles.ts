@@ -487,12 +487,12 @@ export const prototypeStyles = `
 .terminal-os .room-card-state { width: var(--size-7); height: var(--size-7); flex: 0 0 auto; border-radius: 50%; background: var(--status-idle); }
 .terminal-os .room-card-state.unread { background: var(--status-unread); }
 .terminal-os .room-card-state.waiting { background: var(--status-waiting); }
-.terminal-os .room-card-state.working { display: inline-block; width: var(--size-9); height: var(--size-9); border: calc(var(--px) * 1.5) solid color-mix(in srgb, var(--muted) 48%, transparent); border-top-color: var(--muted); background: transparent; animation: room-card-spin calc(var(--ms) * 720) linear infinite; }
+.terminal-os .room-card-state.working { display: inline-block; width: var(--size-9); height: var(--size-9); border: calc(var(--px) * 1.5) solid color-mix(in srgb, var(--ink) 22%, transparent); border-top-color: var(--ink); background: transparent; will-change: transform; animation: room-card-spin calc(var(--ms) * 720) linear infinite; }
 .terminal-os .room-agent-summary-item.zero strong { color: var(--muted); }
-.terminal-os .room-agent-summary-item.zero .room-card-state.working { animation: none; }
+.terminal-os .room-agent-summary-item.zero .room-card-state.working { border-color: color-mix(in srgb, var(--muted) 48%, transparent); animation: none; will-change: auto; }
 .terminal-os .room-card-time { grid-area: 1 / 1; }
 .terminal-os .room-card-time { color: var(--muted); white-space: nowrap; }
-@media (prefers-reduced-motion: reduce){ .terminal-os .room-card-state.working, .terminal-os .agent-dot.working { animation: none; } }
+@media (prefers-reduced-motion: reduce){ .terminal-os .room-card-state.working, .terminal-os .agent-dot.working { animation: none; will-change: auto; } }
 .terminal-os .overview-sheet .new-window-card { min-height: calc(var(--px) * 157); place-content: center; justify-items: center; border: var(--rule); border-style: dashed; border-color: color-mix(in srgb, var(--line) 75%, var(--ink)); background: color-mix(in srgb, var(--panel) 74%, transparent); background-clip: padding-box; color: var(--ink); text-align: center; box-shadow: none !important; }
 .terminal-os .overview-sheet .new-window-card .icon { color: var(--muted); }
 .terminal-os .overview-sheet .new-window-card:hover { border-color: var(--ink); background: var(--frame-surface); color: var(--ink); }
