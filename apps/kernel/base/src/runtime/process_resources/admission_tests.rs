@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Admission (OF-01, OF-04, OF-05): a known heavy command waits in line
 //! before it grows and starts by itself when room frees; Start now admits it
 //! at once; a command filling a nearly full disk is stopped with its reason.
@@ -81,6 +84,7 @@ fn held() -> (Workload, Workload, Arc<pool::Pool>) {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_known_heavy_command_waits_in_line_then_starts_by_itself() {
+    crate::test_support::isolated_env_test!();
     take_wait_events();
     let (a, mut b, _pool) = held();
     assert!(b.waiting("job"), "the heavy command was not held");
@@ -204,6 +208,7 @@ fn losing_volume(free: u64, per_second: u64, total: u64) -> Arc<pool::Pool> {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_command_filling_the_disk_is_stopped_with_its_reason_never_paused() {
+    crate::test_support::isolated_env_test!();
     take_wait_events();
     let pool = volume_with(128 * MIB);
     let mut writer = Workload::run(
@@ -243,6 +248,7 @@ fn many_file_writer() -> String {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_fast_many_file_copy_is_stopped_while_the_disk_still_has_room() {
+    crate::test_support::isolated_env_test!();
     take_wait_events();
     // The volume loses 200 MiB/s and never falls below half the floor: only the rate says it is
     // seconds from full. It has room to lose for longer than a busy machine needs to notice.
@@ -361,6 +367,7 @@ end=time.time()+8"#,
 #[cfg(target_os = "linux")]
 #[test]
 fn a_fast_writer_on_a_roomy_disk_and_a_slow_one_near_the_floor_keep_running() {
+    crate::test_support::isolated_env_test!();
     take_wait_events();
     let roomy = volume_with(50 * GIB);
     let mut fast = Workload::run(
@@ -402,6 +409,7 @@ fn small_volume_with(free: u64) -> Arc<pool::Pool> {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_writer_in_bursts_with_room_for_its_average_keeps_running() {
+    crate::test_support::isolated_env_test!();
     take_wait_events();
     // 8 MiB at once every 0.8 s: one sample reads 32 MiB/s, five seconds of
     // which would not fit in 120 MiB; its 10 MiB/s average does.
@@ -427,6 +435,7 @@ fn a_writer_in_bursts_with_room_for_its_average_keeps_running() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_writer_of_short_lived_files_is_stopped_on_the_volume_it_was_last_seen_on() {
+    crate::test_support::isolated_env_test!();
     take_wait_events();
     // One output held open long enough to be seen, a pause, then 8 MiB files
     // each open for a few milliseconds, twice a second: almost no sample
@@ -448,6 +457,7 @@ fn a_writer_of_short_lived_files_is_stopped_on_the_volume_it_was_last_seen_on() 
 #[cfg(target_os = "linux")]
 #[test]
 fn an_anonymous_memory_writer_is_not_stopped_as_a_disk_filler() {
+    crate::test_support::isolated_env_test!();
     take_wait_events();
     let pool = pool(1536);
     let command = format!(
@@ -734,6 +744,7 @@ fn a_launcher_chain_is_the_harness_and_only_its_later_commands_wait() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_long_wait_inside_the_limit_does_not_emit_a_notice() {
+    crate::test_support::isolated_env_test!();
     let (_a, writer, _pool) = held();
     take_wait_events();
     {
