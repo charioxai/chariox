@@ -1,11 +1,11 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// The person signs in their other devices with this phone, at the phone's own screen. The machine checks the PIN itself.
+// The person signs in their other devices with this phone, at the unlocked phone's own screen (no PIN required).
 import type { SignInsCommand, SignInsPermission, SignInsResult, SignedInDevice, WaitingDevice } from "@chariox/kernel-client/device"
 import type { OutlineKernel } from "../navigator/outline.js"
 import { deviceRefusal } from "./kernel-device.js"
 
-export const phoneSignInsMinimumProtocolVersion = 1084
+export const phoneSignInsMinimumProtocolVersion = 1101
 
 export function kernelSignsInDevices(kernel: OutlineKernel): boolean {
   return kernel.connectivity.state === "connected" && (kernel.connectivity.protocol ?? 0) >= phoneSignInsMinimumProtocolVersion
@@ -13,7 +13,6 @@ export function kernelSignsInDevices(kernel: OutlineKernel): boolean {
 
 export interface PhoneSignInsState {
   readonly permission: SignInsPermission
-  readonly pinConfigured: boolean
   readonly devices: readonly SignedInDevice[]
 }
 
@@ -21,9 +20,9 @@ export interface PhoneSignIns {
   status(): Promise<PhoneSignInsState>
   showCode(code: string): Promise<WaitingDevice>
   /** Answers the device that may collect its sign-in now. */
-  approve(code: string, pin: string): Promise<string>
+  approve(code: string): Promise<string>
   refuse(code: string): Promise<void>
-  allow(pin: string): Promise<void>
+  allow(): Promise<void>
   disallow(): Promise<void>
   signOut(id: string): Promise<void>
 }
@@ -39,13 +38,13 @@ export function startPhoneSignIns(send: (request: Record<string, unknown>) => Pr
   }
   return {
     status: async () => {
-      const { permission, pin_configured, devices } = await ask({ action: "status" }, "state")
-      return { permission, pinConfigured: pin_configured, devices }
+      const { permission, devices } = await ask({ action: "status" }, "state")
+      return { permission, devices }
     },
     showCode: async code => (await ask({ action: "show_code", code }, "waiting")).waiting,
-    approve: async (code, pin) => (await ask({ action: "approve", code, pin }, "approved")).device,
+    approve: async code => (await ask({ action: "approve", code }, "approved")).device,
     refuse: async code => { await ask({ action: "refuse", code }, "refused") },
-    allow: async pin => { await ask({ action: "allow", pin }, "done") },
+    allow: async () => { await ask({ action: "allow" }, "done") },
     disallow: async () => { await ask({ action: "disallow" }, "done") },
     signOut: async id => { await ask({ action: "sign_out", id }, "done") },
   }

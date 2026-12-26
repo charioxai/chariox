@@ -406,7 +406,7 @@ fn browser_mirror2_visited_links_629_shape_is_pinned() {
     let bytes = include_bytes!("browser-mirror2-visited-links-629.json");
     assert_eq!(
         format!("{:x}", sha2::Sha256::digest(bytes)),
-        "eebbb23ca79eaac238770ab09c94d36291808d68a6af4db71dea43225d3b7489"
+        "3db7d53bbafb49ec27d1cd52f587f160cd44bbbf488183ca001c410c6f6b9677"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local_protocol"], LOCAL_DAEMON_PROTOCOL_VERSION);

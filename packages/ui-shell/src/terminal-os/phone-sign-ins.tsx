@@ -1,16 +1,14 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Settings → Machines at the phone's own screen: signing in the person's other devices with this phone (row 1926).
-// A browser elsewhere never shows this. The PIN lives in this page's memory only until it is sent to the machine under it.
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
+// A browser elsewhere never shows this. Off by default; no PIN is required.
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
 import type { SignedInDevice, WaitingDevice } from "@chariox/kernel-client/device"
 import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 import { kernelSignsInDevices, phoneSignInsRefusal, startPhoneSignIns, type PhoneSignInsState } from "@chariox/terminal-domain/phone-sign-ins"
-import { useDeviceLock } from "./data/use-device-lock.js"
 import { useOwnScreenKernel } from "./data/use-lock-enforcement.js"
 import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 import { Overlay } from "./overlay.js"
-import { PinKeypad } from "./pin-keypad.js"
 import { formatRecentTimestamp } from "./recent-timestamp.js"
 import { useScreenBlanked } from "./screen-lock-context.js"
 import { SettingsRow } from "./settings-row.js"
@@ -26,21 +24,15 @@ const phoneSignInsStyles = `
 .terminal-os .phone-sign-ins-facts dt { color: var(--muted); }
 .terminal-os .phone-sign-ins-facts small { display: block; color: var(--muted); }
 .terminal-os .phone-sign-ins-problem { color: var(--danger); }
-.terminal-os .phone-sign-ins-dots { display: flex; justify-content: center; gap: calc(var(--px) * 14); }
-.terminal-os .phone-sign-ins-dot { width: calc(var(--px) * 12); height: calc(var(--px) * 12); border-radius: 50%; border: calc(var(--px) * 1.5) solid var(--muted); }
-.terminal-os .phone-sign-ins-dot[data-filled] { background: var(--ink); border-color: var(--ink); }
-.terminal-os .phone-sign-ins-pin { justify-items: center; text-align: center; }
 `
 warmHeadStyle("phone-sign-ins", phoneSignInsStyles)
 
 /** How often the page looks while something is on its way: the permission, an unanswered approval, the approved device. */
 const LOOK_AGAIN_MS = 2_000
-const PIN_LENGTHS = { min: 4, max: 12 } as const
 
 type Step =
   | { readonly at: "code" }
   | { readonly at: "compare"; readonly waiting: WaitingDevice }
-  | { readonly at: "pin"; readonly waiting: WaitingDevice | null }
   | { readonly at: "unsure"; readonly waiting: WaitingDevice }
   | { readonly at: "approved"; readonly waiting: WaitingDevice }
   | { readonly at: "said"; readonly text: string }
@@ -49,21 +41,19 @@ type Step =
 const isIn = (state: PhoneSignInsState, waiting: WaitingDevice): boolean =>
   state.devices.some(device => device.device === waiting.device && Date.parse(device.signed_in_at) >= Date.parse(waiting.requested_at))
 
-export const PhoneSignIns = memo(function PhoneSignIns({ navigator, kernels, onOpenLock }: {
+export const PhoneSignIns = memo(function PhoneSignIns({ navigator, kernels }: {
   readonly navigator: Navigator
   readonly kernels: readonly OutlineKernel[]
-  readonly onOpenLock: () => void
 }) {
   const kernel = useOwnScreenKernel(kernels)
   if (!kernel || !kernelSignsInDevices(kernel)) return null
-  return <ThisPhoneSignsIn key={kernel.id} navigator={navigator} kernelId={kernel.id} phoneName={kernel.name} onOpenLock={onOpenLock} />
+  return <ThisPhoneSignsIn key={kernel.id} navigator={navigator} kernelId={kernel.id} phoneName={kernel.name} />
 })
 
-const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, phoneName, onOpenLock }: {
+const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, phoneName }: {
   readonly navigator: Navigator
   readonly kernelId: KernelId
   readonly phoneName: string
-  readonly onOpenLock: () => void
 }) {
   useHeadStyle("phone-sign-ins", phoneSignInsStyles)
   const phone = useMemo(() => startPhoneSignIns(request => navigator.requestKernel(kernelId, request)), [navigator, kernelId])
@@ -151,12 +141,12 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
   }
   const go = (next: Step | null) => { setProblem(null); setStep(next) }
 
-  const approve = (waiting: WaitingDevice, pin: string) => ask(
-    async () => { await phone.approve(waiting.code, pin); return { at: "approved", waiting } },
+  const approve = (waiting: WaitingDevice) => ask(
+    async () => { await phone.approve(waiting.code); return { at: "approved", waiting } },
     () => ({ at: "unsure", waiting }),
   )
-  const allow = (pin: string) => ask(async () => {
-    await phone.allow(pin)
+  const allow = () => ask(async () => {
+    await phone.allow()
     await look()
     return { at: "code" }
   })
@@ -180,18 +170,13 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
       {step ? (
         <Overlay label={stepTitle(step)} className="app-popup" layer="app-popup-layer" onClose={() => go(null)}>
           <div className="app-popup-body phone-sign-ins-sheet" data-phone-sign-in-step={step.at}>
-            {step.at === "pin" ? (
-              <PinStep navigator={navigator} kernelId={kernelId} busy={busy} problem={problem}
-                purpose={step.waiting ? `to sign in ${step.waiting.device}` : "to allow this phone to sign in other devices"}
-                onCancel={() => go(step.waiting ? { at: "compare", waiting: step.waiting } : null)}
-                onPin={pin => void (step.waiting ? approve(step.waiting, pin) : allow(pin))} />
-            ) : step.at === "compare" ? (
+            {step.at === "compare" ? (
               <CompareStep waiting={step.waiting} busy={busy} problem={problem}
-                onApprove={() => go({ at: "pin", waiting: step.waiting })}
+                onApprove={() => void approve(step.waiting)}
                 onRefuse={() => void ask(async () => { await phone.refuse(step.waiting.code); return { at: "said", text: "Refused. The device was not signed in." } })} />
             ) : step.at === "code" ? (
-              <CodeStep state={state} unread={unread} phoneName={phoneName} busy={busy} problem={problem} onOpenLock={onOpenLock}
-                onAllow={() => go({ at: "pin", waiting: null })}
+              <CodeStep state={state} unread={unread} phoneName={phoneName} busy={busy} problem={problem}
+                onAllow={() => void allow()}
                 onCode={code => void ask(async () => {
                   const waiting = await phone.showCode(code)
                   if (!waiting.approved) return { at: "compare", waiting }
@@ -214,7 +199,6 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
 
 function stepTitle(step: Step): string {
   if (step.at === "compare") return "Is this your device?"
-  if (step.at === "pin") return "Enter your PIN"
   return "Sign in another device"
 }
 
@@ -228,30 +212,25 @@ function deviceFacts(device: SignedInDevice): string {
 
 const Problem = ({ text }: { readonly text: string | null }) => text ? <p className="phone-sign-ins-problem" role="alert">{text}</p> : null
 
-const CodeStep = memo(function CodeStep({ state, unread, phoneName, busy, problem, onOpenLock, onAllow, onCode }: {
+const CodeStep = memo(function CodeStep({ state, unread, phoneName, busy, problem, onAllow, onCode }: {
   readonly state: PhoneSignInsState | null
   /** Why the state could not be read. */
   readonly unread: string | null
   readonly phoneName: string
   readonly busy: boolean
   readonly problem: string | null
-  readonly onOpenLock: () => void
   readonly onAllow: () => void
   readonly onCode: (code: string) => void
 }) {
   const [code, setCode] = useState("")
   const title = <h3>Sign in another device</h3>
   if (!state) return <>{title}<p role="status">{unread ?? "No answer from our server yet."} This page looks again by itself.</p></>
-  if (!state.pinConfigured) return <>
-    {title}
-    <p>Set a PIN for the lock screen first.</p>
-    <div className="dialog-actions"><button type="button" className="button-inverted" data-action="phone-sign-ins-open-lock" onClick={onOpenLock}>Open Lock screen</button></div>
-  </>
   if (state.permission === "waiting") return <>
     {title}
     <p>Allow this phone to sign in other devices?</p>
     <p>You turned this on in a browser. A device that this phone signs in can use everything in your account.</p>
-    <div className="dialog-actions"><button type="button" className="button-inverted" data-action="phone-sign-ins-allow" onClick={onAllow}>Enter your PIN</button></div>
+    <Problem text={problem} />
+    <div className="dialog-actions"><button type="button" className="button-inverted" data-action="phone-sign-ins-allow" disabled={busy} onClick={onAllow}>Allow</button></div>
   </>
   if (state.permission === "off") return <>
     {title}
@@ -298,44 +277,4 @@ const CompareStep = memo(function CompareStep({ waiting, busy, problem, onApprov
       <button type="button" className="button-inverted" data-action="phone-sign-in-approve" disabled={busy} onClick={onApprove}>Approve</button>
     </div>
   </>
-})
-
-const PinStep = memo(function PinStep({ navigator, kernelId, purpose, busy, problem, onCancel, onPin }: {
-  readonly navigator: Navigator
-  readonly kernelId: KernelId
-  readonly purpose: string
-  readonly busy: boolean
-  readonly problem: string | null
-  readonly onCancel: () => void
-  readonly onPin: (pin: string) => void
-}) {
-  const [pin, setPin] = useState("")
-  const known = useDeviceLock(navigator, kernelId, false).state?.pin_length
-  const send = (whole: string) => { setPin(""); onPin(whole) }
-  const press = (digit: string) => {
-    if (busy || pin.length >= PIN_LENGTHS.max) return
-    const next = pin + digit
-    if (next.length === known) send(next)
-    else setPin(next)
-  }
-  const key = (event: KeyboardEvent) => {
-    if (/^\d$/.test(event.key)) press(event.key)
-    else if (event.key === "Backspace") setPin(pin.slice(0, -1))
-    else if (event.key === "Enter" && pin.length >= PIN_LENGTHS.min && !busy) send(pin)
-    else return
-    event.preventDefault()
-  }
-  return <div className="phone-sign-ins-sheet phone-sign-ins-pin" onKeyDown={key}>
-    <h3>Enter your PIN</h3>
-    <p>{purpose}</p>
-    <div className="phone-sign-ins-dots" role="status" aria-label={pin.length === 0 ? "PIN, empty" : `PIN, ${pin.length} entered`}>
-      {Array.from({ length: Math.max(known ?? PIN_LENGTHS.min, pin.length) }, (_, index) => <span key={index} aria-hidden="true" className="phone-sign-ins-dot" data-filled={index < pin.length ? "" : undefined} />)}
-    </div>
-    <Problem text={problem} />
-    <PinKeypad disabled={busy} press={press}
-      left={known || pin.length < PIN_LENGTHS.min
-        ? <button type="button" className="device-lock-key device-lock-key-action" data-action="phone-sign-in-pin-cancel" disabled={busy} onClick={onCancel}>Cancel</button>
-        : <button type="button" className="device-lock-key device-lock-key-action" data-action="phone-sign-in-pin-ok" disabled={busy} onClick={() => send(pin)}>OK</button>}
-      right={<button type="button" className="device-lock-key device-lock-key-action" disabled={busy || pin.length === 0} onClick={() => setPin(pin.slice(0, -1))}>Delete</button>} />
-  </div>
 })

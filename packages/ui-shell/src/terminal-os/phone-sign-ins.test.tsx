@@ -24,12 +24,12 @@ const refused = (reason: string, message: string) => Object.assign(new Error(mes
 const settle = (ms = 0) => act(async () => { await new Promise(done => setTimeout(done, ms)) })
 
 /** The page on a phone whose machine answers as `phone` says; `asked` keeps every request but the regular look. */
-async function open(t: TestContext, options: { readonly ownScreen?: boolean; readonly permission?: SignInsPermission; readonly pin?: boolean; readonly devices?: SignedInDevice[]; readonly unread?: Error } = {}) {
-  const phone = { permission: options.permission ?? "on", pin: options.pin ?? true, devices: options.devices ?? [], approved: false, codeEnds: 9, fails: null as Error | null, unread: options.unread ?? null }
+async function open(t: TestContext, options: { readonly ownScreen?: boolean; readonly permission?: SignInsPermission; readonly devices?: SignedInDevice[]; readonly unread?: Error } = {}) {
+  const phone = { permission: options.permission ?? "on", devices: options.devices ?? [], approved: false, codeEnds: 9, fails: null as Error | null, unread: options.unread ?? null }
   const asked: Record<string, unknown>[] = []
-  let looks = 0, lockOpened = 0
+  let looks = 0
   const answer = (command: Record<string, unknown>) => {
-    if (command.action === "status") { looks++; if (phone.unread) throw phone.unread; return { kind: "state", permission: phone.permission, pin_configured: phone.pin, devices: phone.devices } }
+    if (command.action === "status") { looks++; if (phone.unread) throw phone.unread; return { kind: "state", permission: phone.permission, devices: phone.devices } }
     asked.push(command)
     if (phone.fails) throw phone.fails
     switch (command.action) {
@@ -50,14 +50,14 @@ async function open(t: TestContext, options: { readonly ownScreen?: boolean; rea
   } as unknown as Navigator
   const store = createDataStore({ principal: "person-1", persistence: null })
   store.put(deviceLockResource, kernelId, undefined, {
-    pin_configured: true, pin_length: 4, locked: false, chariox_locked: false, shell_locked: false, screen_blanked: false, failed_attempts: 0,
+    pin_configured: false, locked: false, chariox_locked: false, shell_locked: false, screen_blanked: false, failed_attempts: 0,
     enforced_for_client: options.ownScreen ?? true,
   })
   const kernels = [{ id: kernelId, name: "Sam's phone", shared: false, connectivity: { state: "connected", protocol: phoneSignInsMinimumProtocolVersion }, projects: [] }] as unknown as OutlineKernel[]
   const host = document.createElement("div")
   document.body.append(host)
   const root = createRoot(host)
-  await act(async () => { root.render(<DataProvider store={store}><PhoneSignIns navigator={navigator} kernels={kernels} onOpenLock={() => { lockOpened++ }} /></DataProvider>) })
+  await act(async () => { root.render(<DataProvider store={store}><PhoneSignIns navigator={navigator} kernels={kernels} /></DataProvider>) })
   await settle()
   t.after(async () => { await act(async () => { root.unmount() }); host.remove() })
   const text = () => document.body.textContent ?? ""
@@ -76,11 +76,10 @@ async function open(t: TestContext, options: { readonly ownScreen?: boolean; rea
       field.dispatchEvent(new (document.defaultView!.Event)("input", { bubbles: true }))
     })
   }
-  const pin = async (digits: string) => { for (const digit of digits) await press(digit) }
-  return { phone, asked, text, button, press, type, pin, looks: () => looks, lockOpened: () => lockOpened }
+  return { phone, asked, text, button, press, type, looks: () => looks }
 }
 
-test("the person compares the device, approves it with the PIN, and can sign it out", async t => {
+test("the person compares the device, approves it without a PIN, and can sign it out", async t => {
   const page = await open(t)
   await page.press("Sign in another device")
   assert.match(page.text(), /Only enter a code that you see on a screen in front of you/)
@@ -88,9 +87,8 @@ test("the person compares the device, approves it with the PIN, and can sign it 
   await page.press("Continue")
   assert.match(page.text(), /Is this your device\?.*KTRW-4H7M.*Firefox on Windows.*As the device says.*Place not known.*30 days, or until you sign it out/)
   await page.press("Approve")
-  assert.deepEqual(page.asked.map(command => command.action), ["show_code"], "nothing is approved before the PIN")
-  await page.pin("2580")
-  assert.deepEqual(page.asked.at(-1), { action: "approve", code, pin: "2580" })
+  assert.deepEqual(page.asked.at(-1), { action: "approve", code })
+  assert.doesNotMatch(page.text(), /PIN/)
   assert.match(page.text(), /Approved\. Firefox on Windows signs in now\./, "the device has not fetched it yet")
   await settle(2_200)
   assert.doesNotMatch(page.text(), /is signed in\./)
@@ -107,7 +105,7 @@ test("the person compares the device, approves it with the PIN, and can sign it 
   assert.doesNotMatch(page.text(), /Firefox on Windows/)
 })
 
-test("refusing asks for no PIN and says that nobody was signed in", async t => {
+test("refusing says that nobody was signed in", async t => {
   const page = await open(t)
   await page.press("Sign in another device")
   await page.type(code)
@@ -128,7 +126,7 @@ test("a code that this phone already approved is not offered for approval again"
   assert.equal(page.button("Approve"), undefined)
 })
 
-test("a wrong code and a wrong PIN are said where they were typed", async t => {
+test("a wrong code and a refused approval are said where the person is", async t => {
   const page = await open(t)
   await page.press("Sign in another device")
   page.phone.fails = refused("not_found", "No device is waiting with this code. Nothing was approved. Check the code and try again.")
@@ -138,14 +136,12 @@ test("a wrong code and a wrong PIN are said where they were typed", async t => {
   assert.ok(page.button("Continue"), "the code can be typed again")
   page.phone.fails = null
   await page.press("Continue")
+  page.phone.fails = refused("device_locked", "This device is locked.")
   await page.press("Approve")
-  page.phone.fails = refused("pin_incorrect", "Incorrect PIN. Try again.")
-  await page.pin("1111")
-  assert.equal(document.querySelector('[role="alert"]')?.textContent, "Incorrect PIN. Try again.")
-  assert.ok(document.querySelector('[aria-label="PIN, empty"]'), "the wrong PIN is gone")
+  assert.equal(document.querySelector('[role="alert"]')?.textContent, "This device is locked.")
 })
 
-test("without the permission the page says what to do, and goes on by itself when it was given", async t => {
+test("without the permission the page says what to do, and allows without a PIN once waiting", async t => {
   const page = await open(t, { permission: "off" })
   await page.press("Sign in another device")
   assert.match(page.text(), /This phone may not sign in other devices yet\..*Next to “Sam's phone may not sign in other devices”, press Allow\./)
@@ -154,21 +150,13 @@ test("without the permission the page says what to do, and goes on by itself whe
   page.phone.permission = "waiting"
   await settle(2_200)
   assert.match(page.text(), /Allow this phone to sign in other devices\?/)
-  await page.press("Enter your PIN")
-  await page.pin("2580")
-  assert.deepEqual(page.asked, [{ action: "allow", pin: "2580" }])
+  assert.doesNotMatch(page.text(), /PIN/)
+  await page.press("Allow")
+  assert.deepEqual(page.asked, [{ action: "allow" }])
   assert.ok(document.querySelector('[aria-label="Code on the new device"]'), "the same page now takes a code")
   const looks = page.looks()
   await settle(2_200)
   assert.equal(page.looks(), looks, "with the permission it stops looking")
-})
-
-test("without a PIN the page leads to the lock screen's settings", async t => {
-  const page = await open(t, { pin: false, permission: "waiting" })
-  await page.press("Sign in another device")
-  assert.match(page.text(), /Set a PIN for the lock screen first\./)
-  await page.press("Open Lock screen")
-  assert.equal(page.lockOpened(), 1)
 })
 
 /** Up to the approval whose answer is lost. */
@@ -177,9 +165,8 @@ async function unanswered(t: TestContext, devices: SignedInDevice[] = []) {
   await page.press("Sign in another device")
   await page.type(code)
   await page.press("Continue")
-  await page.press("Approve")
   page.phone.fails = refused("sign_ins_unsure", "We don't know yet if it worked.")
-  await page.pin("2580")
+  await page.press("Approve")
   assert.match(page.text(), /We don’t know yet if it worked\./)
   return page
 }
@@ -211,7 +198,6 @@ test("a device that never fetches its sign-in is not called signed in, and one t
     await page.type(code)
     await page.press("Continue")
     await page.press("Approve")
-    await page.pin("2580")
   }
   page.phone.codeEnds = 0
   await approve()
@@ -233,9 +219,8 @@ test("a phone that cannot read the list after the code has ended says nothing ab
   await page.type(code)
   page.phone.codeEnds = 0
   await page.press("Continue")
-  await page.press("Approve")
   page.phone.unread = refused("sign_ins_not_reached", "No internet.")
-  await page.pin("2580")
+  await page.press("Approve")
   await settle(2_200)
   assert.doesNotMatch(page.text(), /It was not signed in/)
   page.phone.unread = null

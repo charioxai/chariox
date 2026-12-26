@@ -7,7 +7,7 @@ use crate::local::{
     SignInsCommand, SignInsResult,
 };
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-use crate::local::{DevicePin, LockCommand, SignInsPermission};
+use crate::local::{LockCommand, SignInsPermission};
 use std::io::{Read, Write};
 use std::sync::Mutex as StdMutex;
 use std::time::Duration;
@@ -645,21 +645,12 @@ async fn a_card_dismissed_here_leaves_the_other_machines_and_does_not_come_back(
     assert!(machine.cards().await.is_empty());
 }
 
-#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-const PIN: &str = "2580";
-
 impl Machine {
-    /// This machine is a phone with a PIN; the Cloud has been asked nothing yet.
+    /// This machine is an unlocked phone with no PIN configured; the Cloud has been asked nothing yet.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     async fn phone(open: &[(&'static str, &'static str)]) -> Self {
         let phone = Self::linked(open);
         phone.has_a_screen();
-        let new_pin = DevicePin::new(PIN);
-        let set = LockCommand::SetPin {
-            current_pin: None,
-            new_pin,
-        };
-        phone.at_the_screen(DeviceCommand::Lock(set)).await.unwrap();
         phone
     }
 
@@ -705,16 +696,15 @@ fn refusal_code<T: std::fmt::Debug>(answer: Result<T, DaemonError>) -> String {
 }
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-fn approve(pin: &str) -> SignInsCommand {
+fn approve() -> SignInsCommand {
     SignInsCommand::Approve {
         code: "KTRW-4H7M".into(),
-        pin: DevicePin::new(pin),
     }
 }
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test(flavor = "multi_thread")]
-async fn the_person_at_the_phone_signs_a_device_in_with_the_pin() {
+async fn the_person_at_the_unlocked_phone_signs_a_device_in_without_a_pin() {
     let phone = Machine::phone(&[]).await;
     let code = "KTRW-4H7M".to_owned();
     let SignInsResult::Waiting { waiting } = phone
@@ -728,16 +718,10 @@ async fn the_person_at_the_phone_signs_a_device_in_with_the_pin() {
     assert_eq!((waiting.place, waiting.signed_in_for_days), (None, 30));
     assert!(!waiting.approved);
 
-    assert_eq!(
-        refusal_code(phone.sign_ins(approve("1111")).await),
-        "pin_incorrect"
-    );
     const DECIDED: &str = "POST /v1/phone-sign-ins/code";
-    assert_eq!(phone.asked(DECIDED), 0, "a wrong PIN asks nobody anything");
-
     let device = "Firefox on Windows".to_owned();
     assert_eq!(
-        phone.sign_ins(approve(PIN)).await.unwrap(),
+        phone.sign_ins(approve()).await.unwrap(),
         SignInsResult::Approved { device }
     );
     assert_eq!(phone.asked(DECIDED), 1);
@@ -745,8 +729,6 @@ async fn the_person_at_the_phone_signs_a_device_in_with_the_pin() {
     let code = "KTRW-4H7M".to_owned();
     let shown = phone.sign_ins(SignInsCommand::ShowCode { code }).await;
     assert!(matches!(shown, Ok(SignInsResult::Waiting { waiting }) if waiting.approved));
-    let asked = phone.cloud.lock().unwrap().asked.join("\n");
-    assert!(!asked.contains(PIN), "the PIN stays on the phone: {asked}");
 
     // Told on the phone at once, before its next check-in.
     for _ in 0..50 {
@@ -780,11 +762,9 @@ async fn nobody_but_the_person_at_the_unlocked_phone_may_ask() {
         [
             SignInsCommand::Status {},
             SignInsCommand::ShowCode { code: code() },
-            approve(PIN),
+            approve(),
             SignInsCommand::Refuse { code: code() },
-            SignInsCommand::Allow {
-                pin: DevicePin::new(PIN),
-            },
+            SignInsCommand::Allow {},
             SignInsCommand::Disallow {},
             SignInsCommand::SignOut { id: "s1".into() },
         ]
@@ -801,8 +781,9 @@ async fn nobody_but_the_person_at_the_unlocked_phone_may_ask() {
         .await
         .unwrap();
     for command in every() {
-        assert!(
-            phone.sign_ins(command.clone()).await.is_err(),
+        assert_eq!(
+            refusal_code(phone.sign_ins(command.clone()).await),
+            "device_locked",
             "{command:?}"
         );
     }
@@ -819,33 +800,18 @@ async fn a_machine_without_a_screen_is_no_phone_even_at_its_own_terminal() {
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test(flavor = "multi_thread")]
-async fn the_permission_needs_the_pin_on_the_phone() {
-    let without_pin = Machine::linked(&[]);
-    without_pin.has_a_screen();
-    let state = without_pin.sign_ins(SignInsCommand::Status {}).await;
+async fn the_permission_is_allowed_and_turned_off_on_the_phone_without_a_pin() {
+    let phone = Machine::phone(&[]).await;
+    let state = phone.sign_ins(SignInsCommand::Status {}).await;
     assert_eq!(
         state.unwrap(),
         SignInsResult::State {
             permission: SignInsPermission::Waiting,
-            pin_configured: false,
             devices: Vec::new(),
         }
     );
-    let allow = |pin: &str| SignInsCommand::Allow {
-        pin: DevicePin::new(pin),
-    };
-    assert_eq!(
-        refusal_code(without_pin.sign_ins(allow(PIN)).await),
-        "pin_not_set"
-    );
-
-    let phone = Machine::phone(&[]).await;
-    assert_eq!(
-        refusal_code(phone.sign_ins(allow("1111")).await),
-        "pin_incorrect"
-    );
     assert!(!phone.cloud.lock().unwrap().allowed);
-    phone.sign_ins(allow(PIN)).await.unwrap();
+    phone.sign_ins(SignInsCommand::Allow {}).await.unwrap();
     assert!(phone.cloud.lock().unwrap().allowed);
     phone.sign_ins(SignInsCommand::Disallow {}).await.unwrap();
     assert!(!phone.cloud.lock().unwrap().allowed);
@@ -880,7 +846,7 @@ async fn the_phone_says_what_happened_when_it_did_not_work() {
         "sign_ins_server_down"
     );
     assert_eq!(
-        refusal_code(phone.sign_ins(approve(PIN)).await),
+        refusal_code(phone.sign_ins(approve()).await),
         "sign_ins_unsure",
         "it was sent and nobody knows whether it worked"
     );

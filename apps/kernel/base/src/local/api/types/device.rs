@@ -388,8 +388,8 @@ pub enum LockCommand {
     ResumeSound,
 }
 
-/// Signing in the person's other devices with this phone (row 1926). The connected service decides;
-/// the PIN is checked on this device and never leaves it.
+/// Signing in the person's other devices with this phone (row 1926). Only the person at this
+/// unlocked phone's own screen may ask; no PIN is required.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SignInsCommand {
@@ -398,11 +398,11 @@ pub enum SignInsCommand {
     /// The device that waits with this code. Approves nothing.
     ShowCode { code: String },
     /// Signs in the device that waits with this code.
-    Approve { code: String, pin: DevicePin },
+    Approve { code: String },
     /// Turns the device that waits with this code away.
     Refuse { code: String },
     /// Confirms the permission that the person turned on in a browser.
-    Allow { pin: DevicePin },
+    Allow {},
     /// Takes this phone's permission away.
     Disallow {},
     /// Signs one device out.
@@ -453,8 +453,6 @@ pub enum SignInsResult {
     /// The state after the command.
     State {
         permission: SignInsPermission,
-        /// Without a PIN this phone can approve nothing.
-        pin_configured: bool,
         devices: Vec<SignedInDevice>,
     },
     Waiting {

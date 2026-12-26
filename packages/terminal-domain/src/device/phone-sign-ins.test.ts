@@ -15,26 +15,26 @@ test("only a connected machine that knows the request is asked", () => {
 test("every request of the page is sent as the machine reads it", async () => {
   const sent: unknown[] = []
   const answers: unknown[] = [
-    { kind: "state", permission: "on", pin_configured: true, devices: [] },
+    { kind: "state", permission: "on", devices: [] },
     { kind: "waiting", waiting: { code: "KTRW-4H7M", device: "Firefox on Windows", requested_at: "a", expires_at: "b", signed_in_for_days: 30, approved: false } },
     { kind: "approved", device: "Firefox on Windows" },
     { kind: "refused", device: "Firefox on Windows" },
     { kind: "done" }, { kind: "done" }, { kind: "done" },
   ]
   const phone = startPhoneSignIns(async request => { sent.push(request); return { Device: { result: { op: "sign_ins", sign_ins: answers.shift() } } } })
-  assert.deepEqual(await phone.status(), { permission: "on", pinConfigured: true, devices: [] })
+  assert.deepEqual(await phone.status(), { permission: "on", devices: [] })
   assert.equal((await phone.showCode("KTRW-4H7M")).device, "Firefox on Windows")
-  assert.equal(await phone.approve("KTRW-4H7M", "2580"), "Firefox on Windows")
+  assert.equal(await phone.approve("KTRW-4H7M"), "Firefox on Windows")
   await phone.refuse("KTRW-4H7M")
-  await phone.allow("2580")
+  await phone.allow()
   await phone.disallow()
   await phone.signOut("s1")
   assert.deepEqual(sent, [
     { action: "status" },
     { action: "show_code", code: "KTRW-4H7M" },
-    { action: "approve", code: "KTRW-4H7M", pin: "2580" },
+    { action: "approve", code: "KTRW-4H7M" },
     { action: "refuse", code: "KTRW-4H7M" },
-    { action: "allow", pin: "2580" },
+    { action: "allow" },
     { action: "disallow" },
     { action: "sign_out", id: "s1" },
   ].map(command => ({ Device: { command: { op: "sign_ins", ...command } } })))
@@ -42,7 +42,7 @@ test("every request of the page is sent as the machine reads it", async () => {
 
 test("an answer of another kind never counts as approved", async () => {
   const phone = startPhoneSignIns(async () => ({ Device: { result: { op: "sign_ins", sign_ins: { kind: "refused", device: "Firefox on Windows" } } } }))
-  await assert.rejects(phone.approve("KTRW-4H7M", "2580"))
+  await assert.rejects(phone.approve("KTRW-4H7M"))
 })
 
 test("a request without an answer is told apart from one that did nothing", () => {
@@ -50,5 +50,5 @@ test("a request without an answer is told apart from one that did nothing", () =
   assert.deepEqual(phoneSignInsRefusal(refused("sign_ins_unsure", "We don't know yet if it worked.")), { unsure: true, noAnswer: true, text: "We don't know yet if it worked." })
   assert.equal(phoneSignInsRefusal(refused("sign_ins_offline", "No internet. Nothing was approved.")).noAnswer, true)
   assert.equal(phoneSignInsRefusal(refused("authorization_expired", "This code is too old.")).noAnswer, false)
-  assert.equal(phoneSignInsRefusal(refused("pin_incorrect", "Incorrect PIN. Try again.")).unsure, false)
+  assert.equal(phoneSignInsRefusal(refused("device_locked", "This device is locked.")).unsure, false)
 })
