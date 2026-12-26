@@ -9,7 +9,7 @@ use crate::local::{LockTalk, LockTalkState};
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 use crate::voice::{
     answer_voice::AnswerVoice,
-    replies::{ReplyText, SentenceSplitter},
+    replies::{Piece, ReplyText, SentenceSplitter},
 };
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 use tokio::sync::broadcast;
@@ -60,16 +60,16 @@ struct Reply {
     /// The agent works on this prompt, not on an earlier one any more.
     began: bool,
     ended: bool,
-    ready: std::collections::VecDeque<String>,
+    ready: std::collections::VecDeque<Piece>,
 }
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 impl Reply {
-    async fn next_sentence(&mut self, state: &KernelRuntimeState) -> Option<String> {
+    async fn next_piece(&mut self, state: &KernelRuntimeState) -> Option<Piece> {
         use broadcast::error::{RecvError, TryRecvError};
         loop {
-            if let Some(sentence) = self.ready.pop_front() {
-                return Some(sentence);
+            if let Some(piece) = self.ready.pop_front() {
+                return Some(piece);
             }
             if self.ended {
                 return None;
@@ -99,7 +99,7 @@ impl Reply {
         self.began =
             self.began || state.turn_runs(&self.session_id, &self.agent_id, &self.prompt_id);
         if self.began {
-            self.ready.extend(self.splitter.push(piece));
+            self.ready.extend(self.splitter.pieces(piece));
         }
     }
 
@@ -124,9 +124,9 @@ impl Reply {
         if !self.began {
             // It was too quick to be seen at work, or its program writes the answer in one piece at the end.
             self.ready
-                .extend(self.splitter.push(&ReplyText::chunk(None, whole, false)));
+                .extend(self.splitter.pieces(&ReplyText::chunk(None, whole, false)));
         }
-        self.ready.extend(self.splitter.flush());
+        self.ready.extend(self.splitter.last_pieces());
     }
 }
 
@@ -617,8 +617,8 @@ impl KernelRuntimeState {
         let (sentences, to_say) = tokio::sync::mpsc::unbounded_channel();
         let write = async {
             let mut answer = String::new();
-            while let Some(sentence) = reply.next_sentence(self).await {
-                let spoken = crate::voice::spoken::prepare_spoken_text(&sentence, SHOWN_CHARS).text;
+            while let Some(piece) = reply.next_piece(self).await {
+                let spoken = piece.words(SHOWN_CHARS);
                 if spoken.is_empty() {
                     continue;
                 }
@@ -775,8 +775,8 @@ impl KernelRuntimeState {
         let (sentences, to_say) = tokio::sync::mpsc::unbounded_channel();
         let write = async {
             let mut answer = String::new();
-            while let Some(sentence) = reply.next_sentence(self).await {
-                let spoken = crate::voice::spoken::prepare_spoken_text(&sentence, SHOWN_CHARS).text;
+            while let Some(piece) = reply.next_piece(self).await {
+                let spoken = piece.words(SHOWN_CHARS);
                 if spoken.is_empty() {
                     continue;
                 }

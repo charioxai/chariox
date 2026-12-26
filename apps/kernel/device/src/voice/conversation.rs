@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use crate::voice::spoken::DEFAULT_MAX_SPOKEN_CHARS;
 use crate::voice_capabilities::duplex::BoxFuture;
 use base64::Engine as _;
 use tokio::sync::broadcast;
@@ -1266,11 +1267,11 @@ async fn read_aloud(
                 () = tokio::time::sleep(READ_ALOUD_QUIET), if unsaid => None,
             }
         };
-        let sentences = match piece {
+        let pieces = match piece {
             Some(piece) => match piece.signal {
                 ReplySignal::Chunk => {
                     unsaid = true;
-                    splitter.push(&piece)
+                    splitter.pieces(&piece)
                 }
                 ReplySignal::TurnComplete => {
                     unsaid = false;
@@ -1289,12 +1290,12 @@ async fn read_aloud(
             },
             None => {
                 unsaid = false;
-                splitter.flush()
+                splitter.last_pieces()
             }
         };
         let mut failed = None;
         let mut cancelled = false;
-        for sentence in sentences {
+        for piece in pieces {
             if shared.read_aloud_paused.load(Ordering::SeqCst) {
                 cancelled = true;
                 break;
@@ -1309,19 +1310,15 @@ async fn read_aloud(
             if cancelled {
                 break;
             }
-            let prose = crate::voice::spoken::prepare_spoken_prose(
-                &sentence,
-                crate::voice::spoken::DEFAULT_MAX_SPOKEN_CHARS,
-            );
-            if prose.text.is_empty() {
+            let words = piece.words(DEFAULT_MAX_SPOKEN_CHARS);
+            if words.is_empty() {
                 continue;
             }
-            if let Some(caption) =
-                captions.add(VoiceCaptionSpeaker::Voice, &format!("{} ", prose.text))
+            if let Some(caption) = captions.add(VoiceCaptionSpeaker::Voice, &format!("{} ", words))
             {
                 let _ = shared.feed.send(caption);
             }
-            let say_fut = say_raw(&voice, &owner_id, &prose.text, vault.clone(), &shared);
+            let say_fut = say(&voice, &owner_id, &words, vault.clone(), &shared);
             tokio::pin!(say_fut);
             loop {
                 tokio::select! {
@@ -1386,36 +1383,16 @@ async fn read_aloud(
     }
 }
 
-/// Synthesizes one sentence with the person's speech output service and sends its audio down the feed.
+/// Synthesizes `words`, already without Markdown and code, with the person's speech output service and sends the audio
+/// down the feed.
 pub async fn say(
     voice: &Arc<crate::voice::VoiceService>,
     owner_id: &str,
-    sentence: &str,
+    words: &str,
     vault: Option<UserCredentialVaultConfig>,
     shared: &Shared,
 ) -> Result<(), DaemonError> {
-    say_with_mode(voice, owner_id, sentence, false, vault, shared).await
-}
-
-async fn say_raw(
-    voice: &Arc<crate::voice::VoiceService>,
-    owner_id: &str,
-    sentence: &str,
-    vault: Option<UserCredentialVaultConfig>,
-    shared: &Shared,
-) -> Result<(), DaemonError> {
-    say_with_mode(voice, owner_id, sentence, true, vault, shared).await
-}
-
-async fn say_with_mode(
-    voice: &Arc<crate::voice::VoiceService>,
-    owner_id: &str,
-    sentence: &str,
-    raw: bool,
-    vault: Option<UserCredentialVaultConfig>,
-    shared: &Shared,
-) -> Result<(), DaemonError> {
-    let utterance = voice.speak_text(owner_id, sentence, raw, vault).await?;
+    let utterance = voice.speak_text(owner_id, words, true, vault).await?;
     shared.set_state(VoiceConversationState::Speaking);
     let mut offset = 0;
     loop {

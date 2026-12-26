@@ -5,7 +5,6 @@
 /// Default maximum character budget for a spoken reply (~20-30s of speech).
 pub const DEFAULT_MAX_SPOKEN_CHARS: usize = 480;
 
-const CODE_ONLY_FALLBACK: &str = "Done. I updated the code.";
 const MAX_INLINE_CODE_CHARS: usize = 32;
 
 /// Cleaned spoken text ready for synthesis.
@@ -15,33 +14,19 @@ pub struct SpokenSummary {
     pub truncated: bool,
 }
 
-/// Extracts concise spoken prose from a raw Markdown reply.
-/// Returns a short fallback when the reply contains only code, diffs, logs, or formatting.
+/// Extracts concise spoken prose from a raw Markdown reply. Returns empty text when the reply
+/// contains only code, diffs, logs, tables, or formatting (never invents words the agent did not write).
 pub fn prepare_spoken_text(raw: &str, max_chars: usize) -> SpokenSummary {
-    if raw.trim().is_empty() {
-        return SpokenSummary {
-            text: String::new(),
-            truncated: false,
-        };
-    }
-    if max_chars == 0 {
-        return SpokenSummary {
-            text: String::new(),
-            truncated: true,
-        };
-    }
-
-    let prose = prepare_spoken_prose(raw, max_chars);
-    if prose.text.is_empty() {
-        return truncate_to_budget(CODE_ONLY_FALLBACK, max_chars, true);
-    }
-    prose
+    prepare(raw, max_chars, false)
 }
 
-/// Extracts concise spoken prose from a Markdown reply or streaming sentence, returning empty text
-/// when the chunk contains only code, diffs, tables, horizontal rules, or raw logs (never fabricates
-/// a fallback sentence mid-stream).
-pub fn prepare_spoken_prose(raw: &str, max_chars: usize) -> SpokenSummary {
+/// The same for a piece continuing an existing line (`mid_line = true`) or a later line of a reply
+/// (`mid_line = false`). Never invents words when the piece holds only code or formatting.
+pub fn prepare_spoken_rest(raw: &str, max_chars: usize, mid_line: bool) -> SpokenSummary {
+    prepare(raw, max_chars, mid_line)
+}
+
+fn prepare(raw: &str, max_chars: usize, mut mid_line: bool) -> SpokenSummary {
     if raw.trim().is_empty() {
         return SpokenSummary {
             text: String::new(),
@@ -57,12 +42,24 @@ pub fn prepare_spoken_prose(raw: &str, max_chars: usize) -> SpokenSummary {
 
     let cleaned_input = strip_ansi(raw);
     let mut segments: Vec<(String, bool)> = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence: Option<Fence> = None;
     let mut in_diff = false;
     let mut saw_blank = false;
 
     for raw_line in cleaned_input.lines() {
         let trimmed = raw_line.trim();
+        if std::mem::take(&mut mid_line) {
+            fence = opening_fence(trimmed);
+            if fence.is_some() {
+                saw_blank = true;
+            } else if !is_markdown_table_line(trimmed) && !is_raw_log_line(trimmed) {
+                let inline = clean_inline_markdown(trimmed);
+                if !inline.is_empty() {
+                    segments.push((inline, false));
+                }
+            }
+            continue;
+        }
 
         if let Some((fence_char, fence_len)) = fence {
             if is_closing_fence(trimmed, fence_char, fence_len) {
@@ -176,7 +173,10 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
-fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
+/// The marks that open a code block, and how many.
+pub type Fence = (char, usize);
+
+pub fn opening_fence(trimmed: &str) -> Option<Fence> {
     let first = trimmed.chars().next()?;
     if first != '`' && first != '~' {
         return None;
@@ -194,7 +194,7 @@ fn opening_fence(trimmed: &str) -> Option<(char, usize)> {
     }
 }
 
-fn is_closing_fence(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
+pub fn is_closing_fence(trimmed: &str, fence_char: char, fence_len: usize) -> bool {
     let count = trimmed.chars().take_while(|&c| c == fence_char).count();
     count >= fence_len && trimmed[count..].trim().is_empty()
 }
@@ -268,12 +268,7 @@ fn is_stack_trace_line(trimmed: &str) -> bool {
     {
         return true;
     }
-    if trimmed.starts_with("at ")
-        && (trimmed.contains(':')
-            || trimmed.contains("0x")
-            || trimmed.contains('(')
-            || trimmed.contains('/'))
-    {
+    if is_at_stack_frame(trimmed) {
         return true;
     }
     // Numbered backtrace frames like `0: 0x55a1... - std::panicking` or `12: chariox::...`
@@ -288,6 +283,36 @@ fn is_stack_trace_line(trimmed: &str) -> bool {
         }
     }
     false
+}
+
+/// Matches real `at ...` stack trace frames (e.g. `at handleRequest (server.ts:19:4)`, `at src/main.rs:42`,
+/// `at 0x7fff1234`) without dropping ordinary prose such as `at 7:45 and at 8:15.` or `at 9:30 (room B)`.
+fn is_at_stack_frame(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("at ") else {
+        return false;
+    };
+    if rest.contains("0x") {
+        return true;
+    }
+    rest.split_whitespace().any(|word| {
+        let token = word.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'));
+        let Some((before, after)) = token.rsplit_once(':') else {
+            return false;
+        };
+        if after.is_empty() || !after.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let file = before
+            .rsplit_once(':')
+            .filter(|(_, line)| !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()))
+            .map_or(before, |(prefix, _)| prefix);
+        !file.is_empty()
+            && !file.bytes().all(|b| b.is_ascii_digit())
+            && (file.contains('.')
+                || file.contains('/')
+                || file.contains('\\')
+                || file.starts_with("node:"))
+    })
 }
 
 fn is_raw_log_line(trimmed: &str) -> bool {
