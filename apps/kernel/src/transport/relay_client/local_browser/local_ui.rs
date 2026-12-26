@@ -308,7 +308,7 @@ fn ringing_calls(
     direct: &LocalBrowserDirect,
     caller: &crate::runtime::command::KernelCaller,
 ) -> serde_json::Value {
-    match crate::runtime::person_inbox::locked_incoming_call_inbox_response(
+    match crate::runtime::person_inbox::locked_call_inbox_response(
         &direct.router.runtime_state(),
         caller,
     ) {

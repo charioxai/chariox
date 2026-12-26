@@ -157,7 +157,7 @@ pub fn lock_notification_summaries(
             for interaction in session.named_active_interactions() {
                 if crate::session::runtime_card_class(interaction.card_type()).is_none()
                     || !interaction_agent_is_live(session, &interaction)
-                    || interaction.card_type() == CALL_CARD_TYPE
+                    || crate::runtime::state::calls_runtime::is_call_card(interaction.card_type())
                     || is_snoozed(interaction.id())
                 {
                     continue;
@@ -168,7 +168,9 @@ pub fn lock_notification_summaries(
             }
         }
         for (_, _, interaction) in &owned.kernel_wide {
-            if interaction.card_type() == CALL_CARD_TYPE || is_snoozed(interaction.id()) {
+            if crate::runtime::state::calls_runtime::is_call_card(interaction.card_type())
+                || is_snoozed(interaction.id())
+            {
                 continue;
             }
             other_count = other_count.saturating_add(1);
@@ -202,10 +204,10 @@ pub fn lock_notification_summaries(
 }
 
 /// Filtered `PersonInbox` projection served to the device's own screen while locked:
-/// carries ONLY active `incoming_call` cards (with `answer`, `decline`, and `agent_answers`
-/// choices, stripping any other card or notice) so incoming calls can render full-screen over
-/// the lock screen without exposing private notifications.
-pub fn locked_incoming_call_inbox_response(
+/// carries ONLY active live call cards (`incoming_call` and `call_hand_over`, stripped of
+/// private reasons and restricted to locked-answerable choices) so call screens can render
+/// full-screen over the lock screen without exposing private notifications or call details.
+pub fn locked_call_inbox_response(
     runtime_state: &KernelRuntimeState,
     caller: &KernelCaller,
 ) -> Result<LocalDaemonResponse, DaemonError> {
@@ -213,37 +215,36 @@ pub fn locked_incoming_call_inbox_response(
     let cards = inbox
         .kernel_wide
         .iter()
-        .filter(|(_, _, interaction)| interaction.card_type() == CALL_CARD_TYPE)
-        .map(|(session_id, _, interaction)| {
-            let mut interaction = interaction.clone();
-            interaction.retain_choices(|choice| {
-                matches!(choice.id(), "answer" | "decline" | "agent_answers")
-            });
+        .filter_map(|(session_id, _, interaction)| {
+            let mut interaction =
+                crate::runtime::state::calls_runtime::call_card_while_locked(interaction.clone())?;
             // The reason may name the person's account, and its settings page needs the unlocked phone.
-            if let Some(call) = interaction.call().cloned() {
-                if let Some(unavailable) = &call.agent_unavailable {
-                    let reason = if unavailable.remedy == Some(crate::local::CallAgentRemedy::Wifi)
-                    {
-                        unavailable.reason.clone()
-                    } else {
-                        crate::runtime::state::calls_runtime::card_copy(
-                            CALL_CARD_TYPE,
-                            "agent_unavailable",
-                            &[],
-                        )
-                    };
-                    interaction = interaction.with_call(crate::local::CallCard {
-                        agent_unavailable: Some(crate::local::CallAgentUnavailable {
-                            reason,
-                            remedy: None,
-                        }),
-                        ..call
-                    });
+            if interaction.card_type() == CALL_CARD_TYPE {
+                if let Some(call) = interaction.call().cloned() {
+                    if let Some(unavailable) = &call.agent_unavailable {
+                        let reason =
+                            if unavailable.remedy == Some(crate::local::CallAgentRemedy::Wifi) {
+                                unavailable.reason.clone()
+                            } else {
+                                crate::runtime::state::calls_runtime::card_copy(
+                                    CALL_CARD_TYPE,
+                                    "agent_unavailable",
+                                    &[],
+                                )
+                            };
+                        interaction = interaction.with_call(crate::local::CallCard {
+                            agent_unavailable: Some(crate::local::CallAgentUnavailable {
+                                reason,
+                                remedy: None,
+                            }),
+                            ..call
+                        });
+                    }
                 }
             }
             let card_id = interaction.id().to_owned();
             let origin = inbox.interaction_origin(None, &interaction);
-            PersonInboxCard {
+            Some(PersonInboxCard {
                 card_id,
                 session_id: session_id.clone(),
                 snoozed_until_ms: None,
@@ -252,7 +253,7 @@ pub fn locked_incoming_call_inbox_response(
                 body: PersonInboxCardBody::NeedsYou {
                     interaction: Box::new(interaction),
                 },
-            }
+            })
         })
         .collect();
     Ok(LocalDaemonResponse::PersonInbox {
