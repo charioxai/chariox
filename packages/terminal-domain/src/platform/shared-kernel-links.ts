@@ -297,7 +297,10 @@ export function shareKernelLinks(open: (kernelId: KernelId) => KernelLink, liven
         entry.terminals.clear()
       },
       retire: () => {
-        retiredStatus = { state: "unreachable", reason: "The machine did not answer repeated connection attempts." }
+        const current = status()
+        retiredStatus = current.state === "needs-update" || current.state === "access-expired"
+          ? current
+          : { state: "unreachable", reason: "The machine did not answer repeated connection attempts." }
         entry.stop()
         announce()
         void link.close()

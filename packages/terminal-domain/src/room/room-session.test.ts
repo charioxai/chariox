@@ -3514,3 +3514,21 @@ test("row 2255: a completed agent_work_updated event notifies room.state subscri
     await h.room.close()
   }
 })
+
+test("row 2162: opening a Room on a link that is already reconnecting or needs an update reports its offline reason right away", async () => {
+  const reconnecting = new FakeLink(kernelId("k1"))
+  reconnecting.statusValue = { state: "reconnecting", reason: "The connection to the relay was lost." }
+  reconnecting.answer = () => new Promise(() => {})
+  const room = startRoomSession({ kernelId: reconnecting.kernelId, roomId: "r1", openKernelLink: () => reconnecting, acknowledge: async () => ({ acknowledged: true }) })
+  assert.equal(room.state.get().phase, "offline")
+  assert.equal(room.state.get().error, "The connection to the relay was lost.")
+  await room.close()
+
+  const outdated = new FakeLink(kernelId("k2"))
+  outdated.statusValue = { state: "needs-update", protocol: 900 }
+  outdated.answer = () => new Promise(() => {})
+  const outdatedRoom = startRoomSession({ kernelId: outdated.kernelId, roomId: "r1", openKernelLink: () => outdated, acknowledge: async () => ({ acknowledged: true }) })
+  assert.equal(outdatedRoom.state.get().phase, "offline")
+  assert.equal(outdatedRoom.state.get().error, "This machine needs an update, so this Room cannot be opened. Update Chariox on this machine.")
+  await outdatedRoom.close()
+})

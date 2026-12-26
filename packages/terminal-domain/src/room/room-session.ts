@@ -14,8 +14,18 @@ import { respondToInteractionRequest } from "@chariox/kernel-transport/interacti
 // owns history and connection state; pane focus and layout belong to the client.
 import type { KernelRetryPolicy } from "../navigator/kernel-retry-policy.js"
 import type { AcknowledgeResult } from "../navigator/navigator.js"
-import { announcesMissedEvents, detachFromSession, isAttachmentGoneError, refusedByKernel, type KernelEventRecord, type KernelEventSource, type KernelId, type KernelLink } from "../platform/kernel-link.js"
+import { announcesMissedEvents, detachFromSession, isAttachmentGoneError, refusedByKernel, type KernelEventRecord, type KernelEventSource, type KernelId, type KernelLink, type KernelLinkStatus } from "../platform/kernel-link.js"
 import { isKernelAwayMessage } from "../failure/plain-kernel-failure.js"
+
+function linkStatusError(status: KernelLinkStatus): string {
+  if (status.state === "access-expired") {
+    return status.issuer === "local"
+      ? "Chariox was restarted. Open it again to go on."
+      : "Machine access expired. Reconnect from the Navigator."
+  }
+  if (status.state === "needs-update") return "This machine needs an update, so this Room cannot be opened. Update Chariox on this machine."
+  return "reason" in status ? status.reason : "Connecting to the machine…"
+}
 import { createStore, type Store } from "../store.js"
 import { getSessionHistoryOutlineRequest, type SessionHistoryOutline, type SessionHistoryOutlineAgent, type SessionHistoryOutlineCursor, type SessionHistoryOutlineTurn, type SessionHistoryPageEntry, type SessionHistoryBlobContent } from "@chariox/kernel-transport/session-history-requests"
 import { parseSessionHistoryOutlineResponse } from "./history.js"
@@ -751,7 +761,10 @@ export function startRoomSession(deps: {
       const linkStatus = link?.status()
       const status = linkStatus?.state
       const away = isKernelAwayMessage(reason(error))
-      set({ phase: status === "ready" && !away ? "failed" : "offline", error: reason(error) })
+      const errorText = linkStatus?.state === "needs-update" || linkStatus?.state === "access-expired"
+        ? linkStatusError(linkStatus)
+        : reason(error)
+      set({ phase: status === "ready" && !away ? "failed" : "offline", error: errorText })
       if (away || status === "unreachable" || (status === "access-expired" && linkStatus?.issuer !== "local")) retryLink()
       else if (status === "ready") {
         readAllowedAt = now() + readPausesMs[Math.min(readPauses++, readPausesMs.length - 1)]!
@@ -1057,9 +1070,13 @@ export function startRoomSession(deps: {
     if (closed) return
     link = deps.openKernelLink(deps.kernelId)
     readBlob = historyBlobReader(link, deps.roomId)
-    let wasReady = link.status().state === "ready"
+    const initial = link.status()
+    let wasReady = initial.state === "ready"
     if (wasReady) { connectedBefore = true; set({ connectionLost: false, manualRetry: false }) }
-    else if (link.status().state !== "unreachable") set({ manualRetry: false })
+    else if (initial.state !== "unreachable") set({ manualRetry: false })
+    if (initial.state === "unreachable" || initial.state === "access-expired" || initial.state === "needs-update" || (initial.state === "reconnecting" && !initial.transportReady)) {
+      set({ phase: "offline", error: linkStatusError(initial) })
+    }
     const stopEvent = link.onEvent(onEvent)
     const stopStatus = link.onStatus(status => {
       if (status.state === "ready") { wasReady = true; connectedBefore = true; set({ connectionLost: false, manualRetry: false }); refreshFollowed(); if (attachingView) readyWhileAttaching = true; else void refresh() }
@@ -1073,9 +1090,7 @@ export function startRoomSession(deps: {
           phase: "offline",
           connectionLost,
           manualRetry,
-          error: status.state === "access-expired"
-            ? (status.issuer === "local" ? "Chariox was restarted. Open it again to go on." : "Machine access expired. Reconnect from the Navigator.")
-            : "reason" in status ? status.reason : "Connecting to the machine…",
+          error: linkStatusError(status),
         })
         // An old lease may report its retirement after the central connection recovered.
         if (status.state === "unreachable" && wasReady && deps.retry?.connected()) {

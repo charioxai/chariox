@@ -323,3 +323,24 @@ test("row 1362 defaultLinkLiveness sleeps until quietMs instead of polling every
   await settle()
   assert.equal(lease.status().state, "reconnecting")
 })
+
+test("retiring a shared link keeps terminal needs-update and access-expired states", async t => {
+  const outdated = new FakeLink(kernelId("k1"))
+  outdated.statusValue = { state: "needs-update", protocol: 900 }
+  const openOutdated = shareKernelLinks(() => outdated)
+  const leaseOutdated = openOutdated(kernelId("k1"))
+  t.after(() => leaseOutdated.close())
+  const seenOutdated: string[] = []
+  leaseOutdated.onStatus(status => seenOutdated.push(status.state))
+  openOutdated.retire(kernelId("k1"))
+  assert.deepEqual(leaseOutdated.status(), { state: "needs-update", protocol: 900 })
+  assert.deepEqual(seenOutdated, ["needs-update"])
+
+  const expired = new FakeLink(kernelId("k2"))
+  expired.statusValue = { state: "access-expired", issuer: "local" }
+  const openExpired = shareKernelLinks(() => expired)
+  const leaseExpired = openExpired(kernelId("k2"))
+  t.after(() => leaseExpired.close())
+  openExpired.retire(kernelId("k2"))
+  assert.deepEqual(leaseExpired.status(), { state: "access-expired", issuer: "local" })
+})
