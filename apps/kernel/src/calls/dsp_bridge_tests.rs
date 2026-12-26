@@ -2813,6 +2813,7 @@ fn silent_uplink_for_300ms_logs_warning_with_position_and_does_not_auto_rearm_or
 #[test]
 fn on_call_active_rearms_before_first_reply_frame_without_cutting_first_word() {
     use super::agent_loop::{BufferCallAudioSink, CallAudioSink};
+    use super::dsp_bridge::IN_CALL_SWITCHES;
     use super::uplink_proof::{UplinkLevelSnapshot, UplinkLevelSource, UplinkProofSink};
     use crate::local::CallAudioRoute;
     use std::sync::Arc;
@@ -2841,7 +2842,27 @@ fn on_call_active_rearms_before_first_reply_frame_without_cutting_first_word() {
     // Speaker switched ON while dialling, then call reaches Active -> on_call_active finishes
     // BEFORE the first reply frame is written to the sink.
     bridge.set_audio_route("1", false, true).unwrap();
+    let mixer_writes_before_active = phone.log("cset.log").len();
     bridge.on_call_active("1").unwrap();
+    let active_writes = phone.log("cset.log")[mixer_writes_before_active..].to_vec();
+    for switch in IN_CALL_SWITCHES {
+        let off_pos = active_writes
+            .iter()
+            .position(|line| line == &format!("{switch}=off"))
+            .unwrap_or_else(|| {
+                panic!("expected {switch}=off before first reply frame: {active_writes:?}")
+            });
+        let on_pos = active_writes
+            .iter()
+            .rposition(|line| line == &format!("{switch}=on"))
+            .unwrap_or_else(|| {
+                panic!("expected {switch}=on before first reply frame: {active_writes:?}")
+            });
+        assert!(
+            off_pos < on_pos,
+            "{switch} must cycle off->on on active before first reply frame"
+        );
+    }
     let mixer_writes_at_active = phone.log("cset.log").len();
 
     let inner = Arc::new(BufferCallAudioSink::new());
