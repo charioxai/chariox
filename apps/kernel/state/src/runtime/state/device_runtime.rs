@@ -22,7 +22,7 @@ use crate::session::{RuntimeInteraction, RuntimeInteractionChoice, RuntimeIntera
 use std::sync::Arc;
 
 pub const BLUETOOTH_PAIR_OPERATION: &str = "bluetooth-pair:";
-const BLUETOOTH_PAIR_CARD_PREFIX: &str = "bluetooth-pair-";
+pub const BLUETOOTH_PAIR_CARD_PREFIX: &str = "bluetooth-pair-";
 const BLUETOOTH_PAIR_CHOICE: &str = "pair";
 const BLUETOOTH_DECLINE_CHOICE: &str = "do_not_pair";
 const BLUETOOTH_CODE_CHOICE: &str = "code";
@@ -142,6 +142,34 @@ impl KernelRuntimeState {
         self.owned.device.handle(command).await
     }
 
+    /// Whether `caller` is one of this kernel owner's own Chariox agents (locally or forwarded
+    /// from another kernel of the owner), and not an outside agent or acting on a guest's turn.
+    pub fn is_owners_own_agent(&self, caller: &KernelCommand) -> bool {
+        let user = crate::runtime::command::command_caller_user_id(caller);
+        if !self.acts_for_kernel_owner(&user) {
+            return false;
+        }
+        match &caller.forwarded_for_agent {
+            Some(crate::runtime::command::ForwardedAgent::InChariox { .. }) => true,
+            Some(crate::runtime::command::ForwardedAgent::OutsideChariox) => false,
+            None => {
+                caller.caller.connection_class == Some(KernelConnectionClass::KernelAgent)
+                    && !self
+                        .agent_behind(caller)
+                        .or_else(|| caller.caller.metaagent_id.clone())
+                        .is_some_and(|agent_id| self.agent_sends_for_a_guest(&agent_id))
+            }
+        }
+    }
+
+    fn is_owner_terminal_or_own_agent(&self, caller: &KernelCommand) -> bool {
+        let user = crate::runtime::command::command_caller_user_id(caller);
+        (caller.forwarded_for_agent.is_none()
+            && caller.is_terminal_caller()
+            && self.acts_for_kernel_owner(&user))
+            || self.is_owners_own_agent(caller)
+    }
+
     #[cfg(all(
         any(test, feature = "test-support"),
         target_os = "linux",
@@ -230,8 +258,9 @@ impl KernelRuntimeState {
         };
         let pairing = match &command {
             DeviceCommand::Bluetooth(BluetoothCommand::Pair { .. }) => {
-                // A person's tap on Pair is their yes. Anyone else's pairing waits for one.
-                if !caller.is_terminal_caller() {
+                // Row 2248: the owner's tap or the owner's own agent pairs directly with no
+                // pre-pair card. Outside agents and guests still wait for the owner's yes.
+                if !self.is_owner_terminal_or_own_agent(caller) {
                     self.ask_to_pair(services, &command).await?;
                 }
                 Some(self.bluetooth_pairing_asker())
