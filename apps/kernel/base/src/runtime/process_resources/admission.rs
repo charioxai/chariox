@@ -100,8 +100,9 @@ pub struct Seen {
     pub line: String,
     pub cwd: Option<PathBuf>,
     /// Raw identity of the running program at recognition time (on Linux `/proc/<pid>/cmdline`,
-    /// on macOS `proc_pidpath`), so an in-place `exec` on the same PID triggers re-recognition
-    /// without re-hashing or spawning `ps` on unchanged samples.
+    /// on macOS Darwin's `PROC_PIDUNIQIDENTIFIERINFO` `(p_uniqueid, p_idversion)`), so an in-place
+    /// `exec` on the same PID triggers re-recognition without re-hashing or spawning `ps` on
+    /// unchanged samples.
     program: Option<Vec<u8>>,
 }
 
@@ -2110,8 +2111,9 @@ fn recognise(pid: u32) -> Option<Seen> {
 }
 
 /// Whether `pid` replaced its program in place (e.g. `exec`) since `seen` was recorded.
-/// Costs one `/proc/<pid>/cmdline` read on Linux (or one `proc_pidpath` syscall on macOS) per
-/// existing sample of an undecided command; never spawns a process or adds a timer.
+/// Costs one `/proc/<pid>/cmdline` read on Linux (or one `proc_pidinfo(PROC_PIDUNIQIDENTIFIERINFO)`
+/// syscall on macOS) per existing sample of an undecided command; never spawns a process or adds a
+/// timer.
 fn program_changed(pid: u32, seen: &Seen) -> bool {
     let Some(previous) = seen.program.as_deref() else {
         return false;
@@ -2255,25 +2257,49 @@ fn arguments_with_program(pid: u32) -> Option<ProcessProgram> {
 }
 
 #[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Default)]
+struct ProcUniqIdentifierInfo {
+    uuid: [u8; 16],
+    unique: u64,
+    parent_unique: u64,
+    version: u32,
+    parent_version: u32,
+    reserved: [u64; 2],
+}
+
+#[cfg(target_os = "macos")]
 fn program_fingerprint(pid: u32) -> Option<Vec<u8>> {
-    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
-    // SAFETY: `buffer` is writable for `buffer.len()` bytes.
-    let len = unsafe {
-        libc::proc_pidpath(
+    // PROC_PIDUNIQIDENTIFIERINFO (flavor 17): `p_idversion` increments on every
+    // `execve`, including same-binary exec with new arguments, with one syscall.
+    const PROC_PIDUNIQIDENTIFIERINFO: libc::c_int = 17;
+    let mut unique = ProcUniqIdentifierInfo::default();
+    let size = std::mem::size_of_val(&unique) as libc::c_int;
+    // SAFETY: `unique` is a C-layout `proc_uniqidentifierinfo` buffer of `size` bytes.
+    let read = unsafe {
+        libc::proc_pidinfo(
             pid as libc::c_int,
-            buffer.as_mut_ptr().cast(),
-            buffer.len() as u32,
+            PROC_PIDUNIQIDENTIFIERINFO,
+            0,
+            (&mut unique as *mut ProcUniqIdentifierInfo).cast(),
+            size,
         )
     };
-    if len <= 0 {
+    if read != size {
         return None;
     }
-    buffer.truncate(len as usize);
-    Some(buffer)
+    let mut bytes = Vec::with_capacity(12);
+    bytes.extend_from_slice(&unique.unique.to_le_bytes());
+    bytes.extend_from_slice(&unique.version.to_le_bytes());
+    Some(bytes)
 }
 
 #[cfg(target_os = "macos")]
 fn arguments_with_program(pid: u32) -> Option<ProcessProgram> {
+    // Capture the exec-version fingerprint BEFORE spawning `ps`: if `pid` calls
+    // `exec` while `ps` runs, the next sample sees a newer fingerprint and
+    // re-recognises instead of masking the exec behind stale argv.
+    let program = program_fingerprint(pid);
     let output = crate::process_spawn::command("ps")
         .args(["-o", "args=", "-p", &pid.to_string()])
         .bounded_output()
@@ -2300,11 +2326,7 @@ fn arguments_with_program(pid: u32) -> Option<ProcessProgram> {
         let path = unsafe { std::ffi::CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()) };
         PathBuf::from(path.to_string_lossy().into_owned())
     });
-    Some(ProcessProgram {
-        argv,
-        cwd,
-        program: program_fingerprint(pid),
-    })
+    Some(ProcessProgram { argv, cwd, program })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -2624,12 +2646,12 @@ mod launcher_pause_tests {
         };
 
         let heavy_child = spawn_shell("/usr/bin/tail -f /dev/null");
-        let same_bin_child = spawn_shell("sh -c 'sleep 30 # row2376-same-binary-heavy'");
+        let same_bin_child = spawn_shell("sh -c 'sleep 30; true # row2376-same-binary-heavy'");
         let light_child = spawn_shell("/bin/sleep 30");
         let known_light_child = spawn_shell("/usr/bin/tail -n 0 -f /dev/null");
         let steady_child = KillOnDrop(
             std::process::Command::new("sh")
-                .args(["-c", "sleep 30"])
+                .args(["-c", "sleep 30; true"])
                 .current_dir(dir.path())
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -2676,7 +2698,7 @@ mod launcher_pause_tests {
             &[
                 "sh".into(),
                 "-c".into(),
-                "sleep 30 # row2376-same-binary-heavy".into(),
+                "sleep 30; true # row2376-same-binary-heavy".into(),
             ],
             cwd.clone(),
         );
