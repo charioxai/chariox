@@ -148,8 +148,19 @@ export class CompositorSource {
     if(this.closed||this.fenced||!this.attested||this.latest||!this.allowed(this.policy))return;
     if(this.sampling){this.scheduleInitialKick(Math.min(1200,Math.max(50,this.initialKickMs)*2**(attempt+1)),attempt+1);return;}
     const rev=this.regionRevision;
-    const reply=await this.connection.send('Page.captureScreenshot',{format:'jpeg',quality:this.quality,optimizeForSpeed:true,captureBeyondViewport:false},this.sessionId).catch(()=>null);
-    if(this.closed||this.fenced||!this.attested||this.latest||this.regionRevision!==rev||!this.allowed(this.policy))return;
+    // Viewport capture at native scale with no clip changes no presentation; bypass CapturePresentationFence
+    // so a busy renderer cannot open or strand the shared fence and freeze another playing Browser pane.
+    const reply=await this.connection.send(
+      'Page.captureScreenshot',
+      {format:'jpeg',quality:this.quality,optimizeForSpeed:true,captureBeyondViewport:false},
+      this.sessionId,
+      {timeoutMs:2500,presentationUnchanged:true},
+    ).catch(()=>null);
+    if(this.closed||this.fenced||!this.attested||this.latest||!this.allowed(this.policy))return;
+    if(this.regionRevision!==rev){
+      this.scheduleInitialKick(Math.min(1200,Math.max(50,this.initialKickMs)*2**(attempt+1)),attempt+1);
+      return;
+    }
     const data=reply?.data;
     const geometry=typeof data==='string'&&data.length<=4*1024*1024?jpegDimensions(Buffer.from(data,'base64')):null;
     if(!geometry||geometry.width!==this.width||geometry.height!==this.height){

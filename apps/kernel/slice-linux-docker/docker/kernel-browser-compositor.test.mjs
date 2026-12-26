@@ -4,6 +4,7 @@ import {createHash} from 'node:crypto';
 import {decodePng,displayMaskRegions} from './kernel-browser-pixels.mjs';
 import assert from 'node:assert/strict';
 import {CompositorSource,jpegDimensions} from './kernel-browser-compositor.mjs';
+import {fenceScreenshotPresentation} from './browser-capture-presentation.mjs';
 import {encodePng} from './kernel-browser-pixels.mjs';
 function fixture(){
  const handlers=new Set(),calls=[];let data=encodePng(8,8,Buffer.alloc(8*8*4,255));
@@ -222,7 +223,7 @@ test('Row 1449: CompositorSource.processLatest() skips hasher.hash() when closed
  await f.source.close();
 });
 
-test('row 2347: unprotectedRaw CompositorSource nudges a quiet post-resize page when no post-fence screencast frame arrives',async()=>{
+test('row 2347: unprotectedRaw CompositorSource nudges a quiet post-resize page without closing the shared presentation fence',async()=>{
  const handlers=new Set(),calls=[];
  const jpeg8x8=(tag)=>Buffer.from([255,216,255,192,0,11,8,0,8,0,8,3,1,17,0,2,17,1,3,17,1,255,218,tag,255,217]).toString('base64');
  const jpeg4x4=(tag)=>Buffer.from([255,216,255,192,0,11,8,0,4,0,4,3,1,17,0,2,17,1,3,17,1,255,218,tag,255,217]).toString('base64');
@@ -232,13 +233,18 @@ test('row 2347: unprotectedRaw CompositorSource nudges a quiet post-resize page 
  const emit=(method,params={},sessionId='session')=>{for(const h of handlers)h({method,params,sessionId});};
  const connection={
   subscribe:h=>{handlers.add(h);return()=>handlers.delete(h);},
-  send:async(method,params)=>{
-   calls.push({method,params});
+  send:async(method,params,sessionId,options)=>{
+   calls.push({method,params,sessionId,options});
    if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'frame',loaderId:'doc'}}};
+   if(method==='Page.createIsolatedWorld')return {executionContextId:1};
+   if(method==='Runtime.evaluate')return {result:{value:false}};
    if(method==='Page.captureScreenshot')return {data:++captureCount===1?jpeg4x4(6):fresh};
    return {};
   },
  };
+ // Real shared presentation fence: if captureInitialUnprotectedFrame omitted presentationUnchanged,
+ // the busy renderer (Runtime.evaluate -> false) would strand the fence open and freeze a second playing pane.
+ fenceScreenshotPresentation(connection);
  const source=new CompositorSource({
   connection,sessionId:'session',tab,scale:2,policy,width:8,height:8,format:'jpeg',
   unprotectedRaw:true,hasher:null,nowWall:()=>10_000,initialKickMs:20,
@@ -247,19 +253,64 @@ test('row 2347: unprotectedRaw CompositorSource nudges a quiet post-resize page 
  });
  let notified=0;
  source.subscribe(()=>{notified++;});
+ const beforeMs=Date.now();
  try{
   await source.start();
   // Static page replays only a pre-fence frame (timestamp < fenceAt) and never repaints on its own.
   emit('Page.screencastFrame',{data:jpeg8x8(1),sessionId:1,metadata:{timestamp:9.9}});
   assert.equal(source.sample(),null,'pre-fence frame stays rejected');
   for(let i=0;i<25&&!source.sample();i++)await new Promise(r=>setTimeout(r,15));
+  const afterMs=Date.now();
   const sample=source.sample();
   assert.ok(sample,'quiet post-resize page must emit an initial frame instead of stalling forever');
   assert.equal(sample.data_base64,fresh);
   assert.equal(sample.width,8);
   assert.equal(sample.height,8);
   assert.equal(notified,1);
-  assert.ok(calls.some(c=>c.method==='Page.captureScreenshot'),'initial kick must request a JPEG capture');
+  const shots=calls.filter(c=>c.method==='Page.captureScreenshot');
+  assert.ok(shots.length>=2,'initial kick must retry after wrong-size first capture');
+  for(const shot of shots){
+   assert.equal(shot.options?.presentationUnchanged,true,'initial kick must bypass CapturePresentationFence');
+   assert.ok(Number.isFinite(shot.options?.timeoutMs)&&shot.options.timeoutMs>0,'initial kick must bound capture timeout');
+  }
+  assert.equal(connection.presentationFence.intervals.length,0,'shared presentation fence must never open for initial kick');
+  assert.equal(connection.presentationFence.stable(beforeMs,afterMs),true,'a second native pane on the same connection stays unfrozen');
+ }finally{
+  await source.close();
+ }
+});
+
+test('row 2347: initial kick reschedules if regionRevision changes during capture',async()=>{
+ const handlers=new Set();
+ const jpeg8x8=(tag)=>Buffer.from([255,216,255,192,0,11,8,0,8,0,8,3,1,17,0,2,17,1,3,17,1,255,218,tag,255,217]).toString('base64');
+ const first=jpeg8x8(1),second=jpeg8x8(2);
+ const tab={target_id:'target',tab_id:'tab',document_id:'doc'},policy={values:[],targets:[],unknown:false};
+ let source,captureCount=0;
+ const connection={
+  subscribe:h=>{handlers.add(h);return()=>handlers.delete(h);},
+  send:async(method)=>{
+   if(method==='Page.getFrameTree')return {frameTree:{frame:{id:'frame',loaderId:'doc'}}};
+   if(method==='Page.captureScreenshot'){
+    captureCount++;
+    if(captureCount===1){source.regionRevision++;return {data:first};}
+    return {data:second};
+   }
+   return {};
+  },
+ };
+ source=new CompositorSource({
+  connection,sessionId:'session',tab,scale:2,policy,width:8,height:8,format:'jpeg',
+  unprotectedRaw:true,hasher:null,nowWall:()=>10_000,initialKickMs:15,
+  screenshot:async()=>{throw Error('must not call protected screenshot');},
+  allowed:p=>p===policy&&!p.unknown&&!p.values.length&&!p.targets.length,
+ });
+ try{
+  await source.start();
+  for(let i=0;i<30&&!source.sample();i++)await new Promise(r=>setTimeout(r,15));
+  const sample=source.sample();
+  assert.ok(sample,'quiet page must still get an initial frame after mid-capture protection revision change');
+  assert.equal(sample.data_base64,second,'must discard the pre-revision frame and deliver the retry');
+  assert.equal(captureCount,2);
  }finally{
   await source.close();
  }
