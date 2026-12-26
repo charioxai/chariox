@@ -150,17 +150,30 @@ impl CommandRouter {
                         .press_sound_on_lock_screen(&command.caller, from_device_screen, plays)
                         .await?;
                 }
-                // Only the person in front of the locked screen turns its microphone on or off there.
-                if matches!(
-                    request.command,
-                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::Talk { .. })
-                ) && !self.is_device_screen_locked(&command.caller, command.same_computer)
-                {
-                    return Err(crate::voice::refuse(
-                        "device_not_locked",
-                        "Talking to the locked device starts on its own locked screen.",
-                        false,
-                    ));
+                // Only the person in front of the device's own screen can talk: starting talk from
+                // the page requires the locked screen (unlocked talk starts only from the hardware
+                // power key), while stopping/closing an active unlocked talk panel is allowed from
+                // the device's own screen (row 2429). Remote clients are always refused.
+                match request.command {
+                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::Talk {
+                        on: true,
+                    }) if !self.is_device_screen_locked(&command.caller, command.same_computer) => {
+                        return Err(crate::voice::refuse(
+                            "device_not_locked",
+                            "Talking to the locked device starts on its own locked screen.",
+                            false,
+                        ));
+                    }
+                    crate::local::DeviceCommand::Lock(crate::local::LockCommand::Talk {
+                        on: false,
+                    }) if !from_device_screen => {
+                        return Err(crate::voice::refuse(
+                            "device_not_locked",
+                            "Talking to the locked device starts on its own locked screen.",
+                            false,
+                        ));
+                    }
+                    _ => {}
                 }
                 // Which agent the person sees is said by the device's own screen, and only while they can use it.
                 if matches!(
@@ -192,7 +205,9 @@ impl CommandRouter {
                 if let crate::local::DeviceResult::Lock { lock } = &mut result {
                     lock.enforced_for_client =
                         self.is_device_screen_caller(&command.caller, command.same_computer);
-                    if lock.locked && lock.enforced_for_client {
+                    // Row 2429: expose talk state to the phone's own screen both while locked and
+                    // while unlocked (double press on Power over an open App/Browser); never to remote clients.
+                    if lock.enforced_for_client {
                         lock.talk = self.runtime_state.device_services().talk();
                     }
                     if lock.locked && command.is_terminal_caller() {
