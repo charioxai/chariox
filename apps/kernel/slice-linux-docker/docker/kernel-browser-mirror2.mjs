@@ -1390,12 +1390,14 @@ export class Mirror2 {
         stream.deferredSheets = (stream.deferredSheets ?? []).filter(op => !replaced.has(op.id));
         const stylingDelta = this.hasStylingDomOps(source.ops);
         const prunedPending = stream.deferredSheets.length > 0 || stream.fullPending > 0;
+        const activeFontsRiding = resources.length > 0 && stream.activeFontSeq === stream.issued + 1;
         const prunedDeferredOnly = prunedPending
+          && !this.recentInput(stream)
           && !(stream.deferredSheets ?? []).some(op => !op.prunedFull)
           && !this.frames.hasPendingSheets?.(stream)
+          && (stream.movedAt ?? 0) <= (stream.deferredAt ?? 0)
           && Date.now() - (stream.deferredAt ?? 0) < 1500;
-        const fontsRiding = resources.some(r => stream.resources?.get(r.key)?.kind === 'font' || /^font\//.test(r.mime_type || ''));
-        const holdPrunedForFonts = fontsRiding && prunedDeferredOnly;
+        const holdPrunedForFonts = activeFontsRiding && prunedDeferredOnly;
         const sheetBudget = stylingDelta && !this.recentInput(stream) ? 4 * RESOURCE_PACKET_BYTES : this.packetBytes(stream);
         if (!holdPrunedForFonts && ((this.sheetsDue(stream) && !(prunedOnly && resources.length)) || (stylingDelta && prunedPending))) {
           sheets.push(...await this.dueSheets(world, stream, replaced, stylingDelta ? sheetBudget : undefined, stylingDelta));
@@ -1875,8 +1877,7 @@ export class Mirror2 {
           : ['font', null, 'jumbo-font'];
     // Required active fonts hold first paint (FIRST_FONTS_MS); packing them up to ACTIVE_FONT_PACKET_BYTES
     // prevents multi-face sets (e.g. variable sans + monospace) from splitting across RTTs and swapping after paint.
-    const activeFontBytes = this.recentInput(stream) ? this.packetBytes(stream) : ACTIVE_FONT_PACKET_BYTES;
-    const room = pass => (pass === 'active-font' ? activeFontBytes : this.packetBytes(stream)) - out.reduce((n, r) => n + r.data_base64.length, 0);
+    const room = pass => (pass === 'active-font' && !this.recentInput(stream) ? ACTIVE_FONT_PACKET_BYTES : this.packetBytes(stream)) - out.reduce((n, r) => n + r.data_base64.length, 0);
     const dueFor = (slot, pass) => {
       const active = activeFontsBySlot.get(slot);
       const matchPass = entry => {
@@ -1903,7 +1904,11 @@ export class Mirror2 {
         const remaining = room(pass);
         if (remaining <= 0) return out;
         const due = dueFor(slot, pass);
-        if (due.length) out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font' }));
+        if (due.length) {
+          const before = out.length;
+          out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font' }));
+          if (pass === 'active-font' && out.length > before) stream.activeFontSeq = stream.issued + 1;
+        }
       }
     }
     return out;
@@ -2309,7 +2314,7 @@ export class Mirror2 {
     const clearScrollTiles = () => { if (stream.movedAt === scrollMark) stream.scrollTilesPending = false; };
     if (!boxes.length) { if (reset || force || (still && this.scrollTilesDue(stream))) clearScrollTiles(); return []; }
     if (!still || !reset && !force && Date.now() - stream.tilesAt < TILE_REFRESH_MS) return [];
-    if (maxBudget <= 0) { stream.tilesPending = true; return []; }
+    if (maxBudget <= 0) { stream.tilesPending = true; stream.tilesAt = 0; return []; }
     clearScrollTiles();
     const tileCaptureAt = Date.now();
     stream.tilesAt = tileCaptureAt;
