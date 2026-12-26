@@ -20,7 +20,7 @@ import { browserTabShortcut, browserTabShortcutEvent } from '../kernel-browser/t
 import { supportsPointerCursor } from '../kernel-browser/mirror-policy.js'
 import { focusBeyond, isPaneKey, leavePageByPaneKey, pageKeyExit } from '../kernel-browser/page-key-exit.js'
 import { getCurrentMirrorKeyboardTarget, isPhoneKeyboardActive, notifyBrowserHardwareKey, notifyBrowserKeyboardFocus, notifyBrowserKeyboardTap, type BrowserKeyboardTarget } from '../kernel-browser/phone-keyboard-sink.js'
-import { hideViewerControls, isRegionOverlay, keepRegionSurfaceLayout, raisePatches } from './browser-mirror2-region-surface.js'
+import { hideViewerControls, isRegionOverlay, keepRegionSurfaceLayout, raisePatches, syncFullscreenPatches } from './browser-mirror2-region-surface.js'
 import { isTileInk, paddingOrigin, paintTileInk, tileOutsideBox } from './browser-mirror2-tile-ink.js'
 import type { Mirror2RegionSend, Mirror2RegionSlot } from './browser-mirror2-regions.js'
 import { Mirror2Wheel } from './browser-mirror2-wheel.js'
@@ -3063,6 +3063,8 @@ export class BrowserMirror2Renderer {
   private shadows = new WeakMap<Document, CSSStyleSheet>()
   private shadowKeys = new WeakMap<Document, string>()
   private shadowScrollbars = new WeakMap<Document, CSSStyleSheet>()
+  private fullscreenShownPopovers = new WeakSet<Element>()
+  private fullscreenAddedPopoverAttr = new WeakSet<Element>()
   private shadowScrollbarSheet(doc: Document | null | undefined): CSSStyleSheet | undefined {
     if (!doc) return undefined
     let sheet = this.shadowScrollbars.get(doc)
@@ -3154,7 +3156,8 @@ export class BrowserMirror2Renderer {
     if (record.kind === 'mask' || record.kind === 'tile') {
       const style = (element as HTMLElement).style
       const [width, height] = record.size ?? [0, 0]
-      style.setProperty('box-sizing', 'border-box', 'important'); style.setProperty('width', `${width}px`, 'important'); style.setProperty('height', `${height}px`, 'important')
+      const fsBox = Boolean(record.state?.fullscreen) && element !== element.ownerDocument?.documentElement
+      style.setProperty('box-sizing', 'border-box', 'important'); style.setProperty('width', fsBox ? '100%' : `${width}px`, 'important'); style.setProperty('height', fsBox ? '100%' : `${height}px`, 'important')
       style.setProperty('overflow', 'hidden', 'important'); style.setProperty('color', 'transparent', 'important')
       // The black placeholder stands for protected masks and non-canvas HTML tiles without a still or poster;
       // unpainted HTML <canvas> tiles keep the author's own background (transparent by default) like Chrome.
@@ -3168,7 +3171,20 @@ export class BrowserMirror2Renderer {
   }
   private uaState(element: Element): void {
     const record = this.records.get(this.ids.get(element) ?? ''), state: Mirror2State = record?.state ?? {}
-    if (!record || !element.isConnected) return
+    if (!record) return
+    if (!element.isConnected) {
+      if (element.hasAttribute('chariox-fullscreen') && !state.fullscreen) {
+        element.removeAttribute('chariox-fullscreen')
+        this.fullscreenShownPopovers.delete(element)
+        if (this.fullscreenAddedPopoverAttr.has(element)) {
+          this.fullscreenAddedPopoverAttr.delete(element)
+          if (record.attrs?.popover === undefined) element.removeAttribute('popover')
+        }
+        if (element.ownerDocument) syncFullscreenPatches(element.ownerDocument)
+        if (this.doc && element.ownerDocument !== this.doc) syncFullscreenPatches(this.doc)
+      }
+      return
+    }
     const html = element as HTMLElement
     // `:defined` is rewritten to :not([chariox-undefined]) by the kernel's sanitizer: no viewer registry
     // definition outlives its source document (a reset or replaced frame document reuses the viewer's).
@@ -3180,7 +3196,7 @@ export class BrowserMirror2Renderer {
         if (state.popover_open && !open) {
           if (element.localName === 'dialog' && (element as HTMLDialogElement).open) (element as HTMLDialogElement).close()
           html.showPopover(); raised = true
-        } else if (!state.popover_open && open) html.hidePopover()
+        } else if (!state.popover_open && !state.fullscreen && open) html.hidePopover()
       } catch { /* a popover state the viewer cannot take stays at its default */ }
     }
     if (element.localName === 'dialog') {
@@ -3197,8 +3213,59 @@ export class BrowserMirror2Renderer {
         }
       } catch { /* a modal state the viewer cannot take stays at its default */ }
     }
-    // Row 497: the page's own top-layer element just opened above the region patches; they show its composited pixels.
-    if (raised && element.ownerDocument) raisePatches(element.ownerDocument)
+    // Row 2423: mirror :fullscreen via [chariox-fullscreen] and promote non-:root elements into the
+    // real top layer so they escape ancestor clips/transforms and render ::backdrop identically.
+    const wasFullscreen = element.hasAttribute('chariox-fullscreen')
+    const isFullscreen = Boolean(state.fullscreen)
+    element.toggleAttribute('chariox-fullscreen', isFullscreen)
+    if (wasFullscreen !== isFullscreen && (record.kind === 'mask' || record.kind === 'tile')) {
+      this.opaqueLayout(record, element)
+    }
+    if (element !== element.ownerDocument?.documentElement) {
+      try {
+        if (isFullscreen) {
+          const inTopLayer = (element.localName === 'dialog' && (element as HTMLDialogElement).matches(':modal'))
+            || (element.hasAttribute('popover') && html.matches(':popover-open'))
+          if (!inTopLayer && typeof html.showPopover === 'function') {
+            let addedPopoverAttr = false
+            if (record.attrs?.popover === undefined && !element.hasAttribute('popover')) {
+              element.setAttribute('popover', 'manual')
+              this.fullscreenAddedPopoverAttr.add(element)
+              addedPopoverAttr = true
+            }
+            try {
+              html.showPopover()
+              this.fullscreenShownPopovers.add(element)
+              raised = true
+            } catch {
+              if (addedPopoverAttr) {
+                this.fullscreenAddedPopoverAttr.delete(element)
+                if (record.attrs?.popover === undefined) element.removeAttribute('popover')
+              }
+            }
+          }
+        } else {
+          if (this.fullscreenShownPopovers.has(element)) {
+            this.fullscreenShownPopovers.delete(element)
+            if (!state.popover_open && element.hasAttribute('popover') && html.matches(':popover-open')) html.hidePopover()
+          }
+          if (this.fullscreenAddedPopoverAttr.has(element)) {
+            this.fullscreenAddedPopoverAttr.delete(element)
+            if (record.attrs?.popover === undefined) element.removeAttribute('popover')
+          }
+        }
+      } catch { /* a fullscreen top-layer promotion the viewer cannot take keeps CSS [chariox-fullscreen] fixed layout */ }
+    }
+    // Row 497 / 2423: when fullscreen exits, immediately re-place hidden patches at their restored coordinates;
+    // when a top-layer or fullscreen element opens, raise patches inside it and hide/drop patches outside fullscreen.
+    if (wasFullscreen && !isFullscreen && element.ownerDocument) {
+      syncFullscreenPatches(element.ownerDocument)
+      if (this.doc && element.ownerDocument !== this.doc) syncFullscreenPatches(this.doc)
+    }
+    if ((raised || (!wasFullscreen && isFullscreen)) && element.ownerDocument) {
+      raisePatches(element.ownerDocument)
+      if (this.doc && element.ownerDocument !== this.doc) raisePatches(this.doc)
+    }
     try {
       if (element.localName === 'input') (element as HTMLInputElement).indeterminate = Boolean(state.indeterminate)
     } catch { /* a checkbox state the viewer cannot take stays at its default */ }
@@ -4042,10 +4109,17 @@ export class BrowserMirror2Renderer {
         // The renderer's own head nodes (the page policy and the scrollbar style) are not the page's:
         // a head update keeps them pinned at the front so @layer chariox-native-scrollbar stays first.
         // Forgotten before removal: a detached iframe no longer exposes its document.
+        let detachedFullscreen = false
         for (const child of Array.from(container.childNodes)) {
           if (keep.has(child) || isRegionOverlay(child) || isTileInk(child)) continue
           if (!this.ids.has(child) && child.nodeType === 1 && (child as Element).matches?.('meta[http-equiv], style[data-chariox-native-scrollbar]')) { headPrefix.push(child); continue }
+          if (child.nodeType === 1 && ((child as Element).hasAttribute?.('chariox-fullscreen') || Boolean((child as Element).querySelector?.('[chariox-fullscreen]')))) detachedFullscreen = true
           this.forgetTree(child); container.removeChild(child)
+        }
+        if (detachedFullscreen) {
+          const detachedDoc = node.nodeType === 9 ? node as Document : node.ownerDocument
+          if (detachedDoc) syncFullscreenPatches(detachedDoc)
+          if (this.doc && detachedDoc !== this.doc) syncFullscreenPatches(this.doc)
         }
         const ordered = headPrefix.length ? [...headPrefix, ...desired] : desired
         for (let i = 0; i < ordered.length; i++) if (container.childNodes[i] !== ordered[i]) {
@@ -4078,6 +4152,10 @@ export class BrowserMirror2Renderer {
           else if (keepSuppressedInputmode) { element.setAttribute('data-chariox-orig-inputmode', op.value); element.setAttribute('inputmode', 'none') }
           else element.setAttribute(op.name, attrValue(element, op.name, op.value))
         }
+        if (op.name === 'popover') {
+          if (op.value !== null) this.fullscreenAddedPopoverAttr.delete(element)
+          else if (record.state?.fullscreen) this.states.push(element)
+        }
         if (op.name === 'style' && op.value === null) { this.opaqueLayout(record, element); keepRegionSurfaceLayout(element as HTMLElement) }
         if (op.name === 'style' && element === element.ownerDocument.documentElement) this.scrollAnchoring(element.ownerDocument)
         if (op.name === 'href' && record.res !== undefined && element.localName === 'use') this.image(op.id, element, record.res) // its sprite file + the new fragment
@@ -4092,7 +4170,7 @@ export class BrowserMirror2Renderer {
       case 'adopted': this.setStyled(op.id, { kind: 'adopted', raw: op.sheets as string[], node: node as Document | ShadowRoot, keys: [] }); break
       case 'form': { const record = this.records.get(op.id)!, form = record.form = { value: '', checked: false, selected_index: -1, selection_start: null, selection_end: null, ...record.form, ...op.form }; this.form(node as Element, form); break }
       case 'scroll': scrolls.push([node as Element, op.scroll[0], op.scroll[1]]); break
-      case 'size': { const style = (node as HTMLElement).style; style.setProperty('width', `${op.size[0]}px`, 'important'); style.setProperty('height', `${op.size[1]}px`, 'important'); const record = this.records.get(op.id)!; record.size = op.size; if (record.kind === 'tile') this.paintTile(op.id, node as HTMLElement); break }
+      case 'size': { const style = (node as HTMLElement).style; const record = this.records.get(op.id)!; record.size = op.size; const fsBox = Boolean(record.state?.fullscreen) && node !== node.ownerDocument?.documentElement; style.setProperty('width', fsBox ? '100%' : `${op.size[0]}px`, 'important'); style.setProperty('height', fsBox ? '100%' : `${op.size[1]}px`, 'important'); if (record.kind === 'tile') this.paintTile(op.id, node as HTMLElement); break }
       case 'res': this.image(op.id, node as Element, op.res); break
       case 'fragment': { const record = this.records.get(op.id)!; if (op.fragment === null) delete record.fragment; else record.fragment = op.fragment; break }
       case 'state': { const record = this.records.get(op.id)!; record.state = { ...record.state, ...op.state }; this.states.push(node as Element); break }
