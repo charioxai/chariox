@@ -12908,9 +12908,9 @@ test("1394 Wave 139: CallTranscript and CallerHeading reuse one ResizeObserver a
 
     const beforeHeading = roConstructs
     await act(async () => { root.render(<CallerHeading name="Alice" number="+15550100" />) })
-    assert.equal(roConstructs - beforeHeading, 1, "CallerHeading constructs one ResizeObserver on mount")
+    assert.equal(roConstructs - beforeHeading, 0, "CallerHeading measures nothing: its lines wrap by themselves")
     await act(async () => { root.render(<CallerHeading name="Alice Smith" number="+15550100" />) })
-    assert.equal(roConstructs - beforeHeading, 1, "CallerHeading reuses its ResizeObserver when caller name updates")
+    assert.equal(roConstructs - beforeHeading, 0, "nor when the caller's name comes later")
   } finally {
     await act(async () => { root.unmount() })
     host.remove()
@@ -14415,9 +14415,8 @@ test("1394 Wave 152: HtmlVisualFrame memoizes and avoids getComputedStyle on ifr
   }
 })
 
-test("1394 Wave 153: CallerHeading skips hidden and identical-width reflows, FilesSplitter/FilesColumns memoize with hidden guards, and AppViewWindow ignores keyboard style mutations and hidden theme pushes", async () => {
+test("1394 Wave 153: FilesSplitter/FilesColumns memoize with hidden guards, and AppViewWindow ignores keyboard style mutations and hidden theme pushes", async () => {
   const { readFileSync } = await import("node:fs")
-  const { CallerHeading } = await import("./programs/phone/caller-heading.js")
   const { FilesSplitter } = await import("./programs/files/files-splitter.js")
   const { FilesColumns } = await import("./programs/files/files-columns.js")
 
@@ -14427,57 +14426,6 @@ test("1394 Wave 153: CallerHeading skips hidden and identical-width reflows, Fil
   const appViewSrc = readFileSync(new URL("../../src/terminal-os/programs/app-view-window.tsx", import.meta.url), "utf8")
   assert.match(appViewSrc, /--phone-keyboard/, "AppViewWindow theme observer must ignore keyboard/viewport inline style mutations")
   assert.match(appViewSrc, /closest\("\[hidden\]"\)/, "AppViewWindow theme push must skip hidden App frames until revealed")
-
-  const prevRO = window.ResizeObserver
-  const callbacks: ResizeObserverCallback[] = []
-  window.ResizeObserver = class {
-    constructor(cb: ResizeObserverCallback) { callbacks.push(cb) }
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  } as unknown as typeof ResizeObserver
-
-  const host = document.createElement("div")
-  document.body.appendChild(host)
-  const root = createRoot(host)
-  try {
-    let scrollWidthReads = 0
-    await act(async () => {
-      root.render(<CallerHeading name="Very Long Caller Name" />)
-    })
-    const heading = host.querySelector<HTMLHeadingElement>("h2.incoming-call-screen-caller")!
-    assert.ok(heading)
-    let clientWidth = 180
-    Object.defineProperty(heading, "clientWidth", { configurable: true, get: () => clientWidth })
-    Object.defineProperty(heading, "scrollWidth", {
-      configurable: true,
-      get: () => { scrollWidthReads += 1; return 280 },
-    })
-
-    // First resize fits once and sets --caller-scale.
-    for (const cb of callbacks) cb([], {} as ResizeObserver)
-    assert.equal(scrollWidthReads, 2, "initial fit checks scrollWidth and computes scale")
-    assert.ok(heading.style.getPropertyValue("--caller-scale"), "overflowing CallerHeading must set --caller-scale")
-
-    // Identical width resize must NOT re-measure scrollWidth or thrash style.
-    for (const cb of callbacks) cb([], {} as ResizeObserver)
-    assert.equal(scrollWidthReads, 2, "identical-width ResizeObserver notification must skip forced scrollWidth reflow")
-
-    // Hidden ancestor must skip even when width changes.
-    host.hidden = true
-    clientWidth = 220
-    for (const cb of callbacks) cb([], {} as ResizeObserver)
-    assert.equal(scrollWidthReads, 2, "hidden CallerHeading must skip ResizeObserver reflow")
-
-    // Revealing with new width re-measures cleanly.
-    host.hidden = false
-    for (const cb of callbacks) cb([], {} as ResizeObserver)
-    assert.ok(scrollWidthReads > 2, "revealed CallerHeading with new width must refit")
-  } finally {
-    await act(async () => { root.unmount() })
-    host.remove()
-    window.ResizeObserver = prevRO
-  }
 })
 
 test("1394 Wave 154: InteractionBrowserRegion/RoomBoundBrowser/MermaidFigure memoize, hidden layout observers skip work, and useKernelRestart avoids 4Hz polling and preserves restarting Set identity", async () => {

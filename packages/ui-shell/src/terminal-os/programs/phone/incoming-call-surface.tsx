@@ -116,6 +116,8 @@ export const incomingCallStyles = `
 .terminal-os .incoming-call-screen-top { flex: 0 1 46%; min-height: 0; overflow: auto; width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); align-content: safe center; gap: calc(var(--density-gap) * 2.5); justify-items: center; text-align: center; }
 .terminal-os .incoming-call-screen-badge { display: grid; place-items: center; width: calc(var(--px) * 64); height: calc(var(--px) * 64); border-radius: calc(var(--px) * 999); border: var(--rule); background: var(--panel); color: var(--ink); }
 .terminal-os .incoming-call-screen-badge > .icon { width: calc(var(--px) * 28); height: calc(var(--px) * 28); }
+.terminal-os .incoming-call-screen-badge[data-known-caller] { border: 0; }
+.terminal-os .incoming-call-screen-badge[data-known-caller] > .contacts-avatar { width: 100%; height: 100%; }
 .terminal-os .incoming-call-screen-head { display: grid; width: 100%; min-width: 0; gap: var(--density-gap); }
 .terminal-os .incoming-call-screen-kicker { color: var(--ink); font-weight: 500; }
 .terminal-os dialog.call-layer.incoming-call-screen[data-agent-call-fullscreen][open] { padding-inline: calc(var(--density-gap) * 2); padding-bottom: calc(24 * var(--px) + env(safe-area-inset-bottom, 0px)); }
@@ -879,6 +881,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
       {activeFullIncoming && activeFullIncoming.card.kind === "needs_you" ? (() => {
         const { interaction } = activeFullIncoming.card
         const caller = displayParty(interaction.call?.contactName, interaction.call?.number)
+        const contactName = interaction.call?.contactName?.trim()
         const pending = pendingKeys.has(activeFullIncoming.key) || !activeFullIncoming.answerable
         const decline = interaction.choices.find(choice => choice.id === "decline" || choice.style === "danger")
         const answer = interaction.choices.find(choice => choice.id === "answer" || choice.style === "primary")
@@ -904,8 +907,8 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
             data-over-lock={locked ? "true" : undefined}
           >
             <div className="incoming-call-screen-top" data-incoming-call-caller>
-              <div className="incoming-call-screen-badge" aria-hidden="true">
-                <Icon name="phone" />
+              <div className="incoming-call-screen-badge" data-known-caller={contactName ? "true" : undefined} aria-hidden="true">
+                {contactName ? <CallerAvatar name={contactName} /> : <Icon name="phone" />}
               </div>
               <div className="incoming-call-screen-head">
                 <CallerHeading name={caller} />
