@@ -304,6 +304,8 @@ impl CallTranscriber for ScriptedTranscriber {
 #[derive(Default)]
 pub struct RecordingTts {
     pub calls: Mutex<Vec<String>>,
+    /// Clips attempted while [`Self::broken`] was set.
+    pub failed_calls: Mutex<Vec<String>>,
     /// What the call has loaded, in order.
     pub loads: Mutex<Vec<&'static str>>,
     /// Synthesis fails from now on (a broken voice).
@@ -335,6 +337,7 @@ impl TtsEngine for RecordingTts {
         text: &str,
     ) -> Result<SynthesizedAudio, DaemonError> {
         if self.broken.load(std::sync::atomic::Ordering::SeqCst) {
+            self.failed_calls.lock().unwrap().push(text.to_string());
             return Err(super::refuse(
                 "calls_tts_failed",
                 "the voice is broken",

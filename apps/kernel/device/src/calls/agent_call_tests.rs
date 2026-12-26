@@ -749,15 +749,115 @@ async fn a_broken_voice_ends_the_agents_call() {
         .agent_answers("+491701234567", "Take a message.", None)
         .await;
     phone.caller_starts(&conversation).await;
+
+    let wait_failed_count = |expected: usize| {
+        let tts = phone.voice.tts.clone();
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while tts.failed_calls.lock().unwrap().len() < expected {
+                assert!(
+                    Instant::now() < deadline,
+                    "expected {expected} failed TTS attempts, saw {:?}",
+                    tts.failed_calls.lock().unwrap()
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+
+    // 1. A single transient clip failure keeps the call open: the caller hears silence (no
+    //    partial or corrupt audio), their words still reach the agent, and a subsequent
+    //    successful clip resets the consecutive-failure streak.
     phone
         .voice
         .tts
         .broken
         .store(true, std::sync::atomic::Ordering::SeqCst);
+    let pcm_before_transient = phone.voice.sink.pcm_bytes().len();
+    let transient_turn = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak("First clip fails.", true).await })
+    };
+    wait_failed_count(1).await;
+    phone.until_quiet(&conversation).await;
+    assert_eq!(
+        phone.modem.get_call("0", &modem_call).unwrap().state,
+        ModemCallState::Active,
+        "a single transient TTS failure must not hang up the active call"
+    );
+    assert_eq!(
+        phone.voice.sink.pcm_bytes().len(),
+        pcm_before_transient,
+        "caller hears silence (zero broken PCM) when the clip fails"
+    );
+    phone.voice.caller_says("Hello, are you there?");
+    assert_eq!(
+        transient_turn.await.unwrap().0,
+        Heard::Reply("Hello, are you there?".into()),
+        "caller speech still reaches the agent after a transient clip failure"
+    );
+
+    // Recovery resets the failure streak and speaks normally.
+    phone
+        .voice
+        .tts
+        .broken
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let recovered_turn = {
+        let conversation = conversation.clone();
+        tokio::spawn(async move { conversation.speak("Yes, I am here.", true).await })
+    };
+    phone.until_spoken("Yes, I am here.").await;
+    phone.until_quiet(&conversation).await;
+    assert!(
+        phone.voice.sink.pcm_bytes().len() > pcm_before_transient,
+        "recovered voice plays audio to the caller"
+    );
+    phone.voice.caller_says("Great, thanks.");
+    assert_eq!(
+        recovered_turn.await.unwrap().0,
+        Heard::Reply("Great, thanks.".into())
+    );
+
+    // 2. A voice that stays broken across 3 consecutive clips ends the call cleanly:
+    //    failures 1 and 2 keep the call open with silence on the line; failure 3 ends it.
+    phone
+        .voice
+        .tts
+        .broken
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let pcm_before_broken = phone.voice.sink.pcm_bytes().len();
+    for (idx, caller_line) in ["Still there?", "Can you hear me?"].into_iter().enumerate() {
+        let attempt = {
+            let conversation = conversation.clone();
+            let text = format!("Broken clip {}.", idx + 1);
+            tokio::spawn(async move { conversation.speak(&text, true).await })
+        };
+        wait_failed_count(2 + idx).await;
+        phone.until_quiet(&conversation).await;
+        assert_eq!(
+            phone.modem.get_call("0", &modem_call).unwrap().state,
+            ModemCallState::Active,
+            "call remains open on broken clip {}",
+            idx + 1
+        );
+        assert_eq!(
+            phone.voice.sink.pcm_bytes().len(),
+            pcm_before_broken,
+            "caller hears silence on broken clip {}",
+            idx + 1
+        );
+        phone.voice.caller_says(caller_line);
+        assert_eq!(attempt.await.unwrap().0, Heard::Reply(caller_line.into()));
+    }
 
     let (heard, _) = conversation.speak("Can I take a message?", true).await;
-
     assert_eq!(heard, Heard::Ended(ConversationEnd::CallEnded));
+    assert_eq!(
+        phone.voice.sink.pcm_bytes().len(),
+        pcm_before_broken,
+        "no broken audio played before ending the call"
+    );
     phone
         .assert_voice_stopped(&call_id, &modem_call, &conversation)
         .await;

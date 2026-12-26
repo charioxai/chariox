@@ -1954,3 +1954,235 @@ fn row1335_alsa_sink_counts_underruns_of_an_aplay_restarted_after_barge_in() {
         "a restarted aplay has no pause behind it: its xrun is a dropout"
     );
 }
+
+struct FlakyOutageTts {
+    fail_first: AtomicUsize,
+    calls: Mutex<Vec<String>>,
+}
+
+impl TtsEngine for FlakyOutageTts {
+    fn synthesize(
+        &self,
+        _dir: &Path,
+        _voice: &VoiceSpec,
+        text: &str,
+    ) -> Result<SynthesizedAudio, DaemonError> {
+        self.calls.lock().unwrap().push(text.to_string());
+        let prev = self.fail_first.load(Ordering::SeqCst);
+        if prev > 0
+            && self
+                .fail_first
+                .compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            return Err(refuse(
+                "calls_tts_failed",
+                "simulated network outage during voice clip",
+                true,
+            ));
+        }
+        Ok(SynthesizedAudio {
+            pcm: vec![1u8; 3200],
+            sample_rate_hz: 16_000,
+        })
+    }
+
+    fn release(&self) {}
+}
+
+struct FlakyOutageTranscriber {
+    fail_first: AtomicUsize,
+    calls: AtomicUsize,
+}
+
+impl CallTranscriber for FlakyOutageTranscriber {
+    fn transcribe_16khz_pcm<'a>(&'a self, _pcm_16khz_s16le: &'a [u8]) -> CallFuture<'a, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let prev = self.fail_first.load(Ordering::SeqCst);
+        let should_fail = prev > 0
+            && self
+                .fail_first
+                .compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok();
+        Box::pin(async move {
+            if should_fail {
+                Err(refuse(
+                    "calls_stt_failed",
+                    "simulated network outage during transcription",
+                    true,
+                ))
+            } else {
+                Ok("Are you still there?".to_string())
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn failed_voice_clip_or_transcription_never_hangs_up_active_call() {
+    let dir = TestTempDir::new("chariox-r2240-clip-failure-survives");
+    let tts = Arc::new(FlakyOutageTts {
+        fail_first: AtomicUsize::new(1),
+        calls: Mutex::new(Vec::new()),
+    });
+    let transcriber = Arc::new(FlakyOutageTranscriber {
+        fail_first: AtomicUsize::new(1),
+        calls: AtomicUsize::new(0),
+    });
+    let sink = Arc::new(BufferCallAudioSink::new());
+    let cfg = CallAgentConfig::new(
+        "2240",
+        "0",
+        "+14155550199",
+        ModemCallDirection::Incoming,
+        dir.path().to_path_buf(),
+    );
+    let session = CallAgentSession::new(
+        cfg,
+        transcriber.clone(),
+        Arc::new(StaticResponder {
+            reply: Ok("Yes, I am still here.".to_string()),
+        }),
+        tts.clone(),
+        sink.clone(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture = Box::new(PacedChannelCapture {
+        rx,
+        stops: Arc::new(AtomicUsize::new(0)),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let driver = tokio::spawn(super::voice_driver::run_call_voice_duplex_owned(
+        session,
+        capture,
+        cancel.clone(),
+        ResponderOnly,
+        Some("Initial greeting that fails while offline.".to_string()),
+    ));
+
+    // Wait for initial greeting TTS attempt to fail, and verify the call loop stays alive!
+    let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while tts.calls.lock().unwrap().is_empty() && std::time::Instant::now() < wait_deadline {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(
+        !driver.is_finished(),
+        "failed greeting TTS clip must never exit and hang up an active call"
+    );
+
+    // Caller speaks once -> first STT fails during outage -> call STILL stays alive!
+    for _ in 0..(CALL_MIN_SPEECH_FRAMES + 10) {
+        let _ = tx.send(speech_frame_20ms(9000));
+    }
+    for _ in 0..(CALL_HANGOVER_FRAMES + 10) {
+        let _ = tx.send(silence_frame_20ms());
+    }
+    let stt1_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while transcriber.calls.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < stt1_deadline
+    {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(transcriber.calls.load(Ordering::SeqCst), 1);
+    assert!(
+        !driver.is_finished(),
+        "failed caller transcription must never exit and hang up an active call"
+    );
+
+    // Network returns -> caller speaks again -> transcription + TTS succeed and audio plays!
+    for _ in 0..(CALL_MIN_SPEECH_FRAMES + 10) {
+        let _ = tx.send(speech_frame_20ms(9000));
+    }
+    for _ in 0..(CALL_HANGOVER_FRAMES + 10) {
+        let _ = tx.send(silence_frame_20ms());
+    }
+    let reply_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while sink.pcm_bytes().is_empty() && std::time::Instant::now() < reply_deadline {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        !sink.pcm_bytes().is_empty(),
+        "voice must recover on the same call once TTS/STT works again"
+    );
+
+    cancel.store(true, Ordering::Release);
+    drop(tx);
+    let summary = driver
+        .await
+        .unwrap()
+        .expect("driver exits cleanly on cancel");
+    assert!(summary.cancelled);
+    assert_eq!(summary.turns_completed, 1);
+}
+
+#[tokio::test]
+async fn voice_staying_broken_past_timeout_ends_active_call() {
+    let dir = TestTempDir::new("chariox-r2498-broken-voice-timeout");
+    let tts = Arc::new(FlakyOutageTts {
+        fail_first: AtomicUsize::new(10),
+        calls: Mutex::new(Vec::new()),
+    });
+    let transcriber = Arc::new(FlakyOutageTranscriber {
+        fail_first: AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let sink = Arc::new(BufferCallAudioSink::new());
+    let cfg = CallAgentConfig::new(
+        "2498-timeout",
+        "0",
+        "+14155550199",
+        ModemCallDirection::Incoming,
+        dir.path().to_path_buf(),
+    );
+    let session = CallAgentSession::new(
+        cfg,
+        transcriber,
+        Arc::new(StaticResponder {
+            reply: Ok("Unreachable".to_string()),
+        }),
+        tts.clone(),
+        sink.clone(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture = Box::new(PacedChannelCapture {
+        rx,
+        stops: Arc::new(AtomicUsize::new(0)),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let driver = tokio::spawn(
+        super::voice_driver::run_call_voice_duplex_owned_with_broken_voice_timeout(
+            session,
+            capture,
+            cancel,
+            ResponderOnly,
+            Some("Greeting that fails and never recovers.".to_string()),
+            std::time::Duration::from_millis(120),
+        ),
+    );
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !driver.is_finished() && std::time::Instant::now() < deadline {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        driver.is_finished(),
+        "a voice that stays broken past the timeout must end the call even without another reply"
+    );
+    let err = driver
+        .await
+        .unwrap()
+        .expect_err("broken voice past timeout must return Err to end the call");
+    assert!(
+        err.to_string().contains("stayed broken"),
+        "expected broken-voice error, got: {err}"
+    );
+    assert!(
+        sink.pcm_bytes().is_empty(),
+        "no broken audio should be written to the line"
+    );
+}
