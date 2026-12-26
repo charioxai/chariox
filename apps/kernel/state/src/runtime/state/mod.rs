@@ -413,6 +413,7 @@ pub struct KernelRuntimeState {
     pub unpaired_peer_follow_settlements: lifecycle_sweep_flight::SweepFlight,
     /// The work the lifecycle sweep started for a task and does not wait for, once per task and kind.
     pub task_work: task_work_flight::TaskWorkFlight,
+    pub prompt_abort_cleanup_notices: prompt_abort_settlement_runtime::PromptAbortCleanupNotices,
     pub trigger_firings: agent_trigger_firings::TriggerFirings,
     /// What the person granted with "Allow for this session" on Claude permission prompts, per
     /// agent, so a restarted Claude process starts with it again.
@@ -1567,6 +1568,7 @@ impl KernelRuntimeState {
             peer_outcomes_owed_now: Default::default(),
             unpaired_peer_follow_settlements: Default::default(),
             task_work: Default::default(),
+            prompt_abort_cleanup_notices: Default::default(),
             trigger_firings: Default::default(),
             claude_session_grants: claude_permission_rules::StandingGrants::default(),
             terminal_input_grants: agent_grants::AgentGrants::default(),

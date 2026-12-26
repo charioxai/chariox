@@ -2801,3 +2801,324 @@ fn assert_cancelled_tool_history(runtime: &KernelRuntimeState, session_id: &str)
         "{rows:?}"
     );
 }
+
+async fn setup_completed_prompt_abort_cleanup_fixture(
+    label: &str,
+) -> (
+    crate::test_support::TestWorktree,
+    Arc<Mutex<DaemonApp>>,
+    InertPtyCleanup,
+    KernelRuntimeState,
+    String,
+    String,
+    crate::app::KernelPromptAbortDispatch,
+    crate::pty::PtyRetirementHold,
+) {
+    let worktree = crate::test_support::TestWorktree::new(label);
+    let mut config = crate::DaemonConfig::for_tests();
+    config.room_agent_tools = true;
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            format!("{label}-client"),
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let mut run = crate::provider::RuntimeProviderRun::from_control_capability_inference(
+        format!("{label}-provider"),
+        session.id().into(),
+        Some(agent.id().into()),
+        "claude".into(),
+    );
+    run.mark_running();
+    spawn_inert_pty_for_run(&mut app, run.id());
+    let hold = app.pty_mut().hold_retirement_for_test(run.id()).unwrap();
+    app.providers_mut().insert_run_for_test(run.clone());
+    app.sessions
+        .set_active_provider_run(session.id(), Some(run.id().to_string()))
+        .unwrap();
+    let prompt = crate::session::PromptQueueItem::new(
+        format!("{label}-prompt"),
+        attachment.id(),
+        agent.id(),
+        "run while stopped",
+        crate::session::PromptStatus::Queued,
+    );
+    app.prompt_owner_submit_prepared_prompt(session.id(), prompt, false)
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let cleanup = InertPtyCleanup {
+        app: app.clone(),
+        provider_run_id: run.id().into(),
+    };
+    let runtime = owned_runtime_state(&app).await;
+    let cancellation = runtime
+        .owned
+        .cancel_local_prompt(session.id(), agent.id(), attachment.id())
+        .unwrap()
+        .unwrap();
+    let dispatch = cancellation.dispatch.unwrap();
+    (
+        worktree,
+        app,
+        cleanup,
+        runtime,
+        session.id().into(),
+        agent.id().into(),
+        dispatch,
+        hold,
+    )
+}
+
+fn count_session_notices(runtime: &KernelRuntimeState, session_id: &str, text: &str) -> usize {
+    runtime
+        .owned
+        .operational_history_store
+        .query_events(crate::history::HistoryEventQuery {
+            session_id: Some(session_id.into()),
+            kind: Some("notice".into()),
+            text: Some(text.into()),
+            ..Default::default()
+        })
+        .unwrap()
+        .len()
+}
+
+#[tokio::test]
+async fn completed_prompt_abort_retries_pending_cleanup_quietly() {
+    const SLOW: &str = "Stopping the provider is taking longer than usual";
+    const FAILED: &str = "Provider cancellation cleanup failed";
+    let (_worktree, _app, _cleanup, runtime, session_id, agent_id, dispatch, hold) =
+        setup_completed_prompt_abort_cleanup_fixture("completed-abort-quiet").await;
+
+    runtime.spawn_workflow_prompt_dispatches(crate::runtime::state::WorkflowPromptDispatches {
+        completed_prompt_aborts: vec![dispatch],
+        ..Default::default()
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while hold.attempts() < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("completed_prompt_aborts should retry pending cleanup");
+
+    assert_eq!(
+        count_session_notices(&runtime, &session_id, FAILED),
+        0,
+        "a pending cleanup retry must not report a cancellation failure"
+    );
+    assert_eq!(
+        count_session_notices(&runtime, &session_id, SLOW),
+        0,
+        "a fast pending cleanup must not report slow cleanup before the threshold"
+    );
+    assert_eq!(
+        runtime
+            .owned
+            .session_snapshot(&session_id)
+            .unwrap()
+            .active_prompt_for_agent(&agent_id)
+            .map(|prompt| prompt.status()),
+        Some(crate::session::PromptStatus::Cancelling),
+        "pending cleanup must keep the prompt cancelling until reap succeeds"
+    );
+
+    hold.release();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while runtime
+            .owned
+            .session_snapshot(&session_id)
+            .unwrap()
+            .active_prompt_for_agent(&agent_id)
+            .is_some()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("released cleanup must finish settling the cancelled prompt");
+
+    assert_eq!(count_session_notices(&runtime, &session_id, FAILED), 0);
+    assert_eq!(count_session_notices(&runtime, &session_id, SLOW), 0);
+}
+
+#[tokio::test]
+async fn completed_prompt_abort_reports_slow_cleanup_once_across_concurrent_finishers() {
+    const SLOW: &str = "Stopping the provider is taking longer than usual";
+    const FAILED: &str = "Provider cancellation cleanup failed";
+    let (_worktree, _app, _cleanup, runtime, session_id, agent_id, dispatch, hold) =
+        setup_completed_prompt_abort_cleanup_fixture("completed-abort-slow").await;
+
+    runtime.spawn_workflow_prompt_dispatches(crate::runtime::state::WorkflowPromptDispatches {
+        completed_prompt_aborts: vec![dispatch.clone(), dispatch],
+        ..Default::default()
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        while count_session_notices(&runtime, &session_id, SLOW) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("pending cleanup past the threshold must report slow cleanup");
+
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert_eq!(
+        count_session_notices(&runtime, &session_id, SLOW),
+        1,
+        "concurrent finishers must emit the slow cleanup notice only once"
+    );
+    assert_eq!(
+        count_session_notices(&runtime, &session_id, FAILED),
+        0,
+        "a slow pending cleanup must never emit a failure notice"
+    );
+
+    hold.release();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while runtime
+            .owned
+            .session_snapshot(&session_id)
+            .unwrap()
+            .active_prompt_for_agent(&agent_id)
+            .is_some()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("released cleanup must finish settling the cancelled prompt");
+
+    assert_eq!(count_session_notices(&runtime, &session_id, SLOW), 1);
+    assert_eq!(count_session_notices(&runtime, &session_id, FAILED), 0);
+}
+
+#[tokio::test]
+async fn completed_prompt_abort_reports_non_retryable_cleanup_failure_once() {
+    const SLOW: &str = "Stopping the provider is taking longer than usual";
+    const FAILED: &str = "Provider cancellation cleanup failed";
+    let (_worktree, _app, _cleanup, runtime, session_id, agent_id, dispatch, hold) =
+        setup_completed_prompt_abort_cleanup_fixture("completed-abort-failed").await;
+    hold.fail(true);
+
+    runtime.spawn_workflow_prompt_dispatches(crate::runtime::state::WorkflowPromptDispatches {
+        completed_prompt_aborts: vec![dispatch.clone(), dispatch],
+        ..Default::default()
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while hold.attempts() < 3 || count_session_notices(&runtime, &session_id, FAILED) == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a real cleanup error must be reported");
+
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    assert_eq!(
+        count_session_notices(&runtime, &session_id, FAILED),
+        1,
+        "a real cleanup error must be reported once across retries and concurrent finishers"
+    );
+    assert_eq!(count_session_notices(&runtime, &session_id, SLOW), 0);
+
+    hold.fail(false);
+    hold.release();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while runtime
+            .owned
+            .session_snapshot(&session_id)
+            .unwrap()
+            .active_prompt_for_agent(&agent_id)
+            .is_some()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("released cleanup must finish settling the cancelled prompt");
+
+    assert_eq!(count_session_notices(&runtime, &session_id, FAILED), 1);
+}
+
+#[tokio::test]
+async fn completed_prompt_abort_retries_pending_output_publication_quietly() {
+    const SLOW: &str = "Stopping the provider is taking longer than usual";
+    const FAILED: &str = "Provider cancellation cleanup failed";
+    let (_worktree, _app, _cleanup, runtime, session_id, agent_id, dispatch, hold) =
+        setup_completed_prompt_abort_cleanup_fixture("completed-abort-output-handoff").await;
+    // Allow physical process retirement immediately while holding a pending output batch
+    // so finish_owned_prompt_abort returns "received provider output is still awaiting
+    // history publication" until the publication claim is released.
+    hold.release();
+    runtime
+        .owned
+        .provider_store
+        .write()
+        .push_finished_structured_output_poll_for_test(
+            dispatch.provider_run_id.clone(),
+            Ok(Some(Default::default())),
+        );
+    let publication_guard = runtime
+        .owned
+        .provider_store
+        .drain_finished_structured_output_poll_jobs_for_run(&dispatch.provider_run_id);
+    assert_eq!(publication_guard.len(), 1);
+    assert!(
+        runtime
+            .owned
+            .provider_store
+            .output_publication_pending(&dispatch.provider_run_id),
+        "held output poll publication must keep output_publication_pending true"
+    );
+
+    runtime.spawn_workflow_prompt_dispatches(crate::runtime::state::WorkflowPromptDispatches {
+        completed_prompt_aborts: vec![dispatch],
+        ..Default::default()
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert_eq!(
+        count_session_notices(&runtime, &session_id, FAILED),
+        0,
+        "pending output publication during Stop cleanup must not report a cancellation failure"
+    );
+    assert_eq!(
+        count_session_notices(&runtime, &session_id, SLOW),
+        0,
+        "a fast output publication handoff must not report slow cleanup"
+    );
+    assert_eq!(
+        runtime
+            .owned
+            .session_snapshot(&session_id)
+            .unwrap()
+            .active_prompt_for_agent(&agent_id)
+            .map(|prompt| prompt.status()),
+        Some(crate::session::PromptStatus::Cancelling)
+    );
+
+    drop(publication_guard);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while runtime
+            .owned
+            .session_snapshot(&session_id)
+            .unwrap()
+            .active_prompt_for_agent(&agent_id)
+            .is_some()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("releasing output publication must finish settling the cancelled prompt");
+
+    assert_eq!(count_session_notices(&runtime, &session_id, FAILED), 0);
+    assert_eq!(count_session_notices(&runtime, &session_id, SLOW), 0);
+}
