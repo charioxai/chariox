@@ -216,7 +216,22 @@ fn an_export_saves_straight_to_downloads_for_person_or_agent_and_refuses_unsolic
 
     let fixture = Fixture::new(Mode::Ready);
     let downloads = crate::test_support::TestTempDir::new("chariox-r2248-export-downloads");
-    let previous = std::env::var_os("CHARIOX_DOWNLOADS_DIR");
+    struct EnvVarGuard {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+    let _downloads_env = EnvVarGuard {
+        key: "CHARIOX_DOWNLOADS_DIR",
+        previous: std::env::var_os("CHARIOX_DOWNLOADS_DIR"),
+    };
     std::env::set_var("CHARIOX_DOWNLOADS_DIR", downloads.path());
     fixture.runtime.block_on(async {
         let mut peer = TestPeer::start(fixture.service());
@@ -308,10 +323,6 @@ fn an_export_saves_straight_to_downloads_for_person_or_agent_and_refuses_unsolic
             .iter()
             .any(|notice| notice.body.as_deref() == Some("fixture-file (2)")));
     });
-    match previous {
-        Some(value) => std::env::set_var("CHARIOX_DOWNLOADS_DIR", value),
-        None => std::env::remove_var("CHARIOX_DOWNLOADS_DIR"),
-    }
 }
 
 #[test]

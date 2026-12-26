@@ -23,6 +23,10 @@ export async function writeAppClipboard(input: unknown, page: Document): Promise
   if (!clipboard || typeof clipboard.writeText !== "function") {
     throw coded("CLIPBOARD_UNAVAILABLE", "The clipboard is unavailable on this device")
   }
-  await clipboard.writeText(text)
+  try {
+    await clipboard.writeText(text)
+  } catch {
+    throw coded("CLIPBOARD_UNAVAILABLE", "The clipboard could not be updated")
+  }
   return { state: "copied" }
 }

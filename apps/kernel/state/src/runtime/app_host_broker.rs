@@ -5,10 +5,15 @@
 use super::{app_approved_operations::ApprovedOperations, state::Acting};
 use crate::local::AppHostAction;
 use chariox_app_runtime::{
-    app_outbox::EventCatalog, wire::RemoteError, worker_peer::BrokerRequest,
+    app_catalog::{Actor, CallerContext},
+    app_outbox::EventCatalog,
+    wire::RemoteError,
+    worker_peer::BrokerRequest,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::io::Write;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use tokio::sync::Semaphore;
 
@@ -57,9 +62,12 @@ impl AppHostBroker {
         &self,
         method: &str,
         params: Value,
+        caller: &CallerContext,
         authority: super::app_view_authority::AppViewAuthority,
         budget: super::app_operation_budget::AppOperationBudget,
     ) -> Result<Value, RemoteError> {
+        let caller_value = caller_context_value(caller);
+        authorize_host_callers(std::slice::from_ref(&caller_value), method)?;
         self.request_admitted(method, params, Some((authority, budget)))
             .await
     }
@@ -90,12 +98,110 @@ impl AppHostBroker {
                 })
                 .map_err(|err| error(&err.code))?;
         }
+        let action_to_run = action.clone();
+        tokio::task::spawn_blocking(move || execute_host_action(&action_to_run))
+            .await
+            .map_err(|_| error("HOST_ACTION_FAILED"))??;
         let operation_id = format!("host-action-{:032x}", rand::random::<u128>());
         Ok(json!({
             "operationId": operation_id,
             "state": "accepted",
             "action": action,
         }))
+    }
+}
+
+fn caller_context_value(caller: &CallerContext) -> Value {
+    match &caller.actor {
+        Actor::Human(id) => json!({
+            "kind": "human",
+            "id": id,
+            "operation_id": caller.operation_id,
+        }),
+        Actor::Agent(id) => json!({
+            "kind": "agent",
+            "id": id,
+            "operation_id": caller.operation_id,
+        }),
+        Actor::Background(_) => json!({
+            "kind": "background",
+            "operation_id": caller.operation_id,
+        }),
+    }
+}
+
+fn execute_host_action(action: &AppHostAction) -> Result<(), RemoteError> {
+    match action {
+        AppHostAction::ClipboardWrite { text } => write_host_clipboard(text),
+        AppHostAction::OpenLink { url } => open_host_link(url),
+    }
+}
+
+fn write_host_clipboard(text: &str) -> Result<(), RemoteError> {
+    let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        &[
+            ("wl-copy", &[]),
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+        ]
+    } else {
+        &[
+            ("xclip", &["-selection", "clipboard"]),
+            ("xsel", &["--clipboard", "--input"]),
+            ("wl-copy", &[]),
+        ]
+    };
+    for (program, args) in candidates {
+        let mut child = match Command::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => continue,
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            if stdin.write_all(text.as_bytes()).is_err() {
+                let _ = child.wait();
+                continue;
+            }
+        }
+        if child.wait().is_ok_and(|status| status.success()) {
+            return Ok(());
+        }
+    }
+    Err(RemoteError {
+        code: "CLIPBOARD_UNAVAILABLE".into(),
+        message: "The host clipboard is unavailable on this machine.".into(),
+        retryable: Some(false),
+    })
+}
+
+fn open_host_link(url: &str) -> Result<(), RemoteError> {
+    let program = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let ok = Command::new(program)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if ok {
+        Ok(())
+    } else {
+        Err(RemoteError {
+            code: "LINK_NOT_OPENED".into(),
+            message: "The link could not be opened on this host.".into(),
+            retryable: Some(false),
+        })
     }
 }
 
@@ -278,5 +384,112 @@ mod tests {
                 "APPROVAL_REQUIRED"
             );
         }
+        assert_eq!(
+            authorize_host_callers(
+                &[caller_context_value(&CallerContext {
+                    actor: Actor::Background("cron".into()),
+                    room_id: None,
+                    operation_id: "bg-1".into(),
+                    task_id: None,
+                    turn_id: None,
+                })],
+                "host.open_link"
+            )
+            .unwrap_err()
+            .code,
+            "APPROVAL_REQUIRED"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn host_actions_execute_on_host_and_fail_explicitly_when_unavailable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct PathGuard(Option<std::ffi::OsString>);
+        impl Drop for PathGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(val) => std::env::set_var("PATH", val),
+                    None => std::env::remove_var("PATH"),
+                }
+            }
+        }
+
+        let dir = crate::test_support::TestTempDir::new("chariox-r2248-host-exec");
+        let copied_file = dir.path().join("copied.txt");
+        let opened_file = dir.path().join("opened.txt");
+
+        let clip_script = if cfg!(target_os = "macos") {
+            "pbcopy"
+        } else {
+            "wl-copy"
+        };
+        let open_script = if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+
+        let clip_bin = dir.path().join(clip_script);
+        std::fs::write(
+            &clip_bin,
+            format!(
+                "#!/bin/sh\nPATH=/usr/bin:/bin\ncat > '{}'\n",
+                copied_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&clip_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let open_bin = dir.path().join(open_script);
+        std::fs::write(
+            &open_bin,
+            format!(
+                "#!/bin/sh\nPATH=/usr/bin:/bin\nprintf '%s' \"$1\" > '{}'\n",
+                opened_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&open_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _guard = PathGuard(std::env::var_os("PATH"));
+        std::env::set_var("PATH", dir.path());
+
+        execute_host_action(&AppHostAction::ClipboardWrite {
+            text: "agent copied payload".into(),
+        })
+        .expect("host clipboard write must succeed when OS clipboard tool works");
+        assert_eq!(
+            std::fs::read_to_string(&copied_file).unwrap(),
+            "agent copied payload"
+        );
+
+        execute_host_action(&AppHostAction::OpenLink {
+            url: "https://example.org/docs".into(),
+        })
+        .expect("host link open must succeed when OS opener works");
+        assert_eq!(
+            std::fs::read_to_string(&opened_file).unwrap(),
+            "https://example.org/docs"
+        );
+
+        // When no host tool exists on PATH, fail explicitly instead of silently succeeding.
+        let empty = crate::test_support::TestTempDir::new("chariox-r2248-host-empty");
+        std::env::set_var("PATH", empty.path());
+        assert_eq!(
+            execute_host_action(&AppHostAction::ClipboardWrite { text: "x".into() })
+                .unwrap_err()
+                .code,
+            "CLIPBOARD_UNAVAILABLE"
+        );
+        assert_eq!(
+            execute_host_action(&AppHostAction::OpenLink {
+                url: "https://example.org/".into()
+            })
+            .unwrap_err()
+            .code,
+            "LINK_NOT_OPENED"
+        );
     }
 }

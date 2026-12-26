@@ -142,13 +142,21 @@ impl KernelRuntimeState {
             )));
         }
         if matches!(tool, "host.clipboard_write" | "host.open_link") {
+            let turn = caller.agent().and_then(|agent| self.view_agent_turn(agent));
+            let caller_context = view_caller(binding, caller, turn);
             let result = crate::runtime::app_host_broker::AppHostBroker::new(
                 self.owned.durable_state_store.clone(),
                 binding.owner.clone(),
                 lease.catalog().clone(),
                 self.app_control().admission(),
             )
-            .request_view(tool, input, authority.clone(), operation_budget)
+            .request_view(
+                tool,
+                input,
+                &caller_context,
+                authority.clone(),
+                operation_budget,
+            )
             .await
             .map_err(|error| {
                 let err = view_error(&error.code, &error.message);

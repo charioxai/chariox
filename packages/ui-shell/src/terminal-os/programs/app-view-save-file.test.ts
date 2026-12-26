@@ -40,7 +40,7 @@ test("without a click nothing is saved, and a new click ends the file before", (
   assert.deepEqual(saved, ["b.txt"])
 })
 
-test("only a Chariox-signed App saves at once; any other App's file goes to the machine", async () => {
+test("an App saves locally when onSaveFile is wired and falls back to the machine otherwise", async () => {
   const machine: string[] = []
   const call = async (method: string) => { machine.push(method); return {} }
   const chrome = { onSetFooter: () => {}, onSetAgentPane: () => {} }

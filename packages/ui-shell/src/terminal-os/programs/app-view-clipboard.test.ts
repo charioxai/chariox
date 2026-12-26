@@ -36,6 +36,18 @@ test("without a click nothing is copied and an error is returned", async () => {
   assert.deepEqual(copied, [])
 })
 
+test("browser clipboard write failure maps to CLIPBOARD_UNAVAILABLE", async () => {
+  const page = {
+    defaultView: {
+      navigator: {
+        userActivation: { isActive: true },
+        clipboard: { writeText: async () => { throw new Error("NotAllowedError") } },
+      },
+    },
+  } as unknown as Document
+  await assert.rejects(writeAppClipboard({ text: "hello" }, page), { code: "CLIPBOARD_UNAVAILABLE" })
+})
+
 test("chrome bridge routes host.clipboard_write locally when onClipboardWrite is wired", async () => {
   const machine: string[] = [], copied: unknown[] = []
   const call = async (method: string) => { machine.push(method); return { state: "accepted" } }
