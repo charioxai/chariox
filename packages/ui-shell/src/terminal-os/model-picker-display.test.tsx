@@ -18,6 +18,7 @@ import {
   type ProviderRegistryEntry,
 } from "@chariox/terminal-domain"
 
+import { useAgentSettings } from "./agent-settings.js"
 import { ModelChooser } from "./model-chooser.js"
 import PhoneModelSheet from "./phone-model-sheet.js"
 
@@ -234,4 +235,64 @@ test("Row 1167: PhoneModelSheet renders clean display names with zero raw model 
     assert.equal(scrim.parentElement, host); assert.equal(scrim.dataset.leaving, ""); assert.equal(scrim.inert, true); assert.equal(scrim.style.height, "300px")
     scrim.dispatchEvent(new window.Event("animationend")); assert.equal(scrim.isConnected, false)
   } finally { window.matchMedia = before }
+})
+
+test("Row 2589: prompt bar model label preserves exact catalog display casing (MiMo V2.6 Flash Free and mixed-case catalog names)", async t => {
+  const previous = registeredProviders()
+  clearProviderRegistry()
+  setProviderRegistry(stagingRegistry)
+  t.after(() => {
+    clearProviderRegistry()
+    setProviderRegistry(previous)
+  })
+
+  const kernelId = "k1" as KernelId
+  const catalog: ProviderCatalog = {
+    connected: ["opencode"],
+    default: { opencode: "mimo-v2.6-flash-free" },
+    all: [{
+      id: "opencode",
+      name: "OpenCode Zen",
+      models: {
+        "mimo-v2.6-flash-free": { id: "mimo-v2.6-flash-free", name: "MiMo V2.6 Flash Free", status: "active", variants: {} },
+        "customx-v1": { id: "customx-v1", name: "CustomX V1", status: "active", variants: {} },
+      },
+    }],
+  }
+  const launch: KernelLaunch = {
+    target: { workspace_id: "/repo", worktree_id: "/repo", directory: "/repo", repository_state: "ready" },
+    defaults: { provider: "opencode", model: "opencode/mimo-v2.6-flash-free", effort: "" },
+    catalog: { catalog, accounts: null, revisions: null },
+    projects: [{ id: "p1", name: "Main", kind: "default", workspace_id: "/repo", status: "active" }],
+    worktrees: { workspaceId: "/repo", list: [{ path: "/repo", branch: "main", label: null, current: true }], empty: false },
+  }
+  const makeStore = <T,>(value: T) => ({ get: () => value, subscribe: () => () => {} })
+  const makeNav = (model: string) => {
+    const config = { provider: "opencode", model, accountProfile: "default", effort: "", mode: "build", permission: "yolo", worktree: "/repo", workspaceId: "/repo" }
+    return ({
+      kernels: makeStore({ byId: { [kernelId]: { id: kernelId, name: "ns3042610", machineName: "ns3042610", connectivity: { state: "connected", protocol: 1103 } } }, order: [kernelId] }),
+      launch: makeStore({ byKernel: { [kernelId]: launch } }),
+      warmLaunch: () => {},
+      rememberAgentConfiguration: () => {},
+      prompts: {
+        configurationSnapshot: () => config,
+        configuration: async () => config,
+        withPendingSettings: (_agent: unknown, current: unknown) => current,
+        pendingSettings: makeStore(new Map()),
+        afterTurn: makeStore(new Map()),
+        configurationChanges: makeStore(null),
+        appliesAfterTurn: () => false,
+      },
+    } as unknown as Navigator)
+  }
+
+  function Probe({ model }: { readonly model: string }) {
+    const settings = useAgentSettings(makeNav(model), { kernelId, sessionId: "r1", agentId: "a1" })
+    return <span data-model-label>{settings.label("model")}</span>
+  }
+
+  const view = render(<Probe model="opencode/mimo-v2.6-flash-free" />)
+  assert.equal(view.container.querySelector("[data-model-label]")?.textContent, "MiMo V2.6 Flash Free")
+  view.rerender(<Probe model="opencode/customx-v1" />)
+  assert.equal(view.container.querySelector("[data-model-label]")?.textContent, "CustomX V1")
 })

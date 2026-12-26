@@ -1,5 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { catalogModelDisplayName, type ProviderCatalog } from "@chariox/terminal-domain"
+
 type TerminalRuntimeNoticeEffect = "failure" | "info"
 
 const terminalFailureNoticePatterns = [
@@ -26,7 +28,7 @@ const terminalTaskStatusNoticePatterns = [
   /^.+: Worker connection (?:uncertain\. (?:Chariox|The kernel) is checking for reconnection\.|restored\.)$/i,
   // A change of the agent's own settings: "Model changed to X, continuing." or "Model changes to X when this turn ends."
   /^(?:provider|account|model|effort|mode|permission|directory) changed to .+(?:, continuing)?\.$/i,
-  /^(?:provider|account|model|effort|mode|permission|directory) changes to .+ when this turn ends\.$/i,
+  /^(?:provider|account|model|effort|mode|permission|directory) changes to .+ when (?:this turn|its background command) ends\.$/i,
   // Row 1809: an agent lost an account whose sign-in never worked.
   /^Account ".+" could not sign in and was removed\. /,
   // Row 325: turn-less Room and workspace notices from the kernel.
@@ -79,9 +81,15 @@ export function terminalRuntimeNoticeShouldRenderInAgentPane(message: string): b
     && !terminalPaneSuppressedNoticePatterns.some((pattern) => pattern.test(trimmed))
 }
 
-/** The machine names a permission by its stored value; the menus call the two "Full access" and "Ask first". */
-export function terminalRuntimeNoticeText(message: string): string {
-  return message.replace(/\b(permission change[ds] to )(yolo|required)\b/gi, (_, words: string, value: string) => words + (value.toLowerCase() === "yolo" ? "Full access" : "Ask first"))
+const settingsChangeNoticePattern = /^(?:provider|account|model|effort|mode|permission|directory) change[ds] to /i
+
+/** Present a settings-change notice in the words of the menus: clean model display names, permission labels, and no redundant "by you". */
+export function terminalRuntimeNoticeText(message: string, catalog?: ProviderCatalog | null): string {
+  if (!settingsChangeNoticePattern.test(message.trim())) return message
+  return message
+    .replace(/\b(permission change[ds] to )(yolo|required)\b/gi, (_, words: string, value: string) => words + (value.toLowerCase() === "yolo" ? "Full access" : "Ask first"))
+    .replace(/\b(model change[ds] to )([^\s,]+?)(?=(?:, | by | when |\.$|$))/gi, (_, words: string, value: string) => words + catalogModelDisplayName(catalog, value))
+    .replace(/ by you(?=(?: when (?:this turn|its background command) ends|, continuing)?\.$)/, "")
 }
 
 export function terminalRuntimeNoticeIsTaskStatus(message: string): boolean {

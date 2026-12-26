@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react"
-import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, backendExecutionModeLabel, defaultKernel, formatServiceTierLabel, launchCatalogScopeKey, launchOf, listedKernelIds, modelDisplayName, modelIdForBackend, normalizeBackendProviderId, selectConfiguredModel, kernelEntrySupportsServiceTier, type AccessMode, type BackendProviderId, type KernelId, type LaunchState, type Navigator, type NewRoomPicks, type NewRoomRowKey } from "@chariox/terminal-domain"
+import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, backendExecutionModeLabel, catalogModelDisplayName, defaultKernel, formatServiceTierLabel, launchCatalogScopeKey, launchOf, listedKernelIds, modelIdForBackend, normalizeBackendProviderId, selectConfiguredModel, kernelEntrySupportsServiceTier, type AccessMode, type BackendProviderId, type KernelId, type LaunchState, type Navigator, type NewRoomPicks, type NewRoomRowKey } from "@chariox/terminal-domain"
 import { accessModeIcon, renderAccessChoice } from "./agent-settings.js"
 import { Icon } from "./icon.js"
 import { ModelChooser, OptionChooser, VariantChooser } from "./lazy-surfaces.js"
@@ -123,7 +123,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
   const modeLabel = provider ? backendExecutionModeLabel(provider) : null
 
   if (phone) {
-    const modelLabel = modelRow.display === null ? (loading ? "Loading…" : modelRow.label) : (modelRow.value ? modelDisplayName(modelRow.value) : modelRow.display)
+    const modelLabel = modelRow.display === null ? (loading ? "Loading…" : modelRow.label) : (modelRow.value ? catalogModelDisplayName(launch.catalog?.catalog, modelRow.value, provider) : modelRow.display)
     const effortSummary = variantRow.value || (activeServiceTier && activeServiceTier !== "standard" ? formatServiceTierLabel([], activeServiceTier) : null)
     const summary = assistantMode ? "" : [accessModeLabel(access), effortSummary].filter(Boolean).join(" / ")
     const ariaDetails = [modeLabel, summary].filter(Boolean).join(" · ")
@@ -176,7 +176,7 @@ export const NewRoomPromptSettings = memo(function NewRoomPromptSettings({ navig
       const speedLabel = key === "variant" && activeServiceTier && activeServiceTier !== "standard" ? formatServiceTierLabel([], activeServiceTier) : null
       const baseVariant = row.display === null ? (loading ? "Loading…" : row.label) : row.value || row.display
       const display = row.display === null ? (loading ? "Loading…" : row.label)
-        : key === "model" ? (row.value ? modelDisplayName(row.value) : row.display)
+        : key === "model" ? (row.value ? catalogModelDisplayName(launch.catalog?.catalog, row.value, provider) : row.display)
         : key === "workspace" ? baseName(row.display)
         : key === "variant" ? (speedLabel ? (row.value ? `${row.value} · ${speedLabel}` : speedLabel) : baseVariant)
         : row.display

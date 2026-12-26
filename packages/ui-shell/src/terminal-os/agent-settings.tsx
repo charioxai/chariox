@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The prototype's agent settings and their choosers, shared by the pane and Prompt bar; their menu rows load with the menus (agent-setting-rows.tsx).
 import { memo, useEffect, useRef, useState, useSyncExternalStore } from "react"
-import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, AgentLeftRoom, createWorktreeValue, formatBackendProviderLabel, formatServiceTierLabel, isKernelAwayMessage, kernelEntrySupportsServiceTier, launchCatalogScopeKey, launchOf, modelDisplayName, modelIdForBackend, normalizeBackendProviderId, profileChoices, providerAccountOptionLabel, providerAccountProfilesForProvider, recognizedBackendProviderId, selectConfiguredModel, serviceTierChoices, type AccessMode, type AgentRef, type BackendProviderId, type KernelLaunch, type Navigator, type ProfileField, type PromptAgentConfiguration, type PendingSettingField } from "@chariox/terminal-domain"
+import { accessModeChoices, accessModeConfig, accessModeLabel, accessModeOf, AgentLeftRoom, catalogModelDisplayName, createWorktreeValue, formatBackendProviderLabel, formatServiceTierLabel, isKernelAwayMessage, kernelEntrySupportsServiceTier, launchCatalogScopeKey, launchOf, modelDisplayName, modelIdForBackend, normalizeBackendProviderId, profileChoices, providerAccountOptionLabel, providerAccountProfilesForProvider, recognizedBackendProviderId, selectConfiguredModel, serviceTierChoices, type AccessMode, type AgentRef, type BackendProviderId, type KernelLaunch, type Navigator, type ProfileField, type PromptAgentConfiguration, type PendingSettingField } from "@chariox/terminal-domain"
 import { ModelChooser, OptionChooser, SettingRefusalNotice, VariantChooser } from "./lazy-surfaces.js"
 import type { SettingRefusalEntry } from "./setting-refusal.js"
 import { pointerAim } from "./submenu-aim.js"
@@ -186,7 +186,7 @@ export function useAgentSettings(navigator: Navigator, agent: AgentRef, enabled 
   }
   const label = (field: AgentMenuField): string | null => {
     if (!config) return null
-    if (field === "model") return hasNamedProvider(config.provider) && config.model ? modelDisplayName(config.model) : formatBackendProviderLabel(config.provider)
+    if (field === "model") return hasNamedProvider(config.provider) && config.model ? catalogModelDisplayName(effortCatalogOf(launch, config)?.catalog ?? baseCatalogOf(launch, config.workerKernelId)?.catalog, config.model, config.provider) : formatBackendProviderLabel(config.provider)
     if (field === "effort") {
       const base = config.effort || ""
       const tier = config.serviceTier && config.serviceTier !== "standard" ? formatServiceTierLabel([], config.serviceTier) : ""

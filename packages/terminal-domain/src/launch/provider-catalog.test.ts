@@ -5,6 +5,7 @@ import test from "node:test"
 
 import { providerAccountFamily } from "./account-options.js"
 import {
+  catalogModelDisplayName,
   clearProviderRegistry,
   formatBackendProviderLabel,
   isBackendProviderId,
@@ -196,7 +197,24 @@ test("UIHC-LEAKS a model shows in a person's words, not as its raw id", () => {
   assert.equal(modelDisplayName("claude-opus-5-5-20261001"), "Opus 5.5")
   assert.equal(modelDisplayName("gpt-0-demo"), "GPT-0 Demo")
   assert.equal(modelDisplayName("opencode-go/deepseek-v4.1-flash"), "DeepSeek V4.1 Flash")
+  assert.equal(modelDisplayName("opencode/mimo-v2.6-flash-free"), "MiMo V2.6 Flash Free")
   assert.equal(modelDisplayName("sonnet"), "Sonnet")
+  const mixedCatalog: ProviderCatalog = {
+    connected: ["opencode"],
+    default: { opencode: "mimo-v2.6-flash-free" },
+    all: [{
+      id: "opencode",
+      name: "OpenCode Zen",
+      models: {
+        "mimo-v2.6-flash-free": { id: "mimo-v2.6-flash-free", name: "MiMo V2.6 Flash Free", status: "active", variants: {} },
+        "customx-v1": { id: "customx-v1", name: "CustomX V1", status: "active", variants: {} },
+      },
+    }],
+  }
+  assert.equal(catalogModelDisplayName(mixedCatalog, "opencode/mimo-v2.6-flash-free", "opencode"), "MiMo V2.6 Flash Free")
+  assert.equal(catalogModelDisplayName(mixedCatalog, "opencode/customx-v1", "opencode"), "CustomX V1")
+  assert.equal(catalogModelDisplayName(mixedCatalog, "opencode/customx-v1"), "CustomX V1")
+  assert.equal(catalogModelDisplayName(null, "opencode/mimo-v2.6-flash-free", "opencode"), "MiMo V2.6 Flash Free")
 })
 
 test("row 1167: Claude single-integer, dated, legacy, context-window, and provider-prefixed model ids format uniformly without a Claude prefix", () => {

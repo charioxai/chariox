@@ -365,10 +365,46 @@ test("Row 1643: the conversation says a permission change in the words of the me
       session={{ kernelId: "k1" as never, roomId: "r1" } as never}
     />,
   )
-  assert.match(html, /data-room-notices[^]*Permission changed to Full access by you\./, "older history, above the turns")
-  assert.match(html, /Permission changed to Ask first by you\./, "inside a turn")
+  assert.match(html, /data-room-notices[^]*Permission changed to Full access\./, "older history, above the turns")
+  assert.match(html, /Permission changed to Ask first\./, "inside a turn")
   assert.doesNotMatch(html, /changed to (yolo|required)/)
   assert.match(html, /Leave my word yolo alone/, "what a person wrote stays as written")
+})
+
+test("Row 2589: mid-turn model switch status shows display name without raw slug or 'by you'", () => {
+  const notice = { entry_index: 3, entry: { kind: "notice", text: "Model changes to opencode/mimo-v2.6-flash-free by you when this turn ends." } }
+  const turn = {
+    turn_id: "turn-1", started_at_ms: Date.now() - 60_000, lifecycle: "open",
+    user_prompt: { entry_index: 2, entry: { kind: "user_prompt", text: "OPEN_TODO: Open an app for me." } },
+    entries: [notice],
+  } as unknown as SessionHistoryOutlineTurn
+  const html = renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      transcript={{ turns: [turn], notices: [], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null } as never}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  assert.match(html, /Model changes to MiMo V2\.6 Flash Free when this turn ends\./)
+  assert.doesNotMatch(html, /opencode\/mimo-v2\.6-flash-free/)
+  assert.doesNotMatch(html, /by you/)
+
+  const catalogHtml = renderToStaticMarkup(
+    <RoomTranscript
+      agentId="a1"
+      catalog={{ connected: ["opencode"], default: {}, all: [{ id: "opencode", name: "OpenCode Zen", models: { "customx-v1": { id: "customx-v1", name: "CustomX V1", status: "active", variants: {} } } }] }}
+      transcript={{
+        turns: [{
+          ...turn,
+          entries: [{ entry_index: 3, entry: { kind: "notice", text: "Model changes to opencode/customx-v1 by you when this turn ends." } }],
+        }],
+        notices: [], blobs: {}, revision: "", paging: false, cursor: null, loadingBlobs: [], blobErrors: {}, error: null,
+      } as never}
+      session={{ kernelId: "k1" as never, roomId: "r1" } as never}
+    />,
+  )
+  assert.match(catalogHtml, /Model changes to CustomX V1 when this turn ends\./)
+  assert.doesNotMatch(catalogHtml, /opencode\/customx-v1/)
 })
 
 test("row 1509: failed unresponsive turn explains why in plain words and clears running tool indicators at once", () => {

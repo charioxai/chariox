@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-import { historyPageEntryRecord } from "@chariox/terminal-domain"
+import { historyPageEntryRecord, type ProviderCatalog } from "@chariox/terminal-domain"
 import { expandHistoryPageSequences } from "./history-page-sequences.js"
 import { terminalPromptAttachmentKind } from "./prompt-attachment-controller.js"
 import {
@@ -60,6 +60,7 @@ import {
 type TerminalHistoryEntryProjectionOptions = {
   fallbackAgentId: string | null
   mergeScope?: string | null
+  catalog?: ProviderCatalog | null | undefined
 }
 
 type TerminalHistoryEntryProjection =
@@ -197,7 +198,7 @@ export function projectTerminalHistoryEntry(
     append,
     replace,
   })
-  const shownText = outputKind === "notice" ? terminalRuntimeNoticeText(entryText) : entryText
+  const shownText = outputKind === "notice" ? terminalRuntimeNoticeText(entryText, options.catalog) : entryText
   return {
     state: "projected",
     key,
