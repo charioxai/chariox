@@ -8,6 +8,20 @@ enum PromptAbortDispatchOutcome {
     Done,
     Retry,
 }
+/// Temporary cleanup states that resolve on a later retry rather than representing a failure.
+pub(crate) fn prompt_abort_cleanup_pending(error: &DaemonError) -> bool {
+    crate::pty::cleanup_retained_for_retry(error)
+        || matches!(
+            error,
+            DaemonError::PtyCleanup { message, .. }
+                if matches!(
+                    message.as_str(),
+                    "cancelled Claude readers have not handed off their final output"
+                        | "cancelled Claude actor output is still leased"
+                        | "received provider output is still awaiting history publication"
+                )
+        )
+}
 type PromptAbortNoticeKey = (String, String, String);
 #[derive(Clone, Copy, Debug, Default)]
 struct PromptAbortCleanupNoticeFlags {
@@ -405,9 +419,9 @@ impl KernelRuntimeState {
                         self.prompt_abort_cleanup_notices.clear(dispatch);
                         break;
                     }
-                    // A stop or reap still in progress retries quietly and, once slow, says
-                    // so once; a real failure is reported once, whenever it comes.
-                    if !crate::pty::cleanup_retained_for_retry(&error) {
+                    // A stop, reap, or output handoff still in progress retries quietly and, once
+                    // slow, says so once; a real failure is reported once, whenever it comes.
+                    if !prompt_abort_cleanup_pending(&error) {
                         if self.prompt_abort_cleanup_notices.claim_failure(dispatch) {
                             self.record_prompt_abort_failure(dispatch, &error);
                         }

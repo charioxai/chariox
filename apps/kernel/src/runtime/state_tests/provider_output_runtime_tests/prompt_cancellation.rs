@@ -3046,3 +3046,76 @@ async fn completed_prompt_abort_reports_non_retryable_cleanup_failure_once() {
 
     assert_eq!(count_session_notices(&runtime, &session_id, FAILED), 1);
 }
+
+#[tokio::test]
+async fn completed_prompt_abort_retries_pending_output_publication_quietly() {
+    const SLOW: &str = "Stopping the provider is taking longer than usual";
+    const FAILED: &str = "Provider cancellation cleanup failed";
+    let (_worktree, _app, _cleanup, runtime, session_id, agent_id, dispatch, hold) =
+        setup_completed_prompt_abort_cleanup_fixture("completed-abort-output-handoff").await;
+    // Allow physical process retirement immediately while holding a pending output batch
+    // so finish_owned_prompt_abort returns "received provider output is still awaiting
+    // history publication" until the publication claim is released.
+    hold.release();
+    runtime
+        .owned
+        .provider_store
+        .write()
+        .push_finished_structured_output_poll_for_test(dispatch.provider_run_id.clone(), Ok(None));
+    let publication_guard = runtime
+        .owned
+        .provider_store
+        .drain_finished_structured_output_poll_jobs_for_run(&dispatch.provider_run_id);
+    assert_eq!(publication_guard.len(), 1);
+    assert!(
+        runtime
+            .owned
+            .provider_store
+            .output_publication_pending(&dispatch.provider_run_id),
+        "held output poll publication must keep output_publication_pending true"
+    );
+
+    runtime.spawn_workflow_prompt_dispatches(crate::runtime::state::WorkflowPromptDispatches {
+        completed_prompt_aborts: vec![dispatch],
+        ..Default::default()
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+    assert_eq!(
+        count_session_notices(&runtime, &session_id, FAILED),
+        0,
+        "pending output publication during Stop cleanup must not report a cancellation failure"
+    );
+    assert_eq!(
+        count_session_notices(&runtime, &session_id, SLOW),
+        0,
+        "a fast output publication handoff must not report slow cleanup"
+    );
+    assert_eq!(
+        runtime
+            .owned
+            .session_snapshot(&session_id)
+            .unwrap()
+            .active_prompt_for_agent(&agent_id)
+            .map(|prompt| prompt.status()),
+        Some(crate::session::PromptStatus::Cancelling)
+    );
+
+    drop(publication_guard);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while runtime
+            .owned
+            .session_snapshot(&session_id)
+            .unwrap()
+            .active_prompt_for_agent(&agent_id)
+            .is_some()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("releasing output publication must finish settling the cancelled prompt");
+
+    assert_eq!(count_session_notices(&runtime, &session_id, FAILED), 0);
+    assert_eq!(count_session_notices(&runtime, &session_id, SLOW), 0);
+}
