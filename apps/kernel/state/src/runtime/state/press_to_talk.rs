@@ -18,6 +18,11 @@ use tokio::sync::broadcast;
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 const FRESH_MS: u64 = 2_000;
 
+/// How long a press notice ("Talk is already open." / "Finish the call to talk.") stays on screen
+/// before clearing itself.
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+const PRESS_NOTICE_DURATION: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// Spoken turns on the locked phone use the kernel's PIN wait for restricted actions; the agent
 /// calls the tool directly and never tells the person "I can't, unlock first".
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -269,32 +274,123 @@ impl KernelRuntimeState {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    async fn show_press_notice(
+        &self,
+        pressed_ms: u64,
+        presses: &mut tokio::sync::watch::Receiver<Option<u64>>,
+        talk_stops: &mut tokio::sync::watch::Receiver<u64>,
+        notice: &str,
+        stop_on_call: bool,
+    ) -> Option<bool> {
+        let device = self.device_services();
+        device.clear_talk_press_if(pressed_ms);
+        let _ = *presses.borrow_and_update();
+        let _ = *talk_stops.borrow_and_update();
+        device.show_talk(Some(LockTalk {
+            answer: notice.to_owned(),
+            ..LockTalk::new(LockTalkState::Failed)
+        }));
+        let mut re_pressed = false;
+        tokio::select! {
+            biased;
+            changed = presses.changed() => {
+                if changed.is_err() {
+                    return None;
+                }
+                re_pressed = presses.borrow().is_some();
+            }
+            changed = talk_stops.changed() => {
+                if changed.is_err() {
+                    return None;
+                }
+            }
+            () = self.call_opens(), if stop_on_call => {}
+            () = tokio::time::sleep(PRESS_NOTICE_DURATION) => {}
+        }
+        device.show_talk(None);
+        Some(re_pressed)
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     async fn listen_to_presses(&self) {
         let device = self.device_services();
         let mut presses = device.subscribe_talk_press();
+        let mut talk_stops = device.subscribe_talk_stop();
         loop {
             let pressed = *presses.borrow_and_update();
-            if pressed.is_some_and(is_fresh) && !self.owned.calls.call_open() {
-                // Row 2429: the kernel decides whether the phone was unlocked at press 1,
-                // never the page.
-                let started_unlocked = !device.is_locked();
-                tokio::select! {
-                    biased;
-                    changed = presses.changed() => {
-                        if changed.is_err() {
+            if let Some(pressed_ms) = pressed {
+                if is_fresh(pressed_ms) {
+                    let owner = self.kernel_owner_user_id();
+                    if self.owned.calls.call_open() {
+                        let Some(re_pressed) = self
+                            .show_press_notice(
+                                pressed_ms,
+                                &mut presses,
+                                &mut talk_stops,
+                                "Finish the call to talk.",
+                                false,
+                            )
+                            .await
+                        else {
+                            return;
+                        };
+                        if re_pressed {
+                            continue;
+                        }
+                        if presses.changed().await.is_err() {
                             return;
                         }
                         continue;
                     }
-                    () = self.call_opens() => {}
-                    () = async {
-                        if started_unlocked {
-                            self.talk_while_unlocked().await;
-                        } else {
-                            self.talk_on_lock_screen().await;
+                    if self.voice_conversations().has_live_conversation(&owner) {
+                        let Some(re_pressed) = self
+                            .show_press_notice(
+                                pressed_ms,
+                                &mut presses,
+                                &mut talk_stops,
+                                "Talk is already open.",
+                                true,
+                            )
+                            .await
+                        else {
+                            return;
+                        };
+                        if re_pressed {
+                            continue;
                         }
-                    } => {}
+                        if presses.changed().await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    // Row 2429: the kernel decides whether the phone was unlocked at press 1,
+                    // never the page.
+                    let started_unlocked = !device.is_locked();
+                    let read_aloud_pause = self.voice_conversations().suspend_read_aloud(&owner);
+                    let mut interrupted_by_press_change = false;
+                    tokio::select! {
+                        biased;
+                        changed = presses.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                            interrupted_by_press_change = true;
+                        }
+                        () = self.call_opens() => {}
+                        () = async {
+                            if started_unlocked {
+                                self.talk_while_unlocked(read_aloud_pause).await;
+                            } else {
+                                self.talk_on_lock_screen(read_aloud_pause).await;
+                            }
+                        } => {}
+                    }
+                    if interrupted_by_press_change {
+                        device.clear_talk_press_if(pressed_ms);
+                        continue;
+                    }
                 }
+                device.clear_talk_press_if(pressed_ms);
             }
             device.show_talk(None);
             if presses.changed().await.is_err() {
@@ -335,7 +431,10 @@ impl KernelRuntimeState {
 
     /// Ends once the phone is unlocked and nothing is left to say.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn talk_on_lock_screen(&self) {
+    async fn talk_on_lock_screen(
+        &self,
+        read_aloud_pause: crate::voice::conversation::ReadAloudPause,
+    ) {
         let device = self.device_services();
         device.lock_to_talk().await;
         let unlocked = async {
@@ -381,6 +480,7 @@ impl KernelRuntimeState {
             } else {
                 device.show_talk(Some(heard));
             }
+            drop(read_aloud_pause);
         };
         tokio::join!(answer, unlocked);
     }
@@ -388,7 +488,10 @@ impl KernelRuntimeState {
     /// Row 2429: double press on an unlocked phone talks to the focused agent without locking it.
     /// If the phone locks in between (timer, PIN), locked rules hold again immediately.
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
-    async fn talk_while_unlocked(&self) {
+    async fn talk_while_unlocked(
+        &self,
+        read_aloud_pause: crate::voice::conversation::ReadAloudPause,
+    ) {
         let device = self.device_services();
         let locked_in_between = async {
             let mut locked = device.subscribe_lock_changes();
@@ -431,6 +534,7 @@ impl KernelRuntimeState {
             }
             () = answered => {}
         }
+        drop(read_aloud_pause);
         // Keep the answer visible until the person ends it on the power key or taps Stop
         // (cancelling via `presses.changed()`), or until the phone locks.
         locked_in_between.await;

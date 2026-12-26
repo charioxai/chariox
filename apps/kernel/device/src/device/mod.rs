@@ -810,6 +810,10 @@ impl DeviceServices {
         self.lock.subscribe_talk_press()
     }
 
+    pub fn clear_talk_press_if(&self, pressed_ms: u64) {
+        self.lock.clear_talk_press_if(pressed_ms);
+    }
+
     pub fn talk(&self) -> Option<crate::local::LockTalk> {
         self.lock.talk()
     }
