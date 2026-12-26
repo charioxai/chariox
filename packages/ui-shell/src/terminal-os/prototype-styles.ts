@@ -441,7 +441,7 @@ export const prototypeStyles = `
 .terminal-os .room-agent-worktree .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
 .terminal-os .room-agent-worktree > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .room-agent-route { grid-template-columns: var(--size-7) minmax(0, auto) minmax(0, 1fr); justify-content: start; gap: var(--density-pad-block); color: var(--muted); }
-.terminal-os .room-agent-route > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .room-agent-route > span:not(.kernel-status-dot) { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .room-agent-route > small { margin: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .room-agent-provider { display: grid; width: var(--size-20); height: var(--size-20); flex: 0 0 var(--size-20); padding: 0; place-items: center; border: 0; border-radius: var(--density-radius); background: transparent; color: var(--muted); }
 .terminal-os .room-agent-provider .provider-icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }

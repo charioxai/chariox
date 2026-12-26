@@ -77,9 +77,10 @@ export function personAssistantRows(
     const list = assistants[kernelId]
     if (!list?.length) continue
     const item = kernels.byId[kernelId]
-    const state = item ? kernelConnectivity(item).state : null
+    const connectivity = item ? kernelConnectivity(item) : null
+    const state = connectivity?.state ?? null
     const unreachable = state === "offline" || state === "unreachable" || state === "access-expired"
-    for (const view of list) rows.push(assistantRowFromView(kernelId, view, { ...(item?.name ? { machineName: item.name } : {}), unreachable }))
+    for (const view of list) rows.push(assistantRowFromView(kernelId, view, { ...(item?.name ? { machineName: item.name } : {}), unreachable, connectivity }))
   }
   return rows
 }

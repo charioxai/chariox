@@ -5,7 +5,7 @@
 // machine; the client then only adds the answers together, and this module goes.
 import type { AgentSummary } from "../navigator/agents-store.js"
 import { personAssistantRows, type AssistantsState } from "../navigator/assistants-store.js"
-import { kernelPresenceValue, type KernelsState } from "../navigator/kernels-store.js"
+import { kernelConnectivity, kernelPresenceValue, type KernelConnectivity, type KernelsState } from "../navigator/kernels-store.js"
 import type { OutlineKernel } from "../navigator/outline.js"
 import type { PersonInbox } from "../notification-center/person-inbox.js"
 import type { KernelId } from "../platform/kernel-link.js"
@@ -39,6 +39,8 @@ export interface PersonAgentRow {
   readonly hidden: boolean
   /** Its machine cannot be reached (the one connection-status source says so): the row stays, with what was last known. */
   readonly unreachable: boolean
+  /** The machine's connectivity from the one `kernelConnectivity` derivation, shared with every machine dot. */
+  readonly connectivity?: KernelConnectivity | null
 }
 
 /** Start's totals. Hidden agents and agents on an unreachable machine are not counted: nothing known of them now is true. */
@@ -231,6 +233,7 @@ export function personAgents({ outline, kernels, inboxes, assistants, said = new
   const askingByKernel = askingByKernelFromInboxes(inboxes)
   for (const kernel of outline) {
     const item = kernels.byId[kernel.id]
+    const connectivity = item ? kernelConnectivity(item) : kernel.connectivity
     const unreachable = item ? kernelPresenceValue(item).state === "offline" : false
     const asking = askingByKernel.get(kernel.id)
     let listed = false
@@ -248,7 +251,7 @@ export function personAgents({ outline, kernels, inboxes, assistants, said = new
             worktree: agent.location, machine: kernel.name, project: project.id === null ? null : { id: project.id, name: project.name }, room_name: room.title,
             activity_line: question, waiting_on: status === "waiting" ? (agent.waitingOn ?? null) : null, last_said: last?.text ?? null,
             last_active_ms: Math.max(last?.atMs ?? 0, agent.lastPromptAtMs ?? 0, agent.createdAtMs ?? 0) || null,
-            hidden: agent.hidden, unreachable,
+            hidden: agent.hidden, unreachable, connectivity,
           })
         }
       }
