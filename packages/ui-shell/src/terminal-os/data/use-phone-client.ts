@@ -23,6 +23,7 @@ import {
 import { createKernelPhoneClient } from "@chariox/terminal-domain/phone"
 import { reportBackgroundReadError } from "../ui-error.js"
 import { useOptionalDataStore } from "./data-context.js"
+import { isBrowserFetchError } from "./use-action.js"
 import { useCallTranscript } from "./use-call-transcript.js"
 import { useOptionalResource } from "./use-resource.js"
 
@@ -205,7 +206,7 @@ export function usePhoneData(
       setSyncCount(count => count + 1)
     } catch (err) {
       setStatusLoaded(true)
-      setReadError(errorMessage(err))
+      setReadError(isBrowserFetchError(err) ? "Couldn’t load Phone right now. Try again." : errorMessage(err))
     }
   }, [client, store, publishStatus, publishHistory])
 
