@@ -1479,10 +1479,76 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // When the chosen candidate is already decoded on the source, travel its CSS intrinsic size as inert
     // `chariox-intrinsic` so the viewer reserves the same box while resource bytes are in transit, while
     // genuinely pending or broken source images keep no intrinsic size until decoded.
-    const intrinsicFormat = (width, height) => {
+    const intrinsicFormat = (width, height, ratioOnly = false) => {
       if (!(width > 0 && height > 0 && Number.isFinite(width) && Number.isFinite(height))) return null;
       const w = Math.round(width * 1000) / 1000, h = Math.round(height * 1000) / 1000;
-      return w > 0 && h > 0 ? `${w}x${h}` : null;
+      return w > 0 && h > 0 ? `${w}${ratioOnly ? ':' : 'x'}${h}` : null;
+    };
+    // Row 2546: Blink reports naturalWidth/Height by fitting a viewBox-only SVG into 300x150 (e.g. 150x150 for 1:1),
+    // even though the SVG has no definite intrinsic width/height and fills its CSS container. Emitting "W:H" lets
+    // the viewer build a viewBox-only placeholder instead of inflating icons to 150x150 while bytes are in transit.
+    const svgTagRatioOnly = text => {
+      const open = /<svg(?:\s[^>]*)?>/i.exec(text.replace(/<!--[\s\S]*?-->/g, ''))?.[0];
+      if (!open || !/\bviewBox\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/i.test(open)) return false;
+      const hasDefinite = attr => {
+        const m = new RegExp(`(?:^|\\s)${attr}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i').exec(open);
+        const v = (m?.[1] ?? m?.[2] ?? m?.[3] ?? '').trim();
+        return v !== '' && !v.endsWith('%') && parseFloat(v) > 0;
+      };
+      if (hasDefinite('width') || hasDefinite('height')) return false;
+      const styleAttr = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(open);
+      const inlineStyle = styleAttr?.[1] ?? styleAttr?.[2] ?? '';
+      for (const m of inlineStyle.matchAll(/(?:^|;)\s*(?:width|height)\s*:\s*([^;!]+)/gi)) {
+        const v = m[1].trim();
+        if (v !== '' && !v.endsWith('%') && parseFloat(v) > 0) return false;
+      }
+      return true;
+    };
+    const dataSvgRatioOnly = url => {
+      if (!/^data:image\/svg\+xml\b/i.test(url)) return null;
+      const comma = url.indexOf(',');
+      if (comma < 0) return false;
+      const meta = url.slice(0, comma);
+      try {
+        if (/;base64\b/i.test(meta)) {
+          const clean = url.slice(comma + 1, comma + 8192).replace(/\s+/g, '');
+          return svgTagRatioOnly(atob(clean.slice(0, clean.length - (clean.length % 4))));
+        }
+        const raw = url.slice(comma + 1, comma + 8192);
+        let decoded;
+        try { decoded = decodeURIComponent(raw.replace(/%[0-9a-fA-F]?$/, '')); }
+        catch { decoded = raw.replace(/%[0-9a-fA-F]{2}/g, m => String.fromCharCode(parseInt(m.slice(1), 16))); }
+        return svgTagRatioOnly(decoded);
+      } catch { return false; }
+    };
+    const isExternalSvg = (doc, url) => {
+      try {
+        const perf = doc.defaultView?.performance;
+        if (typeof perf?.getEntriesByName === 'function') {
+          const entries = perf.getEntriesByName(stripFragment(url), 'resource');
+          for (let i = entries.length - 1; i >= 0; i--) {
+            const ct = entries[i]?.contentType;
+            if (ct) return /^image\/svg\+xml\b/i.test(ct);
+          }
+        }
+      } catch { /* fall back to URL extension */ }
+      try { return /\.svg$/i.test(new URL(url, doc.baseURI).pathname); } catch { return false; }
+    };
+    const ratioOnlySvg = (img, url, layoutNode = img) => {
+      if (img.naturalWidth !== 300 && img.naturalHeight !== 150) return false;
+      const fromData = dataSvgRatioOnly(url);
+      if (fromData !== null) return fromData;
+      const doc = layoutNode.ownerDocument;
+      if (!doc || !isExternalSvg(doc, url)) return false;
+      const cs = styleOf(layoutNode);
+      if (!cs || cs.display === 'none') return false;
+      let cw = parseFloat(cs.width), ch = parseFloat(cs.height);
+      if (!(cw > 0 && ch > 0)) return false;
+      if (cs.boxSizing === 'border-box') {
+        cw -= (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0) + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.borderRightWidth) || 0);
+        ch -= (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0) + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.borderBottomWidth) || 0);
+      }
+      return cw > 0 && ch > 0 && (Math.abs(cw - img.naturalWidth) > 1 || Math.abs(ch - img.naturalHeight) > 1);
     };
     // Blink's pick, as for image-set(): the lowest density at or above the screen's, else the highest.
     // The page's own candidate (and its density) travels until the viewer's has loaded.
@@ -1492,7 +1558,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const hostCandidates = imageCandidates(node, hostDpr);
       const targetCandidates = target === hostDpr || !testsDensity(node) ? hostCandidates : imageCandidates(node, target);
       const rawOwn = node.currentSrc || node.src;
-      const ownIntrinsic = (url, scale = 1) => url && node.complete ? intrinsicFormat(node.naturalWidth * scale, node.naturalHeight * scale) : null;
+      const ownIntrinsic = (url, scale = 1) => url && node.complete ? intrinsicFormat(node.naturalWidth * scale, node.naturalHeight * scale, ratioOnlySvg(node, url)) : null;
       if (!hostCandidates && !targetCandidates) {
         const url = node.currentSrc && node.src && stripFragment(node.currentSrc) === stripFragment(node.src) ? node.src : rawOwn;
         return { url, density: 1, intrinsic: ownIntrinsic(url) };
@@ -1516,7 +1582,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!url || url === own) return url ? { url: own, density: pick.density, intrinsic: ownIntrinsic(own, current.density / pick.density) } : current;
       if (node.complete && node.naturalWidth > 0 && viewerLoaded(node, url)) {
         const img = viewerLoads.get(node)?.image;
-        return { ...pick, intrinsic: img?.complete ? intrinsicFormat(img.naturalWidth / pick.density, img.naturalHeight / pick.density) : null };
+        return { ...pick, intrinsic: img?.complete ? intrinsicFormat(img.naturalWidth / pick.density, img.naturalHeight / pick.density, ratioOnlySvg(img, url, node)) : null };
       }
       return current;
     };
