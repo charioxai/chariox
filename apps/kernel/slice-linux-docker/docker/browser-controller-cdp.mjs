@@ -607,6 +607,9 @@ export class BrowserCdpClient {
         }, () => {});
       }
     }
+    const scrollbarsOp = this.applyCanonicalDisplay
+      ? null
+      : connection.send("Emulation.setScrollbarsHidden", { hidden: true }, sessionId);
     const setupCalls = [
       ...(this.focusWorldSource ? [connection.send("Page.addScriptToEvaluateOnNewDocument", {
         source: this.focusWorldSource, worldName: FOCUS_WORLD, runImmediately: runObserverImmediately,
@@ -626,12 +629,14 @@ export class BrowserCdpClient {
       // launch feature does nothing in headless Chrome and leaves a page's own scrollbar skin its room. A slice's canonical
       // display shows the Chrome window itself, so its pages keep the scrollbars a person there scrolls with; hidden
       // scrollbars also keep a later session's native content measurement at the emulated size.
-      ...(this.applyCanonicalDisplay ? [] : [connection.send("Emulation.setScrollbarsHidden", { hidden: true }, sessionId)]),
+      ...(scrollbarsOp ? [scrollbarsOp] : []),
       this.frameSessions.start(connection, sessionId),
       ...(this.pagePermissions ? [this.pagePermissions.install(connection, sessionId)] : []),
       ...(this.passwordCapture ? [this.passwordCapture.install(connection, sessionId)] : []),
       this.pageFonts.install(connection, sessionId),
     ];
+    // Attach settlement handling before any await so concurrent setup rejections cannot become unhandled.
+    const setupSettled = Promise.allSettled(setupCalls);
     // Queue focus-emulation hold synchronously before Page.navigate without awaiting it in setupCalls,
     // so a busy renderer never stalls createTab while normal opens acquire the lease before navigation swaps.
     if (preholdFocus && this.inputCapture) {
@@ -639,18 +644,31 @@ export class BrowserCdpClient {
       held.catch(() => {});
       preholdFocus.promise = held;
     }
-    // CDP commands on a single session execute in FIFO order: pipelining Page.navigate right after
-    // viewport, scrollbar, observer, and focus-emulation setup starts the network fetch without waiting an extra RTT.
+    // Emulation.setScrollbarsHidden executes in the renderer (Blink InspectorEmulationAgent) and only updates
+    // Chromium's DevToolsSession state when its reply returns, while Page.navigate starts immediately in the
+    // browser process. Wait for setScrollbarsHidden before sending Page.navigate so a cross-process navigation
+    // from about:blank cannot commit a new renderer before scrollbars_hidden is recorded.
     let navigatePromise = null;
     if (typeof navigateUrl === "string" && navigateUrl && navigateUrl !== "about:blank") {
-      this.deferredOpenOptionsByTarget.delete(targetId);
-      if (awaitNavigation) {
-        navigatePromise = connection.send("Page.navigate", { url: navigateUrl }, sessionId);
-      } else {
-        connection.send("Page.navigate", { url: navigateUrl }, sessionId).catch(() => {});
+      let scrollbarsReady = true;
+      if (scrollbarsOp) {
+        try {
+          await scrollbarsOp;
+        } catch {
+          scrollbarsReady = false;
+        }
+      }
+      if (scrollbarsReady && this.connection === connection && connection.isOpen()
+          && (!targetId || this.sessionsByTarget.get(targetId) === sessionId)) {
+        this.deferredOpenOptionsByTarget.delete(targetId);
+        if (awaitNavigation) {
+          navigatePromise = connection.send("Page.navigate", { url: navigateUrl }, sessionId);
+        } else {
+          connection.send("Page.navigate", { url: navigateUrl }, sessionId).catch(() => {});
+        }
       }
     }
-    const results = await Promise.allSettled(setupCalls);
+    const results = await setupSettled;
     const failed = results.find((result) => result.status === "rejected");
     if (failed) {
       if (navigatePromise) navigatePromise.catch(() => {});
