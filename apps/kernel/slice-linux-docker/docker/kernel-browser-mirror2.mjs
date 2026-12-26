@@ -101,7 +101,7 @@ const noteLists = (lists, packet, sequence) => {
     if (op.op === 'children') for (const record of op.nodes ?? []) add(record);
     const list = lists.get(op.id);
     if (!list) continue;
-    if (op.op === 'children') list.children = op.children;
+    if (op.op === 'children') list.children = [...op.children];
     else if (op.op === 'text') list.text = op.text;
     else if (op.op === 'attr' && op.name === 'label') list.label = op.value ?? '';
     else continue;
