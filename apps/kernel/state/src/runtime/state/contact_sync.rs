@@ -66,7 +66,10 @@ impl SyncProgress {
         let Some(target) = self.to_tell else {
             return false;
         };
-        self.told_to.get(kernel).copied() != Some(target)
+        self.told_to
+            .get(kernel)
+            .copied()
+            .is_none_or(|told| told < target)
     }
 
     fn active_recent_peers(&mut self, now: Instant) -> Vec<String> {
@@ -194,7 +197,8 @@ impl KernelRuntimeState {
                 .iter()
                 .any(|peer| progress.peer_needs_telling(peer))
         };
-        let mut peer_set: BTreeSet<String> = if everyone || changed_here || has_untold_recent {
+        let fetched_peers = everyone || changed_here || has_untold_recent;
+        let mut peer_set: BTreeSet<String> = if fetched_peers {
             self.contact_peers().await.into_iter().collect()
         } else {
             BTreeSet::new()
@@ -220,11 +224,13 @@ impl KernelRuntimeState {
             return failed;
         };
         let read_total: u64 = read.into_iter().flatten().sum();
+        let local_moved =
+            everyone || changed_here || now.sequence != before.sequence.saturating_add(read_total);
+        if local_moved && !fetched_peers {
+            peer_set.extend(self.contact_peers().await);
+        }
         let to_tell_peers: Vec<String> = {
             let mut progress = self.contact_progress();
-            let local_moved = everyone
-                || changed_here
-                || now.sequence != before.sequence.saturating_add(read_total);
             progress.seen_sequence = Some(now.sequence);
             if local_moved {
                 progress.to_tell = Some(now.sequence);

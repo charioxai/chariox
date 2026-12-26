@@ -549,3 +549,144 @@ async fn a_failed_notification_is_not_counted_as_told_and_reaches_the_peer_when_
         other.names()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn confirming_a_higher_sequence_after_peer_merge_does_not_ping_pong() {
+    let (one, other) = (Kernel::new(), Kernel::new());
+    one.state().set_test_contact_peers(vec![other.id.clone()]);
+    other.state().set_test_contact_peers(vec![one.id.clone()]);
+    one.create("a", person("Person A", "+99 100 20031"));
+    other.create("b", person("Person B", "+99 100 20032"));
+
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let run_one = tokio::spawn(one.state().run_contact_sync(stopped.clone()));
+    let run_other = tokio::spawn(other.state().run_contact_sync(stopped));
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while one.names() != ["Person A", "Person B"] || other.names() != ["Person A", "Person B"] {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("initial sync converges");
+
+    // Both edit while unable to reach each other so each has an unconfirmed `to_tell`.
+    one.answers.store(0, Ordering::SeqCst);
+    other.answers.store(0, Ordering::SeqCst);
+    one.create("c", person("Person C", "+99 100 20033"));
+    other.create("d", person("Person D", "+99 100 20034"));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    // Restore both links and exchange notices: each merges the other's record (raising `now.sequence`
+    // above its own `to_tell`), confirms `ContactsChanged` with the higher sequence, and then both
+    // must go completely quiet with zero ping-pong traffic.
+    one.answers.store(usize::MAX, Ordering::SeqCst);
+    other.answers.store(usize::MAX, Ordering::SeqCst);
+    let one_now = one
+        .state()
+        .durable_state_store()
+        .person_contacts_here()
+        .unwrap();
+    let other_now = other
+        .state()
+        .durable_state_store()
+        .person_contacts_here()
+        .unwrap();
+    one.state()
+        .serve_contacts_peer(
+            &other.id,
+            RelayPeerRequest::ContactsChanged { now: other_now },
+        )
+        .await
+        .unwrap();
+    other
+        .state()
+        .serve_contacts_peer(&one.id, RelayPeerRequest::ContactsChanged { now: one_now })
+        .await
+        .unwrap();
+
+    let wanted = ["Person A", "Person B", "Person C", "Person D"];
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while one.names() != wanted || other.names() != wanted {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both machines converge after offline edits");
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let _ = one.asked();
+    let _ = other.asked();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(one.asked(), Vec::<&str>::new(), "one kept pinging other");
+    assert_eq!(other.asked(), Vec::<&str>::new(), "other kept pinging one");
+
+    stop.send_replace(true);
+    run_one.await.unwrap();
+    run_other.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_edit_during_peer_read_still_fetches_contact_peers_and_notifies_non_recent_peer() {
+    let (a, b, c) = (Kernel::new(), Kernel::new(), Kernel::new());
+    a.state()
+        .set_test_contact_peers(vec![b.id.clone(), c.id.clone()]);
+    b.state().set_test_contact_peers(vec![a.id.clone()]);
+    c.state().set_test_contact_peers(vec![a.id.clone()]);
+
+    // Complete an initial quiet round on `a` so `a` has `seen_sequence = Some(0)` and `c` is NOT in `recent_peers`.
+    assert!(a.state().sync_contacts().await.answered);
+    let _ = b.asked();
+    let _ = c.asked();
+
+    // `b` creates a contact and notifies `a` (`changed_here == false`, `has_untold_recent == false` on `a`).
+    b.create("from-b", person("From B", "+99 100 20041"));
+    let b_now = b
+        .state()
+        .durable_state_store()
+        .person_contacts_here()
+        .unwrap();
+    a.state()
+        .serve_contacts_peer(&b.id, RelayPeerRequest::ContactsChanged { now: b_now })
+        .await
+        .unwrap();
+
+    // Make a local edit on `a` concurrently while `a` is reading from `b`
+    // by overriding `b`'s ReadContactChanges response to perform one local edit on `a` mid-round.
+    let a_state = a.state();
+    let b_state = b.state();
+    let edited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    peer_agent_link_for_tests::register(
+        &b.id,
+        &b.id,
+        Arc::new(move |from: String, _owner: String, request| {
+            let a_state = a_state.clone();
+            let b_state = b_state.clone();
+            let edited = Arc::clone(&edited);
+            Box::pin(async move {
+                if matches!(request, RelayPeerRequest::ReadContactChanges { .. })
+                    && !edited.swap(true, Ordering::SeqCst)
+                {
+                    a_state
+                        .change_contact_records(|_| {
+                            Ok(vec![ContactChange::Create {
+                                id: "mid-round".into(),
+                                details: person("Mid Round", "+99 100 20042"),
+                            }])
+                        })
+                        .unwrap();
+                }
+                b_state.serve_contacts_peer(&from, request).await
+            })
+        }),
+    );
+
+    // Run one round on `a`: `local_moved` becomes true mid-round while `fetched_peers` was false.
+    // `a` must fetch `contact_peers()` and notify `c` (not in `recent_peers`).
+    let round = a.state().sync_contacts().await;
+    assert!(round.answered);
+    assert!(
+        c.asked().contains(&"changed"),
+        "non-recent peer C was not notified of local edit made during read_contacts_from"
+    );
+}
