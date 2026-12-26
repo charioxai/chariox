@@ -3,6 +3,16 @@ use super::{
     ffi::{self, Codec, Rect, RowResult},
     raster,
 };
+
+fn open_codec(width: i32, height: i32, bitrate: i32, row_count: i32, reduced: i32) -> Codec {
+    let codec = Codec(unsafe { ffi::cx_codec_open(width, height, bitrate, row_count, reduced) });
+    assert!(
+        !codec.0.is_null(),
+        "native codec unavailable (cx_codec_open returned null): {}",
+        super::codec_probe_report()
+    );
+    codec
+}
 #[test]
 fn mp10_damage_five_ms_after_readback_does_not_wait_for_frame_boundary() {
     use std::time::Duration;
@@ -715,7 +725,7 @@ fn mp08_contention_fallback_motion_encodes_the_client_admitted_reduced_geometry(
     // MP-08/MP-10: native resolution unless the contention fallback is open.
     for (w, h, native) in [(1920, 1080, (1920, 1088)), (2560, 1600, (2560, 1600))] {
         let source = vec![255u8; w * h * 4];
-        let codec = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 8000000, 1, 0) });
+        let codec = open_codec(w as i32, h as i32, 8000000, 1, 0);
         let mut results = [RowResult::default(); 8];
         let count = unsafe {
             ffi::cx_codec_encode(
@@ -737,7 +747,7 @@ fn mp08_contention_fallback_motion_encodes_the_client_admitted_reduced_geometry(
     }
     let encode = |w: usize, h: usize, rows: i32, regions: &[Rect]| {
         let source = vec![255u8; w * h * 4];
-        let codec = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 8000000, rows, 1) });
+        let codec = open_codec(w as i32, h as i32, 8000000, rows, 1);
         let mut results = [RowResult::default(); 8];
         let count = unsafe {
             ffi::cx_codec_encode(
@@ -1703,7 +1713,7 @@ fn mp08_v4l2m2m_preserves_encoder_across_eagain_assembles_separate_headers_and_a
             },
         ]),
     });
-    let codec_b = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    let codec_b = open_codec(w as i32, h as i32, 800_000, 1, 0);
     assert_eq!(
         unsafe {
             ffi::cx_codec_test_attach_v4l2(
@@ -1742,7 +1752,7 @@ fn mp08_v4l2m2m_preserves_encoder_across_eagain_assembles_separate_headers_and_a
             },
         ]),
     });
-    let codec_c = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    let codec_c = open_codec(w as i32, h as i32, 800_000, 1, 0);
     assert_eq!(
         unsafe {
             ffi::cx_codec_test_attach_v4l2(
@@ -1772,7 +1782,7 @@ fn mp08_v4l2m2m_preserves_encoder_across_eagain_assembles_separate_headers_and_a
         sent: Vec::new(),
         responses: std::collections::VecDeque::from([MockV4l2Packet::Error(eio)]),
     });
-    let codec_d = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    let codec_d = open_codec(w as i32, h as i32, 800_000, 1, 0);
     assert_eq!(
         unsafe {
             ffi::cx_codec_test_attach_v4l2(
@@ -1799,7 +1809,7 @@ fn mp08_v4l2m2m_preserves_encoder_across_eagain_assembles_separate_headers_and_a
         sent: Vec::new(),
         responses: std::collections::VecDeque::new(), // always returns EAGAIN
     });
-    let codec_e = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    let codec_e = open_codec(w as i32, h as i32, 800_000, 1, 0);
     assert_eq!(
         unsafe {
             ffi::cx_codec_test_attach_v4l2(
@@ -1853,7 +1863,7 @@ fn mp08_v4l2m2m_preserves_encoder_across_eagain_assembles_separate_headers_and_a
         sent: Vec::new(),
         responses: std::collections::VecDeque::new(), // always returns EAGAIN
     });
-    let codec_f = Codec(unsafe { ffi::cx_codec_open(w as i32, h as i32, 800_000, 1, 0) });
+    let codec_f = open_codec(w as i32, h as i32, 800_000, 1, 0);
     assert_eq!(
         unsafe {
             ffi::cx_codec_test_attach_v4l2(
@@ -2239,5 +2249,100 @@ fn mp08_x264_capped_crf_avoids_abr_overshoot_on_sparse_page_motion_and_reconfigs
     assert!(
         avg < 3500,
         "capped CRF 25 must avoid 8 Mbit/s ABR low-QP overshoot on sparse box motion (got avg={avg}B, sizes={p_sizes:?})"
+    );
+}
+
+#[test]
+fn row_2375_null_codec_handle_fails_cleanly_instead_of_segfaulting() {
+    let source = vec![0u8; 64 * 64 * 4];
+    let mut results = [RowResult::default(); 8];
+    let mut bounds = [0i32; 4];
+    let mut cpu = [1.0f64; 6];
+    unsafe {
+        assert_eq!(
+            ffi::cx_codec_encode(
+                std::ptr::null_mut(),
+                source.as_ptr(),
+                255,
+                std::ptr::null(),
+                0,
+                results.as_mut_ptr(),
+            ),
+            -1
+        );
+        assert_eq!(ffi::cx_codec_rate(std::ptr::null_mut(), 1_000_000), -1);
+        ffi::cx_codec_repair_bounds(
+            std::ptr::null_mut(),
+            source.as_ptr(),
+            std::ptr::null(),
+            255,
+            4,
+            8,
+            16,
+            24,
+            bounds.as_mut_ptr(),
+        );
+        assert_eq!(bounds, [4, 8, 20, 32]);
+        assert_eq!(ffi::cx_codec_backend(std::ptr::null_mut()), 0);
+        assert_eq!(ffi::cx_codec_hardware_backend(std::ptr::null_mut()), 0);
+        assert_eq!(ffi::cx_codec_openh264(std::ptr::null_mut()), 0);
+        assert_eq!(ffi::cx_codec_reduced(std::ptr::null_mut()), 0);
+        assert_eq!(ffi::cx_codec_refining(std::ptr::null_mut()), 0);
+        assert_eq!(ffi::cx_codec_pending_hardware(std::ptr::null_mut()), 0);
+        assert_eq!(ffi::cx_codec_guard_decodes(std::ptr::null_mut()), 0);
+        assert_eq!(
+            std::ffi::CStr::from_ptr(ffi::cx_codec_diagnostic(std::ptr::null_mut()))
+                .to_str()
+                .unwrap(),
+            ""
+        );
+        ffi::cx_codec_cpu(std::ptr::null_mut(), cpu.as_mut_ptr());
+        assert_eq!(cpu, [0.0; 6]);
+        ffi::cx_codec_unprotected(std::ptr::null_mut(), 1);
+    }
+}
+
+#[test]
+fn row_2375_missing_codec_dir_fails_with_message_not_segfault() {
+    use std::os::unix::process::ExitStatusExt as _;
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = TempDirGuard(std::env::temp_dir().join(format!(
+        "chariox-row2375-empty-codecs-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    )));
+    std::fs::create_dir_all(&dir.0).expect("create empty codec dir");
+    let exe = std::env::current_exe().expect("current test binary");
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "display_native::tests::mp08_contention_fallback_motion_encodes_the_client_admitted_reduced_geometry",
+            "--nocapture",
+        ])
+        .env("CHARIOX_BROWSER_DISPLAY_CODEC_DIR", &dir.0)
+        .output()
+        .expect("run child test process");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        output.status.signal().is_none(),
+        "missing bundled codec library must not crash with signal {:?}:\n{combined}",
+        output.status.signal()
+    );
+    assert!(
+        !output.status.success(),
+        "child test with empty codec dir must fail cleanly:\n{combined}"
+    );
+    assert!(
+        combined.contains("native codec unavailable"),
+        "child failure must explain missing native codec:\n{combined}"
     );
 }

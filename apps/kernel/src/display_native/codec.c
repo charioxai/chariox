@@ -342,8 +342,8 @@ static void diagnostic_install(void){av_log_set_callback(hardware_log);}
 static void diagnostic_status(struct Codec *c,const char *stage,int status) {
     char error[AV_ERROR_MAX_STRING_SIZE],text[256];av_strerror(status,error,sizeof(error));snprintf(text,sizeof(text),"%s: %s (%d)\n",stage,error,status);diagnostic_append(c,text);
 }
-const char *cx_codec_diagnostic(struct Codec *c){return c->diagnostic;}
-void cx_codec_cpu(struct Codec *c,double *out) {memcpy(out,c->cpu,sizeof(c->cpu));}
+const char *cx_codec_diagnostic(struct Codec *c){return c?c->diagnostic:"";}
+void cx_codec_cpu(struct Codec *c,double *out) {if(!out)return;if(!c){memset(out,0,sizeof(c->cpu));return;}memcpy(out,c->cpu,sizeof(c->cpu));}
 static void row_close(struct Row *row) {
     if (row->codec) x264_encoder_close(row->codec);
     if (row->openh264) cx_openh264_close(row->openh264);
@@ -436,8 +436,8 @@ struct Codec *cx_codec_open(int width,int height,int bitrate,int row_count,int r
 /* MP-08/MP-10: telemetry for the contention fallback actually applied. */
 /* MP-11: set before each encode by the caller that PROVED the capture holds no
  * protected region; any other state (unknown, stale, protected) leaves it 0. */
-void cx_codec_unprotected(struct Codec *c,int unprotected) {c->unprotected=unprotected!=0;}
-uint64_t cx_codec_guard_decodes(struct Codec *c) {return c->guard_decodes;}
+void cx_codec_unprotected(struct Codec *c,int unprotected) {if(!c)return;c->unprotected=unprotected!=0;}
+uint64_t cx_codec_guard_decodes(struct Codec *c) {return c?c->guard_decodes:0;}
 int cx_codec_row_y(int height,int count,int index);
 int cx_codec_recon_luma(const struct Codec *c,int x,int y) {
     if (!c||x<0||y<0||x>=c->width||y>=c->height) return -1;
@@ -447,20 +447,20 @@ int cx_codec_recon_luma(const struct Codec *c,int x,int y) {
     int local=y-cx_codec_row_y(c->height,c->row_count,r);
     return row->recon_y[(size_t)local*row->recon_y_stride+x];
 }
-int cx_codec_reduced(struct Codec *c) {return c->row_count==1&&c->enc_width!=c->width;}
+int cx_codec_reduced(struct Codec *c) {return c&&c->row_count==1&&c->enc_width!=c->width;}
 static int codec_hardware_active(const struct Codec *c) {
-    if(!c->hardware_requested||c->fallback)return 0;
+    if(!c||!c->hardware_requested||c->fallback)return 0;
     if(c->device)return 1;
     if(c->v4l2m2m_ready&&c->row_count==1&&c->width>=128&&c->height>=96&&!(c->width&1)&&!(c->height&1))return 2;
     return 0;
 }
-int cx_codec_backend(struct Codec *c) {return c->hardware_requested?(codec_hardware_active(c)?1:2):0;}
+int cx_codec_backend(struct Codec *c) {return c&&c->hardware_requested?(codec_hardware_active(c)?1:2):0;}
 int cx_codec_hardware_backend(struct Codec *c) {return codec_hardware_active(c);}
-int cx_codec_openh264(struct Codec *c) {return c->openh264;}
+int cx_codec_openh264(struct Codec *c) {return c?c->openh264:0;}
 /* MP-08/MP-10 (P2): a whole-frame OpenH264 picture above the QP floor refines on unchanged readbacks. */
-int cx_codec_refining(struct Codec *c) {return c->row_count==1&&c->rows[0].openh264&&cx_openh264_refining(c->rows[0].openh264);}
+int cx_codec_refining(struct Codec *c) {return c&&c->row_count==1&&c->rows[0].openh264&&cx_openh264_refining(c->rows[0].openh264);}
 /* Row 1363: keep scheduling bounded idle drains while V4L2 M2M still holds submitted frames. */
-int cx_codec_pending_hardware(struct Codec *c) {return c->row_count==1&&c->rows[0].hardware_v4l2&&c->rows[0].v4l2_pending_count>0;}
+int cx_codec_pending_hardware(struct Codec *c) {return c&&c->row_count==1&&c->rows[0].hardware_v4l2&&c->rows[0].v4l2_pending_count>0;}
 static int v4l2m2m_open_profile(struct Codec *c,struct Row *row,const AVCodec *encoder,int h,int rate,int profile) {
     row->hardware=avcodec_alloc_context3(encoder);
     if(!row->hardware)return -1;
@@ -658,6 +658,7 @@ int cx_codec_available(void) {
     return cx_codec_probe_status()==0;
 }
 int cx_codec_rate(struct Codec *c,int bitrate) {
+    if (!c) return -1;
     for (int r=0;r<c->row_count;r++) if (c->rows[r].hardware||c->rows[r].hardware_v4l2) return -1;
     c->bitrate=bitrate;
     for (int r=0;r<c->row_count;r++) {
@@ -977,6 +978,7 @@ static AVPacket *hardware_encode(struct Codec *c,struct Row *row,int h) {
 /* -1: unavailable, -2: unsafe lossy output (discard ALL rows), >=0: count.
  * Exact memcmp, never a hash collision, decides unchanged-row reuse. */
 int cx_codec_encode(struct Codec *c,const uint8_t *source,unsigned resets,const struct Rect *regions,size_t count,struct RowResult *results) {
+    if (!c || !source || !results) return -1;
     memset(c->cpu,0,sizeof(c->cpu));double at=cpu_ms();
     const uint8_t *pixels=source;
     if (count) {
@@ -1133,6 +1135,8 @@ int cx_codec_encode(struct Codec *c,const uint8_t *source,unsigned resets,const 
  * limited-range default. Lossless overlays compare their original RGB snapshot byte-for-byte.
  * The caller must bind this decoder state to DELIVERED codec revision. */
 void cx_codec_repair_bounds(struct Codec *c,const uint8_t *source,const uint8_t *overlay,unsigned video_rows,int x,int y,int w,int h,int *bounds) {
+    if (!bounds) return;
+    if (!c || !source) {bounds[0]=x;bounds[1]=y;bounds[2]=x+w;bounds[3]=y+h;return;}
     int left=x+w,top=y+h,right=x,bottom=y;
     int scaled=c->row_count==1&&c->enc_width!=c->width;
     for (int dy=y;dy<y+h;dy++) {
