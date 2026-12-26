@@ -156,6 +156,41 @@ test("Row 2388: floating Undo toast disappears after its timeout or when Machine
   await act(async () => { undoBtn.blur() })
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 75)) })
   assert.equal(focused.host.querySelector(".ds-toast[data-undo-delete]"), null, "blur lets the floating Undo toast dismiss")
+
+  // 5) Reopening Machines when DataStore still holds a stale [] cache while the server returns 7 older removals
+  // must NOT falsely pop a toast, yet a fresh removal afterward still shows one.
+  const staleData = createDataStore({ principal: "person-1", persistence: null })
+  staleData.put(pendingKernelRemovalsResource, null, undefined, [])
+  let serverList = Array.from({ length: 7 }, (_, i) => removal(i + 1))
+  let resolveFetch: ((entries: readonly PendingKernelRemoval[]) => void) | null = null
+  const staleNav = {
+    watchKernelRemovals: () => () => {},
+    listPendingKernelRemovals: () => new Promise<readonly PendingKernelRemoval[]>(resolve => {
+      resolveFetch = entries => {
+        staleData.put(pendingKernelRemovalsResource, null, undefined, entries)
+        resolve(entries)
+      }
+    }),
+    undoKernelRemoval: async () => {},
+  } as unknown as Navigator
+  const staleHost = document.createElement("div")
+  staleHost.className = "terminal-os"
+  const staleView = document.createElement("div")
+  staleHost.append(staleView)
+  document.body.append(staleHost)
+  const staleRoot = createRoot(staleView)
+  t.after(async () => { await act(async () => staleRoot.unmount()); staleHost.remove() })
+  await act(async () => staleRoot.render(
+    <DataProvider store={staleData}>
+      <RemovedKernels navigator={staleNav} notify={() => {}} active containerRef={{ current: staleView }} undoWindowMs={5_000} />
+    </DataProvider>,
+  ))
+  assert.equal(staleHost.querySelector(".ds-toast[data-undo-delete]"), null)
+  await act(async () => { resolveFetch!(serverList) })
+  assert.equal(staleHost.querySelector(".ds-toast[data-undo-delete]"), null, "refreshing 7 older removals over stale [] cache must not pop a toast")
+  serverList = [...serverList, removal(8)]
+  await act(async () => { staleData.put(pendingKernelRemovalsResource, null, undefined, serverList) })
+  assert.ok(staleHost.querySelector(".ds-toast[data-undo-delete='k-8']"), "a fresh removal after baseline refresh still pops the Undo toast")
 })
 
 test("Row 2388: agent kernel.undo_remove works for the full 24 hours by name or id even when Machines is closed", async () => {

@@ -25,16 +25,48 @@ export const RemovedKernels = memo(function RemovedKernels({
   readonly containerRef?: RefObject<HTMLElement | null>
   readonly undoWindowMs?: number
 }) {
-  const { watchKernelRemovals, undoKernelRemoval } = navigator
+  const { watchKernelRemovals, listPendingKernelRemovals, undoKernelRemoval } = navigator
   const knownIds = useRef<Set<string> | null>(null)
+  const awaitingBaseline = useRef(Boolean(listPendingKernelRemovals))
   const [toastEntry, setToastEntry] = useState<PendingKernelRemoval | null>(null)
   const [held, setHeld] = useState(false)
 
-  useEffect(() => watchKernelRemovals?.call(navigator), [navigator, watchKernelRemovals])
+  useEffect(() => (active ? watchKernelRemovals?.call(navigator) : undefined), [active, navigator, watchKernelRemovals])
   const removed = useResource(pendingKernelRemovalsResource, null, undefined)
 
+  // Seed knownIds from a fresh read each time Machines becomes active so stale DataStore entries from an earlier open
+  // never trigger a false toast when the server's 24-hour removal list arrives.
   useEffect(() => {
-    if (removed.state !== "data") return
+    if (!active) {
+      knownIds.current = null
+      awaitingBaseline.current = Boolean(listPendingKernelRemovals)
+      setHeld(false)
+      setToastEntry(null)
+      return
+    }
+    if (!listPendingKernelRemovals) {
+      awaitingBaseline.current = false
+      return
+    }
+    let cancelled = false
+    knownIds.current = null
+    awaitingBaseline.current = true
+    void listPendingKernelRemovals.call(navigator).then(
+      entries => {
+        if (cancelled) return
+        knownIds.current = new Set(entries.map(entry => entry.targetId))
+        awaitingBaseline.current = false
+      },
+      () => {
+        if (cancelled) return
+        awaitingBaseline.current = false
+      },
+    )
+    return () => { cancelled = true }
+  }, [active, navigator, listPendingKernelRemovals])
+
+  useEffect(() => {
+    if (!active || awaitingBaseline.current || removed.state !== "data") return
     const currentIds = new Set(removed.data.map(entry => entry.targetId))
     if (knownIds.current === null) {
       knownIds.current = currentIds
@@ -42,20 +74,13 @@ export const RemovedKernels = memo(function RemovedKernels({
     }
     const added = removed.data.filter(entry => !knownIds.current!.has(entry.targetId))
     knownIds.current = currentIds
-    if (added.length > 0 && active) {
+    if (added.length > 0) {
       setHeld(false)
       setToastEntry(added.at(-1)!)
     } else {
       setToastEntry(current => (current && !currentIds.has(current.targetId) ? null : current))
     }
   }, [removed, active])
-
-  useEffect(() => {
-    if (!active && toastEntry) {
-      setHeld(false)
-      setToastEntry(null)
-    }
-  }, [active, toastEntry])
 
   useEffect(() => {
     if (!toastEntry || held) return

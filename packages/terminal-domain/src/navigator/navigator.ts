@@ -1273,8 +1273,9 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
       async listPendingKernelRemovals() {
         if (closed || signedOut || !deps.directory.listPendingRemovals) return []
         const owner = ownerEpoch
+        const read = ++kernelRemovalRead
         const pending = await deps.directory.listPendingRemovals()
-        if (!closed && !signedOut && owner === ownerEpoch && data) {
+        if (!closed && !signedOut && owner === ownerEpoch && read === kernelRemovalRead && data) {
           data.put(pendingKernelRemovalsResource, null, undefined, pending)
         }
         return pending
