@@ -38,6 +38,10 @@ pub const GEMINI_LIVE_VAD_SILENCE_MS: u32 = 350;
 
 const WRITER_CHANNEL_CAPACITY: usize = 256;
 
+/// Default `ask_chariox_agent` tool description for Gemini Live sessions (used by Calls).
+pub const DEFAULT_GEMINI_AGENT_TOOL_DESCRIPTION: &str =
+    "Ask the supervising Chariox agent to inspect files, run commands, check context, or make a decision.";
+
 /// Pure JSON wire codec for Gemini Live `BidiGenerateContent` WebSocket frames.
 pub struct GeminiLiveCodec;
 
@@ -45,6 +49,19 @@ impl GeminiLiveCodec {
     /// Builds the initial `setup` frame configuring audio output, voice,
     /// system instructions, transcriptions, and the `ask_chariox_agent` tool.
     pub fn setup_frame(model: &str, voice: &str, instructions: &str) -> String {
+        Self::setup_frame_with_tool_description(model, voice, instructions, None)
+    }
+
+    pub fn setup_frame_with_tool_description(
+        model: &str,
+        voice: &str,
+        instructions: &str,
+        tool_description: Option<&str>,
+    ) -> String {
+        let description = tool_description
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(DEFAULT_GEMINI_AGENT_TOOL_DESCRIPTION);
         json!({
             "setup": {
                 "model": model,
@@ -75,7 +92,7 @@ impl GeminiLiveCodec {
                 "tools": [{
                     "functionDeclarations": [{
                         "name": DUPLEX_AGENT_TOOL_NAME,
-                        "description": "Ask the supervising Chariox agent to inspect files, run commands, check context, or make a decision.",
+                        "description": description,
                         "parameters": {
                             "type": "OBJECT",
                             "properties": {
@@ -449,6 +466,7 @@ impl GeminiLiveTransport {
             api_key,
             voice,
             instructions,
+            None,
         )
         .await
     }
@@ -459,6 +477,7 @@ impl GeminiLiveTransport {
         api_key: &str,
         voice: &str,
         instructions: &str,
+        tool_description: Option<&str>,
     ) -> Result<Self, DaemonError> {
         validate_realtime_url(url)?;
         let key = api_key.trim();
@@ -494,7 +513,13 @@ impl GeminiLiveTransport {
             voice.trim()
         };
         ws.send(Message::Text(
-            GeminiLiveCodec::setup_frame(model, voice, instructions).into(),
+            GeminiLiveCodec::setup_frame_with_tool_description(
+                model,
+                voice,
+                instructions,
+                tool_description,
+            )
+            .into(),
         ))
         .await
         .map_err(|_| {

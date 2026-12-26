@@ -118,6 +118,7 @@ fn base_request(
         agent_id: format!("agent-{owner_id}"),
         voice: Some("alloy".to_owned()),
         instructions: Some("Be concise and direct.".to_owned()),
+        tool_description: None,
         vault,
         invoker,
         turn_end: TurnEnd::Certain,

@@ -1122,6 +1122,26 @@ impl ScriptedTalkHarness {
         captions
     }
 
+    fn wait_guidance_and_speak_request(&self, since: usize, label: &str, needle: &str) {
+        self.wait_client_frame_since(since, label, |f| {
+            f["type"] == "conversation.item.create"
+                && f["item"]["role"] == "system"
+                && f.to_string().contains(needle)
+        });
+        let after_item = self.client_frame_count();
+        let has_create_since = {
+            let frames = self.client_frames.lock().unwrap();
+            frames[since..after_item]
+                .iter()
+                .any(|f| f["type"] == "response.create")
+        };
+        if !has_create_since {
+            self.wait_client_frame_since(since, "response.create after guidance", |f| {
+                f["type"] == "response.create"
+            });
+        }
+    }
+
     fn end(&self) {
         conversation_ended(&self.harness, &self.conversation_id);
     }
@@ -1218,7 +1238,7 @@ fn talk_quick_agent_handover_keeps_agent_text_once_without_readback_or_paraphras
     crate::test_support::isolated_env_test!();
     let mut talk = ScriptedTalkHarness::start("talk-quick-handover");
 
-    // 1) Verbatim readback (the exact 08:55 phone case) with a handover sentence spoken first.
+    // 1) Verbatim readback (the exact 08:55 phone case) with an immediate background handover ack.
     let since = talk.client_frame_count();
     let handover_line = "I am asking the agent to check the deploy schedule.";
     talk.send_openai(serde_json::json!({
@@ -1226,18 +1246,6 @@ fn talk_quick_agent_handover_keeps_agent_text_once_without_readback_or_paraphras
         "transcript": "Check the deploy schedule.",
     }));
     talk.send_openai(serde_json::json!({ "type": "response.created" }));
-    talk.send_openai(serde_json::json!({
-        "type": "response.output_audio.delta",
-        "delta": SILENT_PCM_B64,
-    }));
-    talk.send_openai(serde_json::json!({
-        "type": "response.output_audio_transcript.delta",
-        "delta": handover_line,
-    }));
-    talk.send_openai(serde_json::json!({
-        "type": "response.output_audio_transcript.done",
-        "transcript": handover_line,
-    }));
     talk.send_openai(serde_json::json!({
         "type": "response.function_call_arguments.done",
         "call_id": "call_sched_1",
@@ -1247,15 +1255,23 @@ fn talk_quick_agent_handover_keeps_agent_text_once_without_readback_or_paraphras
     talk.send_openai(serde_json::json!({ "type": "response.done" }));
 
     let run_id = talk.wait_active_prompt("Check the deploy schedule.");
+    talk.wait_client_frame_since(since, "immediate ack tool output sent to voice", |f| {
+        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+    });
+    talk.wait_client_frame_since(since, "response.create for handover ack", |f| {
+        f["type"] == "response.create"
+    });
+    talk.send_voice_reply(&[handover_line], handover_line);
+
+    let after_ack = talk.client_frame_count();
     let verbatim = "The deploy is confirmed for Thursday at ten.";
     talk.agent_writes(&run_id, verbatim);
     talk.agent_completes();
-    talk.wait_client_frame_since(since, "tool output sent to voice", |f| {
-        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
-    });
-    talk.wait_client_frame_since(since, "response.create after tool output", |f| {
-        f["type"] == "response.create"
-    });
+    talk.wait_guidance_and_speak_request(
+        after_ack,
+        "agent answer guidance sent to voice",
+        verbatim,
+    );
     talk.send_voice_reply(
         &["The deploy is confirmed ", "for Thursday at ten."],
         verbatim,
@@ -1277,16 +1293,23 @@ fn talk_quick_agent_handover_keeps_agent_text_once_without_readback_or_paraphras
     talk.send_openai(serde_json::json!({ "type": "response.done" }));
 
     let run_id2 = talk.wait_active_prompt("Check the test suite.");
+    talk.wait_client_frame_since(since2, "second immediate ack tool output", |f| {
+        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+    });
+    talk.wait_client_frame_since(since2, "second ack response.create", |f| {
+        f["type"] == "response.create"
+    });
+    talk.send_voice_reply(
+        &["Asked the agent to check tests."],
+        "Asked the agent to check tests.",
+    );
+
+    let after_ack2 = talk.client_frame_count();
     let agent_text2 = "All forty-two unit and integration checks passed on the branch.";
     let paraphrase2 = "Every check passed cleanly.";
     talk.agent_writes(&run_id2, agent_text2);
     talk.agent_completes();
-    talk.wait_client_frame_since(since2, "second tool output sent to voice", |f| {
-        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
-    });
-    talk.wait_client_frame_since(since2, "second response.create", |f| {
-        f["type"] == "response.create"
-    });
+    talk.wait_guidance_and_speak_request(after_ack2, "second agent answer guidance", agent_text2);
     talk.send_voice_reply(&[paraphrase2], paraphrase2);
 
     // Trailing direct turn synchronizes the mirror task without sleeps.
@@ -1351,6 +1374,16 @@ fn talk_slow_agent_with_direct_question_in_between_keeps_each_answer_once() {
     }));
     talk.send_openai(serde_json::json!({ "type": "response.done" }));
     let run_id = talk.wait_active_prompt("Run the slow check.");
+    talk.wait_client_frame_since(since, "immediate ack for slow check", |f| {
+        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+    });
+    talk.wait_client_frame_since(since, "ack response.create for slow check", |f| {
+        f["type"] == "response.create"
+    });
+    talk.send_voice_reply(
+        &["Asked the agent to run the slow check."],
+        "Asked the agent to run the slow check.",
+    );
 
     // While the slow agent is still working, person asks a simple question the voice answers directly.
     let direct_answer = "Two plus two is four.";
@@ -1358,15 +1391,15 @@ fn talk_slow_agent_with_direct_question_in_between_keeps_each_answer_once() {
     talk.wait_for_text_in_outline(direct_answer);
 
     // Slow agent now finishes and voice reads back its answer.
+    let after_direct = talk.client_frame_count();
     let slow_answer = "The slow check finished with zero warnings.";
     talk.agent_writes(&run_id, slow_answer);
     talk.agent_completes();
-    talk.wait_client_frame_since(since, "slow tool output sent to voice", |f| {
-        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
-    });
-    talk.wait_client_frame_since(since, "response.create after slow tool", |f| {
-        f["type"] == "response.create"
-    });
+    talk.wait_guidance_and_speak_request(
+        after_direct,
+        "slow agent guidance sent to voice",
+        slow_answer,
+    );
     talk.send_voice_reply(&[slow_answer], slow_answer);
 
     // Sync mirror task.
@@ -1408,16 +1441,20 @@ fn talk_interruption_mid_readback_leaks_nothing_and_keeps_next_direct_reply() {
     talk.send_openai(serde_json::json!({ "type": "response.done" }));
 
     let run_id = talk.wait_active_prompt("When does my package arrive?");
+    talk.wait_client_frame_since(since, "immediate ack for package", |f| {
+        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
+    });
+    talk.wait_client_frame_since(since, "ack response.create for package", |f| {
+        f["type"] == "response.create"
+    });
+    talk.send_voice_reply(&["Checking on your package."], "Checking on your package.");
+
+    let after_ack = talk.client_frame_count();
     let agent_answer = "Your package arrives on Friday afternoon.";
     talk.agent_writes(&run_id, agent_answer);
     talk.agent_completes();
-    talk.wait_client_frame_since(since, "tool output sent", |f| {
-        f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
-    });
+    talk.wait_guidance_and_speak_request(after_ack, "package answer guidance sent", agent_answer);
     let before_barge = talk.client_frame_count();
-    talk.wait_client_frame_since(since, "response.create sent", |f| {
-        f["type"] == "response.create"
-    });
 
     // Voice begins reading back, then person interrupts mid-reading.
     talk.send_openai(serde_json::json!({ "type": "response.created" }));
@@ -1487,14 +1524,25 @@ fn talk_agent_failure_keeps_spoken_reason_in_history() {
     talk.send_openai(serde_json::json!({ "type": "response.done" }));
 
     let _run_id = talk.wait_active_prompt("Deploy to staging.");
-    // Agent stops without writing any answer in the pane.
-    talk.agent_cancels_without_answer();
-    talk.wait_client_frame_since(since, "failure tool output sent to voice", |f| {
+    talk.wait_client_frame_since(since, "immediate ack for deploy", |f| {
         f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
     });
-    talk.wait_client_frame_since(since, "response.create after agent failure", |f| {
+    talk.wait_client_frame_since(since, "ack response.create for deploy", |f| {
         f["type"] == "response.create"
     });
+    talk.send_voice_reply(
+        &["Asked the agent to deploy."],
+        "Asked the agent to deploy.",
+    );
+
+    let after_ack = talk.client_frame_count();
+    // Agent stops without writing any answer in the pane.
+    talk.agent_cancels_without_answer();
+    talk.wait_guidance_and_speak_request(
+        after_ack,
+        "failure guidance sent to voice",
+        "stopped without an answer",
+    );
 
     let spoken_reason = "The agent stopped without an answer for that request.";
     talk.send_voice_reply(&[spoken_reason], spoken_reason);
@@ -1541,14 +1589,21 @@ fn talk_history_after_restart_keeps_each_answer_once() {
         talk.send_openai(serde_json::json!({ "type": "response.done" }));
 
         let run_id = talk.wait_active_prompt("Check the build.");
-        talk.agent_writes(&run_id, agent_answer);
-        talk.agent_completes();
-        talk.wait_client_frame_since(since, "tool output sent", |f| {
+        talk.wait_client_frame_since(since, "immediate ack for build", |f| {
             f["type"] == "conversation.item.create" && f["item"]["type"] == "function_call_output"
         });
-        talk.wait_client_frame_since(since, "response.create sent", |f| {
+        talk.wait_client_frame_since(since, "ack response.create for build", |f| {
             f["type"] == "response.create"
         });
+        talk.send_voice_reply(
+            &["Asked the agent to check the build."],
+            "Asked the agent to check the build.",
+        );
+
+        let after_ack = talk.client_frame_count();
+        talk.agent_writes(&run_id, agent_answer);
+        talk.agent_completes();
+        talk.wait_guidance_and_speak_request(after_ack, "build answer guidance sent", agent_answer);
         talk.send_voice_reply(&[agent_answer], agent_answer);
 
         talk.send_direct_exchange("Are we ready?", &[direct_answer], direct_answer);

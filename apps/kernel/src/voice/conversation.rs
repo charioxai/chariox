@@ -47,14 +47,36 @@ pub const UNWATCHED_GRACE: Duration = Duration::from_secs(15);
 #[cfg(test)]
 pub const UNWATCHED_GRACE: Duration = Duration::from_millis(400);
 
+/// Quiet beat after `CallerSpeechStopped` before delivering a queued background agent answer
+/// when no automatic voice reply starts for the person's utterance.
+const POST_SPEECH_ANSWER_QUIET: Duration = Duration::from_millis(350);
+const MAX_REQUEST_LABEL_CHARS: usize = 160;
+
+/// Talk-specific `ask_chariox_agent` tool description (separate from Calls so Calls stay untouched).
+pub const TALK_AGENT_TOOL_DESCRIPTION: &str =
+    "Start work in the background with the person's Chariox agent. Call ONLY when the request \
+     needs the person's own files, data, or account context, work or status in the Room, running \
+     commands or tools, or taking an action. Do NOT call for general questions, explanations, \
+     math, or conversation you can answer yourself. Returns immediately before the agent finishes; \
+     say one short true sentence once and stay free to talk until the answer arrives.";
+
 /// What the live model is told before the person says anything.
 pub fn conversation_instructions(agent_name: &str) -> String {
     format!(
-        "You are the voice of {agent_name}, the person's Chariox agent, in a live spoken conversation with the \
-         person you work for. Keep replies short and natural and stop when the person talks. You do not do the work \
-         yourself: whenever the person asks for anything, or asks about files, code, commands, tools, plans or \
-         facts, say in a few words that you are on it and call ask_chariox_agent with their request in their own \
-         words. Then tell them the answer briefly. Never read code, diffs, logs or long lists aloud: summarize them."
+        "You are the voice of {agent_name}, the person's Chariox agent, in a live spoken \
+         conversation with the person you work for. Keep replies short and natural, in the \
+         language the person is speaking, and stop when the person talks. Answer directly \
+         yourself whenever you can: general knowledge, explanations, math, ideas, follow-ups, \
+         and normal conversation do not need a tool. Call ask_chariox_agent ONLY when the \
+         person asks about their own files, code, data, or account context, asks for work or \
+         status in the Room, or asks to run commands, use tools, or take an action. Pass their \
+         request in their own words. ask_chariox_agent returns immediately while {agent_name} \
+         works in the background: say ONE short true sentence once, in the language the person \
+         is speaking, telling them you asked {agent_name} and that the answer is not back yet — \
+         never guess the answer, never claim the work is done, never invent progress, and do not \
+         repeat filler like 'one moment' while waiting. Stay free to keep talking. When \
+         {agent_name}'s reply arrives, tell the person briefly and naturally in the same \
+         language. Never read code, diffs, logs or long lists aloud: summarize them."
     )
 }
 
@@ -203,7 +225,7 @@ pub(super) struct Shared {
     watchers: AtomicUsize,
     active_session_id: Mutex<Option<String>>,
     in_flight_agent_work: AtomicUsize,
-    pending_tool_readbacks: AtomicUsize,
+    ack_response_pending: AtomicBool,
     pending_agent_answers: Mutex<VecDeque<PendingAgentAnswer>>,
     agent_answer_ready: Notify,
     agent_tasks: Mutex<Vec<tokio::task::AbortHandle>>,
@@ -235,7 +257,7 @@ impl Shared {
             watchers: AtomicUsize::new(0),
             active_session_id: Mutex::new(None),
             in_flight_agent_work: AtomicUsize::new(0),
-            pending_tool_readbacks: AtomicUsize::new(0),
+            ack_response_pending: AtomicBool::new(false),
             pending_agent_answers: Mutex::new(VecDeque::new()),
             agent_answer_ready: Notify::new(),
             agent_tasks: Mutex::new(Vec::new()),
@@ -267,22 +289,6 @@ impl Shared {
         for handle in handles {
             handle.abort();
         }
-    }
-
-    fn note_pane_answer_returned(&self) {
-        self.pending_tool_readbacks.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn take_pane_answer_returned(&self) -> bool {
-        self.pending_tool_readbacks
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
-                count.checked_sub(1)
-            })
-            .is_ok()
-    }
-
-    fn clear_pane_answer_returned(&self) {
-        self.pending_tool_readbacks.store(0, Ordering::SeqCst);
     }
 
     fn has_pending_agent_answers(&self) -> bool {
@@ -484,6 +490,7 @@ impl VoiceConversations {
         );
         let base_instructions = conversation_instructions(&new.agent_name);
         let invoker: Arc<dyn AgentToolInvoker> = Arc::new(ThinkingInvoker {
+            agent_name: new.agent_name.clone(),
             inner: new.invoker,
             shared: Arc::clone(&shared),
         });
@@ -496,6 +503,7 @@ impl VoiceConversations {
                 agent_id: new.target.agent_id.clone(),
                 voice: new.voice.clone(),
                 instructions: Some(base_instructions.clone()),
+                tool_description: Some(TALK_AGENT_TOOL_DESCRIPTION.to_owned()),
                 vault: new.vault.clone(),
                 invoker: Arc::clone(&invoker),
                 turn_end: TurnEnd::Certain,
@@ -575,10 +583,7 @@ impl VoiceConversations {
         let (frames, received) = tokio::sync::mpsc::channel(super::step_by_step::FRAME_BACKLOG);
         let parts = super::step_by_step::StepByStep {
             transcriber,
-            invoker: Arc::new(ThinkingInvoker {
-                inner: new.invoker,
-                shared: Arc::clone(&shared),
-            }),
+            invoker: new.invoker,
             voice,
             vault: new.vault,
             owner_id: new.owner_id.clone(),
@@ -946,10 +951,26 @@ fn end_when_device_locks(
     Some(handle.abort_handle())
 }
 
-/// Shows "thinking" while the agent works on a request the live model passed to it, and keeps
-/// in-flight pane-agent work alive across a mid-conversation live-voice WebSocket drop so the
-/// finished answer is still spoken on the reconnected session.
+fn summarize_request_label(prompt: &str) -> String {
+    let collapsed = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "their request".to_owned();
+    }
+    let mut chars = collapsed.chars();
+    let prefix: String = chars.by_ref().take(MAX_REQUEST_LABEL_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// Runs Talk's `ask_chariox_agent` requests in the background so the live voice acknowledges the
+/// handover immediately in one short true sentence and stays free to talk until the Room agent
+/// finishes (including across mid-work WebSocket reconnects). Ending Talk aborts the waiter task
+/// at once while the already-submitted Room prompt continues in the Room.
 struct ThinkingInvoker {
+    agent_name: String,
     inner: Arc<dyn AgentToolInvoker>,
     shared: Arc<Shared>,
 }
@@ -961,78 +982,63 @@ impl AgentToolInvoker for ThinkingInvoker {
         agent_id: &'a str,
         prompt: &'a str,
     ) -> BoxFuture<'a, Result<String, DaemonError>> {
+        let agent_name = self.agent_name.clone();
         let inner = Arc::clone(&self.inner);
         let shared = Arc::clone(&self.shared);
         let session_id = session_id.to_owned();
         let agent_id = agent_id.to_owned();
         let prompt = prompt.to_owned();
         Box::pin(async move {
+            if shared.closed.load(Ordering::SeqCst) {
+                return Err(conversation_error(
+                    "voice_conversation_ended",
+                    "The voice conversation has ended.",
+                ));
+            }
+            let request_label = summarize_request_label(&prompt);
             shared.in_flight_agent_work.fetch_add(1, Ordering::SeqCst);
-            shared.set_state(VoiceConversationState::Thinking);
-            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            shared.ack_response_pending.store(true, Ordering::SeqCst);
             let shared_task = Arc::clone(&shared);
+            let agent_name_task = agent_name.clone();
+            let request_label_task = request_label.clone();
             let handle = tokio::spawn(async move {
                 let result = inner.invoke_agent(&session_id, &agent_id, &prompt).await;
-                let remaining = shared_task
+                shared_task
                     .in_flight_agent_work
-                    .fetch_sub(1, Ordering::SeqCst)
-                    .saturating_sub(1);
+                    .fetch_sub(1, Ordering::SeqCst);
                 if shared_task.closed.load(Ordering::SeqCst) {
                     return;
                 }
-                let has_pane_answer = matches!(&result, Ok(answer) if !answer.trim().is_empty());
-                if has_pane_answer {
-                    shared_task.note_pane_answer_returned();
-                }
-                match reply_tx.send(result) {
-                    Ok(()) => {
-                        if remaining == 0
-                            && !shared_task.has_pending_agent_answers()
-                            && shared_task.view().state == VoiceConversationState::Thinking
-                        {
-                            shared_task.set_state(VoiceConversationState::Listening);
-                        }
-                    }
-                    Err(detached_result) => {
-                        if has_pane_answer {
-                            shared_task.take_pane_answer_returned();
-                        }
-                        let (spoken, suppress_pane_mirror) = match detached_result {
-                            Ok(answer) if !answer.trim().is_empty() => (
-                                format!(
-                                    "The agent finished working on the person's request and replied:\n{}\n\
-                                     Tell the person this answer briefly and naturally.",
-                                    answer.trim()
-                                ),
-                                true,
-                            ),
-                            Ok(_) => (
-                                "The agent finished working on the person's request. \
-                                 Let the person know briefly."
-                                    .to_owned(),
-                                false,
-                            ),
-                            Err(error) => (
-                                format!(
-                                    "The agent could not finish the request: {}. Tell the person briefly.",
-                                    reconnect::daemon_error_reason(&error)
-                                ),
-                                false,
-                            ),
-                        };
-                        shared_task.push_pending_agent_answer(PendingAgentAnswer {
-                            text: spoken,
-                            suppress_pane_mirror,
-                        });
-                        shared_task.agent_answer_ready.notify_one();
-                        if remaining == 0
-                            && !shared_task.has_pending_agent_answers()
-                            && shared_task.view().state == VoiceConversationState::Thinking
-                        {
-                            shared_task.set_state(VoiceConversationState::Listening);
-                        }
-                    }
-                }
+                let (spoken, suppress_pane_mirror) = match result {
+                    Ok(answer) if !answer.trim().is_empty() => (
+                        format!(
+                            "{agent_name_task} finished working on the request ({request_label_task}) \
+                             and replied:\n{}\nTell the person this answer briefly and naturally.",
+                            answer.trim()
+                        ),
+                        true,
+                    ),
+                    Ok(_) => (
+                        format!(
+                            "{agent_name_task} stopped without a spoken answer for the request \
+                             ({request_label_task}). Tell the person this in one short sentence."
+                        ),
+                        false,
+                    ),
+                    Err(error) => (
+                        format!(
+                            "{agent_name_task} could not finish the request ({request_label_task}): \
+                             {}. Tell the person this in one short sentence.",
+                            reconnect::daemon_error_reason(&error)
+                        ),
+                        false,
+                    ),
+                };
+                shared_task.push_pending_agent_answer(PendingAgentAnswer {
+                    text: spoken,
+                    suppress_pane_mirror,
+                });
+                shared_task.agent_answer_ready.notify_one();
             });
             {
                 let mut tasks = shared
@@ -1042,13 +1048,14 @@ impl AgentToolInvoker for ThinkingInvoker {
                 tasks.retain(|existing| !existing.is_finished());
                 tasks.push(handle.abort_handle());
             }
-            match reply_rx.await {
-                Ok(result) => result,
-                Err(_) => Err(conversation_error(
-                    "voice_conversation_ended",
-                    "The voice conversation ended before the agent finished.",
-                )),
-            }
+            Ok(format!(
+                "Started in the background with {agent_name} for: {request_label}. The answer is \
+                 NOT back yet. Right now, say one short true sentence once, in the language the \
+                 person is speaking, telling them you asked {agent_name} and are still here to \
+                 talk while it works. Do NOT guess the answer, do NOT invent progress, do NOT \
+                 claim it is done, and do NOT repeat filler like 'one moment'. {agent_name}'s \
+                 reply will be sent to you as soon as it is ready."
+            ))
         })
     }
 }
@@ -1099,15 +1106,6 @@ impl UncommittedUserAudio {
     }
 }
 
-fn clear_thinking_if_idle(shared: &Shared) {
-    if shared.in_flight_agent_work.load(Ordering::SeqCst) == 0
-        && !shared.has_pending_agent_answers()
-        && shared.view().state == VoiceConversationState::Thinking
-    {
-        shared.set_state(VoiceConversationState::Listening);
-    }
-}
-
 struct ConversationReconnectPump<'a> {
     frames_rx: &'a mut mpsc::Receiver<Vec<u8>>,
     stop_rx: &'a mut watch::Receiver<bool>,
@@ -1143,6 +1141,51 @@ impl ReconnectPump for ConversationReconnectPump<'_> {
     }
 }
 
+async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn voice_reply_busy(shared: &Shared, turn_tracker: &TurnReplyTracker) -> bool {
+    turn_tracker.response_active() || shared.ack_response_pending.load(Ordering::SeqCst)
+}
+
+async fn deliver_one_pending_agent_answer(
+    plan: &LiveConversationPlan,
+    session_id: &str,
+    shared: &Shared,
+    turn_tracker: &mut TurnReplyTracker,
+    pending_resume: &mut Option<ResumePrompt>,
+    readback: &mut AgentReadbackState,
+    in_flight_agent_answer: &mut Option<PendingAgentAnswer>,
+) -> Result<bool, String> {
+    let Some(answer) = shared.pop_pending_agent_answer() else {
+        return Ok(false);
+    };
+    let guidance = DuplexGuidance::new(answer.text.clone()).with_speak_now(true);
+    match plan
+        .sessions
+        .send_guidance(&plan.owner_id, session_id, guidance)
+        .await
+    {
+        Ok(()) => {
+            if answer.suppress_pane_mirror {
+                readback.expect_readback();
+            }
+            *in_flight_agent_answer = Some(answer);
+            *pending_resume = None;
+            turn_tracker.mark_resume_sent();
+            Ok(true)
+        }
+        Err(error) => {
+            shared.requeue_pending_agent_answer(answer);
+            Err(reconnect::daemon_error_reason(&error))
+        }
+    }
+}
+
 async fn run_live_conversation(
     conversations: Weak<VoiceConversations>,
     conversation_id: String,
@@ -1159,6 +1202,7 @@ async fn run_live_conversation(
     let mut pending_resume: Option<ResumePrompt> = None;
     let mut policy = ReconnectPolicy::new(TurnEnd::Certain);
     let mut readback = AgentReadbackState::Mirror;
+    let mut in_flight_agent_answer: Option<PendingAgentAnswer> = None;
 
     let end_reason: Option<String> = 'session: loop {
         let session_started_at = Instant::now();
@@ -1166,7 +1210,10 @@ async fn run_live_conversation(
         let session_id = current.summary.session_id.clone();
         let input_rate_hz = current.summary.input_sample_rate_hz;
         readback = AgentReadbackState::Mirror;
-        shared.clear_pane_answer_returned();
+        if let Some(unheard) = in_flight_agent_answer.take() {
+            shared.requeue_pending_agent_answer(unheard);
+        }
+        shared.ack_response_pending.store(false, Ordering::SeqCst);
         shared.set_active_session_id(Some(session_id.clone()));
 
         // Replay uncommitted user speech buffered before/during reconnect without discarding it
@@ -1190,28 +1237,19 @@ async fn run_live_conversation(
             }
         }
 
-        if initial_failure.is_none() {
-            while let Some(answer) = shared.pop_pending_agent_answer() {
-                let guidance = DuplexGuidance::new(answer.text.clone()).with_speak_now(true);
-                match plan
-                    .sessions
-                    .send_guidance(&plan.owner_id, &session_id, guidance)
-                    .await
-                {
-                    Ok(()) => {
-                        if answer.suppress_pane_mirror {
-                            readback.expect_readback();
-                        }
-                        pending_resume = None;
-                        turn_tracker.mark_resume_sent();
-                        clear_thinking_if_idle(&shared);
-                    }
-                    Err(error) => {
-                        shared.requeue_pending_agent_answer(answer);
-                        initial_failure = Some(reconnect::daemon_error_reason(&error));
-                        break;
-                    }
-                }
+        if initial_failure.is_none() && !uncommitted.voiced {
+            if let Err(reason) = deliver_one_pending_agent_answer(
+                &plan,
+                &session_id,
+                &shared,
+                &mut turn_tracker,
+                &mut pending_resume,
+                &mut readback,
+                &mut in_flight_agent_answer,
+            )
+            .await
+            {
+                initial_failure = Some(reason);
             }
         }
 
@@ -1235,7 +1273,6 @@ async fn run_live_conversation(
                     Ok(()) => {
                         pending_resume = None;
                         turn_tracker.mark_resume_sent();
-                        clear_thinking_if_idle(&shared);
                     }
                     Err(error) => {
                         initial_failure = Some(reconnect::daemon_error_reason(&error));
@@ -1247,6 +1284,8 @@ async fn run_live_conversation(
         let drop_reason: Option<String> = if let Some(reason) = initial_failure {
             Some(reason)
         } else {
+            let mut person_speaking = false;
+            let mut deferred_answer_flush: Option<tokio::time::Instant> = None;
             loop {
                 if shared.closed.load(Ordering::SeqCst) || *stop_rx.borrow() {
                     break None;
@@ -1280,31 +1319,41 @@ async fn run_live_conversation(
                         }
                     }
                     () = shared.agent_answer_ready.notified() => {
-                        let mut send_err = None;
-                        while let Some(answer) = shared.pop_pending_agent_answer() {
-                            let guidance =
-                                DuplexGuidance::new(answer.text.clone()).with_speak_now(true);
-                            match plan
-                                .sessions
-                                .send_guidance(&plan.owner_id, &session_id, guidance)
-                                .await
+                        if !voice_reply_busy(&shared, &turn_tracker)
+                            && !person_speaking
+                            && deferred_answer_flush.is_none()
+                        {
+                            if let Err(reason) = deliver_one_pending_agent_answer(
+                                &plan,
+                                &session_id,
+                                &shared,
+                                &mut turn_tracker,
+                                &mut pending_resume,
+                                &mut readback,
+                                &mut in_flight_agent_answer,
+                            )
+                            .await
                             {
-                                Ok(()) => {
-                                    if answer.suppress_pane_mirror {
-                                        readback.expect_readback();
-                                    }
-                                    turn_tracker.mark_resume_sent();
-                                    clear_thinking_if_idle(&shared);
-                                }
-                                Err(error) => {
-                                    shared.requeue_pending_agent_answer(answer);
-                                    send_err = Some(reconnect::daemon_error_reason(&error));
-                                    break;
-                                }
+                                break Some(reason);
                             }
                         }
-                        if let Some(reason) = send_err {
-                            break Some(reason);
+                    }
+                    () = sleep_until_optional(deferred_answer_flush), if deferred_answer_flush.is_some() => {
+                        deferred_answer_flush = None;
+                        if !voice_reply_busy(&shared, &turn_tracker) && !person_speaking {
+                            if let Err(reason) = deliver_one_pending_agent_answer(
+                                &plan,
+                                &session_id,
+                                &shared,
+                                &mut turn_tracker,
+                                &mut pending_resume,
+                                &mut readback,
+                                &mut in_flight_agent_answer,
+                            )
+                            .await
+                            {
+                                break Some(reason);
+                            }
                         }
                     }
                     action = current.actions.recv() => {
@@ -1321,10 +1370,9 @@ async fn run_live_conversation(
                                 sample_rate_hz,
                             } => {
                                 session_healthy = true;
+                                in_flight_agent_answer = None;
                                 turn_tracker.on_audio_played(false);
-                                if shared.view().state != VoiceConversationState::Thinking {
-                                    shared.set_state(VoiceConversationState::Speaking);
-                                }
+                                shared.set_state(VoiceConversationState::Speaking);
                                 if shared.speaker.load(Ordering::SeqCst) {
                                     let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
                                     let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
@@ -1366,43 +1414,79 @@ async fn run_live_conversation(
                                 }
                             }
                             DuplexAction::AgentToolCompleted { .. } => {
-                                if shared.take_pane_answer_returned() {
-                                    readback.expect_readback();
-                                }
+                                session_healthy = true;
+                                deferred_answer_flush = None;
+                                // Sending the tool ack triggers an immediate voice reply; wait for
+                                // ResponseFinished before injecting a fast background answer so we
+                                // never collide with `conversation_already_has_active_response`.
+                                turn_tracker.set_response_active(true);
                             }
                             DuplexAction::StopPlayback => {
+                                shared.ack_response_pending.store(false, Ordering::SeqCst);
+                                if let Some(unheard) = in_flight_agent_answer.take() {
+                                    shared.requeue_pending_agent_answer(unheard);
+                                }
                                 readback.on_barge_in();
                                 turn_tracker.on_stop_playback();
                                 captions.close_line();
                                 let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
-                                if shared.in_flight_agent_work.load(Ordering::SeqCst) == 0 {
-                                    shared.set_state(VoiceConversationState::Listening);
-                                }
+                                shared.set_state(VoiceConversationState::Listening);
                             }
                             DuplexAction::Mark(mark) => match mark {
                                 DuplexMark::CallerSpeechStarted => {
+                                    person_speaking = true;
+                                    deferred_answer_flush = None;
+                                    if let Some(unheard) = in_flight_agent_answer.take() {
+                                        shared.requeue_pending_agent_answer(unheard);
+                                    }
                                     readback.on_barge_in();
                                     turn_tracker.on_user_speech_activity();
                                 }
                                 DuplexMark::CallerWords => {
                                     turn_tracker.on_user_speech_activity();
                                 }
+                                DuplexMark::CallerSpeechStopped => {
+                                    person_speaking = false;
+                                    if !voice_reply_busy(&shared, &turn_tracker) {
+                                        deferred_answer_flush = Some(
+                                            tokio::time::Instant::now() + POST_SPEECH_ANSWER_QUIET,
+                                        );
+                                    }
+                                }
                                 DuplexMark::ResponseStarted => {
+                                    shared.ack_response_pending.store(false, Ordering::SeqCst);
+                                    person_speaking = false;
+                                    deferred_answer_flush = None;
                                     readback.on_response_started();
                                     uncommitted.clear();
                                     turn_tracker.on_response_started(false);
                                 }
                                 DuplexMark::ResponseFinished => {
+                                    shared.ack_response_pending.store(false, Ordering::SeqCst);
+                                    in_flight_agent_answer = None;
                                     readback.on_response_finished();
                                     captions.close_line();
                                     turn_tracker.on_response_finished(false);
-                                    if shared.in_flight_agent_work.load(Ordering::SeqCst) == 0
-                                        && shared.view().state == VoiceConversationState::Speaking
-                                    {
+                                    if shared.view().state == VoiceConversationState::Speaking {
                                         shared.set_state(VoiceConversationState::Listening);
                                     }
+                                    if !person_speaking && deferred_answer_flush.is_none() {
+                                        if let Err(reason) = deliver_one_pending_agent_answer(
+                                            &plan,
+                                            &session_id,
+                                            &shared,
+                                            &mut turn_tracker,
+                                            &mut pending_resume,
+                                            &mut readback,
+                                            &mut in_flight_agent_answer,
+                                        )
+                                        .await
+                                        {
+                                            break Some(reason);
+                                        }
+                                    }
                                 }
-                                DuplexMark::CallerSpeechStopped | DuplexMark::CallerWordless => {}
+                                DuplexMark::CallerWordless => {}
                             },
                             DuplexAction::Closed { reason } => {
                                 break Some(reason.unwrap_or_else(|| {
@@ -1491,6 +1575,7 @@ async fn run_live_conversation(
                     agent_id: plan.agent_id.clone(),
                     voice: plan.voice.clone(),
                     instructions: Some(instructions),
+                    tool_description: Some(TALK_AGENT_TOOL_DESCRIPTION.to_owned()),
                     vault: plan.vault.clone(),
                     invoker: Arc::clone(&plan.invoker),
                     turn_end,

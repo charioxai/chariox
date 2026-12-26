@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -24,7 +26,12 @@ use crate::voice::catalog::{FileSpec, RuntimeSpec, VoiceCatalog, VoiceSpec};
 use crate::voice::engine::{SynthesizedAudio, TtsEngine};
 use crate::voice::remote::CloudVoiceServices;
 use crate::voice::VoiceService;
-use crate::voice_capabilities::duplex::{AgentToolInvoker, BoxFuture};
+use crate::voice_capabilities::duplex::{
+    AgentToolInvoker, BoxFuture, OpenAiRealtimeCodec, TurnEnd,
+};
+use crate::voice_capabilities::gemini_live::{
+    GeminiLiveCodec, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE,
+};
 use crate::voice_capabilities::{DuplexSessionManager, VaultKeyResolver};
 
 fn caption(event: Option<VoiceConversationFeedEvent>) -> (u64, VoiceCaptionSpeaker, String) {
@@ -505,6 +512,9 @@ async fn conversation_delivers_in_flight_pane_agent_answer_after_mid_work_drop()
             .contains("currently working"),
         "reconnect instructions should note in-flight agent work: {reconnect_update}"
     );
+
+    // Drain any immediate-ack feed events from conn 1 so we verify conn 2 speaks the answer.
+    while watch.events.try_recv().is_ok() {}
 
     // Now pane agent finishes! Its answer must be delivered to conn 2 and spoken aloud on the feed.
     release.notify_one();
@@ -1062,4 +1072,1035 @@ async fn read_aloud_tool_pause_mid_answer_continues_reading() {
         *engine.spoken.lock().unwrap(),
         vec!["Checking the workspace.", "All tests passed."]
     );
+}
+
+struct ScriptedAgentSlot {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    outcome: Mutex<Option<Result<String, DaemonError>>>,
+}
+
+impl ScriptedAgentSlot {
+    fn new(outcome: Result<String, DaemonError>) -> Arc<Self> {
+        Arc::new(Self {
+            started: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+            outcome: Mutex::new(Some(outcome)),
+        })
+    }
+}
+
+struct KeyedSlowAgent {
+    slots: HashMap<String, Arc<ScriptedAgentSlot>>,
+}
+
+impl AgentToolInvoker for KeyedSlowAgent {
+    fn invoke_agent<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _agent_id: &'a str,
+        prompt: &'a str,
+    ) -> BoxFuture<'a, Result<String, DaemonError>> {
+        let slot = self
+            .slots
+            .get(prompt)
+            .cloned()
+            .unwrap_or_else(|| panic!("unexpected agent prompt: {prompt}"));
+        Box::pin(async move {
+            slot.started.notify_one();
+            slot.release.notified().await;
+            slot.outcome
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| Ok(String::new()))
+        })
+    }
+}
+
+struct ManualStandInRealtime {
+    url: String,
+    send: broadcast::Sender<Value>,
+    received: Arc<Mutex<Vec<Value>>>,
+}
+
+impl ManualStandInRealtime {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (send, _) = broadcast::channel::<Value>(64);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let send_task = send.clone();
+        let recv_task = Arc::clone(&received);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut rx = send_task.subscribe();
+                let recv_log = Arc::clone(&recv_task);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    loop {
+                        tokio::select! {
+                            incoming = ws.next() => {
+                                let Some(Ok(msg)) = incoming else { break };
+                                let Message::Text(text) = msg else { continue };
+                                let Ok(val) = serde_json::from_str::<Value>(&text) else { continue };
+                                recv_log.lock().unwrap().push(val);
+                            }
+                            cmd = rx.recv() => {
+                                let Ok(frame) = cmd else { break };
+                                if frame["type"] == "__close" {
+                                    let _ = ws.send(Message::Close(Some(CloseFrame {
+                                        code: CloseCode::Normal,
+                                        reason: "close".into(),
+                                    }))).await;
+                                    break;
+                                }
+                                if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            url: format!("ws://{addr}/v1/realtime"),
+            send,
+            received,
+        }
+    }
+
+    fn received_all(&self) -> Vec<Value> {
+        self.received.lock().unwrap().clone()
+    }
+
+    fn received_type(&self, kind: &str) -> Vec<Value> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v["type"].as_str() == Some(kind))
+            .cloned()
+            .collect()
+    }
+}
+
+fn assert_talk_instruction_and_tool_description(instructions: &str, tool_desc: &str) {
+    let lower_inst = instructions.to_ascii_lowercase();
+    assert!(
+        !lower_inst.contains("you do not do the work yourself"),
+        "Talk instruction must not tell voice to delegate everything: {instructions}"
+    );
+    assert!(
+        !lower_inst.contains("whenever the person asks for anything"),
+        "Talk instruction must not tell voice to hand over every question: {instructions}"
+    );
+    assert!(
+        lower_inst.contains("answer") && lower_inst.contains("yourself"),
+        "Talk instruction must tell voice to answer what it can directly: {instructions}"
+    );
+    assert!(
+        lower_inst.contains("only") && lower_inst.contains("ask_chariox_agent"),
+        "Talk instruction must restrict ask_chariox_agent: {instructions}"
+    );
+    assert!(
+        lower_inst.contains("room") && (lower_inst.contains("data") || lower_inst.contains("files")),
+        "Talk instruction must specify handover for person's data, Room work, or actions: {instructions}"
+    );
+
+    let lower_tool = tool_desc.to_ascii_lowercase();
+    assert!(
+        !lower_tool.contains("answer a technical question")
+            && !lower_tool.contains("check context, or make a decision"),
+        "Talk tool description must be separated from Calls' shared string: {tool_desc}"
+    );
+    assert!(
+        lower_tool.contains("only")
+            && lower_tool.contains("room")
+            && (lower_tool.contains("data") || lower_tool.contains("files"))
+            && lower_tool.contains("action"),
+        "Talk tool description must restrict handover to person's data, Room work, or actions: {tool_desc}"
+    );
+}
+
+#[tokio::test]
+async fn talk_openai_session_update_keeps_simple_questions_in_voice_and_preserves_calls_default() {
+    let dir = TestTempDir::new("conv-talk-openai-prompt-sep");
+    let standin = StandInRealtime::start(&[ScriptMode::Normal, ScriptMode::Normal]).await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        reply: "ok".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Claude".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let _watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("initial session.update", || {
+        !standin.received("session.update").is_empty()
+    })
+    .await;
+
+    // Trigger reconnect to confirm Talk's tool description survives reconnect too.
+    let _ = standin
+        .send
+        .send(json!({ "type": "__close", "code": 1011, "reason": "reconnect check" }));
+    until("reconnected session.update", || {
+        standin.received("session.update").len() >= 2
+    })
+    .await;
+
+    for (idx, update) in standin
+        .received("session.update")
+        .iter()
+        .take(2)
+        .enumerate()
+    {
+        let instructions = update["session"]["instructions"]
+            .as_str()
+            .unwrap_or_default();
+        let tool_desc = update["session"]["tools"][0]["description"]
+            .as_str()
+            .unwrap_or_default();
+        assert_talk_instruction_and_tool_description(instructions, tool_desc);
+        assert!(
+            instructions.contains("Claude"),
+            "session.update[{idx}] must name the Room agent"
+        );
+    }
+
+    // Calls' default OpenAI Realtime session.update must stay byte-for-byte unchanged.
+    let calls_update: Value = serde_json::from_str(&OpenAiRealtimeCodec::session_update_frame(
+        "marin",
+        "Call prompt.",
+        TurnEnd::Certain,
+    ))
+    .unwrap();
+    assert_eq!(
+        calls_update["session"]["tools"][0]["description"],
+        "Ask the focused Chariox agent to inspect files, run commands, or answer a technical question."
+    );
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn talk_gemini_setup_frame_uses_talk_tool_description_and_preserves_calls_default() {
+    let dir = TestTempDir::new("conv-talk-gemini-prompt-sep");
+    let standin = ManualStandInRealtime::start().await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::new(Notify::new()),
+        release: Arc::new(Notify::new()),
+        reply: "ok".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Claude".into(),
+            provider_id: "gemini".into(),
+            voice: Some(GEMINI_LIVE_DEFAULT_VOICE.into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let _watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("gemini setup frame received", || {
+        standin
+            .received_all()
+            .iter()
+            .any(|v| v.get("setup").is_some())
+    })
+    .await;
+
+    let setup = standin
+        .received_all()
+        .into_iter()
+        .find(|v| v.get("setup").is_some())
+        .unwrap();
+    let instructions = setup["setup"]["systemInstruction"]["parts"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    let tool_desc = setup["setup"]["tools"][0]["functionDeclarations"][0]["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert_talk_instruction_and_tool_description(instructions, tool_desc);
+
+    // Calls' default Gemini Live setup frame must stay byte-for-byte unchanged.
+    let calls_setup: Value = serde_json::from_str(&GeminiLiveCodec::setup_frame(
+        GEMINI_LIVE_DEFAULT_MODEL,
+        GEMINI_LIVE_DEFAULT_VOICE,
+        "Call prompt.",
+    ))
+    .unwrap();
+    assert_eq!(
+        calls_setup["setup"]["tools"][0]["functionDeclarations"][0]["description"],
+        "Ask the supervising Chariox agent to inspect files, run commands, check context, or make a decision."
+    );
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn talk_handover_acknowledges_immediately_stays_free_to_talk_and_binds_two_open_questions() {
+    let dir = TestTempDir::new("conv-talk-nonblocking");
+    let standin = StandInRealtime::start(&[ScriptMode::Normal]).await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10)],
+    );
+
+    let slot1 = ScriptedAgentSlot::new(Ok("Branch is clean with two commits ahead.".into()));
+    let slot2 = ScriptedAgentSlot::new(Ok("All fourteen tests passed.".into()));
+    let mut slots = HashMap::new();
+    slots.insert("Check my git status".to_owned(), Arc::clone(&slot1));
+    slots.insert("Check the test log".to_owned(), Arc::clone(&slot2));
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(KeyedSlowAgent { slots });
+
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Claude".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let mut watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("conn ready", || {
+        !standin.received("session.update").is_empty()
+    })
+    .await;
+
+    // 1. Hand over Question 1; agent stays blocked on slot1.release.
+    let _ = standin.send.send(json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call-bg-1",
+        "name": "ask_chariox_agent",
+        "arguments": "{\"prompt\":\"Check my git status\"}"
+    }));
+    tokio::time::timeout(Duration::from_secs(3), slot1.started.notified())
+        .await
+        .expect("agent 1 must start");
+
+    // Must return immediate function_call_output + response.create BEFORE agent 1 finishes.
+    until("immediate function_call_output for call-bg-1", || {
+        standin
+            .received("conversation.item.create")
+            .iter()
+            .any(|v| {
+                v["item"]["type"].as_str() == Some("function_call_output")
+                    && v["item"]["call_id"].as_str() == Some("call-bg-1")
+            })
+    })
+    .await;
+    let ack_output = standin
+        .received("conversation.item.create")
+        .into_iter()
+        .find(|v| {
+            v["item"]["type"].as_str() == Some("function_call_output")
+                && v["item"]["call_id"].as_str() == Some("call-bg-1")
+        })
+        .unwrap()["item"]["output"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let ack_lower = ack_output.to_ascii_lowercase();
+    assert!(
+        ack_lower.contains("not")
+            && ack_lower.contains("guess")
+            && ack_lower.contains("once")
+            && ack_lower.contains("language")
+            && ack_lower.contains("progress"),
+        "immediate ack must warn answer is not ready yet, forbid guessing/made-up progress, use spoken language, and say once: {ack_output}"
+    );
+
+    // State must return to Listening (free to talk) even while agent 1 is still working.
+    until("free to talk (Listening) while agent 1 works", || {
+        conversations
+            .list("owner-1")
+            .into_iter()
+            .find(|v| v.conversation_id == view.conversation_id)
+            .is_some_and(|v| v.state == VoiceConversationState::Listening)
+            && !standin.received("response.create").is_empty()
+    })
+    .await;
+
+    // 2. While agent 1 is STILL running, person talks directly and gets an answer immediately.
+    let delta = base64::engine::general_purpose::STANDARD.encode(vec![0x10u8; 320]);
+    for frame in [
+        json!({ "type": "conversation.item.input_audio_transcription.completed", "transcript": "What is 6 times 7?" }),
+        json!({ "type": "response.created" }),
+        json!({ "type": "response.output_audio.delta", "delta": delta }),
+        json!({ "type": "response.output_audio_transcript.done", "transcript": "Forty-two." }),
+        json!({ "type": "response.done" }),
+    ] {
+        let _ = standin.send.send(frame);
+    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(VoiceConversationFeedEvent::Caption {
+                speaker: VoiceCaptionSpeaker::Voice,
+                text,
+                ..
+            }) = watch.events.recv().await
+            {
+                if text.contains("Forty-two.") {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("direct voice answer must arrive while agent 1 is still working");
+
+    // 3. Hand over Question 2 while Question 1 is STILL open.
+    let _ = standin.send.send(json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call-bg-2",
+        "name": "ask_chariox_agent",
+        "arguments": "{\"prompt\":\"Check the test log\"}"
+    }));
+    tokio::time::timeout(Duration::from_secs(3), slot2.started.notified())
+        .await
+        .expect("agent 2 must start");
+    until("immediate function_call_output for call-bg-2", || {
+        standin
+            .received("conversation.item.create")
+            .iter()
+            .any(|v| {
+                v["item"]["type"].as_str() == Some("function_call_output")
+                    && v["item"]["call_id"].as_str() == Some("call-bg-2")
+            })
+    })
+    .await;
+    until("Listening after ack 2", || {
+        conversations
+            .list("owner-1")
+            .into_iter()
+            .find(|v| v.conversation_id == view.conversation_id)
+            .is_some_and(|v| v.state == VoiceConversationState::Listening)
+            && standin.received("response.create").len() >= 2
+    })
+    .await;
+
+    // 4. Finish Question 2 FIRST, then Question 1: each guidance must name its own question.
+    slot2.release.notify_one();
+    until("guidance for Question 2", || {
+        standin
+            .received("conversation.item.create")
+            .iter()
+            .any(|v| {
+                let s = v.to_string();
+                s.contains("Check the test log") && s.contains("All fourteen tests passed.")
+            })
+    })
+    .await;
+
+    slot1.release.notify_one();
+    until("guidance for Question 1", || {
+        standin
+            .received("conversation.item.create")
+            .iter()
+            .any(|v| {
+                let s = v.to_string();
+                s.contains("Check my git status")
+                    && s.contains("Branch is clean with two commits ahead.")
+            })
+    })
+    .await;
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn talk_background_answer_waits_for_active_reply_to_finish_before_speaking() {
+    let dir = TestTempDir::new("conv-talk-wait-active-reply");
+    let standin = ManualStandInRealtime::start().await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        reply: "Fast answer from agent.".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Claude".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let _watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("session.update", || {
+        !standin.received_type("session.update").is_empty()
+    })
+    .await;
+
+    // Start handover; standin receives immediate ack and starts speaking (no response.done yet).
+    let _ = standin.send.send(json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call-fast-1",
+        "name": "ask_chariox_agent",
+        "arguments": "{\"prompt\":\"Check build status\"}"
+    }));
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    until("immediate ack sent", || {
+        standin.received_type("response.create").len() == 1
+    })
+    .await;
+
+    // Voice begins speaking its ack sentence and has NOT sent response.done yet.
+    let delta = base64::engine::general_purpose::STANDARD.encode(vec![0x10u8; 320]);
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "response.output_audio.delta", "delta": delta }));
+
+    // Agent finishes while the voice is STILL mid-sentence!
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !standin
+            .received_type("conversation.item.create")
+            .iter()
+            .any(|v| v.to_string().contains("Fast answer from agent.")),
+        "must not inject response.create while voice is still speaking (avoids conversation_already_has_active_response)"
+    );
+
+    // Voice finishes its ack sentence -> agent answer must be delivered immediately.
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    until("agent answer delivered after response.done", || {
+        standin
+            .received_type("conversation.item.create")
+            .iter()
+            .any(|v| {
+                let s = v.to_string();
+                s.contains("Check build status") && s.contains("Fast answer from agent.")
+            })
+            && standin.received_type("response.create").len() >= 2
+    })
+    .await;
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn talk_background_answer_waits_while_person_is_speaking_and_delivers_after_turn() {
+    let dir = TestTempDir::new("conv-talk-wait-person-speaking");
+    let standin = ManualStandInRealtime::start().await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        reply: "Calendar is free at three.".into(),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Claude".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let _watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("session.update", || {
+        !standin.received_type("session.update").is_empty()
+    })
+    .await;
+
+    let _ = standin.send.send(json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call-cal-1",
+        "name": "ask_chariox_agent",
+        "arguments": "{\"prompt\":\"Check my afternoon calendar\"}"
+    }));
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    until("ack sent", || {
+        standin.received_type("response.create").len() == 1
+    })
+    .await;
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Person begins speaking; agent finishes mid-sentence.
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_started" }));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    release.notify_one();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !standin
+            .received_type("conversation.item.create")
+            .iter()
+            .any(|v| v.to_string().contains("Calendar is free at three.")),
+        "must not talk over the person while speech_started is active"
+    );
+
+    // Person stops speaking (no automatic reply starts) -> answer delivers after quiet beat.
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
+    until("agent answer delivered after person stopped", || {
+        standin
+            .received_type("conversation.item.create")
+            .iter()
+            .any(|v| {
+                let s = v.to_string();
+                s.contains("Check my afternoon calendar")
+                    && s.contains("Calendar is free at three.")
+            })
+            && standin.received_type("response.create").len() >= 2
+    })
+    .await;
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn talk_agent_failure_timeout_and_stop_are_each_spoken_never_silent() {
+    let dir = TestTempDir::new("conv-talk-errors-spoken");
+    let standin = StandInRealtime::start(&[ScriptMode::Normal]).await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10)],
+    );
+
+    let slot_timeout = ScriptedAgentSlot::new(Err(DaemonError::RelayTransport {
+        operation: "voice_duplex",
+        code: "voice_duplex_agent_timeout".into(),
+        message: "The Chariox agent took too long to reply. Try asking again.".into(),
+        retryable: true,
+    }));
+    let slot_fail = ScriptedAgentSlot::new(Err(DaemonError::RelayTransport {
+        operation: "voice_conversation",
+        code: "voice_conversation_prompt_refused".into(),
+        message: "The agent did not take the request.".into(),
+        retryable: false,
+    }));
+    let slot_stopped = ScriptedAgentSlot::new(Ok(String::new()));
+    let mut slots = HashMap::new();
+    slots.insert("Slow build check".to_owned(), Arc::clone(&slot_timeout));
+    slots.insert("Run deploy".to_owned(), Arc::clone(&slot_fail));
+    slots.insert("Inspect logs".to_owned(), Arc::clone(&slot_stopped));
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(KeyedSlowAgent { slots });
+
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Claude".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let _watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("conn ready", || {
+        !standin.received("session.update").is_empty()
+    })
+    .await;
+
+    for (call_id, prompt, slot, expected_snippet) in [
+        (
+            "call-err-timeout",
+            "Slow build check",
+            slot_timeout,
+            "took too long",
+        ),
+        (
+            "call-err-fail",
+            "Run deploy",
+            slot_fail,
+            "did not take the request",
+        ),
+        (
+            "call-err-stopped",
+            "Inspect logs",
+            slot_stopped,
+            "without a spoken answer",
+        ),
+    ] {
+        let _ = standin.send.send(json!({
+            "type": "response.function_call_arguments.done",
+            "call_id": call_id,
+            "name": "ask_chariox_agent",
+            "arguments": json!({ "prompt": prompt }).to_string(),
+        }));
+        tokio::time::timeout(Duration::from_secs(3), slot.started.notified())
+            .await
+            .unwrap();
+        until("immediate ack completed", || {
+            standin
+                .received("conversation.item.create")
+                .iter()
+                .any(|v| {
+                    v["item"]["type"].as_str() == Some("function_call_output")
+                        && v["item"]["call_id"].as_str() == Some(call_id)
+                })
+        })
+        .await;
+        slot.release.notify_one();
+        until("failure/timeout/stop spoken guidance", || {
+            standin
+                .received("conversation.item.create")
+                .iter()
+                .any(|v| {
+                    let s = v.to_string();
+                    s.contains(prompt) && s.contains(expected_snippet)
+                })
+        })
+        .await;
+    }
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}
+
+struct DropTrackingAgent {
+    started: Arc<Notify>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl AgentToolInvoker for DropTrackingAgent {
+    fn invoke_agent<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _agent_id: &'a str,
+        _prompt: &'a str,
+    ) -> BoxFuture<'a, Result<String, DaemonError>> {
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let started = Arc::clone(&self.started);
+        let dropped = Arc::clone(&self.dropped);
+        Box::pin(async move {
+            let _guard = Guard(dropped);
+            started.notify_one();
+            std::future::pending::<Result<String, DaemonError>>().await
+        })
+    }
+}
+
+#[tokio::test]
+async fn talk_end_during_in_flight_work_ends_at_once_and_aborts_talk_waiter() {
+    let dir = TestTempDir::new("conv-talk-end-during-work");
+    let standin = StandInRealtime::start(&[ScriptMode::Normal]).await;
+    let sessions =
+        DuplexSessionManager::with_test_config(Arc::new(TestKeys), Some(standin.url.clone()), 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let started = Arc::new(Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(DropTrackingAgent {
+        started: Arc::clone(&started),
+        dropped: Arc::clone(&dropped),
+    });
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Claude".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker,
+        })
+        .await
+        .unwrap();
+    let _watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    until("conn ready", || {
+        !standin.received("session.update").is_empty()
+    })
+    .await;
+
+    let _ = standin.send.send(json!({
+        "type": "response.function_call_arguments.done",
+        "call_id": "call-end-1",
+        "name": "ask_chariox_agent",
+        "arguments": "{\"prompt\":\"Long Room task\"}"
+    }));
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .unwrap();
+    until("ack sent before end", || {
+        standin
+            .received("conversation.item.create")
+            .iter()
+            .any(|v| {
+                v["item"]["type"].as_str() == Some("function_call_output")
+                    && v["item"]["call_id"].as_str() == Some("call-end-1")
+            })
+    })
+    .await;
+
+    let t0 = Instant::now();
+    conversations
+        .end("owner-1", &view.conversation_id, "person ended talk")
+        .await
+        .unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "ending Talk must return at once while agent works: {:?}",
+        t0.elapsed()
+    );
+    assert!(conversations.list("owner-1").is_empty());
+    until("Talk waiter task aborted cleanly", || {
+        dropped.load(Ordering::SeqCst)
+    })
+    .await;
+}
+
+struct StaticTranscriber(&'static str);
+
+impl crate::calls::CallTranscriber for StaticTranscriber {
+    fn transcribe_16khz_pcm<'a>(&'a self, _pcm: &'a [u8]) -> crate::calls::CallFuture<'a, String> {
+        let text = self.0.to_owned();
+        Box::pin(async move { Ok(text) })
+    }
+}
+
+#[tokio::test]
+async fn step_by_step_speaks_real_agent_reply_not_live_background_ack() {
+    let (_voice_dir, voice, _engine) = test_voice_service(Duration::from_millis(1));
+    let dir = TestTempDir::new("conv-step-by-step-real-reply");
+    let sessions = DuplexSessionManager::with_test_config(Arc::new(TestKeys), None, 2, 4);
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::with_reconnect_backoffs(
+        sessions,
+        device,
+        vec![Duration::from_millis(10)],
+    );
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let invoker: Arc<dyn AgentToolInvoker> = Arc::new(SlowPaneAgent {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        reply: "The build passed.".into(),
+    });
+    let view = conversations
+        .start_step_by_step(
+            NewConversation {
+                owner_id: "owner-1".into(),
+                from_device_screen: false,
+                target: VoiceConversationTarget {
+                    session_id: "room-1".into(),
+                    agent_id: "agent-1".into(),
+                },
+                agent_name: "Claude".into(),
+                provider_id: String::new(),
+                voice: None,
+                vault: None,
+                invoker,
+            },
+            "Live voice is off.".into(),
+            Arc::new(StaticTranscriber("How is the build?")),
+            voice,
+        )
+        .await
+        .unwrap();
+    let mut watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+
+    // Send 600 ms voiced audio + 800 ms silence to trigger one StepByStep utterance.
+    let mut seq = 1u64;
+    let voiced_b64 = voiced_pcm_b64();
+    let silent_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 640]);
+    for _ in 0..30 {
+        conversations
+            .push_audio("owner-1", &view.conversation_id, seq, &voiced_b64)
+            .await
+            .unwrap();
+        seq += 1;
+    }
+    for _ in 0..40 {
+        conversations
+            .push_audio("owner-1", &view.conversation_id, seq, &silent_b64)
+            .await
+            .unwrap();
+        seq += 1;
+    }
+
+    tokio::time::timeout(Duration::from_secs(3), started.notified())
+        .await
+        .expect("step-by-step agent must start");
+    release.notify_one();
+
+    let voice_text = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Ok(VoiceConversationFeedEvent::Caption {
+                speaker: VoiceCaptionSpeaker::Voice,
+                text,
+                ..
+            }) = watch.events.recv().await
+            {
+                return text;
+            }
+        }
+    })
+    .await
+    .expect("step-by-step must emit the agent's real reply caption");
+    assert_eq!(voice_text, "The build passed.");
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
 }
