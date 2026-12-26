@@ -82,6 +82,24 @@ impl PromptStateOwner {
         self.claim_idle_agent_execution_transition(session, agent_id, true)
     }
 
+    /// Background maintenance yields to queued and provider-initiated work too.
+    pub fn idle_for_maintenance(&self, session: &RuntimeSession, agent_id: &str) -> bool {
+        let mut owner =
+            crate::runtime::checked_lock::lock_watched("prompt_state_owner", &self.state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut view = DeletionFenceView {
+            owner: &mut owner,
+            ended_turns: &self.ended_turns,
+        };
+        !view.is_fenced(agent_id)
+            && !view
+                .owner
+                .queue_promotions
+                .contains(&PromptStateKey::new(session.id(), agent_id))
+            && !view.has_active_or_transitioning_prompt(session, agent_id)
+            && !view.has_queued_prompts(session, agent_id)
+    }
+
     /// A turn is running, or queued work is being prepared to start one.
     pub fn agent_turn_busy(&self, session: &RuntimeSession, agent_id: &str) -> bool {
         let mut state =
