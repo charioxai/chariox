@@ -274,7 +274,7 @@ pub fn cloud_kernel_presence_body(
             "relay_public_key": config.relay_public_key,
             "os_machine_name": config.os_machine_name(),
             "machine_name_chosen": config.machine_name_chosen(),
-            "kernel_version": env!("CARGO_PKG_VERSION"),
+            "kernel_version": crate::release_version(),
             "local_daemon_protocol_version": crate::local::LOCAL_DAEMON_PROTOCOL_VERSION,
             "owner_managed_context_transfer_protocol_version": 1,
             "relay_peer_protocol_version": crate::transport::relay_peer::RELAY_PEER_PROTOCOL_VERSION,
@@ -645,5 +645,18 @@ mod tests {
         for forbidden in ["session_id", "agent_id", "prompt_id", "provider_run_id"] {
             assert!(!metadata.contains_key(forbidden));
         }
+    }
+
+    #[test]
+    fn presence_body_reports_kernel_release_version() {
+        let body = cloud_kernel_presence_body(&config(Some(profile())), &profile(), true, None)
+            .expect("presence body should build");
+        assert_eq!(body["metadata"]["kernel_version"], crate::release_version());
+        assert_eq!(
+            crate::release_version_from(Some(" 0.1.1 "), "0.1.0"),
+            "0.1.1"
+        );
+        assert_eq!(crate::release_version_from(Some("   "), "0.1.0"), "0.1.0");
+        assert_eq!(crate::release_version_from(None, "0.1.0"), "0.1.0");
     }
 }
