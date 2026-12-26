@@ -137,9 +137,13 @@ export class BrowserResponseBodies {
       if (url(address) && entry.urls.size < 8) entry.urls.add(address);
       if (typeof p.request?.method === 'string') entry.method = p.request.method.toUpperCase();
       if (typeof p.response?.status === 'number') entry.status = p.response.status;
-      if (method === 'Network.responseReceived' && !entry.stream && isEndlessStream(p.response)) {
-        entry.stream = true;
-        this.settled++;
+      if (method === 'Network.responseReceived') {
+        // Anchor body-streaming grace window at response headers so redirects/TTFB do not consume it.
+        entry.responseAt ??= Date.now();
+        if (!entry.stream && isEndlessStream(p.response)) {
+          entry.stream = true;
+          this.settled++;
+        }
       }
       if (typeof p.frameId === 'string') entry.frameId = p.frameId;
       if (typeof p.loaderId === 'string') entry.loaderId = p.loaderId;
@@ -191,6 +195,18 @@ export class BrowserResponseBodies {
     if (!documentId || typeof world?.frame?.id !== 'string') return [];
     return [{ frameId: world.frame.id, loaderId: documentId }, ...this.sameOriginChildren(world).reverse()];
   }
+  hasInFlight(world, address) {
+    const list = this.candidates(world);
+    if (!list.length) return false;
+    const allowed = new Set(list.map(c => key(c.frameId, c.loaderId)));
+    for (const entry of this.requests.values()) {
+      if (entry.sessionId !== world.sessionId || !entry.frameId || !entry.loaderId) continue;
+      if (entry.stream || !cacheableMethod(entry.method) || !cacheableStatus(entry.status)) continue;
+      if (!allowed.has(key(entry.frameId, entry.loaderId))) continue;
+      if (entry.urls.has(address)) return true;
+    }
+    return false;
+  }
   pendingUntil(world, address, now = Date.now(), maxWaitMs = INFLIGHT_FALLBACK_WAIT_MS) {
     const list = this.candidates(world);
     if (!list.length) return 0;
@@ -201,7 +217,8 @@ export class BrowserResponseBodies {
       if (entry.stream || !cacheableMethod(entry.method) || !cacheableStatus(entry.status)) continue;
       if (!allowed.has(key(entry.frameId, entry.loaderId))) continue;
       if (!entry.urls.has(address)) continue;
-      const expiresAt = (entry.startedAt ?? now) + maxWaitMs;
+      const anchor = entry.responseAt ?? entry.startedAt ?? now;
+      const expiresAt = anchor + maxWaitMs;
       if (expiresAt > now && expiresAt > until) until = expiresAt;
     }
     return until;

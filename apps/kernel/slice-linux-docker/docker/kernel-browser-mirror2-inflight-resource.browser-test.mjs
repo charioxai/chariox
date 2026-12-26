@@ -116,17 +116,21 @@ test("streaming image waits for Network.loadingFinished instead of caching parti
   assert.equal(gotJpeg.equals(FULL_JPEG), true, "mirrored JPEG bytes must match the complete response");
 });
 
-test("hung image download falls back to partial Page.getResourceContent bytes after bounded wait instead of staying empty forever", async t => {
+test("slow or hung image falls back to provisional bytes after 4 s and replaces them with full bytes if it finishes later", async t => {
   const root = await mkdtemp(path.join(tmpdir(), "inflight-hung-")), apps = await mkdtemp(path.join(tmpdir(), "inflight-hung-apps-"));
-  let chunk1Sent;
+  let chunk1Sent, releaseChunk2;
   const chunk1Ready = new Promise(resolve => { chunk1Sent = resolve; });
+  const chunk2Gate = new Promise(resolve => { releaseChunk2 = resolve; });
   let activeResponse = null;
   const server = createServer((request, response) => {
     if (request.url === "/hung.jpg") {
       activeResponse = response;
       response.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": String(FULL_JPEG.length) });
-      // Send only the first 10 KB and never end the response (simulates a stalled/hung server).
+      // Send only the first 10 KB and hold chunk 2 past the 4 s provisional fallback window.
       response.write(FULL_JPEG.subarray(0, 10000), () => chunk1Sent());
+      void chunk2Gate.then(() => {
+        if (!response.destroyed) response.end(FULL_JPEG.subarray(10000));
+      });
       return;
     }
     response.writeHead(200, { "Content-Type": "text/html" });
@@ -136,6 +140,7 @@ test("hung image download falls back to partial Page.getResourceContent bytes af
   const port = server.address().port;
   const host = new KernelBrowserHost(root, { appStorageRoot: apps });
   t.after(async () => {
+    releaseChunk2();
     if (activeResponse && !activeResponse.destroyed) activeResponse.destroy();
     await host.stop();
     server.closeAllConnections();
@@ -154,7 +159,7 @@ test("hung image download falls back to partial Page.getResourceContent bytes af
   const { subscription_id } = await host.request({ op: "mirror_subscribe", tab_id: opened.tab_id, generation: opened.generation, device_scale_factor: 1, wire: 2 });
   let sequence = 0, stream = Buffer.alloc(0);
   const slices = new Map();
-  let gotJpeg = null;
+  const delivered = [];
   const pull = async wait_ms => {
     let packet = await host.request({ op: "mirror_next", subscription_id, generation: opened.generation, after_sequence: sequence, drift_nodes: [], wait_ms });
     if (packet.sequence === sequence) return null;
@@ -171,8 +176,8 @@ test("hung image download falls back to partial Page.getResourceContent bytes af
       const joined = r.offset ? prev + r.data_base64 : r.data_base64;
       slices.set(r.key, joined);
       if (!r.total || joined.length >= r.total) {
-        gotJpeg = Buffer.from(joined, "base64");
-        break;
+        delivered.push(Buffer.from(joined, "base64"));
+        slices.delete(r.key);
       }
     }
     return packet;
@@ -185,10 +190,17 @@ test("hung image download falls back to partial Page.getResourceContent bytes af
   await chunk1Ready;
   await new Promise(r => setTimeout(r, 200));
 
-  // Wait past the 4 s bounded fallback window (while the TCP stream remains open forever).
-  for (const end = Date.now() + 9_000; Date.now() < end && !gotJpeg;) await pull(400);
-  assert.ok(gotJpeg, "hung image must fall back to buffered bytes after bounded wait instead of staying empty forever");
-  assert.equal(gotJpeg.length, 10000, `expected 10000 B partial JPEG fallback, got ${gotJpeg.length} B`);
+  // Step 1: wait past the 4 s bounded fallback window while chunk 2 is still held.
+  for (const end = Date.now() + 9_000; Date.now() < end && delivered.length < 1;) await pull(400);
+  assert.ok(delivered.length >= 1, "hung image must fall back to provisional buffered bytes after bounded wait");
+  assert.equal(delivered[0].length, 10000, `expected 10000 B provisional JPEG fallback, got ${delivered[0].length} B`);
+
+  // Step 2: release chunk 2 after the 4 s provisional preview and verify the complete JPEG replaces it.
+  releaseChunk2();
+  for (const end = Date.now() + 10_000; Date.now() < end && !delivered.some(buf => buf.length === FULL_JPEG.length);) await pull(300);
+  const full = delivered.find(buf => buf.length === FULL_JPEG.length);
+  assert.ok(full, `expected complete ${FULL_JPEG.length} B JPEG to replace provisional fallback (delivered sizes=${delivered.map(b => b.length)})`);
+  assert.equal(full.equals(FULL_JPEG), true, "replacement JPEG bytes must match the complete response byte-for-byte");
 });
 
 test("multipart/x-mixed-replace endless stream is not held pending by in-flight guard", async t => {

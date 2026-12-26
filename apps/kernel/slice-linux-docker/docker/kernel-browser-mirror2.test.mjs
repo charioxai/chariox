@@ -9095,15 +9095,18 @@ test('materialize waits while an image request is in-flight instead of caching p
   assert.equal(Buffer.from(afterFinish[0].data_base64, 'base64').equals(fullJpeg), true, 'must emit complete JPEG bytes');
   assert.equal(getResourceContentCalls, 0);
 
-  // A hung download (loadingFinished never arrives) falls back to Page.getResourceContent once pendingUntil expires,
-  // even when loadedCount and settled never change.
+  // A slow/hung download falls back to provisional Page.getResourceContent bytes once pendingUntil expires,
+  // and later replaces those provisional bytes with the complete response when Network.loadingFinished arrives.
   const hungPhoto = 'https://www.debian.org/Pics/hung_photo.jpg';
   stream.resources.set('r2', { key: 'r2', kind: 'image', url: hungPhoto, state: 'new', tries: 0, sent: false });
-  world.connection.send = async (method) => {
+  world.connection.send = async (method, params) => {
     if (method === 'Page.getResourceTree') return { frameTree: { frame: { id: 'F' }, resources: [{ url: hungPhoto }] } };
     if (method === 'Page.getResourceContent') {
       getResourceContentCalls++;
       return { base64Encoded: true, content: partialJpeg.toString('base64') };
+    }
+    if (method === 'Network.getResponseBody' && params.requestId === 'req-hung') {
+      return { base64Encoded: true, body: fullJpeg.toString('base64') };
     }
     throw new Error(`unexpected ${method}`);
   };
@@ -9116,14 +9119,23 @@ test('materialize waits while an image request is in-flight instead of caching p
   obs('Network.requestWillBeSent', { requestId: 'req-hung', frameId: 'F', loaderId: 'D1', type: 'Image', request: { url: hungPhoto, method: 'GET' } });
   obs('Network.responseReceived', { requestId: 'req-hung', frameId: 'F', loaderId: 'D1', type: 'Image', response: { url: hungPhoto, status: 200, mimeType: 'image/jpeg' } });
   const beforeExpiry = await mirror.materialize(world, stream, null, 3);
-  assert.equal(beforeExpiry.length, 0, 'hung request still waits before bounded expiry');
+  assert.equal(beforeExpiry.length, 0, 'slow request still waits before bounded expiry');
   assert.ok(stream.resources.get('r2').pendingUntil > Date.now(), 'waiting entry records pendingUntil');
-  // Expire the request timestamp and verify materialize retries and delivers the partial fallback bytes.
+  // Expire the request timestamp and verify materialize delivers provisional fallback bytes.
   const reqEntry = [...bodies.requests.values()].find(e => e.requestId === 'req-hung');
   reqEntry.startedAt = Date.now() - 10_000;
+  reqEntry.responseAt = Date.now() - 10_000;
   stream.resources.get('r2').pendingUntil = Date.now() - 1;
   const afterExpiry = await mirror.materialize(world, stream, null, 3);
-  assert.equal(afterExpiry.length, 1, 'hung request must fall back after bounded wait instead of waiting forever');
+  assert.equal(afterExpiry.length, 1, 'slow/hung request must deliver provisional fallback after bounded wait');
   assert.equal(Buffer.from(afterExpiry[0].data_base64, 'base64').equals(partialJpeg), true);
+  assert.equal(stream.resources.get('r2').provisional, true, 'timed-out fallback bytes stay marked provisional');
   assert.equal(getResourceContentCalls, 1);
+
+  // When the slow download later finishes (after the 4 s provisional preview), full bytes replace the provisional ones.
+  obs('Network.loadingFinished', { requestId: 'req-hung' });
+  const afterLateFinish = await mirror.materialize(world, stream, null, 3);
+  assert.equal(afterLateFinish.length, 1, 'completed response must replace earlier provisional fallback bytes');
+  assert.equal(Buffer.from(afterLateFinish[0].data_base64, 'base64').equals(fullJpeg), true, 'replacement must deliver complete JPEG bytes');
+  assert.equal(stream.resources.get('r2').provisional, false, 'provisional flag clears once complete bytes arrive');
 });

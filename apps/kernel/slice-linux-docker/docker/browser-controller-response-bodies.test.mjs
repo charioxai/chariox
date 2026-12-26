@@ -203,7 +203,8 @@ test('isPending tracks in-flight GET responses per document and settled incremen
  assert.equal(c.isPending(w,webcam),false,'multipart/x-mixed-replace stream must not stay pending');
  assert.ok(c.settled>settledBeforeStream,'stream classification advances settled counter');
 
- // Stalled/hung download stops being pending once the bounded fallback wait elapses.
+ // Stalled/hung download stops being pending once the bounded fallback wait elapses,
+ // while hasInFlight stays true until loadingFinished so provisional bytes are replaced when it finishes.
  const hung='https://www.debian.org/hung.jpg';
  obs('Network.requestWillBeSent',{requestId:'rhung',frameId:'F',loaderId:'D1',type:'Image',request:{url:hung,method:'GET'}});
  obs('Network.responseReceived',{requestId:'rhung',frameId:'F',loaderId:'D1',type:'Image',response:{url:hung,status:200,mimeType:'image/jpeg'}});
@@ -212,4 +213,7 @@ test('isPending tracks in-flight GET responses per document and settled incremen
  assert.equal(c.isPending(w,hung,until-1),true,'still pending before bounded wait expires');
  assert.equal(c.isPending(w,hung,until),false,'pending expires once bounded wait elapses');
  assert.equal(c.pendingUntil(w,hung,until),0);
+ assert.equal(c.hasInFlight(w,hung),true,'hasInFlight stays true after bounded wait until loadingFinished');
+ obs('Network.loadingFinished',{requestId:'rhung'});
+ assert.equal(c.hasInFlight(w,hung),false,'hasInFlight clears on loadingFinished');
 });

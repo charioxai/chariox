@@ -2254,8 +2254,10 @@ export class Mirror2 {
     // so unused italic/weight preloads never stall required fonts or visible above-the-fold images.
     // A jumbo font (over two quiet packets even after subsetting, e.g. Google Symbols) follows the images too.
     const activeFontsBySlot = new Map();
+    const settled = this.host.browser?.responseBodies?.settled ?? 0;
     const now = Date.now();
-    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && (entry.triedAt !== counts || (entry.pendingUntil > 0 && now >= entry.pendingUntil));
+    const isProvisionalDue = entry => entry.provisional === true && entry.provisionalSettled !== settled;
+    const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && (entry.triedAt !== counts || (entry.pendingUntil > 0 && now >= entry.pendingUntil)) || isProvisionalDue(entry);
     if (!kind || kind === 'font') {
       for (const [slot, world] of worlds) {
         const fontKeys = new Set();
@@ -2344,6 +2346,11 @@ export class Mirror2 {
     if (typeof rb?.pendingUntil === 'function') return rb.pendingUntil(world, url);
     return rb?.isPending?.(world, url) === true ? Date.now() + 4_000 : 0;
   }
+  resourceInFlight(world, url) {
+    const rb = this.host.browser?.responseBodies;
+    if (typeof rb?.hasInFlight === 'function') return rb.hasInFlight(world, url);
+    return rb?.isPending?.(world, url) === true;
+  }
   async materializeWorld(world, due, slot, budget, stream, { viewportOnly = false, deferJumbo = false } = {}) {
     // Top-document element images: near the view first; the rest wait.
     // Un-subsettable jumbo fonts (> 2 quiet packets after subsetting, e.g. Google Symbols) yield behind normal fonts and near images.
@@ -2402,10 +2409,17 @@ export class Mirror2 {
         if (liveChild && liveChild !== expectedOopifDoc) { stale = true; break; }
       }
       entry.triedAt = stream?.loadedCount;
-      if (entry.state !== 'ok') {
+      const settledNow = this.host.browser?.responseBodies?.settled ?? 0;
+      const provisionalRefresh = entry.state === 'ok' && entry.provisional === true && entry.provisionalSettled !== settledNow;
+      if (entry.state !== 'ok' || provisionalRefresh) {
         for (const next of due.slice(at, at + READS_AT_ONCE)) this.startReading(page, next);
+        const priorResource = provisionalRefresh ? entry.resource : null;
         let body = await this.readSource(page, entry);
-        if (body === undefined) { entry.state = 'waiting'; continue; }
+        if (body === undefined) {
+          if (provisionalRefresh) continue;
+          entry.state = 'waiting';
+          continue;
+        }
         if (body && entry.kind === 'font') { const whole = body; body = await this.subsetFont(world, whole, textCodePoints); if (body !== whole) Object.assign(entry, { whole, shown: body }); }
         let mime_type = body && body.length <= RESOURCE_BYTES ? mirrorResourceType(body, entry.kind === 'sprite' ? 'image' : entry.kind) : null;
         if (!mime_type && entry.kind === 'image' && body && body.length <= RESOURCE_BYTES) {
@@ -2421,7 +2435,7 @@ export class Mirror2 {
         // Fallback for decoded same-origin/CORS <img> elements whose response body was evicted
         // and whose uncacheable/no-store fallback fetch failed; cross-origin tainted images return null.
         // Accept only wire-safe raster image/webp from canvas readback (never raw SVG).
-        if (!mime_type && entry.kind === 'image') {
+        if (!mime_type && entry.kind === 'image' && !provisionalRefresh) {
           const localKey = slot ? `r${Number(entry.key.slice(1)) - slot * 1e6}` : entry.key;
           const encoded = await this.evaluate(world, `${world.ref}.imagePixels(${JSON.stringify(localKey)},${JSON.stringify(entry.url)})`, true).catch(() => null);
           if (typeof encoded === 'string' && encoded.length && encoded.length <= Math.ceil(RESOURCE_BYTES / 3) * 4) {
@@ -2433,9 +2447,17 @@ export class Mirror2 {
         }
         // Protocol 501: a sprite travels as its sanitized symbols (the viewer validates them again).
         if (entry.kind === 'sprite') { const clean = mime_type === 'image/svg+xml' ? await this.evaluate(world, `${world.ref}.sprite(${JSON.stringify(body.toString('utf8'))})`).catch(() => null) : null; body = typeof clean === 'string' ? Buffer.from(clean, 'utf8') : null; if (!body) mime_type = null; }
-        if (!mime_type) { entry.tries++; entry.state = entry.tries >= 3 ? 'failed' : 'waiting'; continue; }
+        if (!mime_type) {
+          if (provisionalRefresh) { entry.provisional = false; continue; }
+          entry.tries++; entry.state = entry.tries >= 3 ? 'failed' : 'waiting'; continue;
+        }
         if (entry.kind === 'image' && mime_type === 'image/svg+xml') { const hash = new URL(entry.url).hash.slice(1); if (hash) { const text = body.toString('utf8'), pinned = svgTargetPinned(text, hash); if (pinned !== text) body = Buffer.from(pinned, 'utf8'); } }
-        entry.state = 'ok'; entry.resource = { key: entry.key, resource_id: createHash('sha256').update(body).digest('hex'), mime_type, data_base64: body.toString('base64') };
+        const nextResource = { key: entry.key, resource_id: createHash('sha256').update(body).digest('hex'), mime_type, data_base64: body.toString('base64') };
+        if (provisionalRefresh) {
+          if (nextResource.resource_id === priorResource?.resource_id) continue;
+          entry.sent = false; entry.offset = 0; entry.previewed = false; entry.preview = null;
+        }
+        entry.state = 'ok'; entry.resource = nextResource;
       }
       const size = near?.get(entry.key);
       if (size && moving && entry.resource.data_base64.length > PREVIEW_MIN_BASE64 && PREVIEW_TYPES.has(entry.resource.mime_type)) {
@@ -2485,7 +2507,9 @@ export class Mirror2 {
     };
   }
   startReading(page, entry) {
-    if (entry.state === 'ok' || entry.reading?.page.world === page.world) return;
+    const settledNow = this.host.browser?.responseBodies?.settled ?? 0;
+    const provisionalRefresh = entry.state === 'ok' && entry.provisional === true && entry.provisionalSettled !== settledNow;
+    if ((entry.state === 'ok' && !provisionalRefresh) || entry.reading?.page.world === page.world) return;
     const body = this.sourceBody(page, entry);
     body.catch(() => {}); // reported where it is awaited
     entry.reading = { page, body };
@@ -2504,7 +2528,7 @@ export class Mirror2 {
     // A completed response already proves the exact frame/document fetched
     // its bytes. Ask the renderer only on the existing fallback cache miss.
     let body = await this.resourceBody(world, entry.url) ?? (unhashedUrl !== entry.url ? await this.resourceBody(world, unhashedUrl) : null);
-    if (body) return body;
+    if (body) { entry.pendingUntil = 0; entry.provisional = false; entry.provisionalSettled = 0; return body; }
     // Do not fall back to Page.getResourceContent while the frame still has an in-flight
     // response for this URL (bounded to INFLIGHT_FALLBACK_WAIT_MS and excluding endless
     // multipart/x-mixed-replace streams): Chromium returns partial bytes (e.g. a truncated
@@ -2515,6 +2539,7 @@ export class Mirror2 {
     );
     if (pendingUntil > 0) { entry.pendingUntil = pendingUntil; return undefined; }
     entry.pendingUntil = 0;
+    const stillInFlight = this.resourceInFlight(world, entry.url) || (unhashedUrl !== entry.url && this.resourceInFlight(world, unhashedUrl));
     // The response index itself proves this exact frame/document fetched
     // the URL. A cache miss retains the existing Resource Timing/tree gate.
     const loadedKeys = await page.loaded(), frameMap = loadedKeys.has(entry.key) ? null : await page.frames();
@@ -2523,7 +2548,15 @@ export class Mirror2 {
     const frameUrl = resolvedFrames.has(entry.url) ? entry.url : unhashedUrl;
     const frameId = resolvedFrames.get(frameUrl);
     if (frameId) try { const reply = await world.connection.send('Page.getResourceContent', { frameId, url: frameUrl }, world.sessionId); body = reply.base64Encoded ? Buffer.from(reply.content, 'base64') : Buffer.from(reply.content, 'utf8'); } catch { body = null; }
-    return body ?? await this.cached(world, entry.url).catch(() => null);
+    const out = body ?? await this.cached(world, entry.url).catch(() => null);
+    if (out && stillInFlight) {
+      entry.provisional = true;
+      entry.provisionalSettled = this.host.browser?.responseBodies?.settled ?? 0;
+    } else {
+      entry.provisional = false;
+      entry.provisionalSettled = 0;
+    }
+    return out;
   }
   // MP-10 first-visit bytes: a large face travels as the glyphs the page can show. A face the subsetter does not read
   // (WOFF 1, a collection) travels whole, and the timing event says so.
