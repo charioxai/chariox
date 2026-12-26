@@ -9,7 +9,9 @@ use tokio::sync::mpsc;
 use super::conversation::{Captions, Shared};
 use crate::calls::CallTranscriber;
 use crate::config::UserCredentialVaultConfig;
-use crate::dictation::streaming::{BargeInDetector, BargeInEvent};
+use crate::dictation::streaming::{
+    BargeInDetector, BargeInEvent, CALL_MIN_UTTERANCE_SPEECH_FRAMES,
+};
 use crate::local::{VoiceCaptionSpeaker, VoiceConversationFeedEvent, VoiceConversationState};
 use crate::voice_capabilities::duplex::AgentToolInvoker;
 
@@ -35,7 +37,7 @@ pub async fn run(
     shared: Arc<Shared>,
 ) -> String {
     let parts = Arc::new(parts);
-    let mut vad = BargeInDetector::new();
+    let mut vad = BargeInDetector::for_phone_mic();
     let mut heard: Vec<u8> = Vec::new();
     let mut speaking = false;
     let mut turn: Option<Answering> = None;
@@ -54,6 +56,12 @@ pub async fn run(
                 BargeInEvent::SpeechEnded => {
                     speaking = false;
                     let utterance = std::mem::take(&mut heard);
+                    let long_enough = vad.last_utterance_stats().is_none_or(|stats| {
+                        stats.speech_frames >= CALL_MIN_UTTERANCE_SPEECH_FRAMES
+                    });
+                    if !long_enough {
+                        continue;
+                    }
                     let (parts, shared, captions) = (
                         Arc::clone(&parts),
                         Arc::clone(&shared),

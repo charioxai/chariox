@@ -105,3 +105,262 @@ async fn ending_the_conversation_stops_the_answer_still_being_worked_out() {
         "no prompt reaches the agent after the conversation ended"
     );
 }
+
+struct CountingTranscriber(Arc<AtomicUsize>);
+
+impl CallTranscriber for CountingTranscriber {
+    fn transcribe_16khz_pcm<'a>(&'a self, _pcm: &'a [u8]) -> CallFuture<'a, String> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok("what time is it".to_owned()) })
+    }
+}
+
+fn mic1_room_frames(
+    n_frames: usize,
+    dc_hum_db: f64,
+    voice_noise_db: f64,
+    seed: u64,
+) -> Vec<Vec<u8>> {
+    let n_samples = n_frames * 320;
+    let mut state = seed.max(1);
+    let (mut b0, mut b1) = (0.0_f64, 0.0_f64);
+    let mut pink = Vec::with_capacity(n_samples);
+    for _ in 0..n_samples {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let w = ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0;
+        b0 = 0.99 * b0 + w * 0.05;
+        b1 = 0.85 * b1 + w * 0.15;
+        pink.push(b0 + b1 + w * 0.1);
+    }
+    let pink_rms = (pink.iter().map(|v| v * v).sum::<f64>() / n_samples.max(1) as f64).sqrt();
+    let pink_scale = (10.0_f64.powf(voice_noise_db / 20.0) * 32_768.0) / pink_rms.max(1e-9);
+    let hum_amp = 10.0_f64.powf(dc_hum_db / 20.0) * 32_768.0;
+    let mut pcm = Vec::with_capacity(n_samples * 2);
+    for (i, p) in pink.into_iter().enumerate() {
+        let hum =
+            hum_amp * (0.7 + 0.7 * (2.0 * std::f64::consts::PI * 50.0 * i as f64 / 16_000.0).sin());
+        let s = (hum + p * pink_scale)
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    pcm.as_chunks::<640>()
+        .0
+        .iter()
+        .map(|f| f.to_vec())
+        .collect()
+}
+
+fn tone_frame(freq_hz: f64, db: f64) -> Vec<u8> {
+    let amp = 10.0_f64.powf(db / 20.0) * 32_768.0 * std::f64::consts::SQRT_2;
+    let mut out = Vec::with_capacity(640);
+    for k in 0..320 {
+        let s = (amp * (2.0 * std::f64::consts::PI * freq_hz * k as f64 / 16_000.0).sin())
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+#[tokio::test]
+async fn hears_1m_quiet_speech_over_mic1_dc_rumble_after_startup_zeros_and_ramp() {
+    let temp = crate::test_temp_dir::TestTempDir::new("voice-step-by-step-1m");
+    let transcribed = Arc::new(AtomicUsize::new(0));
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let parts = StepByStep {
+        transcriber: Arc::new(CountingTranscriber(Arc::clone(&transcribed))),
+        invoker: Arc::new(CountingAgent(Arc::clone(&prompts))),
+        voice: crate::voice::VoiceService::new(temp.path().join("voice")),
+        vault: None,
+        owner_id: "owner".into(),
+        session_id: "room".into(),
+        agent_id: "ada".into(),
+    };
+    let shared = Shared::new(
+        "voice-test-1m",
+        VoiceConversationTarget {
+            session_id: "room".into(),
+            agent_id: "ada".into(),
+        },
+        "ada".into(),
+        VoiceConversationEngine::StepByStep {
+            reason: "Live voice is off.".into(),
+        },
+    );
+    let (microphone, heard) = mpsc::channel(super::FRAME_BACKLOG);
+    let conversation = tokio::spawn(run(parts, heard, shared));
+
+    // Startup zeros + ADC ramp + 1 s Mic1 DC/50Hz room + 1.4 s quiet 1 m speech (-50 dBFS) + 1 s room.
+    for _ in 0..3 {
+        microphone.send(vec![0u8; 640]).await.unwrap();
+    }
+    for db in [-90.0, -84.0, -78.0, -70.0] {
+        microphone.send(tone_frame(1000.0, db)).await.unwrap();
+    }
+    for frame in mic1_room_frames(50, -62.3, -71.0, 0x2504) {
+        microphone.send(frame).await.unwrap();
+    }
+    for _ in 0..70 {
+        microphone.send(tone_frame(900.0, -50.0)).await.unwrap();
+    }
+    for frame in mic1_room_frames(50, -62.3, -71.0, 0x2505) {
+        microphone.send(frame).await.unwrap();
+    }
+    for _ in 0..200 {
+        if prompts.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    conversation.abort();
+    assert_eq!(
+        transcribed.load(Ordering::SeqCst),
+        1,
+        "1 m speech at -50 dBFS must trigger step-by-step recognition"
+    );
+    assert_eq!(
+        prompts.load(Ordering::SeqCst),
+        1,
+        "1 m speech at -50 dBFS must reach the agent"
+    );
+}
+
+#[tokio::test]
+async fn ignores_short_clicks_and_recovers_when_room_noise_jumps_after_speech() {
+    let temp = crate::test_temp_dir::TestTempDir::new("voice-step-by-step-c3");
+    let transcribed = Arc::new(AtomicUsize::new(0));
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let parts = StepByStep {
+        transcriber: Arc::new(CountingTranscriber(Arc::clone(&transcribed))),
+        invoker: Arc::new(CountingAgent(Arc::clone(&prompts))),
+        voice: crate::voice::VoiceService::new(temp.path().join("voice")),
+        vault: None,
+        owner_id: "owner".into(),
+        session_id: "room".into(),
+        agent_id: "ada".into(),
+    };
+    let shared = Shared::new(
+        "voice-test-c3",
+        VoiceConversationTarget {
+            session_id: "room".into(),
+            agent_id: "ada".into(),
+        },
+        "ada".into(),
+        VoiceConversationEngine::StepByStep {
+            reason: "Live voice is off.".into(),
+        },
+    );
+    let (microphone, heard) = mpsc::channel(super::FRAME_BACKLOG);
+    let conversation = tokio::spawn(run(parts, heard, shared));
+
+    // Short 100 ms click (-28 dBFS) followed by quiet room: must be ignored (< 12 speech frames).
+    for frame in mic1_room_frames(30, -62.3, -71.0, 0x2510) {
+        microphone.send(frame).await.unwrap();
+    }
+    for _ in 0..5 {
+        microphone.send(tone_frame(880.0, -28.0)).await.unwrap();
+    }
+    for frame in mic1_room_frames(50, -62.3, -71.0, 0x2511) {
+        microphone.send(frame).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        transcribed.load(Ordering::SeqCst),
+        0,
+        "short 100 ms click must not start recognition"
+    );
+
+    // Real 1 m speech (-46 dBFS) followed by +7 dB straddling room jump (-64 voice / -56 DC).
+    for _ in 0..70 {
+        microphone.send(tone_frame(900.0, -46.0)).await.unwrap();
+    }
+    for frame in mic1_room_frames(220, -56.0, -64.0, 0x2512) {
+        microphone.send(frame).await.unwrap();
+    }
+    for _ in 0..200 {
+        if prompts.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    conversation.abort();
+    assert_eq!(
+        transcribed.load(Ordering::SeqCst),
+        1,
+        "1 m speech followed by rising room floor must recover and transcribe once"
+    );
+    assert_eq!(prompts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn ignores_steady_mic1_room_noise_and_low_frequency_fridge_hum() {
+    let temp = crate::test_temp_dir::TestTempDir::new("voice-step-by-step-noise");
+    let transcribed = Arc::new(AtomicUsize::new(0));
+    let prompts = Arc::new(AtomicUsize::new(0));
+    let parts = StepByStep {
+        transcriber: Arc::new(CountingTranscriber(Arc::clone(&transcribed))),
+        invoker: Arc::new(CountingAgent(Arc::clone(&prompts))),
+        voice: crate::voice::VoiceService::new(temp.path().join("voice")),
+        vault: None,
+        owner_id: "owner".into(),
+        session_id: "room".into(),
+        agent_id: "ada".into(),
+    };
+    let shared = Shared::new(
+        "voice-test-noise",
+        VoiceConversationTarget {
+            session_id: "room".into(),
+            agent_id: "ada".into(),
+        },
+        "ada".into(),
+        VoiceConversationEngine::StepByStep {
+            reason: "Live voice is off.".into(),
+        },
+    );
+    let (microphone, heard) = mpsc::channel(super::FRAME_BACKLOG);
+    let conversation = tokio::spawn(run(parts, heard, shared));
+
+    // Startup zeros + ADC ramp + 4 s Mic1 room + 3 s -57 dBFS 50/100/150 Hz fridge hum + 2 s room.
+    for _ in 0..3 {
+        microphone.send(vec![0u8; 640]).await.unwrap();
+    }
+    for db in [-90.0, -84.0, -78.0, -70.0] {
+        microphone.send(tone_frame(1000.0, db)).await.unwrap();
+    }
+    for frame in mic1_room_frames(200, -62.3, -71.0, 0x2520) {
+        microphone.send(frame).await.unwrap();
+    }
+    let hum_amp = 10.0_f64.powf(-57.0 / 20.0) * 32_768.0;
+    for (idx, mut frame) in mic1_room_frames(150, -62.3, -71.0, 0x2521)
+        .into_iter()
+        .enumerate()
+    {
+        for (k, pair) in frame.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let t = (idx * 320 + k) as f64 / 16_000.0;
+            let base = f64::from(i16::from_le_bytes(*pair));
+            let hum = hum_amp
+                * (0.75 * (2.0 * std::f64::consts::PI * 50.0 * t).sin()
+                    + 0.45 * (2.0 * std::f64::consts::PI * 100.0 * t).sin()
+                    + 0.25 * (2.0 * std::f64::consts::PI * 150.0 * t).sin());
+            let s = (base + hum)
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+            *pair = s.to_le_bytes();
+        }
+        microphone.send(frame).await.unwrap();
+    }
+    for frame in mic1_room_frames(100, -62.3, -71.0, 0x2522) {
+        microphone.send(frame).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    conversation.abort();
+    assert_eq!(
+        transcribed.load(Ordering::SeqCst),
+        0,
+        "steady Mic1 room noise and low-frequency fridge hum must not trigger recognition"
+    );
+    assert_eq!(prompts.load(Ordering::SeqCst), 0);
+}
