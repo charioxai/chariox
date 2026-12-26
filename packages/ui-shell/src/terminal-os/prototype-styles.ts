@@ -665,8 +665,8 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label, .voice-pill-state, .vo
 .terminal-os .agent-config-menu-trigger { display: grid; width: var(--density-row-compact); height: var(--density-row-compact); padding: 0; place-items: center; border: 0; border-radius: var(--density-radius); background: transparent; color: inherit; cursor: var(--cursor-pointer); }
 .terminal-os .agent-config-menu-trigger:hover, .terminal-os .agent-config-menu-trigger[aria-expanded="true"] { background: var(--surface-selected); color: var(--ink); }
 .terminal-os .agent-config-details .provider-icon { width: var(--size-13); height: var(--size-13); }
-.terminal-os .agent-options-menu { position: absolute; z-index: 20; top: calc(var(--density-row) + var(--density-pad-block)); right: var(--density-pad-inline); width: min(calc(var(--room-panel-w) + var(--density-gap) * 10), calc(100% - (var(--density-pad-inline) * 2))); overflow: hidden; border: var(--rule); border-color: color-mix(in srgb, var(--line) 82%, var(--ink)); border-radius: calc(var(--density-radius) + var(--density-pad-block) / 2); background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow) !important; }
-.terminal-os .agent-row-options-menu { position: fixed; top: 0; right: auto; z-index: 170; }
+.terminal-os .agent-options-menu { position: absolute; z-index: 20; top: calc(var(--density-row) + var(--density-pad-block)); right: var(--density-pad-inline); width: max-content; min-width: min(calc(var(--room-panel-w) + var(--density-gap) * 10), calc(100% - (var(--density-pad-inline) * 2))); max-width: calc(100% - (var(--density-pad-inline) * 2)); overflow: hidden; border: var(--rule); border-color: color-mix(in srgb, var(--line) 82%, var(--ink)); border-radius: calc(var(--density-radius) + var(--density-pad-block) / 2); background: var(--panel); color: var(--ink); box-shadow: var(--window-shadow) !important; }
+.terminal-os .agent-row-options-menu { position: fixed; top: 0; right: auto; z-index: 170; max-width: calc(100vw - (var(--density-gap) * 2)); }
 /* A menu opened from a row inside a popup comes after it and stands in front of it. */
 .terminal-os .shell-overlay ~ .agent-row-options-menu { z-index: 190; }
 .terminal-os .agent-row-options-menu[data-carried-options] { z-index: 510; }
@@ -679,7 +679,8 @@ dialog.call-layer :is(small, time, .phone-pill-tab-label, .voice-pill-state, .vo
 .terminal-os .agent-option-row { display: grid; width: 100%; min-height: var(--density-row-compact); align-items: center; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--density-gap); padding: var(--density-pad-block) var(--density-pad-inline); border: 0; border-radius: calc(var(--density-radius) - var(--density-pad-block) / 2); background: transparent; color: inherit; text-align: left; list-style: none; }
 .terminal-os .agent-option-row > span { color: var(--muted); text-align: left; white-space: nowrap; }
 .terminal-os .agent-option-row > .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); color: var(--muted); flex: 0 0 auto; }
-.terminal-os .agent-option-row strong { display: inline-flex; align-items: center; justify-content: flex-end; gap: var(--density-pad-block); min-width: 0; overflow: hidden; font-weight: 600; text-align: right; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-os .agent-option-row strong { display: inline-flex; align-items: center; justify-content: safe flex-end; gap: var(--density-pad-block); max-width: 100%; min-width: 0; overflow: hidden; font-weight: 600; text-align: right; white-space: nowrap; }
+.terminal-os .agent-option-row strong > .agent-option-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .terminal-os .agent-option-row strong .icon { margin-right: 0; flex: 0 0 auto; }
 .terminal-os .agent-option-row:has(> .agent-option-after-turn) { row-gap: calc(var(--density-pad-block) / 2); }
 .terminal-os .agent-option-row:has(> .agent-option-after-turn) > .icon { grid-column: 3; grid-row: 1; }
