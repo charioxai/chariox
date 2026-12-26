@@ -45,6 +45,31 @@ impl GeminiLiveCodec {
     /// Builds the initial `setup` frame configuring audio output, voice,
     /// system instructions, transcriptions, and the `ask_chariox_agent` tool.
     pub fn setup_frame(model: &str, voice: &str, instructions: &str) -> String {
+        Self::setup_frame_with_options(model, voice, instructions, true)
+    }
+
+    pub fn setup_frame_with_options(
+        model: &str,
+        voice: &str,
+        instructions: &str,
+        interrupt_response: bool,
+    ) -> String {
+        let realtime_input_config = if interrupt_response {
+            json!({
+                "automaticActivityDetection": {
+                    "endOfSpeechSensitivity": GEMINI_LIVE_VAD_END_SENSITIVITY,
+                    "silenceDurationMs": GEMINI_LIVE_VAD_SILENCE_MS,
+                }
+            })
+        } else {
+            json!({
+                "activityHandling": "NO_INTERRUPTION",
+                "automaticActivityDetection": {
+                    "endOfSpeechSensitivity": GEMINI_LIVE_VAD_END_SENSITIVITY,
+                    "silenceDurationMs": GEMINI_LIVE_VAD_SILENCE_MS,
+                }
+            })
+        };
         json!({
             "setup": {
                 "model": model,
@@ -61,12 +86,7 @@ impl GeminiLiveCodec {
                         }
                     }
                 },
-                "realtimeInputConfig": {
-                    "automaticActivityDetection": {
-                        "endOfSpeechSensitivity": GEMINI_LIVE_VAD_END_SENSITIVITY,
-                        "silenceDurationMs": GEMINI_LIVE_VAD_SILENCE_MS,
-                    }
-                },
+                "realtimeInputConfig": realtime_input_config,
                 "systemInstruction": {
                     "parts": [{ "text": instructions }]
                 },
@@ -446,6 +466,7 @@ impl GeminiLiveTransport {
             api_key,
             voice,
             instructions,
+            true,
         )
         .await
     }
@@ -456,6 +477,7 @@ impl GeminiLiveTransport {
         api_key: &str,
         voice: &str,
         instructions: &str,
+        interrupt_response: bool,
     ) -> Result<Self, DaemonError> {
         validate_realtime_url(url)?;
         let key = api_key.trim();
@@ -491,7 +513,13 @@ impl GeminiLiveTransport {
             voice.trim()
         };
         ws.send(Message::Text(
-            GeminiLiveCodec::setup_frame(model, voice, instructions).into(),
+            GeminiLiveCodec::setup_frame_with_options(
+                model,
+                voice,
+                instructions,
+                interrupt_response,
+            )
+            .into(),
         ))
         .await
         .map_err(|_| {

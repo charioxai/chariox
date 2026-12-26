@@ -462,3 +462,560 @@ async fn read_aloud_tool_pause_mid_answer_continues_reading() {
         vec!["Checking the workspace.", "All tests passed."]
     );
 }
+
+struct Row2567TestKeys;
+
+impl crate::voice_capabilities::VaultKeyResolver for Row2567TestKeys {
+    fn resolve_key(
+        &self,
+        _owner_id: &str,
+        _provider_id: &str,
+        _vault: Option<&crate::config::UserCredentialVaultConfig>,
+    ) -> Result<zeroize::Zeroizing<String>, DaemonError> {
+        Ok(zeroize::Zeroizing::new("sk-row2567-test-key".to_owned()))
+    }
+}
+
+struct Row2567NoopAgent;
+
+impl crate::voice_capabilities::duplex::AgentToolInvoker for Row2567NoopAgent {
+    fn invoke_agent<'a>(
+        &'a self,
+        _session_id: &'a str,
+        _agent_id: &'a str,
+        _prompt: &'a str,
+    ) -> crate::voice_capabilities::duplex::BoxFuture<'a, Result<String, DaemonError>> {
+        Box::pin(async { Ok("ok".to_owned()) })
+    }
+}
+
+struct Row2567StandInRealtime {
+    url: String,
+    send: broadcast::Sender<serde_json::Value>,
+    received: Arc<Mutex<Vec<serde_json::Value>>>,
+}
+
+impl Row2567StandInRealtime {
+    async fn start() -> Self {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (send, _) = broadcast::channel::<serde_json::Value>(64);
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let send_task = send.clone();
+        let recv_task = Arc::clone(&received);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut rx = send_task.subscribe();
+                let recv_log = Arc::clone(&recv_task);
+                tokio::spawn(async move {
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    loop {
+                        tokio::select! {
+                            incoming = ws.next() => {
+                                let Some(Ok(msg)) = incoming else { break };
+                                let Message::Text(text) = msg else { continue };
+                                let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+                                recv_log.lock().unwrap().push(val);
+                            }
+                            cmd = rx.recv() => {
+                                let Ok(frame) = cmd else { break };
+                                if ws.send(Message::Text(frame.to_string().into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        Self {
+            url: format!("ws://{addr}/v1/realtime"),
+            send,
+            received,
+        }
+    }
+
+    fn received_all(&self) -> Vec<serde_json::Value> {
+        self.received.lock().unwrap().clone()
+    }
+
+    fn received_type(&self, kind: &str) -> Vec<serde_json::Value> {
+        self.received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v["type"].as_str() == Some(kind))
+            .cloned()
+            .collect()
+    }
+}
+
+async fn wait_until(label: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    panic!("timed out waiting for: {label}");
+}
+
+#[tokio::test]
+async fn row2567_talk_openai_noise_and_voice_never_stop_reply_real_sentence_answers_afterward_and_calls_unchanged(
+) {
+    use base64::Engine as _;
+    use serde_json::{json, Value};
+
+    use super::{NewConversation, VoiceConversations};
+    use crate::device::{DeviceEnvironment, DeviceServices};
+    use crate::voice_capabilities::duplex::{OpenAiRealtimeCodec, TurnEnd};
+    use crate::voice_capabilities::DuplexSessionManager;
+
+    let dir = TestTempDir::new("conv-row2567-main-openai");
+    let standin = Row2567StandInRealtime::start().await;
+    let sessions = DuplexSessionManager::with_test_config(
+        Arc::new(Row2567TestKeys),
+        Some(standin.url.clone()),
+        2,
+        4,
+    );
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    device.set_own_screen_for_test();
+    let conversations = VoiceConversations::new(sessions, Arc::clone(&device));
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: true,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Claude".into(),
+            provider_id: "openai".into(),
+            voice: Some("marin".into()),
+            vault: None,
+            invoker: Arc::new(Row2567NoopAgent),
+        })
+        .await
+        .unwrap();
+    let mut watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    wait_until("session.update received", || {
+        !standin.received_type("session.update").is_empty()
+    })
+    .await;
+
+    // 1. Talk sends interrupt_response: false; Calls keep interrupt_response: true byte-for-byte.
+    let talk_update = standin.received_type("session.update")[0].clone();
+    assert_eq!(
+        talk_update["session"]["audio"]["input"]["turn_detection"]["interrupt_response"],
+        json!(false),
+        "Talk must disable service-side interrupt_response"
+    );
+    assert_eq!(
+        talk_update["session"]["audio"]["input"]["turn_detection"]["create_response"],
+        json!(true),
+        "Talk keeps create_response: true"
+    );
+    let talk_instructions = talk_update["session"]["instructions"]
+        .as_str()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    assert!(
+        !talk_instructions.contains("stop when the person talks"),
+        "Talk instructions must not ask the voice to stop on speech/noise: {talk_instructions}"
+    );
+    for call_turn_end in [TurnEnd::Certain, TurnEnd::Early] {
+        let calls_update: Value = serde_json::from_str(&OpenAiRealtimeCodec::session_update_frame(
+            "marin",
+            "Call prompt.",
+            call_turn_end,
+        ))
+        .unwrap();
+        assert_eq!(
+            calls_update["session"]["audio"]["input"]["turn_detection"]["interrupt_response"],
+            json!(true),
+            "Calls ({call_turn_end:?}) must keep interrupt_response: true unchanged"
+        );
+    }
+
+    // 2. While the agent is speaking, handling noise (rubbing/knocking), putting a second phone
+    //    down, and wordless noise NEVER cancel the response, NEVER emit StopPlayback, and NEVER
+    //    trigger a spurious response.create.
+    let chunk_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0x10u8; 4_800]);
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "response.output_audio.delta", "delta": chunk_b64 }));
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    for noise_transcript in ["", "..."] {
+        let _ = standin
+            .send
+            .send(json!({ "type": "input_audio_buffer.speech_started" }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _ = standin
+            .send
+            .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
+        let _ = standin.send.send(json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": noise_transcript,
+        }));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let _ = standin
+        .send
+        .send(json!({ "type": "response.output_audio.delta", "delta": chunk_b64 }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mut stop_count = 0usize;
+    let mut audio_count = 0usize;
+    while let Ok(ev) = watch.events.try_recv() {
+        match ev {
+            VoiceConversationFeedEvent::StopPlayback => stop_count += 1,
+            VoiceConversationFeedEvent::Audio { .. } => audio_count += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        stop_count, 0,
+        "noise during reply must NEVER emit StopPlayback"
+    );
+    assert_eq!(
+        audio_count, 2,
+        "all audio chunks of reply must play uninterrupted"
+    );
+    assert!(
+        standin.received_type("response.cancel").is_empty(),
+        "Talk must NEVER send response.cancel on noise/speech"
+    );
+    assert!(
+        standin.received_type("response.create").is_empty(),
+        "wordless noise during reply must NEVER trigger a follow-up response.create"
+    );
+
+    // 3. Real sentence spoken DURING an active reply lets the reply finish without StopPlayback,
+    //    and when the service does not auto-create a response on response.done, the kernel sends
+    //    exactly one response.create afterwards so the spoken sentence is heard and answered.
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "response.output_audio.delta", "delta": chunk_b64 }));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_started" }));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
+    let _ = standin.send.send(json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "Check my evening train too.",
+    }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "response.output_audio.delta", "delta": chunk_b64 }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+
+    wait_until(
+        "kernel triggers response.create after reply finishes for spoken follow-up",
+        || standin.received_type("response.create").len() == 1,
+    )
+    .await;
+    while let Ok(ev) = watch.events.try_recv() {
+        if matches!(ev, VoiceConversationFeedEvent::StopPlayback) {
+            stop_count += 1;
+        }
+    }
+    assert_eq!(
+        stop_count, 0,
+        "real speech during reply must still let reply finish without StopPlayback"
+    );
+    assert!(standin.received_type("response.cancel").is_empty());
+
+    // 4. Late input transcription completing AFTER the corresponding response starts (including
+    //    when noise also occurs during the reply, and after an automatically started follow-up)
+    //    must NEVER trigger an unsolicited response.create.
+    // 4a. First question commits item_u1, response.created starts answering it, then noise occurs
+    //     (item_noise) AND item_u1's transcription finishes late during that same reply.
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_started" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
+    let _ = standin.send.send(json!({
+        "type": "input_audio_buffer.committed",
+        "item_id": "item_u1",
+    }));
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "response.output_audio.delta", "delta": chunk_b64 }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_started" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
+    let _ = standin.send.send(json!({
+        "type": "input_audio_buffer.committed",
+        "item_id": "item_noise",
+    }));
+    let _ = standin.send.send(json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item_u1",
+        "transcript": "What time is my flight?",
+    }));
+    let _ = standin.send.send(json!({
+        "type": "conversation.item.input_audio_transcription.failed",
+        "item_id": "item_noise",
+        "error": { "message": "unclear" },
+    }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(
+        standin.received_type("response.create").len(),
+        1,
+        "late transcript for already-served item_u1 (even with concurrent noise) must not request a second reply"
+    );
+
+    // 4b. Late transcription without item_id when no speech happened during the reply must not request a second reply.
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_started" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin.send.send(json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "How is traffic?",
+    }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(
+        standin.received_type("response.create").len(),
+        1,
+        "late transcript without item_id and with no speech during reply must not request a second reply"
+    );
+
+    // 4c. Follow-up spoken during reply commits item_u2, provider auto-starts the next response
+    //     immediately after response.done, and item_u2's transcription completes AFTER that
+    //     automatically started follow-up response has already begun: zero duplicate response.create.
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_started" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
+    let _ = standin.send.send(json!({
+        "type": "input_audio_buffer.committed",
+        "item_id": "item_u2",
+    }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin.send.send(json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item_u2",
+        "transcript": "And the weather.",
+    }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(
+        standin.received_type("response.create").len(),
+        1,
+        "must not send duplicate response.create when follow-up transcription completes after auto-started response"
+    );
+
+    // 4d. Genuine follow-up item_u3 spoken during reply whose transcription arrives AFTER response.done
+    //     (with no auto-started response) still triggers exactly one response.create.
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_started" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
+    let _ = standin.send.send(json!({
+        "type": "input_audio_buffer.committed",
+        "item_id": "item_u3",
+    }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = standin.send.send(json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item_u3",
+        "transcript": "Remind me at seven.",
+    }));
+    wait_until(
+        "post-reply transcript for genuinely unserved item_u3 triggers one response.create",
+        || standin.received_type("response.create").len() == 2,
+    )
+    .await;
+    // Once the requested follow-up response starts and finishes, no further response.create fires.
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(standin.received_type("response.create").len(), 2);
+
+    // 5. Mute (set_speaker(false)) still stops playback immediately, and Power/screen lock ends Talk.
+    conversations
+        .set_speaker("owner-1", &view.conversation_id, false)
+        .unwrap();
+    let mut saw_mute_stop = false;
+    while let Ok(ev) = watch.events.try_recv() {
+        if matches!(ev, VoiceConversationFeedEvent::StopPlayback) {
+            saw_mute_stop = true;
+        }
+    }
+    assert!(
+        saw_mute_stop,
+        "mute must still emit StopPlayback immediately"
+    );
+
+    device.lock_to_talk().await;
+    assert!(
+        device.is_locked(),
+        "Power/screen lock must engage on a device with a screen"
+    );
+    wait_until("screen lock / Power ends device-screen Talk", || {
+        conversations.list("owner-1").is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn row2567_talk_gemini_sets_no_interruption_ignores_interrupted_and_preserves_calls_setup() {
+    use base64::Engine as _;
+    use serde_json::{json, Value};
+
+    use super::{NewConversation, VoiceConversations};
+    use crate::device::{DeviceEnvironment, DeviceServices};
+    use crate::voice_capabilities::gemini_live::{
+        GeminiLiveCodec, GEMINI_LIVE_DEFAULT_MODEL, GEMINI_LIVE_DEFAULT_VOICE,
+    };
+    use crate::voice_capabilities::DuplexSessionManager;
+
+    let dir = TestTempDir::new("conv-row2567-main-gemini");
+    let standin = Row2567StandInRealtime::start().await;
+    let sessions = DuplexSessionManager::with_test_config(
+        Arc::new(Row2567TestKeys),
+        Some(standin.url.clone()),
+        2,
+        4,
+    );
+    let device = Arc::new(DeviceServices::new(DeviceEnvironment::without_buses(
+        dir.path(),
+    )));
+    let conversations = VoiceConversations::new(sessions, device);
+    let view = conversations
+        .start(NewConversation {
+            owner_id: "owner-1".into(),
+            from_device_screen: false,
+            target: VoiceConversationTarget {
+                session_id: "room-1".into(),
+                agent_id: "agent-1".into(),
+            },
+            agent_name: "Claude".into(),
+            provider_id: "gemini".into(),
+            voice: Some(GEMINI_LIVE_DEFAULT_VOICE.into()),
+            vault: None,
+            invoker: Arc::new(Row2567NoopAgent),
+        })
+        .await
+        .unwrap();
+    let mut watch = conversations
+        .watch("owner-1", &view.conversation_id)
+        .unwrap();
+    wait_until("gemini setup frame received", || {
+        standin
+            .received_all()
+            .iter()
+            .any(|v| v.get("setup").is_some())
+    })
+    .await;
+
+    let setup = standin
+        .received_all()
+        .into_iter()
+        .find(|v| v.get("setup").is_some())
+        .unwrap();
+    assert_eq!(
+        setup["setup"]["realtimeInputConfig"]["activityHandling"],
+        json!("NO_INTERRUPTION"),
+        "Talk on Gemini Live must set activityHandling: NO_INTERRUPTION"
+    );
+
+    // Calls' default Gemini Live setup frame must omit activityHandling (byte-for-byte unchanged).
+    let calls_setup: Value = serde_json::from_str(&GeminiLiveCodec::setup_frame(
+        GEMINI_LIVE_DEFAULT_MODEL,
+        GEMINI_LIVE_DEFAULT_VOICE,
+        "Call prompt.",
+    ))
+    .unwrap();
+    assert!(
+        calls_setup["setup"]["realtimeInputConfig"]
+            .get("activityHandling")
+            .is_none(),
+        "Calls Gemini setup must stay byte-for-byte unchanged (no activityHandling override)"
+    );
+
+    let pcm_b64 = base64::engine::general_purpose::STANDARD.encode(vec![0x20u8; 4_800]);
+    let _ = standin.send.send(json!({
+        "serverContent": {
+            "modelTurn": {
+                "parts": [{ "inlineData": { "mimeType": "audio/pcm;rate=24000", "data": pcm_b64 } }]
+            }
+        }
+    }));
+    let _ = standin
+        .send
+        .send(json!({ "serverContent": { "interrupted": true } }));
+    let _ = standin.send.send(json!({
+        "serverContent": {
+            "modelTurn": {
+                "parts": [{ "inlineData": { "mimeType": "audio/pcm;rate=24000", "data": pcm_b64 } }]
+            },
+            "turnComplete": true
+        }
+    }));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let mut stop_count = 0usize;
+    let mut audio_count = 0usize;
+    while let Ok(ev) = watch.events.try_recv() {
+        match ev {
+            VoiceConversationFeedEvent::StopPlayback => stop_count += 1,
+            VoiceConversationFeedEvent::Audio { .. } => audio_count += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(
+        stop_count, 0,
+        "Gemini interrupted event must not emit StopPlayback in Talk"
+    );
+    assert_eq!(
+        audio_count, 2,
+        "all Gemini reply audio chunks must play uninterrupted"
+    );
+
+    conversations
+        .end("owner-1", &view.conversation_id, "done")
+        .await
+        .unwrap();
+}

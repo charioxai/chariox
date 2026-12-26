@@ -121,6 +121,7 @@ fn base_request(
         vault,
         invoker,
         turn_end: TurnEnd::Certain,
+        interrupt_response: true,
     }
 }
 

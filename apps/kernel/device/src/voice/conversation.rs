@@ -28,6 +28,9 @@ use crate::voice_capabilities::{
 };
 
 const FEED_BUFFER: usize = 512;
+/// Quiet beat after a reply finishes before asking OpenAI Realtime to answer a real user turn
+/// spoken during that reply, cancelled if the provider auto-starts the next response.
+const POST_REPLY_USER_TURN_QUIET: Duration = Duration::from_millis(350);
 /// A conversation nobody watches ends after this long, so a closed tab never leaves a paid live session open.
 pub fn unwatched_grace() -> Duration {
     #[cfg(any(test, feature = "test-support"))]
@@ -41,7 +44,7 @@ pub fn unwatched_grace() -> Duration {
 pub fn conversation_instructions(agent_name: &str) -> String {
     format!(
         "You are the voice of {agent_name}, the person's Chariox agent, in a live spoken conversation with the \
-         person you work for. Keep replies short and natural and stop when the person talks. You do not do the work \
+         person you work for. Keep replies short and natural. You do not do the work \
          yourself: whenever the person asks for anything, or asks about files, code, commands, tools, plans or \
          facts, say in a few words that you are on it and call ask_chariox_agent with their request in their own \
          words. Then tell them the answer briefly. Never read code, diffs, logs or long lists aloud: summarize them."
@@ -304,6 +307,7 @@ impl VoiceConversations {
                     shared: Arc::clone(&shared),
                 }),
                 turn_end: TurnEnd::Certain,
+                interrupt_response: false,
             })
             .await?;
         if started.summary.endpoint_overridden {
@@ -318,6 +322,8 @@ impl VoiceConversations {
                 .await;
             return Err(self.device_locked_error());
         }
+        let owner_for_pump = new.owner_id.clone();
+        let session_id_for_pump = started.summary.session_id.clone();
         let conversation = Arc::new(Conversation {
             owner_id: new.owner_id,
             from_device_screen: new.from_device_screen,
@@ -329,11 +335,16 @@ impl VoiceConversations {
             shared: Arc::clone(&shared),
         });
         self.keep(conversation_id.clone(), Arc::clone(&conversation));
-        tokio::spawn(pump_actions(
+        tokio::spawn(pump_actions_with_session(
             self.me.clone(),
             conversation_id,
             started.actions,
             shared,
+            Some((
+                Arc::clone(&self.sessions),
+                owner_for_pump,
+                session_id_for_pump,
+            )),
         ));
         let view = conversation.shared.view().clone();
         Ok(view)
@@ -747,64 +758,248 @@ impl AgentToolInvoker for ThinkingInvoker {
     }
 }
 
+async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn pump_actions(
+    conversations: Weak<VoiceConversations>,
+    conversation_id: String,
+    actions: broadcast::Receiver<DuplexAction>,
+    shared: Arc<Shared>,
+) {
+    pump_actions_with_session(conversations, conversation_id, actions, shared, None).await;
+}
+
+/// Tracks committed user turns against responses so late input transcriptions for an already-answered
+/// turn (or an automatically started follow-up) never trigger an unsolicited `response.create`.
+#[derive(Default)]
+struct PendingFollowUpTurns {
+    /// Committed user `item_id`s not yet covered by a `ResponseStarted`.
+    unserved_items: std::collections::BTreeSet<String>,
+    /// Committed user `item_id`s already covered by a `ResponseStarted` (bounded FIFO).
+    served_items: std::collections::VecDeque<String>,
+    /// Speech bursts during an active response without a committed `item_id` (fallback for frames
+    /// or transports that omit `input_audio_buffer.committed`).
+    unserved_unidentified_speech: usize,
+    /// Whether the current speech burst was already counted against the active response.
+    speech_counted_during_reply: bool,
+    /// True once a genuinely unserved user turn has a final transcript with words.
+    has_unanswered_words: bool,
+}
+
+impl PendingFollowUpTurns {
+    const MAX_SERVED_ITEMS: usize = 64;
+
+    fn on_speech_started(&mut self, response_active: bool) {
+        self.speech_counted_during_reply = response_active;
+        if response_active {
+            self.unserved_unidentified_speech += 1;
+        }
+    }
+
+    fn on_speech_stopped(&mut self, response_active: bool) {
+        if response_active && !self.speech_counted_during_reply {
+            self.unserved_unidentified_speech += 1;
+        }
+        self.speech_counted_during_reply = false;
+    }
+
+    fn on_turn_committed(&mut self, item_id: String) {
+        self.unserved_unidentified_speech = self.unserved_unidentified_speech.saturating_sub(1);
+        if !self.served_items.iter().any(|seen| seen == &item_id) {
+            self.unserved_items.insert(item_id);
+        }
+    }
+
+    fn on_response_started(&mut self) {
+        for item_id in std::mem::take(&mut self.unserved_items) {
+            if !self.served_items.iter().any(|seen| seen == &item_id) {
+                self.served_items.push_back(item_id);
+                if self.served_items.len() > Self::MAX_SERVED_ITEMS {
+                    self.served_items.pop_front();
+                }
+            }
+        }
+        self.unserved_unidentified_speech = 0;
+        self.speech_counted_during_reply = false;
+        self.has_unanswered_words = false;
+    }
+
+    fn on_user_transcribed(&mut self, item_id: Option<&str>, has_words: bool) -> bool {
+        match item_id {
+            Some(id) => {
+                if self.served_items.iter().any(|seen| seen == id) {
+                    return self.has_unanswered_words;
+                }
+                if self.unserved_items.contains(id) {
+                    if has_words {
+                        self.has_unanswered_words = true;
+                    } else {
+                        self.unserved_items.remove(id);
+                    }
+                } else if self.unserved_unidentified_speech > 0 {
+                    self.unserved_unidentified_speech -= 1;
+                    if has_words {
+                        self.has_unanswered_words = true;
+                    }
+                }
+            }
+            None => {
+                if self.unserved_unidentified_speech > 0 {
+                    self.unserved_unidentified_speech -= 1;
+                    if has_words {
+                        self.has_unanswered_words = true;
+                    }
+                } else if !self.unserved_items.is_empty() && has_words {
+                    self.has_unanswered_words = true;
+                }
+            }
+        }
+        self.has_unanswered_words
+    }
+
+    fn has_unanswered_words(&self) -> bool {
+        self.has_unanswered_words
+    }
+
+    fn take_ready_to_request(&mut self) -> bool {
+        if self.has_unanswered_words {
+            self.has_unanswered_words = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+async fn pump_actions_with_session(
     conversations: Weak<VoiceConversations>,
     conversation_id: String,
     mut actions: broadcast::Receiver<DuplexAction>,
     shared: Arc<Shared>,
+    session: Option<(Arc<DuplexSessionManager>, String, String)>,
 ) {
     let mut captions = Captions::default();
+    let mut response_active = false;
+    let mut person_speaking = false;
+    let mut pending_turns = PendingFollowUpTurns::default();
+    let mut deferred_user_reply: Option<tokio::time::Instant> = None;
     let reason = loop {
-        let action = match actions.recv().await {
-            Ok(action) => action,
-            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-            Err(broadcast::error::RecvError::Closed) => {
-                break "The voice service closed the conversation.".to_owned()
-            }
-        };
-        match action {
-            DuplexAction::PlayAudio {
-                pcm,
-                sample_rate_hz,
-            } => {
-                if shared.view().state != VoiceConversationState::Thinking {
-                    shared.set_state(VoiceConversationState::Speaking);
-                }
-                if shared.speaker.load(Ordering::SeqCst) {
-                    let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
-                    let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
-                        seq,
-                        sample_rate_hz,
-                        pcm_base64: base64::engine::general_purpose::STANDARD.encode(pcm),
-                    });
+        tokio::select! {
+            () = sleep_until_optional(deferred_user_reply), if deferred_user_reply.is_some() => {
+                deferred_user_reply = None;
+                if !person_speaking && !response_active && pending_turns.take_ready_to_request() {
+                    if let Some((ref sessions, ref owner_id, ref session_id)) = session {
+                        let _ = sessions.request_response(owner_id, session_id).await;
+                    }
                 }
             }
-            DuplexAction::Transcript { role, text } => {
-                let speaker = if role == "user" {
-                    VoiceCaptionSpeaker::Person
-                } else {
-                    VoiceCaptionSpeaker::Voice
+            action = actions.recv() => {
+                let action = match action {
+                    Ok(action) => action,
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => {
+                        break "The voice service closed the conversation.".to_owned()
+                    }
                 };
-                if let Some(caption) = captions.add(speaker, &text) {
-                    let _ = shared.feed.send(caption);
+                match action {
+                    DuplexAction::PlayAudio {
+                        pcm,
+                        sample_rate_hz,
+                    } => {
+                        response_active = true;
+                        if shared.view().state != VoiceConversationState::Thinking {
+                            shared.set_state(VoiceConversationState::Speaking);
+                        }
+                        if shared.speaker.load(Ordering::SeqCst) {
+                            let seq = shared.audio_seq.fetch_add(1, Ordering::SeqCst);
+                            let _ = shared.feed.send(VoiceConversationFeedEvent::Audio {
+                                seq,
+                                sample_rate_hz,
+                                pcm_base64: base64::engine::general_purpose::STANDARD.encode(pcm),
+                            });
+                        }
+                    }
+                    DuplexAction::Transcript { role, text } => {
+                        let speaker = if role == "user" {
+                            VoiceCaptionSpeaker::Person
+                        } else {
+                            VoiceCaptionSpeaker::Voice
+                        };
+                        if let Some(caption) = captions.add(speaker, &text) {
+                            let _ = shared.feed.send(caption);
+                        }
+                    }
+                    DuplexAction::UserTurnCommitted { item_id } => {
+                        pending_turns.on_turn_committed(item_id);
+                    }
+                    DuplexAction::UserTurnTranscribed { item_id, has_words } => {
+                        if pending_turns.on_user_transcribed(item_id.as_deref(), has_words)
+                            && !response_active
+                            && !person_speaking
+                            && deferred_user_reply.is_none()
+                        {
+                            deferred_user_reply = Some(
+                                tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET,
+                            );
+                        }
+                    }
+                    DuplexAction::StopPlayback => {
+                        response_active = false;
+                        captions.close_line();
+                        let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
+                        shared.set_state(VoiceConversationState::Listening);
+                    }
+                    DuplexAction::Mark(mark) => match mark {
+                        DuplexMark::CallerSpeechStarted => {
+                            person_speaking = true;
+                            deferred_user_reply = None;
+                            pending_turns.on_speech_started(response_active);
+                        }
+                        DuplexMark::CallerSpeechStopped => {
+                            person_speaking = false;
+                            pending_turns.on_speech_stopped(response_active);
+                            if !response_active && pending_turns.has_unanswered_words() {
+                                deferred_user_reply = Some(
+                                    tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET,
+                                );
+                            }
+                        }
+                        DuplexMark::CallerWordless => {}
+                        DuplexMark::ResponseStarted => {
+                            response_active = true;
+                            deferred_user_reply = None;
+                            pending_turns.on_response_started();
+                        }
+                        DuplexMark::ResponseFinished => {
+                            response_active = false;
+                            captions.close_line();
+                            if shared.view().state == VoiceConversationState::Speaking {
+                                shared.set_state(VoiceConversationState::Listening);
+                            }
+                            if pending_turns.has_unanswered_words()
+                                && !person_speaking
+                                && deferred_user_reply.is_none()
+                            {
+                                deferred_user_reply = Some(
+                                    tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET,
+                                );
+                            }
+                        }
+                        DuplexMark::CallerWords => {}
+                    },
+                    DuplexAction::Closed { reason } => {
+                        break reason.unwrap_or_else(|| {
+                            "The voice service closed the conversation.".to_owned()
+                        });
+                    }
+                    _ => {}
                 }
             }
-            DuplexAction::StopPlayback => {
-                captions.close_line();
-                let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
-                shared.set_state(VoiceConversationState::Listening);
-            }
-            DuplexAction::Mark(DuplexMark::ResponseFinished) => {
-                captions.close_line();
-                if shared.view().state == VoiceConversationState::Speaking {
-                    shared.set_state(VoiceConversationState::Listening);
-                }
-            }
-            DuplexAction::Closed { reason } => {
-                break reason
-                    .unwrap_or_else(|| "The voice service closed the conversation.".to_owned());
-            }
-            _ => {}
         }
     };
     let Some(conversations) = conversations.upgrade() else {

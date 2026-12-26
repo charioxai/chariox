@@ -351,6 +351,7 @@ impl LiveVoiceKit {
                 } else {
                     TurnEnd::Certain
                 },
+                interrupt_response: true,
             })
             .await?;
         Ok(LiveCall {
@@ -1080,7 +1081,12 @@ pub async fn run_live_voice(
                     dropped_replies += 1;
                     dropped_usage += usage;
                 }
-                Ok(DuplexAction::GuidanceApplied { .. } | DuplexAction::AgentToolCompleted { .. }) => {}
+                Ok(
+                    DuplexAction::GuidanceApplied { .. }
+                    | DuplexAction::AgentToolCompleted { .. }
+                    | DuplexAction::UserTurnCommitted { .. }
+                    | DuplexAction::UserTurnTranscribed { .. },
+                ) => {}
                 Ok(DuplexAction::Closed { reason }) => {
                     break Some(closed(reason.unwrap_or_else(|| SESSION_CLOSED.to_owned())));
                 }

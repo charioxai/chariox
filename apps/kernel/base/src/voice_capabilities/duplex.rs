@@ -163,11 +163,17 @@ pub enum DuplexEvent {
     TranscriptFinal {
         role: String,
         text: String,
+        /// Provider turn item identity when reported (e.g. OpenAI Realtime `item_id`).
+        item_id: Option<String>,
     },
     /// The caller started speaking.
     BargeIn,
     /// The caller stopped speaking.
     SpeechStopped,
+    /// The service committed a caller audio turn (`input_audio_buffer.committed`).
+    UserTurnCommitted {
+        item_id: String,
+    },
     ToolCall(DuplexToolCall),
     /// An item of the reply now stands in the service's conversation.
     ReplyItem {
@@ -198,6 +204,12 @@ pub trait DuplexFrontUplink: Send + Sync {
         output: &'a str,
     ) -> BoxFuture<'a, Result<(), DaemonError>>;
     fn cancel_response<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>>;
+    /// Asks the front to generate a reply for an already-committed user turn (OpenAI Realtime
+    /// `response.create` when `interrupt_response: false` skipped automatic creation during an
+    /// active response). Fronts that queue turns automatically keep the default no-op.
+    fn request_response<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>> {
+        Box::pin(async { Ok(()) })
+    }
     /// Takes an unheard reply back: stops it while it is still made (`running`) and removes its items from the
     /// conversation. Only a front that serves [`TurnEnd::Early`] has something to take back.
     fn drop_reply<'a>(
@@ -240,6 +252,10 @@ impl DuplexUplink {
 
     pub async fn cancel_response(&self) -> Result<(), DaemonError> {
         self.inner.cancel_response().await
+    }
+
+    pub async fn request_response(&self) -> Result<(), DaemonError> {
+        self.inner.request_response().await
     }
 
     pub async fn drop_reply(&self, running: bool, item_ids: &[String]) -> Result<(), DaemonError> {
@@ -299,6 +315,15 @@ pub enum DuplexAction {
     /// A reply nobody heard is over: the caller went on before it was released ([`TurnEnd::Early`]).
     ReplyDropped(ReplyUsage),
     Mark(DuplexMark),
+    /// The service committed a caller audio turn with `item_id` (`input_audio_buffer.committed`).
+    UserTurnCommitted {
+        item_id: String,
+    },
+    /// Final transcription outcome for a caller audio turn (wordless or failed when `has_words` is `false`).
+    UserTurnTranscribed {
+        item_id: Option<String>,
+        has_words: bool,
+    },
     AgentToolCompleted {
         call_id: String,
         prompt: String,
@@ -356,18 +381,27 @@ impl OpenAiRealtimeCodec {
     /// Builds the GA `session.update` frame that registers `ask_chariox_agent` and
     /// configures 24 kHz PCM16 audio with server VAD barge-in and user transcription.
     pub fn session_update_frame(voice: &str, instructions: &str, turn_end: TurnEnd) -> String {
+        Self::session_update_frame_with_options(voice, instructions, turn_end, true)
+    }
+
+    pub fn session_update_frame_with_options(
+        voice: &str,
+        instructions: &str,
+        turn_end: TurnEnd,
+        interrupt_response: bool,
+    ) -> String {
         let turn_detection = match turn_end {
             TurnEnd::Certain => json!({
                 "type": "semantic_vad",
                 "eagerness": OPENAI_REALTIME_VAD_EAGERNESS,
                 "create_response": true,
-                "interrupt_response": true,
+                "interrupt_response": interrupt_response,
             }),
             TurnEnd::Early => json!({
                 "type": "server_vad",
                 "silence_duration_ms": OPENAI_REALTIME_EARLY_SILENCE_MS,
                 "create_response": true,
-                "interrupt_response": true,
+                "interrupt_response": interrupt_response,
             }),
         };
         let pcm = json!({ "type": "audio/pcm", "rate": OPENAI_REALTIME_SAMPLE_RATE_HZ });
@@ -437,6 +471,10 @@ impl OpenAiRealtimeCodec {
 
     pub fn cancel_response_frame() -> String {
         json!({ "type": "response.cancel" }).to_string()
+    }
+
+    pub fn request_response_frame() -> String {
+        json!({ "type": "response.create" }).to_string()
     }
 
     /// Stops a reply nobody heard and removes its items, so the voice never believes it said them.
@@ -522,11 +560,17 @@ impl OpenAiRealtimeCodec {
             "response.output_audio_transcript.done" => Some(DuplexEvent::TranscriptFinal {
                 role: "assistant".into(),
                 text: value.get("transcript")?.as_str()?.to_owned(),
+                item_id: None,
             }),
             "conversation.item.input_audio_transcription.completed" => {
                 Some(DuplexEvent::TranscriptFinal {
                     role: "user".into(),
                     text: value.get("transcript")?.as_str()?.to_owned(),
+                    item_id: value
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(ToOwned::to_owned),
                 })
             }
             // Said, but not understood: nothing more comes for it.
@@ -534,7 +578,20 @@ impl OpenAiRealtimeCodec {
                 Some(DuplexEvent::TranscriptFinal {
                     role: "user".into(),
                     text: String::new(),
+                    item_id: value
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(ToOwned::to_owned),
                 })
+            }
+            "input_audio_buffer.committed" => {
+                let item_id = value
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())?
+                    .to_owned();
+                Some(DuplexEvent::UserTurnCommitted { item_id })
             }
             "input_audio_buffer.speech_started" => Some(DuplexEvent::BargeIn),
             "input_audio_buffer.speech_stopped" => Some(DuplexEvent::SpeechStopped),
@@ -700,6 +757,17 @@ impl DuplexFrontUplink for OpenAiRealtimeUplink {
         })
     }
 
+    fn request_response<'a>(&'a self) -> BoxFuture<'a, Result<(), DaemonError>> {
+        let frame = OpenAiRealtimeCodec::request_response_frame();
+        Box::pin(async move {
+            self.enqueue(
+                WriterCommand::Text(frame),
+                "Could not ask live voice to answer.",
+            )
+            .await
+        })
+    }
+
     fn drop_reply<'a>(
         &'a self,
         running: bool,
@@ -772,6 +840,7 @@ impl OpenAiRealtimeTransport {
             voice,
             instructions,
             TurnEnd::Certain,
+            true,
         )
         .await
     }
@@ -783,7 +852,7 @@ impl OpenAiRealtimeTransport {
         voice: &str,
         instructions: &str,
     ) -> Result<Self, DaemonError> {
-        Self::connect_to_url(url, api_key, voice, instructions, TurnEnd::Certain).await
+        Self::connect_to_url(url, api_key, voice, instructions, TurnEnd::Certain, true).await
     }
 
     pub async fn connect_to_url(
@@ -792,6 +861,7 @@ impl OpenAiRealtimeTransport {
         voice: &str,
         instructions: &str,
         turn_end: TurnEnd,
+        interrupt_response: bool,
     ) -> Result<Self, DaemonError> {
         validate_realtime_url(url)?;
         let key = api_key.trim();
@@ -821,7 +891,13 @@ impl OpenAiRealtimeTransport {
             .await
             .map_err(|error| map_connect_error(&error))?;
         ws.send(Message::Text(
-            OpenAiRealtimeCodec::session_update_frame(voice, instructions, turn_end).into(),
+            OpenAiRealtimeCodec::session_update_frame_with_options(
+                voice,
+                instructions,
+                turn_end,
+                interrupt_response,
+            )
+            .into(),
         ))
         .await
         .map_err(|_| {

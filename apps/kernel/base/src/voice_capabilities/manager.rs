@@ -222,6 +222,9 @@ pub struct StartDuplexSessionRequest {
     /// [`TurnEnd::Early`] only when the caller of this session tells it when to release each reply. A service that
     /// has no early end keeps its own.
     pub turn_end: TurnEnd,
+    /// Whether detected speech or noise interrupts an in-progress spoken reply (`true` for Calls;
+    /// `false` for Talk so noise and voices never cut off the agent).
+    pub interrupt_response: bool,
 }
 
 impl fmt::Debug for StartDuplexSessionRequest {
@@ -234,6 +237,7 @@ impl fmt::Debug for StartDuplexSessionRequest {
             .field("voice", &self.voice)
             .field("has_vault", &self.vault.is_some())
             .field("turn_end", &self.turn_end)
+            .field("interrupt_response", &self.interrupt_response)
             .finish_non_exhaustive()
     }
 }
@@ -250,6 +254,9 @@ enum SessionCommand {
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
     BargeIn {
+        reply: oneshot::Sender<Result<(), DaemonError>>,
+    },
+    RequestResponse {
         reply: oneshot::Sender<Result<(), DaemonError>>,
     },
     ReleaseReply,
@@ -538,8 +545,16 @@ impl DuplexSessionManager {
             .unwrap_or(DEFAULT_DUPLEX_INSTRUCTIONS);
 
         let turn_end = front.turn_end(request.turn_end);
+        let interrupt_response = request.interrupt_response;
         let (transport, endpoint_overridden) = self
-            .connect_transport(front, &api_key, voice, instructions, turn_end)
+            .connect_transport(
+                front,
+                &api_key,
+                voice,
+                instructions,
+                turn_end,
+                interrupt_response,
+            )
             .await?;
         let uplink = transport.uplink();
         let input_sample_rate_hz = uplink.input_sample_rate_hz();
@@ -579,6 +594,7 @@ impl DuplexSessionManager {
                 cancel_rx,
                 weak_state,
                 HeldReply::new(turn_end == TurnEnd::Early),
+                interrupt_response,
             ));
             ManagedSession {
                 summary: summary_for_entry,
@@ -701,6 +717,21 @@ impl DuplexSessionManager {
         let (reply_tx, reply_rx) = oneshot::channel();
         cmd_tx
             .send(SessionCommand::BargeIn { reply: reply_tx })
+            .await
+            .map_err(|_| session_unknown())?;
+        reply_rx.await.map_err(|_| session_unknown())?
+    }
+
+    /// Triggers a spoken reply for an already-committed user turn (`response.create` on OpenAI).
+    pub async fn request_response(
+        &self,
+        owner_id: &str,
+        session_id: &str,
+    ) -> Result<(), DaemonError> {
+        let cmd_tx = self.owner_command_tx(owner_id, session_id)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCommand::RequestResponse { reply: reply_tx })
             .await
             .map_err(|_| session_unknown())?;
         reply_rx.await.map_err(|_| session_unknown())?
@@ -875,6 +906,7 @@ impl DuplexSessionManager {
         voice: &str,
         instructions: &str,
         turn_end: TurnEnd,
+        interrupt_response: bool,
     ) -> Result<(Box<dyn DuplexFrontTransport>, bool), DaemonError> {
         let override_url = self.endpoint_overrides.get(&front);
         if let Some(url) = override_url {
@@ -893,6 +925,7 @@ impl DuplexSessionManager {
                     voice,
                     instructions,
                     turn_end,
+                    interrupt_response,
                 )
                 .await?,
             ),
@@ -903,6 +936,7 @@ impl DuplexSessionManager {
                     api_key,
                     voice,
                     instructions,
+                    interrupt_response,
                 )
                 .await?,
             ),
@@ -998,6 +1032,7 @@ async fn run_duplex_session(
     mut cancel_rx: oneshot::Receiver<()>,
     manager_state: Weak<Mutex<ManagerState>>,
     mut held: HeldReply,
+    interrupt_response: bool,
 ) {
     let (tool_tx, mut tool_rx) = mpsc::channel::<ToolCompletion>(SESSION_TOOL_RESULT_BUFFER);
     let mut tool_tasks: JoinSet<()> = JoinSet::new();
@@ -1042,6 +1077,10 @@ async fn run_duplex_session(
                             response_active = false;
                             send(DuplexAction::StopPlayback);
                         }
+                        let _ = reply.send(result);
+                    }
+                    Some(SessionCommand::RequestResponse { reply }) => {
+                        let result = uplink.request_response().await;
                         let _ = reply.send(result);
                     }
                     Some(SessionCommand::ReleaseReply) => released.extend(held.release()),
@@ -1147,32 +1186,47 @@ async fn run_duplex_session(
                             send(DuplexAction::Mark(DuplexMark::CallerWords));
                         }
                     }
-                    Ok(Some(DuplexEvent::TranscriptFinal { role, text })) => {
+                    Ok(Some(DuplexEvent::TranscriptFinal {
+                        role,
+                        text,
+                        item_id,
+                    })) => {
                         let caller = role == "user";
+                        let has_words = text.trim().chars().any(char::is_alphanumeric);
                         match lines.finish(role, &text) {
                             Some(line) => send(line),
                             None if caller => send(DuplexAction::Mark(DuplexMark::CallerWordless)),
                             None => {}
                         }
+                        if caller && !interrupt_response {
+                            send(DuplexAction::UserTurnTranscribed { item_id, has_words });
+                        }
+                    }
+                    Ok(Some(DuplexEvent::UserTurnCommitted { item_id })) => {
+                        if !interrupt_response {
+                            send(DuplexAction::UserTurnCommitted { item_id });
+                        }
                     }
                     Ok(Some(DuplexEvent::BargeIn)) => {
                         send(DuplexAction::Mark(DuplexMark::CallerSpeechStarted));
-                        if response_active {
-                            if uplink.cancel_response().await.is_err() {
-                                tool_tasks.abort_all();
-                                let _ = uplink.close().await;
-                                lines.flush_all().into_iter().for_each(send);
-                                send(DuplexAction::Closed {
-                                    reason: Some(
-                                        "Could not interrupt live voice.".to_owned(),
-                                    ),
-                                });
-                                break;
+                        if interrupt_response {
+                            if response_active {
+                                if uplink.cancel_response().await.is_err() {
+                                    tool_tasks.abort_all();
+                                    let _ = uplink.close().await;
+                                    lines.flush_all().into_iter().for_each(send);
+                                    send(DuplexAction::Closed {
+                                        reason: Some(
+                                            "Could not interrupt live voice.".to_owned(),
+                                        ),
+                                    });
+                                    break;
+                                }
+                                interrupted = true;
+                                response_active = false;
                             }
-                            interrupted = true;
-                            response_active = false;
+                            send(DuplexAction::StopPlayback);
                         }
-                        send(DuplexAction::StopPlayback);
                     }
                     Ok(Some(DuplexEvent::SpeechStopped)) => {
                         send(DuplexAction::Mark(DuplexMark::CallerSpeechStopped));

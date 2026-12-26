@@ -237,24 +237,33 @@ fn openai_realtime_codec_parses_ga_server_events() {
         Some(DuplexEvent::TranscriptFinal {
             role: "assistant".into(),
             text: "The office is open.".into(),
+            item_id: None,
         })
     );
     assert_eq!(
         parse(
-            r#"{"type":"conversation.item.input_audio_transcription.completed","transcript":"Is it open?"}"#
+            r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"item_u1","transcript":"Is it open?"}"#
         ),
         Some(DuplexEvent::TranscriptFinal {
             role: "user".into(),
             text: "Is it open?".into(),
+            item_id: Some("item_u1".into()),
         })
     );
     assert_eq!(
         parse(
-            r#"{"type":"conversation.item.input_audio_transcription.failed","error":{"message":"unclear"}}"#
+            r#"{"type":"conversation.item.input_audio_transcription.failed","item_id":"item_u2","error":{"message":"unclear"}}"#
         ),
         Some(DuplexEvent::TranscriptFinal {
             role: "user".into(),
             text: String::new(),
+            item_id: Some("item_u2".into()),
+        })
+    );
+    assert_eq!(
+        parse(r#"{"type":"input_audio_buffer.committed","item_id":"item_u1"}"#),
+        Some(DuplexEvent::UserTurnCommitted {
+            item_id: "item_u1".into(),
         })
     );
     assert_eq!(

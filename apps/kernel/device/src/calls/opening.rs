@@ -178,6 +178,7 @@ impl LiveVoiceKit {
                 vault: self.vault.clone(),
                 invoker: Arc::new(NoTools),
                 turn_end: TurnEnd::Certain,
+                interrupt_response: true,
             })
             .await
             .map_err(|error| reason(&error))?;
