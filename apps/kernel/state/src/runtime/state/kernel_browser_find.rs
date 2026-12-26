@@ -368,9 +368,17 @@ pub fn project(
                 .iter()
                 .filter_map(|key| node[key].as_str())
                 .chain(
-                    ["id", "name", "placeholder", "type", "aria-label"]
-                        .iter()
-                        .filter_map(|key| attributes[key].as_str()),
+                    [
+                        "id",
+                        "name",
+                        "placeholder",
+                        "type",
+                        "aria-label",
+                        "aria-keyshortcuts",
+                        "title",
+                    ]
+                    .iter()
+                    .filter_map(|key| attributes[key].as_str()),
                 );
             if !searchable
                 .into_iter()
@@ -387,7 +395,15 @@ pub fn project(
                     entry[key] = text.into();
                 }
             }
-            for key in ["id", "name", "placeholder", "type"] {
+            for key in [
+                "id",
+                "name",
+                "placeholder",
+                "type",
+                "aria-label",
+                "aria-keyshortcuts",
+                "title",
+            ] {
                 let text = short(attributes, key);
                 if !text.is_empty() {
                     entry["attributes"][key] = text.into();
@@ -416,7 +432,7 @@ pub fn project(
     Ok(
         json!({"tab_id":tab_id,"generation":payload["generation"],"document_id":document,
         "query":find["query"],"kind":requested,"matches":matches,"total_matches":total,"next_offset":next,
-        "snapshot_truncated":snapshot["accessibility_truncated"] == true || snapshot["dom_truncated"] == true,"guidance":"Use node_ref for Vault fill, wait or scroll. Click uses CSS x,y, not target: a match's click is its centre in viewport pixels (kind container finds a box and the Copy/Reveal buttons inside it, each with node_ref and bounds). To continue, repeat find with next_offset as offset and this document_id beside command; a changed page requires a fresh find."}),
+        "snapshot_truncated":snapshot["accessibility_truncated"] == true || snapshot["dom_truncated"] == true,"guidance":"Use node_ref for Vault fill, wait or scroll. Click uses CSS x,y, not target: a match's click is its centre in viewport pixels (kind container finds a box and the Copy/Reveal buttons inside it, each with node_ref and bounds). A match without click or bounds is off-screen or hidden: scroll to it, hover with input move to reveal auto-hidden controls, or use a shortcut in its attributes. To continue, repeat find with next_offset as offset and this document_id beside command; a changed page requires a fresh find."}),
     )
 }
 
@@ -673,5 +689,48 @@ mod tests {
         assert_eq!(found["generation"], 2);
         assert_eq!(found["document_id"], "doc-1");
         assert_eq!(found["matches"][0]["node_ref"], "backend:5");
+    }
+
+    #[test]
+    fn row_2488_find_keeps_aria_label_title_and_shortcut_on_hidden_controls() {
+        let page = json!({
+            "tab_id": "tab",
+            "generation": 1,
+            "page_size": {"css_width": 432, "css_height": 768},
+            "snapshot": {
+                "document_id": "doc-player",
+                "dom_documents": [{"document_index": 0, "scroll": {"x": 0, "y": 0}}],
+                "accessibility_nodes": [],
+                "dom_nodes": [
+                    {
+                        "node_ref": "backend:42",
+                        "parent_ref": "backend:1",
+                        "node_name": "BUTTON",
+                        "text": "",
+                        "attributes": {
+                            "class": "fullscreen-btn",
+                            "aria-label": "Full screen (f)",
+                            "aria-keyshortcuts": "f",
+                            "title": "Full screen (f)"
+                        },
+                        "bounds": null
+                    }
+                ]
+            }
+        });
+        let found = project(
+            page,
+            json!({"query": "full screen", "kind": "button", "offset": 0, "document_id": null}),
+            Some("tab"),
+        )
+        .unwrap();
+        assert_eq!(found["total_matches"], 1);
+        let item = &found["matches"][0];
+        assert_eq!(item["node_ref"], "backend:42");
+        assert_eq!(item["attributes"]["aria-label"], "Full screen (f)");
+        assert_eq!(item["attributes"]["aria-keyshortcuts"], "f");
+        assert_eq!(item["attributes"]["title"], "Full screen (f)");
+        assert!(item.get("bounds").is_none());
+        assert!(item.get("click").is_none());
     }
 }

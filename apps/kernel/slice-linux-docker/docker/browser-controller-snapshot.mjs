@@ -42,7 +42,7 @@ export async function captureBrowserSnapshot({
     await assertCurrentDocument(connection, sessionId, targetId, documentId),
     options.maxFrames,
   );
-  const [accessibility, dom] = await Promise.all([
+  const [accessibility, dom, metrics] = await Promise.all([
     captureFrameAccessibility(connection, sessionId, frames, options),
     connection.send(
       "DOMSnapshot.captureSnapshot",
@@ -53,6 +53,7 @@ export async function captureBrowserSnapshot({
       },
       sessionId,
     ),
+    connection.send("Page.getLayoutMetrics", {}, sessionId).catch(() => null),
   ]);
   const { frames: currentFrames } = snapshotFrames(
     await assertCurrentDocument(connection, sessionId, targetId, documentId),
@@ -64,7 +65,7 @@ export async function captureBrowserSnapshot({
       "browser frame tree changed during snapshot capture",
     );
   }
-  const compactedDom = compactDomSnapshot(dom, options, accessibility.nodes);
+  const compactedDom = compactDomSnapshot(dom, options, accessibility.nodes, snapshotLayoutScale(metrics));
   return {
     browser_generation: browserGeneration,
     target_id: targetId,
@@ -186,7 +187,7 @@ function observationScrubber(protectedValues) {
 // CDP keys, IDs, roles and enums are the transport contract. Only strings that
 // compaction exposes as page text pass through known-value redaction.
 function redactSnapshotReply(method, reply, protectedValues) {
-  if (method === "Page.getFrameTree") return reply;
+  if (method === "Page.getFrameTree" || method === "Page.getLayoutMetrics") return reply;
   const spellings = observationSpellings(protectedValues);
   if (spellings.length === 0) return reply;
   const text = value => redactText(value, spellings);
@@ -375,7 +376,20 @@ function announcedStates(properties) {
   ];
 }
 
-function compactDomSnapshot(rawSnapshot, options, accessibilityNodes) {
+// Chromium's DOMSnapshot.captureSnapshot scales layout bounds and scroll offsets by the
+// physical device scale factor when launched with --force-device-scale-factor (or on HiDPI
+// displays), while browser input and find's click contract use CSS viewport pixels.
+function snapshotLayoutScale(metrics) {
+  const layoutWidth = metrics?.layoutViewport?.clientWidth;
+  const cssWidth = metrics?.cssLayoutViewport?.clientWidth;
+  if (Number.isFinite(layoutWidth) && Number.isFinite(cssWidth) && layoutWidth > 0 && cssWidth > 0) {
+    const scale = layoutWidth / cssWidth;
+    if (Number.isFinite(scale) && scale > 0) return scale;
+  }
+  return 1;
+}
+
+function compactDomSnapshot(rawSnapshot, options, accessibilityNodes, layoutScale = 1) {
   const strings = Array.isArray(rawSnapshot?.strings) ? rawSnapshot.strings : [];
   const documents = Array.isArray(rawSnapshot?.documents)
     ? rawSnapshot.documents
@@ -398,7 +412,7 @@ function compactDomSnapshot(rawSnapshot, options, accessibilityNodes) {
     const backendNodeIds = Array.isArray(nodes.backendNodeId)
       ? nodes.backendNodeId
       : [];
-    const layoutBounds = boundsByNodeIndex(document?.layout);
+    const layoutBounds = boundsByNodeIndex(document?.layout, layoutScale);
     const contentDocuments = rareDataByIndex(nodes.contentDocumentIndex);
     const shadowRootTypes = rareDataByIndex(nodes.shadowRootType);
     const retainedAncestor = [];
@@ -478,8 +492,11 @@ function compactDomSnapshot(rawSnapshot, options, accessibilityNodes) {
         options.maxStringLength,
       ),
       owner_node_ref: ownerByDocumentIndex.get(documentIndex) ?? null,
-      // Bounds are page coordinates; a click point is bounds minus this offset.
-      scroll: { x: finiteOrZero(document?.scrollOffsetX), y: finiteOrZero(document?.scrollOffsetY) },
+      // Bounds are CSS page coordinates; a click point is bounds minus this offset.
+      scroll: {
+        x: finiteOrZero(document?.scrollOffsetX) / layoutScale,
+        y: finiteOrZero(document?.scrollOffsetY) / layoutScale,
+      },
     })),
     shadow_roots: shadowRoots,
     dom_nodes: compacted,
@@ -499,7 +516,7 @@ function rareDataByIndex(rawData) {
   return result;
 }
 
-function boundsByNodeIndex(layout) {
+function boundsByNodeIndex(layout, scale = 1) {
   const result = new Map();
   const nodeIndices = Array.isArray(layout?.nodeIndex) ? layout.nodeIndex : [];
   const bounds = Array.isArray(layout?.bounds) ? layout.bounds : [];
@@ -515,10 +532,10 @@ function boundsByNodeIndex(layout) {
       continue;
     }
     result.set(nodeIndex, {
-      x: rawBounds[0],
-      y: rawBounds[1],
-      width: rawBounds[2],
-      height: rawBounds[3],
+      x: rawBounds[0] / scale,
+      y: rawBounds[1] / scale,
+      width: rawBounds[2] / scale,
+      height: rawBounds[3] / scale,
     });
   }
   return result;
