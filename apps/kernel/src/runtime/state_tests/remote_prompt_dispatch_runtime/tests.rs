@@ -1945,6 +1945,140 @@ mod receipt_reconciliation {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn row2159_interrupted_remote_agent_message_never_auto_resends_and_tells_sender() {
+        use crate::durable_state::agent_lifecycle::{occurrence, Operation, Outcome};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fake relay listener should bind");
+        let relay_url = format!("ws://{}", listener.local_addr().unwrap());
+        let fixture = make_receipt_reconciliation_fixture(&relay_url, "row2159-msg").await;
+        let store = &fixture.runtime.owned.durable_state_store;
+        let now = crate::session::unix_epoch_ms();
+        let sender_id = "agent-sender-row2159";
+
+        // Register the sender's task so delivery_failure::tell_sender knows it is a local agent.
+        store
+            .agent_lifecycle(Operation::Begin {
+                room: fixture.session_id.clone(),
+                owner: String::new(),
+                agent: sender_id.to_string(),
+                prompt: "sender-prompt".to_string(),
+                run: Some("sender-run".to_string()),
+                now,
+            })
+            .expect("sender task should start");
+
+        // Enqueue an urgent message from sender -> leased recipient and bind it to the interrupted prompt.
+        let mut msg = occurrence(
+            &fixture.session_id,
+            &fixture.agent_id,
+            sender_id,
+            "row2159-msg-1",
+            "message",
+            serde_json::json!({
+                "message": "Run the release script once",
+                "sender_room_id": fixture.session_id,
+            }),
+        );
+        msg.urgent = true;
+        let Outcome::Event(enqueued) = store
+            .agent_lifecycle(Operation::Send {
+                task: "sender-prompt".to_string(),
+                prompt: "sender-prompt".to_string(),
+                event: msg,
+            })
+            .expect("message should enqueue")
+        else {
+            panic!("expected enqueued event");
+        };
+        store
+            .agent_lifecycle(Operation::Attempt {
+                room: fixture.session_id.clone(),
+                agent: fixture.agent_id.clone(),
+                sequence: enqueued.sequence,
+                prompt: fixture.dispatch.prompt_id.clone(),
+                target: None,
+                run: None,
+                now,
+                work: None,
+                through: enqueued.sequence,
+            })
+            .expect("message attempt should bind to interrupted prompt");
+
+        let reason = format!(
+            "Worker kernel {} restarted while starting this turn, so it may have partly run.",
+            fixture.worker_id
+        );
+        let outcome = crate::provider::TurnOutcome::new(
+            crate::provider::TurnOutcomeKind::InterruptedByRestart,
+            false,
+            &reason,
+        );
+        fixture
+            .runtime
+            .end_interrupted_remote_prompt_admission(&fixture.dispatch, outcome)
+            .await
+            .expect("interrupted remote prompt admission should settle");
+
+        let recipient_inbox = store
+            .agent_inbox(&fixture.session_id, &fixture.agent_id, 0)
+            .expect("recipient inbox should load");
+        let settled_msg = recipient_inbox
+            .iter()
+            .find(|event| event.sequence == enqueued.sequence)
+            .expect("sent message row should remain in inbox");
+        assert_eq!(
+            settled_msg.state, "failed",
+            "interrupted remote agent message must never return to pending for auto-resend"
+        );
+
+        let sender_inbox = store
+            .agent_inbox(&fixture.session_id, sender_id, 0)
+            .expect("sender inbox should load");
+        let lost = sender_inbox
+            .iter()
+            .find(|event| event.kind == "source_lost")
+            .expect("sender must receive source_lost explaining the restart");
+        assert_eq!(
+            lost.payload["public_answer"]["reason"], "interrupted_by_restart",
+            "sender source_lost must identify interrupted_by_restart: {lost:?}"
+        );
+        let detail = lost.payload["public_answer"]["detail"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            detail.contains("restarted while starting this turn, so it may have partly run"),
+            "sender source_lost must carry the restart sentence: {lost:?}"
+        );
+
+        // Sender can explicitly send the message again after being told.
+        let mut resend = occurrence(
+            &fixture.session_id,
+            &fixture.agent_id,
+            sender_id,
+            "row2159-msg-2",
+            "message",
+            serde_json::json!({
+                "message": "Run the release script once",
+                "sender_room_id": fixture.session_id,
+            }),
+        );
+        resend.urgent = true;
+        let Outcome::Event(resent) = store
+            .agent_lifecycle(Operation::Send {
+                task: "sender-prompt".to_string(),
+                prompt: "sender-prompt".to_string(),
+                event: resend,
+            })
+            .expect("sender should be able to send the message again")
+        else {
+            panic!("expected resent event");
+        };
+        assert_eq!(resent.state, "pending");
+    }
+
     // The interrupted admission's queued successor is a workflow node's prompt: it starts like
     // any promoted workflow prompt, its node runs and the worker gets its workflow context.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

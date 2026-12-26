@@ -1038,6 +1038,7 @@ pub enum Operation {
         room: String,
         agent: String,
         sequence: u64,
+        detail: Option<String>,
         now: u64,
     },
     /// The agent could not start for this delivery: it is pending again, with the attempt, the
@@ -1440,6 +1441,8 @@ pub enum ReplyOutcome {
     DelegateGone {
         delegate_id: String,
         reason: DelegateGoneReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     NoAnswer {
         agent_id: String,
@@ -1462,12 +1465,18 @@ pub enum DelegateGoneReason {
     FailedStart,
     AgentDeadlineReached,
     SourceLost,
+    InterruptedByRestart,
 }
 impl DelegateGoneReason {
     pub fn answer(self, delegate: &str) -> serde_json::Value {
+        self.answer_with_detail(delegate, None)
+    }
+
+    pub fn answer_with_detail(self, delegate: &str, detail: Option<&str>) -> serde_json::Value {
         serde_json::to_value(ReplyOutcome::DelegateGone {
             delegate_id: delegate.into(),
             reason: self,
+            detail: detail.map(str::to_owned),
         })
         .expect("reply outcome is serializable")
     }

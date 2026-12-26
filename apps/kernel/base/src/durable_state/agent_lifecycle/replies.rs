@@ -493,10 +493,26 @@ pub fn recipient_unavailable(
     now: u64,
     reason: DelegateGoneReason,
 ) -> Result<(), DaemonError> {
+    recipient_unavailable_with_detail(tx, event, now, reason, None)
+}
+
+pub fn recipient_unavailable_with_detail(
+    tx: &Transaction<'_>,
+    event: &InboxEvent,
+    now: u64,
+    reason: DelegateGoneReason,
+    detail: Option<&str>,
+) -> Result<(), DaemonError> {
     if !event.reply_requested {
         return Ok(());
     }
-    settle_request(tx, event, now, false, Some(reason.answer(&event.agent_id)))
+    settle_request(
+        tx,
+        event,
+        now,
+        false,
+        Some(reason.answer_with_detail(&event.agent_id, detail)),
+    )
 }
 
 fn settle_request(

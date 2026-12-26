@@ -43,7 +43,7 @@ const idleMachineRoom: MachineRoomLaunchState = {
 }
 import {
   assistantKey, defaultAssistantOf, dictationSetupKey, isKernelAwayMessage, isCreationDraftId, newRoomDraftId, rememberCreationDraft, forgetCreationDraft, recoverCreationDrafts, agentsOfRoom, agentContextView, insertDictatedWords, promptTargetKernel, kernelConnectivity, roomsOf, noteFile, noteMime, readNote, promptHistoryKey, promptDraftId, readPromptDraft, resolvePromptTarget, savePromptDraft, holdUnsentPrompt, markUnsentPromptDispatched, refuseUnsentPrompt, releaseUnsentPrompt, recoverUnsentPrompts, PreparedRoomCreationError,
-  type KernelId, type NewRoomOptions, type AgentRef, type ClientStorage, type DictationRecorder, type KernelLink, type Navigator, type PersonAssistantRow, type PromptDraft, type PromptTarget,
+  type KernelId, type NewRoomOptions, type AgentRef, type ClientStorage, type ClientStorageKey, type DictationRecorder, type KernelLink, type Navigator, type PersonAssistantRow, type PromptDraft, type PromptTarget,
 } from "@chariox/terminal-domain"
 import { activeDesk, shouldFocusPromptForKey, shouldSelectPromptForKey, shellCreatingRoom, shellPromptContext, type CreatingRoom, type ShellState } from "@chariox/terminal-os-model"
 import type { PromptCaptureHost } from "../platform/prompt-capture.js"
@@ -60,7 +60,33 @@ import type { NewRoomDraft, NewRoomRetry } from "./new-room.js"
 import { NewRoomDialog } from "./new-room-dialog.js"
 import { PromptAttachmentTiles } from "./prompt-attachment-tiles.js"
 import { readPromptFiles } from "./prompt-attachments.js"
-import { promptRecalls } from "./prompt-recall.js"
+import { drainPromptRecalls, promptRecalls } from "./prompt-recall.js"
+
+function interruptedOfferKey(principal: string, draftKey: string): ClientStorageKey<string> {
+  return {
+    name: `chariox.os.v1.interrupted-offer:${encodeURIComponent(principal)}:${encodeURIComponent(draftKey)}`,
+    parse(stored) {
+      try {
+        const value = JSON.parse(stored) as { principal?: unknown; turnId?: unknown }
+        return value.principal === principal && typeof value.turnId === "string" ? value.turnId : undefined
+      } catch { return undefined }
+    },
+    serialize: turnId => JSON.stringify({ principal, turnId }),
+  }
+}
+
+function interruptedNoteKey(principal: string, draftKey: string): ClientStorageKey<string> {
+  return {
+    name: `chariox.os.v1.interrupted-note:${encodeURIComponent(principal)}:${encodeURIComponent(draftKey)}`,
+    parse(stored) {
+      try {
+        const value = JSON.parse(stored) as { principal?: unknown; note?: unknown }
+        return value.principal === principal && typeof value.note === "string" && value.note.length > 0 ? value.note : undefined
+      } catch { return undefined }
+    },
+    serialize: note => JSON.stringify({ principal, note }),
+  }
+}
 import { PromptSettings } from "./prompt-settings.js"
 import { useCompact } from "./use-compact.js"
 import { startTalkEvent, unfoldPromptEvent, usePhonePrompt } from "./use-phone-prompt.js"
@@ -891,11 +917,31 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
     pendingPersist.current = null
   }
   const rememberedCreations = useRef(new Set<string>())
-  useEffect(() => { rememberedCreations.current.clear() }, [storage, principal])
+  const offeredInterruptedTurns = useRef(new Map<string, string>())
+  const interruptedDraftNotes = useRef(new Map<string, string | null>())
+  useEffect(() => {
+    rememberedCreations.current.clear()
+    offeredInterruptedTurns.current.clear()
+    interruptedDraftNotes.current.clear()
+  }, [storage, principal])
+  const readInterruptedNote = (key: string): string | null => {
+    const cached = interruptedDraftNotes.current.get(key)
+    if (cached !== undefined) return cached
+    const stored = storage.read(interruptedNoteKey(principal, key)) ?? null
+    interruptedDraftNotes.current.set(key, stored)
+    return stored
+  }
+  const setInterruptedNote = (key: string, note: string | null) => {
+    const normalized = note?.trim() || null
+    if (interruptedDraftNotes.current.get(key) === normalized) return
+    interruptedDraftNotes.current.set(key, normalized)
+    storage.write(interruptedNoteKey(principal, key), normalized ?? "")
+  }
   const put = (key: string, draft: PromptDraft, persistDraft = true, deferRender = false) => {
     const previous = drafts.current.get(key)
     drafts.current.set(key, draft)
     draftEdits.current.set(key, (draftEdits.current.get(key) ?? 0) + 1)
+    if (!draft.text && draft.attachments.length === 0) setInterruptedNote(key, null)
     if (previous?.attachments !== draft.attachments && ((previous?.attachments.length ?? 0) > 0 || draft.attachments.length > 0)) {
       editedVersions.retain([...drafts.current.values()].flatMap(held => held.attachments.map(attachment => attachment.url)))
     }
@@ -1016,18 +1062,40 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   // Moving to another target closes the + menu; the first render is no move, so a request that opened a panel with it keeps it.
   const targeted = useRef(id)
   useEffect(() => { if (targeted.current === id) return; targeted.current = id; setDictatedDraftId(null); setPanel(open => open === "newRoom" ? open : null); setDictationProblem(null); historyIndex.current = -1 }, [id])
-  // Edit and resend: a sent prompt put back from its turn becomes its agent's draft, after whatever was already typed there.
-  useEffect(() => promptRecalls.subscribe(() => {
-    const recall = promptRecalls.get()
-    if (!recall) return
-    promptRecalls.update(() => null)
-    const key = promptDraftId({ kind: "agent", agent: recall.agent, source: "explicit" })
-    const draft = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
-    const text = [draft.text, recall.text].filter(Boolean).join("\n\n")
-    dictatedSelection.current = { id: key, cursor: text.length }
-    put(key, { text, attachments: [...draft.attachments, ...recall.attachments] })
-    input.current?.focus()
-  }), [storage, principal])
+  // Edit and resend (row 1763) and interrupted worker-restart draft offers (row 2159).
+  useEffect(() => {
+    const applyRecalls = () => {
+      const queued = drainPromptRecalls()
+      if (queued.length === 0) return
+      for (const recall of queued) {
+        const key = promptDraftId({ kind: "agent", agent: recall.agent, source: "explicit" })
+        const draft = drafts.current.get(key) ?? readPromptDraft(storage, principal, key)
+        if (recall.mode === "if-empty") {
+          if (
+            offeredInterruptedTurns.current.get(key) === recall.turnId ||
+            storage.read(interruptedOfferKey(principal, key)) === recall.turnId
+          ) {
+            offeredInterruptedTurns.current.set(key, recall.turnId)
+            continue
+          }
+          offeredInterruptedTurns.current.set(key, recall.turnId)
+          storage.write(interruptedOfferKey(principal, key), recall.turnId)
+          if (draft.text.length > 0 || draft.attachments.length > 0 || loading.current.has(key) || sends.current.has(key)) {
+            continue
+          }
+          setInterruptedNote(key, recall.note)
+          put(key, { text: recall.text, attachments: [...recall.attachments] })
+          continue
+        }
+        const text = [draft.text, recall.text].filter(Boolean).join("\n\n")
+        dictatedSelection.current = { id: key, cursor: text.length }
+        put(key, { text, attachments: [...draft.attachments, ...recall.attachments] })
+        input.current?.focus()
+      }
+    }
+    applyRecalls()
+    return promptRecalls.subscribe(applyRecalls)
+  }, [storage, principal])
   const latest = useRef({ id, current, target, panel, pending: creating, activeAssistant })
   latest.current = { id, current, target, panel, pending: creating, activeAssistant }
   const dictationKernel = target.kind === "newRoom" ? newRoomSelection.kernel ?? promptTargetKernel(target) : promptTargetKernel(target)
@@ -2013,6 +2081,10 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
       <SkillChips chips={skills.chips} />
       {target.kind === "none" && (heldAssistant?.kind === "removed" || removedRoom) ? <p className="prompt-bar-note" role="status" data-recipient-removed>{target.reason}. Choose another.</p> : null}
       {storageUnavailable ? <p className="prompt-bar-note" role="status" data-prompt-unsaved-note>This browser does not allow saving, so drafts are lost if the page reloads.</p> : null}
+      {(() => {
+        const note = !draftEmpty ? readInterruptedNote(id) : null
+        return note ? <p className="prompt-bar-note" role="status" data-interrupted-draft-note>{note}</p> : null
+      })()}
       <textarea id={composerId} ref={input} data-prompt-input data-composer-collapsed={compact && !phoneExpanded ? "true" : undefined} data-dictation-partial={dictation.partialText ? "true" : undefined} className="prompt-composer" aria-label="Prompt" enterKeyHint={(!phone.active || activeAssistant !== null || firstDefaultAssistantMode || deskAssistantFallback) ? "send" : "enter"} readOnly={heldAssistant?.kind === "pending"} rows={1} placeholder={dictation.phase !== "idle" ? "" : placeholder} onFocus={event => { touchRecipient(); phone.setFocused(true); setKeyboardFocus(keyboardWasLast(event.currentTarget.ownerDocument)) }} onBlur={() => { phone.setFocused(false); setKeyboardFocus(false) }} onPointerDown={() => setKeyboardFocus(false)} onInput={event => change(event.currentTarget.value, event.currentTarget.selectionStart)} onKeyUp={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }} onClick={event => { if (current.text.includes("$") || skills.chips.length > 0) setCursor(event.currentTarget.selectionStart) }}
         onPaste={event => { const files = Array.from(event.clipboardData.files); if (files.length) { event.preventDefault(); void addFiles(files) } }}
         onKeyDown={event => {

@@ -23,7 +23,7 @@ import { ActivityRow, CallRow, CallRun, PaneOpenRowsContext, PaneWaitContext, Wa
 import { observeRunTime, type RunTime } from "./pane-tick.js"
 import { stepTense } from "./step-tense.js"
 import { exitPlanModePlan, PanePlanContext, PlanCard, proposedPlan } from "./pane-plan.js"
-import { recallPrompt } from "./prompt-recall.js"
+import { offerInterruptedPrompt, recallPrompt } from "./prompt-recall.js"
 import { activityRunLabel, partitionActivity, thoughtMember, type ActivityMember } from "./activity-run.js"
 import { PaneImage } from "./pane-images.js"
 import { HtmlVisual, isVisualShow, shownVisual } from "./pane-visual.js"
@@ -192,6 +192,25 @@ const RoomTurn = memo(function RoomTurn({ turn, latest, agentId, transcript, ses
   const prompt = entries.find(entry => entry.role === "user")
   const usageResumePrompt = prompt !== undefined && isUsageResumePrompt(turn, prompt.sourceText ?? prompt.text)
   const hideSystemPrompt = prompt !== undefined && !usageResumePrompt && isHiddenKernelWakePrompt(turn, prompt.sourceText ?? prompt.text)
+  const interruptedDraftReason = latest && !readOnly && prompt && turn.system_prompt !== true && !usageResumePrompt && !hideSystemPrompt && outcome?.kind === "interrupted_by_restart" && !outcome.retryable
+    ? (outcome.reason.trim() || turnOutcomeExplanation(outcome).headline)
+    : null
+  const interruptedPromptImages = prompt?.attachments?.filter(attachment => attachment.kind === "image") ?? []
+  const interruptedPromptImagesLoading = interruptedPromptImages.some(attachment => attachment.previewUrl === null)
+  const interruptedPromptTextLoading = prompt !== undefined && content.some(item =>
+    (item.kind === "rest" && item.message.sequence === prompt.sequence)
+    || (item.kind === "blob" && item.blob.kind === "user_prompt" && item.blob.sequence_start <= prompt.sequence && prompt.sequence <= item.blob.sequence_end),
+  )
+  useEffect(() => {
+    if (!interruptedDraftReason || !prompt || interruptedPromptImagesLoading || interruptedPromptTextLoading) return
+    offerInterruptedPrompt(
+      { kernelId: session.kernelId, sessionId: session.roomId, agentId },
+      turn.turn_id,
+      prompt.text,
+      interruptedPromptImages,
+      interruptedDraftReason,
+    )
+  }, [interruptedDraftReason, interruptedPromptImagesLoading, interruptedPromptTextLoading, session.kernelId, session.roomId, agentId, turn.turn_id, prompt])
   // Until the kernel opens the next turn, the outline can list that turn's prompt after this reply; the reply is still the answer.
   // The note that nobody confirmed a steered message is not the answer either.
   const candidate = content.filter(item => item.kind !== "rest" && !(item.kind === "entry" && deliveryNote(item.entry)) && !(item.kind === "blob" && item.blob.kind === "user_prompt") && !(item.kind === "entry" && item.entry.role === "user")).at(-1)
