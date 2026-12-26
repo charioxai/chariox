@@ -321,19 +321,44 @@ async function waitProducerOrRefining(producer, wait, refining, signal) {
   }
 }
 
+const PUSH_BUDGET_MS = 100;
+// A settled resting stream or parked silent stream wakes immediately on source/producer/unpark
+// events, so waiting 750 ms (below SLOW_OP_MS = 1000 ms) cuts idle host_display RPCs by ~7.5x
+// without adding latency on frame arrival, input, scroll, or unpark.
+const PUSH_IDLE_BUDGET_MS = 750;
+const PUSH_IDLE_AFTER_MS = 1000;
+
+function pushCreditBudgetMs(stream, command, now) {
+  if (command.push?.reset) return PUSH_BUDGET_MS;
+  if (stream.silent) {
+    return stream.standbyOpen || stream.standbyDueAt !== undefined ? PUSH_BUDGET_MS : PUSH_IDLE_BUDGET_MS;
+  }
+  if (
+    stream.producer
+    && stream.exact
+    && !stream.repair
+    && !stream.refiner?.active
+    && now() - (stream.pushedAt ?? -Infinity) >= PUSH_IDLE_AFTER_MS
+  ) {
+    return PUSH_IDLE_BUDGET_MS;
+  }
+  return PUSH_BUDGET_MS;
+}
+
 // MP-08/MP-10: a push credit returns a frame or, after a bounded wait on
 // encoder/refiner/source readiness, nothing. The kernel pump re-issues it.
-export async function displayPushCredit(host, stream, command, signal, { budgetMs = 100, now = () => performance.now() } = {}) {
+export async function displayPushCredit(host, stream, command, signal, { budgetMs, now = () => performance.now() } = {}) {
   if (command.push.reset) stream.resetForDelivery();
   // Row 487: the pump's credit waits for a pending resize rebind like an ordinary credit does.
   if (stream.rebinding && !await stream.rebinding.done) throw new UserDomainRefusal('stale_epoch', 'region_retired');
-  const deadline = now() + budgetMs;
+  const waitBudgetMs = budgetMs ?? pushCreditBudgetMs(stream, command, now);
+  const deadline = now() + waitBudgetMs;
   // P1: a parked Tab display holds the pump's credit until the Tab's next commit unparks it (or the budget ends).
   // A retired binding still ends the pump at once, so the viewer learns it before its next navigation.
   const standby = stream.parked && stream.standbyDue(command);
   if (standby) stream.openStandby();
   else if (stream.silent) {
-    await stream.waitUnparked(budgetMs, signal);
+    await stream.waitUnparked(waitBudgetMs, signal);
     if (signal?.aborted) return { generation: host.generation, frame_sent: false, display_frame: null };
     const region = stream.regionLease;
     if (region && !(command.generation === host.generation && stream.regionSource.valid() && region.isAlive() && stream.regionWindow.isCurrent()))

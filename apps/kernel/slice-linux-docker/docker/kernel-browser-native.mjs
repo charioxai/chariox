@@ -369,8 +369,9 @@ export class LinuxCapture {
   if(!this.child||this.child.stdin.destroyed)return false;
   this.child.stdin.write(JSON.stringify(command)+'\n');return true;
  }
+ onFence(fn){if(this.closed){fn();return()=>{};}(this.fenceListeners??=new Set()).add(fn);return()=>this.fenceListeners.delete(fn);}
  sample(after=-1){return this.valid()&&this.attested&&this.latest?.serial>after?this.latest:null}
- fence(){this.nativeWorker?.retireState();this.closed=true;this.presentationResume?.();this.presentationResume=null;this.attested=false;this.regions?.retire();this.latest?.raw.release?.();this.pending?.release?.();this.latest=null;this.pending=null;this.listeners.clear();this.followers.clear();clearTimeout(this.paintHold?.timer);clearTimeout(this.paintHold?.recheck);this.paintHold=null;if(!this.closing)this.closing=this.cleanup();this.closing.catch(()=>{})}
+ fence(){this.nativeWorker?.retireState();this.closed=true;for(const fn of [...this.fenceListeners??[]])fn();this.fenceListeners?.clear();this.presentationResume?.();this.presentationResume=null;this.attested=false;this.regions?.retire();this.latest?.raw.release?.();this.pending?.release?.();this.latest=null;this.pending=null;this.listeners.clear();this.followers.clear();clearTimeout(this.paintHold?.timer);clearTimeout(this.paintHold?.recheck);this.paintHold=null;if(!this.closing)this.closing=this.cleanup();this.closing.catch(()=>{})}
  pause(){} resume(){} // CDP exact reads do not mutate the native display.
  async close(){this.fence();return this.closing}
  async cleanup(){
