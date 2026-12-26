@@ -9053,10 +9053,22 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
     getAttribute() { return null; }, hasAttribute() { return false; },
     getBoundingClientRect: () => ({ top: 10, bottom: 30, left: 10, right: 30, width: 20, height: 20 }),
   };
-  let iconScanElements = [iconEl];
+  const emptyBoxIcon = {
+    nodeType: 1, localName: 'span', tagName: 'SPAN', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], children: [],
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 20, bottom: 20, left: 20, right: 20, width: 0, height: 0 }),
+  };
+  const contentsIcon = {
+    nodeType: 1, localName: 'span', tagName: 'SPAN', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], children: [],
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }),
+  };
+  let iconScanElements = [iconEl, emptyBoxIcon, contentsIcon];
   const iconBody = {
     nodeType: 1, localName: 'body', tagName: 'BODY', namespaceURI: 'http://www.w3.org/1999/xhtml',
-    attributes: [], childNodes: [iconEl], children: [iconEl],
+    attributes: [], childNodes: [iconEl, emptyBoxIcon, contentsIcon], children: [iconEl, emptyBoxIcon, contentsIcon],
     getAttribute() { return null; }, hasAttribute() { return false; },
     getBoundingClientRect: () => ({ top: 0, bottom: 900, left: 0, right: 768, width: 768, height: 900 }),
     getElementsByTagName: () => iconScanElements,
@@ -9069,7 +9081,7 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
     getSelection: () => null, addEventListener() {}, removeEventListener() {},
     querySelectorAll: () => [], getElementsByTagName: () => iconScanElements,
   };
-  iconEl.ownerDocument = iconDoc; iconBody.ownerDocument = iconDoc;
+  iconEl.ownerDocument = iconDoc; emptyBoxIcon.ownerDocument = iconDoc; contentsIcon.ownerDocument = iconDoc; iconBody.ownerDocument = iconDoc;
   const iconWin = {
     document: iconDoc, innerWidth: 768, innerHeight: 842, scrollX: 0, scrollY: 0, devicePixelRatio: 2,
     location: { href: 'https://example.test/' },
@@ -9079,9 +9091,13 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
     AbortController, TextEncoder, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 }, URL,
     getComputedStyle: (el, pseudo) => pseudo === '::before' && el === iconEl
       ? { fontFamily: 'IconFont', fontWeight: '400', fontStyle: 'normal', visibility: 'visible', content: '"\uf002"' }
-      : pseudo
-        ? { content: 'none' }
-        : { display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal' },
+      : pseudo === '::before' && el === emptyBoxIcon
+        ? { fontFamily: 'IconFont', fontWeight: '400', fontStyle: 'normal', visibility: 'visible', content: '"\uf003"' }
+        : pseudo === '::before' && el === contentsIcon
+          ? { fontFamily: 'IconFont', fontWeight: '400', fontStyle: 'normal', visibility: 'visible', content: '"\uf004"' }
+          : pseudo
+            ? { content: 'none' }
+            : { display: el === contentsIcon ? 'contents' : 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal' },
     addEventListener() {}, removeEventListener() {}, setTimeout: () => 0, clearTimeout() {},
   };
   iconWin.window = iconWin; iconWin.top = iconWin; iconWin.globalThis = iconWin; iconDoc.defaultView = iconWin;
@@ -9090,6 +9106,29 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
   const iconSnap = iconObs.snapshot([], { viewport_first: true });
   assert.ok(Array.isArray(iconSnap.viewport_codes), 'single-face page still emits complete viewport_codes');
   assert.ok(iconSnap.viewport_codes.includes(0xf002), 'single-face ::before private-use icon glyph is captured in viewport_codes');
+  assert.ok(iconSnap.viewport_codes.includes(0xf003), 'empty-box (0x0) host ::before icon glyph is captured in viewport_codes');
+  assert.ok(iconSnap.viewport_codes.includes(0xf004), 'display:contents host ::before icon glyph is captured in viewport_codes');
+  // Dropped shadow root (>63 shadow roots queued) must omit viewport_codes so fastFontSeed does not run incomplete.
+  iconScanElements = Array.from({ length: 65 }, () => ({
+    nodeType: 1, localName: 'div', tagName: 'DIV', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], children: [], ownerDocument: iconDoc,
+    shadowRoot: { nodeType: 11, getElementsByTagName: () => [], querySelectorAll: () => [] },
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 10, bottom: 20, left: 10, right: 20, width: 10, height: 10 }),
+  }));
+  const shadowTruncSnap = iconObs.snapshot([], { viewport_first: true });
+  assert.equal(shadowTruncSnap.viewport_codes, undefined, 'dropped shadow root beyond queue cap marks viewport scan incomplete');
+  // Same-origin iframe with loaded web fonts must omit viewport_codes so fastFontSeed falls back to textCodePoints().
+  const childIframe = {
+    nodeType: 1, localName: 'iframe', tagName: 'IFRAME', namespaceURI: 'http://www.w3.org/1999/xhtml',
+    attributes: [], childNodes: [], children: [], ownerDocument: iconDoc,
+    contentDocument: { fonts: [{ family: 'ChildIcon', status: 'loaded' }] },
+    getAttribute() { return null; }, hasAttribute() { return false; },
+    getBoundingClientRect: () => ({ top: 10, bottom: 100, left: 10, right: 100, width: 90, height: 90 }),
+  };
+  iconScanElements = [iconEl, childIframe];
+  const iframeSnap = iconObs.snapshot([], { viewport_first: true });
+  assert.equal(iframeSnap.viewport_codes, undefined, 'same-origin iframe with loaded faces marks viewport_codes incomplete');
   // Truncated scan (>5000 elements) must omit viewport_codes so fastFontSeed falls back to full textCodePoints().
   iconScanElements = Array.from({ length: 5005 }, () => iconEl);
   const truncSnap = iconObs.snapshot([], { viewport_first: true });

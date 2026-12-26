@@ -2333,21 +2333,41 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (text) addCodes(text);
       };
       const queue = [root.body ?? root.documentElement], deadline = performance.now() + 80;
-      let scanned = 0, visited = 0, truncated = false;
+      let scanned = 0, visited = 0, truncated = false, hasChildDocFonts = false;
       const visitFontEl = el => {
         if (++visited > 15000 || ((visited & 127) === 0 && performance.now() > deadline)) { truncated = true; return; }
-        if (el.shadowRoot && queue.length < 64) queue.push(el.shadowRoot);
-        if (SKIP_FONT_SCAN.has(el.localName?.toLowerCase())) return;
+        if (el.shadowRoot) {
+          if (queue.length < 64) queue.push(el.shadowRoot);
+          else { truncated = true; return; }
+        }
+        const tag = el.localName?.toLowerCase();
+        if (tag === 'iframe' && root === document && !hasChildDocFonts) {
+          try {
+            const cd = el.contentDocument;
+            if (cd) for (const font of cd.fonts ?? []) if (font.status === 'loaded' || font.status === 'loading') { hasChildDocFonts = true; break; }
+          } catch { /* cross-origin iframe */ }
+        }
+        if (SKIP_FONT_SCAN.has(tag)) return;
         if (++scanned > 5000) { truncated = true; return; }
         const r = el.getBoundingClientRect();
-        if (!(r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw)) return;
-        let text = '';
-        for (const child of el.childNodes) if (child.nodeType === 3 && child.data.trim()) text += child.data;
-        if (!text && (el.localName === 'input' || el.localName === 'textarea') && el.type !== 'hidden') {
-          text = (secretElement(el) || el.type === 'password' ? '\u2022' : (el.value || '')) + (el.placeholder || '');
+        const emptyBox = !(r.width > 0 && r.height > 0);
+        let elCs = null;
+        if (emptyBox) {
+          if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) return;
+          elCs = view.getComputedStyle(el);
+          if (elCs?.display === 'none') return;
+        } else if (!(r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw)) {
+          return;
         }
-        if (text) recordStyle(view.getComputedStyle(el), text);
-        const pseudos = el.localName === 'li' || el.localName === 'summary' ? ['::before', '::after', '::marker'] : ['::before', '::after'];
+        if (!emptyBox || elCs?.display === 'contents') {
+          let text = '';
+          for (const child of el.childNodes) if (child.nodeType === 3 && child.data.trim()) text += child.data;
+          if (!emptyBox && !text && (tag === 'input' || tag === 'textarea') && el.type !== 'hidden') {
+            text = (secretElement(el) || el.type === 'password' ? '\u2022' : (el.value || '')) + (el.placeholder || '');
+          }
+          if (text) recordStyle(elCs ?? view.getComputedStyle(el), text);
+        }
+        const pseudos = tag === 'li' || tag === 'summary' ? ['::before', '::after', '::marker'] : ['::before', '::after'];
         for (const pseudo of pseudos) {
           const pcs = view.getComputedStyle(el, pseudo);
           const content = pcs?.content;
@@ -2368,7 +2388,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         if (truncated) break;
       }
-      if (root === document) viewportFontCodes = truncated ? null : vpCodes;
+      if (root === document && !hasChildDocFonts) {
+        for (const doc of resourceDocuments()) {
+          if (doc === document) continue;
+          for (const font of doc.fonts ?? []) if (font.status === 'loaded' || font.status === 'loading') { hasChildDocFonts = true; break; }
+          if (hasChildDocFonts) break;
+        }
+      }
+      if (root === document) viewportFontCodes = truncated || hasChildDocFonts ? null : vpCodes;
       if (truncated || loadedFaces.length <= 1 || !specs.size) return null;
       const matched = new Set();
       for (const [fam, wantList] of specs) {
@@ -4008,13 +4035,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!fontFaceDescriptors.size) return { active: [], viewport: [] };
       if (viewportFontOnly && viewportFontScrolled()) clearViewportFontOnly();
       const active = new Set(), viewport = new Set();
-      let narrowed = false, loading = false;
+      let narrowed = false, loading = false, childDocFonts = false;
       for (const doc of resourceDocuments()) {
         const vpFaces = resolveViewportFaces(doc);
         if (vpFaces) narrowed = true;
         else if (viewportFontOnly && doc === document && doc.readyState === 'loading' && !viewportFilled(doc)) loading = true;
         for (const font of doc.fonts ?? []) {
           if (font.status !== 'loaded' && font.status !== 'loading') continue;
+          if (doc !== document) childDocFonts = true;
           const desc = fontFaceKey(font);
           active.add(desc);
           if (!vpFaces || vpFaces.has(font)) viewport.add(desc);
@@ -4031,7 +4059,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (inActive) keys.push(key);
         if (inViewport) viewportKeys.push(key);
       }
-      return { active: keys, viewport: narrowed && viewportKeys.length ? viewportKeys : keys, ...(loading ? { loading: true } : {}), ...(viewportFontCodes !== null ? { viewport_codes: [...viewportFontCodes] } : {}) };
+      return { active: keys, viewport: narrowed && viewportKeys.length ? viewportKeys : keys, ...(loading ? { loading: true } : {}), ...(viewportFontCodes !== null && !childDocFonts ? { viewport_codes: [...viewportFontCodes] } : {}) };
     };
     const loaded = () => { const names = new Set([...timed, ...resourceEntries().map(entry => entry.name)]); for (const img of resourceImages()) if (img.complete && img.naturalWidth && img.currentSrc) { names.add(img.currentSrc); try { names.add(new URL(imageSource(img), img.baseURI).href); } catch {} }
       const files = new Set([...names].map(unhashed)), keys = [];
