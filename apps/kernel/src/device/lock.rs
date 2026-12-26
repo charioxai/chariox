@@ -239,7 +239,24 @@ impl LockController {
     }
 
     #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn talk_recording_in_progress(&self) -> bool {
+        self.talk().is_some_and(|talk| {
+            matches!(
+                talk.state,
+                crate::local::LockTalkState::Listening
+                    | crate::local::LockTalkState::Understanding
+                    | crate::local::LockTalkState::Heard
+            )
+        })
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
     fn set_talk_press(&self, pressed_ms: Option<u64>) {
+        self.update_talk_press(pressed_ms, false);
+    }
+
+    #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+    fn update_talk_press(&self, pressed_ms: Option<u64>, went_dark: bool) {
         let mut ended = false;
         self.0.talk_press.send_if_modified(|known| {
             let changed = *known != pressed_ms;
@@ -249,6 +266,9 @@ impl LockController {
             *known = pressed_ms;
             changed
         });
+        if !ended && went_dark && pressed_ms.is_none() && self.talk_recording_in_progress() {
+            ended = true;
+        }
         if ended {
             *self
                 .0
@@ -1844,7 +1864,7 @@ pub(super) mod linux {
             let mut before = handler.lock().unwrap_or_else(|error| error.into_inner());
             let went_dark = now.1 && !before.1;
             if now.0 != before.0 || went_dark {
-                presses.set_talk_press(now.0);
+                presses.update_talk_press(now.0, went_dark);
             }
             *before = now;
         };

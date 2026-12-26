@@ -2442,6 +2442,113 @@ async fn row_1409_a_tap_makes_the_phone_listen_and_a_tap_or_a_dark_screen_ends_i
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 #[tokio::test]
+async fn row_1409_hey_phone_power_key_blank_stops_recording_without_affecting_ordinary_blank() {
+    use crate::local::{LockTalk, LockTalkState};
+
+    let temp = TestTempDir::new("device-lock-hey-phone-power-blank");
+    let phone = KioskPhone::start(temp.path(), 60).await;
+    let presses = phone.services.subscribe_talk_press();
+    let mut talk_stops = phone.services.subscribe_talk_stop();
+    let kiosk = |dark: bool, uses: u64| {
+        serde_json::json!({
+            "screen_blanked": dark,
+            "pid": std::process::id(),
+            "in_use": !dark,
+            "uses": uses,
+        })
+    };
+
+    // Start dark, then wake the screen as when "Hey phone" wakes the locked phone.
+    phone.kiosk_says(kiosk(true, 1)).await;
+    phone.kiosk_says(kiosk(false, 2)).await;
+    assert_eq!(*presses.borrow(), None);
+    let _ = *talk_stops.borrow_and_update();
+
+    // Ordinary going dark with no active talk must neither fire talk_stop nor trip the lock grace.
+    phone.kiosk_says(kiosk(true, 2)).await;
+    assert!(
+        !talk_stops.has_changed().unwrap(),
+        "ordinary going dark must not fire talk_stop"
+    );
+    assert!(
+        !phone
+            .services
+            .lock
+            .talk_active_or_just_ended(Duration::from_secs(2)),
+        "ordinary going dark must not suppress ordinary power-key locking"
+    );
+
+    // "Hey phone" wakes the phone and starts recording with talk_press still None.
+    phone.kiosk_says(kiosk(false, 3)).await;
+    phone
+        .services
+        .show_talk(Some(LockTalk::new(LockTalkState::Listening)));
+    assert_eq!(*presses.borrow(), None);
+    let _ = *talk_stops.borrow_and_update();
+
+    // Pressing power once blanks the screen and must fire talk_stop so recording stops and nothing is sent.
+    phone.kiosk_says(kiosk(true, 3)).await;
+    assert!(
+        talk_stops.has_changed().unwrap(),
+        "power-key blank during Hey phone Listening must fire talk_stop even when talk_press is None"
+    );
+
+    // Same while transcribing (Understanding) before the request is sent to the agent.
+    phone.kiosk_says(kiosk(false, 4)).await;
+    phone
+        .services
+        .show_talk(Some(LockTalk::new(LockTalkState::Understanding)));
+    let _ = *talk_stops.borrow_and_update();
+    phone.kiosk_says(kiosk(true, 4)).await;
+    assert!(
+        talk_stops.has_changed().unwrap(),
+        "power-key blank during Hey phone Understanding must fire talk_stop"
+    );
+
+    // Going dark in Thinking or Answering (e.g. idle screen blank during a slow agent turn or
+    // spoken reply) must fire NO stop.
+    for state in [LockTalkState::Thinking, LockTalkState::Answering] {
+        phone.kiosk_says(kiosk(false, 5)).await;
+        phone.services.show_talk(Some(LockTalk::new(state)));
+        let _ = *talk_stops.borrow_and_update();
+        phone.kiosk_says(kiosk(true, 5)).await;
+        assert!(
+            !talk_stops.has_changed().unwrap(),
+            "going dark in {state:?} must not fire talk_stop"
+        );
+    }
+
+    // A finished card (Answered) sitting on the lock screen until timeout is ordinary going dark.
+    phone.kiosk_says(kiosk(false, 6)).await;
+    phone
+        .services
+        .show_talk(Some(LockTalk::new(LockTalkState::Answered)));
+    let _ = *talk_stops.borrow_and_update();
+    phone.kiosk_says(kiosk(true, 6)).await;
+    assert!(
+        !talk_stops.has_changed().unwrap(),
+        "screen timeout after an already-finished Answered card must not fire talk_stop"
+    );
+
+    // On-screen Stop during Hey phone still fires talk_stop.
+    phone.kiosk_says(kiosk(false, 7)).await;
+    phone
+        .services
+        .show_talk(Some(LockTalk::new(LockTalkState::Listening)));
+    let _ = *talk_stops.borrow_and_update();
+    phone
+        .services
+        .handle(DeviceCommand::Lock(LockCommand::Talk { on: false }))
+        .await
+        .unwrap();
+    assert!(
+        talk_stops.has_changed().unwrap(),
+        "on-screen Stop must still fire talk_stop"
+    );
+}
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test]
 async fn row_1524_every_use_of_the_kiosk_screen_starts_the_full_auto_lock_time_again() {
     let temp = TestTempDir::new("device-lock-use");
     let phone = KioskPhone::start(temp.path(), 60).await;
