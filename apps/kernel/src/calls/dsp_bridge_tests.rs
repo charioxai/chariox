@@ -2672,6 +2672,8 @@ async fn row_2267_speaker_works_alike_on_every_call_of_the_agent() {
 
 #[test]
 fn reopen_before_active_then_active_rearms_in_call_playback_and_record_and_verifies_readback() {
+    use super::dsp_bridge::IN_CALL_SWITCHES;
+
     let mut phone = Phone::new("rearm-incall-active", PATCHED_CARD, "b true\n");
     let (owner, listener) = VoiceOwner::bind(&phone);
     phone.socket = Some(owner.path.clone());
