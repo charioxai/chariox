@@ -122,4 +122,46 @@ test('Row 1449: a live region cut from the screen shows a layer of the page once
     for (const style of ['background:linear-gradient(#000,transparent)', 'background:rgba(0,0,0,.5);inset:0 50% 0 0', 'background:rgba(200,0,0,.5)', 'background:rgba(0,0,0,.5);z-index:-1;pointer-events:none', ''])
       assert.equal((await run(layer(style), '', [68, 77, 85], true)).filter, '', style || 'no layer')
   })
+  await t.test('Row 1106: contained linear-gradient and tinted scrims mute during live video without double-tinting and restore on close', async () => {
+    for (const [name, style] of [
+      ['ubuntu-tint', 'background-image:linear-gradient(340deg, rgba(233, 84, 32, 0.64) 27%, rgba(233, 84, 32, 0) 74%);pointer-events:none'],
+      ['tinted-solid', 'background:rgba(200, 40, 20, 0.5);pointer-events:none'],
+    ]) {
+      const seen = [143, 54, 52]
+      const page = await browser.newPage({ viewport: { width: 500, height: 400 }, deviceScaleFactor: 1 })
+      await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: `<!doctype html><body style="margin:0"><div id="main" style="position:relative;width:320px;height:180px;overflow:hidden"><video style="position:absolute;inset:0;width:320px;height:180px"></video><div id="tint" style="position:absolute;inset:0;${style}"></div></div></body>` }))
+      await page.goto('https://viewer.invalid/')
+      await page.addScriptTag({ content: bundle.outputFiles[0].text })
+      const live = await page.evaluate(async frame => {
+        const video = document.querySelector('video'), tint = document.getElementById('tint'), main = document.getElementById('main')
+        const nodes = new Map([['n1', main], ['n2', video], ['n3', tint]])
+        let latest = []
+        const slots = new RegionSurface.Mirror2RegionSlots('sub', { owner: document, record: () => ({ id: 'n2', kind: 'tile', tag: 'video', size: [320, 180] }), node: id => nodes.get(id), id: node => node === video ? 'n2' : node === tint ? 'n3' : 'n1', bind: () => () => {} }, next => { latest = next })
+        slots.add('n2')
+        let seq = 0
+        const change = async (ops, reset = false) => { slots.apply({ wire: 2, document_id: 'd', sequence: ++seq, reset, css_width: 500, css_height: 400, device_scale_factor: 1, scroll: [0, 0], focused: null, resources: [], tiles: [], ops }); await new Promise(done => setTimeout(done, 100)); return latest[0] }
+        const first = await change([], true), surface = await first.open()
+        window.surface = surface
+        const source = document.createElement('canvas'); source.width = 320; source.height = 180
+        const ctx = source.getContext('2d'); ctx.fillStyle = `rgb(${frame.join(',')})`; ctx.fillRect(0, 0, 320, 180)
+        const writer = surface.sinkFactory?.().getWriter(), writeFrame = writer && (image => { void writer.write(image) })
+        for (let i = 0; i < 12; i += 1) { surface.present(source, { x: 0, y: 0, width: 320, height: 180, scale: 1, layered: true }, { sequence: i + 1, stream: 1, ...(writeFrame ? { writeFrame } : {}) }); await new Promise(done => setTimeout(done, 40)) }
+        const mutedOpacity = getComputedStyle(tint).opacity
+        const sameSlot = await change([{ op: 'attr', id: 'n1', name: 'class', value: 'x' }]) === first
+        const stillMuted = getComputedStyle(tint).opacity === '0'
+        return { readyState: video.readyState, filter: getComputedStyle(video).filter.replace('none', ''), mutedOpacity, sameSlot, stillMuted }
+      }, seen)
+      const shot = (await page.screenshot({ clip: { x: 0, y: 0, width: 320, height: 180 } })).toString('base64')
+      const at = await page.evaluate(async s => { const img = new Image(); img.src = `data:image/png;base64,${s}`; await img.decode(); const c = document.createElement('canvas'); c.width = 1; c.height = 1; const x = c.getContext('2d'); x.drawImage(img, -280, -140); return [...x.getImageData(0, 0, 1, 1).data].slice(0, 3) }, shot)
+      const restoredOpacity = await page.evaluate(() => { window.surface.close(); return getComputedStyle(document.getElementById('tint')).opacity })
+      await page.close()
+      assert.equal(live.readyState, 4, `${name}: live`)
+      assert.equal(live.filter, '', `${name}: no video filter`)
+      assert.equal(live.mutedOpacity, '0', `${name}: overlay muted while live`)
+      assert.equal(live.sameSlot, true, `${name}: slot stays stable across class changes`)
+      assert.equal(live.stillMuted, true, `${name}: overlay stays muted across updates`)
+      near(at, seen, `${name}: pixels not double-tinted`)
+      assert.equal(restoredOpacity, '1', `${name}: overlay restores opacity immediately on close`)
+    }
+  })
 })

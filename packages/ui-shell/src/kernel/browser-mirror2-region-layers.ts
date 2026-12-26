@@ -95,7 +95,8 @@ export function withoutLayersPlan(video: Element): LayersPlan {
       noneOrEmpty(style.backdropFilter) && noneOrEmpty((style as CSSStyleDeclaration & { webkitBackdropFilter?: string }).webkitBackdropFilter)
     const isLinearGradient = typeof style.backgroundImage === 'string' && style.backgroundImage.startsWith('linear-gradient(')
     const clipOk = !style.backgroundClip || style.backgroundClip === 'border-box' || style.backgroundClip === 'padding-box'
-    if (pureDecorative && bgAlpha < 0.9 && ((isLinearGradient && clipOk) || (style.backgroundImage === 'none' && bgAlpha > 0.004))) {
+    const tintedSolid = style.backgroundImage === 'none' && bgAlpha > 0.004 && Boolean(parts) && Math.max(...parts!) - Math.min(...parts!) > 0.02
+    if (pureDecorative && bgAlpha < 0.9 && ((isLinearGradient && clipOk) || tintedSolid)) {
       muted.push(candidate)
       continue
     }
