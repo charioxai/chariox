@@ -359,8 +359,8 @@ fn compact_session_overview(session: &Value) -> (u64, u64, String, Value) {
     (last_activity_at_ms, created_at_ms, id, Value::Object(out))
 }
 
-/// If a single Room has so many agents that it alone exceeds `budget`, trim its inline `agents`
-/// list so the page still fits below the 64 KiB MCP cap.
+/// If a single Room has so many agents or workflows that it alone exceeds `budget`, trim its
+/// inline `agents` (and `workflows`, if still over budget) so the page fits below the 64 KiB cap.
 fn fit_single_session_to_budget(mut entry: Value, budget: usize) -> Value {
     if json_len(&entry) <= budget {
         return entry;
@@ -368,26 +368,41 @@ fn fit_single_session_to_budget(mut entry: Value, budget: usize) -> Value {
     let Some(obj) = entry.as_object_mut() else {
         return entry;
     };
-    let agents = obj
-        .get("agents")
+    trim_array_field_to_budget(obj, "agents", "agents_truncated", budget);
+    if json_len(&Value::Object(obj.clone())) > budget && obj.contains_key("workflows") {
+        trim_array_field_to_budget(obj, "workflows", "workflows_truncated", budget);
+    }
+    entry
+}
+
+fn trim_array_field_to_budget(
+    obj: &mut Map<String, Value>,
+    field: &str,
+    flag: &str,
+    budget: usize,
+) {
+    let items = obj
+        .get(field)
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    obj.insert("agents".into(), Value::Array(Vec::new()));
-    obj.insert("agents_truncated".into(), Value::Bool(true));
+    if items.is_empty() {
+        return;
+    }
+    obj.insert(field.into(), Value::Array(Vec::new()));
+    obj.insert(flag.into(), Value::Bool(true));
     let base_bytes = json_len(&Value::Object(obj.clone()));
     let mut kept = Vec::new();
     let mut used = base_bytes;
-    for agent in agents {
-        let size = json_len(&agent).saturating_add(1);
+    for item in items {
+        let size = json_len(&item).saturating_add(1);
         if used.saturating_add(size) > budget {
             break;
         }
         used = used.saturating_add(size);
-        kept.push(agent);
+        kept.push(item);
     }
-    obj.insert("agents".into(), Value::Array(kept));
-    entry
+    obj.insert(field.into(), Value::Array(kept));
 }
 
 fn shape_sessions_listed(
@@ -638,8 +653,13 @@ fn shape_room_list_snapshot(mut response: Value, budget: usize) -> Result<Value,
     let mut bytes = 0usize;
     let mut trimmed = false;
     for session in sessions {
+        let session = if kept.is_empty() {
+            fit_single_session_to_budget(session, item_budget)
+        } else {
+            session
+        };
         let size = json_len(&session).saturating_add(1);
-        if bytes.saturating_add(size) > item_budget {
+        if !kept.is_empty() && bytes.saturating_add(size) > item_budget {
             trimmed = true;
             break;
         }
@@ -787,6 +807,102 @@ mod tests {
         assert_eq!(act, last["last_activity_at_ms"].as_u64().unwrap());
         assert_eq!(created, last["created_at_ms"].as_u64().unwrap());
         assert_eq!(id, last["id"].as_str().unwrap());
+    }
+
+    #[test]
+    fn room_list_snapshot_preserves_oversized_first_session_and_derives_continuation() {
+        let make_giant_session = |id: &str, activity: u64, created: u64| {
+            let agents: Vec<Value> = (0..350)
+                .map(|i| {
+                    json!({
+                        "id": format!("{id}-agent-{i:04}"),
+                        "alias": format!("agent-alias-padding-{i:04}"),
+                        "provider": "opencode",
+                        "model": "opencode/big-pickle",
+                        "state": "Working",
+                    })
+                })
+                .collect();
+            json!({
+                "id": id,
+                "project_id": "proj-1",
+                "created_at_ms": created,
+                "last_activity_at_ms": activity,
+                "agents": agents,
+            })
+        };
+
+        // Case 1: one-Room inventory whose inline agents exceed the 48 KiB budget must still
+        // return that Room fitted to budget (never sessions: [] with no cursor).
+        let one_room = json!({
+            "RoomListSnapshot": {
+                "snapshot": {
+                    "schema_version": 1,
+                    "sessions": [make_giant_session("giant-only-room", 500, 100)],
+                    "sessions_total": 1,
+                    "sessions_next_cursor": null,
+                }
+            }
+        });
+        assert!(json_len(&one_room) > MCP_PAGE_BYTES);
+        let shaped_one = shape_kernel_request_response(
+            &LocalDaemonRequest::GetRoomListSnapshot(GetRoomListSnapshotRequest),
+            one_room,
+            &KernelRequestPaging::default(),
+        )
+        .unwrap();
+        assert!(json_len(&shaped_one) < 64 * 1024);
+        let snap_one = &shaped_one["RoomListSnapshot"]["snapshot"];
+        let sessions_one = snap_one["sessions"].as_array().unwrap();
+        assert_eq!(
+            sessions_one.len(),
+            1,
+            "one-Room snapshot must not drop its only Room"
+        );
+        assert_eq!(sessions_one[0]["id"], "giant-only-room");
+        assert_eq!(sessions_one[0]["agents_truncated"], true);
+        assert!(snap_one["sessions_next_cursor"].is_null());
+
+        // Case 2: multi-Room inventory starting with an oversized Room must keep that first Room
+        // fitted and set sessions_next_cursor to point right after it (not skipping later Rooms).
+        let multi_room = json!({
+            "RoomListSnapshot": {
+                "snapshot": {
+                    "schema_version": 1,
+                    "sessions": [
+                        make_giant_session("giant-first-room", 900, 100),
+                        {
+                            "id": "second-room",
+                            "project_id": "proj-1",
+                            "created_at_ms": 101,
+                            "last_activity_at_ms": 800,
+                            "agents": [],
+                        },
+                    ],
+                    "sessions_total": 2,
+                    "sessions_next_cursor": "stale-cursor-past-second-room",
+                }
+            }
+        });
+        let shaped_multi = shape_kernel_request_response(
+            &LocalDaemonRequest::GetRoomListSnapshot(GetRoomListSnapshotRequest),
+            multi_room,
+            &KernelRequestPaging::default(),
+        )
+        .unwrap();
+        assert!(json_len(&shaped_multi) < 64 * 1024);
+        let snap_multi = &shaped_multi["RoomListSnapshot"]["snapshot"];
+        let sessions_multi = snap_multi["sessions"].as_array().unwrap();
+        assert_eq!(sessions_multi.len(), 1);
+        assert_eq!(sessions_multi[0]["id"], "giant-first-room");
+        assert_eq!(sessions_multi[0]["agents_truncated"], true);
+        let cursor = snap_multi["sessions_next_cursor"]
+            .as_str()
+            .expect("continuation cursor derived from kept Room");
+        assert_eq!(
+            decode_session_cursor(cursor).unwrap(),
+            (900, 100, "giant-first-room".to_string())
+        );
     }
 
     #[test]
