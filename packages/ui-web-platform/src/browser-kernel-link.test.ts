@@ -503,3 +503,62 @@ test("closing a link synchronously from onStatus during a failed reconnect sched
   await settle(40)
   assert.equal(transport.connects, 2, "no retry fires after synchronous close inside onStatus")
 })
+
+test("a reconnecting link wakes immediately instead of waiting out its retry pause when the transport proves recovery", async () => {
+  for (const [label, emitRecovery] of [
+    ["inventory transport_resumed", (t: FakeClient) => t.emit({ event: "transport_resumed" }, { scope: "room_list" } as KernelEventContext)],
+    ["non-session transport_subscription_dropped", (t: FakeClient) => t.emit({ event: "transport_subscription_dropped", session_id: "__room_list__", message: "dropped" } as unknown as KernelEventRecord, { scope: "room_list" } as KernelEventContext)],
+    ["session attachment_not_found drop", (t: FakeClient) => t.emit({ event: "transport_closed", session_id: "r1", recoverable: false, subscriptionDropped: true, message: "attachment gone" } as unknown as KernelEventRecord, { scope: "session", attachmentId: "att-old" } as KernelEventContext)],
+    ["transport_reconnect_completed", (t: FakeClient) => t.emit({ event: "transport_reconnect_completed", session_id: "r1" } as unknown as KernelEventRecord, { scope: "session", attachmentId: "att-1" } as KernelEventContext)],
+  ] as const) {
+    const transport = new FakeClient()
+    const { link } = open({ clients: [transport], reconnectDelayMs: 60_000 })
+    try {
+      await link.client
+      assert.equal(link.status().state, "ready")
+      // First reconnect fails and arms a 60s backoff timer.
+      transport.failConnects = 1
+      transport.lose()
+      await settle(20)
+      assert.equal(link.status().state, "reconnecting", `${label}: failed reconnect stays reconnecting`)
+      // Carrier loss (recoverable: true) and denied renewal (recoverable: false without subscriptionDropped) must NOT cut short backoff.
+      transport.emit({ event: "transport_closed", session_id: "r1", recoverable: true } as unknown as KernelEventRecord, { scope: "session", attachmentId: "att-old" } as KernelEventContext)
+      transport.emit({ event: "transport_closed", session_id: "r1", recoverable: false, message: "relay authorization expired or renewal denied" } as unknown as KernelEventRecord, { scope: "session", attachmentId: "att-old" } as KernelEventContext)
+      await settle(20)
+      assert.equal(link.status().state, "reconnecting", `${label}: socket close or denied renewal must not cancel backoff`)
+      // Transport proves relay+kernel are back: link cancels its 60s pause and becomes ready immediately.
+      emitRecovery(transport)
+      await settle(20)
+      assert.equal(link.status().state, "ready", `${label}: link must wake immediately when transport proves recovery`)
+    } finally { await link.close() }
+  }
+})
+
+test("recovery arriving while a stale reconnect attempt is in flight retries immediately when that attempt fails", async () => {
+  let rejectInFlight!: (error: Error) => void
+  const transport = new FakeClient()
+  const baseConnect = transport.connect.bind(transport)
+  transport.connect = async () => {
+    if (transport.connects === 1) {
+      transport.connects += 1
+      await new Promise<void>((_resolve, reject) => { rejectInFlight = reject })
+      return
+    }
+    await baseConnect()
+  }
+  const { link } = open({ clients: [transport], reconnectDelayMs: 60_000 })
+  try {
+    await link.client
+    transport.lose()
+    await settle(15)
+    assert.equal(link.status().state, "reconnecting")
+    assert.equal(transport.connects, 2)
+    // Recovery arrives while attempt #2 is still in flight.
+    transport.emit({ event: "transport_resumed" }, { scope: "room_list" } as KernelEventContext)
+    // Stale attempt #2 fails: link must retry at once rather than arming a 60s timer.
+    rejectInFlight(new Error("stale handshake timed out"))
+    await settle(20)
+    assert.equal(transport.connects, 3, "link must retry immediately instead of sleeping 60s")
+    assert.equal(link.status().state, "ready")
+  } finally { await link.close() }
+})

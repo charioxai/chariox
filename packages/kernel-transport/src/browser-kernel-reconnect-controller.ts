@@ -298,6 +298,7 @@ export class BrowserKernelReconnectController {
                   message,
                   lane: subscriptionSocketLane(subscription),
                   recoverable: false,
+                  subscriptionDropped: true,
                 }, subscriptionEventContext(subscription))
               } else {
                 this.dependencies.emitKernelEvent({

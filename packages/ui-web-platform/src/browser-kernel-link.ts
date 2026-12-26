@@ -96,6 +96,8 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
   let created: TClient | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let attempting = false
+  // Event/inventory lane recovery arrived while a stale reconnect attempt was in flight: retry once at once if that attempt fails.
+  let retryImmediately = false
   // Reconnects that failed in a row: each waits twice as long as the one before, up to the ceiling.
   let failedReconnects = 0
   const network = deps.network ?? browserNetwork
@@ -167,9 +169,10 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
     reconnectTimer = null
     if (closed || attempting) return
     attempting = true
+    retryImmediately = false
     connect(transport).then(
       () => {
-        attempting = false; failedReconnects = 0
+        attempting = false; failedReconnects = 0; retryImmediately = false
         const protocol = transport.localDaemonProtocolVersion ?? null
         const machineName = transport.machineName
         if (current.state !== "ready" || current.protocol !== protocol || (current.machineName ?? null) !== (machineName ?? null)) setStatus({ state: "ready", protocol, ...(machineName ? { machineName } : {}) })
@@ -177,10 +180,11 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
       error => {
         attempting = false
         if (closed) return
-        if (error instanceof KernelNeedsUpdate || error instanceof RelayAccessEndedError) { setStatus(lost(error)); return }
+        if (error instanceof KernelNeedsUpdate || error instanceof RelayAccessEndedError) { retryImmediately = false; setStatus(lost(error)); return }
         // A machine slow to answer over a connection that still stands is asked again; its views keep what they have.
         if (current.state !== "ready") setStatus({ state: "reconnecting", reason: errorReason(error), attemptFailed: true, ...offline() })
         if (closed || attempting || reconnectTimer !== null) return
+        if (retryImmediately) { retryImmediately = false; reconnect(transport); return }
         const pause = Math.min((deps.reconnectDelayMs ?? controlReconnectDelayMs) * 2 ** Math.min(failedReconnects++, 10), deps.reconnectCeilingMs ?? controlReconnectCeilingMs)
         reconnectTimer = setTimeout(() => reconnect(transport), withRetryJitter(pause, deps.random))
       },
@@ -196,11 +200,22 @@ export function openBrowserKernelLink<TClient extends KernelLinkClient>(kernelId
     if (closed) throw new Error("kernel link closed")
     // Kept apart from the connection promise so a failed or cancelled connect still disposes it.
     const transport = created = deps.createClient(bootstrap, grant)
+    const transportProvedRecovery = (event: KernelEventRecord): boolean =>
+      event.event === "transport_resumed"
+      || event.event === "transport_reconnect_completed"
+      || event.event === "transport_subscription_dropped"
+      || (event.event === "transport_closed" && (event as { readonly subscriptionDropped?: unknown }).subscriptionDropped === true)
     transport.onKernelEvent((event, context) => {
       const source = context?.scope === "session" ? { attachmentId: context.attachmentId } : undefined
       for (const handler of eventHandlers) handler(event, source)
       // The machine's own subscriptions start over when its kernel restarted behind a relay that stayed up: it may be another version now.
       if (event.event === "transport_resumed" && !source && current.state === "ready") reconnect(transport)
+      // When the event or inventory lane already proved the relay and kernel are back (resumed, or rejected a reaped subscription),
+      // wake a backed-off control reconnect immediately instead of leaving the Room offline until the backoff timer expires.
+      else if (!closed && current.state === "reconnecting" && transportProvedRecovery(event)) {
+        if (attempting) retryImmediately = true
+        else reconnect(transport)
+      }
     })
     transport.onControlTransportLost(() => {
       if (closed || (current.state !== "ready" && (reconnectTimer || attempting))) return
