@@ -1309,7 +1309,7 @@ export class Mirror2 {
       const fontsAt = timestamp();
       if (!reset && !this.inputBurst(stream)) await this.refreshFonts(stream, world);
       prunedOnly = !reset && this.prunedSheetsOnly(stream, source);
-      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : this.bulkReady(stream) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded) : [];
+      resources = reset ? stream.fontRequirements === true ? [] : await this.materialize(world, stream, 'font', source.loaded) : this.bulkReady(stream) && !this.inputBurst(stream) && this.resourcesRide(stream, source) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, source.loaded, prunedOnly) : (this.bulkReady(stream) || this.initialFontsReady(stream)) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', source.loaded, !this.bulkReady(stream)) : [];
       if (reset) this.host.timing?.('mirror2_fonts', fontsAt);
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
@@ -1322,6 +1322,9 @@ export class Mirror2 {
         if (this.sheetsDue(stream)) break;
         if (this.bulkReady(stream) && !this.inputBurst(stream)) {
           resources = await this.materialize(world, stream, null, source.loaded);
+          if (resources.length) break;
+        } else if (this.initialFontsReady(stream)) {
+          resources = await this.materialize(world, stream, 'font', source.loaded, true);
           if (resources.length) break;
         }
         const waitMs = Math.max(1, Math.min(500, refine, this.inputTilesWaitMs(stream), deadline - Date.now()));
@@ -1337,7 +1340,7 @@ export class Mirror2 {
         this.register(stream, more); source = this.merge(source, more);
         if (this.empty(stream, source)) {
           await this.refreshFonts(stream, world);
-          resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : [];
+          resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : this.initialFontsReady(stream) ? await this.materialize(world, stream, 'font', more.loaded, true) : [];
         }
         if (this.empty(stream, source)) await this.askWheel(stream, world);
       }
@@ -1739,6 +1742,17 @@ export class Mirror2 {
   }
   packetBytes(stream) { return this.recentInput(stream) ? INPUT_PACKET_BYTES : RESOURCE_PACKET_BYTES; }
   bulkReady(stream) { return (stream.bulkSeq ?? 0) <= (stream.acked ?? 0); }
+  // Opted-in viewers defer fonts out of the reset packet while firstFonts() holds paint:
+  // allow the first active-font packet to pipeline immediately after reset without waiting
+  // for the reset packet's ack round trip, while post-reset bulk packets stay gated.
+  initialFontsReady(stream) {
+    return stream.fontRequirements === true
+      && stream.resetAt > 0
+      && stream.bulkSeq === stream.resetAt
+      && (stream.initialFontSeq ?? 0) <= stream.resetAt
+      && !this.recentInput(stream)
+      && this.fontsDue(stream);
+  }
   sheetsDue(stream) { return (stream.deferredSheets?.length > 0 || stream.fullPending > 0 || Boolean(this.frames.hasPendingSheets?.(stream))) && !this.recentInput(stream) && this.bulkReady(stream); }
   // Pruned first-paint full copies already have every active selector on the viewer; let ready
   // fonts and in-viewport images complete handover before shipping unused full CSS rules.
@@ -1890,8 +1904,10 @@ export class Mirror2 {
       };
       return [...stream.resources.values()].filter(entry => (entry.slot ?? 0) === slot && matchPass(entry) && isDue(entry));
     };
-    // Ahead of pruned CSS only what the screen shows goes: fonts in use and visible images, never jumbo or unused fonts.
-    for (const pass of shownOnly ? passes.slice(0, 2) : passes) {
+    // Ahead of pruned CSS (and on the post-reset active-font fast path) only what the screen shows goes:
+    // active fonts (and visible images when kind is null), never jumbo or unused fonts.
+    const activePasses = shownOnly ? (kind === 'font' ? passes.slice(0, 1) : passes.slice(0, 2)) : passes;
+    for (const pass of activePasses) {
       let steps = [...worlds.keys()].map(slot => ({ slot, viewportOnly: false }));
       const children = pass === null ? [...worlds.keys()].filter(slot => slot > 0 && dueFor(slot, pass).length > 0) : [];
       const areas = children.length ? await this.visibleFrameSlots(main, stream, children) : new Map();
@@ -1907,7 +1923,10 @@ export class Mirror2 {
         if (due.length) {
           const before = out.length;
           out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font' }));
-          if (pass === 'active-font' && out.length > before) stream.activeFontSeq = stream.issued + 1;
+          if (out.length > before) {
+            if (pass === 'active-font') stream.activeFontSeq = stream.issued + 1;
+            if (pass === 'active-font' || pass === 'font') stream.initialFontSeq = stream.issued + 1;
+          }
         }
       }
     }

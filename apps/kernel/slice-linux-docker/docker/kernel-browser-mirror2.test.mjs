@@ -8059,6 +8059,44 @@ test('Row 1449: pruned first-paint full-sheet backfills yield to ready fonts and
   attachFontEval(mDeferredFont, ['f1'], () => ({ ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'class', value: 'hydrated' }] }));
   const pdf2 = await mDeferredFont.next(sDeferredFont, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
   assert.equal((pdf2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'unused/deferred fonts must not hold prunedFull CSS');
+
+  // 5d. Immediately after a bulk navigation reset (bulkSeq === resetAt, acked < resetAt),
+  // a pipelined credit pipelines active fonts without waiting for the reset ack, while
+  // unused fonts, images, prunedFull CSS, and subsequent unacked credits stay gated.
+  const sPostReset = makeStream({
+    fontRequirements: true,
+    issued: 2,
+    resetAt: 2,
+    acked: 1,
+    bulkSeq: 2,
+    resources: new Map([
+      ['f1', { key: 'f1', kind: 'font', url: 'https://example.test/inter.woff2', state: 'ok', sent: false, resource: fontRes }],
+      ['f2', { key: 'f2', kind: 'font', url: 'https://example.test/unused.woff2', state: 'ok', sent: false, resource: fontRes2 }],
+      ['img1', { key: 'img1', kind: 'image', url: 'https://example.test/hero.png', state: 'ok', sent: false, resource: { key: 'img1', resource_id: 'img1', mime_type: 'image/png', data_base64: 'AAAA' } }],
+    ]),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}/*pruned-full*/', prunedFull: true }],
+  });
+  const mPostReset = makeMirror(sPostReset);
+  attachFontEval(mPostReset, ['f1'], () => baseDelta);
+  const ppr2 = await mPostReset.next(sPostReset, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.deepEqual((ppr2.resources ?? []).map(r => r.key), ['f1'], 'only active font pipelines ahead of reset ack');
+  assert.equal((ppr2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), false, 'prunedFull stays deferred while reset is unacked');
+  // A second unacked credit does not re-trigger the post-reset font fast path (initialFontSeq > resetAt).
+  const sPostResetDone = makeStream({
+    fontRequirements: true,
+    issued: 3,
+    resetAt: 2,
+    acked: 1,
+    bulkSeq: 2,
+    initialFontSeq: 3,
+    resources: new Map([
+      ['f2', { key: 'f2', kind: 'font', url: 'https://example.test/unused.woff2', state: 'ok', sent: false, resource: fontRes2 }],
+    ]),
+  });
+  const mPostResetDone = makeMirror(sPostResetDone);
+  attachFontEval(mPostResetDone, ['f2'], () => ({ ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'data-tick', value: '1' }] }));
+  const ppr3 = await mPostResetDone.next(sPostResetDone, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.equal((ppr3.resources ?? []).length, 0, 'post-reset font fast path fires at most once per reset');
 });
 
 test('Row 1449: observer sheetChanged (CSS.enable initial flush / imports) does not re-queue unchanged external/lossy <link> stylesheets while reload/href change still does', async () => {
