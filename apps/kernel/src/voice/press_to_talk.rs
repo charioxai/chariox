@@ -1064,10 +1064,12 @@ pub(crate) fn ask_error_spoken_line(stt_offline: bool, language: &str) -> Option
     stt_offline.then(|| offline_spoken_reply(language))
 }
 
-/// Stream of agent reply sentences consumed by the locked-phone speaker.
+/// Stream of agent reply pieces consumed by the locked-phone speaker.
 #[cfg(any(test, all(target_os = "linux", not(chariox_device_unsupported))))]
 pub(crate) trait SpokenSentenceFeed {
-    fn next_sentence(&mut self) -> Pin<Box<dyn Future<Output = Option<String>> + Send + '_>>;
+    fn next_sentence(
+        &mut self,
+    ) -> Pin<Box<dyn Future<Output = Option<crate::voice::replies::Piece>> + Send + '_>>;
 }
 
 /// Forwards prepared sentences to `on_sentence`.
@@ -1093,9 +1095,8 @@ pub(crate) async fn collect_spoken_answer<F: SpokenSentenceFeed>(
                     break None;
                 }
                 match tokio::time::timeout(remaining, feed.next_sentence()).await {
-                    Ok(Some(sentence)) => {
-                        let spoken =
-                            crate::voice::spoken::prepare_spoken_text(&sentence, max_chars).text;
+                    Ok(Some(piece)) => {
+                        let spoken = piece.words(max_chars);
                         if !spoken.is_empty() {
                             break Some(spoken);
                         }
@@ -1106,9 +1107,8 @@ pub(crate) async fn collect_spoken_answer<F: SpokenSentenceFeed>(
         }
         None => loop {
             match feed.next_sentence().await {
-                Some(sentence) => {
-                    let spoken =
-                        crate::voice::spoken::prepare_spoken_text(&sentence, max_chars).text;
+                Some(piece) => {
+                    let spoken = piece.words(max_chars);
                     if !spoken.is_empty() {
                         break Some(spoken);
                     }
@@ -1127,8 +1127,8 @@ pub(crate) async fn collect_spoken_answer<F: SpokenSentenceFeed>(
     };
     let mut answer = first.clone();
     on_sentence(first, &answer);
-    while let Some(sentence) = feed.next_sentence().await {
-        let spoken = crate::voice::spoken::prepare_spoken_text(&sentence, max_chars).text;
+    while let Some(piece) = feed.next_sentence().await {
+        let spoken = piece.words(max_chars);
         if spoken.is_empty() {
             continue;
         }

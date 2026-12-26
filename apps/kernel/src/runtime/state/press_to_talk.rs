@@ -7,7 +7,7 @@ use crate::local::{LockTalk, LockTalkState};
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 use crate::voice::{
     answer_voice::AnswerVoice,
-    replies::{ReplyText, SentenceSplitter},
+    replies::{Piece, ReplyText, SentenceSplitter},
 };
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 use tokio::sync::broadcast;
@@ -58,17 +58,17 @@ struct Reply {
     /// The agent works on this prompt, not on an earlier one any more.
     began: bool,
     ended: bool,
-    ready: std::collections::VecDeque<String>,
+    ready: std::collections::VecDeque<Piece>,
     offline_fallback: Option<&'static str>,
 }
 
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 impl Reply {
-    async fn next_sentence(&mut self, state: &KernelRuntimeState) -> Option<String> {
+    async fn next_sentence(&mut self, state: &KernelRuntimeState) -> Option<Piece> {
         use broadcast::error::{RecvError, TryRecvError};
         loop {
-            if let Some(sentence) = self.ready.pop_front() {
-                return Some(sentence);
+            if let Some(piece) = self.ready.pop_front() {
+                return Some(piece);
             }
             if self.ended {
                 return None;
@@ -98,7 +98,7 @@ impl Reply {
         self.began =
             self.began || state.turn_runs(&self.session_id, &self.agent_id, &self.prompt_id);
         if self.began {
-            self.ready.extend(self.splitter.push(piece));
+            self.ready.extend(self.splitter.pieces(piece));
         }
     }
 
@@ -127,9 +127,9 @@ impl Reply {
         if !self.began {
             // It was too quick to be seen at work, or its program writes the answer in one piece at the end.
             self.ready
-                .extend(self.splitter.push(&ReplyText::chunk(None, whole, false)));
+                .extend(self.splitter.pieces(&ReplyText::chunk(None, whole, false)));
         }
-        self.ready.extend(self.splitter.flush());
+        self.ready.extend(self.splitter.last_pieces());
     }
 }
 
@@ -537,7 +537,7 @@ impl KernelRuntimeState {
         impl SpokenSentenceFeed for ReplyFeed<'_> {
             fn next_sentence(
                 &mut self,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>>
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Piece>> + Send + '_>>
             {
                 Box::pin(self.reply.next_sentence(self.state))
             }
@@ -791,7 +791,7 @@ impl KernelRuntimeState {
         impl SpokenSentenceFeed for ReplyFeed<'_> {
             fn next_sentence(
                 &mut self,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>>
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<Piece>> + Send + '_>>
             {
                 Box::pin(self.reply.next_sentence(self.state))
             }

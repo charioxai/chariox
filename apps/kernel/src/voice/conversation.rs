@@ -1413,11 +1413,11 @@ async fn read_aloud(
                 () = tokio::time::sleep(READ_ALOUD_QUIET), if unsaid => None,
             }
         };
-        let sentences = match piece {
+        let pieces = match piece {
             Some(piece) => match piece.signal {
                 ReplySignal::Chunk => {
                     unsaid = true;
-                    splitter.push(&piece)
+                    splitter.pieces(&piece)
                 }
                 ReplySignal::TurnComplete => {
                     unsaid = false;
@@ -1436,12 +1436,12 @@ async fn read_aloud(
             },
             None => {
                 unsaid = false;
-                splitter.flush()
+                splitter.last_pieces()
             }
         };
         let mut failed = None;
         let mut cancelled = false;
-        for sentence in sentences {
+        for piece in pieces {
             while let Ok(incoming) = replies.try_recv() {
                 if incoming.signal == ReplySignal::TurnCancelled {
                     cancelled = true;
@@ -1452,19 +1452,14 @@ async fn read_aloud(
             if cancelled {
                 break;
             }
-            let prose = crate::voice::spoken::prepare_spoken_prose(
-                &sentence,
-                crate::voice::spoken::DEFAULT_MAX_SPOKEN_CHARS,
-            );
-            if prose.text.is_empty() {
+            let words = piece.words(crate::voice::spoken::DEFAULT_MAX_SPOKEN_CHARS);
+            if words.is_empty() {
                 continue;
             }
-            if let Some(caption) =
-                captions.add(VoiceCaptionSpeaker::Voice, &format!("{} ", prose.text))
-            {
+            if let Some(caption) = captions.add(VoiceCaptionSpeaker::Voice, &format!("{words} ")) {
                 let _ = shared.feed.send(caption);
             }
-            let say_fut = say_raw(&voice, &owner_id, &prose.text, vault.clone(), &shared);
+            let say_fut = say_raw(&voice, &owner_id, &words, vault.clone(), &shared);
             tokio::pin!(say_fut);
             loop {
                 tokio::select! {
@@ -1531,7 +1526,7 @@ pub(super) async fn say(
     say_with_mode(voice, owner_id, sentence, false, vault, shared).await
 }
 
-async fn say_raw(
+pub(super) async fn say_raw(
     voice: &Arc<crate::voice::VoiceService>,
     owner_id: &str,
     sentence: &str,

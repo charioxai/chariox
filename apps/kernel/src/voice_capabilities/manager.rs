@@ -43,8 +43,9 @@ pub const MAX_DUPLEX_AUDIO_CHUNK_BYTES: usize = 128 * 1024;
 pub const DEFAULT_DUPLEX_VOICE: &str = "marin";
 /// Default system instructions given to the duplex voice front.
 pub const DEFAULT_DUPLEX_INSTRUCTIONS: &str = "You are the Chariox voice front. Speak concisely and naturally. Use ask_chariox_agent whenever the user asks about files, code, commands, tools, or technical details.";
-/// Concise spoken fallback when an agent produces an empty reply.
-pub const EMPTY_AGENT_REPLY_FALLBACK: &str = "Done. The agent finished without a spoken reply.";
+/// Truthful fallback returned to a duplex voice front when an agent reply has nothing readable aloud.
+pub const EMPTY_AGENT_REPLY_FALLBACK: &str =
+    "The agent finished. Its reply has nothing that can be read aloud.";
 
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const SESSION_COMMAND_BUFFER: usize = 32;

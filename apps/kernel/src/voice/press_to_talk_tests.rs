@@ -1058,8 +1058,9 @@ async fn row2432_offline_locked_answer_speaks_short_localized_fallback_within_bu
     impl SpokenSentenceFeed for ScriptedFeed {
         fn next_sentence(
             &mut self,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + '_>>
-        {
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Option<crate::voice::replies::Piece>> + Send + '_>,
+        > {
             let next = self.items.pop_front();
             Box::pin(async move {
                 match next {
@@ -1067,7 +1068,7 @@ async fn row2432_offline_locked_answer_speaks_short_localized_fallback_within_bu
                         if !delay.is_zero() {
                             tokio::time::sleep(delay).await;
                         }
-                        item
+                        item.map(crate::voice::replies::Piece::whole)
                     }
                     None => None,
                 }

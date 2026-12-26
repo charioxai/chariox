@@ -119,16 +119,23 @@ async fn answer(
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .close_line();
-    if let Err(error) = super::conversation::say(
-        &parts.voice,
-        &parts.owner_id,
+    let words = crate::voice::spoken::prepare_spoken_text(
         &reply,
-        parts.vault.clone(),
-        shared,
+        crate::voice::spoken::DEFAULT_MAX_SPOKEN_CHARS,
     )
-    .await
-    {
-        caption(VoiceCaptionSpeaker::Voice, &error.to_string());
+    .text;
+    if !words.is_empty() {
+        if let Err(error) = super::conversation::say_raw(
+            &parts.voice,
+            &parts.owner_id,
+            &words,
+            parts.vault.clone(),
+            shared,
+        )
+        .await
+        {
+            caption(VoiceCaptionSpeaker::Voice, &error.to_string());
+        }
     }
     shared.set_state(VoiceConversationState::Listening);
 }
