@@ -68,3 +68,21 @@ test("See archive is the expanded panel's last line: it opens Settings at Archiv
   assert.ok(shell.doc.querySelector("[data-agents-panel]") === null, "an unpinned panel closes")
   assert.equal(shell.doc.querySelector("[data-settings-section='archived']")?.getAttribute("aria-current"), "true")
 })
+
+test("Settings > Archived Rooms shows a plain empty state when nothing is archived and clears it once a Room is archived", async t => {
+  const shell = await mount(t, { beforeStart: ({ kernel }) => { kernel.archivedRooms = [] } })
+  await act(async () => { shell.kernel.setStatus(ready) })
+  await shell.click("[data-dock-item='settings']")
+  await shell.click("[data-settings-section='archived']")
+  await settle()
+  const empty = shell.doc.querySelector("[data-archived-rooms-empty]")
+  assert.ok(empty, "Archived Rooms must show an empty-state message instead of a blank page")
+  assert.equal(empty.textContent?.trim(), "No archived Rooms yet.")
+  await act(async () => {
+    shell.kernel.archivedRooms = [{ id: "room-one", alias: "Design notes", project_id: null, archived_at_ms: Date.now() }]
+    await shell.kernel.pushResources()
+  })
+  await settle()
+  assert.equal(shell.doc.querySelector("[data-archived-rooms-empty]"), null, "empty-state message clears once an archived Room arrives")
+  assert.deepEqual(rows(shell).map(row => row.split(" | ")[0]), ["Design notes"])
+})
