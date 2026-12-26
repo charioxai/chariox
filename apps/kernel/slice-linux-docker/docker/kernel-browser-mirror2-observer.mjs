@@ -3393,29 +3393,36 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // colour over all of the region that shows.
     const layersOver = node => {
       const view = node.ownerDocument?.defaultView ?? window, area = closedInk(node, hostBox(node)) ?? box(node);
-      const own = clipAncestors(node, area), left = Math.max(0, own[0]), top = Math.max(0, own[1]), right = Math.min(view.innerWidth, own[0] + own[2]), bottom = Math.min(view.innerHeight, own[1] + own[3]);
+      const own = clipAncestors(node, area);
+      let left = Math.max(0, own[0]), top = Math.max(0, own[1]), right = Math.min(view.innerWidth, own[0] + own[2]), bottom = Math.min(view.innerHeight, own[1] + own[3]);
       if (!(right - left > 2 && bottom - top > 2)) return [];
       const styleAt = at => (at.ownerDocument?.defaultView ?? window).getComputedStyle(at), level = style => style.position === 'static' ? 0 : Number(style.zIndex) || 0;
-      const layer = at => {
+      const layer = (at, cur, l, t, r, b) => {
         const style = styleAt(at), [x, y, width, height] = box(at);
-        if (style.visibility !== 'visible' || style.backgroundImage !== 'none' || x > left + 0.5 || y > top + 0.5 || x + width < right - 0.5 || y + height < bottom - 0.5 || parseFloat(style.borderTopLeftRadius) || parseFloat(style.borderBottomRightRadius)) return null;
+        if (style.visibility !== 'visible' || style.backgroundImage !== 'none' || x > l + 0.5 || y > t + 0.5 || x + width < r - 0.5 || y + height < b - 0.5 || parseFloat(style.borderTopLeftRadius) || parseFloat(style.borderBottomRightRadius)) return null;
         const colour = /^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/.exec(style.backgroundColor), wide = colour ? null : /^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)$/.exec(style.backgroundColor);
         const parts = colour?.slice(1, 4).map(Number) ?? wide?.slice(1, 4).map(v => v * 255);
         let alpha = Number((colour ?? wide)?.[4] ?? 1);
         // What the layer shares with the region is not its own: a region faded by an ancestor is told by distorted().
-        for (let up = at; up?.nodeType === 1 && !inSubtree(up, node); up = up.parentElement) {
+        for (let up = at; up?.nodeType === 1 && !inSubtree(up, cur); up = up.parentElement) {
           const outer = styleAt(up);
           if (outer.filter !== 'none' || outer.mixBlendMode !== 'normal' || outer.clipPath !== 'none' || outer.maskImage && outer.maskImage !== 'none' || linear(outer.transform)) return null;
           alpha *= Number(outer.opacity);
         }
         return parts && alpha > 0.004 && alpha < 0.9 ? [...parts, alpha] : null;
       };
-      // Layers that take no pointer are not in a hit test: a positioned box that comes after the region (or its shadow host) and is not below it.
-      const found = [];
+      // Layers that take no pointer are not in a hit test: a positioned box that comes after the region (or its shadow host / frame owner) and is not below it.
+      const seen = new Set(), out = [];
+      const add = (at, cur, l, t, r, b) => {
+        if (seen.has(at)) return;
+        seen.add(at);
+        const parsed = layer(at, cur, l, t, r, b);
+        if (parsed) out.push(parsed);
+      };
       const closedStack = root => {
-        let topZ = 0, seen = 0;
+        let topZ = 0, seenEl = 0;
         for (const el of root.querySelectorAll('*')) {
-          if (++seen > 4096) break;
+          if (++seenEl > 4096) break;
           const r = el.getBoundingClientRect();
           if (!(r.width > 0 && r.height > 0) || invisible(el)) continue;
           const z = level(styleAt(el));
@@ -3423,39 +3430,59 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         return topZ;
       };
-      // Walk the region's own root and any enclosing shadow host roots so a light-DOM backdrop above a
-      // shadow-hosted video/canvas/closed-shadow region is detected too. Keep `base` across non-stacking
-      // shadow hosts so a higher-z region inside a non-stacking shadow host does not falsely match a
-      // pointer-events:none backdrop behind it in the outer document.
+      // Walk the region's own root, enclosing shadow host roots, and enclosing same-origin iframe
+      // owners so backdrops above shadow-hosted or iframe-hosted regions are detected too. Keep
+      // `base` across non-stacking shadow hosts so a higher-z region inside a non-stacking shadow
+      // host does not falsely match a pointer-events:none backdrop behind it in the outer document.
       let base = 0;
       for (let cur = node, rootDepth = 0; cur?.nodeType === 1 && rootDepth < 8; rootDepth++) {
-        for (let at = cur, depth = 0; at?.nodeType === 1 && depth < 8; depth++, at = at.parentElement) {
+        for (let at = cur, depth = 0; at?.nodeType === 1 && depth < DEPTH; depth++, at = at.parentElement) {
           // The region stands at its own level until a box above it orders its content by itself.
-          const own = styleAt(at), stacked = own.position !== 'static' && own.zIndex !== 'auto' || own.position === 'fixed' || own.position === 'sticky' || Number(own.opacity) < 1 || own.transform !== 'none' || own.isolation === 'isolate';
-          if (at === node || stacked) base = level(own);
+          const ownStyle = styleAt(at), stacked = ownStyle.position !== 'static' && ownStyle.zIndex !== 'auto' || ownStyle.position === 'fixed' || ownStyle.position === 'sticky' || Number(ownStyle.opacity) < 1 || ownStyle.transform !== 'none' || ownStyle.isolation === 'isolate';
+          if (at === node || stacked) base = level(ownStyle);
           if (at === node && !stacked && closedRoots.has(node)) base = Math.max(base, closedStack(closedRoots.get(node)));
           for (let next = at.nextElementSibling, n = 0; next && n < 32; n++, next = next.nextElementSibling) {
             const style = styleAt(next);
-            if (style.position !== 'static' && style.pointerEvents === 'none' && level(style) >= base && !found.includes(next)) found.push(next);
+            if (style.position !== 'static' && style.pointerEvents === 'none' && level(style) >= base) add(next, cur, left, top, right, bottom);
           }
         }
-        // The others stand above the region (or its enclosing shadow host) in hit tests at its middle and near its corners.
-        // For a closed shadow host whose painted bounding box can include transparent corners around a rounded
-        // card or disjoint children, a corner miss still constrains overlays to those present at that corner as
-        // long as at least one sample hits the host.
+        // The others stand above the region (or its enclosing shadow host / iframe owner) in hit
+        // tests at its middle and near its corners. When `cur` has pointer-events:none (omitted
+        // from elementsFromPoint, e.g. video players) or misses a clipped corner, filter hits by
+        // CSS painting order (paintsBehind) so backdrops above `cur` are still stripped while
+        // elements painted behind `cur` are never touched.
         const root = cur.getRootNode();
         if (typeof root?.elementsFromPoint === 'function') {
-          let anyHit = false;
+          const noPointer = styleAt(cur).pointerEvents === 'none';
+          const paintTarget = cur.ownerDocument === node.ownerDocument ? node : cur;
+          let anyHit = noPointer;
           const over = [[0.5, 0.5], [0.05, 0.05], [0.95, 0.05], [0.05, 0.95], [0.95, 0.95]].map(([x, y]) => {
             const hits = root.elementsFromPoint(left + (right - left) * x, top + (bottom - top) * y), at = hits.indexOf(cur);
             if (at >= 0) { anyHit = true; return hits.slice(0, at); }
-            return closedRoots.has(node) ? hits : [];
+            if (noPointer) return hits.filter(e => e !== cur && !inSubtree(cur, e) && !inSubtree(e, cur) && paintsBehind(paintTarget, e));
+            return closedRoots.has(node) ? hits : hits.filter(e => e !== cur && !inSubtree(cur, e) && !inSubtree(e, cur) && paintsBehind(paintTarget, e));
           });
-          if (anyHit) for (const at of over[0].reverse()) if (!found.includes(at) && over.every(hits => hits.includes(at))) found.push(at);
+          if (anyHit) for (const at of [...over[0]].reverse()) if (over.every(hits => hits.includes(at))) add(at, cur, left, top, right, bottom);
         }
-        cur = root?.nodeType === 11 ? root.host : null;
+        if (root?.nodeType === 11) {
+          cur = root.host;
+        } else {
+          const frame = cur.ownerDocument?.defaultView?.frameElement ?? null;
+          if (!frame || frame.ownerDocument === cur.ownerDocument) break;
+          let step;
+          try { step = frameStep(frame); } catch { break; }
+          const parentView = frame.ownerDocument?.defaultView ?? window;
+          const mapped = clipAncestors(frame, [step.x + step.sx * left, step.y + step.sy * top, step.sx * (right - left), step.sy * (bottom - top)]);
+          left = Math.max(0, mapped[0]);
+          top = Math.max(0, mapped[1]);
+          right = Math.min(parentView.innerWidth, mapped[0] + mapped[2]);
+          bottom = Math.min(parentView.innerHeight, mapped[1] + mapped[3]);
+          if (!(right - left > 2 && bottom - top > 2)) break;
+          cur = frame;
+          base = 0;
+        }
       }
-      return found.map(layer).filter(Boolean);
+      return out;
     };
     const elementPixels = async (id, scale, budget) => {
       const node = nodes.get(id);

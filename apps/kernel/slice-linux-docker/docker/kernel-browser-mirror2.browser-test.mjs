@@ -966,6 +966,79 @@ test("Row 1944: static 0x0 closed-shadow host with non-fixed content or fixed-co
   }
 }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
 
+// Row 1944 (ibm.com): a pointer-events:none screenshot-backed <video> behind a full-viewport modal backdrop
+// is omitted from elementsFromPoint, so layersOver must fall back to CSS painting order (paintsBehind) to
+// strip the backdrop without touching a pointer-events:none <video> painted above the backdrop.
+const noPointerVideoBackdropFixture = '<style>body{margin:0;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<video id="below" style="display:block;position:absolute;left:40px;top:60px;width:220px;height:140px;pointer-events:none;background:rgb(40,80,220)"></video>'
+  + '<div id="scrim" style="position:fixed;inset:0;background:rgba(22,22,22,0.5);z-index:9999"></div>'
+  + '<video id="above" style="display:block;position:fixed;left:320px;top:60px;width:220px;height:140px;pointer-events:none;z-index:10000;background:rgb(40,80,220)"></video>';
+test("Row 1944: pointer-events:none video still behind a translucent modal backdrop strips only layers painted above it", () => mirrored(noPointerVideoBackdropFixture, async ({ subscribe }) => {
+  const { next } = await subscribe({ device_scale_factor: 1 });
+  const ids = new Map();
+  const stills = new Map();
+  const collectIds = rows => {
+    let cid = 0;
+    for (const row of rows ?? []) {
+      cid += row[0];
+      if (["below", "above"].includes(row[3]?.id)) ids.set(row[3].id, `n${cid}`);
+    }
+  };
+  for (let i = 0; i < 8 && !(stills.has(ids.get("below")) && stills.has(ids.get("above"))); i++) {
+    const packet = await next(1100);
+    collectIds(packet.nodes);
+    for (const op of packet.ops ?? []) if (op.op === "children") collectIds(op.nodes);
+    for (const tile of packet.tiles ?? []) stills.set(tile.node_id, tile);
+  }
+  assert(stills.has(ids.get("below")) && stills.has(ids.get("above")), "both video stills reached the viewer");
+  const sample = tile => {
+    const px = decodePng(tile.data_base64, 1);
+    const mid = (Math.floor(px.height / 2) * px.width + Math.floor(px.width / 2)) * 4;
+    return [...px.pixels.subarray(mid, mid + 3)];
+  };
+  const belowRgb = sample(stills.get(ids.get("below")));
+  const aboveRgb = sample(stills.get(ids.get("above")));
+  assert(Math.abs(belowRgb[0] - 40) <= 6 && Math.abs(belowRgb[1] - 80) <= 6 && Math.abs(belowRgb[2] - 220) <= 6, `expected below video un-dimmed (~[40,80,220]), got ${JSON.stringify(belowRgb)}`);
+  assert(Math.abs(aboveRgb[0] - 40) <= 6 && Math.abs(aboveRgb[1] - 80) <= 6 && Math.abs(aboveRgb[2] - 220) <= 6, `expected above video untouched (~[40,80,220]), got ${JSON.stringify(aboveRgb)}`);
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+// Row 1944 (wired.com): a screenshot-backed <video> inside a same-origin <iframe> behind top-document
+// translucent modal backdrops must walk out through frameElement to strip those backdrops once, while
+// an iframe painted above the backdrops stays untouched.
+const iframeVideoBackdropFixture = '<style>body{margin:0;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<iframe id="belowFrame" style="position:absolute;left:40px;top:60px;width:220px;height:140px;border:0" srcdoc="<style>body{margin:0}</style><video id=belowVideo style=\'display:block;width:220px;height:140px;background:rgb(200,160,120)\'></video>"></iframe>'
+  + '<div id="scrim1" style="position:fixed;inset:0;background:rgba(0,0,0,0.25);z-index:10"></div>'
+  + '<div id="scrim2" style="position:fixed;inset:0;background:rgba(0,0,0,0.25);z-index:11"></div>'
+  + '<iframe id="aboveFrame" style="position:fixed;left:320px;top:60px;width:220px;height:140px;border:0;z-index:20" srcdoc="<style>body{margin:0}</style><video id=aboveVideo style=\'display:block;width:220px;height:140px;background:rgb(200,160,120)\'></video>"></iframe>';
+test("Row 1944: same-origin iframe video still behind top-document translucent backdrops strips only layers painted above its frame", () => mirrored(iframeVideoBackdropFixture, async ({ subscribe }) => {
+  const { next } = await subscribe({ device_scale_factor: 1 });
+  const ids = new Map();
+  const stills = new Map();
+  const collectIds = rows => {
+    let cid = 0;
+    for (const row of rows ?? []) {
+      cid += row[0];
+      if (["belowVideo", "aboveVideo"].includes(row[3]?.id)) ids.set(row[3].id, `n${cid}`);
+    }
+  };
+  for (let i = 0; i < 8 && !(stills.has(ids.get("belowVideo")) && stills.has(ids.get("aboveVideo"))); i++) {
+    const packet = await next(1100);
+    collectIds(packet.nodes);
+    for (const op of packet.ops ?? []) if (op.op === "children") collectIds(op.nodes);
+    for (const tile of packet.tiles ?? []) stills.set(tile.node_id, tile);
+  }
+  assert(stills.has(ids.get("belowVideo")) && stills.has(ids.get("aboveVideo")), "both iframe video stills reached the viewer");
+  const sample = tile => {
+    const px = decodePng(tile.data_base64, 1);
+    const mid = (Math.floor(px.height / 2) * px.width + Math.floor(px.width / 2)) * 4;
+    return [...px.pixels.subarray(mid, mid + 3)];
+  };
+  const belowRgb = sample(stills.get(ids.get("belowVideo")));
+  const aboveRgb = sample(stills.get(ids.get("aboveVideo")));
+  assert(Math.abs(belowRgb[0] - 200) <= 8 && Math.abs(belowRgb[1] - 160) <= 8 && Math.abs(belowRgb[2] - 120) <= 8, `expected below iframe video un-dimmed (~[200,160,120]), got ${JSON.stringify(belowRgb)}`);
+  assert(Math.abs(aboveRgb[0] - 200) <= 8 && Math.abs(aboveRgb[1] - 160) <= 8 && Math.abs(aboveRgb[2] - 120) <= 8, `expected above iframe video untouched (~[200,160,120]), got ${JSON.stringify(aboveRgb)}`);
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
 // Row 1449 (datadoghq.com): cropped Page.captureScreenshot stills must offset viewport boxes by scrollX/scrollY so
 // both fixed closed-shadow overlays and scrolled-into-view opaque tiles capture their real pixels instead of blank/wrong areas.
 const scrolledClosedFixture = '<style>html,body{margin:0;width:2400px;height:3600px;background:rgb(16,32,48)}</style><div style="height:2400px"></div><div id="flow" style="position:absolute;left:280px;top:1380px;width:200px;height:100px"></div><div id="h" style="position:fixed;z-index:9"></div><script>document.querySelector("#h").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:fixed;left:100px;top:400px;width:300px;height:120px;background:rgb(255,0,0)"><b style="display:block;width:40px;height:20px;background:rgb(0,0,255)"></b></div>\';document.querySelector("#flow").attachShadow({mode:"closed"}).innerHTML=\'<div style="width:200px;height:100px;background:rgb(17,170,68)"></div>\';</script>';
