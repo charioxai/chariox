@@ -223,13 +223,34 @@ impl KernelRuntimeState {
         } else {
             None
         };
-        self.publish_to_parent_once(
-            task,
-            failure.or(recovered.as_ref()),
-            public_answer.as_ref(),
-            None,
-        )
-        .await
+        let failure = failure.or(recovered.as_ref());
+        let outcome = self.owned.finished_task_outcome(task, failure);
+        let success = matches!(
+            outcome.kind,
+            crate::provider::TurnOutcomeKind::Completed
+                | crate::provider::TurnOutcomeKind::AnsweredInTurn
+        );
+        let source_answer = public_answer.clone().or_else(|| {
+            outcome
+                .answered_in_turn
+                .is_some()
+                .then(|| serde_json::json!({"outcome": outcome}))
+        });
+        self.owned
+            .durable_state_store
+            .agent_lifecycle(Operation::PeerTurnEnded {
+                now: crate::session::unix_epoch_ms(),
+                public_answer: source_answer,
+                room: task.room_id.clone(),
+                agent: task.agent_id.clone(),
+                occurrence: format!("task-terminal-{}", task.task_id),
+                success,
+            })?;
+        let told = self
+            .publish_to_parent_once(task, failure, public_answer.as_ref(), None)
+            .await?;
+        self.spawn_peer_agent_outcome_delivery();
+        Ok(told)
     }
 
     /// The answer a finished task publishes, the same whoever publishes it first. A wait that
@@ -308,6 +329,19 @@ impl KernelRuntimeState {
         let mut sources = Vec::new();
         if !other_unfinished {
             sources.push(task.agent_id.as_str());
+        } else {
+            // Peer followers subscribe to every ended turn of the agent even
+            // while it holds another unfinished task (e.g. an earlier wait).
+            self.owned
+                .durable_state_store
+                .agent_lifecycle(Operation::PeerTurnEnded {
+                    now: crate::session::unix_epoch_ms(),
+                    public_answer: source_answer.clone(),
+                    room: task.room_id.clone(),
+                    agent: task.agent_id.clone(),
+                    occurrence: format!("task-terminal-{}", task.task_id),
+                    success,
+                })?;
         }
         sources.push(task.prompt_id.as_str());
         if matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
