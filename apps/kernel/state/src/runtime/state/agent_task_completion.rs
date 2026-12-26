@@ -223,13 +223,60 @@ impl KernelRuntimeState {
         } else {
             None
         };
-        self.publish_to_parent_once(
-            task,
-            failure.or(recovered.as_ref()),
-            public_answer.as_ref(),
-            None,
-        )
-        .await
+        let failure = failure.or(recovered.as_ref());
+        let (success, answer) = self.task_source_answer(task, failure, public_answer.as_ref());
+        self.report_peer_turn_end(task, success, answer)?;
+        self.publish_to_parent_once(task, failure, public_answer.as_ref(), None)
+            .await
+    }
+
+    fn task_source_answer(
+        &self,
+        task: &AgentTaskExecution,
+        failure: Option<&crate::provider::TurnOutcome>,
+        public_answer: Option<&serde_json::Value>,
+    ) -> (bool, Option<serde_json::Value>) {
+        let outcome = self.owned.finished_task_outcome(task, failure);
+        let success = matches!(
+            outcome.kind,
+            crate::provider::TurnOutcomeKind::Completed
+                | crate::provider::TurnOutcomeKind::AnsweredInTurn
+        );
+        let source_answer = public_answer.cloned().or_else(|| {
+            outcome
+                .answered_in_turn
+                .is_some()
+                .then(|| serde_json::json!({"outcome": outcome}))
+        });
+        (success, source_answer)
+    }
+
+    /// A turn can end while the agent still has work. Only followers hear it then.
+    pub(super) fn report_peer_turn_end(
+        &self,
+        task: &AgentTaskExecution,
+        success: bool,
+        public_answer: Option<serde_json::Value>,
+    ) -> Result<(), DaemonError> {
+        // Several yielded turns can share a task. A terminal turn shares its occurrence
+        // with the eventual task publication, even if background work delays that.
+        let occurrence = if matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled) {
+            format!("task-terminal-{}", task.task_id)
+        } else {
+            format!("task-terminal-turn-{}", task.prompt_id)
+        };
+        self.owned
+            .durable_state_store
+            .agent_lifecycle(Operation::PeerTurnEnded {
+                now: crate::session::unix_epoch_ms(),
+                public_answer,
+                room: task.room_id.clone(),
+                agent: task.agent_id.clone(),
+                occurrence,
+                success,
+            })?;
+        self.spawn_peer_agent_outcome_delivery();
+        Ok(())
     }
 
     /// The answer a finished task publishes, the same whoever publishes it first. A wait that
@@ -281,18 +328,8 @@ impl KernelRuntimeState {
             None
         };
         let failure = failure.or(recovered.as_ref());
-        let outcome = self.owned.finished_task_outcome(task, failure);
-        let success = matches!(
-            outcome.kind,
-            crate::provider::TurnOutcomeKind::Completed
-                | crate::provider::TurnOutcomeKind::AnsweredInTurn
-        );
-        let source_answer = public_answer.clone().or_else(|| {
-            outcome
-                .answered_in_turn
-                .is_some()
-                .then(|| serde_json::json!({"outcome": outcome}))
-        });
+        let (success, source_answer) =
+            self.task_source_answer(task, failure, public_answer.as_ref());
         let other_unfinished = self
             .owned
             .durable_state_store
@@ -308,6 +345,8 @@ impl KernelRuntimeState {
         let mut sources = Vec::new();
         if !other_unfinished {
             sources.push(task.agent_id.as_str());
+        } else {
+            self.report_peer_turn_end(task, success, source_answer.clone())?;
         }
         sources.push(task.prompt_id.as_str());
         if matches!(task.state, ExecutionState::Done | ExecutionState::Cancelled)
