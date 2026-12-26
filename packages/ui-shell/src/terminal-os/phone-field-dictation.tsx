@@ -15,6 +15,7 @@ import {
 import {
   getBrowserKeyboardTarget,
   isPhoneKeyboardVisible,
+  setPhoneFieldDictating,
   subscribePhoneFieldDictation,
   subscribePhoneKeyboardVisible,
   type BrowserKeyboardTarget,
@@ -101,17 +102,21 @@ function writeFieldValue(field: EditableField, nextText: string, cursor?: number
 
 function browserDictationText(target: BrowserKeyboardTarget, words: string): string {
   const ctx = target.readContext?.()
-  if (!ctx || ctx.smartTextDisabled) return words
-  const start = Math.min(ctx.caret, ctx.value.length)
-  const end = Math.min(Math.max(start, ctx.selectionEnd), ctx.value.length)
-  const before = ctx.value.slice(0, start)
-  const after = ctx.value.slice(end)
+  if (!ctx) return words
+  const textCtx = ctx.dictationText !== undefined
+    ? ctx.dictationText
+    : (ctx.smartTextDisabled ? null : ctx)
+  if (!textCtx) return words
+  const start = Math.min(textCtx.caret, textCtx.value.length)
+  const end = Math.min(Math.max(start, textCtx.selectionEnd), textCtx.value.length)
+  const before = textCtx.value.slice(0, start)
+  const after = textCtx.value.slice(end)
   const prefix = before && !/\s$/.test(before) && !/^[.,!?;:)\]}]/.test(words) ? " " : ""
   const suffix = after && !/^[\s.,!?;:)\]}]/.test(after) ? " " : ""
   return `${prefix}${words}${suffix}`
 }
 
-function isRecordingTargetAvailable(recording: RecordingTarget | null, requireFocus: boolean): boolean {
+function isRecordingTargetAvailable(recording: RecordingTarget | null): boolean {
   if (!recording) return false
   if (recording.kind === "browser") {
     const connected = recording.target.isConnected ? recording.target.isConnected() : recording.target.element.isConnected
@@ -122,14 +127,6 @@ function isRecordingTargetAvailable(recording: RecordingTarget | null, requireFo
   if (!field.isConnected) return false
   if ("disabled" in field && (field as HTMLInputElement).disabled) return false
   if ("readOnly" in field && (field as HTMLInputElement).readOnly) return false
-  const doc = field.ownerDocument
-  const active = doc.activeElement
-  if (requireFocus) {
-    return active === field || Boolean(active?.closest?.("[data-phone-field-dictation]"))
-  }
-  if (active && active !== doc.body && active !== doc.documentElement && active !== field && !active.closest?.("[data-phone-field-dictation]")) {
-    return false
-  }
   return true
 }
 
@@ -212,7 +209,6 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
   const [copiedLostWords, setCopiedLostWords] = useState(false)
   const [sessionId, setSessionId] = useState(0)
   const recordingTargetRef = useRef<RecordingTarget | null>(null)
-  const recordingRequireFocusRef = useRef(false)
   const anchorRef = useRef<{ start: number; end: number } | null>(null)
   const baseTextRef = useRef<string | null>(null)
   const wrotePartialRef = useRef(false)
@@ -235,17 +231,16 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
       kernelId,
     },
     words => {
+      setPhoneFieldDictating(false)
       const target = recordingTargetRef.current
-      const requireFocus = recordingRequireFocusRef.current
       recordingTargetRef.current = null
-      recordingRequireFocusRef.current = false
       const savedAnchor = anchorRef.current
       anchorRef.current = null
       const baseText = baseTextRef.current
       baseTextRef.current = null
       const hadPartial = wrotePartialRef.current
       wrotePartialRef.current = false
-      if (!isRecordingTargetAvailable(target, requireFocus)) {
+      if (!isRecordingTargetAvailable(target)) {
         if (target?.kind === "field" && hadPartial && target.field.isConnected && baseText !== null) {
           writeProgrammatic(target.field, baseText)
         }
@@ -271,6 +266,7 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
       writeProgrammatic(field, inserted.text, inserted.cursor)
     },
     message => {
+      if (message) setPhoneFieldDictating(false)
       setLostWords(null)
       setCopiedLostWords(false)
       setProblem(message)
@@ -278,6 +274,7 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
     },
     `phone-field:${sessionId}`,
     () => {
+      setPhoneFieldDictating(false)
       setLostWords(null)
       setCopiedLostWords(false)
       setProblem("Set up dictation in Settings → Dictation, then try again.")
@@ -287,6 +284,21 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
   phaseRef.current = dictation.phase
   cancelDictationRef.current = dictation.cancel
   toggleDictationRef.current = dictation.toggle
+  const wasDictatingRef = useRef(false)
+
+  useEffect(() => {
+    if (dictation.phase !== "idle") {
+      wasDictatingRef.current = true
+      setPhoneFieldDictating(true)
+    } else if (wasDictatingRef.current || !recordingTargetRef.current) {
+      wasDictatingRef.current = false
+      setPhoneFieldDictating(false)
+    }
+  }, [dictation.phase])
+
+  useEffect(() => () => {
+    setPhoneFieldDictating(false)
+  }, [])
 
   // Row 1397: stream live partial text into Chariox fields, and restore the pre-dictation
   // base text if recording cancels or fails before final words commit. Browser page fields
@@ -296,7 +308,7 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
     if (!target || target.kind !== "field") return
     const field = target.field
     if (dictation.partialText) {
-      if (!isRecordingTargetAvailable(target, recordingRequireFocusRef.current)) {
+      if (!isRecordingTargetAvailable(target)) {
         if (wrotePartialRef.current) {
           wrotePartialRef.current = false
           const base = baseTextRef.current
@@ -321,7 +333,6 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
         baseTextRef.current = null
         anchorRef.current = null
         recordingTargetRef.current = null
-        recordingRequireFocusRef.current = false
       }
       if (field.isConnected && base !== null) writeProgrammatic(field, base)
     }
@@ -346,20 +357,19 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
       if (request.kind === "field") {
         const snap = readFieldValue(request.field)
         recordingTargetRef.current = { kind: "field", field: request.field }
-        recordingRequireFocusRef.current = true
         anchorRef.current = { start: snap.start, end: snap.end }
         baseTextRef.current = snap.text
         wrotePartialRef.current = false
         setFocusedField(null)
       } else {
         recordingTargetRef.current = { kind: "browser", target: request.target }
-        recordingRequireFocusRef.current = true
         anchorRef.current = null
         baseTextRef.current = null
         wrotePartialRef.current = false
         setFocusedField(null)
       }
     }
+    setPhoneFieldDictating(true)
     toggleDictationRef.current()
     return true
   }), [])
@@ -375,7 +385,6 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
         setCopiedLostWords(false)
         if (phaseRef.current === "idle") {
           recordingTargetRef.current = null
-          recordingRequireFocusRef.current = false
           baseTextRef.current = null
           setSessionId(n => n + 1)
         }
@@ -398,7 +407,6 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
         baseTextRef.current = null
         anchorRef.current = null
         recordingTargetRef.current = null
-        recordingRequireFocusRef.current = false
         setProblem(null)
         setLostWords(null)
         setCopiedLostWords(false)
@@ -429,10 +437,13 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
     const update = () => {
       raf = 0
       if (view.document.hidden) return
-      // The prompt keeps its Send button and its microphone free: the pill lies above it. Under a sheet the prompt cannot be pressed.
+      // The prompt keeps its Send button and its microphone free, and the in-app keyboard never covers the listening/banner row.
       const bar = view.document.querySelector<HTMLElement>(".prompt-bar"), prompt = bar && !bar.closest(outOfReach) ? bar.getBoundingClientRect() : null
+      const kb = view.document.querySelector<HTMLElement>("[data-phone-keyboard]:not([hidden])"), kbRect = kb ? kb.getBoundingClientRect() : null
       const visibleBottom = viewport.offsetTop + viewport.height
-      const free = prompt && prompt.height > 0 && prompt.top > viewport.offsetTop ? Math.min(visibleBottom, prompt.top) : visibleBottom
+      let free = prompt && prompt.height > 0 && prompt.top > viewport.offsetTop ? Math.min(visibleBottom, prompt.top) : visibleBottom
+      if (kbRect && kbRect.height > 0 && kbRect.top > viewport.offsetTop) free = Math.min(free, kbRect.top)
+      if (kb && kb.offsetHeight > 0 && visibleBottom - kb.offsetHeight > viewport.offsetTop) free = Math.min(free, visibleBottom - kb.offsetHeight)
       // Nor does it lie on the field that is being written in: then it goes above that field.
       const recording = recordingTargetRef.current
       const targetEl = focusedField ?? (recording?.kind === "field" ? recording.field : recording?.target.element ?? null)
@@ -467,7 +478,7 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
       view.document.removeEventListener("visibilitychange", onVisibilityChange)
       setViewportBottom(null)
     }
-  }, [visible, focusedField, dictation.phase])
+  }, [visible, focusedField, dictation.phase, keyboardVisible])
 
   const shell = typeof document !== "undefined" ? document.querySelector(".shell") : null
   if (!visible || !shell) return null
@@ -481,7 +492,6 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
     if (dictation.phase === "idle") {
       const snap = readFieldValue(target)
       recordingTargetRef.current = { kind: "field", field: target }
-      recordingRequireFocusRef.current = false
       anchorRef.current = { start: snap.start, end: snap.end }
       baseTextRef.current = snap.text
       wrotePartialRef.current = false
@@ -499,10 +509,10 @@ export const PhoneFieldDictation = memo(function PhoneFieldDictation({
     baseTextRef.current = null
     anchorRef.current = null
     recordingTargetRef.current = null
-    recordingRequireFocusRef.current = false
     setProblem(null)
     setLostWords(null)
     setCopiedLostWords(false)
+    setPhoneFieldDictating(false)
     dictation.cancel()
     if (shouldRestore) writeProgrammatic(target.field, base)
   }

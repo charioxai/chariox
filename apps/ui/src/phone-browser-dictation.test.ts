@@ -573,19 +573,71 @@ test("Row 2430: phone dictation works on real Browser page fields (plain, iframe
   }, null, { timeout: 10000 })
 
   // 5b. Mirror2 Browser page password input (travels as type="text" chariox-password="1") has NO microphone,
-  // and dynamic chariox-password attr toggle updates the focused keyboard key live.
+  // dynamic chariox-password attr toggle updates the focused keyboard key live WITHOUT resetting 123 layer or reopening a closed keyboard,
+  // and unchanged type attr re-sets do not reset keyboard layer or reopen during dictation.
   await mirrorFrame.locator("#mirror-password").evaluate(el => { (el as HTMLInputElement).focus() })
   await page.locator("[data-phone-keyboard]:not([hidden])").waitFor({ timeout: 10000 })
   assert.equal(await searchMicKey.getAttribute("data-dictate-key"), "at", "Mirror2 password input shows @ instead of mic")
   assert.equal(await searchMicKey.locator("svg").count(), 0, "Mirror2 password input renders no mic icon")
+  // Switch to 123 symbols layer, then re-set unchanged type="text" and toggle chariox-password: must stay on 123 layer!
+  await tapElement(page, page.locator('[data-key-action="mode-symbols"]'))
+  await page.locator('[data-key-value="1"]').waitFor({ state: "visible", timeout: 10000 })
+  await page.evaluate(() => {
+    (globalThis as unknown as { __pushMirrorDelta: (ops: unknown[], extra?: Record<string, unknown>) => void }).__pushMirrorDelta([{ op: "attr", id: "n18", name: "type", value: "text" }], { focused: "n18" })
+  })
+  await page.waitForTimeout(80)
+  assert.equal(await page.locator('[data-key-value="1"]').isVisible(), true, "Re-setting unchanged type attr keeps 123 layer instead of resetting to letters")
   await page.evaluate(() => {
     (globalThis as unknown as { __pushMirrorDelta: (ops: unknown[], extra?: Record<string, unknown>) => void }).__pushMirrorDelta([{ op: "attr", id: "n18", name: "chariox-password", value: null }], { focused: "n18" })
   })
+  await page.waitForTimeout(80)
+  assert.equal(await page.locator('[data-key-value="1"]').isVisible(), true, "chariox-password toggle refreshes key in place without resetting 123 layer")
+  await tapElement(page, page.locator('[data-key-action="mode-alpha"]'))
   await page.waitForFunction(() => document.querySelector('[data-key-action="dictate"]')?.getAttribute("data-dictate-key") === "dictate", null, { timeout: 10000 })
   await page.evaluate(() => {
     (globalThis as unknown as { __pushMirrorDelta: (ops: unknown[], extra?: Record<string, unknown>) => void }).__pushMirrorDelta([{ op: "attr", id: "n18", name: "chariox-password", value: "1" }], { focused: "n18" })
   })
   await page.waitForFunction(() => document.querySelector('[data-key-action="dictate"]')?.getAttribute("data-dictate-key") === "at", null, { timeout: 10000 })
+
+  // 5c. P2 review checks on #empty:
+  // (i) unchanged type="search" attr during dictation does NOT reopen the closed keyboard;
+  // (ii) leaving #empty and focusing back into the SAME #empty element while listening still commits final words;
+  // (iii) spellcheck="false" (smartTextDisabled=true) still inserts a leading space before dictated words!
+  await targetPage.locator("#empty").evaluate(el => { const i = el as HTMLInputElement; i.value = "cats"; i.setSelectionRange(4, 4) })
+  await page.evaluate(() => {
+    (globalThis as unknown as { __pushMirrorDelta: (ops: unknown[], extra?: Record<string, unknown>) => void }).__pushMirrorDelta([
+      { op: "attr", id: "n7", name: "spellcheck", value: "false" },
+      { op: "form", id: "n7", form: { value: "cats", selection_start: 4, selection_end: 4 } },
+    ], { focused: "n7" })
+  })
+  await mirrorFrame.locator("#empty").evaluate(el => { const i = el as HTMLInputElement; i.focus(); i.setSelectionRange(4, 4) })
+  await focusRealNode("empty", 4, 4)
+  await page.locator("[data-phone-keyboard]:not([hidden])").waitFor({ timeout: 10000 })
+  await page.evaluate(() => { (globalThis as unknown as { __setNextDictationWords: (w: string) => void }).__setNextDictationWords("and dogs") })
+  await tapElement(page, searchMicKey)
+  await page.locator("[data-dictation-inline='listening']").waitFor({ timeout: 10000 })
+  await page.locator("[data-phone-keyboard][hidden]").waitFor({ state: "attached", timeout: 10000 })
+  // Re-set unchanged type="search" while dictating -> keyboard must stay hidden!
+  await page.evaluate(() => {
+    (globalThis as unknown as { __pushMirrorDelta: (ops: unknown[], extra?: Record<string, unknown>) => void }).__pushMirrorDelta([{ op: "attr", id: "n7", name: "type", value: "search" }], { focused: "n7" })
+  })
+  await page.waitForTimeout(80)
+  assert.equal(await page.locator("[data-phone-keyboard][hidden]").count(), 1, "Unchanged type attr during dictation must NOT reopen the keyboard")
+  // Leave #empty and focus back into the same #empty element while listening -> isFocused compares element, so words still commit!
+  await mirrorFrame.locator("#search").evaluate(el => { (el as HTMLInputElement).focus() })
+  await page.waitForTimeout(40)
+  await mirrorFrame.locator("#empty").evaluate(el => { const i = el as HTMLInputElement; i.focus(); i.setSelectionRange(4, 4) })
+  await focusRealNode("empty", 4, 4)
+  await page.waitForTimeout(40)
+  await tapElement(page, page.locator("[data-action='field-dictation-stop']"))
+  await page.waitForFunction(() => {
+    const iframe = document.querySelector<HTMLIFrameElement>(".kernel-browser-page iframe[data-mirror-visible]")
+    return iframe?.contentDocument?.querySelector<HTMLInputElement>("#empty")?.value === "cats and dogs"
+  }, null, { timeout: 10000 })
+  assert.equal((await readRealNode("empty")).value, "cats and dogs", "spellcheck=false field spaces dictated words and refocusing the same element stays valid")
+  await page.evaluate(() => {
+    (globalThis as unknown as { __pushMirrorDelta: (ops: unknown[], extra?: Record<string, unknown>) => void }).__pushMirrorDelta([{ op: "attr", id: "n7", name: "spellcheck", value: null }])
+  })
 
   await page.evaluate(() => { (globalThis as unknown as { __mountPasswordProbe: () => void }).__mountPasswordProbe() })
   await page.locator("[data-phone-keyboard]:not([hidden])").waitFor({ timeout: 10000 })

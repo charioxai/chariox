@@ -551,7 +551,7 @@ test("Row 2430 review (A): Messages mic routing, non-dictatable fields get no de
   assert.equal(promptMicClicks, 0, "Rejected request does not fall through to prompt bar mic")
 })
 
-test("Row 2430 review (B): live partials stop on focus loss and restore pre-dictation text before the field-gone banner", async t => {
+test("Row 2430 review (B): connected Chariox fields keep dictated words on focus change, removed fields show the field-gone banner, and smartTextDisabled Browser fields still space words", async t => {
   const dom = new JSDOM(`<!doctype html><body><div class="terminal-os"><div class="shell"></div></div></body>`, { url: "https://chariox.test/" })
   const win = dom.window
   const doc = win.document
@@ -668,7 +668,7 @@ test("Row 2430 review (B): live partials stop on focus loss and restore pre-dict
 
   const grid = () => doc.querySelector<HTMLElement>(".phone-inapp-kbd-grid")!
 
-  // Case 1: partial written while focused, then focus moves away, then another partial arrives -> field reverts to "orig" and ignores new partial!
+  // Case 1: connected Chariox field keeps its live partials and commits final words even after focus moves to another field (or body).
   await act(async () => { firstInput.focus(); firstInput.setSelectionRange(4, 4); firstInput.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
   await settle()
   await tapKey(grid(), win, "dictate")
@@ -676,40 +676,64 @@ test("Row 2430 review (B): live partials stop on focus loss and restore pre-dict
   assert.ok(emitPcm, "Streaming recorder began")
   await act(async () => { emitPcm?.(new Uint8Array(16_000).fill(2)) })
   await settle()
-  assert.equal(firstInput.value, "orig first partial", "Live partial writes while target field still holds focus")
+  assert.equal(firstInput.value, "orig first partial", "Live partial writes to target Chariox field")
 
-  // Focus leaves firstInput for secondInput while still recording.
+  // Focus moves to secondInput while still recording: firstInput is still connected & editable, so its words stay in firstInput and never leak into secondInput.
   await act(async () => { secondInput.focus(); secondInput.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
   await settle()
-  nextPartial = "leaked partial after blur"
-  await act(async () => { emitPcm?.(new Uint8Array(16_000).fill(3)) })
-  await settle()
-  assert.equal(firstInput.value, "orig", "Field reverts to pre-dictation text and refuses live partials after losing focus")
-  assert.equal(secondInput.value, "other", "Other field is untouched")
-
   await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='field-dictation-stop']")!.click() })
   await settle()
-  assert.equal(firstInput.value, "orig", "Original field stays restored after final arrives")
-  assert.equal(secondInput.value, "other", "Second field remains untouched")
-  assert.match(doc.querySelector("[data-dictation-problem]")?.textContent ?? "", /final words/, "Preserved words appear in banner")
-  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='dismiss-dictation-error']")!.click() })
+  assert.equal(firstInput.value, "orig final words", "Connected Chariox field receives its final dictated words even after focus moved elsewhere")
+  assert.equal(secondInput.value, "other", "Other field is untouched")
+  assert.equal(doc.querySelector("[data-dictation-problem]"), null, "No false field-gone banner for a connected Chariox field")
 
-  // Case 2: partial written while focused, then focus leaves and user stops immediately (no post-blur partial) -> onFinal restores "orig" before banner!
-  nextPartial = "written before blur"
+  // Case 2: Chariox field is actually removed from the DOM while recording -> preserves dictated words in the field-gone banner.
+  nextPartial = "before removal"
   nextFinal = "saved words"
+  firstInput.value = "orig"
   await act(async () => { firstInput.focus(); firstInput.setSelectionRange(4, 4); firstInput.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
   await settle()
   await tapKey(grid(), win, "dictate")
   await settle()
   await act(async () => { emitPcm?.(new Uint8Array(16_000).fill(4)) })
   await settle()
-  assert.equal(firstInput.value, "orig written before blur", "Live partial writes while focused")
+  assert.equal(firstInput.value, "orig before removal")
 
-  await act(async () => { secondInput.focus(); secondInput.dispatchEvent(new win.FocusEvent("focusin", { bubbles: true })) })
+  firstInput.remove()
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='field-dictation-stop']")!.click() })
+  await settle()
+  assert.equal(secondInput.value, "other", "Second field remains untouched")
+  assert.match(doc.querySelector("[data-dictation-problem]")?.textContent ?? "", /saved words/, "Saved words appear in field-gone banner when field is truly gone")
+  await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='dismiss-dictation-error']")!.click() })
+
+  // Case 3: Browser target with smartTextDisabled=true (e.g., spellcheck="false") still spaces dictated words using dictationText, while password/protected withholds it.
+  const sentTexts: string[] = []
+  const fakeBrowserEl = doc.createElement("input")
+  shellEl.append(fakeBrowserEl)
+  const spellcheckOffTarget = {
+    element: fakeBrowserEl,
+    sendText: (text: string) => { sentTexts.push(text) },
+    sendKey: () => {},
+    isConnected: () => true,
+    isFocused: () => true,
+    readContext: () => ({
+      value: "",
+      caret: 0,
+      selectionEnd: 0,
+      smartTextDisabled: true,
+      mode: "alpha" as const,
+      enterLabel: "Go",
+      autocapitalizeOff: true,
+      dictationKey: "dictate" as const,
+      dictationText: { value: "cats", caret: 4, selectionEnd: 4 },
+    }),
+  }
+  nextFinal = "and dogs"
+  await act(async () => { assert.equal(requestPhoneFieldDictation({ kind: "browser", target: spellcheckOffTarget }), true) })
+  await settle()
+  await act(async () => { emitPcm?.(new Uint8Array(16_000).fill(5)) })
   await settle()
   await act(async () => { doc.querySelector<HTMLButtonElement>("[data-action='field-dictation-stop']")!.click() })
   await settle()
-  assert.equal(firstInput.value, "orig", "onFinal restores pre-dictation text before showing the field-gone banner")
-  assert.equal(secondInput.value, "other", "Second field remains untouched")
-  assert.match(doc.querySelector("[data-dictation-problem]")?.textContent ?? "", /saved words/, "Saved words appear in field-gone banner")
+  assert.deepEqual(sentTexts, [" and dogs"], "smartTextDisabled Browser field still separates dictated words from existing text via dictationText")
 })

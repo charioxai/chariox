@@ -16,6 +16,7 @@ import {
   setPhoneKeyboardDictateActive,
   setPhoneKeyboardVisible,
   subscribeBrowserHardwareKey,
+  subscribeBrowserKeyboardContextChange,
   subscribeBrowserKeyboardFocus,
   subscribeBrowserKeyboardTap,
   type BrowserDictationKey,
@@ -289,6 +290,8 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
   const langRef = useRef<KeyboardLang>(initialLang ?? readInitialLang(typeof window !== "undefined" ? window : null))
 
   const [activeTarget, setActiveTarget] = useState<ActiveTarget | null>(null)
+  const [, setContextRevision] = useState(0)
+  const preferredModeRef = useRef<"alpha" | "numeric">("alpha")
   const [visible, setVisible] = useState(false)
   const [lang, setLang] = useState<KeyboardLang>(() => langRef.current)
   const [mode, setMode] = useState<KeyboardMode>("alpha")
@@ -351,7 +354,8 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
     setActiveTarget(target)
     setModalHost(closestModalDialog(target.kind === "field" ? target.field : target.target.element))
     const ctx = readTargetContext(target)
-    setMode(ctx?.mode ?? "alpha")
+    preferredModeRef.current = ctx?.mode ?? "alpha"
+    setMode(preferredModeRef.current)
     setShift(ctx && shouldAutoCapitalizeContext(ctx) ? "once" : "off")
     setEnterLabel(ctx?.enterLabel ?? "↵")
     setUndoState(null)
@@ -659,6 +663,16 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
         closeKeyboard(false)
       }
     })
+    const unsubscribeMirrorContextChange = subscribeBrowserKeyboardContextChange(changedTarget => {
+      const current = activeTargetRef.current
+      if (!current || current.kind !== "browser" || current.target.element !== changedTarget.element) return
+      const ctx = readTargetContext(current)
+      if (ctx && ctx.mode !== preferredModeRef.current) {
+        preferredModeRef.current = ctx.mode
+        setMode(ctx.mode)
+      }
+      setContextRevision(n => n + 1)
+    })
     const unsubscribeMirrorTap = subscribeBrowserKeyboardTap(tapTarget => {
       hardwareHiddenRef.current = false
       if (tapTarget && !visibleRef.current) {
@@ -684,6 +698,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
         doc.title = doc.title.split(INAPP_KEYBOARD_TITLE_SENTINEL).join("")
       }
       unsubscribeMirrorFocus()
+      unsubscribeMirrorContextChange()
       unsubscribeMirrorTap()
       unsubscribeMirrorHardwareKey()
       setPhoneKeyboardActive(false)

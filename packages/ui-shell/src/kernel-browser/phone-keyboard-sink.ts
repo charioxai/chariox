@@ -7,6 +7,12 @@
 
 export type BrowserDictationKey = "dictate" | "at"
 
+export interface BrowserDictationTextContext {
+  readonly value: string
+  readonly caret: number
+  readonly selectionEnd: number
+}
+
 export interface BrowserKeyboardContext {
   readonly value: string
   readonly caret: number
@@ -17,6 +23,8 @@ export interface BrowserKeyboardContext {
   readonly autocapitalizeOff: boolean
   /** What the phone keyboard's dictation key slot offers for this browser field. Defaults to "dictate". */
   readonly dictationKey?: BrowserDictationKey
+  /** Text around the caret for dictation spacing, independent of smartTextDisabled; null/omitted for password or protected fields. */
+  readonly dictationText?: BrowserDictationTextContext | null
 }
 
 export interface BrowserKeyboardTarget {
@@ -50,6 +58,7 @@ const activeListeners = new Set<ActiveListener>()
 const visibleListeners = new Set<ActiveListener>()
 const dictateListeners = new Set<() => void>()
 const focusListeners = new Set<FocusListener>()
+const contextChangeListeners = new Set<(target: BrowserKeyboardTarget) => void>()
 const tapListeners = new Set<TapListener>()
 const hardwareKeyListeners = new Set<HardwareKeyListener>()
 const dictationRequestListeners = new Set<DictationRequestListener>()
@@ -57,6 +66,7 @@ const dictationRequestListeners = new Set<DictationRequestListener>()
 let phoneKeyboardActive = false
 let phoneKeyboardVisible = false
 let phoneKeyboardDictateActive = false
+let phoneFieldDictating = false
 let currentMirrorTarget: BrowserKeyboardTarget | null = null
 
 export function setPhoneKeyboardActive(active: boolean): void {
@@ -150,6 +160,18 @@ export function subscribeBrowserKeyboardFocus(listener: FocusListener): () => vo
   }
 }
 
+/** Called when an already-focused Mirror2 field changes its dictationKey or mode without re-opening or resetting the keyboard. */
+export function notifyBrowserKeyboardContextChange(target: BrowserKeyboardTarget): void {
+  for (const listener of [...contextChangeListeners]) listener(target)
+}
+
+export function subscribeBrowserKeyboardContextChange(listener: (target: BrowserKeyboardTarget) => void): () => void {
+  contextChangeListeners.add(listener)
+  return () => {
+    contextChangeListeners.delete(listener)
+  }
+}
+
 /** Called on touch/pointer tap inside a Browser canvas or Mirror2 editable control to clear hardware-hide and reopen if already focused. */
 export function notifyBrowserKeyboardTap(target: BrowserKeyboardTarget | null): void {
   for (const listener of [...tapListeners]) listener(target)
@@ -182,6 +204,14 @@ export function requestPhoneFieldDictation(request: PhoneFieldDictationRequest):
     if (listener(request) === true) accepted = true
   }
   return accepted
+}
+
+export function setPhoneFieldDictating(active: boolean): void {
+  phoneFieldDictating = active
+}
+
+export function isPhoneFieldDictating(): boolean {
+  return phoneFieldDictating
 }
 
 export function subscribePhoneFieldDictation(listener: DictationRequestListener): () => void {
