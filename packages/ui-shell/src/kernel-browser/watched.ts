@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
+import { callScreenIsCovering, onCallScreenCovering } from "../terminal-os/call-screen-cover.js"
 import { onPageScreenBlanked, pageScreenIsBlanked } from "../terminal-os/page-screen-blank.js"
 
 /** Whether a person can see an element: its document is shown, some part of it is inside the viewport and the
@@ -9,7 +10,7 @@ import { onPageScreenBlanked, pageScreenIsBlanked } from "../terminal-os/page-sc
  * Without IntersectionObserver (or a document) the viewport part stays true.
  * A `retain` element is the Tab a mounted view is showing: it stays watched while that view is hidden (another Desk, a
  * minimized window), so its stream keeps running and coming back shows the last frame at once. Only a hidden document stops it.
- * A phone's dark screen counts as a hidden document (row 1826): its web browser calls the page visible even then. */
+ * A phone's dark screen or a full-screen call sheet counts as a hidden document (row 1826): the web browser still calls the page visible. */
 export interface Watched {
   readonly value: boolean
   subscribe(listener: (watched: boolean) => void): () => void
@@ -30,7 +31,7 @@ export function watchElement(element: Element, options: WatchOptions = {}): Watc
   const document = typeof owner?.addEventListener === "function" ? owner : null
   const listeners = new Set<(watched: boolean) => void>()
   let closed = false
-  const pageShown = () => !document || !document.hidden && !pageScreenIsBlanked()
+  const pageShown = () => !document || !document.hidden && !pageScreenIsBlanked() && !callScreenIsCovering()
   let shown = pageShown(), inView = true
   let shownByAppStale = Boolean(document && (!shown || options.retain?.()))
   let shownByApp = shownByAppStale ? true : !(document && hiddenByApp(element))
@@ -50,6 +51,7 @@ export function watchElement(element: Element, options: WatchOptions = {}): Watc
   const visibility = () => { if (closed) return; shown = pageShown(); refreshHiddenByApp(); update() }
   document?.addEventListener("visibilitychange", visibility)
   const stopBlanked = document ? onPageScreenBlanked(visibility) : undefined
+  const stopCovered = document ? onCallScreenCovering(visibility) : undefined
   const View = document?.defaultView?.IntersectionObserver
   const observer = View ? new View(entries => {
     if (closed || !entries.length) return
@@ -84,6 +86,7 @@ export function watchElement(element: Element, options: WatchOptions = {}): Watc
       closed = true
       document?.removeEventListener("visibilitychange", visibility)
       stopBlanked?.()
+      stopCovered?.()
       observer?.disconnect()
       hiding?.disconnect()
       listeners.clear()

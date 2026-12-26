@@ -3,6 +3,7 @@
 import { memo, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from "react"
 import { createPortal } from "react-dom"
 
+import { enterCallScreenCover } from "../../call-screen-cover.js"
 import { useOnGlass } from "../../glass-mark.js"
 
 // A window's z-index cannot rise above a modal. Use the browser top layer and release it
@@ -35,6 +36,7 @@ export const CallScreen = memo(function CallScreen(props: ComponentProps<"dialog
     }
     fit()
     dialog.showModal()
+    const releaseCover = enterCallScreenCover()
     // Focus the call itself: one Enter or Space on the first button would decline or end it.
     if (dialog.matches("[data-incoming-call-fullscreen], [data-agent-call-fullscreen]")) dialog.focus({ preventScroll: true })
     viewport?.addEventListener("resize", fit)
@@ -45,6 +47,7 @@ export const CallScreen = memo(function CallScreen(props: ComponentProps<"dialog
       viewport?.removeEventListener("scroll", fit)
       dialog.ownerDocument.removeEventListener("visibilitychange", onVisibilityChange)
       dialog.close()
+      releaseCover()
     }
   }, [])
   return <dialog tabIndex={-1} {...props} ref={ref} className={`call-layer ${props.className ?? ""}`} onCancel={event => event.preventDefault()} />
