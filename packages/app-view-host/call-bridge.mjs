@@ -38,15 +38,25 @@ const APP_BUILTIN_ONLY_THEME_TOKENS = Object.freeze([
   'mist', 'glass', 'lens', 'body-glass', 'card-glass',
   'frost', 'edge', 'panel-edge', 'shine', 'lift',
   'frame-curve', 'pane-curve', 'button-curve', 'cut',
+  'ui-font', 'serif-font', 'mono-font',
 ]);
 export const APP_THEME_TOKENS = Object.freeze([
   ...APP_PUBLIC_THEME_TOKENS,
   ...APP_BUILTIN_ONLY_THEME_TOKENS,
 ]);
 const allowedThemeTokens = new Set(APP_THEME_TOKENS);
+const APP_FONT_THEME_TOKENS = new Set(['ui-font', 'serif-font', 'mono-font']);
 const SAFE_THEME_LOOK_PATTERN = /^[a-z0-9-]{1,48}$/;
 const SAFE_THEME_VALUE_PATTERN = /^[A-Za-z0-9#(),.%/ +-]{1,256}$/;
+const SAFE_THEME_FONT_VALUE_PATTERN = /^[A-Za-z0-9"', -]{1,256}$/;
 const UNSAFE_THEME_KEYWORD_PATTERN = /\b(?:url|import|expression|behavior|var|attr|env)\b/i;
+const MAX_THEME_FONT_FACES = 8;
+const MAX_THEME_FONT_DATA_URL_CHARS = 256 * 1024;
+const THEME_FONT_FACE_KEYS = new Set(['family', 'dataUrl', 'format', 'weight', 'unicodeRange']);
+const SAFE_FONT_FAMILY_PATTERN = /^[A-Za-z0-9 -]{1,64}$/;
+const SAFE_FONT_DATA_URL_PATTERN = /^data:font\/(?:woff2|ttf|otf);base64,[A-Za-z0-9+/]+=*$/;
+const SAFE_FONT_FORMATS = new Set(['woff2', 'truetype', 'opentype']);
+const SAFE_FONT_UNICODE_RANGE_PATTERN = /^[U+0-9A-Fa-f, -]{1,512}$/;
 
 export const MAX_METHOD_LENGTH = 256;
 export const MAX_INPUT_BYTES = 1024 * 1024;
@@ -693,8 +703,10 @@ export function readHostEvent(data) {
     return { type: HANDOFF_ABORT, handoff_id: data.handoff_id };
   }
   if (data.type === THEME) {
-    const keys = Object.keys(data).sort().join();
-    if (keys !== 'base,look,tokens,type' && keys !== 'base,tokens,type' && keys !== 'base,look,type' && keys !== 'base,type') return null;
+    const keys = Object.keys(data);
+    for (const key of keys) {
+      if (key !== 'type' && key !== 'base' && key !== 'look' && key !== 'tokens' && key !== 'fontFaces') return null;
+    }
     return readThemePayload(data);
   }
   return null;
@@ -713,6 +725,39 @@ function isSafeThemeValue(value) {
   return depth === 0;
 }
 
+function isSafeFontThemeValue(value) {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!SAFE_THEME_FONT_VALUE_PATTERN.test(trimmed) || UNSAFE_THEME_KEYWORD_PATTERN.test(trimmed)) return false;
+  let inDouble = false;
+  let inSingle = false;
+  for (let i = 0; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (ch === '"' && !inSingle) inDouble = !inDouble;
+    else if (ch === "'" && !inDouble) inSingle = !inSingle;
+  }
+  return !inDouble && !inSingle;
+}
+
+function readThemeFontFace(raw) {
+  if (!plain(raw)) return null;
+  for (const key of Object.keys(raw)) {
+    if (!THEME_FONT_FACE_KEYS.has(key)) return null;
+  }
+  if (typeof raw.family !== 'string' || !SAFE_FONT_FAMILY_PATTERN.test(raw.family.trim())) return null;
+  if (typeof raw.dataUrl !== 'string' || raw.dataUrl.length > MAX_THEME_FONT_DATA_URL_CHARS || !SAFE_FONT_DATA_URL_PATTERN.test(raw.dataUrl)) return null;
+  if (typeof raw.format !== 'string' || !SAFE_FONT_FORMATS.has(raw.format)) return null;
+  if (!Number.isInteger(raw.weight) || raw.weight < 100 || raw.weight > 900) return null;
+  let unicodeRange;
+  if (raw.unicodeRange !== undefined) {
+    if (typeof raw.unicodeRange !== 'string' || !SAFE_FONT_UNICODE_RANGE_PATTERN.test(raw.unicodeRange.trim())) return null;
+    unicodeRange = raw.unicodeRange.trim();
+  }
+  return unicodeRange !== undefined
+    ? { family: raw.family.trim(), dataUrl: raw.dataUrl, format: raw.format, weight: raw.weight, unicodeRange }
+    : { family: raw.family.trim(), dataUrl: raw.dataUrl, format: raw.format, weight: raw.weight };
+}
+
 export function readThemePayload(raw) {
   if (!plain(raw)) return null;
   if (raw.base !== 'light' && raw.base !== 'dark') return null;
@@ -725,11 +770,26 @@ export function readThemePayload(raw) {
   if (raw.tokens !== undefined) {
     if (!plain(raw.tokens)) return null;
     for (const [name, value] of Object.entries(raw.tokens)) {
-      if (!allowedThemeTokens.has(name) || !isSafeThemeValue(value)) return null;
+      if (!allowedThemeTokens.has(name)) return null;
+      const safe = APP_FONT_THEME_TOKENS.has(name) ? isSafeFontThemeValue(value) : isSafeThemeValue(value);
+      if (!safe) return null;
       tokens[name] = value.trim();
     }
   }
-  return look !== undefined ? { type: THEME, base: raw.base, look, tokens } : { type: THEME, base: raw.base, tokens };
+  let fontFaces;
+  if (raw.fontFaces !== undefined) {
+    if (!Array.isArray(raw.fontFaces) || raw.fontFaces.length > MAX_THEME_FONT_FACES) return null;
+    fontFaces = [];
+    for (const item of raw.fontFaces) {
+      const cleanFace = readThemeFontFace(item);
+      if (!cleanFace) return null;
+      fontFaces.push(cleanFace);
+    }
+  }
+  const out = { type: THEME, base: raw.base, tokens };
+  if (look !== undefined) out.look = look;
+  if (fontFaces !== undefined) out.fontFaces = fontFaces;
+  return out;
 }
 
 export function normalizeThemePayload(raw) {
@@ -740,7 +800,8 @@ export function normalizeThemePayload(raw) {
 
 /**
  * Scopes a validated theme payload to either the full built-in contract (including look ID,
- * glass washes, blur, rims, and radii) or the public third-party contract (light/dark + palette colours only).
+ * glass washes, blur, rims, radii, typography, and bundled shell font faces) or the public
+ * third-party contract (light/dark + palette colours only).
  */
 export function filterThemePayload(raw, { builtIn = false } = {}) {
   const clean = readThemePayload(raw);
@@ -753,6 +814,15 @@ export function filterThemePayload(raw, { builtIn = false } = {}) {
     }
   }
   return { type: THEME, base: clean.base, tokens: publicTokens };
+}
+
+export function fontStylesheetHref(raw) {
+  const clean = readThemePayload(raw);
+  if (!clean?.fontFaces?.length) return null;
+  const rules = clean.fontFaces.map(face =>
+    `@font-face{font-family:"${face.family}";src:url("${face.dataUrl}") format("${face.format}");font-style:normal;font-weight:${face.weight};font-display:swap;${face.unicodeRange ? `unicode-range:${face.unicodeRange};` : ''}}`,
+  );
+  return 'data:text/css;base64,' + encodeBase64(encoder.encode(rules.join('\n')));
 }
 
 export function themeStylesheetHref(raw) {

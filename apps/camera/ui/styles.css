@@ -15,7 +15,7 @@
   --cam-pane-radius: var(--chariox-pane-curve, 16px);
   --cam-btn-radius: var(--chariox-button-curve, 999px);
   --cam-stage-bg: #0f1318;
-  --cam-font: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --cam-font: var(--chariox-ui-font, "Instrument Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
 }
 
 :root[data-chariox-theme="dark"] {

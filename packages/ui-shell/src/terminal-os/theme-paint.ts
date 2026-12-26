@@ -24,10 +24,13 @@ const APP_BUILTIN_THEME_TOKEN_NAMES = [
   "mist", "glass", "lens", "body-glass", "card-glass",
   "frost", "edge", "panel-edge", "shine", "lift",
   "frame-curve", "pane-curve", "button-curve", "cut",
+  "ui-font", "serif-font", "mono-font",
 ] as const
 
+const APP_FONT_THEME_TOKEN_NAMES = new Set<string>(["ui-font", "serif-font", "mono-font"])
 const SAFE_APP_THEME_LOOK = /^[a-z0-9-]{1,48}$/
 const SAFE_APP_THEME_VALUE = /^[A-Za-z0-9#(),.%/ +-]{1,256}$/
+const SAFE_APP_THEME_FONT_VALUE = /^[A-Za-z0-9"', -]{1,256}$/
 const UNSAFE_APP_THEME_KEYWORD = /\b(?:url|import|expression|behavior|var|attr|env)\b/i
 
 function isSafeThemeValue(value: string): boolean {
@@ -39,6 +42,18 @@ function isSafeThemeValue(value: string): boolean {
     else if (ch === ")" && --depth < 0) return false
   }
   return depth === 0
+}
+
+function isSafeFontThemeValue(value: string): boolean {
+  if (!SAFE_APP_THEME_FONT_VALUE.test(value) || UNSAFE_APP_THEME_KEYWORD.test(value)) return false
+  let inDouble = false
+  let inSingle = false
+  for (let i = 0; i < value.length; i++) {
+    const ch = value[i]
+    if (ch === '"' && !inSingle) inDouble = !inDouble
+    else if (ch === "'" && !inDouble) inSingle = !inSingle
+  }
+  return !inDouble && !inSingle
 }
 
 /** Resolves CSS `light-dark(a, b)` for the active scheme while preserving nested functions. */
@@ -125,7 +140,8 @@ export function appViewThemeOf(
     if (!raw) continue
     raw = resolveVarReferences(raw, ref => resolvedTokens[ref] ?? rawOf(ref))
     raw = resolveLightDark(raw, base).trim()
-    if (isSafeThemeValue(raw)) {
+    const safe = APP_FONT_THEME_TOKEN_NAMES.has(name) ? isSafeFontThemeValue(raw) : isSafeThemeValue(raw)
+    if (safe) {
       resolvedTokens[name] = raw
     }
   }
