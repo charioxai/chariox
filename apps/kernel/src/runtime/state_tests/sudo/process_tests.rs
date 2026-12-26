@@ -54,7 +54,7 @@ async fn file(path: &Path) -> String {
         }
     })
     .await
-    .unwrap()
+    .unwrap_or_else(|_| panic!("timed out waiting for {}", path.display()))
 }
 
 fn root(f: &super::tests::Fixture) -> ProcessIdentity {
@@ -333,13 +333,17 @@ fn sudo_shell_cli_child() {
                 .await
                 .unwrap();
             loop {
-                let Some(Ok(Message::Text(text))) = socket.next().await else {
-                    continue;
-                };
-                let result: serde_json::Value = serde_json::from_str(&text).unwrap();
-                if result["request_id"] == "probe" {
-                    std::fs::write(root.join("result"), text.as_bytes()).unwrap();
-                    break;
+                match socket.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if result["request_id"] == "probe" {
+                            std::fs::write(root.join("result"), text.as_bytes()).unwrap();
+                            break;
+                        }
+                    }
+                    Some(Ok(_)) => continue,
+                    Some(Err(error)) => panic!("probe socket error: {error}"),
+                    None => panic!("probe socket closed before response"),
                 }
             }
         });
@@ -1617,12 +1621,16 @@ fn agent_cover_background_child() {
                 .unwrap();
                 socket.send(Message::Text(frame.into())).await.unwrap();
                 let text = loop {
-                    let Some(Ok(Message::Text(text))) = socket.next().await else {
-                        continue;
-                    };
-                    let result: serde_json::Value = serde_json::from_str(&text).unwrap();
-                    if result["request_id"] == "probe" {
-                        break text;
+                    match socket.next().await {
+                        Some(Ok(Message::Text(text))) => {
+                            let result: serde_json::Value = serde_json::from_str(&text).unwrap();
+                            if result["request_id"] == "probe" {
+                                break text;
+                            }
+                        }
+                        Some(Ok(_)) => continue,
+                        Some(Err(error)) => panic!("background probe socket error: {error}"),
+                        None => panic!("background probe socket closed before response"),
                     }
                 };
                 let partial = root.join(format!("{label}-result.partial"));
@@ -1656,6 +1664,11 @@ async fn from_background(
 /// has none; the cover ends with the agent's run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_owners_agent_covers_its_background_command_through_the_kernel_socket() {
+    // Sibling tests in the shared binary call `shutdown_cleanup()`, which records a process-wide
+    // `process_resources::end_owner(None, None)`. That makes `hand_jobs_to_agent()` see its owner
+    // as ended during `remove_run()` and tear down the detached `covered` child before the final
+    // probes run (row 2189). Isolate this test in its own process.
+    crate::test_support::isolated_env_test!();
     let scratch = ShellDrillScratch::new();
     let root = scratch.path();
     let executable = std::env::current_exe().unwrap();
