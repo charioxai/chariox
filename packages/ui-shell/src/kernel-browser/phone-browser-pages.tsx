@@ -217,6 +217,7 @@ warmHeadStyle("phone-browser-pages", phoneBrowserStyles)
 
 export function PhoneBrowserPages({
   addressRef,
+  onAddressNode,
   url,
   editing,
   loading,
@@ -238,6 +239,7 @@ export function PhoneBrowserPages({
   onCloseTab,
 }: {
   addressRef: RefObject<HTMLInputElement | null>
+  onAddressNode?: ((node: HTMLInputElement | null) => void) | undefined
   url: string
   editing: boolean
   loading: boolean
@@ -265,6 +267,8 @@ export function PhoneBrowserPages({
   const swallowedSwipe = useRef(false)
   const tileDrag = useRef<{ id: number; x: number; y: number; tile: HTMLElement; tabId: string; locked: boolean; width: number } | null>(null)
   const [portal, setPortal] = useState<{ target: HTMLElement | null; active: boolean }>({ target: null, active: false })
+  const computePortalRef = useRef<(() => void) | null>(null)
+  const typedSinceFocusRef = useRef(false)
   useHeadStyle("phone-browser-pages", phoneBrowserStyles)
 
   useLayoutEffect(() => {
@@ -283,10 +287,11 @@ export function PhoneBrowserPages({
       const active = Boolean(target && !hidden && focused && tileFocused)
       setPortal(prev => prev.target === target && prev.active === active ? prev : { target, active })
     }
+    computePortalRef.current = compute
     compute()
-    if (!shell) return
+    if (!shell) return () => { computePortalRef.current = null }
     const Observer = el.ownerDocument.defaultView?.MutationObserver ?? globalThis.MutationObserver
-    if (!Observer) return
+    if (!Observer) return () => { computePortalRef.current = null }
     const observer = new Observer(compute)
     // Observe only direct bar host / shell child changes and our own ancestor chain instead of subtree: true on .shell.
     const barHost = shell.querySelector<HTMLElement>(":scope > .phone-bar-host")
@@ -295,8 +300,14 @@ export function PhoneBrowserPages({
     for (let node: HTMLElement | null = el.parentElement; node && node !== shell; node = node.parentElement) {
       observer.observe(node, { attributes: true, attributeFilter: ["data-focused", "class", "hidden", "inert"] })
     }
-    return () => observer.disconnect()
+    return () => { computePortalRef.current = null; observer.disconnect() }
   }, [])
+  // Row 2465: when the tab sheet closes, PhoneSheetControls clears `inert` in its layout cleanup;
+  // recompute portal activity synchronously in the same commit instead of waiting for a MutationObserver microtask
+  // so the portaled address field mounts and takes focus before Overlay/PhoneSheet focus-return or the first keystroke.
+  useLayoutEffect(() => {
+    if (!open) computePortalRef.current?.()
+  }, [open])
 
   useLayoutEffect(() => {
     const target = portal.target
@@ -548,7 +559,10 @@ export function PhoneBrowserPages({
       }}
     >
       <input
-        ref={addressRef}
+        ref={node => {
+          addressRef.current = node
+          onAddressNode?.(node)
+        }}
         className="kernel-browser-omnibox"
         aria-label="Browser address"
         placeholder="Search or enter URL"
@@ -561,12 +575,26 @@ export function PhoneBrowserPages({
         tabIndex={editing ? 0 : -1}
         value={editing ? url : shown}
         onFocus={event => {
+          typedSinceFocusRef.current = false
           onUrlFocus(Boolean(url))
           const field = event.currentTarget
-          queueMicrotask(() => { if (field.ownerDocument.activeElement === field) field.select() })
+          // Select the current URL on tap-to-edit (after React commits the full URL over compact `shown`),
+          // while skipping selection if the user already typed or focused an empty New-tab address bar.
+          const hadUrl = Boolean(url)
+          queueMicrotask(() => {
+            if (field.ownerDocument.activeElement === field && hadUrl && !typedSinceFocusRef.current && field.value) {
+              field.select()
+            }
+          })
         }}
-        onBlur={() => onUrlBlur()}
-        onChange={event => onUrlChange(event.target.value)}
+        onBlur={() => {
+          typedSinceFocusRef.current = false
+          onUrlBlur()
+        }}
+        onChange={event => {
+          typedSinceFocusRef.current = true
+          onUrlChange(event.target.value)
+        }}
         onKeyDown={event => {
           if (event.key === "Enter" && !event.nativeEvent.isComposing) {
             event.preventDefault()
