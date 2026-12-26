@@ -6,6 +6,15 @@ import { useEffect, useLayoutEffect, type RefObject } from "react"
 /** The menus whose rows open a second level: the pane's options and the Room panel's agent details, as the prototype's `compact` choices. */
 export const submenuParents = ".agent-options-menu, .session-flyout-panel, .prompt-plus-menu"
 
+/** True when a matched modal or sheet is still interactive, not hidden, inert, or animating out (`data-leaving`). */
+function isActiveModal(element: Element): boolean {
+  if (element.closest("[data-leaving], [inert], [hidden]")) return false
+  for (let at: Element | null = element; at; at = at.parentElement) {
+    if ("inert" in at && (at as HTMLElement).inert) return false
+  }
+  return true
+}
+
 /** True when CSS owns fixed bottom-sheet geometry for this menu: its PhoneSheet marks it before the menu is placed. A menu without one is placed at its control, on a phone too. */
 export function isPhoneSheetMenu(menu: HTMLElement): boolean {
   return menu.hasAttribute("data-phone-sheet")
@@ -114,7 +123,7 @@ export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLEle
       if (event.defaultPrevented || ((event.key === "Escape" || event.key === "Tab") && anchor.contains(doc.activeElement) && (doc.activeElement as Element)?.matches("input, textarea, select, [contenteditable=true]"))) return
       // A phone sheet owns Tab throughout, including while its anchored choices are open.
       if (event.key === "Tab" && panel.current?.hasAttribute("data-phone-sheet")) return
-      const modal = [...doc.querySelectorAll(".shell-overlay > [aria-modal='true']")].at(-1)
+      const modal = [...doc.querySelectorAll(".shell-overlay > [aria-modal='true']")].filter(isActiveModal).at(-1)
       if (modal && !modal.contains(anchor) && !modal.contains(panel.current)) return
       const dialog = (event.target as Element | null)?.closest?.('[role="dialog"]')
       if (dialog && dialog !== panel.current && panel.current?.contains(dialog)) return
@@ -160,7 +169,7 @@ export function useMenuKeys(anchor: HTMLElement | null, panel: RefObject<HTMLEle
     doc.addEventListener("pointerdown", outside, { passive: true }); doc.addEventListener("keydown", key, true)
     return () => {
       doc.removeEventListener("pointerdown", outside); doc.removeEventListener("keydown", key, true)
-      const modal = [...doc.querySelectorAll(".shell-overlay > [aria-modal='true'], [data-phone-sheet]")].at(-1)
+      const modal = [...doc.querySelectorAll(".shell-overlay > [aria-modal='true'], [data-phone-sheet]")].filter(isActiveModal).at(-1)
       if (!dismissedOutside && !panel.current?.isConnected && doc.activeElement === doc.body && !opener.closest(".shell[data-phone-window='true'] .dock") && (!modal || modal.contains(opener))) opener.focus({ preventScroll: true })
     }
   }, [anchor, panel, close, navigation, returnFocus])
