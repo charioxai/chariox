@@ -1433,7 +1433,7 @@ export const shellUiDeclarations = [
   },
   {
     "name": "room.view_select",
-    "description": "Focus a view inside a Room window (agents, workflows, collaborators, sub-agents, or an open view such as browser, terminal, files, vault, history, extensions, notifications, slices).",
+    "description": "Focus a view inside a Room window (agents, workflows, collaborators, sub-agents, or an open view such as browser, terminal, files, history, extensions, slices).",
     "inputSchema": {
       "type": "object",
       "properties": {
@@ -1471,10 +1471,8 @@ export const shellUiDeclarations = [
             "browser",
             "terminal",
             "files",
-            "vault",
             "history",
             "extensions",
-            "notifications",
             "slices"
           ]
         }
@@ -1502,10 +1500,8 @@ export const shellUiDeclarations = [
             "browser",
             "terminal",
             "files",
-            "vault",
             "history",
             "extensions",
-            "notifications",
             "slices"
           ]
         }
