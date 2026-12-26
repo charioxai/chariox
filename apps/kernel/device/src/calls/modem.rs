@@ -308,6 +308,7 @@ pub struct MmcliModemBackend {
     timeout: Duration,
     qmi_voice: Option<Arc<dyn QmiVoiceTransport>>,
     qmi_bindings: Arc<Mutex<BTreeMap<String, ModemQmiBinding>>>,
+    sim_home_mccs: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl std::fmt::Debug for MmcliModemBackend {
@@ -340,6 +341,7 @@ impl MmcliModemBackend {
             timeout: DEFAULT_MMCLI_TIMEOUT,
             qmi_voice,
             qmi_bindings: Arc::new(Mutex::new(BTreeMap::new())),
+            sim_home_mccs: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -349,6 +351,7 @@ impl MmcliModemBackend {
             timeout,
             qmi_voice: None,
             qmi_bindings: Arc::new(Mutex::new(BTreeMap::new())),
+            sim_home_mccs: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -362,6 +365,7 @@ impl MmcliModemBackend {
             timeout,
             qmi_voice: Some(qmi_voice),
             qmi_bindings: Arc::new(Mutex::new(BTreeMap::new())),
+            sim_home_mccs: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
@@ -965,15 +969,27 @@ impl ModemBackend for MmcliModemBackend {
             if validate_numeric_object_id(&sim_id, "sim").is_err() {
                 return Ok(None);
             }
+            if let Ok(cache) = self.sim_home_mccs.lock() {
+                if let Some(cached) = cache.get(&sim_id) {
+                    return Ok(Some(cached.clone()));
+                }
+            }
             let timeout = self.timeout.min(Duration::from_secs(2));
             let stdout = match self
-                .run_mmcli_with_timeout(vec!["-J".to_string(), "-i".to_string(), sim_id], timeout)
+                .run_mmcli_with_timeout(
+                    vec!["-J".to_string(), "-i".to_string(), sim_id.clone()],
+                    timeout,
+                )
                 .await
             {
                 Ok(stdout) => stdout,
                 Err(_) => return Ok(None),
             };
-            Ok(parse_sim_home_mcc_json(&stdout))
+            let mcc = parse_sim_home_mcc_json(&stdout);
+            if let (Some(mcc_val), Ok(mut cache)) = (mcc.as_ref(), self.sim_home_mccs.lock()) {
+                cache.insert(sim_id, mcc_val.clone());
+            }
+            Ok(mcc)
         })
     }
 
