@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 
 const ORIGINAL_TOOL_ID: &str = "original-run";
@@ -27,7 +29,7 @@ fn original_tool_rows(history: &Value) -> Vec<Value> {
 
 #[tokio::test]
 async fn steering_preserves_the_original_agents_run_result_in_history() {
-    let scratch = std::env::temp_dir().join(format!("st-agg-{}", std::process::id()));
+    let scratch = TestTempDir::new("st-agg");
     let record = scratch.join("record");
     std::fs::create_dir_all(&record).unwrap();
     std::fs::write(record.join("steer-tool"), "").unwrap();

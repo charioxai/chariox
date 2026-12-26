@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: Chariox contributors
+# SPDX-License-Identifier: AGPL-3.0-only
 # Release gate: a planned upgrade (hot reload) keeps every agent running.
 #
 # Starts the PREVIOUS release's kernel on a COPY of a live kernel's databases, with a running Claude
@@ -106,7 +108,7 @@ systemd-run --unit="$unit" --slice=hot-handover-drill.slice --collect --wait --p
   env -i PATH=/usr/bin:/bin HOME="$out/tmp" TMPDIR="$out/tmp" \
     CHARIOX_HOT_RELOAD_KERNEL="$previous" \
     CHARIOX_HOT_RELOAD_UPGRADE_TO="$candidate" \
-    CHARIOX_HOT_RELOAD_HOME="$home_path" CHARIOX_HOT_RELOAD_KEEP=1 \
+    CHARIOX_HOT_RELOAD_HOME="$home_path" CHARIOX_KEEP_TEST_TEMP=1 \
     CHARIOX_HOT_RELOAD_CAPTURE="$out/handover-captured.json" \
     CHARIOX_HOT_RELOAD_MEASURE="$out/measure.json" \
     "$test_binary" a_codex_turn_continues_beside_a_running_claude_turn --exact --test-threads=1 --nocapture \
