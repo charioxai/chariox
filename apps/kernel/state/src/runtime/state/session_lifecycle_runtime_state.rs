@@ -877,10 +877,15 @@ impl KernelRuntimeState {
         {
             return Err(DaemonError::MachineRequest { code: "agent_deadline_requires_executor".into(), message: "an agent with a agent deadline must stay on its executing kernel; start a new agent on the worker".into() });
         }
+        // Bind a displayed label before slice admission and keep that same identity
+        // through a deferred Move, even if the directory changes during the turn.
+        let (_, kernels) = self.owned.notification_inventory_projection.snapshot();
+        let machine_ref = crate::runtime::kernel_gateway::names::move_target(&kernels, machine_ref)
+            .map_err(|error| crate::agent_move::error(error.message()))?;
         let slice_admission = self
             .guard_slice_execution(
                 Some(session_id),
-                [(None, Some(machine_ref))],
+                [(None, Some(machine_ref.as_str()))],
                 "agent.move_remote",
             )
             .await?;
@@ -893,7 +898,7 @@ impl KernelRuntimeState {
         let target_slice_id = target_slice_id.clone();
         let worker_ref = match target_slice_id.as_deref() {
             Some(slice_id) => self.resolve_slice_worker_kernel_ref(slice_id).await?,
-            None => machine_ref.to_string(),
+            None => machine_ref,
         };
         self.move_agent_transaction(session_id, local_agent, Some(worker_ref))
             .await

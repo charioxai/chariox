@@ -751,10 +751,17 @@ impl CommandRouter {
 fn parse_kernel_request(
     arguments: &serde_json::Value,
 ) -> Result<crate::local::LocalDaemonRequest, DaemonError> {
-    serde_json::from_value(arguments.get("request").cloned().ok_or_else(|| {
-        crate::runtime::kernel_access::error("kernel_request needs request")
-    })?)
-    .map_err(|error| {
+    let mut request = arguments
+        .get("request")
+        .cloned()
+        .ok_or_else(|| crate::runtime::kernel_access::error("kernel_request needs request"))?;
+    // The tool may express no arguments as an empty object. Keep the daemon's unit shape.
+    if let Some(args) = request.get_mut("ListRemoteMachines") {
+        if args.as_object().is_some_and(|fields| fields.is_empty()) {
+            *args = serde_json::Value::Null;
+        }
+    }
+    serde_json::from_value(request).map_err(|error| {
         crate::runtime::kernel_access::error(format!(
             "invalid kernel request ({}): use externally tagged JSON in request, for example {{\"AliasSession\":{{\"session_id\":\"SESSION_ID\",\"alias\":\"new-name\"}}}}; do not use method/params or type fields",
             request_shape_problem(&error)
@@ -834,6 +841,24 @@ fn parse_kernel_target(
 #[cfg(test)]
 mod tests {
     use super::parse_kernel_request;
+
+    #[test]
+    fn row_2417_list_remote_machines_accepts_empty_arguments_and_rejects_fields() {
+        for args in [serde_json::json!({}), serde_json::Value::Null] {
+            let request = parse_kernel_request(&serde_json::json!({
+                "request": {"ListRemoteMachines": args}
+            }))
+            .expect("list machines takes no arguments");
+            assert_eq!(
+                serde_json::to_value(request).unwrap(),
+                serde_json::json!({"ListRemoteMachines":null})
+            );
+        }
+        assert!(parse_kernel_request(&serde_json::json!({
+            "request": {"ListRemoteMachines": {"typo":1}}
+        }))
+        .is_err());
+    }
 
     #[test]
     fn a_misshapen_kernel_request_says_what_is_wrong_with_it() {
