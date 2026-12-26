@@ -9034,3 +9034,99 @@ test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Ru
   mirror.adoptLeavingPushed(stream, { scroll: [0, 300], ops: [{ op: 'scroll', id: 'n1', scroll: [0, 50] }] });
   assert.deepEqual(ended, [null, 'n1'], 'adoptLeavingPushed must end direct leases on both root and container scroll');
 });
+
+test('Row 2430: Mirror2 observer marks password inputs with inert chariox-password="1", strips untrusted chariox-password, and updates on type toggle', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  let observerCb = null;
+  class FakeMutationObserver {
+    constructor(cb) { observerCb = cb; }
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  class FakeDOMMatrixReadOnly { constructor() { this.is2D = true; this.a = 1; this.b = 0; this.c = 0; this.d = 1; } }
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', opacity: '1', position: 'static', overflowX: 'visible', overflowY: 'visible',
+    transform: 'none', perspective: 'none', filter: 'none', backdropFilter: 'none', rotate: 'none', scale: 'none', translate: 'none',
+    contain: 'none', willChange: 'auto', contentVisibility: 'visible', mixBlendMode: 'normal', fontFamily: 'sans-serif',
+    paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
+    borderLeftWidth: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px',
+  };
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'pw-test',
+    baseURI: 'https://pw.example/', location: { href: 'https://pw.example/', hash: '' },
+    styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    activeElement: null, addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+    visibilityState: 'visible', fullscreenElement: null,
+  };
+  const allNodes = [];
+  const makeEl = (tag, attrMap, parent) => {
+    const map = new Map(Object.entries(attrMap ?? {}));
+    const node = {
+      nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      get attributes() { return [...map.entries()].map(([name, value]) => ({ name, value })); },
+      childNodes: [], children: [], validity: { customError: false }, validationMessage: '',
+      parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null,
+      ownerDocument: doc, isConnected: true, assignedSlot: null, shadowRoot: null,
+      value: '', checked: false, selectedIndex: -1, selectionStart: 0, selectionEnd: 0,
+      get type() { return (map.get('type') ?? 'text').toLowerCase(); },
+      setAttr(k, v) { if (v === null) map.delete(k); else map.set(k, v); },
+      getAttribute: (k) => (map.has(k) ? map.get(k) : null),
+      hasAttribute: (k) => map.has(k),
+      getRootNode: () => doc,
+      getBoundingClientRect: () => ({ x: 0, y: 0, left: 0, top: 0, width: 200, height: 32, right: 200, bottom: 32 }),
+      matches: () => false, querySelectorAll: () => [], _style: { ...defaultStyle },
+    };
+    if (parent) { parent.childNodes.push(node); parent.children.push(node); }
+    allNodes.push(node);
+    return node;
+  };
+  const html = makeEl('html', {}, null);
+  const body = makeEl('body', {}, html);
+  const pw = makeEl('input', { id: 'pw', type: 'password' }, body);
+  const spoof = makeEl('input', { id: 'spoof', type: 'text', 'chariox-password': '1' }, body);
+  doc.documentElement = html; doc.body = body; doc.childNodes = [html]; html.parentNode = doc;
+  doc.getElementsByTagName = () => allNodes;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    DOMMatrixReadOnly: FakeDOMMatrixReadOnly, AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    ShadowRoot: function ShadowRoot() {}, devicePixelRatio: 1, innerWidth: 390, innerHeight: 684, scrollX: 0, scrollY: 0,
+    getComputedStyle: (el) => el._style ?? defaultStyle,
+    addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout, performance: { now: () => 0 },
+  };
+  win.window = win; win.top = win; win.parent = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), { ...win, globalThis: win, window: win, document: doc });
+  const obs = win.__charioxMirror2.get('s-pw');
+  try {
+    const snap = JSON.parse(JSON.stringify(obs.snapshot()));
+    const byId = new Map(snap.nodes.filter(n => n.attrs?.id).map(n => [n.attrs.id, n]));
+    const pwRec = byId.get('pw');
+    const spoofRec = byId.get('spoof');
+    assert.equal(pwRec.attrs.type, 'text', 'password input still travels as type="text"');
+    assert.equal(pwRec.attrs['chariox-password'], '1', 'password input carries inert chariox-password="1"');
+    assert.equal(spoofRec.attrs['chariox-password'], undefined, 'untrusted page chariox-password attribute on text input is stripped');
+
+    // Dynamic "Show password" toggle: type="password" -> type="text" re-serializes without chariox-password.
+    pw.setAttr('type', 'text');
+    observerCb([{ type: 'attributes', target: pw, attributeName: 'type' }]);
+    const showDelta = JSON.parse(JSON.stringify(obs.drain()));
+    const shownNode = showDelta.ops.flatMap(o => o.nodes ?? []).find(n => n.attrs?.id === 'pw');
+    assert.ok(shownNode, 'toggling input type password -> text re-serializes input node');
+    assert.equal(shownNode.attrs['chariox-password'], undefined, 'shown password input omits chariox-password');
+
+    // Dynamic hide toggle: type="text" -> type="password" re-serializes with chariox-password="1".
+    pw.setAttr('type', 'password');
+    observerCb([{ type: 'attributes', target: pw, attributeName: 'type' }]);
+    const hideDelta = JSON.parse(JSON.stringify(obs.drain()));
+    const hiddenNode = hideDelta.ops.flatMap(o => o.nodes ?? []).find(n => n.attrs?.id === 'pw');
+    assert.ok(hiddenNode, 'toggling input type text -> password re-serializes input node');
+    assert.equal(hiddenNode.attrs.type, 'text', 'hidden password input still travels as type="text"');
+    assert.equal(hiddenNode.attrs['chariox-password'], '1', 'hidden password input restores chariox-password="1"');
+  } finally {
+    obs.dispose();
+  }
+});

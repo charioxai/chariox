@@ -588,7 +588,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const SHADOW_HOSTS = new Set('article aside blockquote body div footer h1 h2 h3 h4 h5 h6 header main nav p section span'.split(' '));
     const SVG_TAGS = new Set('svg g path circle ellipse rect line polyline polygon text tspan textPath use defs symbol clipPath mask marker pattern linearGradient radialGradient stop title desc a image switch view filter feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence style'.split(' '));
     const MATH_TAGS = new Set('math mi mo mn ms mtext mrow mfrac msqrt mroot msub msup msubsup munder mover munderover mtable mtr mtd mspace mstyle mpadded mphantom menclose semantics annotation merror'.split(' '));
-    const DENY_ATTR = new Set('src srcset href xlink:href action formaction srcdoc ping data codebase nonce integrity poster background lowsrc dynsrc manifest autofocus target download http-equiv is sizes imagesrcset imagesizes chariox-target chariox-undefined chariox-href chariox-src chariox-density chariox-intrinsic chariox-sizes chariox-wheel'.split(' '));
+    const DENY_ATTR = new Set('src srcset href xlink:href action formaction srcdoc ping data codebase nonce integrity poster background lowsrc dynsrc manifest autofocus target download http-equiv is sizes imagesrcset imagesizes chariox-target chariox-undefined chariox-href chariox-src chariox-density chariox-intrinsic chariox-sizes chariox-wheel chariox-password'.split(' '));
     // Attribute denylist (audit 2026-10-10): every other attribute travels. Names the UA renders or
     // exposes keep values up to 64 KB; any other value up to 1 KB. Credential-like names never travel.
     const RENDERED = new Set('class id style title lang dir hidden tabindex role alt for placeholder width height colspan rowspan span type value checked selected disabled readonly multiple open start reversed size rows cols wrap label popover inert contenteditable slot part exportparts href align valign bgcolor border cellpadding cellspacing color face nowrap hspace vspace clear noshade frame rules text link vlink alink compact abbr scope summary datetime cite min max low high optimum media headers'.split(' '));
@@ -1712,7 +1712,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         // login form input[type=text] rules); drop unknown types (e.g. type="query") instead of fabricating
         // type="text", which would falsely match input[type=text] selectors.
         const lowered = attrs.type.toLowerCase();
-        if (lowered === 'password') attrs.type = 'text';
+        if (lowered === 'password') { attrs.type = 'text'; attrs['chariox-password'] = '1'; }
         else if (!INPUT_TYPES.has(lowered)) delete attrs.type;
       }
       const waapi = waapiByNode.get(node);
@@ -2680,6 +2680,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (node.namespaceURI === HTML && node.localName === 'input' && node.type === 'image' && names.has('src')) imageOp(node, id, ops, inputImageKey(node));
         const attrs = attributes(node, node.baseURI, imgChoice);
         if (image) { densityOp(id, attrs, ops); intrinsicOp(id, attrs, ops); if (names.has('sizes')) ops.push({ op: 'attr', id, name: 'chariox-sizes', value: attrs['chariox-sizes'] ?? null }); }
+        if (node.namespaceURI === HTML && node.localName === 'input' && (names.has('type') || names.has('chariox-password'))) ops.push({ op: 'attr', id, name: 'chariox-password', value: attrs['chariox-password'] ?? null });
         for (const name of names) {
           if (name === 'href' || name === 'xlink:href') {
             // An SVG image's external URL travels as a resource key (the viewer sets href to the bytes); a

@@ -42,7 +42,7 @@ import { FontSubsets, needsFontGlyphs } from './kernel-browser-font-subset.mjs';
 
 const NON_GLYPH_ATTRS = new Set([
   'aria-valuenow', 'aria-valuetext', 'aria-valuemin', 'aria-valuemax',
-  'chariox-density', 'chariox-intrinsic', 'chariox-wheel',
+  'chariox-density', 'chariox-intrinsic', 'chariox-wheel', 'chariox-password',
 ]);
 const STYLE_GLYPH_PATTERN = /(?:^|[;\s])(?:content\s*:|--)/i;
 export function opsMayNeedFontGlyphs(ops) {
