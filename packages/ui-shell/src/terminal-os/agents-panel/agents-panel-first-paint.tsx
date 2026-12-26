@@ -6,7 +6,7 @@
 // Project. Search, filters and menus come with the chunk; when its download failed, the panel says so and offers a reload.
 import { SettingButton } from "../../design-system/SettingButton.js"
 import { memo } from "react"
-import { agentsPanelView, narrowFilters, personAgentKey, sortAssistants, type AgentSearchHit, type AgentsPanelChoices, type AgentsPanelProjectRef, type AgentsPanelRoomRef, type PersonAgentRow, type PersonAgents, type PersonAgentStatus, type PersonAssistantRow } from "@chariox/terminal-domain"
+import { agentsPanelView, assistantKey, defaultAssistantOf, narrowFilters, personAgentKey, sortAssistants, type AgentSearchHit, type AgentsPanelChoices, type AgentsPanelProjectRef, type AgentsPanelRoomRef, type PersonAgentRow, type PersonAgents, type PersonAgentStatus, type PersonAssistantRow } from "@chariox/terminal-domain"
 import { ActionControl } from "../action-control.js"
 import { ChunkLoadFailed } from "../chunk-load-failed.js"
 import { AgentRow, AssistantsMenuSection, CompactFilter, filterSummaries, PanelTop, RoomsSectionHeader, rowPlace, SectionTitle } from "./agents-panel-parts.js"
@@ -45,6 +45,8 @@ export const AgentsPanelFirstPaint = memo(function AgentsPanelFirstPaint({ agent
   const filters = narrowFilters(agents, choices.filters)
   const view = agentsPanelView(agents, filters, choices.group, { query: "", hits: noHits })
   const shownAssistants = sortAssistants(assistants)
+  const defaultAssistant = defaultAssistantOf(assistants)
+  const defaultAssistantKey = defaultAssistant ? assistantKey(defaultAssistant) : null
   const roomAgentCount = view.sections.reduce((total, section) => total + (section.hidden ? 0 : section.rows.length), 0)
   const chosen = filters.machines.length + filters.projects.length + filters.rooms.length
   const chip = view.show.machine || view.show.room
@@ -58,6 +60,7 @@ export const AgentsPanelFirstPaint = memo(function AgentsPanelFirstPaint({ agent
         machineFiltered={false}
         machineMenuOpen={false}
         selectedKey={selectedAssistant}
+        defaultAssistantKey={defaultAssistantKey}
         emptyText={assistants.length === 0 ? "No assistants yet." : null}
         onCreate={open.newAssistant}
         onOpen={open.assistant}
