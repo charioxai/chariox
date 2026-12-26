@@ -2,7 +2,8 @@ import { createHash, randomUUID } from "node:crypto"
 import WebSocket from "ws"
 import {createRelayKeypair, encryptRelayPayload, decryptRelayPayload, type EncryptedRelayPayload, type RelayKeypair} from "./browser-relay-crypto.js"
 import { relayPublicKeyFromPrivateKey } from "./relay-crypto.js"
-import { RelayFrameReceiver, relayTransportUrl } from "./relay-frame-transport.js"
+import { RelayFrameReceiver, isSecureRelayUrl, relayTransportUrl } from "./relay-frame-transport.js"
+export { isSecureRelayUrl } from "./relay-frame-transport.js"
 
 export type AgentTriggerRelayBootstrap = { relayUrl: string; relayToken: string; relayTokenExpiresAt: string | Date; target: { daemonId?: string; kernelRef: string } }
 type Pending = { resolve(value: unknown): void; reject(error: Error): void; lost(): Error; timer: ReturnType<typeof setTimeout> }
@@ -31,19 +32,6 @@ export async function relayKeypairFromPrivateKey(privateKey: Uint8Array): Promis
   const point = Buffer.from(publicKeyBase64, "base64")
   const jwk = { kty: "EC", crv: "P-256", d: Buffer.from(privateKey).toString("base64url"), x: point.subarray(1, 33).toString("base64url"), y: point.subarray(33, 65).toString("base64url") }
   return { privateKey: await crypto.subtle.importKey("jwk", jwk, { name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]), publicKeyBase64 }
-}
-
-/** A relay is reached over wss://; a relay on this machine (self-hosted, loopback) may use ws://. */
-export function isSecureRelayUrl(value: string): boolean {
-  if (typeof value !== "string") return false
-  try {
-    const url = new URL(value)
-    if (!url.hostname || url.username || url.password) return false
-    if (url.protocol === "wss:") return true
-    return url.protocol === "ws:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)
-  } catch {
-    return false
-  }
 }
 
 /** A request is sent once. A lost reply must never replay an HTTP firing. */

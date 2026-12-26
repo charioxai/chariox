@@ -3,11 +3,9 @@
 import Fastify from "fastify"
 import type { FastifyReply, FastifyRequest } from "fastify"
 import { timingSafeEqual } from "node:crypto"
-import { readFile, readdir } from "node:fs/promises"
-import { dirname, join } from "node:path"
-import { fileURLToPath } from "node:url"
 import type { ServerResponse } from "node:http"
 import { AgentTriggerClient } from "./agent-trigger-client.js"
+import { servePageAssets } from "./agent-trigger-assets.js"
 import { installRawBodyParsers } from "./publication-raw-body-parsers.js"
 import { agentTriggerPage, agentTriggerErrorPage } from "./agent-trigger-page.js"
 import { foreignRequestReason } from "./agent-trigger-origin-guard.js"
@@ -31,16 +29,7 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
   const base = options.base ?? `/${ingress}/`
   const app = Fastify({ bodyLimit: 65_536, logger: false })
   installRawBodyParsers(app)
-  const assets = new Map<string, Buffer>()
-  const assetRoot = join(dirname(fileURLToPath(import.meta.url)), "agent-trigger-assets")
-  async function readAssets(path: string, prefix = "") {
-    for (const file of await readdir(path, { withFileTypes: true })) {
-      const name = prefix + file.name
-      if (file.isDirectory()) await readAssets(join(path, file.name), name + "/")
-      else assets.set(name, await readFile(join(path, file.name)))
-    }
-  }
-  await readAssets(assetRoot)
+  await servePageAssets(app, base + "assets/")
   // Every page gets a read of its own: the kernel gives it that visitor's requests and answers, and only a changed page is sent.
   type Viewer = { response: ServerResponse; visitor: string | undefined; sent: string; working: boolean; blocked: boolean; pending: boolean; reading: boolean; timer?: ReturnType<typeof setTimeout> }
   const viewers = new Set<Viewer>()
@@ -128,13 +117,7 @@ export async function buildAgentTriggerServer(client: Pick<AgentTriggerClient, "
   })
   // For the kernel that started this gateway. It asks by the trigger's id, which is no secret.
   app.get(readiness, async () => ({ trigger_id: client.triggerId }))
-  app.get(base + "assets/*", async (request, reply) => {
-    const name = (request.params as { "*": string })["*"]
-    const bytes = assets.get(name)
-    if (!bytes) return reply.code(404).send({ error: "not found" })
-    const type = name.endsWith(".css") ? "text/css" : name.endsWith(".woff2") ? "font/woff2" : name.endsWith(".woff") ? "font/woff" : name.endsWith(".ttf") ? "font/ttf" : "text/javascript"
-    return reply.type(type).send(bytes)
-  })
+  app.get(base + "health", async () => ({ ingress_id: ingress }))
   const viewer = async (request: FastifyRequest, reply: FastifyReply) => {
     const visitor = request.method === "HEAD" ? undefined : await client.open(visitorOf(request))
     const conversation = await client.conversation(visitor)

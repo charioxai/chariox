@@ -125,6 +125,10 @@ pub struct UpdateAgentTriggerRequest {
     /// names here change; an unknown one refuses the whole request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visitor_access: Option<std::collections::BTreeMap<String, bool>>,
+    /// Protocol 1111: strangers may open this HTTP trigger's public address. Off until the owner
+    /// (or the owner's own agent) opens it; Room collaborators are refused.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_to_everybody: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +187,8 @@ pub enum AgentTriggerInvocation {
     /// Protocol 1079: this agent cannot be kept apart from its owner's files, so it answers no
     /// visitor. A program is never refused this way.
     VisitorsRefused,
+    /// Protocol 1111: strangers have sent this address all the requests it takes in one day.
+    LimitReached,
     /// The input does not match the trigger's input schema; nothing was delivered.
     InvalidInput {
         message: String,

@@ -265,6 +265,14 @@ pub struct AgentTrigger {
     /// agent hears each run once, and the listener comes back when the responsible changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replaced_listener: Option<ReplacedListener>,
+    /// Protocol 1111: strangers may open this HTTP trigger's public address. Off until the owner
+    /// turns it on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    open_to_everybody: bool,
+    /// Protocol 1111: the address strangers open, as Cloud gave it out. It stays the same when the
+    /// owner shuts it and opens it again; a machine that is not linked has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    public_url: Option<String>,
     #[serde(skip)]
     dispatch_in_flight: bool,
     #[serde(skip)]
@@ -306,6 +314,8 @@ impl AgentTrigger {
             dispatch_generation: 0,
             responsible_for: None,
             replaced_listener: None,
+            open_to_everybody: false,
+            public_url: None,
         })
     }
 
@@ -346,6 +356,8 @@ impl AgentTrigger {
             dispatch_generation: 0,
             responsible_for: None,
             replaced_listener: None,
+            open_to_everybody: false,
+            public_url: None,
         }
     }
 
@@ -388,6 +400,8 @@ impl AgentTrigger {
             dispatch_generation: 0,
             responsible_for: None,
             replaced_listener: None,
+            open_to_everybody: false,
+            public_url: None,
         }
     }
 
@@ -419,6 +433,23 @@ impl AgentTrigger {
             AgentTriggerSource::Http { ingress_id, .. } => Some(ingress_id),
             _ => None,
         }
+    }
+
+    pub fn open_to_everybody(&self) -> bool {
+        self.open_to_everybody
+    }
+
+    pub fn public_url(&self) -> Option<&str> {
+        self.public_url.as_deref()
+    }
+
+    pub fn set_public_url(&mut self, url: Option<String>) {
+        self.public_url = url;
+    }
+
+    /// Only an HTTP trigger has an address to open.
+    pub fn set_open_to_everybody(&mut self, open: bool) {
+        self.open_to_everybody = open && self.http_options().is_some();
     }
 
     /// The full address of an HTTP trigger, as its owner copies it.

@@ -31,6 +31,10 @@ pub static OWN_AGENT_ROOMS: std::sync::LazyLock<
 impl KernelRuntimeOwnedState {
     /// Why this agent's address takes no visitors, in words for its owner; none when it does.
     pub fn visitors_refused(&self, agent: &AgentInstance) -> Result<Option<String>, DaemonError> {
+        // Its Room holds no second agent, so the page says so before anybody writes.
+        if self.is_assistant_agent(agent) {
+            return Ok(Some("an assistant answers only its owner".into()));
+        }
         #[cfg(any(test, feature = "test-support"))]
         if OWN_AGENT_ROOMS.lock().unwrap().contains(agent.session_id()) {
             return Ok(None);

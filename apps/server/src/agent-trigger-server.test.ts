@@ -81,7 +81,7 @@ test("row 1860: where an agent answers no visitor the page says so and takes not
     assert.equal(page.statusCode, 200)
     assert.match(page.body, /<p id="offline-hint">This page takes no messages\. Its owner sees why in the agent&#39;s HTTP trigger menu\.<\/p>/)
     assert.match(page.body, /<textarea[^>]* disabled>/)
-    assert.match(page.body, /<button id="send" disabled>/)
+    assert.match(page.body, /<button id="send"[^>]*\bdisabled>/)
     assert.match(page.body, /BEFORE/, "what the visitor sent before stays readable")
     const sent = await ada.request({ method: "POST", url: "/local-test/send", payload: { prompt: "AFTER" }, headers: { accept: "application/json" } })
     assert.deepEqual([sent.statusCode, sent.json()], [403, { error: "this page takes no messages" }])
@@ -89,6 +89,17 @@ test("row 1860: where an agent answers no visitor the page says so and takes not
     const program = await f.app.inject({ method: "POST", url: "/local-test/", payload: { build: 1 }, headers: { accept: "application/json" } })
     assert.equal(program.statusCode, 202)
     assert.equal(f.invocations.length, 2)
+  } finally { await f.app.close() }
+})
+
+test("row 2091: an address that had its day's requests says so and does not use up the program's share", async () => {
+  const f = await fixture()
+  try {
+    f.refuse({ status: "limit_reached" })
+    for (let i = 0; i < 8; i++) {
+      const sent = await f.browser().request({ method: "POST", url: "/local-test/send", payload: { prompt: "HELLO" }, headers: { accept: "application/json" } })
+      assert.deepEqual([sent.statusCode, sent.json()], [429, { error: "this page takes no more messages today" }])
+    }
   } finally { await f.app.close() }
 })
 

@@ -515,6 +515,8 @@ pub struct KernelRuntimeOwnedState {
     >,
     pub pending_provider_launch_focus_generations: Arc<std::sync::Mutex<BTreeMap<String, u64>>>,
     pub trigger_resend_claims: agent_trigger_runtime_state::TriggerResendClaims,
+    pub public_visits: Arc<std::sync::Mutex<agent_trigger_public::PublicVisits>>,
+    pub public_address_changes: agent_trigger_address::PublicAddressCoordinator,
     pub workflow_provider_launch_lock: Arc<std::sync::Mutex<()>>,
     pub workflow_instance_provision_lock: Arc<std::sync::Mutex<()>>,
     pub workflow_entry_claims: workflow_queue_durable::WorkflowEntryClaims,
@@ -811,10 +813,12 @@ pub use agent_settings_change::{
     run_profile_is_stale_for_agent,
 };
 pub mod agent_settings_swap_runtime;
+pub mod agent_trigger_address;
 pub mod agent_trigger_gateway;
 pub mod agent_trigger_http;
 pub mod agent_trigger_notification;
 pub mod agent_trigger_notification_availability;
+pub mod agent_trigger_public;
 pub mod agent_trigger_runtime_state;
 pub mod agent_trigger_visitor_agents;
 pub mod agent_trigger_visitors;
@@ -1842,6 +1846,8 @@ impl KernelRuntimeState {
                 remote_prompt_settlement_finishers: Arc::default(),
                 remote_prompt_endings_shown: Arc::default(),
                 agent_trigger_gateways: Default::default(),
+                public_visits: Default::default(),
+                public_address_changes: Default::default(),
                 workflow_publication_runtimes:
                     crate::runtime::state::workflow_publication_runtime_lifecycle::WorkflowPublicationRuntimeProcessStore::default(),
                 project_environment_setups: crate::project_environment::SetupRuns::new(
