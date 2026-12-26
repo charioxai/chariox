@@ -1259,6 +1259,7 @@ pub async fn run_live_voice(
                                 );
                             }
                             caller_turn_open = true;
+                            local_barge_in.on_caller_speech_started();
                             caller_turn.caller_started();
                             let muted = conversation.is_muted();
                             let waiting =

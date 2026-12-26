@@ -349,6 +349,14 @@ impl PendingBackchannel {
     }
 }
 
+#[derive(Clone)]
+struct FloorSnapshot {
+    ring: [f32; LOCAL_BARGEIN_FLOOR_WINDOW_FRAMES],
+    idx: usize,
+    count: usize,
+    burst_threshold_dbfs: f32,
+}
+
 pub(super) struct LocalBargeIn {
     outbound_ring: [f32; LOCAL_BARGEIN_OUTBOUND_HOLD_FRAMES],
     outbound_idx: usize,
@@ -359,6 +367,9 @@ pub(super) struct LocalBargeIn {
     floor_lag_ring: [f32; LOCAL_BARGEIN_FLOOR_LAG_FRAMES],
     floor_lag_idx: usize,
     floor_lag_len: usize,
+    pre_burst_floor: Option<FloorSnapshot>,
+    post_burst_ambient: [f32; LOCAL_BARGEIN_IDLE_SPEECH_SETTLE_FRAMES],
+    post_burst_ambient_len: usize,
     idle_quiet_streak: usize,
     streak: usize,
     recent_speech: [bool; LOCAL_BARGEIN_STREAK_FRAMES],
@@ -384,6 +395,13 @@ const LOCAL_BARGEIN_NOISY_LINE_CLEAR_FRAMES: usize = 100; // 2.0 s quiet floor t
 /// resetting loud demo rooms (-26 dBFS) or street traffic (-24 dBFS).
 const LOCAL_BARGEIN_IDLE_QUIET_RESET_DBFS: f32 = -32.0;
 const LOCAL_BARGEIN_IDLE_QUIET_RESET_FRAMES: usize = 25; // 500 ms quiet turn-end clears caller's prior turn
+/// Minimum voiced level during idle that triggers a pre-speech floor snapshot so a caller's own
+/// question (before high-RTT `CallerSpeechStarted` or on `TurnEnd::Certain` / Gemini sessions)
+/// does not poison `floor_ring`, while `-26 dBFS` demo babble and `-24 dBFS` traffic still learn.
+const LOCAL_BARGEIN_IDLE_SPEECH_MIN_DBFS: f32 = -22.0;
+/// Consecutive non-foreground ambient frames (160 ms) after an idle voiced burst that confirm the
+/// burst was a finite caller turn rather than continuous choppy roar (e.g. 60 ms lulls).
+const LOCAL_BARGEIN_IDLE_SPEECH_SETTLE_FRAMES: usize = 8;
 const LOCAL_BARGEIN_CONFIRM_TIMEOUT: Duration = Duration::from_millis(550);
 const LOCAL_BARGEIN_MAX_PAUSE: Duration = Duration::from_secs(2);
 /// Vocal-fold pitch autocorrelation threshold on the <1 kHz low-passed 20 ms frame (75-400 Hz).
@@ -407,6 +425,9 @@ impl Default for LocalBargeIn {
             floor_lag_ring: [-90.0; LOCAL_BARGEIN_FLOOR_LAG_FRAMES],
             floor_lag_idx: 0,
             floor_lag_len: 0,
+            pre_burst_floor: None,
+            post_burst_ambient: [-90.0; LOCAL_BARGEIN_IDLE_SPEECH_SETTLE_FRAMES],
+            post_burst_ambient_len: 0,
             idle_quiet_streak: 0,
             streak: 0,
             recent_speech: [false; LOCAL_BARGEIN_STREAK_FRAMES],
@@ -515,6 +536,24 @@ impl LocalBargeIn {
         self.floor_lag_len = 0;
     }
 
+    fn restore_pre_burst_floor(&mut self) {
+        if let Some(snap) = self.pre_burst_floor.take() {
+            self.floor_ring = snap.ring;
+            self.floor_idx = snap.idx;
+            self.floor_count = snap.count;
+            self.clear_floor_lag();
+        }
+        self.post_burst_ambient_len = 0;
+    }
+
+    /// Called when the remote service confirms `CallerSpeechStarted`: rolls back any pre-onset
+    /// foreground caller speech frames that entered `floor_ring` during high-RTT onset.
+    pub(super) fn on_caller_speech_started(&mut self) {
+        self.restore_pre_burst_floor();
+        self.clear_floor_lag();
+        self.noisy_line = self.caller_noise_floor_dbfs() >= LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS;
+    }
+
     pub(super) fn reset_outbound(&mut self) {
         self.outbound_ring = [-90.0; LOCAL_BARGEIN_OUTBOUND_HOLD_FRAMES];
         self.outbound_idx = 0;
@@ -532,6 +571,8 @@ impl LocalBargeIn {
             self.floor_count = 0;
             self.clear_floor_lag();
         }
+        self.pre_burst_floor = None;
+        self.post_burst_ambient_len = 0;
         self.noisy_line = self.caller_noise_floor_dbfs() >= LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS;
         self.quiet_clear_streak = 0;
     }
@@ -620,9 +661,16 @@ impl LocalBargeIn {
 
     /// Updates ambient noise tracking while the agent is not playing audio.
     ///
-    /// When `caller_turn_open` is `true`, the caller is actively speaking their own turn, so their
-    /// voice is not fed into `floor_ring` (and the 200 ms onset lag buffer is flushed) so their
-    /// question cannot disable fast local barge-in on the next reply.
+    /// - Always counts unvoiced quiet frames (`<= -32 dBFS`) toward `idle_quiet_streak`, even while
+    ///   `caller_turn_open` is `true` (so post-speech silence waiting for `CallerSpeechStopped` on
+    ///   high-RTT links still qualifies for a clean quiet reset).
+    /// - While `caller_turn_open` is `true`, never feeds caller frames into `floor_ring`.
+    /// - While `caller_turn_open` is `false` (before high-RTT `CallerSpeechStarted`, or on
+    ///   `TurnEnd::Certain` / Gemini Live sessions that never emit `CallerSpeechStarted` in idle),
+    ///   snapshots `floor_ring` before a voiced foreground speech burst (`>= max(floor + 8 dB, -22 dBFS)`)
+    ///   and restores the pre-burst ambient floor either on `on_caller_speech_started()` or once
+    ///   160 ms (8 frames) of post-speech ambient settles. Continuous roar (including choppy 60 ms
+    ///   lulls) never settles for 160 ms, so `noisy_line` still engages reliably.
     pub(super) fn observe_caller_idle(
         &mut self,
         pcm_16khz: &[u8],
@@ -634,17 +682,58 @@ impl LocalBargeIn {
         self.streak = 0;
         self.recent_speech = [false; LOCAL_BARGEIN_STREAK_FRAMES];
         self.recent_speech_idx = 0;
-        if caller_turn_open {
-            self.clear_floor_lag();
-            self.idle_quiet_streak = 0;
-            return;
-        }
         let level = pcm16_rms_dbfs(pcm_16khz);
-        self.push_lagged_caller_floor(level);
         if !vad_voiced && level <= LOCAL_BARGEIN_IDLE_QUIET_RESET_DBFS {
             self.idle_quiet_streak = self.idle_quiet_streak.saturating_add(1);
         } else {
             self.idle_quiet_streak = 0;
+        }
+        if caller_turn_open {
+            if self.pre_burst_floor.is_some() {
+                self.restore_pre_burst_floor();
+            } else {
+                self.clear_floor_lag();
+            }
+            self.noisy_line =
+                self.caller_noise_floor_dbfs() >= LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS;
+            self.quiet_clear_streak = 0;
+            return;
+        }
+        let burst_threshold = self.pre_burst_floor.as_ref().map_or_else(
+            || {
+                (self.caller_noise_floor_dbfs() + LOCAL_BARGEIN_FLOOR_MARGIN_DB)
+                    .max(LOCAL_BARGEIN_IDLE_SPEECH_MIN_DBFS)
+            },
+            |snap| snap.burst_threshold_dbfs,
+        );
+        let is_foreground_speech =
+            vad_voiced && level >= burst_threshold && is_voiced_speech_frame(pcm_16khz);
+        if is_foreground_speech {
+            if self.pre_burst_floor.is_none() && !self.noisy_line {
+                self.pre_burst_floor = Some(FloorSnapshot {
+                    ring: self.floor_ring,
+                    idx: self.floor_idx,
+                    count: self.floor_count,
+                    burst_threshold_dbfs: burst_threshold,
+                });
+            }
+            self.post_burst_ambient_len = 0;
+            self.push_lagged_caller_floor(level);
+        } else if self.pre_burst_floor.is_some() {
+            self.post_burst_ambient[self.post_burst_ambient_len] = level;
+            self.post_burst_ambient_len += 1;
+            if self.post_burst_ambient_len >= LOCAL_BARGEIN_IDLE_SPEECH_SETTLE_FRAMES {
+                let settled = self.post_burst_ambient;
+                let count = self.post_burst_ambient_len;
+                self.restore_pre_burst_floor();
+                for &amb_level in &settled[..count] {
+                    self.push_lagged_caller_floor(amb_level);
+                }
+            } else {
+                self.push_lagged_caller_floor(level);
+            }
+        } else {
+            self.push_lagged_caller_floor(level);
         }
         self.noisy_line = self.caller_noise_floor_dbfs() >= LOCAL_BARGEIN_NOISY_LINE_DISABLE_DBFS;
         self.quiet_clear_streak = 0;
@@ -997,6 +1086,96 @@ mod tests {
         assert!(
             !gate.is_noisy_line(),
             "500 ms of -38 dBFS unvoiced comfort noise must allow reset() to clear prior caller turn"
+        );
+
+        // 4. High-RTT (+600 ms = 35 onset frames before CallerSpeechStarted) in a -26 dBFS demo
+        // room AND quiet silence while caller_turn_open == true: on_caller_speech_started() rolls
+        // back the 35 pre-onset frames so floor stays at -26 dBFS and fast barge-in stays active.
+        let demo_room = pcm_frame_at_dbfs(-26.0);
+        gate.reset_all();
+        for _ in 0..50 {
+            gate.observe_caller_idle(&demo_room, true, false);
+        }
+        gate.reset();
+        for _ in 0..35 {
+            gate.observe_caller_idle(&caller, true, false);
+        }
+        gate.on_caller_speech_started();
+        for _ in 0..40 {
+            gate.observe_caller_idle(&caller, true, true);
+        }
+        // Post-speech demo-room ambient while waiting for CallerSpeechStopped.
+        for _ in 0..20 {
+            gate.observe_caller_idle(&demo_room, true, true);
+        }
+        gate.reset();
+        assert!(
+            !gate.is_noisy_line(),
+            "high-RTT pre-onset caller speech must be rolled back on CallerSpeechStarted"
+        );
+        assert!(
+            gate.caller_noise_floor_dbfs() <= -25.0 && gate.caller_noise_floor_dbfs() >= -27.0,
+            "demo room ambient floor must remain ~-26 dBFS after high-RTT caller turn (got {} dBFS)",
+            gate.caller_noise_floor_dbfs()
+        );
+        let mut rtt_cut_at = None;
+        for frame_no in 1..=6 {
+            gate.observe_outbound(&agent);
+            if gate.observe_caller(&caller, true) {
+                rtt_cut_at = Some(frame_no);
+                break;
+            }
+        }
+        assert_eq!(rtt_cut_at, Some(LOCAL_BARGEIN_STREAK_FRAMES));
+
+        // 5. Gemini Live (`TurnEnd::Certain`, `caller_turn_open` always `false`): 1.5 s -14 dBFS
+        // caller turn in a -26 dBFS demo room followed by only 200 ms (10 frames) of demo-room
+        // ambient before ResponseStarted must preserve -26 dBFS floor and keep fast barge-in active.
+        gate.reset_all();
+        for _ in 0..50 {
+            gate.observe_caller_idle(&demo_room, true, false);
+        }
+        gate.reset();
+        for _ in 0..75 {
+            gate.observe_caller_idle(&caller, true, false);
+        }
+        for _ in 0..10 {
+            gate.observe_caller_idle(&demo_room, true, false);
+        }
+        gate.reset();
+        assert!(
+            !gate.is_noisy_line(),
+            "Gemini Live caller turn followed by 200 ms demo-room ambient must not flip noisy_line"
+        );
+        assert!(
+            gate.caller_noise_floor_dbfs() <= -25.0 && gate.caller_noise_floor_dbfs() >= -27.0,
+            "Gemini Live demo-room floor must stay ~-26 dBFS after caller turn (got {} dBFS)",
+            gate.caller_noise_floor_dbfs()
+        );
+        let mut gemini_cut_at = None;
+        for frame_no in 1..=6 {
+            gate.observe_outbound(&agent);
+            if gate.observe_caller(&caller, true) {
+                gemini_cut_at = Some(frame_no);
+                break;
+            }
+        }
+        assert_eq!(gemini_cut_at, Some(LOCAL_BARGEIN_STREAK_FRAMES));
+
+        // 6. Quiet frames while `caller_turn_open == true` (waiting for high-RTT speech_stopped)
+        // must still accumulate `idle_quiet_streak` so `reset()` clears cleanly.
+        gate.reset_all();
+        for _ in 0..50 {
+            gate.observe_caller_idle(&demo_room, true, false);
+        }
+        for _ in 0..30 {
+            gate.observe_caller_idle(&comfort_noise, false, true);
+        }
+        gate.reset();
+        assert!(
+            gate.caller_noise_floor_dbfs() <= -40.0,
+            "quiet frames during caller_turn_open must still allow quiet reset (got {} dBFS)",
+            gate.caller_noise_floor_dbfs()
         );
     }
 
