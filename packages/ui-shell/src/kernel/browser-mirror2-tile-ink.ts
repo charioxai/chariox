@@ -76,6 +76,8 @@ export function paintTileInk(element: HTMLElement, tile: TileBox, url: string | 
   element.style.removeProperty('background-image')
   keepTileInkLayout(element)
   const style = ink.style, [left, top] = paddingOrigin(element)
-  for (const [name, value] of Object.entries({ all: 'initial', position: 'absolute', display: 'block', left: `${tile.x - left}px`, top: `${tile.y - top}px`, width: `${tile.width}px`, height: `${tile.height}px`,
+  // Keep layout origin at (0, 0) and place the overlay with transform so resizing or sliding
+  // closed-shadow tiles (e.g. expanding chat widgets) never emit synthetic Chrome layout shifts.
+  for (const [name, value] of Object.entries({ all: 'initial', position: 'absolute', display: 'block', left: '0px', top: '0px', transform: `translate(${tile.x - left}px, ${tile.y - top}px)`, width: `${tile.width}px`, height: `${tile.height}px`,
     'background-image': under ? `url("${url}"), url("${under}")` : `url("${url}")`, 'background-repeat': 'no-repeat', 'background-size': '100% 100%' })) style.setProperty(name, value, 'important')
 }
