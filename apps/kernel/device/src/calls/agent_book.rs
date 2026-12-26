@@ -330,33 +330,37 @@ impl CallService {
             services: vec![live_service_name(&provider_id, stand_in)],
             fallback: None,
         };
-        if let (Some(pcm), Some(service)) = (ready, self.me.upgrade()) {
-            let stand_in = self.live_voice.sessions.endpoint_overridden(&provider_id);
-            let audit = audit(stand_in);
-            let (call_id, conversation, owner_id) = (
-                call_id.to_owned(),
-                Arc::clone(conversation),
-                owner_id.to_owned(),
-            );
-            let connecting = tokio::spawn(async move {
-                service
-                    .connect_live_voice(
-                        &call_id,
-                        &conversation,
-                        &owner_id,
-                        &provider_id,
-                        voice,
-                        &instructions,
-                        false,
-                    )
-                    .await
-            });
-            let opening = Opening {
-                text: brief.greeting.to_owned(),
-                pcm,
-                connecting,
-            };
-            return Ok((CallVoiceEngine::Live(LiveStart::Opening(opening)), audit));
+        // Without a downloaded local voice we cannot fall back if the background live connection
+        // fails, so wait for live voice to connect before returning (and before cutting the mic).
+        if self.local_voice_ready() {
+            if let (Some(pcm), Some(service)) = (ready, self.me.upgrade()) {
+                let stand_in = self.live_voice.sessions.endpoint_overridden(&provider_id);
+                let audit = audit(stand_in);
+                let (call_id, conversation, owner_id) = (
+                    call_id.to_owned(),
+                    Arc::clone(conversation),
+                    owner_id.to_owned(),
+                );
+                let connecting = tokio::spawn(async move {
+                    service
+                        .connect_live_voice(
+                            &call_id,
+                            &conversation,
+                            &owner_id,
+                            &provider_id,
+                            voice,
+                            &instructions,
+                            false,
+                        )
+                        .await
+                });
+                let opening = Opening {
+                    text: brief.greeting.to_owned(),
+                    pcm,
+                    connecting,
+                };
+                return Ok((CallVoiceEngine::Live(LiveStart::Opening(opening)), audit));
+            }
         }
         let started = self
             .connect_live_voice(
@@ -371,14 +375,10 @@ impl CallService {
             .await;
         match started {
             Ok(live) => {
-                self.clear_live_voice_refusal();
                 let audit = audit(live.stand_in);
                 Ok((CallVoiceEngine::Live(LiveStart::Talking(live)), audit))
             }
             Err(reason) => {
-                if super::live_voice::is_actionable_account_reason(&reason) {
-                    self.record_live_voice_refusal(owner_id, &provider_id, reason.clone());
-                }
                 if !self.local_voice_ready() {
                     crate::logging::warn_with_fields(
                         "calls.voice",
@@ -1572,6 +1572,9 @@ impl CallService {
                 false,
             ));
         }
+        self.check_call_voice_ready(&binding.owner_id, &binding.live_voice)
+            .await
+            .map_err(|reason| refuse("call_no_voice_ready", reason, false))?;
         let plan = self
             .plan_call_voice(&binding.owner_id, &binding.live_voice)
             .await?;

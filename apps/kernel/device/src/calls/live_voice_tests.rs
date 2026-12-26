@@ -1692,7 +1692,11 @@ fn row1364_fallback_notes_preserve_plain_connection_reasons_and_hide_internal_ja
 #[tokio::test]
 async fn row_2224_no_credit_live_voice_and_no_local_voice_refuses_before_accept_without_false_note()
 {
-    let live = LoopbackVoice::start(Service::OpenAi, Fault::NoCredit).await;
+    let live = LoopbackVoice::start_each(&[
+        (Service::NoCredit, Duration::ZERO),
+        (Service::Talks, Duration::ZERO),
+    ])
+    .await;
     let phone = Phone::new(
         "row2224-no-credit-no-local",
         Keys {
@@ -1734,29 +1738,22 @@ async fn row_2224_no_credit_live_voice_and_no_local_voice_refuses_before_accept_
     assert_eq!(open.len(), 1, "call must remain open and ringing: {open:?}");
     assert_eq!(open[0].state, CallState::RingingIn);
     assert_eq!(open[0].audit.voice_fallback, None);
+    let call1_id = open[0].call_id.clone();
 
-    // Actionable no-credit refusal is remembered for subsequent calls until cleared (e.g. key/setting change).
-    let next_check = phone
-        .service
-        .check_call_voice_ready(
-            "owner-1",
-            &LiveVoiceSettings {
-                mode: LiveVoiceMode::Auto,
-                provider: Some("openai".into()),
-                voice: None,
-            },
-        )
-        .await
-        .expect_err(
-            "subsequent call check must remember no-credit refusal while local voice is missing",
-        );
-    assert!(next_check.contains("no API credit"), "{next_check}");
-    assert!(
-        !next_check.contains("The phone's voice was used"),
-        "{next_check}"
+    // Per-call refusal keeps this ringing call blocked on the card until it ends.
+    phone.service.mark_call_no_voice(&call1_id, "no credit");
+    assert_eq!(
+        phone.service.call_no_voice_reason(&call1_id).as_deref(),
+        Some("no credit")
     );
+    phone
+        .service
+        .decline(&call1_id, talking_person())
+        .await
+        .unwrap();
 
-    phone.service.clear_live_voice_refusal();
+    // A later call is NOT permanently locked out: once credit is restored (or rate limit clears),
+    // the next call tries live voice again before accepting and succeeds without changing settings.
     phone
         .service
         .check_call_voice_ready(
@@ -1768,7 +1765,16 @@ async fn row_2224_no_credit_live_voice_and_no_local_voice_refuses_before_accept_
             },
         )
         .await
-        .expect("clearing refusal after key/settings change lets live voice be tried again");
+        .expect("next call must be allowed to retry live voice without changing settings");
+    let (call2_id, _, _) = phone
+        .agent_answers()
+        .await
+        .expect("next call succeeds once live voice works again");
+    assert_eq!(
+        phone.service.open_call(&call2_id).unwrap().state,
+        CallState::Active
+    );
+    let _ = phone.service.agent_hang_up(&call2_id, None, "Done.").await;
 
     // With live voice off (Standard) and no local voice, check_call_voice_ready refuses immediately.
     let off_err = phone
@@ -1787,6 +1793,100 @@ async fn row_2224_no_credit_live_voice_and_no_local_voice_refuses_before_accept_
         off_err.contains("Download the phone's voice") && off_err.contains("Settings → Voice"),
         "{off_err}"
     );
+}
+
+#[tokio::test]
+async fn row_2224_hand_to_agent_with_kept_opening_and_no_local_voice_waits_for_live_connect_and_keeps_person_on_call(
+) {
+    // Session 1 prepares the kept opening; Session 2 refuses with NoCredit on the hand-over itself.
+    let live = LoopbackVoice::start_each(&[
+        (Service::Talks, Duration::ZERO),
+        (Service::NoCredit, Duration::ZERO),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2224-handover-kept-opening",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &live.url,
+        LiveVoiceSettings {
+            mode: LiveVoiceMode::Auto,
+            provider: Some("openai".into()),
+            voice: None,
+        },
+    )
+    .await;
+
+    // Prepare and cache the kept hand-over opening on disk.
+    let binding = hand_over_binding(&phone);
+    phone.service.prepare_hand_over(vec![binding.clone()]);
+    live.until_received("response.create", |_| true).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while phone
+        .service
+        .openings
+        .get(super::opening::OpeningOf {
+            owner_id: &binding.owner_id,
+            provider_id: "openai",
+            voice: binding.live_voice.voice.as_deref(),
+            text: &binding.context.hand_over_disclosure(),
+        })
+        .is_none()
+    {
+        assert!(Instant::now() < deadline, "kept opening was not saved");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Now the phone has NO local Piper voice downloaded while the person talks on an active call.
+    phone.voice.set_cascade_ready(false);
+    let incoming = phone
+        .modem
+        .simulate_incoming_call("0", "+491701234568")
+        .unwrap();
+    let call_id = phone
+        .service
+        .reconcile(12 * 60)
+        .await
+        .unwrap()
+        .remove(0)
+        .call_id;
+    phone
+        .service
+        .answer(&call_id, talking_person())
+        .await
+        .unwrap();
+    phone.service.audio_settled().await;
+    let (_, bridge) = phone.service.test_parts();
+
+    // Hand-over MUST wait for live voice to connect (ignoring the background opening shortcut)
+    // and refuse BEFORE cutting the person's microphone when live voice fails with NoCredit.
+    let err = phone
+        .service
+        .hand_to_agent(&call_id, binding, talking_person())
+        .await
+        .err()
+        .expect("hand_to_agent must refuse when live voice fails and no local voice is downloaded");
+    match &err {
+        DaemonError::RelayTransport { code, message, .. } => {
+            assert_eq!(code, "call_no_voice_ready");
+            assert!(message.contains("no API credit"), "{message}");
+            assert!(message.contains("not downloaded"), "{message}");
+        }
+        other => panic!("expected call_no_voice_ready, got {other:?}"),
+    }
+    assert_eq!(
+        bridge.audio_use(&incoming.id),
+        Some(super::CallAudioUse::Person),
+        "person's microphone must never be cut when live voice fails without a local voice"
+    );
+    let active = phone
+        .service
+        .open_call(&call_id)
+        .expect("person's call must stay active, never hung up");
+    assert_eq!(active.state, CallState::Active);
+    assert_eq!(active.handler, CallHandler::Person);
 }
 
 #[test]

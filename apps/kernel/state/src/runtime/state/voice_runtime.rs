@@ -110,14 +110,12 @@ impl KernelRuntimeState {
             VoiceCommand::SetVoice { voice } => Ok(VoiceResult::Status {
                 status: self.owned.voice.set_voice(owner, voice, Some(&config))?,
             }),
-            VoiceCommand::SetLiveVoice { live_voice } => {
-                let status = self
+            VoiceCommand::SetLiveVoice { live_voice } => Ok(VoiceResult::Status {
+                status: self
                     .owned
                     .voice
-                    .set_live_voice(owner, live_voice, Some(&config))?;
-                self.owned.calls.clear_live_voice_refusal();
-                Ok(VoiceResult::Status { status })
-            }
+                    .set_live_voice(owner, live_voice, Some(&config))?,
+            }),
             VoiceCommand::SetLanguage { language } => Ok(VoiceResult::Status {
                 status: self
                     .owned

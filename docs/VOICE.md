@@ -410,10 +410,14 @@ microphone and speaker.
   On the page it is the row **Agent voice in calls** under Call agent: "Live" (`auto`) or "Standard" (`off`). It says when
   Live cannot talk because the key is missing or the Vault is locked, and, after a call whose live voice failed, what the
   machine said about it: whether an account has credit is only known from a call. A call that runs keeps its voice.
-  - **Which voice a call uses** (`LiveVoiceSettings::pick`, through `CallService::plan_call_voice` before the call
-    is answered or placed, for the owner of the call agent's Room): `auto` (default) uses the chosen live provider,
-    or with none chosen the first one whose key is saved; without that key, or with the Vault locked, the call talks
-    through the cascade and the audit's `voice_fallback` says why. `off` always uses the cascade.
+  - **Which voice a call uses** (`LiveVoiceSettings::pick`, through `CallService::plan_call_voice` and
+    `CallService::check_call_voice_ready` before the call is answered, handed over, or placed, for the owner of the
+    call agent's Room): `auto` (default) uses the chosen live provider, or with none chosen the first one whose key is
+    saved; without that key, or with the Vault locked, the call talks through the cascade when the phone's own local
+    voice (Piper runtime + model) is downloaded, and the audit's `voice_fallback` says why. `off` uses the cascade.
+    When the phone's own local voice is not downloaded and live voice cannot be used (row 2224), the call agent is not
+    offered on the ringing card and the card explains why; no call is accepted, dialed, or handed over without a voice
+    that can speak.
   - **On the call** (`calls/live_voice.rs`): the voice gets the disclosure as its first words, the person's
     instruction and the call rules; the caller's number is not sent. Caller audio streams to the service; its
     replies are paced onto the line in 20 ms frames, and caller speech flushes them at once (barge-in). The call
@@ -434,9 +438,13 @@ microphone and speaker.
     nothing about the call. At the hand-over the phone plays it at once and the call's voice connects behind it; what
     the caller says meanwhile (10 s at most) goes to that voice first. Without a kept sound the call waits for the
     voice's own opening line as before. The phone's own voice keeps its first sentences in memory the same way.
-  - **Fallback**: a live voice that cannot connect at answer time starts the cascade (`audit.voice_fallback` says
-    why); one that fails mid-call hands the same streams to the cascade, which says a short apology, and the agent
-    gets `voice_changed` and talks itself from then on. The caller is never hung up on for a voice failure.
+  - **Fallback**: when the phone's own local voice is downloaded, a live voice that cannot connect at answer time
+    starts the cascade (`audit.voice_fallback` says why), and one that fails mid-call hands the same streams to the
+    cascade, which says a short apology, and the agent gets `voice_changed` and talks itself from then on. When the
+    phone's own local voice is not downloaded (row 2224), a live voice that fails before answering or hand-over refuses
+    with `call_no_voice_ready` before accepting on the modem or cutting the person's microphone (leaving the call
+    ringing or with the person, and never emitting `"The phone's voice was used"`), and a live voice that stops
+    mid-call ends the call with a truthful notice that the phone's own voice is not downloaded.
   - **What the person is told** (row 1965, `runtime/state/call_voice_notice.rs`): one inbox notice per call when the
     live voice could not start, stopped during the call or was not used (Vault locked, key missing), with the true
     reason. A person who chose no live voice and never had one on a call is not told about a missing key or a locked

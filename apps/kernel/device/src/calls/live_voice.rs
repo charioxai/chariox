@@ -1580,17 +1580,28 @@ pub fn fallback_mid_call_note(reason: &str) -> String {
     }
 }
 
+/// Reads a registered `incoming_call` copy entry (`docs/runtime-card-types.json`), substituting
+/// `{reason}` when provided.
+fn incoming_call_copy(key: &str, reason: Option<&str>) -> String {
+    let template = crate::session::runtime_card_copy("incoming_call", key).unwrap_or_else(|| {
+        panic!("incoming_call copy `{key}` must be registered in docs/runtime-card-types.json")
+    });
+    match reason {
+        Some(reason) => template.replace("{reason}", reason),
+        None => template.to_owned(),
+    }
+}
+
 /// Person-facing reason when live voice could not start AND the phone's own voice is not downloaded
 /// (row 2224: never claims the phone's voice was used).
 pub fn no_voice_on_start_note(reason: &str) -> String {
     if is_person_facing_reason(reason) {
-        format!(
-            "Live voice was unavailable: {} The phone's own voice is not downloaded.",
-            ensure_sentence_punct(reason)
+        incoming_call_copy(
+            "agent_no_voice_live_failed",
+            Some(&ensure_sentence_punct(reason)),
         )
     } else {
-        "Live voice was unavailable, and the phone's own voice is not downloaded. Set up a voice in Settings → Voice."
-            .to_owned()
+        incoming_call_copy("agent_no_voice_live_unavailable", None)
     }
 }
 
@@ -1612,11 +1623,9 @@ pub fn live_voice_stopped_no_fallback_note(reason: &str) -> String {
 /// phone's own voice is not downloaded (row 2224).
 pub fn no_cascade_voice_note(live_plan_reason: Option<&str>) -> String {
     if live_plan_reason.is_some_and(|reason| reason.contains("Vault")) {
-        "Unlock this phone's Vault for live voice, or download the phone's voice in Settings → Voice."
-            .to_owned()
+        incoming_call_copy("agent_no_voice_vault_locked", None)
     } else {
-        "No call voice is ready. Download the phone's voice or set up a live voice in Settings → Voice."
-            .to_owned()
+        incoming_call_copy("agent_no_voice", None)
     }
 }
 

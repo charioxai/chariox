@@ -46,26 +46,22 @@ pub async fn execute_user_config_request(
                 .await
         }
         LocalDaemonRequest::SetCredentialSecret(request) => {
-            let result = execute_set_credential_secret_request(
+            execute_set_credential_secret_request(
                 config_projection,
                 runtime_state,
                 command,
                 request,
             )
-            .await?;
-            runtime_state.owned.calls.clear_live_voice_refusal();
-            Ok(result)
+            .await
         }
         LocalDaemonRequest::DeleteCredentialSecret(request) => {
-            let result = execute_delete_credential_secret_request(
+            execute_delete_credential_secret_request(
                 config_projection,
                 runtime_state,
                 command,
                 request,
             )
-            .await?;
-            runtime_state.owned.calls.clear_live_voice_refusal();
-            Ok(result)
+            .await
         }
         LocalDaemonRequest::SetProviderAccountCredential(request) => {
             execute_set_provider_account_credential_request(
