@@ -2171,3 +2171,79 @@ async fn row_2392_first_created_assistant_never_becomes_default_by_itself() {
         Some(third.assistant_id.as_str())
     );
 }
+
+#[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2392_press_to_talk_uses_first_visible_assistant_without_storing_default() {
+    let home = crate::test_support::TestWorktree::new("assistants_row2392_press_to_talk");
+    let router = router_on(&home);
+    let (provider, model) = CHOICES;
+
+    let AssistantsResult::Created { assistant: first } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "create", "name": "Phone Helper", "provider": provider, "model": model, "make_default": false,
+        }),
+    )
+    .await
+    else {
+        panic!("first assistant should create")
+    };
+    assert!(!first.is_default);
+    assert_eq!(first.default_since_ms, None);
+
+    let runtime_state = router.runtime_state();
+    let owner_id = runtime_state.kernel_owner_user_id();
+
+    // Double-press and Hey phone resolve the first visible assistant even when no default is stored.
+    let agent = runtime_state.talk_agent(&owner_id).expect(
+        "double-press must fall back to the first visible assistant when no default is stored",
+    );
+    assert_eq!(agent.session_id, first.thread.session_id);
+    assert_eq!(agent.agent_id, first.thread.agent_id);
+    assert_eq!(agent.name, first.name);
+
+    // Falling back for talk_agent must NOT persist a default on this machine.
+    let after = listed(&router).await;
+    assert_eq!(after.len(), 1);
+    assert!(
+        !after[0].is_default,
+        "talk_agent fallback must not store a default"
+    );
+    assert_eq!(after[0].default_since_ms, None);
+
+    // Once an explicit default exists, talk_agent prefers it; hiding it falls back to first visible.
+    let AssistantsResult::Created { assistant: second } = assistants(
+        &router,
+        serde_json::json!({
+            "action": "create", "name": "Chosen Default", "provider": provider, "model": model, "make_default": true,
+        }),
+    )
+    .await
+    else {
+        panic!("second assistant should create")
+    };
+    let explicit = runtime_state
+        .talk_agent(&owner_id)
+        .expect("talk_agent must pick the stored default when present");
+    assert_eq!(explicit.session_id, second.thread.session_id);
+    assert_eq!(explicit.agent_id, second.thread.agent_id);
+
+    owner(
+        &router,
+        serde_json::json!({
+            "HideAgent": {
+                "session_id": second.thread.session_id,
+                "agent_id": second.thread.agent_id,
+                "hidden": true,
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let hidden_fallback = runtime_state
+        .talk_agent(&owner_id)
+        .expect("talk_agent must fall back to the first visible assistant when the stored default is hidden");
+    assert_eq!(hidden_fallback.session_id, first.thread.session_id);
+    assert_eq!(hidden_fallback.agent_id, first.thread.agent_id);
+}

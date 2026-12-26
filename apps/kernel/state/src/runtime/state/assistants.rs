@@ -216,6 +216,25 @@ impl KernelRuntimeState {
             .find(|assistant| assistant.is_default)
     }
 
+    /// The default assistant of `person` here for callers that must resolve an assistant without
+    /// storing a default (e.g. double-press and Hey phone): their visible default first, else
+    /// their first visible assistant, else a hidden stored default if no visible assistant exists.
+    pub fn default_or_first_assistant_readonly(&self, person: &str) -> Option<AssistantView> {
+        let own = self.own_assistant_rooms(person);
+        let visible: Vec<_> = own
+            .iter()
+            .filter(|room| Self::is_visible_assistant_room(room))
+            .filter_map(|room| self.assistant_view(room))
+            .collect();
+        if let Some(assistant) = visible.iter().find(|assistant| assistant.is_default) {
+            return Some(assistant.clone());
+        }
+        if let Some(first) = visible.into_iter().next() {
+            return Some(first);
+        }
+        self.default_assistant(person)
+    }
+
     /// The default of `person` for a home prompt: their visible default first; else their first
     /// visible assistant (promoted to stored default if none is stored, or used in place while a
     /// stored default is hidden); else a hidden stored default if no visible assistant exists;
