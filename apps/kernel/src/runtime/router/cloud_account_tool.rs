@@ -9,9 +9,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tokio::sync::watch;
 
 use super::CommandRouter;
 use crate::boundary_helpers::paired_cloud_origin;
+use crate::config::{DaemonConfig, PersistedCloudRelayProfile};
 use crate::error::DaemonError;
 use crate::local::{
     CloudRelayLoginPollStatus, CloudRelayLoginStart, ConnectCloudRelayRequest, LocalDaemonRequest,
@@ -42,7 +44,19 @@ fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
         .map(|dt| dt.timestamp_millis())
 }
 
-fn configured_cloud_origin(config: &crate::config::DaemonConfig) -> Option<String> {
+/// Only a linked profile (not permanently removed in Cloud) counts as signed in.
+fn signed_in_profile(config: &DaemonConfig) -> Option<&PersistedCloudRelayProfile> {
+    active_cloud_profile(config).filter(|profile| !profile.kernel_unlinked)
+}
+
+fn removed_in_cloud_profile(config: &DaemonConfig) -> Option<&PersistedCloudRelayProfile> {
+    config
+        .cloud_relay
+        .as_ref()
+        .filter(|profile| profile.kernel_unlinked)
+}
+
+fn configured_cloud_origin(config: &DaemonConfig) -> Option<String> {
     match config.cloud_relay.as_ref() {
         Some(profile) => {
             paired_cloud_origin(&profile.api_url).or_else(|| config.cloud_sign_in_origin.clone())
@@ -53,6 +67,13 @@ fn configured_cloud_origin(config: &crate::config::DaemonConfig) -> Option<Strin
 }
 
 impl CommandRouter {
+    async fn live_relay_connected(&self, config: &DaemonConfig) -> bool {
+        let state = self.relay_state.read().await;
+        state.connected()
+            && config.relay_url.is_some()
+            && state.connected_relay_url() == config.relay_url
+    }
+
     pub(super) async fn dispatch_cloud_account_tool(
         &self,
         auth_token: &str,
@@ -97,15 +118,15 @@ impl CommandRouter {
         match action {
             CloudAccountAction::Status => {
                 let config = self.config_projection.snapshot();
-                if let Some(profile) = active_cloud_profile(&config) {
-                    sign_in_state.clear_on_signed_in();
+                if let Some(profile) = signed_in_profile(&config) {
+                    let connected = self.live_relay_connected(&config).await;
                     return Ok(RuntimeToolResult {
                         ok: true,
                         payload: json!({
                             "status": "signed_in",
                             "email": profile.email,
                             "api_url": profile.api_url,
-                            "connected": profile.token_expires_at_ms.is_some(),
+                            "connected": connected,
                         }),
                     });
                 }
@@ -125,7 +146,14 @@ impl CommandRouter {
                     "status": "signed_out",
                     "cloud_origin": configured_cloud_origin(&config),
                 });
-                if let Some(problem) = sign_in_state.last_problem() {
+                if let Some(removed) = removed_in_cloud_profile(&config) {
+                    payload["removed_in_cloud"] = json!(true);
+                    payload["previous_email"] = json!(removed.email);
+                    payload["problem"] = json!(sign_in_state.last_problem().unwrap_or_else(|| {
+                        "This machine was removed from the Cloud account. Connect again to link it."
+                            .into()
+                    }));
+                } else if let Some(problem) = sign_in_state.last_problem() {
                     payload["problem"] = json!(problem);
                 }
                 Ok(RuntimeToolResult { ok: true, payload })
@@ -139,17 +167,16 @@ impl CommandRouter {
                         "This machine uses a private relay; remove it before signing in to Chariox Cloud.",
                     ));
                 }
-                if let Some(profile) = active_cloud_profile(&config) {
-                    sign_in_state.clear_on_signed_in();
-                    let mut connected = profile.token_expires_at_ms.is_some();
-                    if !connected {
+                if let Some(profile) = signed_in_profile(&config) {
+                    if !self.live_relay_connected(&config).await {
                         self.dispatch_as_owner_agent(
                             &reach,
                             LocalDaemonRequest::ConnectCloudRelay(ConnectCloudRelayRequest),
                         )
                         .await?;
-                        connected = true;
                     }
+                    let refreshed = self.config_projection.snapshot();
+                    let connected = self.live_relay_connected(&refreshed).await;
                     return Ok(RuntimeToolResult {
                         ok: true,
                         payload: json!({
@@ -209,7 +236,7 @@ impl CommandRouter {
                     ));
                 }
                 let expires_at_ms = parse_rfc3339_ms(&login.expires_at);
-                let attempt_id = sign_in_state.begin_attempt(
+                let (attempt_id, cancel_rx) = sign_in_state.begin_attempt(
                     login.api_url.clone(),
                     login.user_code.clone(),
                     login.verification_url.clone(),
@@ -218,7 +245,14 @@ impl CommandRouter {
                 );
                 let router = self.clone();
                 let poller = tokio::spawn(async move {
-                    poll_cloud_sign_in_until_done(router, attempt_id, login, expires_at_ms).await;
+                    poll_cloud_sign_in_until_done(
+                        router,
+                        attempt_id,
+                        cancel_rx,
+                        login,
+                        expires_at_ms,
+                    )
+                    .await;
                 });
                 sign_in_state.attach_poller(attempt_id, poller.abort_handle());
                 let snapshot = sign_in_state
@@ -242,7 +276,24 @@ impl CommandRouter {
             }
             CloudAccountAction::Cancel => {
                 let _guard = sign_in_state.start_lock().lock().await;
-                if !sign_in_state.cancel() {
+                let requested = sign_in_state.request_cancel();
+                // Drain any single in-flight `/auth/device/poll` + profile-save step so an
+                // already-approved credential is never dropped and we report the real state.
+                let _step = sign_in_state.poll_step_lock().lock().await;
+                if let Some(attempt_id) = requested {
+                    let _ = sign_in_state.complete_cancel(attempt_id);
+                }
+                let config = self.config_projection.snapshot();
+                if let Some(profile) = signed_in_profile(&config) {
+                    return Err(tool_error(
+                        "already_signed_in",
+                        format!(
+                            "Sign-in already completed for {}. Use action \"sign_out\" to disconnect.",
+                            profile.email
+                        ),
+                    ));
+                }
+                if requested.is_none() {
                     return Err(tool_error(
                         "not_signing_in",
                         "No Cloud sign-in is in progress.",
@@ -258,7 +309,10 @@ impl CommandRouter {
             }
             CloudAccountAction::SignOut => {
                 let _guard = sign_in_state.start_lock().lock().await;
-                let _ = sign_in_state.cancel();
+                if let Some(attempt_id) = sign_in_state.request_cancel() {
+                    let _step = sign_in_state.poll_step_lock().lock().await;
+                    let _ = sign_in_state.complete_cancel(attempt_id);
+                }
                 let config = self.config_projection.snapshot();
                 let Some(profile) = config.cloud_relay.as_ref() else {
                     return Err(tool_error(
@@ -275,7 +329,7 @@ impl CommandRouter {
                     }),
                 )
                 .await?;
-                sign_in_state.clear_on_signed_in();
+                sign_in_state.clear_problem();
                 Ok(RuntimeToolResult {
                     ok: true,
                     payload: json!({
@@ -292,85 +346,103 @@ impl CommandRouter {
 async fn poll_cloud_sign_in_until_done(
     router: CommandRouter,
     attempt_id: u64,
+    mut cancel_rx: watch::Receiver<bool>,
     login: CloudRelayLoginStart,
     expires_at_ms: Option<i64>,
 ) {
     let sign_in_state = router.runtime_state.cloud_account_sign_in().clone();
     let mut interval_seconds = login.interval_seconds.max(1);
     loop {
-        tokio::time::sleep(Duration::from_secs(interval_seconds)).await;
-        if router.runtime_state.is_shutting_down() || !sign_in_state.is_attempt_active(attempt_id) {
-            return;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(interval_seconds)) => {}
+            _ = cancel_rx.wait_for(|&cancelled| cancelled) => return,
         }
-        if expires_at_ms.is_some_and(|exp| now_epoch_ms() >= exp) {
-            sign_in_state.finish_attempt(
-                attempt_id,
-                Some("The code expired. Connect again to get a new one.".into()),
-            );
-            return;
-        }
-        let poll_result = execute_poll_cloud_relay_login_request(
-            &router.runtime_state,
-            &router.config_projection,
-            PollCloudRelayLoginRequest {
-                api_url: login.api_url.clone(),
-                device_code: login.device_code.clone(),
-                supports_access_denied: Some(true),
-            },
-        )
-        .await;
-        if router.runtime_state.is_shutting_down() || !sign_in_state.is_attempt_active(attempt_id) {
-            return;
-        }
-        match poll_result {
-            Ok(LocalDaemonResponse::CloudRelayLoginPolled { result }) => match result.status {
-                CloudRelayLoginPollStatus::Approved => {
-                    if let Err(error) = execute_connect_cloud_relay_request(
-                        &router.runtime_state,
-                        &router.config_projection,
-                        &router.provider_catalog_projection,
-                        Arc::clone(&router.relay_state),
-                        ConnectCloudRelayRequest,
-                    )
-                    .await
-                    {
-                        tracing::warn!(
-                            ?error,
-                            "Cloud sign-in approved but initial relay connection failed; background connector will retry"
-                        );
-                    }
-                    sign_in_state.finish_attempt(attempt_id, None);
-                    return;
-                }
-                CloudRelayLoginPollStatus::AccessDenied => {
-                    sign_in_state
-                        .finish_attempt(attempt_id, Some("The sign-in was denied.".into()));
-                    return;
-                }
-                CloudRelayLoginPollStatus::ExpiredToken => {
-                    sign_in_state.finish_attempt(
-                        attempt_id,
-                        Some("The code expired. Connect again to get a new one.".into()),
-                    );
-                    return;
-                }
-                CloudRelayLoginPollStatus::AuthorizationPending => {
-                    if let Some(next_interval) = result.interval_seconds {
-                        interval_seconds = next_interval.max(1);
-                    }
-                }
-            },
-            Ok(_) => {
+        let approved = {
+            let _step = sign_in_state.poll_step_lock().lock().await;
+            if router.runtime_state.is_shutting_down()
+                || !sign_in_state.is_attempt_active(attempt_id)
+            {
+                return;
+            }
+            if expires_at_ms.is_some_and(|exp| now_epoch_ms() >= exp) {
                 sign_in_state.finish_attempt(
                     attempt_id,
-                    Some("Unexpected response while waiting for Cloud approval.".into()),
+                    Some("The code expired. Connect again to get a new one.".into()),
                 );
                 return;
             }
-            Err(error) => {
-                sign_in_state.finish_attempt(attempt_id, Some(error.to_string()));
-                return;
+            let poll_result = execute_poll_cloud_relay_login_request(
+                &router.runtime_state,
+                &router.config_projection,
+                PollCloudRelayLoginRequest {
+                    api_url: login.api_url.clone(),
+                    device_code: login.device_code.clone(),
+                    supports_access_denied: Some(true),
+                },
+            )
+            .await;
+            match poll_result {
+                Ok(LocalDaemonResponse::CloudRelayLoginPolled { result }) => match result.status {
+                    CloudRelayLoginPollStatus::Approved => {
+                        // Profile is already saved by execute_poll_cloud_relay_login_request:
+                        // mark the attempt finished before starting the relay connection so
+                        // `cancel` sees the saved profile instead of claiming cancellation.
+                        sign_in_state.finish_attempt(attempt_id, None);
+                        true
+                    }
+                    CloudRelayLoginPollStatus::AccessDenied => {
+                        sign_in_state
+                            .finish_attempt(attempt_id, Some("The sign-in was denied.".into()));
+                        return;
+                    }
+                    CloudRelayLoginPollStatus::ExpiredToken => {
+                        sign_in_state.finish_attempt(
+                            attempt_id,
+                            Some("The code expired. Connect again to get a new one.".into()),
+                        );
+                        return;
+                    }
+                    CloudRelayLoginPollStatus::AuthorizationPending => {
+                        if let Some(next_interval) = result.interval_seconds {
+                            interval_seconds = next_interval.max(1);
+                        }
+                        if !sign_in_state.is_attempt_active(attempt_id) {
+                            return;
+                        }
+                        false
+                    }
+                },
+                Ok(_) => {
+                    sign_in_state.finish_attempt(
+                        attempt_id,
+                        Some("Unexpected response while waiting for Cloud approval.".into()),
+                    );
+                    return;
+                }
+                Err(error) => {
+                    sign_in_state.finish_attempt(attempt_id, Some(error.to_string()));
+                    return;
+                }
             }
+        };
+        if approved {
+            if !router.runtime_state.is_shutting_down() {
+                if let Err(error) = execute_connect_cloud_relay_request(
+                    &router.runtime_state,
+                    &router.config_projection,
+                    &router.provider_catalog_projection,
+                    Arc::clone(&router.relay_state),
+                    ConnectCloudRelayRequest,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        ?error,
+                        "Cloud sign-in approved but initial relay connection failed; background connector will retry"
+                    );
+                }
+            }
+            return;
         }
     }
 }
