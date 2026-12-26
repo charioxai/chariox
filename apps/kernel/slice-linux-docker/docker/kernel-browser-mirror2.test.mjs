@@ -8256,3 +8256,142 @@ test('stale pipelined credits after byte_budget fallback wait for mirror_close i
   await assert.rejects(pending, /stale or foreign mirror/);
   assert.equal(stream.issued, 3, 'cancelled stale credit must never issue a duplicate fallback packet');
 });
+
+test('non-input DOM mutations coalesce until after animation-frame callbacks while user input and hidden tabs wake immediately', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  let moCallback = null;
+  class FakeMutationObserver { constructor(cb) { moCallback = cb; } observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  const mkEl = (tag, attrs = {}) => {
+    const map = new Map(Object.entries(attrs));
+    return {
+      nodeType: 1, localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      parentNode: null, childNodes: [], isConnected: true, baseURI: 'https://example.test/',
+      attributes: [...map.entries()].map(([name, value]) => ({ name, value })),
+      getAttribute: n => map.get(n) ?? null, hasAttribute: n => map.has(n),
+      getAttributeNames: () => [...map.keys()],
+      matches: () => false, addEventListener() {}, removeEventListener() {},
+      getBoundingClientRect: () => ({ x: 0, y: 0, width: 100, height: 20, top: 0, left: 0, right: 100, bottom: 20 }),
+    };
+  };
+  const html = mkEl('html'), head = mkEl('head'), body = mkEl('body'), mount = mkEl('div', { id: 'mount' });
+  const styleEl = mkEl('style', { id: 'cssinjs' });
+  styleEl.sheet = { cssRules: [], disabled: false, media: { mediaText: '' }, ownerNode: styleEl };
+  html.childNodes = [head, body]; head.parentNode = html; body.parentNode = html;
+  head.childNodes = [styleEl]; styleEl.parentNode = head;
+  body.childNodes = [mount]; mount.parentNode = body;
+  const all = [html, head, styleEl, body, mount];
+  const listeners = new Map();
+  let nowMs = 5000;
+  let nextRafId = 0;
+  const rafQueue = new Map();
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'test', hidden: false,
+    documentElement: html, head, body, childNodes: [html],
+    fonts: { size: 0, addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    adoptedStyleSheets: [], activeElement: body, location: { origin: 'https://example.test', hash: '' },
+    getElementsByTagName: t => t === '*' ? all : all.filter(e => e.localName === t),
+    querySelectorAll: sel => sel.includes('style') ? [styleEl] : [],
+    getSelection: () => null,
+    addEventListener(type, fn) { (listeners.get(type) ?? listeners.set(type, []).get(type)).push(fn); },
+    removeEventListener() {},
+    getRootNode() { return doc; },
+  };
+  html.parentNode = doc;
+  for (const n of all) n.ownerDocument = doc;
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    CSSStyleSheet: class { constructor() { this.cssRules = []; } replaceSync(t) { this.cssRules = [{ cssText: t }]; } },
+    CSSStyleRule: class {}, CSSMediaRule: class {}, CSSSupportsRule: class {}, CSSLayerBlockRule: class {},
+    CSSContainerRule: class {}, CSSScopeRule: class {}, CSSGroupingRule: class {}, CSSLayerStatementRule: class {},
+    devicePixelRatio: 1, innerWidth: 1280, innerHeight: 800, scrollX: 0, scrollY: 0,
+    performance: { now: () => nowMs },
+    getComputedStyle: () => ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif', position: 'static', float: 'none', boxSizing: 'content-box', marginTop: '0px', marginBottom: '0px', paddingTop: '0px', paddingBottom: '0px', borderTopWidth: '0px', borderBottomWidth: '0px' }),
+    addEventListener(type, fn) { (listeners.get(type) ?? listeners.set(type, []).get(type)).push(fn); },
+    removeEventListener() {}, URL,
+    requestAnimationFrame: cb => { const id = ++nextRafId; rafQueue.set(id, cb); return id; },
+    cancelAnimationFrame: id => { rafQueue.delete(id); },
+    setTimeout, clearTimeout,
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('s-raf');
+  try {
+    obs.snapshot([], {});
+    // 1. Non-input DOM mutation holds waitDrain until after rAF callbacks finish so CSS-in-JS flushes atomically.
+    let settled = false;
+    const parked = obs.waitDrain(500).then(delta => { settled = true; return delta; });
+    const hero = mkEl('div', { class: '_7bs28v' }); hero.ownerDocument = doc; hero.parentNode = mount;
+    mount.childNodes.push(hero); all.push(hero);
+    moCallback([{ type: 'childList', target: mount, addedNodes: [hero], removedNodes: [] }]);
+    await new Promise(r => setTimeout(r, 2));
+    assert.equal(settled, false, 'non-input mutation must wait for animation frame before waking waitDrain');
+    assert.equal(rafQueue.size, 1, 'observer scheduled one rAF frame wake');
+    // Simulate Aphrodite flushing CSS during the same rAF frame.
+    styleEl.sheet.cssRules = [{ cssText: '._7bs28v { height: 240px; }' }];
+    moCallback([{ type: 'childList', target: styleEl, addedNodes: [], removedNodes: [] }]);
+    for (const [id, cb] of [...rafQueue]) { rafQueue.delete(id); cb(nowMs); }
+    const delta = await parked;
+    assert.ok(JSON.stringify(delta.ops).includes('_7bs28v'), 'hydrated DOM included');
+    assert.ok(delta.ops.some(o => o.op === 'css' && String(o.css).includes('height: 240px')), 'same-frame CSS-in-JS flush included in the same delta');
+
+    // 2. User click updates lastInputAt so subsequent DOM mutation wakes immediately without waiting for rAF.
+    nowMs = 6000;
+    for (const fn of listeners.get('click') ?? []) fn({ composedPath: () => [body], target: body });
+    const parkedInput = obs.waitDrain(500);
+    const echo = mkEl('p', { id: 'echo' }); echo.ownerDocument = doc; echo.parentNode = mount;
+    mount.childNodes.push(echo); all.push(echo);
+    moCallback([{ type: 'childList', target: mount, addedNodes: [echo], removedNodes: [] }]);
+    const inputDelta = await Promise.race([parkedInput, new Promise((_, rej) => setTimeout(() => rej(new Error('input echo stalled on rAF')), 15))]);
+    assert.ok(JSON.stringify(inputDelta.ops).includes('echo'), 'user input echo wakes immediately without waiting for rAF');
+    assert.equal(rafQueue.size, 0, 'input-driven mutation must not schedule rAF wake');
+
+    // 3. Hidden/background document wakes immediately without waiting for throttled rAF.
+    nowMs = 9000;
+    doc.hidden = true;
+    const parkedHidden = obs.waitDrain(500);
+    const bgNode = mkEl('p', { id: 'bg' }); bgNode.ownerDocument = doc; bgNode.parentNode = mount;
+    mount.childNodes.push(bgNode); all.push(bgNode);
+    moCallback([{ type: 'childList', target: mount, addedNodes: [bgNode], removedNodes: [] }]);
+    const hiddenDelta = await Promise.race([parkedHidden, new Promise((_, rej) => setTimeout(() => rej(new Error('hidden tab stalled on rAF')), 15))]);
+    assert.ok(JSON.stringify(hiddenDelta.ops).includes('bg'), 'hidden document mutation wakes immediately');
+
+    // 4. Non-input mutation arriving BEFORE a credit enters read()/drain(), and external wake() (bulk ack),
+    //    must keep records coalescing until rAF fires (while forced drain(false, true) for command.flush drains immediately).
+    nowMs = 12000;
+    doc.hidden = false;
+    const betweenNode = mkEl('div', { class: '_between' }); betweenNode.ownerDocument = doc; betweenNode.parentNode = mount;
+    mount.childNodes.push(betweenNode); all.push(betweenNode);
+    moCallback([{ type: 'childList', target: mount, addedNodes: [betweenNode], removedNodes: [] }]);
+    assert.equal(rafQueue.size, 1, 'mutation between credits armed rAF wake');
+    const preRead = obs.drain();
+    assert.equal(preRead.ops.length, 0, 'non-forced drain() must leave coalescing records pending for waitDrain');
+    assert.equal(rafQueue.size, 1, 'non-forced drain() must keep rAF wake armed');
+    // Bulk ack wakes parked waitDrain via obs.wake() without cancelling rAF coalescing.
+    const parkedAck = obs.waitDrain(500);
+    obs.wake();
+    const ackDelta = await parkedAck;
+    assert.equal(ackDelta.ops.length, 0, 'external obs.wake() must not prematurely drain coalescing records');
+    assert.equal(rafQueue.size, 1, 'external obs.wake() must keep rAF wake armed');
+    // Now park waitDrain again, flush CSS in the same rAF frame, and verify DOM + CSS arrive atomically.
+    const parkedAfter = obs.waitDrain(500);
+    styleEl.sheet.cssRules.push({ cssText: '._between { padding: 20px; }' });
+    moCallback([{ type: 'childList', target: styleEl, addedNodes: [], removedNodes: [] }]);
+    for (const [id, cb] of [...rafQueue]) { rafQueue.delete(id); cb(nowMs); }
+    const atomicDelta = await parkedAfter;
+    assert.ok(JSON.stringify(atomicDelta.ops).includes('_between'), 'between-credit DOM included after rAF');
+    assert.ok(atomicDelta.ops.some(o => o.op === 'css' && String(o.css).includes('padding: 20px')), 'same-frame CSS flush included atomically');
+    // 5. Explicit flush (drain(false, true)) forces immediate drain even while rAF is armed.
+    const flushNode = mkEl('div', { class: '_flushed' }); flushNode.ownerDocument = doc; flushNode.parentNode = mount;
+    mount.childNodes.push(flushNode); all.push(flushNode);
+    moCallback([{ type: 'childList', target: mount, addedNodes: [flushNode], removedNodes: [] }]);
+    assert.equal(rafQueue.size, 1, 'mutation armed rAF wake before flush');
+    const flushed = obs.drain(false, true);
+    assert.ok(JSON.stringify(flushed.ops).includes('_flushed'), 'forced drain(false, true) flushes coalescing records immediately');
+    assert.equal(rafQueue.size, 0, 'forced drain(false, true) cancels pending rAF wake');
+  } finally {
+    obs.dispose();
+  }
+});
