@@ -35,7 +35,7 @@ for (const [name, message, stale] of [['stale', 'kernel_browser_failed: MP-11: s
     } finally { await mirror.close(); process.off('unhandledRejection', onUncaught) }
   })
 
-test('Row 1840: stale click retry delivers unique match on same-URL reload and drops changed href, repeated links, and different path', async () => {
+test('Row 1840: stale click retry delivers unique match (including visited href change) on same-URL reload and drops repeated links (including 2->1) and different path', async () => {
   const runCase = async ({
     fromDoc,
     fromUrl,
@@ -128,38 +128,47 @@ test('Row 1840: stale click retry delivers unique match on same-URL reload and d
     return { sent, dropped, failed }
   }
 
-  // 1. Same-URL reload with a unique matching link: delivered on the new document.
+  // 1. Same-URL reload with a unique matching mirror link: delivered on the new document.
   const delivered = await runCase({
-    fromDoc: 'r1840-a1', fromUrl: 'https://a.example/one', fromHtml: '<a id="go" href="/next">go on</a>',
-    toDoc: 'r1840-a2', toUrl: 'https://a.example/one', toHtml: '<a id="go" href="/next">go on</a>',
+    fromDoc: 'r1840-a1', fromUrl: 'https://a.example/one', fromHtml: '<a id="go" href="#">go on</a>',
+    toDoc: 'r1840-a2', toUrl: 'https://a.example/one', toHtml: '<a id="go" href="#">go on</a>',
   })
   assert.equal(delivered.failed, false)
   assert.equal(delivered.sent.length, 1)
   assert.equal(delivered.sent[0]!.epoch.document_id, 'r1840-a2')
   assert.equal(delivered.sent[0]!.action.node_id, 'n-new-0')
 
-  // 2. Same-URL reload where the link's href changed: dropped, never delivered.
-  const otherHref = await runCase({
-    fromDoc: 'r1840-h1', fromUrl: 'https://a.example/feed', fromHtml: '<a href="/hide?id=1">hide</a>',
-    toDoc: 'r1840-h2', toUrl: 'https://a.example/feed', toHtml: '<a href="/hide?id=2">hide</a>',
+  // 2. Same-URL reload where the mirror link's visited state changed ("#" -> ""): still delivered.
+  const visited = await runCase({
+    fromDoc: 'r1840-v1', fromUrl: 'https://a.example/feed', fromHtml: '<a href="#">Read story</a>',
+    toDoc: 'r1840-v2', toUrl: 'https://a.example/feed', toHtml: '<a href="">Read story</a>',
   })
-  assert.equal(otherHref.failed, true)
-  assert.equal(otherHref.sent.length, 0)
-  assert.ok(otherHref.dropped.length > 0)
+  assert.equal(visited.failed, false)
+  assert.equal(visited.sent.length, 1)
+  assert.equal(visited.sent[0]!.epoch.document_id, 'r1840-v2')
 
-  // 3. Same-URL reload with repeated identical links: dropped as ambiguous, never delivered.
+  // 3. Same-URL reload with two rows shrinking to one row: not unique in source doc -> dropped as ambiguous.
+  const twoToOne = await runCase({
+    fromDoc: 'r1840-s1', fromUrl: 'https://a.example/feed', fromHtml: '<a href="#">hide</a><a href="#">hide</a>',
+    toDoc: 'r1840-s2', toUrl: 'https://a.example/feed', toHtml: '<a href="#">hide</a>',
+  })
+  assert.equal(twoToOne.failed, true)
+  assert.equal(twoToOne.sent.length, 0)
+  assert.ok(twoToOne.dropped.some(d => d.startsWith('ambiguous')))
+
+  // 4. Same-URL reload with repeated identical links: dropped as ambiguous, never delivered.
   const repeated = await runCase({
-    fromDoc: 'r1840-r1', fromUrl: 'https://a.example/feed', fromHtml: '<a href="/hide">hide</a><a href="/hide">hide</a>',
-    toDoc: 'r1840-r2', toUrl: 'https://a.example/feed', toHtml: '<a href="/hide">hide</a><a href="/hide">hide</a>',
+    fromDoc: 'r1840-r1', fromUrl: 'https://a.example/feed', fromHtml: '<a href="#">hide</a><a href="#">hide</a>',
+    toDoc: 'r1840-r2', toUrl: 'https://a.example/feed', toHtml: '<a href="#">hide</a><a href="#">hide</a>',
   })
   assert.equal(repeated.failed, true)
   assert.equal(repeated.sent.length, 0)
   assert.ok(repeated.dropped.some(d => d.startsWith('ambiguous')))
 
-  // 4. Same-site different path (/one -> /two): still dropped as cross-document.
+  // 5. Same-site different path (/one -> /two): still dropped as cross-document.
   const otherPath = await runCase({
-    fromDoc: 'r1840-p1', fromUrl: 'https://a.example/one', fromHtml: '<a id="go" href="/next">go on</a>',
-    toDoc: 'r1840-p2', toUrl: 'https://a.example/two', toHtml: '<a id="go" href="/next">go on</a>',
+    fromDoc: 'r1840-p1', fromUrl: 'https://a.example/one', fromHtml: '<a id="go" href="#">go on</a>',
+    toDoc: 'r1840-p2', toUrl: 'https://a.example/two', toHtml: '<a id="go" href="#">go on</a>',
   })
   assert.equal(otherPath.failed, true)
   assert.equal(otherPath.sent.length, 0)

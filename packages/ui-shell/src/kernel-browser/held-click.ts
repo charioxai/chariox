@@ -35,7 +35,7 @@ const text = (element: Element): string => {
   collectComposedText(element, parts)
   return parts.join('').replace(/\s+/g, ' ').trim().slice(0, 80)
 }
-export type HeldClick = { x: number; y: number; tag: string; text: string; href: string | null; label: string | null; id: string | null; at: number; src?: 'incoming' | 'shown'; point?: true; page?: string }
+export type HeldClick = { x: number; y: number; tag: string; text: string; href: string | null; label: string | null; id: string | null; at: number; src?: 'incoming' | 'shown'; point?: true; page?: string; unique?: boolean }
 const composedParent = (el: Element): Element | null => {
   const root = el.getRootNode?.() as (Node & { host?: Element }) | undefined
   return el.assignedSlot ?? el.parentElement ?? (root?.nodeType === 11 ? root.host ?? null : null)
@@ -76,8 +76,10 @@ const aimed = (hit: Element | null): Element | null => {
   }
   return hit
 }
+// Mirror links carry href="#" when unvisited and href="" once visited; treat both as the same link attribute.
+const mirrorHref = (href: string | null): string | null => (href === '' ? '#' : href)
 const same = (element: Element, held: HeldClick): boolean => element.localName === held.tag
-  && element.getAttribute('id') === held.id && element.getAttribute('href') === held.href && element.getAttribute('aria-label') === held.label && text(element) === held.text
+  && element.getAttribute('id') === held.id && mirrorHref(element.getAttribute('href')) === mirrorHref(held.href) && element.getAttribute('aria-label') === held.label && text(element) === held.text
 
 // `container` holds the visible, inert previous frame; null when there is no such page or the click was not a plain primary click.
 export function captureHeldClick(container: HTMLElement, event: MouseEvent, now: number): HeldClick | null {
@@ -96,7 +98,16 @@ function captureClickOn(frame: HTMLIFrameElement | undefined, event: MouseEvent,
   const x = (event.clientX - rect.left) * frame.offsetWidth / rect.width, y = (event.clientY - rect.top) * frame.offsetHeight / rect.height
   const element = aimed(deepElementFromPoint(frame.contentDocument, x, y))
   if (!element) return null
-  return { x, y, tag: element.localName, text: text(element), href: element.getAttribute('href'), label: element.getAttribute('aria-label'), id: element.getAttribute('id'), at: now, page: pageOfFrame(frame) }
+  const held: HeldClick = { x, y, tag: element.localName, text: text(element), href: element.getAttribute('href'), label: element.getAttribute('aria-label'), id: element.getAttribute('id'), at: now, page: pageOfFrame(frame) }
+  const { matches, complete } = queryByTagDeep(frame.contentDocument, held.tag)
+  let count = 0
+  if (complete) {
+    for (const candidate of matches) {
+      if (same(candidate, held) && ++count > 1) break
+    }
+  }
+  held.unique = complete && count === 1
+  return held
 }
 
 // native window pixels can show a new page while every mirror below is still old.
@@ -143,6 +154,8 @@ export function replayHeldClick(frame: HTMLIFrameElement | undefined, held: Held
     const aimed = captureClickOn(frame, { button: 0, clientX: held.x, clientY: held.y, ctrlKey: false, metaKey: false, shiftKey: false, altKey: false } as MouseEvent, now)
     return !!aimed && replayHeldClick(frame, aimed, now)
   }
+  // Across a different document at the same URL, require that the element was the only match when clicked too.
+  if (!sameDocument && !held.unique) return false
   const under = aimed(deepElementFromPoint(doc, held.x, held.y))
   // The page may have shifted: a unique element with the same fingerprint is still what the user aimed at.
   // Across a different document at the same URL, require uniqueness so a shifted repeated button cannot press another row.
