@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import test from "node:test"
-import { act } from "react"
+import { act, useLayoutEffect } from "react"
+import { createRoot } from "react-dom/client"
 
 import { FakeKernel, id, mount } from "./shell-test-support.js"
 import { plainStoreErrorMessage } from "./data/use-app-store.js"
-import type { KernelId } from "@chariox/terminal-domain"
+import { StoreWindow } from "./programs/store-window.js"
+import type { KernelId, Navigator, OutlineKernel } from "@chariox/terminal-domain"
 
 const connected = { state: "ready", protocol: 1040 } as const
 const svg = (fill: string) =>
@@ -1487,4 +1489,52 @@ test("row 1469: Store defaults to an online Store-enabled machine instead of an 
   assert.ok(!asked.includes("lima-phoneusb"), `must not default to unreachable lima-phoneusb; asked=${JSON.stringify(asked)}`)
   assert.equal(shell.doc.querySelector("[data-store-machine-picker]")?.textContent?.trim(), "Studio")
   assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.todo']"), "catalog from Studio rendered cleanly")
+})
+
+test("Row 1600: cold Store renders Loading Store on frame 1 instead of flashing No matching Apps found", async t => {
+  await import("./test-dom.js")
+  const kernelId = id("store-cold")
+  const kernelSnapshot = { byId: { [kernelId]: { connectivity: { state: "connected" as const, protocol: 1040 } } } }
+  const kernelStore = {
+    get: () => kernelSnapshot,
+    subscribe: () => () => {},
+  }
+  const navigator = {
+    kernels: kernelStore,
+    requestKernel: () => new Promise(() => {}),
+    watchKernelResource: () => () => {},
+  } as unknown as Navigator
+  const kernels = [{
+    id: kernelId,
+    name: "Studio",
+    machineName: "studio",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1040 },
+    projects: [],
+  }] as unknown as readonly OutlineKernel[]
+
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(() => { act(() => root.unmount()); host.remove() })
+
+  let firstCommitText = ""
+  function Probe() {
+    useLayoutEffect(() => {
+      firstCommitText = host.textContent ?? ""
+    }, [])
+    return (
+      <StoreWindow
+        navigator={navigator}
+        kernels={kernels}
+        initialKernelId={kernelId}
+        compact={false}
+        openApp={() => {}}
+      />
+    )
+  }
+
+  await act(async () => { root.render(<Probe />) })
+  assert.match(firstCommitText, /Loading Store…/, `frame 1 before effect must show Loading Store…, got: ${firstCommitText}`)
+  assert.doesNotMatch(firstCommitText, /No matching Apps found/, `frame 1 must never flash No matching Apps found, got: ${firstCommitText}`)
 })
