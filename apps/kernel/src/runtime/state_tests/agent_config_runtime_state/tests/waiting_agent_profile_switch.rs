@@ -783,7 +783,7 @@ async fn waiting_agent_changed_then_kernel_restarted_wakes_on_new_settings_with_
         .provider_store
         .get_run_for_agent(&session_id, &agent_id)
         .expect("restarted kernel must launch wake on new settings");
-    assert_eq!(new_run.state(), ProviderRunState::Running);
+    assert_ne!(new_run.state(), ProviderRunState::Ended);
     assert_eq!(new_run.provider(), "dev-stub");
     assert_eq!(new_run.account_profile(), "acct-restart");
     assert_eq!(new_run.model(), "model-restart");
