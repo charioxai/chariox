@@ -273,7 +273,7 @@ const AccountRow = memo(function AccountRow({ account, connected, summary, fresh
   const usageReading = accountUsageReadingView(summary, freshness, now)
   const alertLine = usageAlertLabel(alert)
   const topAgents = accountTopAgentsView(summary)
-  const needsSignIn = account.authState === "not_configured" || account.authState === "expired" || account.authState === "error"
+  const needsSignIn = account.authState !== "authenticated"
   return (
     <div className="nav-row-action settings-account" data-settings-account={account.identity.profile_id} data-chosen={account.chosen}>
       <div className="settings-account-head">
