@@ -1773,8 +1773,8 @@ impl CallService {
         conversation
             .until_torn_down(std::time::Duration::from_secs(15))
             .await;
-        let mut ended = conversation.ended();
-        if ended.is_none() && self.open_call(call_id).is_some() {
+        let ended = conversation.ended();
+        let result = if ended.is_none() && self.open_call(call_id).is_some() {
             if let Some(farewell) = farewell.filter(|text| !text.trim().is_empty()) {
                 conversation.queue_farewell(farewell);
             }
@@ -1785,9 +1785,18 @@ impl CallService {
                     .finish_speaking(std::time::Duration::from_secs(15))
                     .await;
             }
-            ended = conversation.ended();
-        }
-        let result = if ended.is_none() && self.open_call(call_id).is_some() {
+            // Only a person take-over turns this into call_person_on_call; if the person or caller
+            // hung up during the goodbye, fall through to begin_action so its refusal keeps
+            // agent_calls (and transcript lines) intact until publish_calls stores the final record.
+            if conversation.ended() == Some(ConversationEnd::PersonTookOver)
+                && self.open_call(call_id).is_some()
+            {
+                return Err(refuse(
+                    "call_person_on_call",
+                    "The person took this call; it is theirs to end.",
+                    false,
+                ));
+            }
             let tracked = match self.begin_action(call_id, |call| match &call.handler {
                 CallHandler::Agent { .. } => Ok(()),
                 CallHandler::Person => Err(refuse(

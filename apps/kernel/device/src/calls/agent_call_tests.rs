@@ -1802,3 +1802,175 @@ async fn row_2259_agent_hang_up_farewell_does_not_preempt_take_over() {
     // Clean up: person can still hang up normally afterwards.
     phone.service.hangup(&call_id, person()).await.unwrap();
 }
+
+#[tokio::test]
+async fn row_2259_person_hangup_during_agent_farewell_keeps_transcript_and_allows_summary_retry() {
+    let phone = Phone::new("calls-2259-person-hangup-during-farewell").await;
+    let (call_id, _modem_call_id, conversation) = phone
+        .agent_answers("+15550195", "Take a message.", None)
+        .await;
+    phone.until_spoken(DISCLOSURE_INCOMING).await;
+    phone.until_quiet(&conversation).await;
+
+    // Hold the agent's farewell in TTS so agent_hang_up waits in finish_speaking.
+    let farewell = "Thanks for calling, goodbye.";
+    let release_tts = phone.voice.tts.hold(farewell);
+    let agent_task = {
+        let service = Arc::clone(&phone.service);
+        let id = call_id.clone();
+        tokio::spawn(async move {
+            service
+                .agent_hang_up(&id, Some(farewell), "Caller left a message.")
+                .await
+        })
+    };
+    phone.until_spoken(farewell).await;
+
+    // Hold the person's hang-up on the modem so end_tracked sets CallEnded on the conversation
+    // while the final ended record has not finished publishing yet.
+    let (entered_rx, release_hangup) = phone.modem.pause_next_hangup();
+    let person_hangup_task = {
+        let service = Arc::clone(&phone.service);
+        let id = call_id.clone();
+        tokio::spawn(async move { service.hangup(&id, person()).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), entered_rx)
+        .await
+        .expect("person hangup should reach modem hangup_call")
+        .unwrap();
+    drop(release_tts);
+
+    // While person's hang-up is still on the modem, agent_hang_up MUST refuse with call_busy
+    // (retryable) instead of returning AlreadyEnded and dropping the transcript from agent_calls.
+    let first_agent_res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+        .await
+        .expect("agent_hang_up should wake promptly once voice stops")
+        .unwrap();
+    match first_agent_res {
+        Err(crate::DaemonError::RelayTransport {
+            ref code,
+            retryable,
+            ..
+        }) if code == "call_busy" && retryable => {}
+        Err(other) => panic!("expected retryable call_busy during person hangup, got {other:?}"),
+        Ok(_) => panic!(
+            "agent_hang_up must not return AlreadyEnded and drop agent_calls while person hangup is still on the modem"
+        ),
+    }
+    let lines_before_store = phone.service.lines(&call_id, 0);
+    assert!(
+        lines_before_store
+            .iter()
+            .any(|line| line.text.contains(DISCLOSURE_INCOMING)),
+        "transcript lines must stay available for publish_calls while hangup finishes: {lines_before_store:?}"
+    );
+
+    // Release person's hang-up: final ended record finishes with transcript lines still intact.
+    let _ = release_hangup.send(());
+    let ended = person_hangup_task
+        .await
+        .unwrap()
+        .expect("person hangup must succeed");
+    assert!(matches!(
+        ended.state,
+        CallState::Ended {
+            reason: CallEndReason::HungUp
+        }
+    ));
+    assert_eq!(ended.audit.ended_by, Some(person()));
+    let lines_at_publish = phone.service.lines(&call_id, 0);
+    assert!(
+        lines_at_publish
+            .iter()
+            .any(|line| line.text.contains(DISCLOSURE_INCOMING)),
+        "publish_calls must still see full transcript lines after person hangup: {lines_at_publish:?}"
+    );
+
+    // Agent retries after the ended record is stored: returns AlreadyEnded so end_agent_call
+    // attaches the summary to the stored ended call and drops agent_calls.
+    let retry = phone
+        .service
+        .agent_hang_up(&call_id, None, "Caller left a message.")
+        .await
+        .expect("retry after end should succeed with AlreadyEnded");
+    assert!(
+        matches!(retry, AgentHangUp::AlreadyEnded),
+        "expected AlreadyEnded on retry after person hangup"
+    );
+    assert!(phone.service.conversation(&call_id).is_none());
+}
+
+#[tokio::test]
+async fn row_2259_caller_hangup_during_agent_farewell_keeps_transcript_until_stored() {
+    let phone = Phone::new("calls-2259-caller-hangup-during-farewell").await;
+    let (call_id, modem_call_id, conversation) = phone
+        .agent_answers("+15550194", "Take a message.", None)
+        .await;
+    phone.until_spoken(DISCLOSURE_INCOMING).await;
+    phone.until_quiet(&conversation).await;
+
+    // Hold the agent's farewell in TTS so agent_hang_up waits in finish_speaking.
+    let farewell = "Goodbye from the agent.";
+    let release_tts = phone.voice.tts.hold(farewell);
+    let agent_task = {
+        let service = Arc::clone(&phone.service);
+        let id = call_id.clone();
+        tokio::spawn(async move {
+            service
+                .agent_hang_up(&id, Some(farewell), "Caller hung up mid-goodbye.")
+                .await
+        })
+    };
+    phone.until_spoken(farewell).await;
+
+    // Caller hangs up on the modem and reconcile marks the call RemoteEnded + stops agent voice,
+    // before publish_calls stores the ended record and transcript lines.
+    phone.modem.remote_hangup("0", &modem_call_id).unwrap();
+    let changed = phone.service.reconcile(12 * 60).await.unwrap();
+    assert!(
+        changed.iter().any(|call| {
+            call.call_id == call_id
+                && matches!(
+                    call.state,
+                    CallState::Ended {
+                        reason: CallEndReason::RemoteEnded
+                    }
+                )
+        }),
+        "reconcile must emit RemoteEnded for caller hangup: {changed:?}"
+    );
+    drop(release_tts);
+
+    // agent_hang_up waking during the store window MUST fail instead of removing agent_calls
+    // before publish_calls reads calls.lines(call_id, 0).
+    let first_agent_res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+        .await
+        .expect("agent_hang_up should wake promptly once caller hangs up")
+        .unwrap();
+    match first_agent_res {
+        Err(crate::DaemonError::RelayTransport { ref code, .. }) if code == "call_not_found" => {}
+        Err(other) => panic!("expected call_not_found after caller hangup, got {other:?}"),
+        Ok(_) => panic!(
+            "agent_hang_up must not return AlreadyEnded and drop agent_calls before publish_calls stores the transcript"
+        ),
+    }
+    let lines_at_publish = phone.service.lines(&call_id, 0);
+    assert!(
+        lines_at_publish
+            .iter()
+            .any(|line| line.text.contains(DISCLOSURE_INCOMING)),
+        "publish_calls must still see full transcript lines after caller hangup: {lines_at_publish:?}"
+    );
+
+    // Once publish_calls has stored the ended call and transcript, the agent's retry attaches the summary.
+    let retry = phone
+        .service
+        .agent_hang_up(&call_id, None, "Caller hung up mid-goodbye.")
+        .await
+        .expect("retry after caller hangup should return AlreadyEnded");
+    assert!(
+        matches!(retry, AgentHangUp::AlreadyEnded),
+        "expected AlreadyEnded on retry after caller hangup"
+    );
+    assert!(phone.service.conversation(&call_id).is_none());
+}
