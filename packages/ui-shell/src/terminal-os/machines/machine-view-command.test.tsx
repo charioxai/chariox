@@ -3,7 +3,7 @@
 import "../test-dom.js"
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
-import { act, useLayoutEffect, useRef, useState } from "react"
+import { act, useEffect, useLayoutEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { createDataStore, type KernelsState, type Navigator } from "@chariox/terminal-domain"
 import { DataProvider } from "../data/data-context.js"
@@ -24,12 +24,18 @@ function Table({ hidden = false, offline = true, more = [] }: { readonly hidden?
     offline={offline ? [{ machineId: "m-old", name: "Old laptop", lastSeenMs: 0 }] : []} kernels={{ order: [], byId: {} } as unknown as KernelsState}
     navigator={{} as Navigator} busy={new Set()} onAction={() => {}} onRemove={() => {}} onRemoveKernel={() => {}} notify={() => {}}/></div>
 }
+/** The table of a busy computer: its tab shows already, the table itself comes later. */
+function LateTable() {
+  const [there, setThere] = useState(false)
+  useEffect(() => { const timer = setTimeout(() => setThere(true), 120); return () => clearTimeout(timer) }, [])
+  return there ? <Table/> : null
+}
 /** A window with two tabs, whose table is there only on the Machines tab; `asks` keeps the tab as Rent's question does. */
-function Window({ asks = false, phone = false }: { readonly asks?: boolean; readonly phone?: boolean }) {
+function Window({ asks = false, phone = false, late = false }: { readonly asks?: boolean; readonly phone?: boolean; readonly late?: boolean }) {
   const root = useRef<HTMLDivElement>(null)
   const [tab, setTab] = useState<MachinesTab>("images")
   useMachineCommands(root, envelope => runMachinesTabCommand(envelope, root.current!.ownerDocument, { tabs: ["machines", "images"], shown: () => root.current!.dataset.tab as MachinesTab, select: next => { if (!asks) setTab(next) } }))
-  return <div ref={root} data-tab={tab}>{(phone || tab === "machines") && <Table hidden={tab !== "machines"}/>}</div>
+  return <div ref={root} data-tab={tab}>{late ? tab === "machines" && <LateTable/> : (phone || tab === "machines") && <Table hidden={tab !== "machines"}/>}</div>
 }
 
 async function show(t: TestContext, view: React.ReactNode) {
@@ -165,6 +171,12 @@ test("the table answers a command from the moment it is on screen", async t => {
   assert.deepEqual(await sent, { ok: true, detail: { toggle: "Studio" } })
   await new Promise(resolve => setTimeout(resolve, 20))
   assert.ok(table.shown().includes("k-studio"))
+})
+
+test("a table that comes later than its tab still gets the command, and only once", async t => {
+  const machines = await show(t, <Window late/>)
+  assert.deepEqual(await machines.view({ tab: "machines", toggle: "Studio" }, () => machines.shown().includes("k-studio"), "Studio toggled once"), { ok: true, detail: { tab: "machines", toggle: "Studio" } })
+  assert.ok(machines.shown().includes("k-studio"), "a second toggle would have closed the row again")
 })
 
 test("on a phone a row opens as its own page, and the Images tab closes it", async t => {

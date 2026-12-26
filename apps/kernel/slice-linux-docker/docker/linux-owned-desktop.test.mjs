@@ -278,6 +278,14 @@ test('row 1346: same-UID non-root desktop passes only a verified local PulseAudi
       { effectiveUid: uid, lstat: lstatForUser },
     );
     assert.equal(env.PULSE_SERVER, `unix:${socketPath}`);
+    assert.equal(
+      env.PULSE_PROP_OVERRIDE,
+      'application.name=chariox-browser application.id=chariox-kernel-browser state.restore-props=false',
+    );
+    assert.equal(
+      env.PIPEWIRE_PROPS,
+      '{ application.name = chariox-browser application.id = chariox-kernel-browser state.restore-props = false }',
+    );
     assert.equal(env.XDG_RUNTIME_DIR, ownedRuntime, 'XDG_RUNTIME_DIR stays private');
     assert.equal(env.DBUS_SESSION_BUS_ADDRESS, undefined, 'host D-Bus is never inherited');
     assert.equal(env.DISPLAY, undefined, 'host DISPLAY is never inherited');
@@ -300,6 +308,8 @@ test('row 1346: same-UID non-root desktop passes only a verified local PulseAudi
       { effectiveUid: 0, lstat: lstatForUser },
     );
     assert.equal(isolated.PULSE_SERVER, undefined, 'root->browserUser isolation must never receive host PULSE_SERVER');
+    assert.equal(isolated.PULSE_PROP_OVERRIDE, undefined);
+    assert.equal(isolated.PIPEWIRE_PROPS, undefined);
 
     // 4. allowHostAudio: false explicitly suppresses host audio even for same-UID user.
     const suppressed = desktopEnvironment(
@@ -309,6 +319,8 @@ test('row 1346: same-UID non-root desktop passes only a verified local PulseAudi
       { effectiveUid: uid, lstat: lstatForUser, allowHostAudio: false },
     );
     assert.equal(suppressed.PULSE_SERVER, undefined);
+    assert.equal(suppressed.PULSE_PROP_OVERRIDE, undefined);
+    assert.equal(suppressed.PIPEWIRE_PROPS, undefined);
 
     // 5. Rejects TCP, relative paths, traversal, symlinks, regular files, wrong UID, and group/world-writable parent dirs.
     for (const bad of [

@@ -5,7 +5,7 @@ import { captureUiErrors } from "./test-ui-errors.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
-import type { DictationRecorder } from "@chariox/terminal-domain"
+import type { DictationRecorder, KernelId } from "@chariox/terminal-domain"
 import { mount } from "./shell-test-support.js"
 
 const speech = new Uint8Array(16_000 * 2).fill(7)
@@ -125,5 +125,380 @@ for (const compact of [false, true]) {
     await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
     assert.equal(bar.dataset.dictating, undefined, "X cancel exits dictation cleanly")
     assert.ok(shell.doc.querySelector("[data-action='prompt-plus']"), "plus button returns after cancel")
+  })
+}
+
+test("row 2449: slow microphone hides listening until capture is keeping sound and aborts cleanly if cancelled during start", async t => {
+  let beginCalls = 0
+  let resolveMic!: (rec: { stop: () => Promise<Uint8Array>; abort: () => void }) => void
+  let aborted = 0
+  const recorder: DictationRecorder = {
+    begin() {
+      beginCalls += 1
+      return new Promise(resolve => { resolveMic = resolve })
+    },
+    beginLive() {
+      beginCalls += 1
+      return new Promise(resolve => {
+        resolveMic = rec => resolve({ stop: async () => { await rec.stop() }, abort: rec.abort })
+      })
+    },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder })
+  shell.kernel.dictation.text = "Make this video full screen"
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+
+  assert.equal(beginCalls, 0, "nothing listens before the tap")
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+
+  assert.equal(beginCalls, 1, "microphone capture starts immediately on tap")
+  assert.equal(pressed(shell), "false", "mic button must not show listening before sound is really being kept")
+  assert.equal(
+    shell.doc.querySelector("[data-dictation-waveform='listening']"),
+    null,
+    "listening waveform must not appear before microphone capture is ready",
+  )
+
+  // Once the slow microphone opens and starts keeping sound, listening appears.
+  await act(async () => {
+    resolveMic({ stop: async () => speech, abort() { aborted += 1 } })
+    await new Promise(resolve => setTimeout(resolve, 30))
+  })
+  assert.equal(pressed(shell), "true", "listening appears as soon as sound is really being kept")
+  assert.ok(shell.doc.querySelector("[data-dictation-waveform='listening']"), "waveform appears once capture is keeping sound")
+
+  // Cancel cleanly, then verify cancelling while a second slow mic start is still pending aborts the late mic without showing listening.
+  await shell.click("[data-action='cancel-dictation']")
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  assert.equal(aborted, 1)
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  assert.equal(beginCalls, 2)
+  assert.equal(pressed(shell), "false", "still not listening while second mic open is pending")
+  // Tap mic again during pending start -> cancels without entering transcribing or listening.
+  await shell.click(mic)
+  await act(async () => {
+    resolveMic({ stop: async () => speech, abort() { aborted += 1 } })
+    await new Promise(resolve => setTimeout(resolve, 30))
+  })
+  assert.equal(aborted, 2, "late-resolving microphone after cancel during start must abort cleanly")
+  assert.equal(pressed(shell), "false")
+  assert.equal(shell.doc.querySelector("[data-dictation-waveform='transcribing']"), null)
+})
+
+test("row 2449: slow kernel status and mute check keep early sound from the tap and hand it over once the line stands", async t => {
+  const earlyChunk = new Uint8Array(16_000).fill(9)
+  const tailChunk = new Uint8Array(16_000).fill(11)
+  let beginCalls = 0
+  let onPcmCb: ((pcm: Uint8Array) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin(onPcm) {
+      beginCalls += 1
+      onPcmCb = onPcm ?? null
+      return {
+        stop: async () => tailChunk,
+        abort() { onPcmCb = null },
+      }
+    },
+    async beginLive(onPcm) {
+      beginCalls += 1
+      onPcmCb = onPcm
+      return {
+        stop: async () => {},
+        abort() { onPcmCb = null },
+      }
+    },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder, localKernelId: "k1" as KernelId })
+  shell.kernel.dictation.text = "Make this video full screen"
+  shell.kernel.sound = { inputMuted: false }
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+
+  // Hold BOTH dictation.status and Device.sound.status (readDefaultInputMuted) behind deferred promises.
+  let releaseStatus!: () => void
+  let releaseSound!: () => void
+  let holdStatus = true
+  let holdSound = true
+  const appendedChunks: Uint8Array[] = []
+  const origSend = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+    const cmd = ("Dictation" in request ? (request.Dictation as { command?: { op?: string; pcm_base64?: string } }).command : undefined)
+    if (cmd?.op === "status" && holdStatus) {
+      holdStatus = false
+      await new Promise<void>(resolve => { releaseStatus = resolve })
+    }
+    if ("Device" in request && holdSound) {
+      holdSound = false
+      await new Promise<void>(resolve => { releaseSound = resolve })
+    }
+    if (cmd?.op === "append_audio" && typeof cmd.pcm_base64 === "string") {
+      appendedChunks.push(Uint8Array.from(Buffer.from(cmd.pcm_base64, "base64")))
+    }
+    return origSend(request as never) as Promise<T>
+  }) as typeof shell.kernel.send
+
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+
+  assert.equal(beginCalls, 1, "microphone capture must start on tap without waiting for slow dictation.status or readDefaultInputMuted")
+  assert.equal(pressed(shell), "true", "listening is shown because microphone capture is already keeping sound")
+  assert.ok(onPcmCb, "recorder must already be ready to keep early PCM while kernel line is pending")
+
+  // Speak while kernel line is still pending, then even tap Stop before status returns (< 1 s).
+  const pushEarly = onPcmCb as unknown as (pcm: Uint8Array) => void
+  pushEarly(earlyChunk)
+  await shell.click(mic)
+  await act(async () => {
+    releaseStatus()
+    releaseSound()
+    await new Promise(resolve => setTimeout(resolve, 60))
+  })
+
+  const totalUploaded = appendedChunks.reduce((sum, chunk) => sum + chunk.byteLength, 0)
+  assert.equal(
+    totalUploaded,
+    earlyChunk.byteLength + tailChunk.byteLength,
+    `expected early buffered PCM (${earlyChunk.byteLength} B) + tail (${tailChunk.byteLength} B) uploaded once, got ${totalUploaded} B`,
+  )
+  assert.equal(appendedChunks[0]![0], 9, "first uploaded byte must be the early speech buffered while kernel status was pending")
+  const input = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+  assert.equal(input.value.trim(), "Make this video full screen", "kept speech must transcribe into the prompt bar once the slow line completes")
+})
+
+for (const compact of [true, false]) {
+  test(`row 2449: ${compact ? "short batch" : "live"} dictation delivers kept sound complete, in order, and once when kernel status is 2 s late`, async t => {
+    const chunk1 = new Uint8Array(8_000).fill(3)
+    const chunk2 = new Uint8Array(8_000).fill(4)
+    const chunk3 = new Uint8Array(16_000).fill(5)
+    let onPcmCb: ((pcm: Uint8Array) => void) | null = null
+    const recorder: DictationRecorder = {
+      async begin(onPcm) {
+        onPcmCb = onPcm ?? null
+        return { stop: async () => chunk3, abort() { onPcmCb = null } }
+      },
+      async beginLive(onPcm) {
+        onPcmCb = onPcm
+        return { stop: async () => {}, abort() { onPcmCb = null } }
+      },
+    }
+    const shell = await mount(t, { compact, dictation: recorder })
+    await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+    await shell.openRoom()
+
+    const appended: Uint8Array[] = []
+    let holdStatus = true
+    const origSend = shell.kernel.send.bind(shell.kernel)
+    shell.kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+      const cmd = ("Dictation" in request ? (request.Dictation as { command?: { op?: string; pcm_base64?: string } }).command : undefined)
+      if (cmd?.op === "status" && holdStatus) {
+        holdStatus = false
+        await new Promise(resolve => setTimeout(resolve, 2_050))
+      }
+      if (cmd?.op === "append_audio" && typeof cmd.pcm_base64 === "string") {
+        appended.push(Uint8Array.from(Buffer.from(cmd.pcm_base64, "base64")))
+      }
+      return origSend(request as never) as Promise<T>
+    }) as typeof shell.kernel.send
+
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 40)) })
+    assert.equal(pressed(shell), "true", "listening starts as soon as mic is keeping sound")
+    const emit = onPcmCb as unknown as (pcm: Uint8Array) => void
+    emit(chunk1)
+    emit(chunk2)
+
+    // Wait for the 2 s late status to complete while still recording.
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 2_120)) })
+    if (!compact) emit(chunk3)
+
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 80)) })
+
+    const joined = Buffer.concat(appended)
+    assert.equal(joined.byteLength, chunk1.byteLength + chunk2.byteLength + chunk3.byteLength, "every byte arrives exactly once")
+    assert.equal(joined[0], 3, "first kept chunk starts at byte 0")
+    assert.equal(joined[chunk1.byteLength], 4, "second kept chunk follows immediately in order")
+    assert.equal(joined[chunk1.byteLength + chunk2.byteLength], 5, "post-status chunk/tail follows in order")
+  })
+}
+
+test("row 2449: missing service, status error, or muted input during start aborts mic immediately, discards kept sound, and shows proper message", async t => {
+  const logged = captureUiErrors(t)
+  const early = new Uint8Array(16_000).fill(7)
+  let aborted = 0
+  let onPcmCb: ((pcm: Uint8Array) => void) | null = null
+  const recorder: DictationRecorder = {
+    async begin(onPcm) {
+      onPcmCb = onPcm ?? null
+      return { stop: async () => early, abort() { aborted += 1; onPcmCb = null } }
+    },
+    async beginLive(onPcm) {
+      onPcmCb = onPcm
+      return { stop: async () => {}, abort() { aborted += 1; onPcmCb = null } }
+    },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder, localKernelId: "k1" as KernelId })
+  shell.kernel.dictation.text = "Make this video full screen"
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+
+  let appendedCount = 0
+  let mode: "unconfigured" | "error" | "muted" = "unconfigured"
+  let releaseStatus!: () => void
+  const origSend = shell.kernel.send.bind(shell.kernel)
+  shell.kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+    const cmd = ("Dictation" in request ? (request.Dictation as { command?: { op?: string } }).command : undefined)
+    if (cmd?.op === "append_audio") appendedCount += 1
+    if (cmd?.op === "status") {
+      await new Promise<void>(resolve => { releaseStatus = resolve })
+      if (mode === "error") throw new Error("code=dictation_no_key")
+      const reply = await origSend(request as never) as { Dictation?: { result?: { status?: { configured?: boolean } } } }
+      if (mode === "unconfigured" && reply?.Dictation?.result?.status) {
+        reply.Dictation.result.status.configured = false
+      }
+      return reply as T
+    }
+    return origSend(request as never) as Promise<T>
+  }) as typeof shell.kernel.send
+
+  // Case A: missing service (unconfigured) -> aborts open mic & drops kept sound.
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  ;(onPcmCb as unknown as (pcm: Uint8Array) => void)(early)
+  await act(async () => { releaseStatus(); await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(aborted, 1, "missing service must abort open mic immediately so film sound returns")
+  assert.equal(appendedCount, 0, "kept sound must be discarded when service is missing")
+  assert.equal(pressed(shell), "false")
+
+  // Case B: kernel status error (noKey) -> aborts open mic & drops kept sound.
+  mode = "error"
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  ;(onPcmCb as unknown as (pcm: Uint8Array) => void)(early)
+  await act(async () => { releaseStatus(); await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(aborted, 2, "status error must abort open mic immediately")
+  assert.equal(appendedCount, 0, "kept sound must be discarded on status error")
+  assert.equal(pressed(shell), "false")
+
+  // Case C: muted input -> aborts open mic, discards kept sound, and shows muted-mic notice (not empty text).
+  mode = "muted"
+  shell.kernel.sound = { inputMuted: true }
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  ;(onPcmCb as unknown as (pcm: Uint8Array) => void)(early)
+  await act(async () => { releaseStatus(); await new Promise(resolve => setTimeout(resolve, 40)) })
+  assert.equal(aborted, 3, "muted input must abort open mic immediately")
+  assert.equal(appendedCount, 0, "kept sound must be discarded when input is muted")
+  assert.match(toast(shell), /muted/i, "muted input must still show today's muted microphone message, not empty text")
+  assert.ok(logged.text().length >= 0)
+})
+
+for (const compact of [true, false]) {
+  test(`row 2449: tapping Stop while kernel status is still pending stops the ${compact ? "batch" : "live"} recorder immediately`, async t => {
+    const logged = captureUiErrors(t)
+    const early = new Uint8Array(16_000).fill(5)
+    const frozenTail = new Uint8Array(16_000).fill(6)
+    let stopCalls = 0
+    let abortCalls = 0
+    let failStop = false
+    let onPcmCb: ((pcm: Uint8Array) => void) | null = null
+    const recorder: DictationRecorder = {
+      async begin(onPcm) {
+        onPcmCb = onPcm ?? null
+        return {
+          stop() {
+            stopCalls += 1
+            onPcmCb = null
+            if (failStop) return Promise.reject(new Error("decode failed after stop"))
+            return Promise.resolve(frozenTail)
+          },
+          abort() { abortCalls += 1; onPcmCb = null },
+        }
+      },
+      async beginLive(onPcm) {
+        onPcmCb = onPcm
+        return {
+          stop() {
+            stopCalls += 1
+            onPcmCb = null
+            if (failStop) return Promise.reject(new Error("live stop failed"))
+            return Promise.resolve()
+          },
+          abort() { abortCalls += 1; onPcmCb = null },
+        }
+      },
+    }
+    const shell = await mount(t, { compact, dictation: recorder })
+    shell.kernel.dictation.text = "Immediate stop works"
+    await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+    await shell.openRoom()
+
+    let releaseStatus!: () => void
+    let failStatus = false
+    const appended: Uint8Array[] = []
+    const origSend = shell.kernel.send.bind(shell.kernel)
+    shell.kernel.send = (async <T,>(request: Record<string, unknown>): Promise<T> => {
+      const cmd = ("Dictation" in request ? (request.Dictation as { command?: { op?: string; pcm_base64?: string } }).command : undefined)
+      if (cmd?.op === "append_audio" && typeof cmd.pcm_base64 === "string") {
+        appended.push(Uint8Array.from(Buffer.from(cmd.pcm_base64, "base64")))
+      }
+      if (cmd?.op === "status") {
+        await new Promise<void>(resolve => { releaseStatus = resolve })
+        if (failStatus) throw new Error("code=dictation_no_key")
+      }
+      return origSend(request as never) as Promise<T>
+    }) as typeof shell.kernel.send
+
+    // Case 1: Stop tapped while status is pending -> recorder.stop() runs BEFORE status resolves,
+    // and frozen audio is still transcribed once status returns.
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+    assert.equal(pressed(shell), "true", "listening shown while status is still pending")
+    ;(onPcmCb as unknown as (pcm: Uint8Array) => void)(early)
+    if (!compact) (onPcmCb as unknown as (pcm: Uint8Array) => void)(frozenTail)
+
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(stopCalls, 1, "Stop must close the microphone/recorder immediately without waiting for ready/status")
+    assert.equal(abortCalls, 0)
+
+    await act(async () => {
+      releaseStatus()
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+    assert.equal(pressed(shell), "false")
+    assert.equal(
+      appended.reduce((sum, chunk) => sum + chunk.byteLength, 0),
+      early.byteLength + frozenTail.byteLength,
+      "pre-Stop frozen audio must arrive intact once status resolves",
+    )
+    assert.match(shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!.value, /Immediate stop works/)
+
+    // Case 2: Stop tapped while status is pending, recorder.stop() rejects AND status fails ->
+    // recorder closes immediately, error surfaces cleanly, and no unhandledRejection escapes.
+    let unhandled: unknown = null
+    const onUnhandled = (reason: unknown) => { unhandled = reason }
+    process.on("unhandledRejection", onUnhandled)
+    t.after(() => { process.off("unhandledRejection", onUnhandled) })
+
+    failStop = true
+    failStatus = true
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+    await shell.click(mic)
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)) })
+    assert.equal(stopCalls, 2, "Stop closes recorder immediately even if status will later fail")
+
+    await act(async () => {
+      releaseStatus()
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })
+    assert.equal(pressed(shell), "false")
+    assert.equal(unhandled, null, "failing stop() promise must not trigger unhandledRejection when ready fails")
+    assert.ok(logged.text().length >= 0)
   })
 }

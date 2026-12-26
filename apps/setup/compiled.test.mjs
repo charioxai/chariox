@@ -11,6 +11,7 @@ import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { promisify } from "node:util"
 import { setupFixture } from "./fixture.mjs"
+import { availablePortPair } from "./machine/process-fixture.mjs"
 const execute = promisify(execFile)
 test("MP-07 generic unsigned Setup verifies and installs with system Python and the three existing provider CLIs", async t => {
   const root = await mkdtemp(join(await realpath(process.env.CHARIOX_BYOM_TEST_STATE ?? tmpdir()), "setup-compiled-")); t.after(() => rm(root, { recursive: true, force: true }))
@@ -47,8 +48,9 @@ test("MP-07 generic unsigned Setup verifies and installs with system Python and 
   await assert.rejects(execute(binary, ["build-toolchain", "run", "--", "/bin/sh", "-c", "exit 17"], { env }), { code: 17 })
   assert.equal((await execute(binary, ["build-toolchain", "remove"], { env })).stdout, "Build toolchain: removed\n")
   assert.equal((await execute(binary, ["build-toolchain", "status"], { env })).stdout, "Build toolchain: missing\n")
-  const result = await execute(binary, ["--install-only", "--release-base", `http://127.0.0.1:${server.address().port}`, "--api-url", "http://127.0.0.1:1"], { env, timeout: 30_000 })
+  const port = await availablePortPair()
+  const result = await execute(binary, ["--install-only", "--port", String(port), "--release-base", `http://127.0.0.1:${server.address().port}`, "--api-url", "http://127.0.0.1:1"], { env, timeout: 30_000 })
   assert.match(result.stdout, /Chariox is installed on /)
   assert.equal(await readFile(join(home, ".local/share/chariox/machines/local/current/bin/chariox-kernel"), "utf8"), await readFile(join(f.bundle, "bin/chariox-kernel"), "utf8"))
-  assert.equal((await execute(binary, ["--uninstall"], { env, timeout: 30_000 })).stdout.includes("Chariox is removed from "), true)
+  assert.equal((await execute(binary, ["--uninstall", "--port", String(port)], { env, timeout: 30_000 })).stdout.includes("Chariox is removed from "), true)
 })

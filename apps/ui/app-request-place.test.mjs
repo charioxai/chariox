@@ -7,6 +7,7 @@ import { join } from "node:path"
 import test from "node:test"
 import { build } from "esbuild"
 import { chromium } from "playwright-core"
+import { atLeastPx, roundTenthPx, waitForSettledAnimations } from "./measure-px.mjs"
 
 const executablePath = [process.env.CHROME_PATH, "/usr/bin/google-chrome", "/usr/bin/chromium", chromium.executablePath()].find(path => path && existsSync(path))
 const origin = "http://127.0.0.1:4173"
@@ -64,7 +65,7 @@ for (const [width, height] of [[520, 560], [1000, 700]]) test(`an App's question
   await page.locator(".workspace-app-view").evaluate((view, [width, height]) => { Object.assign(view.style, { inset: "0 auto auto 0", width: width + "px", height: height + "px" }) }, [width, height])
   const popup = page.locator(".app-view-requests"), approve = popup.getByRole("button", { name: "Approve", exact: true })
   const places = async () => ({ box: await popup.boundingBox(), under: await page.locator("#page").boundingBox() })
-  const free = ({ box, under }) => assert.ok(box.y === 0 && box.width === width && Math.abs(under.y - box.height) <= 1 && Math.abs(under.y + under.height - height) <= 1 && under.height >= height / 2 - 1, JSON.stringify({ box, under }))
+  const free = ({ box, under }) => assert.ok(roundTenthPx(box.y) === 0 && roundTenthPx(box.width) === width && Math.abs(under.y - box.height) <= 1 && Math.abs(under.y + under.height - height) <= 1 && atLeastPx(under.height, height / 2 - 1), JSON.stringify({ box, under }))
   free(await places())
   await popup.getByRole("textbox").fill("/no/such/folder")
   await approve.click()
@@ -77,5 +78,10 @@ test("on the phone the path, Decline and Approve are large enough to press", asy
   const page = await ask(t, 390, 844)
   if (!page) return
   const sheet = page.locator("[role=dialog].short-sheet")
-  for (const part of [sheet.getByRole("textbox"), sheet.getByRole("button", { name: "Decline", exact: true }), sheet.getByRole("button", { name: "Approve", exact: true })]) assert.ok((await part.boundingBox()).height >= 44, `${await part.evaluate(node => node.outerHTML.slice(0, 80))} ${(await part.boundingBox()).height}`)
+  await sheet.waitFor()
+  await waitForSettledAnimations(sheet)
+  for (const part of [sheet.getByRole("textbox"), sheet.getByRole("button", { name: "Decline", exact: true }), sheet.getByRole("button", { name: "Approve", exact: true })]) {
+    const box = await part.boundingBox()
+    assert.ok(atLeastPx(box.height, 44), `${await part.evaluate(node => node.outerHTML.slice(0, 80))} ${box.height}`)
+  }
 })

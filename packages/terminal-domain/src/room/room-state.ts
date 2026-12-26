@@ -483,6 +483,7 @@ const ordinal = (n: number): string => `${n}${n % 100 >= 11 && n % 100 <= 13 ? "
 
 /** The kernel's deadline for a wait with none (9999-12-31): an open-ended wait. */
 const OPEN_ENDED_MS = Date.UTC(9999, 0, 1)
+const ROOM_ENDED_OR_AGENT_REMOVED_REASON = "Room ended or agent removed"
 
 function agentBanners(session: Record<string, unknown>, agent: Record<string, unknown>, activity: Record<string, unknown> | null, prompt: Record<string, unknown> | null, heldFor: string): RoomBanner[] {
   const banners: RoomBanner[] = []
@@ -521,7 +522,19 @@ function agentBanners(session: Record<string, unknown>, agent: Record<string, un
   // beside the card, or left for a moment after the card is answered, is the same fact twice; a wait is a row of the transcript.
   for (const task of tasks) {
     if (task === latest && task.state === "cancelled" && !/^delivery-\d+$/.test(text(task.work_id))) {
-      banners.push({ id: `task:${task.work_id}`, ...(record(task.goal) ? { label: "/goal · CANCELLED" } : { label: "Agent", stoppedPromptId: text(task.prompt_id) }), text: text(task.reason), outcome: "Stopped" })
+      const goal = record(task.goal)
+      // Archiving a Room mid-turn cancels the task with ROOM_ENDED_OR_AGENT_REMOVED_REASON.
+      // Once the Room is restored and its agent is present, hide that stale archive receipt
+      // (matching apps/kernel/state/src/runtime/pane_feed_stripes.rs).
+      if (
+        !goal
+        && text(session.status) !== "Ended"
+        && text(task.reason) === ROOM_ENDED_OR_AGENT_REMOVED_REASON
+        && agent.archived !== true
+      ) {
+        continue
+      }
+      banners.push({ id: `task:${task.work_id}`, ...(goal ? { label: "/goal · CANCELLED" } : { label: "Agent", stoppedPromptId: text(task.prompt_id) }), text: text(task.reason), outcome: "Stopped" })
       continue
     }
     const goal = record(task.goal)

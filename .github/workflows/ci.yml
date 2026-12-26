@@ -88,7 +88,24 @@ jobs:
         run: pnpm build
 
       - name: Test
-        run: pnpm test
+        run: |
+          rc=0
+          failed=""
+          run_group() {
+            name="$1"; shift
+            if ! "$@"; then
+              rc=1
+              failed="${failed}${failed:+, }${name}"
+            fi
+          }
+          run_group "root-scripts" node --test scripts/*.test.mjs scripts/checks/*.test.mjs scripts/drills/live-drill-record.test.mjs
+          run_group "review-regressions" pnpm run test:review-regressions
+          run_group "slice-provisioner" pnpm run test:slice-provisioner
+          run_group "workspace-packages" pnpm -r --no-bail --workspace-concurrency=1 run test
+          if [ "$rc" -ne 0 ]; then
+            echo "Node test failures: $failed" >&2
+          fi
+          exit "$rc"
 
       - name: Test the boot release packager and installer as root
         # The installer accepts only root-owned files, so these tests are skipped for another user.
@@ -258,12 +275,28 @@ jobs:
         include:
           - label: kernel state crate
             target: state
+            shard: 0
+            shards: 1
           - label: kernel library (state group)
             target: group-state
-          - label: kernel library (runtime group)
+            shard: 0
+            shards: 1
+          - label: kernel library (runtime group 1/3)
             target: group-runtime
+            shard: 0
+            shards: 3
+          - label: kernel library (runtime group 2/3)
+            target: group-runtime
+            shard: 1
+            shards: 3
+          - label: kernel library (runtime group 3/3)
+            target: group-runtime
+            shard: 2
+            shards: 3
           - label: kernel library (surface group)
             target: group-surface
+            shard: 0
+            shards: 1
 
     steps:
       - name: Check out repository
@@ -325,9 +358,11 @@ jobs:
         # Reuse the prebuilt binary from rust-kernel-build instead of recompiling per leg.
         run: >-
           scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py kernel
-          --target "$TEST_TARGET" --shard 0 --shards 1 --prebuilt-dir "$RUNNER_TEMP/kernel-lib-bins"
+          --target "$TEST_TARGET" --shard "$TEST_SHARD" --shards "$TEST_SHARDS" --prebuilt-dir "$RUNNER_TEMP/kernel-lib-bins"
         env:
           TEST_TARGET: ${{ matrix.target }}
+          TEST_SHARD: ${{ matrix.shard }}
+          TEST_SHARDS: ${{ matrix.shards }}
           RUST_MIN_STACK: 16777216
 
       # Each Node release reserves memory in its own way, and people run the newest one (row 2177).
@@ -344,19 +379,25 @@ jobs:
           read_bin() {
             python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))[sys.argv[2]])' "$bins/manifest.json" "$1"
           }
+          run_filtered() {
+            local dir="$1" rel_delegated="$2" bin="$3" filter="$4"
+            local count
+            count=$("$bin" --list "$filter" | grep -cE ': (test|benchmark)$' || true)
+            if [ "${count:-0}" -lt 1 ]; then
+              echo "::error::filter '$filter' matched 0 tests in $bin" >&2
+              return 1
+            fi
+            (cd "$dir" && "$rel_delegated" env NODE="$NODE" "$bin" "$filter")
+          }
           base_test_bin="$bins/$(read_bin base_test_binary)"
-          state_test_bin="$bins/$(read_bin state_test_binary)"
-          group_state_test_bin="$bins/$(read_bin group_state_test_binary)"
           group_runtime_test_bin="$bins/$(read_bin group_runtime_test_binary)"
           group_surface_test_bin="$bins/$(read_bin group_surface_test_binary)"
-          chmod +x "$base_test_bin" "$state_test_bin" "$group_state_test_bin" "$group_runtime_test_bin" "$group_surface_test_bin"
+          chmod +x "$base_test_bin" "$group_runtime_test_bin" "$group_surface_test_bin"
           export NODE="$(command -v node)"
           "$NODE" --version
-          (cd apps/kernel/base && ../../../scripts/ci/delegated.sh env NODE="$NODE" "$base_test_bin" workflow_code)
-          (cd apps/kernel/state && ../../../scripts/ci/delegated.sh env NODE="$NODE" "$state_test_bin" workflow_code)
-          (cd apps/kernel && ../../scripts/ci/delegated.sh env NODE="$NODE" "$group_state_test_bin" workflow_code)
-          (cd apps/kernel && ../../scripts/ci/delegated.sh env NODE="$NODE" "$group_runtime_test_bin" workflow_code)
-          (cd apps/kernel && ../../scripts/ci/delegated.sh env NODE="$NODE" "$group_surface_test_bin" workflow_code)
+          run_filtered apps/kernel/base ../../../scripts/ci/delegated.sh "$base_test_bin" workflow_code
+          run_filtered apps/kernel ../../scripts/ci/delegated.sh "$group_runtime_test_bin" workflow_code
+          run_filtered apps/kernel ../../scripts/ci/delegated.sh "$group_surface_test_bin" workflow_code
         env:
           RUST_MIN_STACK: 16777216
           RUST_TEST_THREADS: 1
@@ -549,6 +590,7 @@ jobs:
         # The kernels these tests start contain provider processes in a cgroup of their own.
         run: >-
           scripts/ci/delegated.sh python3 scripts/ci/run-rust-tests.py workspace
+          --base-shards 16
           --workspace-command cargo test --workspace --exclude chariox-kernel --exclude chariox-kernel-state --locked --no-fail-fast
         env:
           RUST_MIN_STACK: 16777216

@@ -130,6 +130,7 @@ impl KernelRuntimeState {
                 }
             }
         };
+        let quiet_playback = self.device_services().watch_quiet_playback();
         tokio::join!(
             watch,
             calls_watch,
@@ -139,6 +140,7 @@ impl KernelRuntimeState {
             lock_cleanup,
             call_hold,
             call_internet,
+            quiet_playback,
             self.run_press_to_talk(),
             connectivity_recovery
         );

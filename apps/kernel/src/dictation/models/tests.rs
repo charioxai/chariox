@@ -155,7 +155,7 @@ async fn row_1974_a_phone_offers_the_better_model_with_everything_it_needs() {
     assert!(!offer.in_use && offer.small_model_ready);
     // The library is a part of the size the person is told.
     assert!(offer.size_bytes > BETTER.len() as u64);
-    assert_eq!(offer.free_bytes_needed, 2_460_000_000);
+    assert_eq!(offer.free_bytes_needed, 1_972_000_000);
     assert!(
         phone.ranges.lock().unwrap().is_empty(),
         "nothing is fetched unasked"
@@ -283,11 +283,11 @@ async fn row_1974_a_library_that_does_not_work_here_leaves_the_small_model_in_us
 async fn row_1974_a_full_phone_is_told_how_much_space_is_missing() {
     let phone = phone("better-space", WORKS);
     let offer = phone.service.better.as_ref().unwrap();
-    let refused = offer.begin(&phone.dir, || Some(2_459_999_999)).unwrap_err();
-    assert!(refused.contains("needs 2.5 GB of free space"), "{refused}");
+    let refused = offer.begin(&phone.dir, || Some(1_971_999_999)).unwrap_err();
+    assert!(refused.contains("needs 2.0 GB of free space"), "{refused}");
     assert!(!offer.is_downloading());
     assert!(offer
-        .begin(&phone.dir, || Some(2_460_000_000))
+        .begin(&phone.dir, || Some(1_972_000_000))
         .unwrap()
         .is_some());
 }
@@ -300,9 +300,9 @@ async fn row_1974_what_an_ended_unpacking_left_takes_no_space_from_the_next_try(
     std::fs::write(left.join("encoder.int8.onnx"), "half").unwrap();
     let free = || {
         Some(if left.exists() {
-            1_800_000_000
+            1_500_000_000
         } else {
-            2_460_000_000
+            1_972_000_000
         })
     };
     let offer = phone.service.better.as_ref().unwrap();
@@ -346,13 +346,13 @@ async fn row_1974_what_a_stopped_download_left_is_not_asked_for_again() {
     left("better.bin.part", 40);
     left("numpy.whl.part", 10);
     let status = phone.ask(DictationCommand::Status).await.unwrap();
-    assert_eq!(better(&status).free_bytes_needed, 2_459_999_950);
-    assert!(offer.begin(&phone.dir, || Some(2_459_999_949)).is_err());
+    assert_eq!(better(&status).free_bytes_needed, 1_971_999_950);
+    assert!(offer.begin(&phone.dir, || Some(1_971_999_949)).is_err());
     // One that is too long is thrown away and saves nothing.
     left("better.bin.part", 4000);
-    assert!(offer.begin(&phone.dir, || Some(2_459_999_989)).is_err());
+    assert!(offer.begin(&phone.dir, || Some(1_971_999_989)).is_err());
     left("better.bin.part", 40);
-    let begun = offer.begin(&phone.dir, || Some(2_459_999_950)).unwrap();
+    let begun = offer.begin(&phone.dir, || Some(1_971_999_950)).unwrap();
     assert!(begun.is_some());
 }
 
@@ -428,4 +428,147 @@ fn row_1974_the_phones_language_counts_only_for_who_asked_and_chose_none() {
         !better_knows(&another.into(), OWNER, "en"),
         "bob uses it too"
     );
+}
+
+#[test]
+fn row_2435_parakeet_files_pin_the_immutable_huggingface_commit_and_14_december_sums() {
+    const COMMIT: &str = "47ae16ffe8296c615b38407145d645adf5f9e8c0";
+    const EXPECTED: [(&str, &str, u64); 4] = [
+        (
+            "encoder.int8.onnx",
+            "269c3819b33395c9a85b68afa6378d76cb52ccb2f38cb9e657285c23e0a1ebe8",
+            653_312_901,
+        ),
+        (
+            "decoder.int8.onnx",
+            "0222a86147299d4dee90edf95b6d13827edb42ad8b7c9cf0b2582f030937c0b5",
+            11_845_274,
+        ),
+        (
+            "joiner.int8.onnx",
+            "cbd02f3696e9944970111fb439d9c3fd365a80374565f13f2b9c7007d253fc98",
+            6_355_277,
+        ),
+        (
+            "tokens.txt",
+            "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+            93_939,
+        ),
+    ];
+    let files = ModelSpec::parakeet_files();
+    assert_eq!(files.len(), EXPECTED.len());
+    for (spec, (name, sha256, size_bytes)) in files.iter().zip(EXPECTED) {
+        assert_eq!(spec.file_name, name);
+        assert_eq!(spec.sha256, sha256);
+        assert_eq!(spec.size_bytes, size_bytes);
+        assert!(
+            spec.url.starts_with(&format!(
+                "https://huggingface.co/csukuangfj/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8/resolve/{COMMIT}/"
+            )),
+            "expected immutable commit URL, got {}",
+            spec.url
+        );
+        assert!(!spec.url.contains("/releases/download/"));
+        assert!(!spec.url.ends_with(".tar.bz2"));
+    }
+    assert_eq!(ModelSpec::parakeet().size_bytes, 671_607_391);
+}
+
+#[tokio::test]
+async fn row_2435_interrupted_parakeet_download_leaves_nothing_half_installed_and_resumes() {
+    let dir = scratch("parakeet-multi-resume");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("small.bin"), SMALL).unwrap();
+    let library = library_in(&dir);
+    std::fs::create_dir_all(&library).unwrap();
+
+    const ENC: &[u8] = b"mock encoder weights";
+    const DEC: &[u8] = b"mock decoder weights, long enough to split cleanly";
+    const JOIN: &[u8] = b"mock joiner";
+    const TOK: &[u8] = b"a 0\nb 1\n";
+
+    let (enc_url, enc_ranges) = serve(ENC, true, 2);
+    let (dec_url, dec_ranges) = serve(DEC, true, 2);
+    let (join_url, _) = serve(JOIN, true, 2);
+    let (tok_url, _) = serve(TOK, true, 2);
+
+    let files = vec![
+        part("encoder.int8.onnx", enc_url, ENC),
+        part("decoder.int8.onnx", dec_url, DEC),
+        part("joiner.int8.onnx", join_url, JOIN),
+        part("tokens.txt", tok_url, TOK),
+    ];
+    let total: u64 = files.iter().map(|f| f.size_bytes).sum();
+    let summary = ModelSpec {
+        id: parakeet::ID.into(),
+        file_name: parakeet::ID.into(),
+        url: String::new(),
+        sha256: String::new(),
+        size_bytes: total,
+    };
+    let [small, better_engine] = ["heard by the small one", "heard by the better one"]
+        .map(|text| Arc::new(ScriptedEngine::saying(text)));
+    let service = DictationService::with_models(
+        dir.clone(),
+        part("small.bin", "http://127.0.0.1:9/small".into(), SMALL),
+        small.clone(),
+        Some(Better::with_files(
+            summary,
+            files,
+            better_engine.clone(),
+            library,
+            Vec::new(),
+        )),
+    );
+    let phone = Phone {
+        dir: dir.clone(),
+        service,
+        small,
+        better: better_engine,
+        ranges: dec_ranges.clone(),
+    };
+
+    // Simulate an interruption after file 1 completed and file 2 wrote half its bytes.
+    std::fs::write(dir.join("encoder.int8.onnx.part"), ENC).unwrap();
+    let dec_half = DEC.len() / 2;
+    std::fs::write(dir.join("decoder.int8.onnx.part"), &DEC[..dec_half]).unwrap();
+    let offer = phone.service.better.as_ref().unwrap();
+    let received = offer.begin(&dir, || None).unwrap().unwrap();
+    phone.service.stop_better_download("left Wi-Fi");
+    offer.fetch(&dir, &received, || {
+        panic!("interrupted download must not complete")
+    });
+
+    // Nothing half-installed: neither the final model directory nor a staging directory exists.
+    assert!(!dir.join(parakeet::ID).exists());
+    assert!(!dir.join(format!("{}.new", parakeet::ID)).exists());
+    assert_eq!(phone.hears().await, "heard by the small one");
+
+    // Resuming skips the already-complete encoder file and resumes the decoder from its byte offset.
+    let status = phone.download().await;
+    assert_eq!(better(&status).model, DictationModelState::Ready);
+    assert!(better(&status).in_use);
+    assert_eq!(phone.hears().await, "heard by the better one");
+    assert!(
+        enc_ranges.lock().unwrap().is_empty(),
+        "already-complete file should not be requested again"
+    );
+    assert_eq!(*dec_ranges.lock().unwrap(), [Some(dec_half.to_string())]);
+    for (name, body) in [
+        ("encoder.int8.onnx", ENC),
+        ("decoder.int8.onnx", DEC),
+        ("joiner.int8.onnx", JOIN),
+        ("tokens.txt", TOK),
+    ] {
+        assert_eq!(
+            std::fs::read(dir.join(parakeet::ID).join(name)).unwrap(),
+            body
+        );
+    }
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains(".part") || name.contains(".new"))
+        .collect();
+    assert!(left.is_empty(), "unexpected leftover files: {left:?}");
 }

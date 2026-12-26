@@ -394,7 +394,13 @@ impl SpeechServices {
                     .any(|code| {
                         matches!(
                             code,
-                            "quota_exceeded" | "insufficient_quota" | "payment_required"
+                            "quota_exceeded"
+                                | "insufficient_quota"
+                                | "payment_required"
+                                | "billing_hard_limit_reached"
+                                | "billing_not_active"
+                                | "insufficient_credits"
+                                | "credit_limit_exceeded"
                         )
                     });
                 return Err(if status == 429 || status == 402 || is_quota {

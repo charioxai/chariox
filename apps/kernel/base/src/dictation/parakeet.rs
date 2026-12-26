@@ -13,20 +13,14 @@ use crate::runtime::bounded_process::{BoundedChildExt as _, BoundedCommandExt as
 pub const ID: &str = "parakeet-tdt-0.6b-v3-int8";
 const LIBRARY_NEW: &str = "speech-library.new";
 
-pub fn ready(model: &Path) -> bool {
-    [
-        ("encoder.int8.onnx", 653_312_901),
-        ("decoder.int8.onnx", 11_845_274),
-        ("joiner.int8.onnx", 6_355_277),
-        ("tokens.txt", 93_939),
-    ]
-    .iter()
-    .all(|(name, bytes)| {
-        model
-            .join(name)
-            .metadata()
-            .is_ok_and(|m| m.is_file() && m.len() == *bytes)
-    })
+pub fn ready_for(model: &Path, files: &[super::catalog::ModelSpec]) -> bool {
+    !files.is_empty()
+        && files.iter().all(|spec| {
+            model
+                .join(&spec.file_name)
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() == spec.size_bytes)
+        })
 }
 
 fn command(mode: &str) -> Command {
@@ -42,7 +36,7 @@ fn command(mode: &str) -> Command {
     command
 }
 
-/// Removes what an unpacking left that ended with the machine; it takes up to 0.7 GB.
+/// Removes an interrupted staging directory left by a killed kernel; it takes up to 0.7 GB.
 pub fn clear_interrupted(dir: &Path) {
     for name in [format!("{ID}.new"), LIBRARY_NEW.to_owned()] {
         // Mostly there is none.
@@ -50,19 +44,41 @@ pub fn clear_interrupted(dir: &Path) {
     }
 }
 
-pub fn install(archive: &Path, model: &Path) -> Result<(), String> {
-    let output = command("install")
-        .arg(archive)
-        .arg(model)
-        // Two minutes on a server; a phone's small cores need several times as long.
-        .output_with_deadline(Duration::from_secs(1800))
-        .map_err(|e| {
-            format!("Cannot unpack Parakeet. Check Python 3 and free space, then retry ({e}).")
-        })?;
-    if !output.status.success() || !ready(model) {
-        return Err("Cannot install Parakeet. Check the phone has 1.2 GB free and retry.".into());
+/// Publishes the already-verified model files atomically into `model`, removing any interrupted staging directory
+/// on failure so a partial download never leaves a half-installed model.
+pub fn install_files(
+    files: &[(&super::catalog::ModelSpec, PathBuf)],
+    model: &Path,
+) -> Result<(), String> {
+    let staging = model.with_file_name(format!("{ID}.new"));
+    let _ = std::fs::remove_dir_all(&staging);
+    std::fs::create_dir_all(&staging)
+        .map_err(|e| format!("Cannot stage Parakeet model files: {e}"))?;
+    let outcome = (|| -> Result<(), String> {
+        for (spec, partial) in files {
+            std::fs::rename(partial, staging.join(&spec.file_name))
+                .map_err(|e| format!("Cannot stage {}: {e}", spec.file_name))?;
+        }
+        let complete = !files.is_empty()
+            && files.iter().all(|(spec, _)| {
+                staging
+                    .join(&spec.file_name)
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() == spec.size_bytes)
+            });
+        if !complete {
+            return Err("Parakeet model files are incomplete after download.".into());
+        }
+        if model.exists() {
+            std::fs::remove_dir_all(model)
+                .map_err(|e| format!("Cannot replace previous Parakeet directory: {e}"))?;
+        }
+        std::fs::rename(&staging, model).map_err(|e| format!("Cannot install Parakeet model: {e}"))
+    })();
+    if outcome.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
     }
-    Ok(())
+    outcome
 }
 
 /// Unpacks the checked packages beside `library`, tries them, and only then gives them that name.

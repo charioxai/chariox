@@ -95,11 +95,18 @@ test("row 2177: the newest Node.js release reaches the kernel's compiler tests t
   const bins = join(root, "kernel-lib-bins")
   const tools = join(root, "tools")
   const program = async (path, text) => writeFile(path, `#!/bin/bash\n${text}\n`, { mode: 0o755 })
+  // actions/download-artifact@v4 strips execute bits, so downloaded test binaries start 0644.
+  const downloaded = async (path, label) =>
+    writeFile(
+      path,
+      `#!/bin/bash\nif [ "$1" = "--list" ]; then echo "${label}::$2::smoke: test"; exit 0; fi\necho "${label}=$1 node=$NODE"\n`,
+      { mode: 0o644 },
+    )
   await Promise.all([
     mkdir(bins),
     mkdir(tools),
     mkdir(join(root, "apps/kernel/base"), { recursive: true }),
-    mkdir(join(root, "apps/kernel/state"), { recursive: true }),
+    mkdir(join(root, "apps/kernel"), { recursive: true }),
     mkdir(join(root, "scripts/ci"), { recursive: true }),
   ])
   await Promise.all([
@@ -108,17 +115,13 @@ test("row 2177: the newest Node.js release reaches the kernel's compiler tests t
       join(bins, "manifest.json"),
       JSON.stringify({
         base_test_binary: "kernel-base-tests",
-        state_test_binary: "kernel-state-tests",
-        group_state_test_binary: "kernel-group-state-tests",
         group_runtime_test_binary: "kernel-group-runtime-tests",
         group_surface_test_binary: "kernel-group-surface-tests",
       }),
     ),
-    program(join(bins, "kernel-base-tests"), 'echo "base=$1 node=$NODE"'),
-    program(join(bins, "kernel-state-tests"), 'echo "state=$1 node=$NODE"'),
-    program(join(bins, "kernel-group-state-tests"), 'echo "group-state=$1 node=$NODE"'),
-    program(join(bins, "kernel-group-runtime-tests"), 'echo "group-runtime=$1 node=$NODE"'),
-    program(join(bins, "kernel-group-surface-tests"), 'echo "group-surface=$1 node=$NODE"'),
+    downloaded(join(bins, "kernel-base-tests"), "base"),
+    downloaded(join(bins, "kernel-group-runtime-tests"), "group-runtime"),
+    downloaded(join(bins, "kernel-group-surface-tests"), "group-surface"),
     program(join(tools, "node"), "echo v99.0.0"),
     // sudo and systemd-run hand on only what they are told to, as the real ones do.
     program(join(tools, "sudo"), `exec env -i PATH="${tools}:/usr/bin:/bin" "$@"`),
@@ -135,13 +138,35 @@ test("row 2177: the newest Node.js release reaches the kernel's compiler tests t
     [
       "v99.0.0",
       `base=workflow_code node=${join(tools, "node")}`,
-      `state=workflow_code node=${join(tools, "node")}`,
-      `group-state=workflow_code node=${join(tools, "node")}`,
       `group-runtime=workflow_code node=${join(tools, "node")}`,
       `group-surface=workflow_code node=${join(tools, "node")}`,
       "",
     ].join("\n"),
   )
+  // Missing chmod +x must fail closed on 0644 downloaded binaries (exit 126).
+  await rm(join(bins, "kernel-base-tests"))
+  await downloaded(join(bins, "kernel-base-tests"), "base")
+  const noChmod = spawnSync(
+    "bash",
+    ["-e", "-o", "pipefail", "-c", script.replace(/^chmod \+x .*$/m, "# chmod removed")],
+    {
+      cwd: root,
+      encoding: "utf8",
+      env: { PATH: `${tools}:/usr/bin:/bin`, HOME: root, RUNNER_TEMP: root },
+    },
+  )
+  assert.notEqual(noChmod.status, 0, "missing chmod +x must fail on 0644 downloaded binaries")
+
+  // A 0-match filter must fail closed rather than silently passing.
+  await rm(join(bins, "kernel-group-runtime-tests"))
+  await writeFile(join(bins, "kernel-group-runtime-tests"), '#!/bin/bash\nif [ "$1" = "--list" ]; then echo "0 tests, 0 benchmarks"; exit 0; fi\n', { mode: 0o644 })
+  const emptyFilter = spawnSync("bash", ["-e", "-o", "pipefail", "-c", script], {
+    cwd: root,
+    encoding: "utf8",
+    env: { PATH: `${tools}:/usr/bin:/bin`, HOME: root, RUNNER_TEMP: root },
+  })
+  assert.notEqual(emptyFilter.status, 0, "0-match workflow_code filter must fail closed")
+  assert.match(emptyFilter.stderr, /matched 0 tests/)
 })
 
 function yamlJobBlock(source, jobName) {
@@ -187,12 +212,23 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
   )
 
   const kernelJob = yamlJobBlock(ciYml, "rust-kernel")
-  const targets = [...kernelJob.matchAll(/^\s+target:\s*([a-z0-9_-]+)\s*$/gm)].map(m => m[1])
-  assert.equal(
-    new Set(targets).size,
-    targets.length,
-    `rust-kernel matrix must not duplicate targets: ${targets.join(", ")}`,
-  )
+  const matrixMatch = kernelJob.match(/\n\s+include:\n([\s\S]*?)(?:\n {4}steps:|$)/)
+  assert.ok(matrixMatch, "rust-kernel must declare strategy.matrix.include")
+  const entryBlocks = matrixMatch[1].split(/\n(?=\s+-\s+)/).filter(block => /^\s*(?:-\s+)?target:/m.test(block))
+  const byTarget = new Map()
+  for (const block of entryBlocks) {
+    const target = block.match(/^\s*(?:-\s+)?target:\s*([a-z0-9_-]+)\s*$/m)?.[1]
+    const shardRaw = block.match(/^\s*(?:-\s+)?shard:\s*(\d+)\s*$/m)?.[1]
+    const shardsRaw = block.match(/^\s*(?:-\s+)?shards:\s*(\d+)\s*$/m)?.[1]
+    assert.ok(target, `rust-kernel matrix entry missing target: ${block}`)
+    assert.ok(shardRaw !== undefined && shardsRaw !== undefined, `rust-kernel matrix entry for "${target}" must declare explicit shard and shards`)
+    const shard = Number(shardRaw)
+    const shards = Number(shardsRaw)
+    assert.ok(shards >= 1 && shard >= 0 && shard < shards, `invalid shard ${shard}/${shards} for "${target}"`)
+    if (!byTarget.has(target)) byTarget.set(target, [])
+    byTarget.get(target).push({ shard, shards })
+  }
+  const targets = [...byTarget.keys()]
   const expectedTargets = ["state", ...groups.map(group => `group-${group.slice("test-group-".length)}`)]
   for (const target of expectedTargets) {
     assert.ok(
@@ -205,15 +241,47 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
     [...expectedTargets].sort(),
     `rust-kernel matrix targets must match state + all test-group-* features exactly`,
   )
+  for (const [target, entries] of byTarget.entries()) {
+    const total = entries[0].shards
+    assert.ok(
+      entries.every(e => e.shards === total),
+      `rust-kernel target "${target}" has inconsistent shards values`,
+    )
+    const shardNums = entries.map(e => e.shard)
+    assert.equal(
+      new Set(shardNums).size,
+      shardNums.length,
+      `rust-kernel target "${target}" must not duplicate shards: ${shardNums.join(", ")}`,
+    )
+    assert.deepEqual(
+      [...shardNums].sort((a, b) => a - b),
+      Array.from({ length: total }, (_, i) => i),
+      `rust-kernel target "${target}" must cover every shard 0..${total - 1} exactly once`,
+    )
+  }
+  assert.ok(
+    byTarget.get("group-runtime")[0].shards >= 3,
+    "group-runtime must run in at least 3 parallel shards so each part stays under 60 min on an 8-core boat",
+  )
   assert.match(
     kernelJob,
-    /scripts\/ci\/run-rust-tests\.py kernel[\s\S]*--target "\$TEST_TARGET"/,
-    "rust-kernel must pass --target \"$TEST_TARGET\" to run-rust-tests.py kernel",
+    /scripts\/ci\/run-rust-tests\.py kernel[\s\S]*--target "\$TEST_TARGET" --shard "\$TEST_SHARD" --shards "\$TEST_SHARDS"/,
+    "rust-kernel must pass --target \"$TEST_TARGET\" --shard \"$TEST_SHARD\" --shards \"$TEST_SHARDS\" to run-rust-tests.py kernel",
   )
   assert.match(
     kernelJob,
     /^\s*TEST_TARGET:\s*\$\{\{\s*matrix\.target\s*\}\}\s*$/m,
     "rust-kernel must wire TEST_TARGET from matrix.target",
+  )
+  assert.match(
+    kernelJob,
+    /^\s*TEST_SHARD:\s*\$\{\{\s*matrix\.shard\s*\}\}\s*$/m,
+    "rust-kernel must wire TEST_SHARD from matrix.shard",
+  )
+  assert.match(
+    kernelJob,
+    /^\s*TEST_SHARDS:\s*\$\{\{\s*matrix\.shards\s*\}\}\s*$/m,
+    "rust-kernel must wire TEST_SHARDS from matrix.shards",
   )
 
   const newestNodeStart = kernelJob.indexOf("      - name: Test the workflow compiler with the newest Node.js release\n")
@@ -221,14 +289,18 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
   const newestNodeStep = kernelJob.slice(newestNodeStart)
   for (const key of [
     "base_test_binary",
-    "state_test_binary",
-    ...groups.map(group => `group_${group.slice("test-group-".length).replace(/-/g, "_")}_test_binary`),
+    "group_runtime_test_binary",
+    "group_surface_test_binary",
   ]) {
     assert.ok(
       newestNodeStep.includes(key),
       `newest Node.js workflow_code step must run ${key}`,
     )
   }
+  assert.ok(
+    newestNodeStep.includes("chmod +x"),
+    "newest Node.js workflow_code step must restore execute bits on downloaded binaries",
+  )
 
   const rustJob = yamlJobBlock(ciYml, "rust")
   assert.ok(
@@ -248,6 +320,10 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
 
   const wsMatch = rustJob.match(/--workspace-command\s+([^\n]+)/)
   assert.ok(wsMatch, "rust job must declare --workspace-command")
+  assert.ok(
+    /run-rust-tests\.py\s+workspace[\s\S]*--base-shards\s+16[\s\S]*--workspace-command/.test(rustJob),
+    "rust workspace job must shard chariox-kernel-base into 16 parts via --base-shards 16",
+  )
   const excluded = [...wsMatch[1].matchAll(/--exclude\s+([a-z0-9_-]+)/g)].map(m => m[1])
   assert.ok(
     excluded.includes("chariox-kernel"),
@@ -274,6 +350,10 @@ function assertKernelSplitCiContract({ ciYml, runRustTestsPy, rootCargoToml, ker
     )
   }
 
+  assert.ok(
+    runRustTestsPy.includes('"chariox-kernel-base"'),
+    "run-rust-tests.py must build and shard chariox-kernel-base",
+  )
   assert.ok(
     runRustTestsPy.includes('"chariox-kernel-state"'),
     "run-rust-tests.py must build and run chariox-kernel-state",
@@ -311,27 +391,54 @@ test("Cut 2 CI contract fails when any test group or kernel crate is forgotten o
   const cases = [
     [
       "missing group-state in ci.yml",
-      { ...base, ciYml: workflow.replace(/\n\s+- label:[^\n]*\n\s+target: group-state\n/, "\n") },
+      { ...base, ciYml: workflow.replace(/\n\s+- label:[^\n]*\n\s+target: group-state\n\s+shard: 0\n\s+shards: 1\n/, "\n") },
     ],
     [
-      "missing group-runtime in ci.yml",
-      { ...base, ciYml: workflow.replace(/\n\s+- label:[^\n]*\n\s+target: group-runtime\n/, "\n") },
+      "missing one group-runtime shard (2/3) in ci.yml",
+      { ...base, ciYml: workflow.replace(/\n\s+- label: kernel library \(runtime group 2\/3\)\n\s+target: group-runtime\n\s+shard: 1\n\s+shards: 3\n/, "\n") },
+    ],
+    [
+      "duplicate group-runtime shard (0/3) in ci.yml",
+      {
+        ...base,
+        ciYml: workflow.replace(
+          "          - label: kernel library (runtime group 2/3)\n            target: group-runtime\n            shard: 1\n            shards: 3\n",
+          "          - label: kernel library (runtime group 2/3)\n            target: group-runtime\n            shard: 0\n            shards: 3\n",
+        ),
+      },
+    ],
+    [
+      "inconsistent shards count on group-runtime in ci.yml",
+      {
+        ...base,
+        ciYml: workflow.replace(
+          "          - label: kernel library (runtime group 3/3)\n            target: group-runtime\n            shard: 2\n            shards: 3\n",
+          "          - label: kernel library (runtime group 3/3)\n            target: group-runtime\n            shard: 2\n            shards: 4\n",
+        ),
+      },
+    ],
+    [
+      "hardcoded --shard 0 --shards 1 in rust-kernel step",
+      {
+        ...base,
+        ciYml: workflow.replace('--shard "$TEST_SHARD" --shards "$TEST_SHARDS"', "--shard 0 --shards 1"),
+      },
     ],
     [
       "missing group-surface in ci.yml",
-      { ...base, ciYml: workflow.replace(/\n\s+- label:[^\n]*\n\s+target: group-surface\n/, "\n") },
+      { ...base, ciYml: workflow.replace(/\n\s+- label:[^\n]*\n\s+target: group-surface\n\s+shard: 0\n\s+shards: 1\n/, "\n") },
     ],
     [
       "missing state crate target in ci.yml",
-      { ...base, ciYml: workflow.replace(/\n\s+- label:[^\n]*\n\s+target: state\n/, "\n") },
+      { ...base, ciYml: workflow.replace(/\n\s+- label:[^\n]*\n\s+target: state\n\s+shard: 0\n\s+shards: 1\n/, "\n") },
     ],
     [
       "duplicate target in ci.yml",
       {
         ...base,
         ciYml: workflow.replace(
-          "            target: group-surface\n",
-          "            target: group-surface\n          - label: dup\n            target: group-surface\n",
+          "            target: group-surface\n            shard: 0\n            shards: 1\n",
+          "            target: group-surface\n            shard: 0\n            shards: 1\n          - label: dup\n            target: group-surface\n            shard: 0\n            shards: 1\n",
         ),
       },
     ],
@@ -364,10 +471,54 @@ test("Cut 2 CI contract fails when any test group or kernel crate is forgotten o
       "group-runtime missing from run-rust-tests.py",
       { ...base, runRustTestsPy: runRustTestsPy.replaceAll('"test-group-runtime"', '"removed"') },
     ],
+    [
+      "base-shards 16 dropped from ci.yml workspace job",
+      { ...base, ciYml: workflow.replace("--base-shards 16", "") },
+    ],
   ]
 
   for (const [label, mutated] of cases) {
     assert.notDeepEqual(mutated, base, `mutation ${label} must change inputs`)
     assert.throws(() => assertKernelSplitCiContract(mutated), label)
   }
+})
+
+test("node CI job runs workspace tests with --no-bail and fails non-zero listing all failing packages", async t => {
+  const nodeJobStart = workflow.indexOf("\n  node:\n")
+  const nextJobStart = workflow.indexOf("\n  python:\n", nodeJobStart + 1)
+  assert.ok(nodeJobStart >= 0 && nextJobStart > nodeJobStart, "node job block must exist in ci.yml")
+  const nodeJob = workflow.slice(nodeJobStart, nextJobStart)
+  assert.match(nodeJob, /node --test scripts\/\*\.test\.mjs scripts\/checks\/\*\.test\.mjs scripts\/drills\/live-drill-record\.test\.mjs/)
+  assert.match(nodeJob, /pnpm run test:review-regressions/)
+  assert.match(nodeJob, /pnpm run test:slice-provisioner/)
+  assert.match(nodeJob, /pnpm -r --no-bail --workspace-concurrency=1 run test/)
+
+  const root = await mkdtemp(join(tmpdir(), "pnpm-no-bail-proof-"))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  await writeFile(join(root, "pnpm-workspace.yaml"), 'packages:\n  - "pkgs/*"\n')
+  await writeFile(join(root, "package.json"), JSON.stringify({ name: "proof-root", private: true, packageManager: "pnpm@9.15.0" }))
+  const writePkg = async (name, exitCode) => {
+    const dir = join(root, "pkgs", name)
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, "package.json"), JSON.stringify({
+      name: `@proof/${name}`,
+      version: "1.0.0",
+      scripts: { test: `node -e "console.log('ran ${name}'); process.exit(${exitCode})"` },
+    }))
+  }
+  await writePkg("first-red", 1)
+  await writePkg("middle-green", 0)
+  await writePkg("second-red", 1)
+
+  const red = spawnSync("pnpm", ["-r", "--no-bail", "--workspace-concurrency=1", "run", "test"], { cwd: root, encoding: "utf8" })
+  const redOut = `${red.stdout}\n${red.stderr}`
+  assert.notEqual(red.status, 0, `expected non-zero exit when two packages fail:\n${redOut}`)
+  assert.match(redOut, /@proof\/first-red/, "first failing package must be listed")
+  assert.match(redOut, /@proof\/second-red/, "second failing package must be listed")
+  assert.match(redOut, /ran middle-green/, "green package between failures must still run")
+
+  await writePkg("first-red", 0)
+  await writePkg("second-red", 0)
+  const green = spawnSync("pnpm", ["-r", "--no-bail", "--workspace-concurrency=1", "run", "test"], { cwd: root, encoding: "utf8" })
+  assert.equal(green.status, 0, `expected exit 0 when all packages pass:\n${green.stdout}\n${green.stderr}`)
 })
