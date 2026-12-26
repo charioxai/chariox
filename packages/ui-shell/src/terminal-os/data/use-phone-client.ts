@@ -336,11 +336,33 @@ export function useCallBannerActions(
   )
 
   const hangup = useCallback(
-    (callId: string): Promise<PhoneActionOutcome> => {
+    async (callId: string): Promise<PhoneActionOutcome | null> => {
       if (!activeClient) return Promise.reject(new Error("The phone is not reachable right now."))
+      const wasDisconnected = Boolean(
+        kernelsStore && kernelsStore.get().byId[kernelId]?.connectivity.state !== "connected",
+      )
+      if (wasDisconnected && kernelsStore) {
+        // Right as the events link returns from offline, the shared control link may still be
+        // finishing its own reconnect handshake; retry transient transport errors (no kernel code)
+        // while keeping every retry strictly scoped to this exact callId.
+        for (let attempt = 0; attempt < 12; attempt++) {
+          await whenKernelReady(kernelsStore, kernelId)
+          try {
+            const fresh = await activeClient.status()
+            if (store) store.put(phoneStatusResource, kernelId, undefined, fresh)
+            const stillOpen = fresh.open_calls.some(call => call.call_id === callId && call.state !== "ended")
+            if (!stillOpen) return null
+            return await activeClient.hangup(callId)
+          } catch (err) {
+            const hasKernelCode = typeof err === "object" && err !== null && "code" in err && (err as { code?: unknown }).code != null
+            if (hasKernelCode || attempt === 11) throw err
+            await new Promise(resolve => setTimeout(resolve, 300))
+          }
+        }
+      }
       return activeClient.hangup(callId)
     },
-    [activeClient],
+    [activeClient, kernelsStore, kernelId, store],
   )
 
   const handToAgent = useCallback(

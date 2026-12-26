@@ -2014,3 +2014,19 @@ test("Row 2259: hanging Mute/Speaker does not wedge keypad or next call after Ha
   assert.equal(Boolean(host.querySelector("[data-phone-incall='call-2259-next-2']")), false, "late takeOver reply must not resurrect ended call-2")
   assert.ok(resolveSpeaker1 !== null)
 })
+
+test("Row 2259: waiting Mute/Speaker/Hang up buttons render visible waiting indicator styles across call surfaces", async () => {
+  const { batteryModeStyles } = await import("../../battery-mode.js")
+  const convStyle = document.head.querySelector<HTMLStyleElement>('style[data-chariox-sheet="phone-conversation"]')?.textContent ?? ""
+  assert.match(convStyle, /@keyframes\s+phone-control-spin\b/, "phone-conversation defines phone-control-spin keyframes")
+  assert.match(convStyle, /\.phone-control-btn\[aria-busy="true"\]::after\s*\{[^}]*animation:\s*phone-control-spin\b/, "waiting phone control button renders spinning ring via ::after")
+  assert.match(convStyle, /\.phone-control-btn:disabled:not\(\[aria-busy="true"\]\)\s*\{[^}]*opacity:/, "disabled non-waiting sibling control dims visibly")
+  assert.match(convStyle, /button\.button-danger\[data-solid=true\]\[aria-busy="true"\]\s*\{[^}]*opacity:\s*1;/, "waiting Hang up keeps opacity: 1 so button and ring stay crisp")
+  assert.match(convStyle, /button\.button-danger\[data-solid=true\]\[aria-busy="true"\]::after\s*\{[^}]*animation:\s*phone-control-spin\b/, "waiting Hang up button renders spinning ring via ::after")
+  assert.match(convStyle, /@media\s*\(prefers-reduced-motion:\s*reduce\)/, "reduced-motion fallback keeps waiting ring static")
+  assert.match(
+    batteryModeStyles,
+    /:root\[data-battery-mode="saving"\] \.terminal-os :is\(\.shell, \.call-layer\) \.phone-conversation-actions > button\.button-danger\[data-solid=true\]\[data-action="phone-hangup"\]\[aria-busy="true"\]::after/,
+    "battery-saving selector for full-screen Hang up strictly beats lazy phone-conversation specificity",
+  )
+})

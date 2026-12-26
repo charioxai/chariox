@@ -1786,7 +1786,9 @@ test("row 1406 full-screen agent call on phone offers Speaker and Mute over set_
   nextReply = () => new Promise(resolve => { resolveSpeaker = resolve })
   await act(async () => { speakerBtn.click() })
   assert.equal(speakerBtn.disabled, true, "Speaker is disabled while switch is in flight")
+  assert.equal(speakerBtn.getAttribute("aria-busy"), "true", "Speaker exposes aria-busy while switch is in flight")
   assert.equal(muteBtn.disabled, true, "Mute is disabled while switch is in flight")
+  assert.equal(muteBtn.getAttribute("aria-busy"), null, "Mute does not expose aria-busy while Speaker waits")
   assert.equal(hangupBtn.disabled, false, "Hang up remains actionable while switching audio route")
   assert.deepEqual(sent[0], {
     Call: { command: { op: "set_audio_route", call_id: "call-agent-1406", muted: false, speaker: true } },
@@ -1797,8 +1799,33 @@ test("row 1406 full-screen agent call on phone offers Speaker and Mute over set_
     resolveSpeaker({ Call: { result: { event: "call", call: wireCall(speakerOn), lines: [], next_seq: 0 } } })
   })
   assert.equal(speakerBtn.disabled, false)
+  assert.equal(speakerBtn.getAttribute("aria-busy"), null, "Speaker clears aria-busy after reply")
   assert.equal(speakerBtn.getAttribute("aria-pressed"), "true", "Speaker reflects confirmed speaker: true immediately")
   assert.equal(muteBtn.getAttribute("aria-pressed"), "false")
+
+  // 2b. Take over in flight keeps Hang up enabled and NOT busy; clicking Hang up sends hangup at once and ignores a 2nd press.
+  const takeOverBtn = screen.querySelector<HTMLButtonElement>("[data-choice-id='take_over']")!
+  let resolveTakeOver!: (value: unknown) => void
+  nextReply = () => new Promise(resolve => { resolveTakeOver = resolve })
+  await act(async () => { takeOverBtn.click() })
+  assert.deepEqual(sent.pop(), { Call: { command: { op: "take_over", call_id: "call-agent-1406" } } })
+  assert.equal(hangupBtn.disabled, false, "Hang up stays enabled while Take over is in flight")
+  assert.equal(hangupBtn.getAttribute("aria-busy"), null, "Take over in flight must not spin Hang up")
+
+  let resolveHangupAction!: (value: unknown) => void
+  nextReply = () => new Promise(resolve => { resolveHangupAction = resolve })
+  await act(async () => { hangupBtn.click() })
+  assert.deepEqual(sent.pop(), { Call: { command: { op: "hangup", call_id: "call-agent-1406" } } })
+  assert.equal(hangupBtn.disabled, true, "Hang up disables while its own request is in flight")
+  assert.equal(hangupBtn.getAttribute("aria-busy"), "true", "Hang up sets aria-busy when Hang up itself is in flight")
+  await act(async () => { hangupBtn.click() })
+  assert.equal(sent.length, 1, "second Hang up press while Hang up runs does nothing")
+  await act(async () => {
+    resolveHangupAction({ Call: { result: { event: "call", call: wireCall(speakerOn), lines: [], next_seq: 0 } } })
+    resolveTakeOver({ Call: { result: { event: "call", call: wireCall(speakerOn), lines: [], next_seq: 0 } } })
+  })
+  assert.equal(hangupBtn.disabled, false)
+  assert.equal(hangupBtn.getAttribute("aria-busy"), null, "Hang up clears aria-busy after reply")
 
   // 3. Clicking Mute preserves speaker: true and the label says the agent is muted.
   const mutedAndSpeaker = { ...speakerOn, muted: true }
@@ -2921,14 +2948,14 @@ test("reconnecting call banners render a quiet Reconnecting badge and disable ca
   assert.ok(desktopAgentBanner !== null, "desktop agent call banner stays visible while reconnecting")
   assert.equal(desktopAgentBanner.getAttribute("data-reconnecting"), "true")
   assert.equal(desktopAgentBanner.querySelector("[data-call-reconnecting]")?.textContent, "Reconnecting")
-  assert.equal(desktopAgentBanner.querySelector<HTMLButtonElement>("[data-choice-id='hangup']")?.disabled, true)
+  assert.equal(desktopAgentBanner.querySelector<HTMLButtonElement>("[data-choice-id='hangup']")?.disabled, false, "Row 2259: Hang up stays enabled while reconnecting")
   assert.equal(desktopAgentBanner.querySelector<HTMLInputElement>("[data-call-banner-guidance] input")?.disabled, true)
 
   const remoteBanner = host.querySelector<HTMLElement>("[data-remote-call-banner='call-reconnecting-remote']")
   assert.ok(remoteBanner !== null, "desktop remote call banner stays visible while reconnecting")
   assert.equal(remoteBanner.getAttribute("data-reconnecting"), "true")
   assert.equal(remoteBanner.querySelector("[data-call-reconnecting]")?.textContent, "Reconnecting")
-  assert.equal(remoteBanner.querySelector<HTMLButtonElement>("[data-choice-id='hangup']")?.disabled, true)
+  assert.equal(remoteBanner.querySelector<HTMLButtonElement>("[data-choice-id='hangup']")?.disabled, false, "Row 2259: remote Hang up stays enabled while reconnecting")
   assert.equal(remoteBanner.querySelector<HTMLButtonElement>("[data-choice-id='mute']")?.disabled, true)
 
   const personBanner = host.querySelector<HTMLElement>("[data-person-call-banner='call-reconnecting-person']")
@@ -2962,9 +2989,365 @@ test("reconnecting call banners render a quiet Reconnecting badge and disable ca
   assert.equal(fullScreen.querySelector("[data-call-reconnecting]")?.textContent, "Reconnecting")
   assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-action='phone-mute']")?.disabled, true)
   assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-action='phone-speaker']")?.disabled, true)
-  assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-choice-id='hangup']")?.disabled, true)
+  assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-choice-id='hangup']")?.disabled, false, "Row 2259: full-screen Hang up stays enabled while reconnecting")
+  assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-choice-id='hangup']")?.getAttribute("aria-busy"), null, "reconnecting must not spin Hang up before press")
   assert.equal(fullScreen.querySelector<HTMLButtonElement>("[data-choice-id='take_over']")?.disabled, true)
   assert.equal(fullScreen.querySelector<HTMLInputElement>("[data-phone-call-prompt] input")?.disabled, true)
+})
+
+test("Row 2259: Hang up pressed while reconnecting waits, sends once on return for exact call_id, and drops without harming another call if already ended", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  const phoneId = id("phone-2259-reconnect")
+  const makeKernel = (state: "connected" | "reconnecting"): OutlineKernel => ({
+    id: phoneId,
+    name: "Phone",
+    shared: false,
+    connectivity: state === "connected" ? { state: "connected", protocol: 1066 } : { state: "reconnecting", since: Date.now() },
+    availability: { listed: true },
+  } as unknown as OutlineKernel)
+
+  const makeAgentCall = (callId: string): CallSnapshot => ({
+    call_id: callId,
+    direction: "inbound",
+    number: "+15550101",
+    contact_name: "Ada Example",
+    state: "active",
+    handler: { kind: "agent", instruction: "Take a message" },
+    voice_mode: "duplex",
+    muted: false,
+    speaker: false,
+    started_at_ms: 1_700_000_000_000,
+    answered_at_ms: 1_700_000_002_000,
+    missed: false,
+  })
+  const wireCall = (call: CallSnapshot) => ({
+    call_id: call.call_id,
+    direction: call.direction,
+    number: call.number,
+    contact_name: call.contact_name,
+    state: call.state,
+    handler: call.handler,
+    voice_mode: call.voice_mode,
+    started_at_ms: call.started_at_ms,
+    answered_at_ms: call.answered_at_ms,
+    ended_at_ms: call.ended_at_ms,
+    audio: { muted: call.muted, speaker: call.speaker },
+    missed: call.missed,
+  })
+
+  let currentKernels: readonly OutlineKernel[] = [makeKernel("connected")]
+  let statusListener: ((status: PhoneStatus) => void) | null = null
+  let cachedStatus: PhoneStatus | null = null
+  let serverOpenCalls: readonly CallSnapshot[] = []
+  const hangupsSent: unknown[] = []
+  let statusRpcCount = 0
+  let resolveStatusRpc: (() => void) | null = null
+  let holdStatusRpc = false
+  let nextHangupReply: (req: unknown) => Promise<unknown> = async () => ({ Call: { result: { event: "call", call: wireCall({ ...makeAgentCall("call-a"), state: "ended", ended_at_ms: 1_700_000_020_000 }), lines: [], next_seq: 0 } } })
+  const nav = {
+    dictation: {} as Navigator["dictation"],
+    watchKernelResource: (_kid: unknown, _res: unknown, _p: unknown, _o: unknown, onValue: (v: PhoneStatus) => void) => {
+      statusListener = onValue
+      // Simulate real Navigator.watchKernelResource synchronous cache replay from DataStore before fresh kernel data arrives.
+      if (cachedStatus) onValue(cachedStatus)
+      return () => { if (statusListener === onValue) statusListener = null }
+    },
+    requestKernel: async (_kid: unknown, req: unknown) => {
+      const op = (req as { Call?: { command?: { op?: string } } })?.Call?.command?.op
+      if (op === "status") {
+        statusRpcCount++
+        if (holdStatusRpc) {
+          await new Promise<void>(resolve => { resolveStatusRpc = resolve })
+        }
+        return {
+          Call: {
+            result: {
+              event: "status",
+              status: {
+                modem: { state: "watching", modem_id: "0" },
+                voice_capable: true,
+                open_calls: serverOpenCalls.map(call => ({ call: wireCall(call), lines: [] })),
+                missed_count: 0,
+              },
+            },
+          },
+        }
+      }
+      hangupsSent.push(req)
+      return await nextHangupReply(req)
+    },
+  } as unknown as Navigator
+
+  function Harness({ kernels }: { readonly kernels: readonly OutlineKernel[] }) {
+    const active = useActiveAgentCalls(nav, kernels, [])
+    return (
+      <IncomingCallSurface
+        entries={[]}
+        agentCalls={active.entries}
+        pendingAgentCallKeys={active.pending}
+        device="phone"
+        compact
+        localKernelId={phoneId}
+        pendingKeys={new Set()}
+        navigator={nav}
+        onAnswer={() => {}}
+        onAgentCallAction={(entry, action) => { void active.run(entry, action) }}
+        onAgentCallAudioRoute={(entry, muted, speaker) => { void active.setAudioRoute(entry, muted, speaker) }}
+        now={() => 1_700_000_010_000}
+      />
+    )
+  }
+
+  const setConnectivity = async (state: "connected" | "reconnecting") => {
+    currentKernels = [makeKernel(state)]
+    await act(async () => { root.render(<Harness kernels={currentKernels} />) })
+  }
+  const pushStatus = async (open_calls: readonly CallSnapshot[]) => {
+    cachedStatus = { voice_capable: true, open_calls: [...open_calls], missed_count: 0 }
+    await act(async () => {
+      statusListener?.(cachedStatus!)
+    })
+  }
+
+  await act(async () => { root.render(<Harness kernels={currentKernels} />) })
+
+  // Case A: call-a active -> disconnect -> press Hang up (waits, 0 RPCs offline, 2nd press ignored) -> reconnect:
+  // synchronous cache replay must NOT fire hangup before fresh status arrives; once fresh status confirms call-a is open, sends hangup ONCE.
+  const callA = makeAgentCall("call-a")
+  serverOpenCalls = [callA]
+  await pushStatus([callA])
+  await setConnectivity("reconnecting")
+  const hangA = host.querySelector<HTMLButtonElement>("[data-agent-call-fullscreen='call-a'] [data-choice-id='hangup']")!
+  assert.ok(hangA, "call-a visible while reconnecting")
+  assert.equal(hangA.disabled, false, "Hang up stays enabled while reconnecting")
+  assert.equal(hangA.getAttribute("aria-busy"), null)
+
+  await act(async () => { hangA.click() })
+  assert.equal(hangupsSent.length, 0, "no hangup RPC sent while offline")
+  assert.equal(hangA.disabled, true, "second press of Hang up itself is ignored while waiting for reconnect")
+  assert.equal(hangA.getAttribute("aria-busy"), "true", "queued Hang up shows waiting ring while offline")
+  await act(async () => { hangA.click() })
+  assert.equal(hangupsSent.length, 0)
+
+  let resolveHangA!: (v: unknown) => void
+  nextHangupReply = () => new Promise(resolve => { resolveHangA = resolve })
+  holdStatusRpc = true
+  await setConnectivity("connected")
+  assert.equal(hangupsSent.length, 0, "synchronous stale cache replay on subscribe must NOT fire hangup before fresh status confirms")
+  assert.equal(statusRpcCount, 1, "reconnect with queued hangup requests fresh Call.status")
+  holdStatusRpc = false
+  await act(async () => { resolveStatusRpc?.() })
+  await settle()
+  assert.equal(hangupsSent.length, 1, "queued Hang up sent once after fresh post-reconnect status confirms call-a is still open")
+  assert.deepEqual(hangupsSent[0], { Call: { command: { op: "hangup", call_id: "call-a" } } })
+  // Subsequent feed delivery must NOT send a duplicate hangup.
+  await pushStatus([callA])
+  assert.equal(hangupsSent.length, 1)
+  await act(async () => {
+    resolveHangA({ Call: { result: { event: "call", call: wireCall({ ...callA, state: "ended", ended_at_ms: 1_700_000_020_000 }), lines: [], next_seq: 0 } } })
+  })
+  assert.equal(host.querySelector("[data-agent-call-fullscreen='call-a']"), null, "call-a cleared after queued hangup finished")
+
+  // Case B: call-b active -> disconnect -> press Hang up -> call-b ends while offline and call-c starts -> reconnect:
+  // synchronous cache replay still has stale call-b, MUST NOT send hangup; fresh status returns [call-c] -> queued hangup for call-b is DROPPED (0 hangup RPCs, no alert) and call-c is untouched!
+  hangupsSent.length = 0
+  const callB = makeAgentCall("call-b")
+  serverOpenCalls = [callB]
+  await pushStatus([callB])
+  await setConnectivity("reconnecting")
+  const hangB = host.querySelector<HTMLButtonElement>("[data-agent-call-fullscreen='call-b'] [data-choice-id='hangup']")!
+  assert.equal(hangB.disabled, false)
+  await act(async () => { hangB.click() })
+  assert.equal(hangB.getAttribute("aria-busy"), "true")
+
+  const callC = makeAgentCall("call-c")
+  serverOpenCalls = [callC]
+  holdStatusRpc = true
+  await setConnectivity("connected")
+  assert.equal(hangupsSent.length, 0, "stale synchronous cache containing ended call-b must NOT trigger hangup on reconnect")
+  holdStatusRpc = false
+  await act(async () => { resolveStatusRpc?.() })
+  await pushStatus([callC])
+  await settle()
+  assert.equal(hangupsSent.length, 0, "queued hangup for ended call-b must be dropped and never sent")
+  assert.equal(host.querySelector("[role='alert']"), null, "no error alert when stale queued hangup is dropped")
+  const hangC = host.querySelector<HTMLButtonElement>("[data-agent-call-fullscreen='call-c'] [data-choice-id='hangup']")!
+  assert.ok(hangC, "new call-c stays open")
+  assert.equal(hangC.disabled, false, "new call-c Hang up is clean and enabled")
+  assert.equal(hangC.getAttribute("aria-busy"), null, "new call-c Hang up does not inherit waiting state from call-b")
+})
+
+test("Row 2259: remote call banner offline-queued Hang up waits for fresh Call.status, survives audio_owner revert to Phone, drops if ended, and styles waiting banner Hang up", async t => {
+  const host = document.createElement("div")
+  host.className = "terminal-os"
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => {
+    await act(async () => { root.unmount() })
+    host.remove()
+  })
+
+  const phoneId = id("phone-2259-remote")
+  let listeners = new Set<() => void>()
+  let kernelState: "connected" | "reconnecting" = "reconnecting"
+  const makeKernelsSnapshot = () => ({
+    order: [phoneId],
+    byId: {
+      [phoneId]: {
+        id: phoneId,
+        name: "Phone",
+        shared: false,
+        connectivity: kernelState === "connected" ? { state: "connected", protocol: 1066 } : { state: "reconnecting", since: Date.now() },
+        link: kernelState === "connected" ? { state: "ready" } : { state: "reconnecting" },
+        availability: { listed: true },
+      },
+    },
+  })
+  let kernelsSnapshot = makeKernelsSnapshot()
+  const kernelsStore = {
+    get: () => kernelsSnapshot,
+    subscribe: (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } },
+  }
+  const setKernelState = async (next: "connected" | "reconnecting") => {
+    kernelState = next
+    kernelsSnapshot = makeKernelsSnapshot()
+    await act(async () => { for (const fn of [...listeners]) fn() })
+  }
+
+  let serverOpenCalls: Array<Record<string, unknown>> = []
+  const hangupsSent: unknown[] = []
+  let failFirstStatusOnce = false
+  let resolveStatusRpc: (() => void) | null = null
+  let holdStatusRpc = false
+  const nav = {
+    kernels: kernelsStore,
+    watchKernelFeed: () => () => {},
+    requestKernel: async (_kid: unknown, req: unknown) => {
+      const op = (req as { Call?: { command?: { op?: string } } })?.Call?.command?.op
+      if (op === "status") {
+        if (holdStatusRpc) await new Promise<void>(resolve => { resolveStatusRpc = resolve })
+        if (failFirstStatusOnce) {
+          failFirstStatusOnce = false
+          throw new TypeError("Failed to fetch")
+        }
+        return {
+          Call: {
+            result: {
+              event: "status",
+              status: {
+                modem: { state: "watching", modem_id: "0" },
+                voice_capable: true,
+                open_calls: serverOpenCalls.map(call => ({ call, lines: [] })),
+                missed_count: 0,
+              },
+            },
+          },
+        }
+      }
+      hangupsSent.push(req)
+      return { Call: { result: { event: "call", call: { ...serverOpenCalls[0], state: "ended" }, lines: [], next_seq: 0 } } }
+    },
+  } as unknown as Navigator
+
+  const makeRemoteEntry = (callId: string, reconnecting: boolean) => ({
+    key: `${phoneId}:${callId}`,
+    kernel: kernelsSnapshot.byId[phoneId] as unknown as OutlineKernel,
+    call: {
+      call_id: callId,
+      direction: "inbound" as const,
+      number: "+15550177",
+      contact_name: "Sam",
+      state: "active" as const,
+      handler: { kind: "person" as const },
+      voice_mode: "duplex" as const,
+      audio_owner: { kind: "remote" as const, stream_id: `stream-${callId}` },
+      muted: false,
+      speaker: false,
+      started_at_ms: 1_700_000_000_000,
+      answered_at_ms: 1_700_000_002_000,
+      missed: false,
+    },
+    streamId: `stream-${callId}`,
+    reconnecting,
+  })
+
+  const renderRemote = async (callId: string, reconnecting: boolean) => {
+    const entry = makeRemoteEntry(callId, reconnecting)
+    await act(async () => {
+      root.render(
+        <IncomingCallSurface
+          entries={[]}
+          remoteCalls={[entry]}
+          remoteAudioOverride={{ kernelId: phoneId, callId, streamId: `stream-${callId}`, state: "live", muted: false, micError: null, error: null }}
+          device="desktop"
+          compact={false}
+          localKernelId={id("desktop-2259")}
+          pendingKeys={new Set()}
+          navigator={nav}
+          onAnswer={() => {}}
+          now={() => 1_700_000_010_000}
+        />,
+      )
+    })
+  }
+
+  // Case 1: Remote call banner Hang up pressed while reconnecting. On reconnect, kernel detached remote audio
+  // (audio_owner reverted to "phone") while call-r1 is STILL active on the phone, and remoteAudioController has no live session.
+  // Must NOT fire before fresh Call.status; once fresh Call.status confirms call-r1 is open, sends callHangupRequest directly!
+  serverOpenCalls = [{
+    call_id: "call-r1", direction: "inbound", number: "+15550177", contact_name: "Sam", state: "active",
+    handler: { kind: "person" }, audio_owner: { kind: "phone" },
+    started_at_ms: 1_700_000_000_000, answered_at_ms: 1_700_000_002_000, audio: { muted: false, speaker: false }, missed: false,
+  }]
+  await renderRemote("call-r1", true)
+  const hang1 = host.querySelector<HTMLButtonElement>("[data-remote-call-banner='call-r1'] [data-choice-id='hangup']")!
+  assert.ok(hang1, "remote call banner rendered")
+  assert.equal(hang1.disabled, false, "remote Hang up enabled while reconnecting")
+  // Verify desktop banner Hang up waiting ring CSS is installed in document head.
+  const headCss = [...document.head.querySelectorAll("style")].map(s => s.textContent ?? "").join("\n")
+  assert.match(headCss, /\.incoming-call-banners\s+\.center-card-actions\s*>\s*\.button-danger\[aria-busy="true"\]::after/)
+  assert.match(headCss, /\.incoming-call-banners\s+\.call-banner-actions\s*>\s*\.button-danger\[aria-busy="true"\]::after/)
+
+  holdStatusRpc = true
+  await act(async () => { hang1.click() })
+  assert.equal(hang1.getAttribute("aria-busy"), "true", "remote Hang up shows waiting state while queued")
+  assert.equal(hang1.disabled, true, "second click ignored while queued")
+  assert.equal(hangupsSent.length, 0, "no hangup RPC while offline")
+
+  // Flip connectivity to connected with stale banner still rendered: must still wait for fresh Call.status!
+  await setKernelState("connected")
+  await renderRemote("call-r1", false)
+  assert.equal(hangupsSent.length, 0, "must not fire on stale pre-disconnect banner state before fresh Call.status")
+
+  holdStatusRpc = false
+  failFirstStatusOnce = true
+  await act(async () => { resolveStatusRpc?.() })
+  await new Promise(resolve => setTimeout(resolve, 350))
+  await settle()
+  assert.equal(hangupsSent.length, 1, "direct callHangupRequest sent once after retrying transient reconnect Failed to fetch and confirming call-r1 is still active")
+  assert.deepEqual(hangupsSent[0], { Call: { command: { op: "hangup", call_id: "call-r1" } } })
+
+  // Case 2: Remote call-r2 ended while offline and call-r3 opened -> reconnect drops queued hangup with 0 hangup RPCs.
+  hangupsSent.length = 0
+  await setKernelState("reconnecting")
+  serverOpenCalls = [{
+    call_id: "call-r3", direction: "inbound", number: "+15550188", contact_name: "Lee", state: "active",
+    handler: { kind: "person" }, audio_owner: { kind: "phone" },
+    started_at_ms: 1_700_000_030_000, answered_at_ms: 1_700_000_032_000, audio: { muted: false, speaker: false }, missed: false,
+  }]
+  await renderRemote("call-r2", true)
+  const hang2 = host.querySelector<HTMLButtonElement>("[data-remote-call-banner='call-r2'] [data-choice-id='hangup']")!
+  await act(async () => { hang2.click() })
+  await setKernelState("connected")
+  await settle()
+  assert.equal(hangupsSent.length, 0, "queued remote hangup for already-ended call-r2 must be dropped without harming call-r3")
 })
 
 test("Row 2241: live agent call surfaces stay quiet without CallAudit.voice_fallback banner", async t => {
@@ -3414,6 +3797,9 @@ test("Row 2259: small call bar and locked call screen Hang up works at once, onc
       }
     }
   }
+  const bannerStyle = document.head.querySelector<HTMLStyleElement>('style[data-chariox-sheet="incoming-call-surface"]')?.textContent ?? ""
+  assert.match(bannerStyle, /\.person-call-control\[aria-busy="true"\]::after(?:\s*,\s*[^{]+)?\s*\{[^}]*animation:\s*phone-control-spin\b/, "small call bar waiting control renders visible spinner via ::after")
+  assert.match(bannerStyle, /\.button-danger\[data-action="phone-hangup"\]\[aria-busy="true"\]::after(?:\s*,\s*[^{]+)?\s*\{[^}]*animation:\s*phone-control-spin\b/, "small call bar waiting Hang up renders visible spinner via ::after")
 })
 
 test("Row 1811: active call over locked phone screen hides the DTMF keypad and closes it if the screen locks mid-call", async t => {

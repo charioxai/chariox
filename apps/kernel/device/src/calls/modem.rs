@@ -1429,6 +1429,11 @@ struct MockModemState {
     hangup_error_remaining: BTreeMap<(String, String), usize>,
     accept_log: Vec<String>,
     accept_refusals: std::collections::VecDeque<AcceptRefusal>,
+    #[cfg(test)]
+    next_hangup_pause: Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
 }
 
 /// How the simulated modem refuses the next answer.
@@ -1478,6 +1483,8 @@ impl MockModemBackend {
                 hangup_error_remaining: BTreeMap::new(),
                 accept_log: Vec::new(),
                 accept_refusals: std::collections::VecDeque::new(),
+                #[cfg(test)]
+                next_hangup_pause: None,
             }),
         }
     }
@@ -1699,6 +1706,21 @@ impl MockModemBackend {
     pub fn hangup_history(&self) -> Vec<(String, String)> {
         self.lock().hangup_log.clone()
     }
+
+    /// Pauses the next `hangup_call` before it completes on the simulated modem until the returned
+    /// sender fires; the receiver fires once `hangup_call` has entered.
+    #[cfg(test)]
+    pub fn pause_next_hangup(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.lock().next_hangup_pause = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
 }
 
 impl ModemBackend for MockModemBackend {
@@ -1896,6 +1918,13 @@ impl ModemBackend for MockModemBackend {
         Box::pin(async move {
             validate_modem_id(&modem_id)?;
             validate_call_id(&call_id)?;
+            #[cfg(test)]
+            let pause = self.lock().next_hangup_pause.take();
+            #[cfg(test)]
+            if let Some((entered_tx, release_rx)) = pause {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+            }
             let mut state = self.lock();
             Self::ensure_modem_exists(&state, &modem_id)?;
             let key = (modem_id.clone(), call_id.clone());
