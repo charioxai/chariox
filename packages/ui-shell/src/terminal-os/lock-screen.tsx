@@ -37,10 +37,10 @@ import type {
 } from "@chariox/terminal-domain"
 // Its own entry, not the package index: the index is in the first load, and only the lock screen checks these cards.
 import { parseLockScreenCards, parseLockScreenSound } from "@chariox/terminal-domain/device-lock-cards"
-import { deviceLockRequest } from "@chariox/terminal-domain"
 import { useAction } from "./data/use-action.js"
 import { DictationWaveform } from "./dictation-waveform.js"
 import { useDeviceLock, useLockEmergencyCall } from "./data/use-device-lock.js"
+import { sendDeviceLockAction } from "./data/use-lock-enforcement.js"
 import { PinKeypad, pinPadStyles } from "./pin-keypad.js"
 import { lockScreenStyles } from "./lock-screen-styles.js"
 import { formatRecentTimestamp } from "./recent-timestamp.js"
@@ -193,7 +193,7 @@ const LockSound = memo(function LockSound({ navigator, kernelId, value }: {
   // A press while another is on its way is no failure: only the request itself says so, and only of what was shown then.
   const press = useAction("device.lock.sound", async (action: "pause_sound" | "resume_sound", shown: string) => {
     setRefused(null)
-    try { await navigator.requestKernel(kernelId, deviceLockRequest({ action }) as unknown as Record<string, unknown>) }
+    try { await sendDeviceLockAction(navigator, kernelId, { action }) }
     catch (error) { setRefused(shown); throw error }
   })
   const sound = parseLockScreenSound(value), shown = JSON.stringify(sound), failed = refused === shown
