@@ -138,11 +138,11 @@ impl KernelRuntimeState {
                             _ = ticker.tick() => {
                                 let done = progress_bytes.load(Ordering::Relaxed).min(total_bytes);
                                 let done_mb = (done as f64) / 1_000_000.0;
-                                let pct = if total_bytes > 0 {
-                                    ((done.saturating_mul(100)) / total_bytes).min(100)
-                                } else {
-                                    0
-                                };
+                                let pct = done
+                                    .saturating_mul(100)
+                                    .checked_div(total_bytes)
+                                    .unwrap_or(0)
+                                    .min(100);
                                 device.set_hey_phone_status(Some(format!(
                                     "Downloading voice models ({done_mb:.1} / {total_mb:.1} MB, {pct}%)"
                                 )));

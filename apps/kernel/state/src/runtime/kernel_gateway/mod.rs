@@ -797,6 +797,30 @@ pub fn validate_machine_target(
     Ok(())
 }
 
+pub fn on_behalf_of_for_forward(
+    own: &crate::config::DaemonConfig,
+    origin: &Origin,
+    request: &LocalDaemonRequest,
+    kernel: &chariox_relay::protocol::RelayKernelPresence,
+    runtime_state: &KernelRuntimeState,
+) -> OnBehalfOf {
+    OnBehalfOf {
+        origin_name: Some(names::own_name(own)),
+        origin_kernel: own.daemon_id.clone(),
+        grant_id: origin.grant_id.clone(),
+        harness: origin.harness.clone(),
+        assistant: runtime_state.reach_is_assistant(&origin.grant_id),
+        person_asked: matches!(
+            request,
+            LocalDaemonRequest::Call(_)
+                | LocalDaemonRequest::GetPersonInbox(_)
+                | LocalDaemonRequest::ListInboxCards(_)
+                | LocalDaemonRequest::SetAppAgentRule(_)
+        ) && directory::reads_person_asked(kernel)
+            && runtime_state.reach_person_asked(&origin.grant_id),
+    }
+}
+
 #[cfg(test)]
 pub mod machine_binding_tests {
     use super::*;
@@ -842,29 +866,5 @@ pub mod machine_binding_tests {
                 "control_plane_binding_invalid"
             );
         }
-    }
-}
-
-pub fn on_behalf_of_for_forward(
-    own: &crate::config::DaemonConfig,
-    origin: &Origin,
-    request: &LocalDaemonRequest,
-    kernel: &chariox_relay::protocol::RelayKernelPresence,
-    runtime_state: &KernelRuntimeState,
-) -> OnBehalfOf {
-    OnBehalfOf {
-        origin_name: Some(names::own_name(own)),
-        origin_kernel: own.daemon_id.clone(),
-        grant_id: origin.grant_id.clone(),
-        harness: origin.harness.clone(),
-        assistant: runtime_state.reach_is_assistant(&origin.grant_id),
-        person_asked: matches!(
-            request,
-            LocalDaemonRequest::Call(_)
-                | LocalDaemonRequest::GetPersonInbox(_)
-                | LocalDaemonRequest::ListInboxCards(_)
-                | LocalDaemonRequest::SetAppAgentRule(_)
-        ) && directory::reads_person_asked(kernel)
-            && runtime_state.reach_person_asked(&origin.grant_id),
     }
 }

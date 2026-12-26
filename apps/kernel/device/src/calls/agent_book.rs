@@ -243,6 +243,16 @@ fn with_opening(disclosure: String, opening: Option<&str>) -> String {
     }
 }
 
+struct StartVoiceRequest<'a> {
+    tracked: &'a TrackedCall,
+    conversation: &'a Arc<AgentConversation>,
+    greeting: String,
+    engine: CallVoiceEngine,
+    context: &'a CallContext,
+    parts: super::agent_call::CallVoiceParts,
+    config: CallAgentConfig,
+}
+
 impl CallService {
     fn agent_busy(&self) -> Result<(), DaemonError> {
         let calls = self
@@ -554,7 +564,7 @@ impl CallService {
                 return Err(error);
             }
         };
-        self.start_voice_with_parts(
+        self.start_voice_with_parts(StartVoiceRequest {
             tracked,
             conversation,
             greeting,
@@ -562,19 +572,22 @@ impl CallService {
             context,
             parts,
             config,
-        )
+        })
     }
 
     fn start_voice_with_parts(
         &self,
-        tracked: &TrackedCall,
-        conversation: &Arc<AgentConversation>,
-        greeting: String,
-        engine: CallVoiceEngine,
-        context: &CallContext,
-        mut parts: super::agent_call::CallVoiceParts,
-        config: CallAgentConfig,
+        request: StartVoiceRequest<'_>,
     ) -> Result<std::thread::JoinHandle<()>, DaemonError> {
+        let StartVoiceRequest {
+            tracked,
+            conversation,
+            greeting,
+            engine,
+            context,
+            mut parts,
+            config,
+        } = request;
         let (me, call_id, runtime) = (
             self.me.clone(),
             tracked.snapshot.call_id.clone(),
@@ -845,7 +858,7 @@ impl CallService {
 
         // Once the modem accepted, a slow voice setup must never delay a person's Decline or Take over.
         enum PartsOutcome {
-            Ready(super::agent_call::CallVoiceParts, CallAgentConfig),
+            Ready(Box<(super::agent_call::CallVoiceParts, CallAgentConfig)>),
             Interrupted(AnswerInterrupt),
             Failed(DaemonError),
         }
@@ -853,21 +866,22 @@ impl CallService {
             biased;
             interrupt = self.wait_for_answer_interrupt(call_id) => PartsOutcome::Interrupted(interrupt),
             opened = self.open_parts(&tracked, &binding.owner_id) => match opened {
-                Ok((parts, config)) => PartsOutcome::Ready(parts, config),
+                Ok((parts, config)) => PartsOutcome::Ready(Box::new((parts, config))),
                 Err(error) => PartsOutcome::Failed(error),
             },
         };
         let voice = match parts_outcome {
-            PartsOutcome::Ready(parts, config) => {
-                match self.start_voice_with_parts(
-                    &tracked,
-                    &conversation,
-                    greeting.clone(),
+            PartsOutcome::Ready(ready) => {
+                let (parts, config) = *ready;
+                match self.start_voice_with_parts(StartVoiceRequest {
+                    tracked: &tracked,
+                    conversation: &conversation,
+                    greeting: greeting.clone(),
                     engine,
-                    &binding.context,
+                    context: &binding.context,
                     parts,
                     config,
-                ) {
+                }) {
                     Ok(opened) => opened,
                     Err(error) => {
                         return self

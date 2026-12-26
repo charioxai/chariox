@@ -2149,7 +2149,7 @@ mod row2468_immediate_app_tools {
         let json_line = raw
             .lines()
             .filter_map(|line| line.strip_prefix("data: "))
-            .last()
+            .next_back()
             .unwrap_or(raw);
         serde_json::from_str(json_line)
             .unwrap_or_else(|err| panic!("invalid MCP response ({err}): {raw}"))
