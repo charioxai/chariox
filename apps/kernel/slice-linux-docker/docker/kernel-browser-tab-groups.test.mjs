@@ -982,3 +982,45 @@ test('Row 1449: overlapping ChromeTabGroups.sync() calls do not overwrite newer 
   assert.equal(evals, before + 1);
   groups.close();
 });
+
+test('Row 2016: load() passes slow-disk startup timeout to Extensions.loadUnpacked and ensureSession() waits before uninstalling on cold start', async () => {
+  const loadOptions = [];
+  let getTargetsCalls = 0;
+  let uninstallCalls = 0;
+  const connection = {
+    subscribe: () => () => {},
+    async send(method, params, _session, options) {
+      if (method === 'Extensions.loadUnpacked') {
+        loadOptions.push(options);
+        return { id: TAB_GROUPS_EXTENSION_ID };
+      }
+      if (method === 'Extensions.uninstall') {
+        uninstallCalls++;
+        return {};
+      }
+      if (method === 'Target.getTargets') {
+        getTargetsCalls++;
+        // Worker appears on poll 15 (> 500 ms after load on a slow disk).
+        const targetInfos = getTargetsCalls >= 15
+          ? [{ type: 'service_worker', targetId: 'sw-slow', url: `chrome-extension://${TAB_GROUPS_EXTENSION_ID}/sw.js` }]
+          : [];
+        return { targetInfos };
+      }
+      if (method === 'Target.attachToTarget') return { sessionId: 'sess-slow' };
+      if (method === 'Runtime.evaluate') {
+        if (params?.expression === TAB_GROUPS_REVISION_CHECK) return { result: { value: true } };
+        if (params?.expression?.startsWith('charioxTabs.viewport(')) return { result: { value: { target_id: 'target-1', width: 1280, height: 800 } } };
+        return { result: { value: true } };
+      }
+      return {};
+    },
+  };
+  const groups = new ChromeTabGroups(connection, () => {});
+  await groups.load('/k/tab-groups-extension');
+  assert.ok(loadOptions.length === 1 && Number.isSafeInteger(loadOptions[0]?.timeoutMs) && loadOptions[0].timeoutMs >= 10_000,
+    `Extensions.loadUnpacked must carry a slow-disk timeout >= 10s (got ${JSON.stringify(loadOptions[0])})`);
+  const vp = await groups.viewport('target-1');
+  assert.deepEqual(vp, { target_id: 'target-1', width: 1280, height: 800 });
+  assert.equal(uninstallCalls, 0, 'cold service worker appearing after 15 polls must attach without uninstalling and reloading');
+  groups.close();
+});
