@@ -568,10 +568,17 @@ fn a_command_a_shell_leaves_behind_keeps_the_growth_it_had_inside_it() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_command_paused_on_a_full_pool_that_never_stalls_ends_after_the_bounded_wait() {
-    let (mut a, mut b, _c, _pool) = pressure(false, 300, 48, 0);
-    until("the newest growing command was not paused", || {
-        b.waiting("grow")
-    });
+    let (mut a, mut b, _c, pool) = pressure(false, 300, 48, 0);
+    // `grow`'s 300 MiB startup allocation can trigger a transient spike pause while
+    // the pool still has room above `growth_room`; wait for a pause on a full pool
+    // where admission cannot resume `grow` without freeing memory.
+    until(
+        "the newest growing command was not paused on a full pool",
+        || {
+            b.waiting("grow")
+                && pool.room(&pool.members()).memory < admission::growth_room(pool.ceiling)
+        },
+    );
     settle(3);
     assert!(
         b.alive("grow") && b.waiting("grow"),
