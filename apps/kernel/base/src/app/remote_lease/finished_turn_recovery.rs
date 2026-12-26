@@ -200,7 +200,7 @@ impl RemoteLeaseRuntime<'_> {
         else {
             return Ok(None);
         };
-        self.resolve_finished_turn_for_receipt(&binding, &record)
+        self.resolve_finished_turn_for_receipt(leased_agent_id, &binding, &record)
     }
 
     /// Finds the finished turn matching `(leased_agent_id, requested_provider_run_id)` after
@@ -231,7 +231,8 @@ impl RemoteLeaseRuntime<'_> {
         let Some(latest) = accepted.last() else {
             return Ok(None);
         };
-        let Some(latest_finished) = self.resolve_finished_turn_for_receipt(&binding, latest)?
+        let Some(latest_finished) =
+            self.resolve_finished_turn_for_receipt(leased_agent_id, &binding, latest)?
         else {
             return Ok(None);
         };
@@ -241,7 +242,9 @@ impl RemoteLeaseRuntime<'_> {
         // Fallback: if home asks specifically about an earlier finished turn (for example,
         // reconciling a stopped run whose run id was already superseded), match it explicitly.
         for record in accepted.iter().rev().skip(1) {
-            let Some(finished) = self.resolve_finished_turn_for_receipt(&binding, record)? else {
+            let Some(finished) =
+                self.resolve_finished_turn_for_receipt(leased_agent_id, &binding, record)?
+            else {
                 continue;
             };
             if finished.contains_run(requested_provider_run_id) {
@@ -545,6 +548,7 @@ impl RemoteLeaseRuntime<'_> {
 
     fn resolve_finished_turn_for_receipt(
         &self,
+        leased_agent_id: &str,
         binding: &RetainedLeasedAgentBinding,
         record: &WorkerPromptReceiptRecord,
     ) -> Result<Option<FinishedLeasedTurn>, DaemonError> {
@@ -574,10 +578,8 @@ impl RemoteLeaseRuntime<'_> {
         let final_provider_run_id = settled_run_id
             .filter(|run_id| !run_id.trim().is_empty())
             .unwrap_or_else(|| admitted_provider_run_id.to_string());
-        let retained_runs = self.retained_provider_run_ids_in_order(
-            &record.receipt.leased_agent_id,
-            &binding.execution_lease_id,
-        )?;
+        let retained_runs =
+            self.retained_provider_run_ids_in_order(leased_agent_id, &binding.execution_lease_id)?;
         let mut provider_run_ids = Vec::new();
         if let (Some(start), Some(end)) = (
             retained_runs
