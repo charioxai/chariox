@@ -526,7 +526,61 @@ async fn only_the_owner_or_their_agent_opens_an_address_while_room_collaborator_
 /// must never carry the trigger's secret local HTTP ingress key (`page.ingress_id`).
 #[tokio::test]
 async fn visitor_transcript_and_resend_never_leak_owner_ingress_id() {
-    let address = Address::open(true);
+    let worktree = crate::test_support::TestWorktree::new("visitor_ingress_resend");
+    let mut config = crate::DaemonConfig::for_tests();
+    config.relay_url = None;
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        realm_id: REALM.into(),
+        user_id: "local".into(),
+        relay_url: "wss://relay.example.test".into(),
+        ..Default::default()
+    });
+    let mut app = crate::DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let provider_run = app
+        .launch_provider(
+            crate::provider::LaunchProviderRequest::new(
+                session.id(),
+                "dev-stub",
+                "claude-code",
+                "default",
+                "sonnet",
+            )
+            .with_agent_id(agent.id()),
+        )
+        .expect("dev-stub provider launch should succeed");
+    app.update_provider_run_projection(provider_run);
+    let trigger = {
+        let mut sessions = app.sessions_mut();
+        let trigger = sessions
+            .create_agent_http_trigger(
+                session.id(),
+                agent.id(),
+                "local",
+                std::num::NonZeroU16::new(32152).unwrap(),
+                crate::session::AgentHttpOptions::from_request(Default::default()).unwrap(),
+                crate::session::AgentTriggerBusyPolicy::Queue,
+                Some("OWNER-INSTRUCTION".into()),
+            )
+            .unwrap()
+            .id()
+            .to_string();
+        sessions
+            .open_agent_trigger_to_everybody(session.id(), &trigger, true, None)
+            .unwrap();
+        trigger
+    };
+    let address = Address {
+        session: session.id().to_string(),
+        router: Arc::new(CommandRouter::with_interactive_capacity(
+            Arc::new(tokio::sync::Mutex::new(app)),
+            8,
+        )),
+        trigger,
+        key: relay_crypto::generate_private_key_base64(),
+    };
     let secret_ingress_id = address
         .router
         .runtime_state()
@@ -756,6 +810,27 @@ async fn visitor_picture_above_one_mib_travels_over_relay() {
             run: Some("run-big-picture".into()),
             now: 2_050,
         })
+        .unwrap();
+    let mut prompt_entry = crate::history::SessionHistoryEntry::user_prompt(
+        &address.session,
+        "attachment-big-picture",
+        agent.id(),
+        "show big chart",
+    );
+    prompt_entry.merge_key = Some(format!("prompt:{prompt_id}"));
+    runtime
+        .owned
+        .operational_history_store
+        .append_transcript(
+            &prompt_entry,
+            crate::history::HistoryEventTurnContext {
+                session_id: Some(address.session.clone()),
+                agent_id: Some(agent.id().into()),
+                prompt_id: Some(prompt_id.into()),
+                provider_run_id: Some("run-big-picture".into()),
+                ..Default::default()
+            },
+        )
         .unwrap();
     let entry = crate::history::SessionHistoryEntry::provider_output(
         &address.session,
