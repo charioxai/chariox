@@ -954,3 +954,216 @@ async fn row1649_resume_is_refused_until_the_goals_first_message_arrived() {
     );
     assert!(room.queued(agent).is_empty(), "the work is sent once");
 }
+
+/// Row 2058: Pressing Stop while `SubmitPrompt` is still fetching the OpenCode model list — before
+/// the agent's own provider run enters `Starting` — must answer immediately and settle the prompt
+/// as stopped without waiting for the catalog fetch or starting the agent's OpenCode server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row2058_stop_during_opencode_catalog_fetch_before_server_start_answers_immediately() {
+    crate::test_support::isolated_env_test!();
+    use std::os::unix::fs::PermissionsExt;
+
+    let worktree = crate::test_support::TestWorktree::new("row2058-stop-before-start");
+    let started_marker = worktree.path().join("catalog-started");
+    let release_marker = worktree.path().join("catalog-release");
+    let fake_opencode = worktree.path().join("fake-opencode.sh");
+    let script = format!(
+        "#!/bin/sh\n\
+         for a in \"$@\"; do\n\
+           if [ \"$a\" = serve ]; then\n\
+             echo started > \"{}\"\n\
+             i=0\n\
+             while [ ! -f \"{}\" ] && [ \"$i\" -lt 300 ]; do\n\
+               sleep 0.05\n\
+               i=$((i + 1))\n\
+             done\n\
+             exit 1\n\
+           fi\n\
+         done\n\
+         exit 0\n",
+        started_marker.display(),
+        release_marker.display(),
+    );
+    std::fs::write(&fake_opencode, script).unwrap();
+    std::fs::set_permissions(&fake_opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    struct RestoreEnv {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+        release_marker: std::path::PathBuf,
+    }
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.release_marker, "release");
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+    let _restore = RestoreEnv {
+        key: "CHARIOX_OPENCODE_BIN",
+        previous: std::env::var_os("CHARIOX_OPENCODE_BIN"),
+        release_marker: release_marker.clone(),
+    };
+    std::env::set_var("CHARIOX_OPENCODE_BIN", &fake_opencode);
+
+    let mut app = DaemonApp::bootstrap(crate::config::DaemonConfig::for_tests()).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request().with_agent_defaults(
+            crate::session::SessionAgentDefaults {
+                provider: "opencode".into(),
+                account_profile: Some("default".into()),
+                model: Some("opencode/big-pickle".into()),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let attachment = crate::app::KernelSessionService::new(&mut app)
+        .attach(crate::attachment::AttachRequest::new(
+            session.id(),
+            "row2058-client",
+            crate::attachment::ClientCapabilityLevel::FullTerminal,
+        ))
+        .unwrap();
+    let router = Arc::new(
+        crate::runtime::router::CommandRouter::with_interactive_capacity(
+            Arc::new(Mutex::new(app)),
+            crate::runtime::router::INTERACTIVE_COMMAND_QUEUE_LIMIT,
+        ),
+    );
+    let session_id = session.id().to_string();
+    let agent_id = agent.id().to_string();
+    let attachment_id = attachment.id().to_string();
+
+    let submit_router = Arc::clone(&router);
+    let submit_req =
+        crate::local::LocalDaemonRequest::SubmitPrompt(crate::local::SubmitPromptRequest {
+            session_id: session_id.clone(),
+            attachment_id: attachment_id.clone(),
+            target_agent_id: Some(agent_id.clone()),
+            prompt: "hello before server starts".into(),
+            attachments: Vec::new(),
+        });
+    let submit = tokio::spawn(async move {
+        let cmd = crate::runtime::command::KernelCommand::from_local_request(
+            "row2058-submit",
+            None,
+            None,
+            &submit_req,
+        );
+        submit_router.dispatch(cmd, submit_req).await
+    });
+
+    until("OpenCode catalog fetch started", || started_marker.exists()).await;
+    let runtime = router.runtime_state();
+    assert!(
+        runtime
+            .starting_run_id_without_active_prompt(&session_id, &agent_id)
+            .is_none(),
+        "no Starting provider run exists yet while fetching the OpenCode model list"
+    );
+
+    let stop_req = crate::local::LocalDaemonRequest::CancelActivePrompt(
+        crate::local::CancelActivePromptRequest {
+            session_id: session_id.clone(),
+            attachment_id: attachment_id.clone(),
+            target_agent_id: Some(agent_id.clone()),
+            expected_prompt_id: None,
+            expected_stop_ends: None,
+        },
+    );
+    let stop_cmd = crate::runtime::command::KernelCommand::from_local_request(
+        "row2058-stop",
+        None,
+        None,
+        &stop_req,
+    );
+    let stop_response =
+        tokio::time::timeout(Duration::from_secs(2), router.dispatch(stop_cmd, stop_req))
+            .await
+            .expect("Stop must not wait behind the OpenCode catalog fetch")
+            .expect("Stop before server start must succeed");
+    assert!(
+        matches!(
+            stop_response,
+            crate::local::LocalDaemonResponse::NothingToStop { .. }
+        ),
+        "unexpected Stop response before server start: {stop_response:?}"
+    );
+
+    let submit_result = tokio::time::timeout(Duration::from_secs(2), submit)
+        .await
+        .expect("SubmitPrompt must unblock promptly when stopped during catalog fetch")
+        .unwrap();
+    let Ok(crate::local::LocalDaemonResponse::PromptSubmitted {
+        outcome: PromptSubmissionOutcome::Started { prompt },
+        ..
+    }) = &submit_result
+    else {
+        panic!(
+            "a prompt stopped before server start must settle as a stopped turn: {submit_result:?}"
+        );
+    };
+    assert_eq!(prompt.target_agent_id(), agent_id);
+    assert!(
+        runtime
+            .owned
+            .provider_store
+            .get_run_for_agent(&session_id, &agent_id)
+            .is_none(),
+        "stopping during catalog fetch must not start the agent's own OpenCode server"
+    );
+    let snapshot = runtime
+        .owned
+        .session_store
+        .get_session(&session_id)
+        .unwrap();
+    assert!(runtime
+        .owned
+        .prompt_state_owner
+        .active_prompt_for_agent(&snapshot, &agent_id)
+        .is_none());
+    // Release the background catalog probe so its stub script exits before TestWorktree drops.
+    let _ = std::fs::write(&release_marker, "release");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+}
+
+#[test]
+fn row2058_preparing_prompt_start_handoff_is_atomic() {
+    let store = crate::provider::ProviderProcessServiceStore::new(
+        crate::provider::ProviderProcessService::new(),
+    );
+    let mut guard = store.begin_preparing_prompt_start("room-1", "agent-1");
+    let id = store
+        .preparing_prompt_start_id("room-1", "agent-1")
+        .expect("active preparation id");
+    assert!(store.stop_preparing_prompt_start(
+        "room-1",
+        "agent-1",
+        id,
+        crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
+    ));
+    assert!(guard.cancellation().is_cancelled());
+    assert_eq!(
+        guard.finish_and_take_stopped_by(),
+        Some(crate::durable_state::agent_lifecycle::CancelInitiator::Owner)
+    );
+    assert!(store
+        .preparing_prompt_start_id("room-1", "agent-1")
+        .is_none());
+
+    // Once finish_and_take_stopped_by completes without Stop, a late Stop sees false so the
+    // caller falls through to the newly registered Starting run.
+    let mut second = store.begin_preparing_prompt_start("room-1", "agent-1");
+    let second_id = store
+        .preparing_prompt_start_id("room-1", "agent-1")
+        .expect("second active preparation id");
+    assert_eq!(second.finish_and_take_stopped_by(), None);
+    assert!(!store.stop_preparing_prompt_start(
+        "room-1",
+        "agent-1",
+        second_id,
+        crate::durable_state::agent_lifecycle::CancelInitiator::Owner,
+    ));
+}

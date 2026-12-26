@@ -278,7 +278,7 @@ pub use runtime_run::{
     worker_provider_run_id_from_projected_leased_id, ProcessStart,
 };
 pub use runtime_run::{ProviderRunTokenUsage, RuntimeProviderRun};
-pub use service::ProviderStartCancellation;
+pub use service::{PreparingPromptStartGuard, ProviderStartCancellation};
 pub use service::{ProviderProcessService, ProviderProcessServiceStore};
 pub use service::{ProviderRunLivenessReconciliation, ProviderRuntimeBinding};
 #[doc(hidden)]

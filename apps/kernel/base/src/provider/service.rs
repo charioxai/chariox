@@ -13,7 +13,7 @@ pub use outcomes::{
 pub use outcomes::{ProviderRunParkedOutcome, ProviderRunResumedOutcome};
 pub use runtime_io::ProviderRuntimeBinding;
 pub use store::ProviderProcessServiceStore;
-pub use store::ProviderStartCancellation;
+pub use store::{PreparingPromptStartGuard, ProviderStartCancellation};
 
 use super::{
     LaunchProviderRequest, ProviderNativeInteractionBridge, ProviderRegistry,

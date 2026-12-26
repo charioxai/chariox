@@ -752,6 +752,44 @@ impl KernelRuntimeState {
         (!has_active_prompt).then(|| run.id().to_string())
     }
 
+    /// Row 2058: returns the registration id when an idle agent's prompt is still resolving
+    /// provider account/model prerequisites before a `Starting` provider run exists.
+    pub fn preparing_prompt_start_without_active_prompt(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<u64> {
+        let has_active_prompt = self.agent_has_active_prompt(session_id, agent_id).ok()?;
+        if has_active_prompt {
+            return None;
+        }
+        self.owned
+            .provider_store
+            .preparing_prompt_start_id(session_id, agent_id)
+    }
+
+    /// Cancels an observed pre-start prompt preparation only if that exact preparation is still
+    /// active and the agent still has no active prompt. Returns `Ok(false)` if preparation already
+    /// handed off to a `Starting` run or activated a prompt.
+    pub fn stop_preparing_prompt_start_for_stop(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        attachment_id: &str,
+        expected_id: u64,
+    ) -> Result<bool, DaemonError> {
+        if self.agent_has_active_prompt(session_id, agent_id)? {
+            return Ok(false);
+        }
+        let stopped_by = self.owned.cancel_initiator(attachment_id);
+        Ok(self.owned.provider_store.stop_preparing_prompt_start(
+            session_id,
+            agent_id,
+            expected_id,
+            stopped_by,
+        ))
+    }
+
     pub fn agent_has_active_prompt(
         &self,
         session_id: &str,
