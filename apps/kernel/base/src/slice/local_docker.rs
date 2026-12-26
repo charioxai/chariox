@@ -149,11 +149,9 @@ const MANAGED_SLICE_DOCKER_PROVISIONER: &str =
 /// The provisioner inside a slice build context, a tree in the repository layout.
 const SLICE_DOCKER_PROVISIONER: &str =
     "apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh";
-/// A release's own slice build context, relative to the prefix of its `bin/chariox-kernel`.
-const RELEASE_SLICE_BUILD_CONTEXT: &str = "share/chariox/slice-build-context";
 /// The system-wide slice build context, where the managed image and the Linux
 /// release's root install step put it.
-const SYSTEM_SLICE_BUILD_CONTEXT: &str = "/usr/lib/chariox/slice-build-context";
+const SYSTEM_SLICE_BUILD_CONTEXT: &str = crate::release_layout::SYSTEM_SLICE_BUILD_CONTEXT;
 const MAX_PROVIDER_CREDENTIAL_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PROVIDER_CREDENTIAL_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 const GITHUB_TOKEN_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1819,23 +1817,17 @@ fn linux_docker_slice_script() -> Result<PathBuf, DaemonError> {
     validate_linux_docker_slice_script(script)
 }
 
-/// Finds a release kernel's provisioner: first in the context beside its real
-/// executable (`<prefix>/bin/chariox-kernel` with
-/// `<prefix>/share/chariox/slice-build-context`, the release bundle's layout), then
-/// in the system-wide context.
+/// Finds a release kernel's provisioner using the single installed release layout authority
+/// (`crate::release_layout`), falling back to `system_context`.
 fn installed_slice_script(
     executable: Option<&Path>,
     system_context: &Path,
 ) -> Result<PathBuf, DaemonError> {
-    let prefix = executable
-        .and_then(|executable| executable.canonicalize().ok())
-        .and_then(|executable| Some(executable.parent()?.parent()?.to_path_buf()));
-    let candidates = prefix
-        .map(|prefix| prefix.join(RELEASE_SLICE_BUILD_CONTEXT))
-        .into_iter()
-        .chain([system_context.to_path_buf()])
-        .map(|context| context.join(SLICE_DOCKER_PROVISIONER))
-        .collect::<Vec<_>>();
+    let candidates =
+        crate::release_layout::slice_build_context_candidates(executable, system_context)
+            .into_iter()
+            .map(|context| context.join(SLICE_DOCKER_PROVISIONER))
+            .collect::<Vec<_>>();
     candidates
         .iter()
         .find(|script| script.is_file())

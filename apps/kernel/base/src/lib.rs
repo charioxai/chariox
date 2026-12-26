@@ -79,6 +79,7 @@ pub mod provider_updates;
 pub mod provider_vault_login;
 pub mod pty;
 pub mod publication_provider_accounts;
+pub mod release_layout;
 pub mod room_exec;
 pub mod room_terminal;
 pub mod runtime;
