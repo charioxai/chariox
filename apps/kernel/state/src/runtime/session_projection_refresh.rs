@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -215,12 +218,6 @@ pub async fn apply_session_projection_refresh(
             &session,
         );
     }
-    if let LocalDaemonResponse::SessionsListed { sessions } = response {
-        for session in sessions {
-            context.agent_runtime_projection.update_session(session);
-        }
-        context.session_projection.update_list(sessions.clone());
-    }
     for session_id in response_removed_session_ids(response) {
         context.agent_runtime_projection.remove_session(session_id);
         context.session_projection.remove(session_id);
@@ -280,7 +277,6 @@ pub fn response_sessions(response: &LocalDaemonResponse) -> Vec<RuntimeSession> 
         LocalDaemonResponse::RoomPinned { session }
         | LocalDaemonResponse::SessionRestored { session }
         | LocalDaemonResponse::SessionCreated { session, .. }
-        | LocalDaemonResponse::SessionResolved { session }
         | LocalDaemonResponse::SessionConfigUpdated { session, .. }
         | LocalDaemonResponse::MetaagentTaskUpdated { session, .. }
         | LocalDaemonResponse::AgentAliased { session, .. }

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::durable_state::DurableKernelStateStore;
@@ -181,8 +184,13 @@ impl AgentServiceStore {
             .materialize_workflow_runtime_agent(agent, session_id, worktree_id)
     }
 
-    pub fn remove_workflow_runtime_agent(&self, agent_id: &str) -> Option<AgentInstance> {
-        self.write().remove_workflow_runtime_agent(agent_id)
+    pub fn remove_workflow_runtime_agent(
+        &self,
+        agent_id: &str,
+        is_processing: bool,
+    ) -> Option<AgentInstance> {
+        self.write()
+            .remove_workflow_runtime_agent(agent_id, is_processing)
     }
 
     pub fn materialize_workflow_runtime_agent_by_agent(
@@ -203,6 +211,7 @@ impl AgentServiceStore {
     pub fn destroy_workflow_runtime_agent(
         &self,
         agent_id: &str,
+        is_processing: bool,
         sessions: &mut SessionService,
     ) -> Result<AgentInstance, DaemonError> {
         let _membership = self
@@ -210,7 +219,7 @@ impl AgentServiceStore {
             .lock()
             .expect("membership mutex poisoned");
         self.write()
-            .destroy_workflow_runtime_agent(agent_id, sessions)
+            .destroy_workflow_runtime_agent(agent_id, is_processing, sessions)
     }
 
     pub fn create_default_agent(
