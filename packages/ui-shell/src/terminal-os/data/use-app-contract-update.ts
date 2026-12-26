@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
-// Triggers a direct Store update for an installed App whose contract is older than the kernel,
+// Triggers or follows a Store update for an installed App whose contract is older than the kernel,
 // shared by the App's window and its row in Settings > Apps.
 import { useCallback, useEffect, useRef, useState } from "react"
 import type { KernelId, Navigator } from "@chariox/terminal-domain"
@@ -10,6 +10,8 @@ import { plainStoreErrorMessage } from "./use-app-store.js"
 
 const POLL_MS = 400
 const MAX_FAILED_POLLS = 15
+const RETRYABLE_OP_CODES = new Set(["busy", "storage_unavailable"])
+const UNCONFIRMED_UPDATE_ERROR = "Could not confirm the update status. Try again."
 
 function updateErrorText(err: unknown): string {
   const raw = (err instanceof Error ? err.message : String(err ?? "")).trim()
@@ -52,6 +54,7 @@ export function useAppContractUpdate({
   const [updating, setUpdating] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const mountedRef = useRef(true)
+  const inFlightRef = useRef(false)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const onUpdatedRef = useRef(onUpdated)
   onUpdatedRef.current = onUpdated
@@ -60,18 +63,42 @@ export function useAppContractUpdate({
     mountedRef.current = true
     return () => {
       mountedRef.current = false
+      inFlightRef.current = false
       if (timerRef.current !== null) clearTimeout(timerRef.current)
     }
   }, [])
 
   const startUpdate = useCallback(() => {
-    if (!navigator || !appId || updating) return
+    if (!navigator || !appId || inFlightRef.current) return
+    inFlightRef.current = true
     setUpdating(true)
     setError(null)
-    const requestId = `app-update-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`
     const send = (req: Parameters<Navigator["requestKernel"]>[1]) => navigator.requestKernel(kernelId, req)
 
-    const follow = (failedPolls = 0) => {
+    const finishSuccess = () => {
+      if (!mountedRef.current) return
+      inFlightRef.current = false
+      setUpdating(false)
+      onUpdatedRef.current?.()
+    }
+
+    const finishError = (message: string) => {
+      if (!mountedRef.current) return
+      inFlightRef.current = false
+      setUpdating(false)
+      setError(message)
+    }
+
+    const retryOrFail = (requestId: string, failedPolls: number, message = UNCONFIRMED_UPDATE_ERROR) => {
+      if (!mountedRef.current) return
+      if (failedPolls + 1 >= MAX_FAILED_POLLS) {
+        finishError(message)
+        return
+      }
+      timerRef.current = setTimeout(() => follow(requestId, failedPolls + 1), POLL_MS)
+    }
+
+    const follow = (requestId: string, failedPolls = 0) => {
       if (!mountedRef.current) return
       void readStoreInstalls(send).then(
         list => {
@@ -81,87 +108,91 @@ export function useAppContractUpdate({
             void send({ GetAppInstallOperation: { request_id: requestId } }).then(
               reply => {
                 if (!mountedRef.current) return
-                const op = (reply as {
+                const record = reply as {
                   readonly AppInstallOperationStatus?: {
                     readonly operation?: { readonly phase?: unknown; readonly failure?: unknown }
                   }
-                })?.AppInstallOperationStatus?.operation
+                  readonly AppRequestFailed?: { readonly code?: unknown }
+                } | null
+                const op = record?.AppInstallOperationStatus?.operation
+                if (op?.phase === "committed") {
+                  finishSuccess()
+                  return
+                }
                 if (op?.phase === "failed") {
-                  setUpdating(false)
-                  setError(progressFailureText(typeof op.failure === "string" ? op.failure : null))
+                  finishError(progressFailureText(typeof op.failure === "string" ? op.failure : null))
                   return
                 }
                 if (op?.phase === "cancelled") {
-                  setUpdating(false)
-                  setError("Update cancelled.")
-                  return
-                }
-                if (op?.phase === "committed") {
-                  setUpdating(false)
-                  onUpdatedRef.current?.()
+                  finishError("Update cancelled.")
                   return
                 }
                 if (op && typeof op.phase === "string") {
-                  timerRef.current = setTimeout(() => follow(0), POLL_MS)
+                  timerRef.current = setTimeout(() => follow(requestId, 0), POLL_MS)
                   return
                 }
-                setUpdating(false)
-                onUpdatedRef.current?.()
+                const failedCode = typeof record?.AppRequestFailed?.code === "string"
+                  ? record.AppRequestFailed.code
+                  : null
+                if (failedCode && !RETRYABLE_OP_CODES.has(failedCode)) {
+                  finishError(progressFailureText(failedCode))
+                  return
+                }
+                retryOrFail(requestId, failedPolls)
               },
-              () => {
-                if (!mountedRef.current) return
-                setUpdating(false)
-                onUpdatedRef.current?.()
-              },
+              () => retryOrFail(requestId, failedPolls),
             )
             return
           }
           if (match.step === "installed") {
-            setUpdating(false)
-            onUpdatedRef.current?.()
+            finishSuccess()
             return
           }
           if (hasEnded(match)) {
-            setUpdating(false)
-            setError(match.step === "cancelled" ? "Update cancelled." : progressFailureText(match.failure))
+            finishError(match.step === "cancelled" ? "Update cancelled." : progressFailureText(match.failure))
             return
           }
-          timerRef.current = setTimeout(() => follow(0), POLL_MS)
+          timerRef.current = setTimeout(() => follow(requestId, 0), POLL_MS)
         },
-        () => {
-          if (!mountedRef.current) return
-          if (failedPolls + 1 >= MAX_FAILED_POLLS) {
-            setUpdating(false)
-            setError("Could not confirm the update status. Try again.")
-            return
-          }
-          timerRef.current = setTimeout(() => follow(failedPolls + 1), POLL_MS)
-        },
+        () => retryOrFail(requestId, failedPolls),
       )
     }
 
-    void installStoreApp(send, { appId, requestId }).then(
-      op => {
+    const startFreshInstall = () => {
+      if (!mountedRef.current) return
+      const requestId = `app-update-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`
+      void installStoreApp(send, { appId, requestId }).then(
+        op => {
+          if (!mountedRef.current) return
+          if (op.phase === "committed") {
+            finishSuccess()
+            return
+          }
+          if (op.phase === "failed" || op.phase === "cancelled") {
+            finishError(op.phase === "cancelled" ? "Update cancelled." : progressFailureText(op.failure))
+            return
+          }
+          timerRef.current = setTimeout(() => follow(requestId, 0), POLL_MS)
+        },
+        err => finishError(updateErrorText(err)),
+      )
+    }
+
+    // If a background update (such as auto_update_incompatible_apps) is already running for this App,
+    // follow it to completion instead of starting a conflicting second download.
+    void readStoreInstalls(send).then(
+      list => {
         if (!mountedRef.current) return
-        if (op.phase === "committed") {
-          setUpdating(false)
-          onUpdatedRef.current?.()
+        const active = list.find(item => item.appId === appId && !hasEnded(item))
+        if (active) {
+          timerRef.current = setTimeout(() => follow(active.requestId, 0), POLL_MS)
           return
         }
-        if (op.phase === "failed" || op.phase === "cancelled") {
-          setUpdating(false)
-          setError(op.phase === "cancelled" ? "Update cancelled." : progressFailureText(op.failure))
-          return
-        }
-        timerRef.current = setTimeout(() => follow(0), POLL_MS)
+        startFreshInstall()
       },
-      err => {
-        if (!mountedRef.current) return
-        setUpdating(false)
-        setError(updateErrorText(err))
-      },
+      () => startFreshInstall(),
     )
-  }, [navigator, kernelId, appId, updating])
+  }, [navigator, kernelId, appId])
 
   return { updating, error, startUpdate }
 }

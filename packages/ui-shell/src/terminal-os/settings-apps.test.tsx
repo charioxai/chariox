@@ -317,6 +317,29 @@ test("row 2350: Settings > Apps marks an old-contract App as needing an update a
         events: [],
         agent_groups: [],
       },
+      {
+        channel: "dev",
+        dev_room_id: "room-dev-1",
+        installation_id: "inst-old-dev",
+        app_id: "com.example.old-dev",
+        generation: "1",
+        active_release: {
+          version: "0.1.0",
+          publisher_id: "dev",
+          package_digest: `sha256:${"c".repeat(64)}`,
+          schema_version: 1,
+          display_name: "Local Dev App",
+          has_view: true,
+        },
+        display_name: "Local Dev App",
+        has_view: true,
+        pending_generation: null,
+        admission_paused: false,
+        data_kept: false,
+        needs_update: true,
+        events: [],
+        agent_groups: [],
+      },
     ],
   })
   assert.ok(sanitized)
@@ -327,6 +350,10 @@ test("row 2350: Settings > Apps marks an old-contract App as needing an update a
     watchKernelResource: () => () => {},
     requestKernel: async (_id: KernelId, req: Record<string, unknown>) => {
       if ("Store" in req) {
+        const storeReq = req.Store as { readonly action?: string }
+        if (storeReq.action === "progress") {
+          return { Store: { result: { kind: "progress", installs: [] } } }
+        }
         storeRequests.push(req)
         return {
           Store: {
@@ -364,13 +391,128 @@ test("row 2350: Settings > Apps marks an old-contract App as needing an update a
 
   const uiRow = container.querySelector("[data-settings-installed-app='inst-old-ui']")
   const bgRow = container.querySelector("[data-settings-installed-app='inst-old-bg']")
+  const devRow = container.querySelector("[data-settings-installed-app='inst-old-dev']")
   assert.equal(uiRow?.querySelector("[data-settings-app-state]")?.textContent, "Needs an update")
   assert.equal(bgRow?.querySelector("[data-settings-app-state]")?.textContent, "Background · Needs an update")
+  assert.equal(devRow?.querySelector("[data-settings-app-state]")?.textContent, "Needs an update")
   assert.equal(uiRow?.querySelector("button[data-action='open-installed-app']"), null, "incompatible App cannot be opened")
+  assert.equal(devRow?.querySelector("button[data-action='update-installed-app']"), null, "dev-channel App does not offer Store Update")
   const updateBtn = uiRow?.querySelector<HTMLButtonElement>("button[data-action='update-installed-app']")
   assert.ok(updateBtn, "incompatible App offers an Update button on its row")
   await act(async () => { updateBtn.click() })
   assert.equal(storeRequests.length, 1)
   assert.equal((storeRequests[0] as { Store: { action: string; app_id: string } }).Store.action, "install")
   assert.equal((storeRequests[0] as { Store: { action: string; app_id: string } }).Store.app_id, "com.example.old-ui")
+})
+
+test("row 2350: Settings > Apps follows an in-flight Store update instead of starting a duplicate install and surfaces GetAppInstallOperation errors", async t => {
+  const kernelId = "k-2350-follow" as KernelId
+  const kernel = {
+    id: kernelId,
+    name: "studio",
+    shared: false,
+    connectivity: { state: "connected", protocol: 1108 },
+    availability: { listed: true, machineUp: true },
+    roomList: { state: "ready" },
+    projects: [],
+  } as unknown as OutlineKernel
+  const store = createDataStore({ principal: "user-1", persistence: null })
+  const sanitized = appInstallationsResource.sanitize({
+    installations: [
+      {
+        channel: "release",
+        dev_room_id: null,
+        installation_id: "inst-bg-updating",
+        app_id: "com.example.bg-updating",
+        generation: "1",
+        active_release: {
+          version: "1.0.0",
+          publisher_id: "com.example",
+          package_digest: `sha256:${"d".repeat(64)}`,
+          schema_version: 1,
+          display_name: "Auto Updating Board",
+          has_view: true,
+        },
+        display_name: "Auto Updating Board",
+        has_view: true,
+        pending_generation: null,
+        admission_paused: false,
+        data_kept: false,
+        needs_update: true,
+        events: [],
+        agent_groups: [],
+      },
+    ],
+  })
+  assert.ok(sanitized)
+  store.put(appInstallationsResource, kernelId, undefined, sanitized)
+
+  let progressPolls = 0
+  let installCalls = 0
+  let opChecks = 0
+  const navigator = {
+    watchKernelResource: () => () => {},
+    requestKernel: async (_id: KernelId, req: Record<string, unknown>) => {
+      if ("Store" in req) {
+        const storeReq = req.Store as { readonly action?: string }
+        if (storeReq.action === "progress") {
+          progressPolls++
+          if (progressPolls === 1) {
+            return {
+              Store: {
+                result: {
+                  kind: "progress",
+                  installs: [{
+                    app_id: "com.example.bg-updating",
+                    version: "1.1.0",
+                    request_id: "store-contract-update-existing",
+                    step: "downloading",
+                    received_bytes: 512,
+                    total_bytes: 1024,
+                    failure: null,
+                  }],
+                },
+              },
+            }
+          }
+          // Second poll: progress evicted (e.g. after kernel restart), triggering GetAppInstallOperation fallback.
+          return { Store: { result: { kind: "progress", installs: [] } } }
+        }
+        if (storeReq.action === "install") {
+          installCalls++
+          throw Error("duplicate install must not be started")
+        }
+      }
+      if ("GetAppInstallOperation" in req) {
+        opChecks++
+        return { AppRequestFailed: { code: "not_found" } }
+      }
+      throw Error("unknown variant")
+    },
+  } as unknown as Navigator
+
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  t.after(async () => { await act(async () => root.unmount()); container.remove() })
+  await act(async () => {
+    root.render(
+      <DataProvider store={store}>
+        <SelectedMachineContext.Provider value={{ kernel, select: () => undefined }}>
+          <AppsSettings kernels={[kernel]} host={undefined} navigator={navigator} openApp={() => {}} />
+        </SelectedMachineContext.Provider>
+      </DataProvider>,
+    )
+  })
+
+  const row = container.querySelector("[data-settings-installed-app='inst-bg-updating']")
+  const updateBtn = row?.querySelector<HTMLButtonElement>("button[data-action='update-installed-app']")
+  assert.ok(updateBtn)
+  await act(async () => { updateBtn.click() })
+  // Wait for the 400ms poll timer to fire and hit GetAppInstallOperation -> not_found.
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 500)) })
+  assert.equal(installCalls, 0, "must follow the active background Store update instead of starting a duplicate install")
+  assert.equal(opChecks, 1, "must query GetAppInstallOperation when Store progress no longer lists the request")
+  const errorEl = container.querySelector("[data-settings-app-update-error='inst-bg-updating']")
+  assert.ok(errorEl && errorEl.textContent && errorEl.textContent.length > 0, "must surface an error instead of treating AppRequestFailed as committed")
 })

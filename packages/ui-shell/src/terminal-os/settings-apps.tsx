@@ -99,7 +99,7 @@ const InstalledAppRow = memo(function InstalledAppRow({ kernel, app, navigator, 
   const state = appStateLabel(app, system)
   // What follows a plus names the build; a person needs only the version.
   const subtitle = app.version ? `v${app.version.split("+", 1)[0]}` : null
-  const canUpdate = Boolean(navigator && app.hasActiveRelease && needsUpdate)
+  const canUpdate = Boolean(navigator && app.hasActiveRelease && needsUpdate && app.channel !== "dev")
   const appUpdate = useAppContractUpdate({ navigator, kernelId: kernel.id, appId: app.appId })
   const canOpen = Boolean(openApp && app.hasView !== false && app.hasActiveRelease && !app.admissionPaused && !needsUpdate)
   const canUninstall = Boolean(onUninstallApp && !system && (app.hasActiveRelease || app.dataKept))

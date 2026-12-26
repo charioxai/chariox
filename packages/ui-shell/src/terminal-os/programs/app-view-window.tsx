@@ -1028,6 +1028,7 @@ export const AppViewWindow = memo(function AppViewWindow({
   const machineLabel = kernelEntry?.machineName?.trim() || kernelEntry?.name?.trim() || null
   const isUpdateNeeded = failure?.kind === "needs-update"
   const isAppUpdateNeeded = failure?.kind === "app-needs-update"
+  const canStoreUpdateApp = Boolean(isAppUpdateNeeded && !developer && appId)
   const appUpdate = useAppContractUpdate({
     navigator,
     kernelId,
@@ -1035,9 +1036,11 @@ export const AppViewWindow = memo(function AppViewWindow({
     onUpdated: () => sessionRef.current?.retry(),
   })
   const failureMessage = isAppUpdateNeeded
-    ? (appUpdate.updating
-      ? `Updating ${title}…`
-      : appUpdate.error ?? formatAppUpdateRequiredMessage(title))
+    ? (developer
+      ? `${title} needs a rebuild to open on this version of Chariox.`
+      : appUpdate.updating
+        ? `Updating ${title}…`
+        : appUpdate.error ?? formatAppUpdateRequiredMessage(title))
     : isUpdateNeeded
       ? formatAppViewUpdateNeededMessage(machineLabel, title)
       : `Could not open ${title}. Try again.`
@@ -1184,12 +1187,12 @@ export const AppViewWindow = memo(function AppViewWindow({
               data-app-view-failed
               data-app-view-failure-kind={failure?.kind ?? "failed"}
             >
-              {isAppUpdateNeeded ? (
+              {canStoreUpdateApp ? (
                 <button
                   type="button"
                   className="button-inverted"
                   data-action="update-app"
-                  disabled={appUpdate.updating || !appId}
+                  disabled={appUpdate.updating}
                   onClick={appUpdate.startUpdate}
                 >
                   {appUpdate.updating ? "Updating…" : "Update"}
