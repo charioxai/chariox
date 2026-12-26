@@ -4,6 +4,7 @@ import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
+import { paneStyles } from "./pane-styles.js"
 import { roomOpenFailureText } from "./room-open-failure.js"
 import { arrangement, mount } from "./shell-test-support.js"
 
@@ -77,6 +78,7 @@ test("row 2162 an unreachable Room says why it could not be opened instead of gr
   assert.equal(line.className, "pane-transcript-progress")
   assert.equal(line.getAttribute("role"), "alert")
   assert.equal(line.closest(".ap-error-final"), null, "no box in the way")
+  assert.match(paneStyles, /\[data-room-open-error\]\s*\{[^}]*border-top:\s*0/, "no stray divider line above the plain open-failure sentence")
   assert.equal(line.textContent, "This Room could not be opened because this machine cannot be reached right now; it will open when the machine is back.")
   assert.equal(shell.doc.querySelector(".agent-pane .ap-skeleton"), null, "grey placeholder lines are gone")
 
