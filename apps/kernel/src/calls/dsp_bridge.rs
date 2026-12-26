@@ -190,6 +190,9 @@ pub struct DspCallBridge {
     pub(super) players: AlsaCallBridge,
     pub(super) output: CallOutput,
     active: Mutex<Option<ActiveCallAudio>>,
+    /// Latest committed `(call_id, route)` readable without waiting on `active` during I/O
+    /// (such as `reopen_voice()` in `recover_silent_uplink`, `on_call_active`, or `set_audio_route`).
+    route_snapshot: Mutex<Option<(String, CallAudioRoute)>>,
 }
 
 impl Default for DspCallBridge {
@@ -239,6 +242,7 @@ impl DspCallBridge {
             profile,
             players: AlsaCallBridge::new(),
             active: Mutex::new(None),
+            route_snapshot: Mutex::new(None),
         }
     }
 
@@ -246,6 +250,23 @@ impl DspCallBridge {
         self.active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_route_snapshot(&self, call_id: &str, route: CallAudioRoute) {
+        *self
+            .route_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((call_id.to_string(), route));
+    }
+
+    fn clear_route_snapshot(&self, call_id: &str) {
+        let mut guard = self
+            .route_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.as_ref().is_some_and(|(id, _)| id == call_id) {
+            *guard = None;
+        }
     }
 
     /// Asks callaudiod for a mode. Its answer does not decide the call: the DSP routes carry the bridge's audio
@@ -531,6 +552,7 @@ impl DspCallBridge {
             muted: muted_now,
             speaker: speaker_now,
         };
+        self.set_route_snapshot(&current.call_id, current.route);
         current.daemon_muted = daemon_muted;
         if current.moves_itself && speaker_now != previous.speaker {
             self.output.follow(speaker_now);
@@ -738,6 +760,7 @@ impl CallAudioBridge for DspCallBridge {
             speaker_changed_before_active: false,
             person: None,
         });
+        self.set_route_snapshot(call_id, CallAudioRoute::default());
         Ok(BridgeHandle {
             call_id: call_id.to_string(),
             playback_target: self.profile.playback_pcm.clone(),
@@ -755,6 +778,7 @@ impl CallAudioBridge for DspCallBridge {
         let Some(mut current) = active.take_if(|current| current.call_id == call_id) else {
             return Ok(());
         };
+        self.clear_route_snapshot(call_id);
         if let Some(person) = current.person.take() {
             person.end();
         }
@@ -824,10 +848,12 @@ impl CallAudioBridge for DspCallBridge {
     }
 
     fn audio_route(&self, call_id: &str) -> Option<CallAudioRoute> {
-        self.lock()
+        self.route_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
-            .filter(|current| current.call_id == call_id)
-            .map(|current| current.route)
+            .filter(|(id, _)| id == call_id)
+            .map(|(_, route)| *route)
     }
 
     fn on_call_active(&self, call_id: &str) -> Result<(), DaemonError> {
@@ -1130,6 +1156,7 @@ impl CallAudioBridge for DspCallBridge {
             ));
         }
         current.route = CallAudioRoute { muted, speaker };
+        self.set_route_snapshot(call_id, current.route);
         current.daemon_muted = daemon_muted;
         if switching && !current.active {
             current.speaker_changed_before_active = true;

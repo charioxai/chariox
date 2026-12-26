@@ -3635,3 +3635,130 @@ async fn row_2563_hangup_works_immediately_during_pickup_reopen_and_closed_loop_
         assert_eq!(phone.mixer(), before, "{stage}: mixer not restored");
     }
 }
+
+/// Row 2563 (#4735 review P2): playback frame writes read `DspCallBridge::audio_route` on every
+/// 20 ms frame and must NEVER block on `recover_silent_uplink`'s delayed `reopen_voice()` I/O.
+#[test]
+fn row_2563_playback_frame_write_does_not_block_on_delayed_recovery_reopen() {
+    use super::uplink_proof::{
+        UplinkLevelSnapshot, UplinkLevelSource, UplinkProofSink, UplinkRecoverFn,
+        MAX_UPLINK_RECOVERY_ATTEMPTS,
+    };
+    use crate::local::CallAudioRoute;
+
+    struct AlwaysSilentTap;
+    impl UplinkLevelSource for AlwaysSilentTap {
+        fn snapshot(&self, _freshness_ms: u64) -> UplinkLevelSnapshot {
+            UplinkLevelSnapshot {
+                frames: 10,
+                recent_peak: 0,
+                loud_within_ms: false,
+            }
+        }
+    }
+
+    let mut phone = phone_with_two_outputs("r2563-p2-nonblock");
+    let (owner, listener) = VoiceOwner::bind(&phone);
+    phone.socket = Some(owner.path.clone());
+    let bench = Q6VoiceDriverBench::new(&phone);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server = bench.serve_reopens(listener, Arc::clone(&stop));
+
+    let bridge = Arc::new(bench_agent_bridge(&phone));
+    bridge.start_bridge("1", CallAudioUse::KernelVoice).unwrap();
+    bridge.set_audio_route("1", false, true).unwrap();
+    bridge.on_call_active("1").unwrap();
+
+    // Arm a deterministic barrier inside VoiceOwner so recover_silent_uplink() stays blocked inside
+    // reopen_voice() until we release it.
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    *bench.reopen_block.lock().unwrap() = Some((entered_tx, release_rx));
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let recover_bridge = Arc::clone(&bridge);
+    let recover: UplinkRecoverFn = Arc::new(move |_attempt, on_done| {
+        let bridge = Arc::clone(&recover_bridge);
+        let done_tx = done_tx.clone();
+        std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let reopened = bridge.recover_silent_uplink("1").unwrap_or(false);
+            let gap_ms = started.elapsed().as_millis() as u64;
+            on_done(reopened, gap_ms);
+            let _ = done_tx.send(reopened);
+        });
+    });
+
+    let inner = Arc::new(BufferCallAudioSink::new());
+    let route_bridge = Arc::clone(&bridge);
+    let sink = Arc::new(
+        UplinkProofSink::new(
+            "call-p2-nonblock".to_string(),
+            "1".to_string(),
+            16_000,
+            1,
+            Arc::clone(&inner) as Arc<dyn CallAudioSink>,
+            Box::new(AlwaysSilentTap),
+            Arc::new(move || route_bridge.audio_route("1").unwrap_or_default()),
+        )
+        .with_recovery(
+            MAX_UPLINK_RECOVERY_ATTEMPTS,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            recover,
+            Arc::new(|_| {}),
+        ),
+    );
+
+    let mut frame = Vec::with_capacity(640);
+    for _ in 0..320 {
+        frame.extend_from_slice(&3500_i16.to_le_bytes());
+    }
+    // 15 x 20 ms = 300 ms triggers bounded closed-loop recovery asynchronously.
+    for _ in 0..15 {
+        sink.write_16khz_pcm(&frame).unwrap();
+    }
+    entered_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("recover_silent_uplink() did not enter reopen_voice() barrier");
+
+    // While recover_silent_uplink() is STILL blocked inside reopen_voice(), the very next playback
+    // frame write must complete immediately without waiting for recovery to be released.
+    let (write_tx, write_rx) = std::sync::mpsc::channel();
+    let next_sink = Arc::clone(&sink);
+    let next_frame = frame.clone();
+    let writer = std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let res = next_sink.write_16khz_pcm(&next_frame);
+        let _ = write_tx.send((res, started.elapsed()));
+    });
+
+    let before_release = write_rx.recv_timeout(std::time::Duration::from_millis(250));
+
+    // Always release the reopen barrier before asserting so failure never leaks a blocked thread.
+    let _ = release_tx.send(());
+    writer.join().unwrap();
+    let recovered = done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("recovery thread did not finish after barrier release");
+
+    let (write_res, elapsed) = before_release
+        .expect("next playback frame write blocked on delayed recover_silent_uplink() reopen");
+    write_res.unwrap();
+    assert!(
+        elapsed < std::time::Duration::from_millis(100),
+        "next playback frame write took {elapsed:?} while recovery was blocked (must stay well below 240 ms pacer lead)"
+    );
+    assert!(recovered, "recovery should succeed after reopen release");
+    assert_eq!(inner.chunks().len(), 16);
+    assert_eq!(
+        bridge.audio_route("1"),
+        Some(CallAudioRoute {
+            muted: false,
+            speaker: true,
+        })
+    );
+
+    bridge.stop_bridge("1").unwrap();
+    stop.store(true, Ordering::Release);
+    server.join().unwrap();
+}
