@@ -4013,8 +4013,6 @@ async fn row_1764_the_locked_screen_of_this_device_shows_and_pauses_what_plays_h
 }
 
 #[tokio::test]
-
-#[tokio::test]
 async fn row_2121_a_cloud_page_that_reloads_with_a_new_key_keeps_its_music_and_another_tab_does_not(
 ) {
     let (kernel, _files, play) = kernel_with_a_song();
