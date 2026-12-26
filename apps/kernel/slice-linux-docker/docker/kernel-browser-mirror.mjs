@@ -34,6 +34,57 @@ export class MirrorService {
   drop(id,{releaseBackground=true}={}) {const stream=this.streams.get(id);this.streams.delete(id);if(stream){this.host.releaseLayout?.(stream.tab_id,id);if(releaseBackground)void this.host.releaseUnwatchedBackground?.(stream.tab_id)?.catch?.(()=>{});}if(stream?.wire===2){stream.releaseRender?.().catch(()=>{});this.v2.dispose(stream);}else stream?.deflate?.close();}
   // The kernel needs the browser to itself for a moment: every waiting credit answers now and its viewer asks again.
   endWaits() {for(const stream of this.streams.values())if(stream.wire===2)this.v2.hurry(stream);}
+  endTabWaits(tabId) {
+    const waits = [];
+    for (const stream of this.streams.values()) {
+      if (stream.wire !== 2 || stream.tab_id !== tabId) continue;
+      // Wait only for post-guard CDP work already running on this stream, not for later credits
+      // queued on stream.chain (which may be awaiting wakeTarget -> host.freezing).
+      const inFlight = stream.cdpInFlight;
+      waits.push(Promise.resolve(this.v2.hurry(stream)).catch(() => {}).then(() => Promise.resolve(inFlight).catch(() => {})));
+    }
+    return Promise.allSettled(waits);
+  }
+  releaseHiddenRender(tabId) {
+    const waits = [];
+    for (const stream of this.streams.values()) {
+      if (stream.wire !== 2 || stream.tab_id !== tabId || stream.hiddenAt === undefined) continue;
+      const step = (async () => {
+        if (stream.renderPending) await stream.renderPending.catch(() => {});
+        if (stream.hiddenAt === undefined) return;
+        if (stream.releaseRender) {
+          const release = stream.releaseRender;
+          stream.releaseRender = null;
+          const done = Promise.resolve(release()).catch(() => {}).finally(() => { if (stream.renderReleasing === done) stream.renderReleasing = null; });
+          stream.renderReleasing = done;
+        }
+        if (stream.renderReleasing) await stream.renderReleasing;
+      })();
+      waits.push(step);
+    }
+    return Promise.allSettled(waits);
+  }
+  async ensureRenderHold(stream) {
+    if (!stream || stream.wire !== 2 || stream.disposed || stream.hiddenAt !== undefined || stream.releaseRender) return;
+    if (stream.renderReleasing) await stream.renderReleasing;
+    if (stream.disposed || stream.hiddenAt !== undefined || stream.releaseRender) return;
+    if (stream.renderPending) return stream.renderPending;
+    const tab = this.host.tabs?.get(stream.tab_id);
+    if (!tab || !this.host.browser) return;
+    const pending = (async () => {
+      const { connection, sessionId } = await this.host.browser.resolvePageTarget(tab.target_id);
+      if (stream.disposed || stream.hiddenAt !== undefined || stream.releaseRender) return;
+      const release = await this.host.browser.inputCapture.hold(connection, sessionId, { knownVisible: tab.target_id === this.host.activeTarget });
+      if (stream.disposed || stream.hiddenAt !== undefined || stream.releaseRender) {
+        await release().catch(() => {});
+        return;
+      }
+      stream.releaseRender = release;
+    })().catch(() => {}).finally(() => { if (stream.renderPending === pending) stream.renderPending = null; });
+    stream.renderPending = pending;
+    await pending;
+  }
+  wakeTarget(targetId) {for(const stream of this.streams.values())if(stream.wire===2&&this.host.tabs?.get(stream.tab_id)?.target_id===targetId)stream.frozenWake?.();}
   // Row 1905: viewers keep more Tabs warm than there are places, so a new Tab found every place taken and stayed blank. A
   // copy nobody sees gives its place up, the one hidden longest ago first; its viewer asks again when it is seen. Then one
   // that was never seen, and one a person looks at (in a second pane, a card or on another device) only when no other is

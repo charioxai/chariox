@@ -36,14 +36,15 @@ export async function openRegionSource({host,target,lease,args,window,tab,policy
   const validateCurrent=timedLease(validateArg),publishCurrent=timedLease(publishArg);
   // Native pixels do not keep a hidden RenderWidget producing animation.
   // Share the target-local wake with mirrors, without selecting a physical tab.
-  if(target.kind==='visible_page'||target.kind==='region')releaseRender=await host.browser.inputCapture.hold(connection,sessionId);
+  const renderTarget = (target.kind === 'visible_page' || target.kind === 'region') ? { connection, sessionId } : null;
+  if (renderTarget) releaseRender = await host.browser.inputCapture.hold(connection, sessionId);
   source=new Capture({...captureArgs,validateCurrent,publishCurrent,...(overlayTab?{pageDocument:overlayTab.document_id}:{}),display:host.chromium.display,pid:window.pid??host.chromium.browserPid??host.chromium.child?.pid,connection,sessionId,tab:sourceTab,scale,
    hostScale:host.chromium.scale??1,policy,browser:host.browser,frames:id=>host.browser.frameSession?.(id,connection),
    screenshot:()=>host.displayScreenshot(pageTab,null,false),allowed:p=>host.protection===p&&!p.unknown&&host.generation===generation,timing:host.timing});
   source.captureKind=sourceKind;
   // No scrim behind the "dialog" (a darker theme dimmed the toolbar): the kernel learns the toolbar again.
   try{await source.start();}catch(error){if(overlayTab&&error?.scrim!==undefined)host.chromeWindows.relearnToolbar?.();throw error;}
-  return {source,releaseRender,scale,sourceKind,validateCurrent,publishCurrent,cachedCurrent};
+  return {source,releaseRender,renderTarget,scale,sourceKind,validateCurrent,publishCurrent,cachedCurrent};
  }catch(error){
   // The lease stays with the caller: it reads it (retired or not) before closing it.
   try{await source?.close();}finally{await releaseRender?.();}
@@ -79,19 +80,54 @@ export async function createRegionDisplay({host,command,scope,signal,target,leas
    {timing:host.timing,encoder:new PortableEncoder()});
   stream.viewFocused = command.focused !== false;
   host.cpuGovernor?.register(stream.subscription_id, { focused: stream.viewFocused, parked: Boolean(stream.parked) });
-  Object.assign(stream,{regionLease:lease,regionSource:source,regionTarget:target,regionWindow:window,regionOffset:offset,regionPlacement:placement,regionRelease:opened.releaseRender});
+  Object.assign(stream,{regionLease:lease,regionSource:source,regionTarget:target,regionWindow:window,regionOffset:offset,regionPlacement:placement,regionRelease:opened.releaseRender,regionRenderTarget:opened.renderTarget,regionRenderPending:null,regionRenderReleasing:null,regionClosing:false});
+  const renderPaused=()=>Boolean(stream.regionClosing||stream.parked||stream.suspended);
+  const releaseRegionRender=async()=>{
+   if(stream.regionRenderPending)await stream.regionRenderPending.catch(()=>{});
+   if(!renderPaused())return;
+   if(stream.regionRelease){
+    const release=stream.regionRelease;
+    stream.regionRelease=null;
+    const done=Promise.resolve(release()).catch(()=>{}).finally(()=>{if(stream.regionRenderReleasing===done)stream.regionRenderReleasing=null;});
+    stream.regionRenderReleasing=done;
+   }
+   if(stream.regionRenderReleasing)await stream.regionRenderReleasing;
+  };
+  const ensureRegionRender=async()=>{
+   if(renderPaused()||stream.regionRelease)return;
+   if(stream.regionRenderReleasing)await stream.regionRenderReleasing;
+   if(renderPaused()||stream.regionRelease)return;
+   if(stream.regionRenderPending)return stream.regionRenderPending;
+   const renderTarget=stream.regionRenderTarget;
+   if(!renderTarget||!host.browser?.inputCapture?.hold)return;
+   const pending=(async()=>{
+    const release=await host.browser.inputCapture.hold(renderTarget.connection,renderTarget.sessionId);
+    if(renderPaused()||stream.regionRelease||stream.regionRenderTarget!==renderTarget){
+     await release().catch(()=>{});
+     return;
+    }
+    stream.regionRelease=release;
+   })().catch(()=>{}).finally(()=>{if(stream.regionRenderPending===pending)stream.regionRenderPending=null;});
+   stream.regionRenderPending=pending;
+   await pending;
+  };
+  stream.releaseRegionRender=releaseRegionRender;
+  stream.ensureRegionRender=ensureRegionRender;
+  stream.onParkChanged=parked=>{void (parked?releaseRegionRender():ensureRegionRender());};
   const checks=regionChecks(host,stream,lease,window,opened);
   stream.regionCurrent=checks.regionCurrent;if(checks.regionInputCurrent)stream.regionInputCurrent=checks.regionInputCurrent;if(checks.regionFrameCurrent)stream.regionFrameCurrent=checks.regionFrameCurrent;
   const close=stream.close.bind(stream);let closing,unwatch=null,offBand=null,offWindow=null,listenersClosed=false;
   const offRetire=()=>{listenersClosed=true;unwatch?.();unwatch=null;offBand?.();offBand=null;offWindow?.();offWindow=null;};
   // Teardown closes the source and lease the stream holds now (a rebind replaced the first ones).
   stream.close=()=>closing??=(async()=>{
+   stream.regionClosing=true;
+   const releaseRender=releaseRegionRender();
    offRetire();host.displays.delete(stream.subscription_id);host.cpuGovernor?.unregister(stream.subscription_id);stream.rebinding?.settle(false);
    try{
     const results=await Promise.allSettled([close(),stream.regionSource.close()]);
     const errors=results.filter(result=>result.status==='rejected').map(result=>result.reason);
     if(errors.length)throw new AggregateError(errors,'MD-DISPLAY: region teardown failed');
-   }finally{try{await stream.regionRelease?.();}finally{await stream.regionLease.close();}}
+   }finally{try{await releaseRender;}finally{await stream.regionLease.close();}}
   })();
   if(target.kind==='region')lease.attachDisplay(stream);else host.displays.set(stream.subscription_id,stream);
   unwatch=target.kind==='browser_chrome'&&typeof source.windows==='function'?host.chromeWindows.watch?.(()=>source.windows(),undefined,fn=>source.onWindowsChanged?.(fn)):null;
@@ -146,13 +182,14 @@ export async function rebindRegion(host,stream,{lease,args,window,tab,policy,gen
   // not unsubscribed), and the policy, generation and window unchanged (#1723 review).
   if(!hold||hold.settled||stream.rebinding!==hold||host.displays.get(stream.subscription_id)!==stream||host.protection!==policy||host.generation!==generation||!window.isCurrent())refuse();
  }catch(error){try{await opened.source.close();}finally{try{await opened.releaseRender?.();}finally{await lease.close();}}throw error;}
- const old={source:stream.regionSource,release:stream.regionRelease,lease:stream.regionLease};
+ const old={source:stream.regionSource,release:stream.regionRelease,lease:stream.regionLease,pending:stream.regionRenderPending,releasing:stream.regionRenderReleasing};
  if(lease.binding_id!==stream.binding_id)lease.binding_id=stream.binding_id;
- Object.assign(stream,{regionLease:lease,regionSource:opened.source,regionWindow:window,regionRelease:opened.releaseRender,
+ Object.assign(stream,{regionLease:lease,regionSource:opened.source,regionWindow:window,regionRelease:opened.releaseRender,regionRenderTarget:opened.renderTarget,
   css_width:opened.source.region.css_width,css_height:opened.source.region.css_height});
+ if(stream.parked||stream.suspended)void stream.releaseRegionRender?.();
  const checks=regionChecks(host,stream,lease,window,opened);
  stream.regionCurrent=checks.regionCurrent;stream.regionInputCurrent=checks.regionInputCurrent;stream.regionFrameCurrent=checks.regionFrameCurrent;
  stream.invalidate(true,'rebind');
  host.timing?.('region_rebound',performance.timeOrigin+performance.now());
- try{await old.source.close();}finally{try{await old.release?.();}finally{await old.lease.close();}}
+ try{await old.source.close();}finally{try{await Promise.allSettled([old.pending,old.releasing]);await old.release?.();}finally{await old.lease.close();}}
 }
