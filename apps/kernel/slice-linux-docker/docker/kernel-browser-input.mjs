@@ -403,6 +403,15 @@ export async function inputHostTab(browser, tab, input, { viewport=canonicalView
           const prev = lastClicks.get(tab.target_id);
           if (prev && Math.hypot(input.x - prev.x, input.y - prev.y) > MULTI_CLICK_MAX_PX) clearLastClick();
           onDispatch?.();
+          if (input.nudge) {
+            // Row 2564: Blink deduplicates mouseMoved at identical viewport coordinates after a scroll;
+            // a 1-CSS-px step and return forces :hover / pointerover / mouseenter / mouseleave to re-evaluate.
+            const nx = input.x + 1 < viewport.css_width ? input.x + 1 : input.x > 0 ? input.x - 1 : input.x;
+            const ny = nx === input.x && input.y + 1 < viewport.css_height ? input.y + 1 : nx === input.x && input.y > 0 ? input.y - 1 : input.y;
+            if (nx !== input.x || ny !== input.y) {
+              await connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: nx * viewScale, y: ny * viewScale, button: "none", buttons: 0, ...stamp }, sessionId);
+            }
+          }
           await connection.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: input.x * viewScale, y: input.y * viewScale, button: "none", buttons: 0, ...stamp }, sessionId);
           assertNotCancelled(signal); return;
         }

@@ -2375,28 +2375,38 @@ export class BrowserMirror2Renderer {
       clearMousePress()
       activePointerId = null; this.releasePointer(); origin = null; nativePress = null; this.pointerFocus = null; pressed = null; dragged = false
     })
+    const frameCursor = (e: PointerEvent, hit: ReturnType<typeof element>): void => {
+      if (this.frameCursor) this.pointFrameCursor(hit && this.records.get(hit.id)?.tag === 'iframe' ? hit.el as HTMLElement : null, doc, e)
+    }
+    const hover = (e: PointerEvent, hit: ReturnType<typeof element>): void => {
+      // B3: a pointer with no button held hovers the kernel's page where the viewer's pointer is.
+      // Briefly coalesce hover moves so a click that follows immediately is not serialized behind a hover move on the kernel.
+      if (e.pointerType === 'touch') return
+      if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
+      if (!e.buttons && hit) {
+        this.lastHoverPoint = { doc, x: e.clientX, y: e.clientY }
+        this.queueHoverMove(hit, { clientX: e.clientX, clientY: e.clientY })
+      }
+    }
     on('pointermove', event => {
       const e = event as PointerEvent, pid = e.pointerId ?? 0, hit = element(event)
-      if (this.frameCursor) this.pointFrameCursor(hit && this.records.get(hit.id)?.tag === 'iframe' ? hit.el as HTMLElement : null, doc, e)
+      frameCursor(e, hit)
       // Mouse button chord: releasing the primary button while another button stays held emits pointermove with buttons & 1 === 0.
       if (activePointerId !== null && pid === activePointerId && e.pointerType !== 'touch' && (e.buttons & 1) === 0) { finishPrimary(e); return }
       if (activePointerId !== null && pid === activePointerId && origin && (e.buttons & 1) && Math.hypot(e.clientX - origin.x, e.clientY - origin.y) > dragSlop(e)) dragged = true
-      // B3: a pointer with no button held hovers the kernel's page where the viewer's pointer is.
-      // Briefly coalesce hover moves so a click that follows immediately is not serialized behind a hover move on the kernel.
-      if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
-      if (!e.buttons && hit && e.pointerType !== 'touch') {
-        this.pendingMove = { kind: 'move', node_id: hit.id, ...offset(hit.el, e) }
-        if (this.moveTimer === undefined) this.moveTimer = setTimeout(() => {
-          this.moveTimer = undefined
-          const move = this.pendingMove; this.pendingMove = null
-          if (move && !this.disposed && !this.pointerDown) this.enqueue(move)
-        }, 12)
-      }
+      hover(e, hit)
+    })
+    // Row 2564: the page moved under a resting pointer (a scroll): Chrome reports pointerover without a pointermove.
+    on('pointerover', event => {
+      const e = event as PointerEvent, hit = element(event)
+      frameCursor(e, hit)
+      hover(e, hit)
     })
     // B3: the pointer left this document with no button held: the kernel's mouse leaves the page too (mouseleave runs, :hover
     // ends), unless a move inside the copy follows in the same input (from a nested document back to its parent).
     on('mouseleave', event => {
       if (event.target !== doc || (event as MouseEvent).buttons) return
+      if (this.lastHoverPoint?.doc === doc) this.lastHoverPoint = null
       this.clearFrameCursor()
       if (this.leaveTimer !== undefined) return
       this.cancelPendingMove()
@@ -2609,6 +2619,7 @@ export class BrowserMirror2Renderer {
         this.localScrollAt = performance.now(); this.scrollCooldownSuppressed = false
         if (rootDoc && (this.wheel.rootTarget(rootDoc) || Boolean(rootView && (rootView.scrollX !== rx || rootView.scrollY !== ry)))) this.localRootScrollAt = this.localScrollAt
         if (taken !== 'page' && !wheel.ctrlKey) {
+          if (!wheel.buttons) this.lastHoverPoint = { doc, x: wheel.clientX, y: wheel.clientY }
           const moved = candidates.find(c => c.el.scrollLeft !== c.left || c.el.scrollTop !== c.top)?.el
           const rootMoved = (doc === this.doc && this.wheel.rootTarget(doc) !== null) || view.scrollX !== x || view.scrollY !== y
           const dx = wheel.shiftKey && !wheel.deltaX ? wheel.deltaY : wheel.deltaX
@@ -2856,9 +2867,49 @@ export class BrowserMirror2Renderer {
   private scrollTargets = new Set<Node>()
   private scrollFrame = 0
   private scrollFlushQueued = false
-  private flushScrollTargets(): void {
+  private lastHoverPoint: { doc: Document; x: number; y: number } | null = null
+  private queueHoverMove(hit: { id: string; el: Element }, point: { clientX: number; clientY: number }): void {
+    const r = hit.el.getBoundingClientRect()
+    this.pendingMove = { kind: 'move', node_id: hit.id, x: point.clientX - r.left, y: point.clientY - r.top }
+    if (this.moveTimer === undefined) this.moveTimer = setTimeout(() => {
+      this.moveTimer = undefined
+      const move = this.pendingMove; this.pendingMove = null
+      if (!move || this.disposed || this.pointerDown) return
+      // Row 2564: the scroll that brought this element under the pointer goes first: the kernel drops a move to one out of view.
+      if (this.scrollTargets.size) this.flushScrollTargets({ rehover: false })
+      this.enqueue(move)
+    }, 12)
+  }
+  private schedulePostScrollHover(): void {
+    const pt = this.lastHoverPoint
+    if (!pt || this.disposed || this.pointerDown) return
+    if (pt.doc !== this.doc && !pt.doc.defaultView?.frameElement?.isConnected) {
+      this.lastHoverPoint = null
+      return
+    }
+    let hitEl: Element | null = pt.doc.elementFromPoint?.(pt.x, pt.y) ?? null
+    for (let depth = 0; hitEl?.shadowRoot?.elementFromPoint && depth < 32; depth++) {
+      const inner = hitEl.shadowRoot.elementFromPoint(pt.x, pt.y)
+      if (!inner || inner === hitEl) break
+      hitEl = inner
+    }
+    let found: { id: string; el: Element } | null = null
+    for (let el: Element | null = hitEl, depth = 0; el && depth < 512; el = this.composedParent(el), depth++) {
+      const id = this.ids.get(el)
+      if (id) {
+        const kind = this.records.get(id)?.kind
+        if (kind === 'mask') return
+        if (!found && kind !== 'text') found = { id, el }
+      }
+    }
+    if (!found) return
+    if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
+    this.queueHoverMove(found, { clientX: pt.x, clientY: pt.y })
+  }
+  private flushScrollTargets({ rehover = true }: { rehover?: boolean } = {}): void {
     const targets = this.scrollTargets; this.scrollTargets = new Set()
     for (const target of targets) this.sendScrollPosition(target)
+    if (rehover && targets.size) this.schedulePostScrollHover()
     if (!this.scrollSyncPending()) this.regionSlots?.scrollSynced?.()
   }
   private scrolled = (event: Event): void => {
@@ -3788,7 +3839,7 @@ export class BrowserMirror2Renderer {
       // A new document retires every video. Ordinary mutations keep them: the kernel re-measures each lease and
       // retires it when its region's identity or geometry changed, and a dropped tile closes its own slot.
       if (packet.reset) this.regionSlots?.retire()
-      if (packet.reset) { this.resetSerial++; this.materializeRequested = false; this.pendingSelectAll = null; this.clearFrameCursor(); this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
+      if (packet.reset) { this.resetSerial++; this.materializeRequested = false; this.pendingSelectAll = null; this.lastHoverPoint = null; this.clearFrameCursor(); this.clearPickedHolds(); this.reset(packet, scrolls); this.focusSent = null; this.pointerFocus = null; this.clearFocusHold(); this.focusWithheld = undefined; this.selectionWithheld = undefined; this.clearEditableCaret(); this.selectionSent = ''; this.selectionHold = null; this.selectionFailure = false }
       mark('apply_build')
       const hasDomLayoutOps = !packet.reset && (packet.ops ?? []).some(op => op.op === 'children' || op.op === 'attr' || op.op === 'css' || op.op === 'adopted' || op.op === 'size' || op.op === 'text')
       const hasLayoutOps = hasDomLayoutOps || (!packet.reset && complete.length > 0)
@@ -4230,7 +4281,7 @@ export class BrowserMirror2Renderer {
     this.clearAllCheckedHolds()
     this.cancelPendingMove(); if (this.leaveTimer !== undefined) { clearTimeout(this.leaveTimer); this.leaveTimer = undefined }
     this.previewUrl = undefined
-    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.disposed = true; clearTimeout(this.placeTimer); this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.pressedAt = pressed; this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
+    this.regionSlots?.close(Boolean(options?.preserveFrame)); this.cursorAsk?.close(); this.cursorRegion = null; this.lastHoverPoint = null; this.disposed = true; clearTimeout(this.placeTimer); this.clearDeferredScrollFlush(); this.clearAtRestAnchor(); this.deferredRoot = null; this.onEmptyPaint = undefined; this.onTiming = undefined; if (!this.retention) { this.sheetCache.clear(); this.fontCache.clear() } this.sheets.clear(); this.clearPickedHolds(); this.releasePointer(); this.pressedAt = pressed; this.queue=[]; this.pendingInputs=0; this.progressed(); this.wheel.close(); this.scrollTargets.clear(); if (this.scrollFrame) { cancelAnimationFrame(this.scrollFrame); this.scrollFrame = 0 }
     const owner = this.container.ownerDocument
     owner.removeEventListener('keydown', this.holdKeys, true)
     owner.removeEventListener('pointerdown', this.arrestWheelOnThumb, true)

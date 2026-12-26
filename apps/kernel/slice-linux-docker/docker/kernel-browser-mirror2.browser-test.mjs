@@ -8127,3 +8127,47 @@ test("Row 2532: agent foreground open/navigate grants one-document audible playb
     await rm(apps, { recursive: true, force: true });
   }
 });
+
+test("Row 2564: scrolling a new card under a stationary pointer refreshes both JS mouseenter (.hover) and CSS :hover on the kernel page", () => mirrored(
+  `<style>
+    body { margin: 0; }
+    .card { width: 400px; height: 400px; margin: 20px; display: block; }
+    .card .img { width: 200px; height: 200px; background: #369; transform: scale(1); }
+    .card.js-hover .img { transform: scale(1.1); }
+    .tc-card:hover .img { transform: scale(1.03); }
+    .tc-card:hover .title { text-decoration: underline; }
+  </style>
+  <div id="c1" class="card"><div class="img"></div><a class="title">Top card</a></div>
+  <div id="c2" class="card mit-card"><div class="img"></div><a class="title">MIT card</a></div>
+  <div id="c3" class="card tc-card"><div class="img"></div><a class="title">TC card</a></div>
+  <div id="c4" class="card tc-card"><div class="img"></div><a class="title">Bottom card</a></div>
+  <div style="height: 1200px"></div>
+  <script>
+    const mit = document.getElementById("c2");
+    mit.addEventListener("mouseenter", () => mit.classList.add("js-hover"));
+    mit.addEventListener("mouseleave", () => mit.classList.remove("js-hover"));
+  </script>`,
+  async ({ next, input, evaluate }) => {
+    const snapshot = await next(0, true);
+    const c1 = byId(snapshot, "c1");
+    // Hover on top card at (100, 120) — viewport point stays fixed while cards scroll underneath.
+    await input(snapshot.sequence, { kind: "move", node_id: c1, x: 80, y: 100 });
+    assert.equal(await evaluate("document.getElementById('c2').classList.contains('js-hover')"), false);
+
+    // Scroll MIT card (#c2, top=420) under (100, 120) -> JS mouseenter fires (.js-hover + scale(1.1)).
+    await input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y: 400 });
+    assert.equal(await evaluate("document.getElementById('c2').classList.contains('js-hover')"), true, "MIT pattern: mouseenter adds .js-hover after scroll_to");
+    assert.equal(await evaluate("getComputedStyle(document.querySelector('#c2 .img')).transform"), "matrix(1.1, 0, 0, 1.1, 0, 0)");
+
+    // Scroll TechCrunch card (#c3, top=840) under (100, 120) -> #c2 leaves and #c3 matches CSS :hover (scale(1.03) + underline).
+    await input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y: 820 });
+    assert.equal(await evaluate("document.getElementById('c2').classList.contains('js-hover')"), false, "mouseleave clears previous card on scroll_to");
+    assert.equal(await evaluate("document.getElementById('c3').matches(':hover')"), true, "TechCrunch pattern: :hover matches newly arrived card after scroll_to");
+    assert.equal(await evaluate("getComputedStyle(document.querySelector('#c3 .img')).transform"), "matrix(1.03, 0, 0, 1.03, 0, 0)");
+    assert.match(await evaluate("getComputedStyle(document.querySelector('#c3 .title')).textDecorationLine"), /underline/);
+
+    // After pointer leaves, scrolling #c4 under that point must NOT hover #c4.
+    await input(snapshot.sequence, { kind: "leave" });
+    await input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y: 1240 });
+    assert.equal(await evaluate("document.getElementById('c4').matches(':hover')"), false, "scroll_to after leave must not hover");
+  }));

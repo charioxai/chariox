@@ -9034,3 +9034,90 @@ test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Ru
   mirror.adoptLeavingPushed(stream, { scroll: [0, 300], ops: [{ op: 'scroll', id: 'n1', scroll: [0, 50] }] });
   assert.deepEqual(ended, [null, 'n1'], 'adoptLeavingPushed must end direct leases on both root and container scroll');
 });
+
+test('Row 2564: scroll_to refreshes kernel pointer hover via 1px nudge+return when scrolled, skips after leave/no-op, and avoids Blink dedup on post-scroll move', async () => {
+  const policy = { targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const mouseMoves = [];
+  const connection = {
+    isOpen: () => true,
+    send: async (method, params) => {
+      if (method === 'Input.dispatchMouseEvent' && params?.type === 'mouseMoved') {
+        mouseMoves.push([params.x, params.y]);
+      }
+      return {};
+    },
+  };
+  const world = { connection, sessionId: 'S', frame: { loaderId: 'D1' }, ref: 'm' };
+  const stream = {
+    tab_id: 't', world, issued: 5, acked: 5, resetAt: 1, document_id: 'D1', policy,
+    resources: new Map(), attrSequence: new Map(), identity: new Map(),
+    ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    pageScroll: JSON.stringify([0, 0]), scrollEpoch: 0,
+  };
+  const host = {
+    protection: policy, generation: 1, pageSize: () => ({ width: 800, height: 600 }),
+    scales: new Map(), tabs: new Map([['t', tab]]),
+    browser: { connection, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S']]) },
+  };
+  const mirror = new Mirror2({ host, require: () => stream, streams: new Map([['s', stream]]) });
+  mirror.world = async () => world;
+  let scrollPos = [0, 0];
+  mirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.point(')) return { x: 200, y: 150, visible: true };
+    if (expr.includes('.scrollTo(')) {
+      const m = /\.scrollTo\((\{.*\})\)/.exec(expr);
+      const arg = m ? JSON.parse(m[1]) : { x: 0, y: 0 };
+      scrollPos = [arg.x, arg.y];
+      return { pos: scrollPos };
+    }
+    return null;
+  };
+
+  // 1. Hover at (200, 150) records stream.lastPointer once admitted by guard().
+  const moveRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'move', node_id: 'n1', x: 10, y: 10 } }, 'viewer');
+  assert.deepEqual(moveRes.input, { kind: 'move', x: 200, y: 150 });
+  await moveRes.guard();
+
+  // 2. scroll_to that actually moves the page refreshes hover with 1px step and return.
+  const scrollRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'scroll_to', node_id: null, x: 0, y: 400 } }, 'viewer');
+  await scrollRes.perform();
+  assert.deepEqual(mouseMoves, [[201, 150], [200, 150]], 'scroll_to nudges 1px and returns to refresh Blink hover');
+
+  // 3. A follow-up move at the exact same (200, 150) at the same hoverScrollEpoch does NOT double-nudge.
+  mouseMoves.length = 0;
+  const sameMove = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'move', node_id: 'n2', x: 10, y: 10 } }, 'viewer');
+  assert.deepEqual(sameMove.input, { kind: 'move', x: 200, y: 150 });
+  await sameMove.guard();
+
+  // 4. No-op scroll_to to the same position [0, 400] does NOT emit redundant mouseMoved nudges.
+  const noopScroll = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'scroll_to', node_id: null, x: 0, y: 400 } }, 'viewer');
+  await noopScroll.perform();
+  assert.deepEqual(mouseMoves, [], 'no-op scroll_to does not emit spurious mouseMoved');
+
+  // 5. Script/page scroll bumps hoverScrollEpoch; a viewer move at the same viewport coords (200, 150) sets nudge: true
+  // and inputHostTab dispatches the 1px step + return with viewScale.
+  mirror.adoptLeavingPushed(stream, { scroll: [0, 600], ops: [] });
+  const postScriptMove = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'move', node_id: 'n3', x: 10, y: 10 } }, 'viewer');
+  assert.deepEqual(postScriptMove.input, { kind: 'move', x: 200, y: 150, nudge: true }, 'post-scroll same-coord move requests nudge to defeat Blink dedup');
+  const { inputHostTab } = await import('./kernel-browser-input.mjs');
+  const inputBrowser = {
+    committedPageDocument: () => ({ connection, sessionId: 'S' }),
+    inputCapture: { run: async (_c, _s, fn) => fn() },
+  };
+  await inputHostTab(inputBrowser, tab, { kind: 'mirror' }, {
+    viewport: { css_width: 800, css_height: 600 },
+    viewScale: 0.5,
+    documentCurrent: () => true,
+    resolveMirror: async () => postScriptMove,
+  });
+  assert.deepEqual(mouseMoves, [[100.5, 75], [100, 75]], 'inputHostTab nudges 1 CSS px (scaled by viewScale) and returns');
+
+  // 6. After leave, scroll_to does NOT re-hover.
+  mouseMoves.length = 0;
+  const leaveRes = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'leave' } }, 'viewer');
+  await leaveRes.guard();
+  const afterLeaveScroll = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 5, action: { kind: 'scroll_to', node_id: null, x: 0, y: 800 } }, 'viewer');
+  await afterLeaveScroll.perform();
+  assert.deepEqual(mouseMoves, [], 'scroll_to after leave must not re-hover');
+});
