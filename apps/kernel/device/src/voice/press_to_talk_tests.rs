@@ -952,3 +952,647 @@ async fn a_player_that_hangs_is_ended_and_nobody_waits_for_it() {
         hangs("", 400_000)
     );
 }
+
+fn stream_pcm(pcm: Vec<u8>) -> DuplexStream {
+    let (mut writer, reader) = tokio::io::duplex(VAD_FRAME_BYTES * 4);
+    tokio::spawn(async move {
+        for frame in pcm.chunks(VAD_FRAME_BYTES) {
+            if writer.write_all(frame).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::future::pending::<()>().await;
+    });
+    reader
+}
+
+struct Rng64(u64);
+
+impl Rng64 {
+    fn next_unit(&mut self) -> f64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        ((x >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+    }
+}
+
+/// Generates realistic Mic1 room background: DC offset + 50 Hz mains hum at `dc_hum_db`
+/// combined with 1/f pink voice-band room noise at `voice_noise_db`.
+fn mic1_room_samples(n_samples: usize, dc_hum_db: f64, voice_noise_db: f64, seed: u64) -> Vec<f64> {
+    let mut rng = Rng64(seed.max(1));
+    let (mut b0, mut b1) = (0.0_f64, 0.0_f64);
+    let mut pink = Vec::with_capacity(n_samples);
+    for _ in 0..n_samples {
+        let w = rng.next_unit();
+        b0 = 0.99 * b0 + w * 0.05;
+        b1 = 0.85 * b1 + w * 0.15;
+        pink.push(b0 + b1 + w * 0.1);
+    }
+    let pink_rms = (pink.iter().map(|v| v * v).sum::<f64>() / n_samples.max(1) as f64).sqrt();
+    let pink_scale = (10.0_f64.powf(voice_noise_db / 20.0) * 32_768.0) / pink_rms.max(1e-9);
+    let hum_amp = 10.0_f64.powf(dc_hum_db / 20.0) * 32_768.0;
+    let sr = 16_000.0_f64;
+    pink.into_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let hum =
+                hum_amp * (0.7 + 0.7 * (2.0 * std::f64::consts::PI * 50.0 * i as f64 / sr).sin());
+            hum + p * pink_scale
+        })
+        .collect()
+}
+
+/// Generates a modulated voice-band speech cadence (multi-syllable formants 350/900/1800 Hz
+/// with realistic syllable envelopes and brief inter-word gaps) scaled to `peak_frame_db` RMS.
+fn modulated_speech_samples(duration_ms: usize, peak_frame_db: f64, syllable_hz: f64) -> Vec<f64> {
+    let n = duration_ms * 16;
+    let sr = 16_000.0_f64;
+    let raw: Vec<f64> = (0..n)
+        .map(|i| {
+            let t = i as f64 / sr;
+            // Brief ~180 ms inter-word gap every 0.85 s, syllable modulation at syllable_hz.
+            let word_phase = t % 0.85;
+            let word_env = if word_phase > 0.67 { 0.08 } else { 1.0 };
+            let syl = 0.55 + 0.45 * (2.0 * std::f64::consts::PI * syllable_hz * t).sin();
+            let carrier = 0.55 * (2.0 * std::f64::consts::PI * 350.0 * t).sin()
+                + 0.30 * (2.0 * std::f64::consts::PI * 920.0 * t).sin()
+                + 0.15 * (2.0 * std::f64::consts::PI * 1850.0 * t).sin();
+            word_env * syl * carrier
+        })
+        .collect();
+    let max_rms = raw
+        .as_chunks::<320>()
+        .0
+        .iter()
+        .map(|ch| (ch.iter().map(|s| s * s).sum::<f64>() / 320.0).sqrt())
+        .fold(0.0_f64, f64::max);
+    let gain = (10.0_f64.powf(peak_frame_db / 20.0) * 32_768.0) / max_rms.max(1e-9);
+    raw.into_iter().map(|s| s * gain).collect()
+}
+
+fn samples_to_pcm16(samples: &[f64]) -> Vec<u8> {
+    let mut pcm = Vec::with_capacity(samples.len() * 2);
+    for &v in samples {
+        let s = v.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    pcm
+}
+
+fn scale_peak_20ms(samples: &[f64], target_db: f64) -> Vec<f64> {
+    let max_rms = samples
+        .as_chunks::<320>()
+        .0
+        .iter()
+        .map(|ch| (ch.iter().map(|s| s * s).sum::<f64>() / 320.0).sqrt())
+        .fold(0.0_f64, f64::max);
+    if max_rms <= 0.0 {
+        return samples.to_vec();
+    }
+    let gain = (10.0_f64.powf(target_db / 20.0) * 32_768.0) / max_rms;
+    samples.iter().map(|s| s * gain).collect()
+}
+
+fn synth_non_speech(kind: &str, seed: u64) -> Vec<f64> {
+    const SR: usize = 16_000;
+    const N: usize = SR * 2;
+    let mut rng = Rng64(seed.max(1));
+    let mut x = vec![0.0_f64; N];
+    let pi2 = 2.0 * std::f64::consts::PI;
+    match kind {
+        "footsteps" => {
+            for t0 in [0.3, 0.75, 1.2, 1.6] {
+                let s0 = (t0 * SR as f64) as usize;
+                for k in 0..(0.09 * SR as f64) as usize {
+                    let env = (-(k as f64) / (0.025 * SR as f64)).exp();
+                    x[s0 + k] +=
+                        env * ((pi2 * 95.0 * k as f64 / SR as f64).sin() + 0.5 * rng.next_unit());
+                }
+            }
+        }
+        "door_thud" => {
+            let s0 = SR / 2;
+            for k in 0..(0.28 * SR as f64) as usize {
+                let env = (-(k as f64) / (0.06 * SR as f64)).exp();
+                x[s0 + k] += env
+                    * ((pi2 * 65.0 * k as f64 / SR as f64).sin()
+                        + 0.6 * (pi2 * 140.0 * k as f64 / SR as f64).sin()
+                        + 0.4 * rng.next_unit());
+            }
+        }
+        "chair_scrape" => {
+            let s0 = (0.4 * SR as f64) as usize;
+            let len = (0.55 * SR as f64) as usize;
+            let mut lp = 0.0;
+            for k in 0..len {
+                let env = (std::f64::consts::PI * k as f64 / len as f64).sin();
+                let f = 280.0 + 180.0 * (k as f64 / len as f64);
+                lp = 0.8 * lp + 0.2 * rng.next_unit();
+                x[s0 + k] += env * (0.7 * (pi2 * f * k as f64 / SR as f64).sin() + 0.8 * lp);
+            }
+        }
+        "cough_burst" => {
+            for t0 in [0.4, 0.75] {
+                let s0 = (t0 * SR as f64) as usize;
+                let len = (0.18 * SR as f64) as usize;
+                let mut lp = 0.0;
+                for k in 0..len {
+                    let env = (std::f64::consts::PI * k as f64 / len as f64)
+                        .sin()
+                        .powf(0.7);
+                    lp = 0.7 * lp + 0.3 * rng.next_unit();
+                    x[s0 + k] += env * (lp + 0.4 * (pi2 * 260.0 * k as f64 / SR as f64).sin());
+                }
+            }
+        }
+        "fan_hum" => {
+            let mut lp = 0.0;
+            let start = (0.2 * SR as f64) as usize;
+            let end = (1.8 * SR as f64) as usize;
+            for (k, slot) in x.iter_mut().enumerate().take(end).skip(start) {
+                lp = 0.92 * lp + 0.08 * rng.next_unit();
+                *slot = 0.5 * (pi2 * 120.0 * k as f64 / SR as f64).sin()
+                    + 0.3 * (pi2 * 240.0 * k as f64 / SR as f64).sin()
+                    + 0.7 * lp;
+            }
+        }
+        "cup_clink" => {
+            let s0 = (0.6 * SR as f64) as usize;
+            for k in 0..(0.22 * SR as f64) as usize {
+                let env = (-(k as f64) / (0.045 * SR as f64)).exp();
+                x[s0 + k] = env
+                    * ((pi2 * 2200.0 * k as f64 / SR as f64).sin()
+                        + 0.7 * (pi2 * 3900.0 * k as f64 / SR as f64).sin());
+            }
+        }
+        "distant_traffic" => {
+            let (mut lp, mut lp2) = (0.0, 0.0);
+            for (k, slot) in x.iter_mut().enumerate() {
+                let env = 0.3 + 0.7 * (std::f64::consts::PI * k as f64 / N as f64).sin();
+                lp = 0.96 * lp + 0.04 * rng.next_unit();
+                lp2 = 0.96 * lp2 + 0.04 * lp;
+                *slot = env * lp2;
+            }
+        }
+        "paper_rustle" => {
+            let mut prev = 0.0;
+            let start = (0.4 * SR as f64) as usize;
+            let end = (1.1 * SR as f64) as usize;
+            for (k, slot) in x.iter_mut().enumerate().take(end).skip(start) {
+                let w = rng.next_unit();
+                let hp = w - 0.85 * prev;
+                prev = w;
+                *slot = (0.5 + 0.5 * (pi2 * 14.0 * k as f64 / SR as f64).sin()) * hp;
+            }
+        }
+        "keyboard_taps" => {
+            for i in 0..10 {
+                let s0 = ((0.25 + i as f64 * 0.14) * SR as f64) as usize;
+                for k in 0..(0.025 * SR as f64) as usize {
+                    x[s0 + k] += (-(k as f64) / (0.006 * SR as f64)).exp() * rng.next_unit();
+                }
+            }
+        }
+        "table_bump" => {
+            for (t0, sc) in [(0.5, 1.0), (0.65, 0.4)] {
+                let s0 = (t0 * SR as f64) as usize;
+                for k in 0..(0.12 * SR as f64) as usize {
+                    x[s0 + k] += sc
+                        * (-(k as f64) / (0.03 * SR as f64)).exp()
+                        * ((pi2 * 80.0 * k as f64 / SR as f64).sin() + 0.3 * rng.next_unit());
+                }
+            }
+        }
+        "hvac_swell" => {
+            let mut lp = 0.0;
+            for (k, slot) in x.iter_mut().enumerate() {
+                lp = 0.95 * lp + 0.05 * rng.next_unit();
+                *slot = (0.4 + 0.6 * (k as f64 / N as f64)) * lp;
+            }
+        }
+        "water_drip" => {
+            for t0 in [0.4, 0.95, 1.5] {
+                let s0 = (t0 * SR as f64) as usize;
+                let len = (0.045 * SR as f64) as usize;
+                for k in 0..len {
+                    let f = 800.0 + 1000.0 * (k as f64 / len as f64);
+                    x[s0 + k] += (-(k as f64) / (0.012 * SR as f64)).exp()
+                        * (pi2 * f * k as f64 / SR as f64).sin();
+                }
+            }
+        }
+        "zipper_pull" => {
+            let s0 = (0.6 * SR as f64) as usize;
+            let len = (0.28 * SR as f64) as usize;
+            for k in 0..len {
+                let env = (std::f64::consts::PI * k as f64 / len as f64).sin();
+                x[s0 + k] = env * (((k % 23) as f64 / 23.0) * 2.0 - 1.0 + 0.3 * rng.next_unit());
+            }
+        }
+        "soft_sigh_breath" => {
+            let (mut lp, mut prev) = (0.0, 0.0);
+            let s0 = (0.45 * SR as f64) as usize;
+            let len = (0.8 * SR as f64) as usize;
+            for k in 0..len {
+                let w = rng.next_unit();
+                lp = 0.6 * lp + 0.4 * w;
+                let bp = lp - 0.8 * prev;
+                prev = lp;
+                x[s0 + k] = (std::f64::consts::PI * k as f64 / len as f64).sin() * bp;
+            }
+        }
+        "keys_jingle" => {
+            let s0 = (0.5 * SR as f64) as usize;
+            for k in 0..(0.4 * SR as f64) as usize {
+                let env = (-(k as f64) / (0.12 * SR as f64)).exp()
+                    * (0.5 + 0.5 * (pi2 * 22.0 * k as f64 / SR as f64).sin());
+                x[s0 + k] = env
+                    * ((pi2 * 3100.0 * k as f64 / SR as f64).sin()
+                        + 0.8 * (pi2 * 4700.0 * k as f64 / SR as f64).sin()
+                        + 0.6 * (pi2 * 6200.0 * k as f64 / SR as f64).sin());
+            }
+        }
+        "pen_clicks" => {
+            for t0 in [0.35, 0.7, 1.1, 1.45] {
+                let s0 = (t0 * SR as f64) as usize;
+                for k in 0..(0.015 * SR as f64) as usize {
+                    x[s0 + k] += (-(k as f64) / (0.003 * SR as f64)).exp()
+                        * (rng.next_unit() + (pi2 * 2600.0 * k as f64 / SR as f64).sin());
+                }
+            }
+        }
+        "fridge_hum" => {
+            let start = (0.15 * SR as f64) as usize;
+            let end = (1.85 * SR as f64) as usize;
+            for (k, slot) in x.iter_mut().enumerate().take(end).skip(start) {
+                *slot = (pi2 * 50.0 * k as f64 / SR as f64).sin()
+                    + 0.6 * (pi2 * 100.0 * k as f64 / SR as f64).sin()
+                    + 0.3 * (pi2 * 150.0 * k as f64 / SR as f64).sin();
+            }
+        }
+        "soft_clap" => {
+            let s0 = (0.7 * SR as f64) as usize;
+            for k in 0..(0.08 * SR as f64) as usize {
+                x[s0 + k] = (-(k as f64) / (0.018 * SR as f64)).exp() * rng.next_unit();
+            }
+        }
+        "distant_siren" => {
+            let s0 = (0.3 * SR as f64) as usize;
+            let len = (1.3 * SR as f64) as usize;
+            for k in 0..len {
+                let t = k as f64 / len as f64;
+                let f = 550.0 + 180.0 * (std::f64::consts::PI * t).sin();
+                x[s0 + k] =
+                    (std::f64::consts::PI * t).sin() * (pi2 * f * k as f64 / SR as f64).sin();
+            }
+        }
+        _ => {
+            // mug_on_desk
+            let s0 = (0.6 * SR as f64) as usize;
+            for k in 0..(0.14 * SR as f64) as usize {
+                x[s0 + k] = (-(k as f64) / (0.03 * SR as f64)).exp()
+                    * ((pi2 * 110.0 * k as f64 / SR as f64).sin()
+                        + 0.6 * (pi2 * 1650.0 * k as f64 / SR as f64).sin()
+                        + 0.3 * rng.next_unit());
+            }
+        }
+    }
+    x
+}
+
+/// Records calls and verifies no blind gain lift is ever applied to quiet non-speech PCM
+/// before handing it to speech recognition (returning empty as real unlifted Whisper does).
+#[derive(Default)]
+struct NoLiftNonSpeechRecorder {
+    calls: Mutex<Vec<f32>>,
+}
+
+impl CallTranscriber for NoLiftNonSpeechRecorder {
+    fn early_decode(&self) -> bool {
+        false
+    }
+
+    fn transcribe_16khz_pcm<'a>(&'a self, sound: &'a [u8]) -> CallFuture<'a, String> {
+        let max_frame_db = sound
+            .as_chunks::<VAD_FRAME_BYTES>()
+            .0
+            .iter()
+            .map(|frame| chariox_kernel_base::dictation::streaming::pcm16_rms_dbfs(frame))
+            .fold(
+                chariox_kernel_base::dictation::streaming::SILENCE_DBFS,
+                f32::max,
+            );
+        self.calls.lock().unwrap().push(max_frame_db);
+        Box::pin(async move { Ok(String::new()) })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn c1_startup_zeros_over_mic1_dc_rumble_hears_1m_speech_and_ends_promptly() {
+    // 60 ms startup digital zeros -> 1.0 s Mic1 room (-62.3 dBFS DC+50 Hz, -71 dBFS voice)
+    // -> 2.5 s 1 m speech (-52 dBFS voice) -> 4.0 s room.
+    let mut samples = vec![0.0_f64; 3 * 320];
+    let mut room = mic1_room_samples(16_000 + 40_000 + 64_000, -62.3, -71.0, 0xC101);
+    let speech = modulated_speech_samples(2_500, -52.0, 4.2);
+    for (i, &s) in speech.iter().enumerate() {
+        room[16_000 + i] += s;
+    }
+    samples.extend(room);
+    let started = Instant::now();
+    let result = listen(
+        stream_pcm(samples_to_pcm16(&samples)),
+        Arc::new(Words),
+        None,
+        |_| {},
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        result.state,
+        LockTalkState::Heard,
+        "1 m speech over Mic1 room must be heard: {result:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "C1 must end promptly after speech (~4.8 s), not hang to 30 s: {elapsed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn c2_startup_adc_ramp_over_mic1_room_does_not_false_trigger_or_hang() {
+    // 80 ms ADC ramp (-90, -84, -78, -70 dBFS) -> 3.0 s Mic1 room (-62.3 dBFS DC+50 Hz, -71 dBFS voice)
+    // -> 2.5 s 1 m speech (-50 dBFS) -> 4.0 s room.
+    let mut samples = Vec::new();
+    for db in [-90.0_f64, -84.0, -78.0, -70.0] {
+        let amp = 10.0_f64.powf(db / 20.0) * 32_768.0 * std::f64::consts::SQRT_2;
+        for k in 0..320 {
+            samples.push(amp * (2.0 * std::f64::consts::PI * 1000.0 * k as f64 / 16_000.0).sin());
+        }
+    }
+    let mut room = mic1_room_samples(48_000 + 40_000 + 64_000, -62.3, -71.0, 0xC202);
+    let speech = modulated_speech_samples(2_500, -50.0, 4.0);
+    for (i, &s) in speech.iter().enumerate() {
+        room[48_000 + i] += s;
+    }
+    samples.extend(room);
+    let started = Instant::now();
+    let result = listen(
+        stream_pcm(samples_to_pcm16(&samples)),
+        Arc::new(Words),
+        None,
+        |_| {},
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        result.state,
+        LockTalkState::Heard,
+        "C2 speech must be heard: {result:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "C2 must end promptly after speech (~6.8 s), not false-trigger on ramp and hang 30 s: {elapsed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn c3_moving_room_floor_after_speech_recovers_instead_of_hanging_30s() {
+    // 1.5 s quiet room (-71 voice / -62.3 DC) -> 2.5 s 1 m speech (-46 dBFS)
+    // -> 10.0 s room jumped +7 dB (-64 voice / -56 DC, straddling continue_threshold).
+    let mut samples = vec![0.0_f64; 3 * 320];
+    let mut before = mic1_room_samples(24_000 + 40_000, -62.3, -71.0, 0xC301);
+    let speech = modulated_speech_samples(2_500, -46.0, 4.5);
+    for (i, &s) in speech.iter().enumerate() {
+        before[24_000 + i] += s;
+    }
+    let after = mic1_room_samples(160_000, -56.0, -64.0, 0xC302);
+    samples.extend(before);
+    samples.extend(after);
+    let started = Instant::now();
+    let result = listen(
+        stream_pcm(samples_to_pcm16(&samples)),
+        Arc::new(Words),
+        None,
+        |_| {},
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        result.state,
+        LockTalkState::Heard,
+        "C3 speech must be heard: {result:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(9),
+        "C3 rising room floor must recover and end speech within ~7.5 s, not hang 30 s: {elapsed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn start_chime_at_t0_sheds_quickly_and_hears_quiet_1m_speech() {
+    let mut samples = vec![0.0_f64; 3 * 320];
+    // 100 ms start chime at -35 dBFS.
+    let chime_amp = 10.0_f64.powf(-35.0 / 20.0) * 32_768.0 * std::f64::consts::SQRT_2;
+    for k in 0..1_600 {
+        samples.push(chime_amp * (2.0 * std::f64::consts::PI * 880.0 * k as f64 / 16_000.0).sin());
+    }
+    let mut room = mic1_room_samples(8_000 + 40_000 + 64_000, -62.3, -71.0, 0xC401);
+    let speech = modulated_speech_samples(2_500, -55.0, 3.8);
+    for (i, &s) in speech.iter().enumerate() {
+        room[8_000 + i] += s;
+    }
+    samples.extend(room);
+    let started = Instant::now();
+    let result = listen(
+        stream_pcm(samples_to_pcm16(&samples)),
+        Arc::new(Words),
+        None,
+        |_| {},
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_eq!(
+        result.state,
+        LockTalkState::Heard,
+        "quiet 1 m speech after start chime must be heard: {result:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(6),
+        "must end promptly after speech: {elapsed:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn in_hand_and_1m_english_and_finnish_cadences_complete_promptly() {
+    // In-hand (-33 dBFS) and 1 m (-46, -52, -55 dBFS) across English (~4.2 Hz) and Finnish (~5.2 Hz) cadences.
+    for (idx, (level_db, syllable_hz)) in [
+        (-33.0, 4.2),
+        (-33.0, 5.2),
+        (-46.0, 4.2),
+        (-46.0, 5.2),
+        (-52.0, 4.2),
+        (-55.0, 5.2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut samples = vec![0.0_f64; 3 * 320];
+        let mut room =
+            mic1_room_samples(16_000 + 40_000 + 64_000, -62.3, -71.0, 0xE100 + idx as u64);
+        let speech = modulated_speech_samples(2_500, level_db, syllable_hz);
+        for (i, &s) in speech.iter().enumerate() {
+            room[16_000 + i] += s;
+        }
+        samples.extend(room);
+        let started = Instant::now();
+        let result = listen(
+            stream_pcm(samples_to_pcm16(&samples)),
+            Arc::new(Words),
+            None,
+            |_| {},
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            result.state,
+            LockTalkState::Heard,
+            "level {level_db} dBFS (syllable {syllable_hz} Hz) must be heard: {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(6),
+            "level {level_db} dBFS hung instead of ending promptly: {elapsed:?}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn twenty_non_speech_room_noises_produce_zero_heard_words() {
+    // Low-frequency / impulsive noises must be rejected directly by the high-pass phone-mic VAD
+    // (0 transcriber calls); sustained mid-band noises must never be blindly lifted and must end
+    // promptly with 0 heard words.
+    let specs = [
+        ("footsteps", -52.0, true),
+        ("door_thud", -50.0, true),
+        ("chair_scrape", -52.0, false),
+        ("cough_burst", -50.0, false),
+        ("fan_hum", -55.0, false),
+        ("cup_clink", -52.0, true),
+        ("distant_traffic", -54.0, true),
+        ("paper_rustle", -55.0, false),
+        ("keyboard_taps", -53.0, true),
+        ("table_bump", -51.0, true),
+        ("hvac_swell", -56.0, true),
+        ("water_drip", -54.0, true),
+        ("zipper_pull", -52.0, false),
+        ("soft_sigh_breath", -55.0, false),
+        ("keys_jingle", -51.0, true),
+        ("pen_clicks", -53.0, true),
+        ("fridge_hum", -57.0, true),
+        ("soft_clap", -50.0, true),
+        ("distant_siren", -56.0, false),
+        ("mug_on_desk", -53.0, true),
+    ];
+    for (idx, (kind, target_db, must_reject_in_vad)) in specs.into_iter().enumerate() {
+        let bg = mic1_room_samples(16_000 * 7, -62.3, -71.0, 0x9000 + idx as u64 * 37);
+        let fg = scale_peak_20ms(&synth_non_speech(kind, 0xA000 + idx as u64 * 53), target_db);
+        let mut samples = vec![0.0_f64; 3 * 320];
+        for (i, &b) in bg.iter().enumerate() {
+            let f = if (16_000..48_000).contains(&i) {
+                fg[i - 16_000]
+            } else {
+                0.0
+            };
+            samples.push(b + f);
+        }
+        let recorder = Arc::new(NoLiftNonSpeechRecorder::default());
+        let started = Instant::now();
+        let result = listen(
+            stream_pcm(samples_to_pcm16(&samples)),
+            Arc::clone(&recorder) as Arc<dyn CallTranscriber>,
+            None,
+            |_| {},
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            result.state,
+            LockTalkState::NothingHeard,
+            "non-speech noise {kind} at {target_db} dBFS must produce 0 words: {result:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(8),
+            "non-speech noise {kind} must never hang: {elapsed:?}"
+        );
+        let calls = recorder.calls.lock().unwrap().clone();
+        if must_reject_in_vad {
+            assert!(
+                calls.is_empty(),
+                "low-freq/impulsive noise {kind} at {target_db} dBFS should never open transcription: {calls:?}"
+            );
+        } else {
+            for max_db in calls {
+                assert!(
+                    max_db < -45.0,
+                    "noise {kind} at {target_db} dBFS must reach transcriber unlifted, got {max_db:.1} dBFS"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ultra_quiet_bedroom_and_adc_ramp_into_louder_room_both_hear_speech() {
+    struct Words;
+    impl CallTranscriber for Words {
+        fn transcribe_16khz_pcm<'a>(&'a self, _pcm: &'a [u8]) -> CallFuture<'a, String> {
+            Box::pin(async { Ok("What time is it?".to_owned()) })
+        }
+    }
+
+    // 1. Ultra-quiet bedroom (-78 dBFS pink noise -> <= -82 dBFS post-HPF) + short 700 ms -50 dBFS speech.
+    let mut bedroom = vec![0.0_f64; 3 * 320];
+    bedroom.extend(mic1_room_samples(16_000, -70.0, -78.0, 0xB302));
+    bedroom.extend(modulated_speech_samples(700, -50.0, 4.0));
+    bedroom.extend(mic1_room_samples(16_000 * 3, -70.0, -78.0, 0xB304));
+    let result = listen(
+        stream_pcm(samples_to_pcm16(&bedroom)),
+        Arc::new(Words),
+        None,
+        |_| {},
+    )
+    .await;
+    assert_eq!(
+        result.state,
+        LockTalkState::Heard,
+        "short -50 dBFS command in -78 dBFS bedroom must be heard: {result:?}"
+    );
+
+    // 2. Startup zeros + 5-frame ADC ramp into a -45 dBFS room; person speaks at t = 4.0 s
+    // (must NOT prematurely close the mic at 3.24 s on false room-noise onset).
+    let mut loud_room = vec![0.0_f64; 3 * 320];
+    for db in [-90.0_f64, -84.0, -78.0, -70.0, -60.0] {
+        let amp = 10.0_f64.powf(db / 20.0) * 32_768.0 * std::f64::consts::SQRT_2;
+        for k in 0..320 {
+            loud_room.push(amp * (2.0 * std::f64::consts::PI * 1000.0 * k as f64 / 16_000.0).sin());
+        }
+    }
+    loud_room.extend(mic1_room_samples(16_000 * 4, -41.0, -45.0, 0xD201));
+    loud_room.extend(modulated_speech_samples(1_500, -30.0, 4.0));
+    loud_room.extend(mic1_room_samples(16_000 * 3, -41.0, -45.0, 0xD203));
+    let result = listen(
+        stream_pcm(samples_to_pcm16(&loud_room)),
+        Arc::new(Words),
+        None,
+        |_| {},
+    )
+    .await;
+    assert_eq!(
+        result.state,
+        LockTalkState::Heard,
+        "ADC ramp into -45 dBFS room must keep mic open for speech starting at 4 s: {result:?}"
+    );
+}

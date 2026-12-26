@@ -311,7 +311,7 @@ pub async fn listen<S: AsyncRead + Unpin>(
     use LockTalkState::*;
     let started = Instant::now();
     let mut recorder = Some(recorder);
-    let mut detector = BargeInDetector::for_phone_call().ending_after(PAUSE);
+    let mut detector = BargeInDetector::for_phone_mic().ending_after(PAUSE);
     let mut heard: Vec<u8> = Vec::new();
     let mut chunk = [0u8; VAD_FRAME_BYTES];
     let (mut voiced_until, mut decoded, mut microphone_works) = (0, 0, false);
@@ -339,7 +339,10 @@ pub async fn listen<S: AsyncRead + Unpin>(
     let mut recognise: Option<Early<(VoiceMatch, Option<Instant>)>> = None;
     // `whose`: where the sound ends that says whose voice it is, once so much was spoken.
     let (mut compared, mut spoken, mut whose) = (0, 0, None);
-    let (mut first_sound, mut voiced_at) = (None, started);
+    let (mut first_sound, mut onset_at, mut voiced_at) = (None, None, started);
+    let (mut floor_min_dbfs, mut floor_max_dbfs) =
+        (detector.noise_floor_dbfs(), detector.noise_floor_dbfs());
+    let mut hit_longest = false;
     let mut levels = Levels::new();
     let listening = |words: &str, levels: &Levels| {
         show(LockTalk {
@@ -382,7 +385,10 @@ pub async fn listen<S: AsyncRead + Unpin>(
                 keep = None;
                 continue;
             }
-            () = tokio::time::sleep_until(started + limit) => break speaking,
+            () = tokio::time::sleep_until(started + limit) => {
+                hit_longest = speaking;
+                break speaking;
+            }
         };
         if read == 0 {
             break speaking;
@@ -395,6 +401,9 @@ pub async fn listen<S: AsyncRead + Unpin>(
             listening(&words, &levels);
         }
         for event in detector.feed_pcm_events(sound) {
+            if event == BargeInEvent::SpeechOnset {
+                onset_at.get_or_insert_with(Instant::now);
+            }
             // A cough or a knock is no sentence.
             let long_enough = || {
                 detector
@@ -405,7 +414,13 @@ pub async fn listen<S: AsyncRead + Unpin>(
                 recorder = None;
             }
         }
+        let current_floor = detector.noise_floor_dbfs();
+        floor_min_dbfs = floor_min_dbfs.min(current_floor);
+        floor_max_dbfs = floor_max_dbfs.max(current_floor);
         if !detector.is_speaking() {
+            if recorder.is_some() {
+                onset_at = None;
+            }
             if recorder.is_some() && heard.len() > PRE_ROLL {
                 heard.drain(..heard.len() - PRE_ROLL);
                 (voiced_until, decoded, compared, understood) = (0, 0, 0, 0);
@@ -478,17 +493,33 @@ pub async fn listen<S: AsyncRead + Unpin>(
     };
     drop(recorder);
     let end_noticed = voiced_at.elapsed();
+    let speech_frames = if detector.is_speaking() {
+        detector.utterance_speech_frames()
+    } else {
+        detector
+            .last_utterance_stats()
+            .map_or(0, |stats| stats.speech_frames)
+    };
+    let round_tenth = |db: f32| (f64::from(db) * 10.0).round() / 10.0;
     let measured = |words_ready: Option<Duration>, voice_known: Option<Duration>| {
         let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
-        // Times only: never the words.
+        // Times and detector numbers only: never the words.
         crate::logging::info_with_fields(
             "voice.press_to_talk",
             "the locked phone listened",
             serde_json::json!({
                 "first_sound_ms": first_sound.map(ms),
+                "onset_ms": onset_at.map(|at| ms(at.saturating_duration_since(started))),
                 "end_noticed_ms": spoke.then(|| ms(end_noticed)),
                 "words_ready_ms": words_ready.map(ms),
                 "voice_known_ms": voice_known.map(ms),
+                "noise_floor_dbfs": round_tenth(detector.noise_floor_dbfs()),
+                "noise_floor_min_dbfs": round_tenth(floor_min_dbfs),
+                "noise_floor_max_dbfs": round_tenth(floor_max_dbfs),
+                "onset_threshold_dbfs": round_tenth(detector.onset_threshold_dbfs()),
+                "continue_threshold_dbfs": round_tenth(detector.continue_threshold_dbfs()),
+                "speech_frames": speech_frames,
+                "hit_longest": hit_longest,
             }),
         );
     };

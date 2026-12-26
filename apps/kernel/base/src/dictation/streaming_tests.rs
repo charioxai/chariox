@@ -9,8 +9,9 @@ use sha2::{Digest, Sha256};
 use super::audio::{AudioError, AudioUploads, MAX_UPLOADS, UPLOAD_TTL};
 use super::streaming::{
     partial_window, pcm16_rms_dbfs, stabilize_prefix, BargeInDetector, BargeInEvent,
-    PartialHypothesis, StreamingPartialTracker, CALL_HANGOVER_FRAMES, MIN_PARTIAL_DELTA_BYTES,
-    PARTIAL_WINDOW_BYTES, SILENCE_DBFS, VAD_FRAME_BYTES,
+    PartialHypothesis, StreamingPartialTracker, CALL_HANGOVER_FRAMES,
+    CALL_MIN_UTTERANCE_SPEECH_FRAMES, MIN_PARTIAL_DELTA_BYTES, PARTIAL_WINDOW_BYTES, SILENCE_DBFS,
+    VAD_FRAME_BYTES,
 };
 use super::{DictationService, ModelSpec, SpeechEngine, Transcription};
 use crate::error::DaemonError;
@@ -2183,4 +2184,241 @@ fn ensure_starts_with_stable_prefers_anchor_near_prefix_over_repeated_phrase_in_
     );
     assert_eq!(next.text, "I think we should go now and we should go home");
     assert_starts_with_ci(&next.text, &next.stable_prefix);
+}
+
+fn phone_mic_tone_frame(freq_hz: f64, db: f64) -> Vec<u8> {
+    let amp = 10.0_f64.powf(db / 20.0) * 32_768.0 * std::f64::consts::SQRT_2;
+    let mut pcm = Vec::with_capacity(VAD_FRAME_BYTES);
+    for k in 0..VAD_FRAME_BYTES / 2 {
+        let s = (amp * (2.0 * std::f64::consts::PI * freq_hz * k as f64 / 16_000.0).sin())
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    pcm
+}
+
+fn phone_mic_room_pcm(n_frames: usize, dc_hum_db: f64, voice_noise_db: f64, seed: u64) -> Vec<u8> {
+    let n_samples = n_frames * (VAD_FRAME_BYTES / 2);
+    let mut state = seed.max(1);
+    let (mut b0, mut b1) = (0.0_f64, 0.0_f64);
+    let mut pink = Vec::with_capacity(n_samples);
+    for _ in 0..n_samples {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let w = ((state >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0;
+        b0 = 0.99 * b0 + w * 0.05;
+        b1 = 0.85 * b1 + w * 0.15;
+        pink.push(b0 + b1 + w * 0.1);
+    }
+    let pink_rms = (pink.iter().map(|v| v * v).sum::<f64>() / n_samples.max(1) as f64).sqrt();
+    let pink_scale = (10.0_f64.powf(voice_noise_db / 20.0) * 32_768.0) / pink_rms.max(1e-9);
+    let hum_amp = 10.0_f64.powf(dc_hum_db / 20.0) * 32_768.0;
+    let mut pcm = Vec::with_capacity(n_samples * 2);
+    for (i, p) in pink.into_iter().enumerate() {
+        let hum =
+            hum_amp * (0.7 + 0.7 * (2.0 * std::f64::consts::PI * 50.0 * i as f64 / 16_000.0).sin());
+        let s = (hum + p * pink_scale)
+            .round()
+            .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16;
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    pcm
+}
+
+#[test]
+fn phone_mic_vad_strips_dc_and_50hz_rumble_and_ignores_startup_zeros_and_ramp() {
+    // C1 + C2: 60 ms digital zeros + 80 ms ADC ramp (-90, -84, -78, -70 dBFS)
+    // followed by 3 s of Mic1 room (-62.3 dBFS DC+50 Hz hum, -71 dBFS voice-band pink noise).
+    let mut vad = BargeInDetector::for_phone_mic();
+    for _ in 0..3 {
+        assert_eq!(
+            vad.feed_pcm(&vec![0u8; VAD_FRAME_BYTES]),
+            BargeInEvent::Silent
+        );
+    }
+    for db in [-90.0, -84.0, -78.0, -70.0] {
+        assert_eq!(
+            vad.feed_pcm(&phone_mic_tone_frame(1000.0, db)),
+            BargeInEvent::Silent
+        );
+    }
+    let room = phone_mic_room_pcm(150, -62.3, -71.0, 0xA101);
+    for frame in room.as_chunks::<VAD_FRAME_BYTES>().0 {
+        let ev = vad.feed_pcm(frame);
+        assert_eq!(
+            ev,
+            BargeInEvent::Silent,
+            "Mic1 quiet room must never false-trigger after startup zeros/ramp (floor={}, onset={})",
+            vad.noise_floor_dbfs(),
+            vad.onset_threshold_dbfs()
+        );
+    }
+    assert!(
+        vad.noise_floor_dbfs() < -68.0,
+        "high-pass must strip -62.3 dBFS DC+50Hz hum down near -71 dBFS voice floor, got {}",
+        vad.noise_floor_dbfs()
+    );
+    // Quiet 1 m speech (-55 dBFS at 1 kHz) must trigger onset promptly while for_phone_call stays silent.
+    let quiet_speech = phone_mic_tone_frame(1000.0, -55.0);
+    let mut call_vad = BargeInDetector::for_phone_call();
+    for frame in room.as_chunks::<VAD_FRAME_BYTES>().0 {
+        let _ = call_vad.feed_pcm(frame);
+    }
+    let mut mic_onset = false;
+    let mut call_onset = false;
+    for _ in 0..8 {
+        if vad.feed_pcm(&quiet_speech) == BargeInEvent::SpeechOnset {
+            mic_onset = true;
+        }
+        if call_vad.feed_pcm(&quiet_speech) == BargeInEvent::SpeechOnset {
+            call_onset = true;
+        }
+    }
+    assert!(
+        mic_onset,
+        "for_phone_mic must detect -55 dBFS speech over Mic1 DC/hum room"
+    );
+    assert!(
+        !call_onset,
+        "for_phone_call bounds must remain unchanged (-48 dBFS clamp)"
+    );
+}
+
+#[test]
+fn phone_mic_vad_recovers_when_room_noise_jumps_to_straddle_continue_threshold() {
+    // C3: 2 s quiet room (-71 voice / -62.3 DC) -> 1.6 s speech (-46 dBFS) -> room jumps +7 dB
+    // (-64 voice / -56 DC, straddling continue_threshold ~-65 dBFS). Must recover and end cleanly.
+    let mut vad = BargeInDetector::for_phone_mic();
+    let quiet = phone_mic_room_pcm(100, -62.3, -71.0, 0xC311);
+    for frame in quiet.as_chunks::<VAD_FRAME_BYTES>().0 {
+        assert_eq!(vad.feed_pcm(frame), BargeInEvent::Silent);
+    }
+    let speech = phone_mic_tone_frame(900.0, -46.0);
+    let mut saw_onset = false;
+    for _ in 0..80 {
+        if vad.feed_pcm(&speech) == BargeInEvent::SpeechOnset {
+            saw_onset = true;
+        }
+    }
+    assert!(saw_onset);
+
+    let louder_room = phone_mic_room_pcm(250, -56.0, -64.0, 0xC312);
+    let mut ended_at = None;
+    for (idx, frame) in louder_room
+        .as_chunks::<VAD_FRAME_BYTES>()
+        .0
+        .iter()
+        .enumerate()
+    {
+        if vad.feed_pcm(frame) == BargeInEvent::SpeechEnded {
+            ended_at = Some(idx);
+            break;
+        }
+    }
+    assert!(
+        ended_at.is_some_and(|idx| idx < 220),
+        "straddling room jump must recover and end within ~4.4 s instead of deadlocking 30 s: ended_at={ended_at:?}, floor={}",
+        vad.noise_floor_dbfs()
+    );
+}
+
+#[test]
+fn phone_mic_vad_zero_false_starts_across_10_minutes_of_mic1_noise() {
+    for (seed, dc_db, voice_db) in [
+        (0x101, -62.3, -71.0),
+        (0x102, -56.0, -62.0),
+        (0x103, -50.0, -55.0),
+    ] {
+        let mut vad = BargeInDetector::for_phone_mic();
+        let noise = phone_mic_room_pcm(30_000, dc_db, voice_db, seed); // 10 minutes
+        let mut false_utterances = 0usize;
+        for frame in noise.as_chunks::<VAD_FRAME_BYTES>().0 {
+            if vad.feed_pcm(frame) == BargeInEvent::SpeechEnded
+                && vad
+                    .last_utterance_stats()
+                    .is_some_and(|s| s.speech_frames >= CALL_MIN_UTTERANCE_SPEECH_FRAMES)
+            {
+                false_utterances += 1;
+            }
+        }
+        assert_eq!(
+            false_utterances, 0,
+            "10 min Mic1 noise (dc={dc_db}, voice={voice_db}) must have 0 false utterances"
+        );
+    }
+}
+
+#[test]
+fn phone_mic_vad_settles_in_ultra_quiet_bedroom_and_hears_short_1m_speech() {
+    // Regression for review P2 #2: -78 dBFS pink noise measures <= -82 dBFS post-HPF.
+    // Warmup must stay bounded so noise_floor_dbfs settles instead of freezing at -48 dBFS.
+    let mut vad = BargeInDetector::for_phone_mic();
+    for _ in 0..3 {
+        assert_eq!(
+            vad.feed_pcm(&vec![0u8; VAD_FRAME_BYTES]),
+            BargeInEvent::Silent
+        );
+    }
+    let bedroom = phone_mic_room_pcm(40, -70.0, -78.0, 0xB301);
+    for frame in bedroom.as_chunks::<VAD_FRAME_BYTES>().0 {
+        assert_eq!(vad.feed_pcm(frame), BargeInEvent::Silent);
+    }
+    assert!(
+        vad.noise_floor_dbfs() < -72.0,
+        "ultra-quiet room must settle below -72 dBFS after bounded warmup, got {}",
+        vad.noise_floor_dbfs()
+    );
+    // Even a short 600 ms command at -50 dBFS must trigger SpeechOnset promptly.
+    let speech = phone_mic_tone_frame(950.0, -50.0);
+    let mut saw_onset = false;
+    for _ in 0..30 {
+        if vad.feed_pcm(&speech) == BargeInEvent::SpeechOnset {
+            saw_onset = true;
+            break;
+        }
+    }
+    assert!(
+        saw_onset,
+        "short -50 dBFS command in -78 dBFS bedroom must trigger SpeechOnset (floor={}, onset={})",
+        vad.noise_floor_dbfs(),
+        vad.onset_threshold_dbfs()
+    );
+}
+
+#[test]
+fn phone_mic_vad_adc_ramp_into_louder_rooms_never_false_triggers_utterance() {
+    // Regression for review P2 #3: startup zeros + 4/5-frame ADC ramp into -50/-45/-40 dBFS
+    // voice-band rooms must not plunge floor or emit a false >=12-frame utterance.
+    for (seed, dc_db, voice_db) in [
+        (0xD101, -46.0, -50.0),
+        (0xD102, -41.0, -45.0),
+        (0xD103, -38.0, -40.0),
+    ] {
+        let mut vad = BargeInDetector::for_phone_mic();
+        for _ in 0..3 {
+            let _ = vad.feed_pcm(&vec![0u8; VAD_FRAME_BYTES]);
+        }
+        for db in [-90.0, -84.0, -78.0, -70.0, -60.0] {
+            let _ = vad.feed_pcm(&phone_mic_tone_frame(1000.0, db));
+        }
+        let room = phone_mic_room_pcm(250, dc_db, voice_db, seed); // 5 seconds
+        let mut false_utterances = 0usize;
+        for frame in room.as_chunks::<VAD_FRAME_BYTES>().0 {
+            if vad.feed_pcm(frame) == BargeInEvent::SpeechEnded
+                && vad
+                    .last_utterance_stats()
+                    .is_some_and(|s| s.speech_frames >= CALL_MIN_UTTERANCE_SPEECH_FRAMES)
+            {
+                false_utterances += 1;
+            }
+        }
+        assert_eq!(
+            false_utterances, 0,
+            "ADC ramp into ({dc_db}, {voice_db}) dBFS room must not emit a false utterance (floor={}, onset={})",
+            vad.noise_floor_dbfs(),
+            vad.onset_threshold_dbfs()
+        );
+    }
 }
