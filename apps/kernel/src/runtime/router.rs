@@ -63,6 +63,7 @@ mod room_exec_place;
 mod runtime_tool_bridge;
 mod service_parity;
 mod skills_v2_dispatch;
+mod slice_authorization;
 mod slice_relay_token_bridge;
 #[cfg(test)]
 pub(in crate::runtime) use slice_relay_token_bridge::ManagedSliceRelayIdentity;
@@ -370,6 +371,7 @@ mod tests {
     mod session_actor_projection;
     mod session_lifecycle_projection;
     mod session_read_projection;
+    mod slice_authorization;
     mod slice_hosted_placement;
     mod stack_budget;
     mod status_projection;

@@ -33,6 +33,15 @@ pub(super) async fn execute_get_slice_display_endpoint_request(
                 .await?,
         });
     }
+    if request.session_id.is_some() {
+        let _relay_state = relay_state.ok_or_else(|| {
+            display_tunnel_error("open Room Selkies display", "relay state is unavailable")
+        })?;
+        let endpoint = runtime_state
+            .open_room_selkies_display(caller, request)
+            .await?;
+        return Ok(LocalDaemonResponse::SliceDisplayEndpoint { endpoint });
+    }
     let endpoint = runtime_state.slice_display_endpoint(&request.slice_ref)?;
     if endpoint.kind == SliceDisplayEndpointKind::Selkies {
         let _relay_state = relay_state.ok_or_else(|| {
