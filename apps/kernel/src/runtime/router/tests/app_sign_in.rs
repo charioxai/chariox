@@ -1,11 +1,14 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! An App's sign-in goes only where the App's signed package says, whoever starts it. The token
 //! endpoint is a stand-in and every address, code and token here is made up.
 use super::*;
 use crate::runtime::app_oauth::{
-    OAuthError, OAuthErrorCode, OAuthFlowSnapshot, OAuthFlowState, OAuthTokenHttpClient,
-    TokenHttpResponse, ENV_OAUTH_GOOGLE_CLIENT_ID, TEST_TOKEN_ENDPOINT,
+    ENV_OAUTH_GOOGLE_CLIENT_ID, OAuthError, OAuthErrorCode, OAuthFlowSnapshot, OAuthFlowState,
+    OAuthTokenHttpClient, TEST_TOKEN_ENDPOINT, TokenHttpResponse,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const OWNER: &str = crate::session::DEFAULT_LOCAL_USER_ID;
@@ -366,6 +369,7 @@ fn start_workflow_step(app: &mut DaemonApp, room: &str, agent: &str) {
 
 #[tokio::test]
 async fn a_sign_in_never_goes_to_a_server_its_starter_names() {
+    crate::test_support::isolated_env_test!();
     let machine = Machine::new(json!({}));
     let started = machine
         .as_agent(json!({"StartAppOAuth":{
@@ -405,12 +409,14 @@ fn start(machine: &Machine, account: &str, email: &str) -> Value {
 /// names the agent, the address and those servers, and afterwards nothing moves the sign-in.
 #[tokio::test]
 async fn an_agents_sign_in_uses_only_what_the_app_offers() {
+    crate::test_support::isolated_env_test!();
     only_what_the_app_offers(Machine::new(letters())).await;
 }
 
 /// The same whole way for an agent that works on a workflow's step.
 #[tokio::test]
 async fn a_workflow_agents_sign_in_uses_only_what_the_app_offers() {
+    crate::test_support::isolated_env_test!();
     only_what_the_app_offers(Machine::set_up(letters(), false, true)).await;
 }
 
@@ -469,10 +475,12 @@ async fn only_what_the_app_offers(machine: Machine) {
     second.id = "another-entry".into();
     second.metadata = None;
     for changed in [moved, second.clone()] {
-        assert!(machine
-            .as_agent(json!({"UpsertCredential":{"credential":changed}}))
-            .await
-            .is_err());
+        assert!(
+            machine
+                .as_agent(json!({"UpsertCredential":{"credential":changed}}))
+                .await
+                .is_err()
+        );
     }
     let removed = machine
         .as_agent(json!({"RemoveCredential":{"id":entry.id}}))
@@ -520,6 +528,7 @@ async fn only_what_the_app_offers(machine: Machine) {
 /// account at once. An App the person installed wrote its card itself, so the kernel's follows.
 #[tokio::test]
 async fn a_confirmed_sign_in_of_a_built_in_app_needs_no_second_card() {
+    crate::test_support::isolated_env_test!();
     for built_in in [true, false] {
         let machine = Machine::with_app(letters(), built_in);
         let state = machine.router.runtime_state();
@@ -633,6 +642,7 @@ fn unreachable(ended: &Value) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Mail bundled in apps/mail/test-bundle and the built App worker"]
 async fn an_agent_adds_an_account_to_the_real_mail_without_a_card() {
+    crate::test_support::isolated_env_test!();
     let mut machine = Machine::new(json!({}));
     let state = machine.router.runtime_state();
     let apps = machine.root.join("apps");
@@ -771,6 +781,7 @@ async fn an_agent_adds_an_account_to_the_real_mail_without_a_card() {
 
 #[tokio::test]
 async fn card_276_mail_sign_in_needs_no_pre_card_and_locked_vault_still_refuses() {
+    crate::test_support::isolated_env_test!();
     // 1. Mail's declared mail_sign_in action must NOT carry a pre-sign-in confirmationView,
     // and its manifest group must start at Allow.
     let ui_actions_bytes =
