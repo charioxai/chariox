@@ -18,13 +18,18 @@ test("row 2476: phoneMaterial masks Room pane corners via ::after so .agent-pane
   )
   assert.match(
     phoneMaterial,
-    /\.room-workspace\s+\.agent-pane\s*\{[^}]*corner-shape:\s*round;[^}]*border-radius:\s*0;[^}]*border-width:\s*0;[^}]*padding:\s*var\(--px\);/,
-    "phone .agent-pane must not clip scrolling children with border-radius or non-round corner-shape",
+    /\.room-workspace\s+\.agent-pane\s*\{[^}]*corner-shape:\s*round;[^}]*border-radius:\s*0;[^}]*border-width:\s*0;[^}]*padding:\s*var\(--px\);[^}]*box-shadow:\s*none\s*!important;/,
+    "phone .agent-pane must not clip scrolling children with border-radius or non-round corner-shape or cast a square outer shadow",
   )
   assert.match(
     phoneMaterial,
-    /\.room-workspace\s+\.agent-pane\s*>\s*\.agent-head\s*\{[^}]*border-top-left-radius:\s*calc\(var\(--agent-pane-radius\)\s*-\s*var\(--px\)\);[^}]*border-top-right-radius:\s*calc\(var\(--agent-pane-radius\)\s*-\s*var\(--px\)\);[^}]*corner-shape:\s*var\(--cut,\s*round\);/,
-    "phone .agent-head must keep inner top corner radius so its fill does not bleed behind ::after's curved border",
+    /\.room-workspace\s+\.agent-pane\s*>\s*\.agent-head\s*\{[^}]*border-radius:\s*var\(--agent-pane-radius\);[^}]*border-bottom-left-radius:\s*0;[^}]*border-bottom-right-radius:\s*0;[^}]*corner-shape:\s*var\(--cut,\s*round\);/,
+    "phone .agent-head must apply full --agent-pane-radius shorthand (clearing bottom corners) so multi-value and elliptical / --pane-curve tokens parse validly",
+  )
+  assert.doesNotMatch(
+    phoneMaterial,
+    /calc\([^)]*--agent-pane-radius/,
+    "never wrap --agent-pane-radius in calc() because 6 built-in themes define multi-value or elliptical border-radius shorthands",
   )
   assert.match(
     phoneMaterial,

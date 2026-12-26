@@ -124,6 +124,7 @@ export const phoneMaterial = `
     border-radius: 0;
     border-width: 0;
     padding: var(--px);
+    box-shadow: none !important;
   }
   ${shell} .room-workspace .agent-pane.pane-active {
     padding: var(--line-2);
@@ -133,8 +134,10 @@ export const phoneMaterial = `
     padding: var(--px);
   }
   ${shell} .room-workspace .agent-pane > .agent-head {
-    border-top-left-radius: calc(var(--agent-pane-radius) - var(--px));
-    border-top-right-radius: calc(var(--agent-pane-radius) - var(--px));
+    /* Apply the full shorthand (never calc()) so multi-value and elliptical / --pane-curve tokens stay valid. */
+    border-radius: var(--agent-pane-radius);
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
     corner-shape: var(--cut, round);
   }
   /* !important on box-shadow overrides prototype-styles.ts's global .terminal-os *::after box-shadow: none !important reset. */
@@ -157,7 +160,9 @@ export const phoneMaterial = `
   ${shell} .window-frame:not(.focused) .room-workspace .agent-pane.pane-active::after {
     border: var(--rule);
   }
-  ${shell} .room-workspace .strip-over .agent-pane::after {
+  ${shell} .room-workspace .strip-over .agent-pane::after,
+  ${shell} .window-frame:not(.focused) .room-workspace .strip-over .agent-pane.pane-active::after,
+  ${shell} .room-workspace :is(.strip-single, .strip-full, .assistants-thread-host).strip-over .agent-pane.pane-active::after {
     border-color: transparent;
   }
   ${shell} .phone-floating :is(.assistants-thread-host, .agent-pane, .agent-pane.pane-active, .agent-terminal.ap, .ap-body) {
