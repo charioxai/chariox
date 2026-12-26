@@ -208,6 +208,18 @@ export function createStreamingDictationCapture(params: {
     }
   }
 
+  const readBatchTail = async (promise: Promise<Uint8Array>): Promise<Uint8Array> => {
+    try {
+      return await promise
+    } catch (error) {
+      // Stopping MediaRecorder before its first decodable timeslice (e.g. a quick tap-stop) yields an
+      // empty or header-only Blob whose decodeAudioData rejects with EncodingError. Preserve genuine
+      // recorder/service errors while treating an undecodable empty tail as zero tail bytes.
+      if (error instanceof DictationRecorderError || error instanceof DictationServiceError) throw error
+      return new Uint8Array(0)
+    }
+  }
+
   const handleLevel = (level: number) => {
     if (!live || stopRequested) return
     sawDirectLevel = true
@@ -333,14 +345,14 @@ export function createStreamingDictationCapture(params: {
         await capturePromise
         if (captureError !== null || !live) return
 
-        // If Stop arrived before status() returned (or during recorder handoff), switch the mic off at once;
+        // If Stop arrived before status() returned, switch the mic off at once;
         // transcribe kept audio if >= 0.3 s was recorded, otherwise end quietly without opening a session or error.
         const endQuietlyIfStoppedShort = async (): Promise<boolean> => {
           if (!stopRequested) return false
           stopActiveRecorderNow()
           let keptBytes = totalPcmBytes
           if (usedBatchRecording && batchTailPromise) {
-            const tail = await batchTailPromise
+            const tail = await readBatchTail(batchTailPromise)
             if (!live) return true
             batchTailPromise = Promise.resolve(tail)
             keptBytes += tail.byteLength
@@ -364,28 +376,12 @@ export function createStreamingDictationCapture(params: {
         }
         if (await endQuietlyIfStoppedShort()) return
 
-        // Follow the service status() actually answered with, keeping any early PCM already buffered in pendingPcm.
-        const wantsBatch = (isCompactPhoneViewport() || status.service !== "local") && !handoff
-        if (!stopRequested && wantsBatch && !usedBatchRecording) {
-          const previousLive = liveRecording
-          liveRecording = null
-          if (previousLive) {
-            try { await previousLive.stop() } catch { /* fall through cleanly to batch capture */ }
-          }
-          if (!live) return
-          if (!stopRequested) {
-            const begun = await recorder.begin(pushChunk, handleLevel)
-            if (!live) {
-              begun.abort()
-              return
-            }
-            usedBatchRecording = true
-            batchRecording = begun
-            if (stopRequested) stopActiveRecorderNow()
-          }
-          if (await endQuietlyIfStoppedShort()) return
-        }
-        const bridgeRef = !usedBatchRecording ? options.speakerBridgeRef : undefined
+        // Keep the already-running desktop live capture active through status() for both local and remote
+        // services so cloud turns never stop and re-open the microphone mid-utterance. Phone viewports
+        // already start in batch capture on tap (startBatch above) and stay on that path.
+        const bridgeRef = !usedBatchRecording && (status.service === "local" || Boolean(handoff))
+          ? options.speakerBridgeRef
+          : undefined
         if (bridgeRef) {
           bargeInController = createConversationBargeInController({
             isSpeaking: () => {
@@ -440,7 +436,7 @@ export function createStreamingDictationCapture(params: {
         if (usedBatchRecording) {
           const tailPromise = batchTailPromise
           batchTailPromise = null
-          let tail = tailPromise ? await tailPromise : new Uint8Array(0)
+          let tail = tailPromise ? await readBatchTail(tailPromise) : new Uint8Array(0)
           if (!live) return
           const remaining = Math.max(0, maxAudioBytes - totalPcmBytes) & ~1
           if (tail.byteLength > remaining) {

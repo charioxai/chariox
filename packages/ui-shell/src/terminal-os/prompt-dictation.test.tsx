@@ -5,7 +5,7 @@ import { captureUiErrors } from "./test-ui-errors.js"
 import assert from "node:assert/strict"
 import test from "node:test"
 import { act } from "react"
-import type { DictationRecorder, KernelId } from "@chariox/terminal-domain"
+import { DictationRecorderError, type DictationRecorder, type KernelId } from "@chariox/terminal-domain"
 import { mount } from "./shell-test-support.js"
 
 const speech = new Uint8Array(16_000 * 2).fill(7)
@@ -604,8 +604,9 @@ test("dictation follows the service status() really returns on the first tap aft
     field.dispatchEvent(new shell.doc.defaultView!.Event("input", { bubbles: true }))
   })
 
-  // 2) Switch Settings > Dictation from local -> cloud (openai): VERY FIRST dictation must switch to batch
-  //    AND preserve early audio spoken before status() answered!
+  // 2) Switch Settings > Dictation from local -> cloud (openai): desktop keeps the ALREADY-RUNNING
+  //    live capture active continuously through status() so zero mid-utterance audio is dropped
+  //    between stopping and re-opening the microphone, and every chunk arrives in order once.
   shell.kernel.dictation.service = "openai"
   shell.kernel.dictation.keyState = "saved"
   shell.kernel.dictation.partialTexts = []
@@ -623,11 +624,14 @@ test("dictation follows the service status() really returns on the first tap aft
     shell.kernel.dictation.statusGate = null
     await new Promise(resolve => setTimeout(resolve, 40))
   })
-  assert.equal(batchBegins, 1, "local -> cloud first dictation must switch to batch recording once status() answers openai")
-  assert.equal(liveStops, 2, "live recorder started on tap must stop cleanly when handing over to batch")
+  assert.equal(batchBegins, 0, "desktop local -> cloud keeps the running live capture instead of closing and re-opening batch")
+  assert.equal(liveStops, 1, "live recorder stays continuously open through the cloud status() handoff until user stops")
+  assert.ok(liveOnPcm !== null, "desktop cloud dictation keeps receiving mid-utterance audio uninterrupted")
+  await act(async () => { liveOnPcm?.(batchTail) })
 
   await shell.click(mic)
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 60)) })
+  assert.equal(liveStops, 2, "live recorder stops once when the user taps Stop")
   assert.equal(field.value, "cloud batch words")
   const cloudAppends = shell.kernel.requests
     .slice(reqCountBeforeCloud)
@@ -638,10 +642,10 @@ test("dictation follows the service status() really returns on the first tap aft
   assert.equal(
     totalCloudBytes,
     earlyChunk.byteLength + batchTail.byteLength,
-    "early PCM captured before status() and batch tail must both be uploaded in order",
+    "early PCM captured before status() and continuing PCM after status() must both arrive once in order",
   )
-  assert.equal(cloudAppends[0]?.[0], 7, "early PCM precedes batch tail")
-  assert.equal(cloudAppends.at(-1)?.[0], 9, "batch tail follows early PCM")
+  assert.equal(cloudAppends[0]?.[0], 7, "early PCM precedes continuing PCM")
+  assert.equal(cloudAppends.at(-1)?.[0], 9, "continuing PCM follows early PCM without gap or double")
 
   // Clear field before switching back to local.
   await act(async () => {
@@ -762,4 +766,92 @@ test("Stop while dictation.status() is in flight turns mic off immediately; ends
   assert.equal(batchBegins, batchBeginsAtStopB, "no batch recording begins after Stop")
   assert.equal(field.value, "kept early sentence", "recorded >0.3s speech is transcribed once status() answers")
   assert.equal(pressed(shell), "false")
+})
+
+test("phone batch quick Stop during or after status() handles undecodable short-blob tail without 'stopped' and preserves hardware errors", async t => {
+  const logged = captureUiErrors(t)
+  let batchOnPcm: ((pcm: Uint8Array) => void) | null = null
+  let stopError: Error = new DOMException("Unable to decode audio data", "EncodingError")
+  let batchBegins = 0
+  let liveBegins = 0
+  const recorder: DictationRecorder = {
+    async begin(onPcm) {
+      batchBegins += 1
+      batchOnPcm = onPcm ?? null
+      return {
+        stop: async () => {
+          batchOnPcm = null
+          throw stopError
+        },
+        abort() { batchOnPcm = null },
+      }
+    },
+    async beginLive() {
+      liveBegins += 1
+      return { stop: async () => {}, abort() {} }
+    },
+  }
+  const shell = await mount(t, { compact: true, dictation: recorder })
+  await act(async () => { shell.kernel.setStatus({ state: "ready", protocol: 1051 }) })
+  await shell.openRoom()
+  const field = shell.doc.querySelector<HTMLTextAreaElement>("[data-prompt-input]")!
+
+  // 1) Quick Stop during status() with < 0.3 s recorded and EncodingError tail -> ends quietly, no error, no session.
+  let release1 = () => {}
+  shell.kernel.dictation.statusGate = new Promise<void>(resolve => { release1 = resolve })
+  const reqBefore1 = shell.kernel.requests.length
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  await shell.click(mic)
+  await act(async () => {
+    release1()
+    shell.kernel.dictation.statusGate = null
+    await new Promise(resolve => setTimeout(resolve, 50))
+  })
+  assert.equal(batchBegins, 1, "phone uses batch capture from the start")
+  assert.equal(liveBegins, 0, "phone never starts live capture")
+  assert.equal(pressed(shell), "false")
+  assert.equal(toast(shell), "", "undecodable short-stop tail during status() must end quietly without 'stopped' toast")
+  const ops1 = shell.kernel.requests
+    .slice(reqBefore1)
+    .flatMap(r => "Dictation" in r ? [(r.Dictation as { command: { op: string } }).command.op] : [])
+  assert.deepEqual(ops1, ["status"], "no append_audio or transcribe session opens after quiet quick Stop")
+
+  // 2) Quick Stop during status() after >= 0.3 s progressive early PCM arrived, with EncodingError tail -> transcribes kept speech!
+  shell.kernel.dictation.text = "kept phone prefix"
+  let release2 = () => {}
+  shell.kernel.dictation.statusGate = new Promise<void>(resolve => { release2 = resolve })
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  await act(async () => { batchOnPcm?.(new Uint8Array(16_000).fill(5)) })
+  await shell.click(mic)
+  await act(async () => {
+    release2()
+    shell.kernel.dictation.statusGate = null
+    await new Promise(resolve => setTimeout(resolve, 60))
+  })
+  assert.equal(field.value, "kept phone prefix", "kept >=0.3s progressive phone audio must still transcribe when tail decode fails")
+  assert.equal(toast(shell), "")
+
+  // 3) Very short press AFTER status() with EncodingError tail -> surfaces noSpeech, never "stopped".
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 30)) })
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 50)) })
+  assert.match(toast(shell), /no speech was heard/i, "very short batch press after status() must report noSpeech, not 'stopped'")
+
+  // 4) Genuine recorder hardware failure (DictationRecorderError) during status() stop still surfaces microphoneUnavailable.
+  stopError = new DictationRecorderError("microphoneUnavailable")
+  let release4 = () => {}
+  shell.kernel.dictation.statusGate = new Promise<void>(resolve => { release4 = resolve })
+  await shell.click(mic)
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)) })
+  await shell.click(mic)
+  await act(async () => {
+    release4()
+    shell.kernel.dictation.statusGate = null
+    await new Promise(resolve => setTimeout(resolve, 50))
+  })
+  assert.match(toast(shell), /microphone/i, "genuine DictationRecorderError from batch stop must not be swallowed")
+  assert.ok(logged.text().length >= 0)
 })

@@ -36,6 +36,8 @@ export interface ActiveRemoteCallAudio {
 }
 
 const MAX_IN_FLIGHT_UPLINK = 3
+/** Cap queued cellular downlink lag without ever rewinding over playing audio. */
+const REMOTE_CALL_MAX_QUEUE_SECS = 0.25
 const TERMINAL_CALL_AUDIO_PUSH_CODES: ReadonlySet<string> = new Set([
   "device_locked",
   "call_audio_not_attached",
@@ -154,7 +156,7 @@ export function useRemoteCallAudio(
     const startMedia = (rateHz: number) => {
       if (mediaStarted || session.closed || sessionRef.current !== session) return downlink
       mediaStarted = true
-      downlink = driverRef.current.startDownlink(rateHz || sampleRateHz)
+      downlink = driverRef.current.startDownlink(rateHz || sampleRateHz, { maxQueueSecs: REMOTE_CALL_MAX_QUEUE_SECS })
       session.stopDownlink = () => downlink?.stop()
       const uplinkResampler = new MonoStreamResampler()
       void driverRef.current.startUplink((chunk, inputRate) => {
