@@ -188,8 +188,8 @@ if [[ "$LEAVE_CLEAN" == "1" ]]; then
   REMOTE_ARGS="$REMOTE_ARGS --leave-clean"
 fi
 
-"$SSH_HELPER" "systemd-run --user --unit='$UNIT' --property=StandardOutput=file:'$REMOTE_DIR/run.stdout' --property=StandardError=file:'$REMOTE_DIR/run.stderr' $REMOTE_ARGS"
 UNIT_STARTED="1"
+"$SSH_HELPER" "systemd-run --user --unit='$UNIT' --property=StandardOutput=file:'$REMOTE_DIR/run.stdout' --property=StandardError=file:'$REMOTE_DIR/run.stderr' $REMOTE_ARGS"
 
 POLL_INTERVAL="${CHARIOX_SETUP_LIFECYCLE_POLL_SECONDS:-10}"
 POLL_FAIL_LIMIT="${CHARIOX_SETUP_LIFECYCLE_SSH_FAIL_LIMIT:-6}"
