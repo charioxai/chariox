@@ -411,6 +411,7 @@ class KioskScreenTests(unittest.TestCase):
             self.assertEqual(len(talks), 1)
             self.assertEqual((ctrl.screen_off, ctrl.display_off), (False, False))
             self.assertTrue(ctrl.cover_visible, "the unlocked screen must not show")
+            ctrl.on_page_lit(True, 10.6)
             self.assertEqual(ctrl.on_page_shows((True, False), 10.6), "drawn")
             self.assertEqual(ctrl.on_cover_release_timeout(10.7), "hide_cover")
 
@@ -425,6 +426,7 @@ class KioskScreenTests(unittest.TestCase):
             self.assertNotIn("display_off", events)
             self.assertFalse(ctrl.screen_off)
             self.assertTrue(ctrl.cover_visible)
+            ctrl.on_page_lit(True, 10.7)
             self.assertEqual(ctrl.on_page_shows((True, False), 10.7), "drawn")
 
         # The machine locks a phone without a PIN too, and its word can come after the second press.
@@ -439,6 +441,7 @@ class KioskScreenTests(unittest.TestCase):
                 ctrl.on_lock_changed(True, False, 10.4)
                 self.assertNotIn("display_off", events)
                 self.assertFalse(ctrl.screen_off)
+                ctrl.on_page_lit(True, 10.6)
                 self.assertEqual(ctrl.on_page_shows((True, False), 10.6), "drawn")
                 self.assertEqual(ctrl.on_cover_release_timeout(10.7), "hide_cover")
 
@@ -894,6 +897,7 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(scheduled[-1], ("schedule", 7.0))
         self.assertEqual(ctrl.on_page_shows((False, False), 35.1), "cover_again")
         self.assertTrue(ctrl.cover_visible)
+        ctrl.on_page_lit(True, 35.2)
         self.assertEqual(ctrl.on_page_shows((True, False), 35.2), "drawn")
         self.assertEqual(ctrl.on_cover_release_timeout(35.3), "hide_cover")
         self.assertEqual(ctrl.on_idle_timeout(42.3), "blank")
@@ -905,6 +909,7 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_lock_changed(True, True, 1.0)
         ctrl.on_page_shows((True, False), 1.2)
         self.assertEqual(ctrl.on_touch(True, 5.0), "wake")
+        ctrl.on_page_lit(True, 5.2)
         ctrl.on_cover_release_timeout(5.0 + ks.NEUTRAL_AFTER_SECS)
         self.assertFalse(ctrl.cover_visible)
         events.clear()
@@ -943,8 +948,10 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_page_shows((True, False), 1.2)
         ctrl.on_call_state(True, False, 10.0)
         self.assertTrue(ctrl.cover_visible)
-        self.assertEqual(ctrl.on_call_state(False, True, 10.1), "drawn")
-        self.assertEqual(ctrl.on_cover_release_timeout(10.1 + releases[-1][1]), "hide_cover")
+        self.assertEqual(ctrl.on_call_state(False, True, 10.1), "hold_awake")
+        self.assertTrue(ctrl.cover_visible, "the lock screen is still the black one of the dark display")
+        ctrl.on_page_lit(True, 10.3)
+        self.assertEqual(ctrl.on_cover_release_timeout(10.3 + releases[-1][1]), "hide_cover")
 
     def test_row_1880_waking_during_a_call_shows_the_drawn_lock_screen_at_once(self):
         ctrl, _events, _scheduled, releases = self._awake_on_drawn_lock_screen()
@@ -963,6 +970,7 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_lock_changed(True, True, 5.0)
         self.assertFalse(ctrl.screen_off)
         self.assertTrue(ctrl.cover_visible)
+        ctrl.on_page_lit(True, 5.3)
         self.assertEqual(ctrl.on_page_shows((True, False), 5.3), "drawn")
         self.assertEqual(ctrl.on_cover_release_timeout(5.3 + releases[-1][1]), "hide_cover")
         self.assertIsNone(ctrl.on_idle_timeout(60.0))
@@ -997,6 +1005,7 @@ class KioskScreenTests(unittest.TestCase):
 
     def test_row_1884_a_caller_who_gives_up_leaves_the_lock_screen(self):
         ctrl, _events, releases = self._locked_while_it_rings((False, False))
+        ctrl.on_page_lit(True, 2.3)
         ctrl.on_page_shows((True, False), 2.3)
         self.assertEqual(ctrl.on_call_state(False, False, 2.6), "drawn")
         self.assertEqual(ctrl.on_cover_release_timeout(2.6 + releases[-1][1]), "hide_cover")
@@ -1015,6 +1024,7 @@ class KioskScreenTests(unittest.TestCase):
         self.assertFalse(ctrl.cover_visible)
         ctrl.on_lock_changed(True, True, 4.1)
         self.assertTrue(ctrl.cover_visible)
+        ctrl.on_page_lit(True, 4.3)
         self.assertEqual(ctrl.on_page_shows((True, False), 4.3), "drawn")
         self.assertEqual(ctrl.on_cover_release_timeout(4.3 + releases[-1][1]), "hide_cover")
         self.assertEqual(ctrl.on_idle_timeout(12.0), "blank")
@@ -1072,12 +1082,14 @@ class KioskScreenTests(unittest.TestCase):
             ctrl.on_cover_release_timeout(late)
             self.assertTrue(ctrl.cover_visible, f"covered at {late}")
         self.assertNotIn("hide_cover", events)
+        ctrl.on_page_lit(True, 26.0)
         self.assertEqual(ctrl.on_page_shows((True, False), 26.0), "drawn")
         self.assertEqual(ctrl.on_cover_release_timeout(26.0 + releases[-1][1]), "hide_cover")
         self.assertFalse(ctrl.cover_visible)
 
     def test_row_1617_cover_goes_as_soon_as_the_lock_screen_is_drawn(self):
         ctrl, _events, releases = self._woken_after_lock()
+        ctrl.on_page_lit(True, 11.3)
         self.assertEqual(ctrl.on_page_shows((True, False), 11.3), "drawn")
         self.assertLess(releases[-1][1], 0.1)
         self.assertEqual(ctrl.on_cover_release_timeout(11.4), "hide_cover")
@@ -1108,6 +1120,7 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_call_ringing(False, 14.0)
         self.assertEqual(ctrl.on_page_shows((False, False), 14.1), "cover_again")
         self.assertTrue(ctrl.cover_visible)
+        ctrl.on_page_lit(True, 14.3)
         self.assertEqual(ctrl.on_page_shows((True, False), 14.3), "drawn")
 
     def test_row_1617_a_silent_page_leaves_a_neutral_picture_and_the_phone_goes_dark_later(self):
@@ -1137,6 +1150,7 @@ class KioskScreenTests(unittest.TestCase):
         ctrl.on_page_shows((False, False), 12.6)
         self.assertIsNone(ctrl.on_cover_release_timeout(12.8))
         self.assertTrue(ctrl.cover_visible)
+        ctrl.on_page_lit(True, 12.9)
         self.assertEqual(ctrl.on_page_shows((True, False), 12.9), "drawn")
 
     def test_row_1617_a_page_without_marks_or_loaded_anew_leaves_the_cover_to_the_clock(self):
@@ -1145,6 +1159,13 @@ class KioskScreenTests(unittest.TestCase):
         ctrl, _events, releases = self._woken_after_lock()
         ctrl.on_page_shows(None, 11.5)
         self.assertEqual(ctrl.on_cover_release_timeout(11.5 + releases[-1][1]), "hide_cover")
+
+    def test_row_2382_the_lit_mark_is_read_from_the_page_title(self):
+        watcher = ks.ToplevelWatcher()
+        watcher._drain = lambda: True
+        for title, want in (("Chariox\u2061\u2062", False), ("Chariox\u2061\u2062\u206b", True), ("Sign in\u206b", False)):
+            watcher._handles = {1: {"title": title, "done": True}}
+            self.assertEqual(watcher.page_lit(), want, title)
 
     def test_row_1617_the_marks_are_read_from_the_page_title(self):
         watcher = ks.ToplevelWatcher()
@@ -1243,6 +1264,72 @@ class KioskScreenTests(unittest.TestCase):
         self.assertEqual(ctrl.on_cover_release_timeout(22.0 + releases[-1][1]), "hide_cover")
         self.assertEqual(told, ["1"])
 
+    def _dark_and_locked(self):
+        """The page drew its lock screen before the display went off, and since then that one is black."""
+        shown = []
+        ctrl, events, _scheduled, releases = self._make_controller(show_neutral=shown.append)
+        ctrl.on_page_shows((False, False), 1.0)
+        ctrl.on_lock_changed(True, True, 2.0)
+        ctrl.on_page_shows((True, False), 2.1)
+        self.assertTrue(ctrl.display_off)
+        events.clear()
+        return ctrl, events, releases, shown
+
+    def test_row_2382_after_a_call_the_clock_stays_until_the_page_is_lit(self):
+        for how in ("declined", "answered", "given up"):
+            with self.subTest(how):
+                ctrl, events, releases, shown = self._dark_and_locked()
+                ctrl.on_call_ringing(True, 20.0)
+                self.assertEqual(ctrl.on_cover_release_timeout(20.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+                if how == "answered":
+                    ctrl.on_call_state(False, True, 22.0)
+                self.assertEqual(ctrl.on_call_state(False, False, 25.0), "arm_idle")
+                self.assertIs(shown[-1], False, "the clock at once")
+                # Title events of a page that has not drawn anything new change nothing.
+                ctrl.on_page_shows((True, False), 25.1)
+                self.assertIsNone(ctrl.on_cover_release_timeout(30.0))
+                self.assertTrue(ctrl.cover_neutral)
+                self.assertNotIn("hide_cover", events)
+                ctrl.on_page_lit(True, 31.0)
+                self.assertEqual(ctrl.on_cover_release_timeout(31.0 + releases[-1][1]), "hide_cover")
+                self.assertEqual(events[-1], "hide_cover")
+
+    def test_row_2382_a_call_given_up_before_the_page_has_drawn_leaves_the_clock(self):
+        ctrl, events, _releases, shown = self._dark_and_locked()
+        ctrl.on_call_ringing(True, 20.0)
+        ctrl.on_call_ringing(False, 20.4)
+        self.assertEqual(ctrl.on_cover_release_timeout(20.0 + ks.NEUTRAL_AFTER_SECS), "neutral")
+        self.assertEqual(shown, [False])
+        self.assertNotIn("hide_cover", events)
+
+    def test_row_2382_the_clock_takes_the_power_key_and_a_new_call(self):
+        ctrl, _events, _releases, shown = self._dark_and_locked()
+        ctrl.on_call_ringing(True, 20.0)
+        ctrl.on_cover_release_timeout(20.0 + ks.NEUTRAL_AFTER_SECS)
+        ctrl.on_call_ringing(False, 22.0)
+        self.assertEqual(ctrl.on_call_ringing(True, 23.0), "hold_cover")
+        self.assertIs(shown[-1], True)
+        ctrl.on_call_ringing(False, 24.0)
+        self.assertIs(shown[-1], False)
+        ctrl.on_power_key(1, 25.0)
+        self.assertEqual(ctrl.on_power_key(0, 25.1), "blank")
+        ctrl.on_cover_committed(25.2)
+        self.assertTrue(ctrl.display_off)
+
+    def test_row_2382_a_wake_shows_the_page_as_early_as_before_and_the_clock_when_it_stays_black(self):
+        for lit in (True, False):
+            with self.subTest(lit=lit):
+                ctrl, events, releases, shown = self._dark_and_locked()
+                ctrl.on_power_key(1, 20.0)
+                self.assertEqual(ctrl.on_power_key(0, 20.1), "wake")
+                uncovered = 20.1 + ks.WAKE_ABSORB_SECS
+                self.assertEqual(ctrl.on_cover_release_timeout(uncovered), "hide_cover")
+                self.assertEqual(releases[-1], ("schedule", ks.NEUTRAL_AFTER_SECS))
+                if lit:
+                    ctrl.on_page_lit(True, uncovered + 0.3)
+                late = ctrl.on_cover_release_timeout(uncovered + ks.NEUTRAL_AFTER_SECS)
+                self.assertEqual(late, None if lit else "neutral")
+                self.assertEqual((ctrl.cover_visible, shown), (not lit, [] if lit else [False]))
     def test_row_1546_a_late_ringing_screen_is_never_preceded_by_what_the_page_showed_before(self):
         # A page that was busy in the dark says that its lock screen is drawn while the glass still has the open screen.
         for answered_late in (True, False):
@@ -1259,8 +1346,9 @@ class KioskScreenTests(unittest.TestCase):
                     self.assertEqual(told, ["1"])
                 else:
                     # The call ends before the page draws it: the lock screen comes.
-                    self.assertEqual(ctrl.on_call_state(False, False, 21.4), "drawn")
-                    self.assertEqual(ctrl.on_cover_release_timeout(21.4 + releases[-1][1]), "hide_cover")
+                    self.assertEqual(ctrl.on_call_state(False, False, 21.4), "arm_idle")
+                    ctrl.on_page_lit(True, 21.6)
+                    self.assertEqual(ctrl.on_cover_release_timeout(21.6 + releases[-1][1]), "hide_cover")
                     self.assertEqual(told, [])
 
     def test_row_2353_the_display_goes_off_once_the_lock_screen_is_drawn_under_the_cover(self):
@@ -1293,6 +1381,7 @@ class KioskScreenTests(unittest.TestCase):
 
     def test_row_2353_the_same_word_read_again_does_not_postpone_the_cover(self):
         ctrl, _events, releases = self._woken_after_lock()
+        ctrl.on_page_lit(True, 11.5)
         self.assertEqual(ctrl.on_page_shows((True, False), 11.5), "drawn")
         due = 11.5 + releases[-1][1]
         for again in range(1, 4):
@@ -1414,11 +1503,14 @@ class KioskScreenTests(unittest.TestCase):
             def page_listens(self):
                 return False
 
+            def page_lit(self):
+                return False
         guard = ks.ScreenGuard.__new__(ks.ScreenGuard)
         guard._GLib, guard._page = FakeGLib, FakePage()
         guard.controller = type("C", (), {
             "on_page_shows": lambda _self, report, _now: reports.append(report),
             "on_page_listens": lambda *_: None,
+            "on_page_lit": lambda *_: None,
         })()
         self.assertFalse(guard._watch_page())
         self.assertTrue(guard._page_says(5, FakeGLib.IOCondition.IN))

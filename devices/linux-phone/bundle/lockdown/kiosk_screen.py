@@ -501,6 +501,10 @@ class ScreenController:
         # The page still said "lock screen" when the phone was unlocked: it has yet to draw the unlocked screen.
         self._page_lock_is_old = False
         self.cover_neutral = False
+        # The page's lock screen is lit. While the display is off the page draws it black, and a page that hangs leaves it so.
+        self.page_lit = False
+        # The cover has waited for the page: only a lit page takes its place now.
+        self._cover_held = False
         self._uncovered_for_call = False
         self._pending_power_off = False
         # Until when this lock may keep the display on for the page's lock screen.
@@ -530,7 +534,9 @@ class ScreenController:
         if self.page_call or self.ring_drawn:
             return False
         # Only a ringing call needs its own screen. A running one may be on the lock screen or behind it.
-        return self.ringing_in or not self._lock_paint_confirmed
+        if self.ringing_in or not self._lock_paint_confirmed:
+            return True
+        return self._cover_held and not self.page_lit
 
     def _note_ring_screen(self):
         """Tells the ring program once for each call that its Answer button is visible: drawn, uncovered and lit."""
@@ -542,6 +548,7 @@ class ScreenController:
 
     def _hold_for_page(self, now):
         """Keeps the cover up until the page reports; a page that stays silent leaves a neutral picture, not black."""
+        self._cover_held = True
         self._cover_release_deadline = now + NEUTRAL_AFTER_SECS
         self._schedule_cover_release(NEUTRAL_AFTER_SECS)
 
@@ -602,8 +609,28 @@ class ScreenController:
                 return
             self.display_off = True
 
+    def _uncover(self, now):
+        """Nothing of the unlocked screen is left on the glass. A lock screen that is still black gets as long to light up
+        as a covered page gets to answer; then the clock covers it."""
+        self._hide_cover_now()
+        self._arm_idle(now)
+        if self.locked and self.page_reports and not self.page_lit:
+            self._cover_release_deadline = now + NEUTRAL_AFTER_SECS
+            self._schedule_cover_release(NEUTRAL_AFTER_SECS)
+
+    def _cover_black_page(self, now):
+        if not self.locked or self.screen_off or not self.page_reports or self.page_lit or self.page_call or self.ring_drawn:
+            return None
+        self.cover_visible = True
+        self.cover_committed = False
+        self._cover_held = True
+        self._show_cover()
+        self._go_neutral(now)
+        return "neutral"
+
     def _hide_cover_now(self):
         self._cancel_release()
+        self._cover_held = False
         if self.cover_visible:
             self.cover_visible = False
             self.cover_committed = False
@@ -621,6 +648,7 @@ class ScreenController:
         self._disarm_idle()
         self._cancel_release()
         self.screen_off = True
+        self._cover_held = False
         self._uncovered_for_call = False
         if self.cover_neutral:
             self.cover_neutral = False
@@ -664,8 +692,7 @@ class ScreenController:
             self._panel_lit = self._set_display_power(True) is not False
 
         if not hold_cover:
-            self._hide_cover_now()
-            self._arm_idle(now)
+            self._uncover(now)
             return
 
         absorb_until = now + (self.wake_absorb_secs if absorb_touch else 0.0)
@@ -686,11 +713,13 @@ class ScreenController:
         self._schedule_cover_release(max(0.0, release_at - now))
 
     def on_cover_release_timeout(self, now):
-        if not self.cover_visible or self._cover_release_deadline is None:
+        if self._cover_release_deadline is None:
             return None
         if now + 1e-6 < self._cover_release_deadline:
             return None
         self._cover_release_deadline = None
+        if not self.cover_visible:
+            return self._cover_black_page(now)
         if self.screen_off:
             if not self._pending_power_off:
                 return None
@@ -706,8 +735,7 @@ class ScreenController:
         elif self.locked:
             self._lock_paint_confirmed = True
         self._lock_pending = False
-        self._hide_cover_now()
-        self._arm_idle(now)
+        self._uncover(now)
         return "hide_cover"
 
     def on_lock_screen_painted(self, now):
@@ -719,8 +747,7 @@ class ScreenController:
             return "confirmed"
         remaining = max(0.0, self._absorb_until - now)
         if remaining <= 1e-6:
-            self._hide_cover_now()
-            self._arm_idle(now)
+            self._uncover(now)
             return "hide_cover"
         self._cover_release_deadline = now + remaining
         self._schedule_cover_release(remaining)
@@ -762,6 +789,14 @@ class ScreenController:
             return None
         self._release_when_drawn(now)
         return "drawn"
+
+    def on_page_lit(self, lit, now):
+        """The page's word that its lock screen is lit, not the black one of a display that is off."""
+        if lit == self.page_lit:
+            return
+        self.page_lit = lit
+        if lit and self._cover_held and self.locked and not self.screen_off and not self._waits_for_page():
+            self._release_when_drawn(now)
 
     def on_page_listens(self, listens, now):
         """The page's word that its lock screen shows "Listening"."""
@@ -1147,6 +1182,7 @@ class ScreenGuard:
         self._page_source = None
         report = self._page.glass_report()
         fd = self._page.fileno()
+        self.controller.on_page_lit(self._page.page_lit(), time.monotonic())
         self.controller.on_page_shows(report, time.monotonic())
         self.controller.on_page_listens(self._page.page_listens(), time.monotonic())
         if fd is None:
@@ -1164,6 +1200,7 @@ class ScreenGuard:
         if self._page.fileno() != fd:
             self._watch_page()
             return False
+        self.controller.on_page_lit(self._page.page_lit(), time.monotonic())
         self.controller.on_page_shows(report, time.monotonic())
         self.controller.on_page_listens(self._page.page_listens(), time.monotonic())
         return True

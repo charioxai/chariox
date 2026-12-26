@@ -73,8 +73,10 @@ const run = {
     document.body.style.background = "#234"
     document.body.innerHTML = `<img alt="" width="1" height="1" elementtiming="${id}" src="${point}">`
     await shown(id)
-    document.title = "Chariox\u2061\u2062"
+    document.title = "Chariox\u2061\u2062\u206b"
   },
+  // As a page draws its lock screen while the display is off.
+  black: async () => { document.body.style.background = "#000"; document.body.innerHTML = ""; document.title = "Chariox\u2061\u2062" },
   // Says that its lock screen is drawn while the glass still has the open screen, and then nothing more.
   hang: async () => { document.title = "Chariox\u2061\u2062" },
   open: async () => { document.body.style.background = "#fff"; document.body.innerHTML = moving; document.title = "Chariox\u2061" },
@@ -227,6 +229,35 @@ def call_a_page_that_hangs(phone):
         time.sleep(0.05)
     check("the open screen never shows while the page hangs", seen_open == 0)
     check("its own picture does", glass().getbbox())
+    phone.change(CALL, "State", ENDED)
+
+
+def the_clock_after_a_call_on_a_black_page(phone, guard):
+    """The page hangs with the black lock screen of a dark display: the clock stays from the end of the call until the page is lit."""
+    page("open")
+    wait_for("the page is done", lambda: seen["done"] == step["id"])
+    lock(False)
+    wait_for("the phone is open", lambda: not dark())
+    time.sleep(0.2)
+    lock_phone()
+    page("black")
+    wait_for("the page is black", lambda: seen["done"] == step["id"])
+    time.sleep(0.5)
+    phone.change(CALL, "State", RINGING)
+    wait_for("the call shows the neutral picture", lambda: bool(glass().getbbox()), 3, 0.05)
+    phone.change(CALL, "State", ENDED)
+    ends, went_black = time.monotonic() + 2, 0
+    while time.monotonic() < ends:
+        went_black += glass().getbbox() is None
+        time.sleep(0.05)
+    check("after the call the clock stays while the page is still black", went_black == 0)
+    guard.send_signal(signal.SIGUSR1)
+    wait_for("the Power key makes it dark", dark)
+    time.sleep(0.5)
+    guard.send_signal(signal.SIGUSR1)
+    wait_for("and brings the clock back", lambda: bool(glass().getbbox()), 3, 0.05)
+    page("lock")
+    wait_for("the page's lock screen takes over once lit", lambda: glass().getpixel((200, 200)) == LOCK_SCREEN, 3, 0.05)
 
 
 def main():
@@ -257,6 +288,7 @@ def main():
         title = sorted(call(phone, False) for _ in range(ROUNDS))
         print(f"drawn to told, ms: {[round(1000 * t) for t in told]}; by the title alone: {[round(1000 * t) for t in title]}", file=LOG)
         call_a_page_that_hangs(phone)
+        the_clock_after_a_call_on_a_black_page(phone, guard)
         check("the ring starts after the drawing and does not wait for the window title", 0 < told[0] and told[ROUNDS // 2] < TITLE_SECS)
     finally:
         chromium.terminate()
