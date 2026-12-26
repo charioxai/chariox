@@ -2504,6 +2504,7 @@ impl KernelRuntimeOwnedState {
             .remove_cancelled_queued_prompt(&session, agent_id, attachment_id, prompt_id)?
             .is_some()
         {
+            self.archive_and_publish_terminal_workflow_runs(session_id)?;
             self.session_snapshot(session_id)?;
         }
         Ok(())

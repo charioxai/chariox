@@ -102,6 +102,7 @@ impl KernelRuntimeOwnedState {
                     | crate::session::WorkflowRunStatus::Stopped
                     | crate::session::WorkflowRunStatus::Failed
             ) {
+                let terminal = run.status().is_terminal();
                 self.release_workflow_node_workspace_claim(
                     session_id,
                     workflow_run_id,
@@ -109,7 +110,14 @@ impl KernelRuntimeOwnedState {
                 );
                 drop(session_store);
                 drop(activity_mutation);
-                let _ = self.session_snapshot(session_id)?;
+                let archived = if terminal {
+                    self.archive_and_publish_terminal_workflow_runs(session_id)?
+                } else {
+                    Vec::new()
+                };
+                if archived.is_empty() {
+                    let _ = self.session_snapshot(session_id)?;
+                }
                 return Ok(());
             }
             // The turn is still its agent's, or its ended record (held until this step's end and
@@ -279,25 +287,34 @@ impl KernelRuntimeOwnedState {
         // MP-08/MP-10: a native startup abort can report a dispatch failure
         // after the user's pause/stop committed. Acknowledge that settled
         // interrupt just as the cancellation path does; retain resumable state.
-        let already_interrupted = self
+        let interrupted_status = self
             .session_store
             .read()
             .resolve_workflow_run_ref(session_id, workflow_run_id)
-            .is_ok_and(|run| {
+            .ok()
+            .map(|run| run.status())
+            .filter(|status| {
                 matches!(
-                    run.status(),
+                    status,
                     crate::session::WorkflowRunStatus::Paused
                         | crate::session::WorkflowRunStatus::Stopped
                         | crate::session::WorkflowRunStatus::Failed
                 )
             });
-        if already_interrupted {
+        if let Some(status) = interrupted_status {
             let released_claim = self.release_workflow_node_workspace_claim(
                 session_id,
                 workflow_run_id,
                 workflow_node_run_id,
             );
-            let _ = self.session_snapshot(session_id)?;
+            let archived = if status.is_terminal() {
+                self.archive_and_publish_terminal_workflow_runs(session_id)?
+            } else {
+                Vec::new()
+            };
+            if archived.is_empty() {
+                let _ = self.session_snapshot(session_id)?;
+            }
             return Ok(released_claim);
         }
         let activity_mutation = self.begin_managed_activity_mutation();
@@ -4825,5 +4842,202 @@ mod tests {
             .expect("settlement history failure trigger should clear");
         settled_by_retry(&fixture, &agent_id, &prompt_id).await;
         assert_step_task_ended(&fixture, &task, "retry");
+    }
+
+    #[tokio::test]
+    async fn row2187_stopping_workflow_run_archives_and_records_update_when_cancelled_prompt_settles(
+    ) {
+        let fixture = running_workflow_fixture("row2187-cancel-settle").await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let owned = &fixture.runtime.owned;
+        {
+            let mut app = fixture.runtime.app.lock().await;
+            app.prompt_owner_submit_prepared_prompt(
+                &fixture.session_id,
+                fixture.prompt.clone(),
+                false,
+            )
+            .expect("workflow prompt should start");
+        }
+        // Stop marks the run Stopped and persists it durably while its active prompt is still
+        // running, so archival holds it back until the prompt finishes winding down.
+        let archived_before_settlement = {
+            let mut sessions = owned.session_store.write();
+            sessions
+                .cancel_workflow_run(&fixture.session_id, &fixture.workflow_run_id)
+                .expect("workflow run should cancel");
+            let durable_session = sessions.get_session(&fixture.session_id).unwrap();
+            owned
+                .durable_state_store
+                .persist_workflow_runtime_transition(&durable_session, "workflow_run_cancelled")
+                .expect("stopped workflow run should persist");
+            sessions
+                .archive_terminal_workflow_runs(&fixture.session_id)
+                .expect("archival check should succeed")
+        };
+        assert!(
+            archived_before_settlement.is_empty(),
+            "terminal run stays in hot session while its active prompt is still unwinding"
+        );
+        assert!(owned
+            .terminal_stream
+            .drain_workflow_run_updates(&fixture.session_id, &fixture.attachment_id)
+            .is_empty());
+
+        let session = owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap();
+        let cancelling = owned
+            .prompt_state_owner
+            .begin_cancelling_active_prompt(&session, &agent_id)
+            .expect("active prompt should enter cancelling");
+        owned
+            .finalize_local_prompt_cancellation_with_queued_advance(
+                &fixture.session_id,
+                &agent_id,
+                cancelling.id(),
+                None,
+            )
+            .expect("prompt cancellation should settle");
+
+        assert!(
+            owned
+                .session_store
+                .get_session(&fixture.session_id)
+                .unwrap()
+                .workflow_run(&fixture.workflow_run_id)
+                .is_none(),
+            "settled Stopped run must leave the hot session"
+        );
+        let updates = owned
+            .terminal_stream
+            .drain_workflow_run_updates(&fixture.session_id, &fixture.attachment_id);
+        assert_eq!(updates.len(), 1, "must record exactly one Stopped update");
+        assert_eq!(updates[0].id(), fixture.workflow_run_id);
+        assert_eq!(
+            updates[0].status(),
+            crate::session::WorkflowRunStatus::Stopped
+        );
+        assert!(
+            owned
+                .archive_and_publish_terminal_workflow_runs(&fixture.session_id)
+                .unwrap()
+                .is_empty(),
+            "re-running archival must not duplicate the terminal update"
+        );
+    }
+
+    #[tokio::test]
+    async fn row2187_stopping_workflow_run_archives_and_records_update_when_failed_prompt_settles()
+    {
+        let fixture = running_workflow_fixture("row2187-fail-settle").await;
+        let agent_id = fixture.prompt.target_agent_id().to_string();
+        let owned = &fixture.runtime.owned;
+        {
+            let mut app = fixture.runtime.app.lock().await;
+            app.prompt_owner_submit_prepared_prompt(
+                &fixture.session_id,
+                fixture.prompt.clone(),
+                false,
+            )
+            .expect("workflow prompt should start");
+        }
+        {
+            let mut sessions = owned.session_store.write();
+            sessions
+                .cancel_workflow_run(&fixture.session_id, &fixture.workflow_run_id)
+                .expect("workflow run should cancel");
+            let durable_session = sessions.get_session(&fixture.session_id).unwrap();
+            owned
+                .durable_state_store
+                .persist_workflow_runtime_transition(&durable_session, "workflow_run_cancelled")
+                .expect("stopped workflow run should persist");
+            assert!(sessions
+                .archive_terminal_workflow_runs(&fixture.session_id)
+                .unwrap()
+                .is_empty());
+        }
+        // Prompt removal commits first (clearing prompt_runtime), then the failure callback sees
+        // the already-Stopped run and must archive and publish its terminal update.
+        owned
+            .session_store
+            .mirror_agent_prompt_state(
+                &fixture.session_id,
+                &agent_id,
+                None,
+                std::collections::VecDeque::new(),
+            )
+            .expect("prompt mirror should clear");
+        owned
+            .workflow_fail_provider_prompt_without_queue_advance(
+                &fixture.session_id,
+                &fixture.prompt,
+                None,
+                "provider aborted during stop",
+            )
+            .expect("already-stopped failure callback should succeed");
+
+        let updates = owned
+            .terminal_stream
+            .drain_workflow_run_updates(&fixture.session_id, &fixture.attachment_id);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].id(), fixture.workflow_run_id);
+        assert_eq!(
+            updates[0].status(),
+            crate::session::WorkflowRunStatus::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn row2187_stopping_workflow_run_during_post_provider_settlement_archives_when_settling_clears(
+    ) {
+        let fixture = running_workflow_fixture("row2187-settling-clear").await;
+        let owned = &fixture.runtime.owned;
+        {
+            let mut sessions = owned.session_store.write();
+            assert!(sessions
+                .mark_workflow_run_settling(&fixture.session_id, &fixture.workflow_run_id)
+                .unwrap());
+            sessions
+                .cancel_workflow_run(&fixture.session_id, &fixture.workflow_run_id)
+                .expect("workflow run should cancel while settling");
+            let durable_session = sessions.get_session(&fixture.session_id).unwrap();
+            owned
+                .durable_state_store
+                .persist_workflow_runtime_transition(&durable_session, "workflow_run_cancelled")
+                .expect("stopped workflow run should persist");
+            assert!(
+                sessions
+                    .archive_terminal_workflow_runs(&fixture.session_id)
+                    .unwrap()
+                    .is_empty(),
+                "archival must hold back the Stopped run while post-provider settlement is active"
+            );
+        }
+        assert!(owned
+            .terminal_stream
+            .drain_workflow_run_updates(&fixture.session_id, &fixture.attachment_id)
+            .is_empty());
+
+        owned
+            .clear_workflow_run_settling_and_archive(&fixture.session_id, &fixture.workflow_run_id)
+            .expect("clearing settlement should archive and publish the Stopped run");
+
+        assert!(owned
+            .session_store
+            .get_session(&fixture.session_id)
+            .unwrap()
+            .workflow_run(&fixture.workflow_run_id)
+            .is_none());
+        let updates = owned
+            .terminal_stream
+            .drain_workflow_run_updates(&fixture.session_id, &fixture.attachment_id);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].id(), fixture.workflow_run_id);
+        assert_eq!(
+            updates[0].status(),
+            crate::session::WorkflowRunStatus::Stopped
+        );
     }
 }

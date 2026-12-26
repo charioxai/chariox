@@ -158,6 +158,9 @@ impl KernelRuntimeOwnedState {
         ended_turn: &crate::durable_prompt_state::EndedTurnSettlement,
     ) -> Result<(), DaemonError> {
         if ended_turn.workflow_step.is_none() {
+            if ended_turn.prompt.workflow_run_id().is_some() {
+                self.archive_and_publish_terminal_workflow_runs(session_id)?;
+            }
             return Ok(());
         }
         // Only an ended run leaves the Room (for the archive): its step's end is already written.
