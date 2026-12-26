@@ -325,6 +325,31 @@ impl AppPackagePreparation {
         bytes: &[u8],
         expected_digest: &str,
         portable_only: bool,
+        checkpoint: impl FnMut(PreparationCheckpoint) -> Result<()>,
+    ) -> Result<PreparedAppPackage> {
+        let result =
+            self.verify_and_stage_inner(owner, bytes, expected_digest, portable_only, checkpoint);
+        if let Err(error) = &result {
+            let claimed = inspect_publisher(bytes, &Limits::default()).ok();
+            crate::logging::warn_with_fields(
+                "app.install",
+                "App package preparation refused",
+                serde_json::json!({
+                    "publisher_id": claimed.as_ref().map(|p| p.id.as_str()),
+                    "key_id": claimed.as_ref().map(|p| p.key_id.as_str()),
+                    "reason": format!("{error:?}"),
+                }),
+            );
+        }
+        result
+    }
+
+    fn verify_and_stage_inner(
+        &self,
+        owner: &str,
+        bytes: &[u8],
+        expected_digest: &str,
+        portable_only: bool,
         mut checkpoint: impl FnMut(PreparationCheckpoint) -> Result<()>,
     ) -> Result<PreparedAppPackage> {
         let claimed = inspect_publisher(bytes, &Limits::default())

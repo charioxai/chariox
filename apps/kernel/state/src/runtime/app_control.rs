@@ -148,8 +148,7 @@ impl AppControlService {
             &store.path().with_extension("client-app-view-handoff.db"),
             Some(handoff_notifier),
         )
-        .with_vault_views(views.clone(), user_views.clone(), client_view_vault.clone())
-        .with_chariox_publishers(super::builtin_apps::chariox_publisher_keys());
+        .with_vault_views(views.clone(), user_views.clone(), client_view_vault.clone());
         let confirmation_inputs = super::app_tcp::fence::AppConfirmationInputStore::default();
         let oauth_flows = super::app_oauth::AppOAuthFlowRegistry::default();
         let folder_grants = super::app_folder_grants::AppFolderGrantsControl::new(

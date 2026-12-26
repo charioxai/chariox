@@ -1921,6 +1921,98 @@ async fn owner_enrolled_publisher_is_untrusted_even_when_it_names_chariox() {
     );
 }
 
+#[tokio::test]
+async fn row_2566_live_publisher_pins_reload_without_restart() {
+    let _guard = crate::env_lock::lock();
+    let (_scratch, store) = setup();
+    let pin_dir = crate::test_support::TestTempDir::new("r2566_live_pins");
+    let prev = std::env::var_os("CHARIOX_BUILTIN_APPS_DIR");
+    std::env::set_var("CHARIOX_BUILTIN_APPS_DIR", pin_dir.path());
+
+    let chariox = publisher("com.chariox", "live-pin-1", 43);
+    signed_app(&store, "sheets-live", &chariox, 43);
+    // Production path: no startup snapshot override; tier() reads CHARIOX_BUILTIN_APPS_DIR live.
+    let views = ClientAppViews::default();
+
+    // 1. Before pin file exists: Untrusted.
+    assert_eq!(
+        tier_of(&views, &store, "sheets-live"),
+        ClientAppViewTier::Untrusted
+    );
+
+    // 2. Add the 191-byte publisher pin file without recreating ClientAppViews: immediately Trusted.
+    let pin_file = pin_dir.path().join("com.chariox.release.publisher.json");
+    let pin_json = serde_json::json!({
+        "publisher_id": chariox.publisher_id,
+        "key_id": chariox.key_id,
+        "public_key_base64": base64::engine::general_purpose::STANDARD.encode(chariox.public_key.as_bytes()),
+    });
+    std::fs::write(&pin_file, serde_json::to_vec_pretty(&pin_json).unwrap()).unwrap();
+    assert!(matches!(
+        tier_of(&views, &store, "sheets-live"),
+        ClientAppViewTier::Trusted { .. }
+    ));
+
+    // 3. Delete the pin file without recreating ClientAppViews: immediately back to Untrusted.
+    std::fs::remove_file(&pin_file).unwrap();
+    assert_eq!(
+        tier_of(&views, &store, "sheets-live"),
+        ClientAppViewTier::Untrusted
+    );
+
+    match prev {
+        Some(value) => std::env::set_var("CHARIOX_BUILTIN_APPS_DIR", value),
+        None => std::env::remove_var("CHARIOX_BUILTIN_APPS_DIR"),
+    }
+}
+
+#[tokio::test]
+async fn row_2566_refused_and_untrusted_app_opens_log_app_version_and_reason() {
+    let (_scratch, store) = setup();
+    let capture = crate::logging::capture::start();
+
+    let chariox = publisher("com.chariox", "builtin-1", 41);
+    let other_key = publisher("com.chariox", "builtin-2", 42);
+    signed_app(&store, "sheets-inst", &other_key, 42);
+    let views = ClientAppViews::default().with_chariox_publishers(vec![chariox]);
+
+    assert_eq!(
+        tier_of(&views, &store, "sheets-inst"),
+        ClientAppViewTier::Untrusted
+    );
+    let err = views
+        .handle(
+            &store,
+            &UserCredentialVaultConfig::default(),
+            "alice",
+            Request::Open {
+                installation_id: "missing-inst".into(),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err, Error::NotFound);
+
+    let records = capture.records();
+    assert!(
+        records.iter().any(|line| {
+            line.contains("app.view")
+                && line.contains("untrusted_signer")
+                && line.contains("builtin-2")
+                && line.contains("1.0.0")
+        }),
+        "expected untrusted_signer warning with app/version/key_id, got: {records:?}"
+    );
+    assert!(
+        records.iter().any(|line| {
+            line.contains("app.view")
+                && line.contains("App view open refused")
+                && line.contains("missing-inst")
+                && line.contains("active_release:NotActive")
+        }),
+        "expected refused open warning with installation_id and reason, got: {records:?}"
+    );
+}
+
 #[test]
 fn manifest_cannot_declare_its_own_tier() {
     let manifest = |extra: serde_json::Value| {
