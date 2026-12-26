@@ -1267,6 +1267,10 @@ impl CallAgentSession {
         self.opening_greeting_pending = true;
     }
 
+    pub fn clear_opening_greeting_pending(&mut self) {
+        self.opening_greeting_pending = false;
+    }
+
     pub fn caller_speaking(&self) -> bool {
         self.vad.is_speaking() || self.pending_utterance_finish
     }

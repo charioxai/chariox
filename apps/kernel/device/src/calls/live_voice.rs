@@ -684,6 +684,7 @@ pub async fn run_live_voice(
     let mut uplink_dropped_frames = 0u64;
     let mut warm_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut spoke = false;
+    let mut hold_outbound: VecDeque<u8> = VecDeque::new();
     let mut reply = ReplyProgress::default();
     // A reply on the line that has not finished playing: a caller who starts now interrupts it.
     let mut reply_playing = false;
@@ -1017,7 +1018,17 @@ pub async fn run_live_voice(
                                 response_active = true;
                             }
                         }
-                        if !outbound.is_empty() {
+                        if !hold_outbound.is_empty() && !conversation.is_muted() {
+                            if !drain_hold_outbound(
+                                &mut hold_outbound,
+                                &mut pacer,
+                                sink.as_ref(),
+                                &conversation,
+                                &mut spoke,
+                            ) {
+                                break 'voice None;
+                            }
+                        } else if !outbound.is_empty() {
                             if !write_due_playback(
                                 &mut outbound,
                                 &mut pacer,
@@ -1043,7 +1054,8 @@ pub async fn run_live_voice(
                             let _ = sink.finish_turn_playback();
                             conversation.time(|timer| timer.reply_finished());
                         }
-                        let talks = !waits && (response_active || !outbound.is_empty());
+                        let talks = (!waits && (response_active || !outbound.is_empty()))
+                            || (!conversation.is_muted() && !hold_outbound.is_empty());
                         conversation.set_speaking(talks || held.is_some(), None);
                     }
                     action = live.actions.recv() => match action {
@@ -1125,6 +1137,7 @@ pub async fn run_live_voice(
                             } else {
                                 reply.interrupted(muted);
                                 outbound.clear();
+                                hold_outbound.clear();
                             }
                             pacer.reset_burst();
                             if let Some(resampler) = downlink_resampler.as_mut() {
@@ -1313,7 +1326,7 @@ pub async fn run_live_voice(
             caller_voice: &mut caller_voice,
             playback: ReconnectPlayback {
                 outbound: &mut outbound,
-                hold_outbound: VecDeque::new(),
+                hold_outbound: &mut hold_outbound,
                 pacer: &mut pacer,
                 sink: sink.as_ref(),
                 spoke: &mut spoke,
@@ -1632,7 +1645,7 @@ impl ReconnectPump for CallReconnectPump<'_> {
 
 struct ReconnectPlayback<'a> {
     outbound: &'a mut VecDeque<u8>,
-    hold_outbound: VecDeque<u8>,
+    hold_outbound: &'a mut VecDeque<u8>,
     pacer: &'a mut PlaybackPacer,
     sink: &'a dyn CallAudioSink,
     spoke: &'a mut bool,
@@ -1662,24 +1675,18 @@ impl ReconnectPlayback<'_> {
         {
             return false;
         }
-        if self.outbound.is_empty() && !self.hold_outbound.is_empty() && !conversation.is_muted() {
-            let due = self.pacer.frames_due(Instant::now());
-            for _ in 0..due {
-                if self.hold_outbound.is_empty() || conversation.is_muted() {
-                    break;
-                }
-                let len = VAD_FRAME_BYTES.min(self.hold_outbound.len());
-                let frame: Vec<u8> = self.hold_outbound.drain(..len).collect();
-                conversation.set_speaking(true, None);
-                if self.sink.write_16khz_pcm(&frame).is_err() {
-                    return false;
-                }
-                self.pacer.record_frame_written();
-                *self.spoke = true;
-            }
-            if self.hold_outbound.is_empty() {
-                let _ = self.sink.finish_turn_playback();
-            }
+        if self.outbound.is_empty()
+            && !self.hold_outbound.is_empty()
+            && !conversation.is_muted()
+            && !drain_hold_outbound(
+                self.hold_outbound,
+                self.pacer,
+                self.sink,
+                conversation,
+                self.spoke,
+            )
+        {
+            return false;
         }
         let waits = self.reply.waits(conversation.is_muted());
         if *self.reply_playing && (waits || self.outbound.is_empty()) {
@@ -1692,6 +1699,33 @@ impl ReconnectPlayback<'_> {
         conversation.set_speaking(talks, None);
         true
     }
+}
+
+fn drain_hold_outbound(
+    hold_outbound: &mut VecDeque<u8>,
+    pacer: &mut PlaybackPacer,
+    sink: &dyn CallAudioSink,
+    conversation: &AgentConversation,
+    spoke: &mut bool,
+) -> bool {
+    let due = pacer.frames_due(Instant::now());
+    for _ in 0..due {
+        if hold_outbound.is_empty() || conversation.is_muted() {
+            break;
+        }
+        let len = VAD_FRAME_BYTES.min(hold_outbound.len());
+        let frame: Vec<u8> = hold_outbound.drain(..len).collect();
+        conversation.set_speaking(true, None);
+        if sink.write_16khz_pcm(&frame).is_err() {
+            return false;
+        }
+        pacer.record_frame_written();
+        *spoke = true;
+    }
+    if hold_outbound.is_empty() {
+        let _ = sink.finish_turn_playback();
+    }
+    true
 }
 
 fn reconnect_instructions(base: &str, lines: &[crate::local::CallTranscriptLine]) -> String {

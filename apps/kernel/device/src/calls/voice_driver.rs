@@ -32,20 +32,35 @@ fn tts_retry_delay(attempt: u32) -> Duration {
     TTS_RETRY_BACKOFFS[idx]
 }
 
+/// Returns true when one sentence cannot be synthesized (timed out after 30 s, exceeded max
+/// audio length, or produced empty audio even after the worker's own retry). The call stays
+/// open and skips only that sentence so the rest of the reply and future turns are never blocked.
+fn is_per_sentence_voice_error(error: &DaemonError) -> bool {
+    match error {
+        DaemonError::RelayTransport { code, message, .. } => {
+            matches!(
+                code.as_str(),
+                "voice_synthesis_timeout" | "voice_output_too_long"
+            ) || message.contains("produced empty audio")
+        }
+        _ => false,
+    }
+}
+
 /// Returns true only when the voice error is permanent (no voice can come back, e.g. missing
-/// local voice model or invalid credentials). Transient process/network failures stay retryable
-/// so an active call is never hung up during a brief outage (row 2498).
+/// local voice model or invalid credentials). Per-sentence failures skip that sentence instead,
+/// and transient process/network failures stay retryable so an active call is never hung up
+/// during a brief outage (row 2498).
 fn is_unrecoverable_voice_error(error: &DaemonError) -> bool {
+    if is_per_sentence_voice_error(error) {
+        return false;
+    }
     matches!(
         error,
         DaemonError::RelayTransport {
             retryable: false,
-            code,
             ..
-        } if code != "voice_synthesis_timeout"
-    ) || matches!(
-        error,
-        DaemonError::ExternalRequestFailed {
+        } | DaemonError::ExternalRequestFailed {
             retryable: false,
             ..
         }
@@ -277,6 +292,21 @@ pub async fn run_call_voice_duplex_owned(
                                 );
                                 return Err(error);
                             }
+                            session.clear_opening_greeting_pending();
+                            if is_per_sentence_voice_error(&error) {
+                                tts_retry_attempt = 0;
+                                tts_retry_at = None;
+                                pacer.reset_burst();
+                                crate::logging::warn_with_fields(
+                                    "calls.voice",
+                                    "skipping sentence that call voice could not synthesize; keeping call open",
+                                    serde_json::json!({
+                                        "call_id": session.call_id(),
+                                        "error": error.to_string(),
+                                    }),
+                                );
+                                continue;
+                            }
                             session.requeue_pending_sentence_front(sentence);
                             tts_retry_attempt = tts_retry_attempt.saturating_add(1);
                             let retry_in = tts_retry_delay(tts_retry_attempt);
@@ -298,6 +328,7 @@ pub async fn run_call_voice_duplex_owned(
                             continue;
                         }
                         Err(error) => {
+                            session.clear_opening_greeting_pending();
                             session.requeue_pending_sentence_front(sentence);
                             tts_retry_attempt = tts_retry_attempt.saturating_add(1);
                             let retry_in = tts_retry_delay(tts_retry_attempt);

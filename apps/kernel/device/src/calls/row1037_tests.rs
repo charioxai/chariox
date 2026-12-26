@@ -2215,3 +2215,116 @@ async fn unrecoverable_voice_error_ends_active_call_with_clear_reason() {
         "no broken audio should be written to the line"
     );
 }
+
+struct PerSentenceErrorTts {
+    calls: Mutex<Vec<String>>,
+}
+
+impl TtsEngine for PerSentenceErrorTts {
+    fn synthesize(
+        &self,
+        _dir: &std::path::Path,
+        _voice: &crate::voice::catalog::VoiceSpec,
+        text: &str,
+    ) -> Result<SynthesizedAudio, DaemonError> {
+        self.calls.lock().unwrap().push(text.to_string());
+        if text.contains("Timed out") {
+            return Err(super::refuse(
+                "voice_synthesis_timeout",
+                "Local voice synthesis timed out. Try a shorter reply.",
+                false,
+            ));
+        }
+        if text.contains("Empty") {
+            return Err(super::refuse(
+                "voice_synthesis_failed",
+                "Local voice synthesis produced empty audio. Try again.",
+                true,
+            ));
+        }
+        Ok(SynthesizedAudio {
+            pcm: vec![0x22; 1600],
+            sample_rate_hz: 16_000,
+        })
+    }
+
+    fn release(&self) {}
+}
+
+#[tokio::test]
+async fn per_sentence_timeout_and_empty_audio_skip_only_that_sentence_and_keep_call_open() {
+    let dir = TestTempDir::new("chariox-r2498-per-sentence-skip");
+    let tts = Arc::new(PerSentenceErrorTts {
+        calls: Mutex::new(Vec::new()),
+    });
+    let transcriber = Arc::new(FlakyOutageTranscriber {
+        fail_first: AtomicUsize::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let sink = Arc::new(BufferCallAudioSink::new());
+    let cfg = CallAgentConfig::new(
+        "2498-per-sentence",
+        "0",
+        "+14155550199",
+        ModemCallDirection::Incoming,
+        dir.path().to_path_buf(),
+    );
+    let session = CallAgentSession::new(
+        cfg,
+        transcriber,
+        Arc::new(StaticResponder {
+            reply: Ok("Reply after skip.".to_string()),
+        }),
+        tts.clone(),
+        sink.clone(),
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let capture = Box::new(PacedChannelCapture {
+        rx,
+        stops: Arc::new(AtomicUsize::new(0)),
+    });
+    let cancel = Arc::new(AtomicBool::new(false));
+    let driver = tokio::spawn(super::voice_driver::run_call_voice_duplex_owned(
+        session,
+        capture,
+        cancel.clone(),
+        ResponderOnly,
+        Some("Timed out first. Empty second. Spoken third.".to_string()),
+    ));
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while !tts
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|s| s == "Spoken third.")
+        && std::time::Instant::now() < deadline
+    {
+        let _ = tx.send(silence_frame_20ms());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        !driver.is_finished(),
+        "per-sentence timeout or empty audio must keep the call open"
+    );
+    let calls = tts.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![
+            "Timed out first.".to_string(),
+            "Empty second.".to_string(),
+            "Spoken third.".to_string(),
+        ],
+        "each unpronounceable/timed-out sentence must be attempted once and skipped without blocking later sentences"
+    );
+    assert!(
+        !sink.pcm_bytes().is_empty(),
+        "the following sentence must play after skipping bad sentences"
+    );
+
+    cancel.store(true, Ordering::Release);
+    drop(tx);
+    let summary = driver.await.unwrap().expect("clean cancel exit");
+    assert!(summary.cancelled);
+}
