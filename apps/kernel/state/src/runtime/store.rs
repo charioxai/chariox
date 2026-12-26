@@ -1699,7 +1699,8 @@ pub fn store_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: "chariox.store.get".into(),
-            description: "Get verified details, access summary, and install status for one Store App.".into(),
+            description:
+                "Get verified details, access summary, and install status for one Store App.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1711,7 +1712,7 @@ pub fn store_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: "chariox.store.install".into(),
-            description: "Install or update a signed Store App on this machine (prompts the owner for approval).".into(),
+            description: "Install or update a signed Store App on this machine.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
