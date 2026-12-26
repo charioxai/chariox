@@ -5980,7 +5980,7 @@ test('Row 1320: font stacks re-scan timer keeps armed long poll parked when abse
     getAnimations: () => [], getSelection: () => null, getElementsByTagName: () => [html, body, p],
     addEventListener() {}, removeEventListener() {},
   };
-  html.parentNode = doc; body.ownerDocument = doc; p.ownerDocument = doc;
+  html.parentNode = doc; html.ownerDocument = doc; body.ownerDocument = doc; p.ownerDocument = doc;
   const win = {
     document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
     AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
