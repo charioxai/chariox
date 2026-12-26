@@ -1750,9 +1750,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       if (!node || node.nodeType !== 1) return false;
       try { return node.matches(':fullscreen'); } catch { return false; }
     };
-    const stateOf = node => {
+    const stateOf = (node, kind) => {
       const out = { fullscreen: isFullscreen(node) };
-      if (node.namespaceURI === HTML) {
+      if (kind === 'element' && node.namespaceURI === HTML) {
         if (VALIDATED.has(node.localName)) out.custom_invalid = node.validity.customError;
         if (node.hasAttribute('popover')) out.popover_open = node.matches(':popover-open');
         if (node.localName === 'dialog') out.modal = node.matches(':modal');
@@ -1762,17 +1762,19 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       return out;
     };
     const stateRecord = (node, record) => {
-      const state = stateOf(node), shown = Object.fromEntries(Object.entries(state).filter(([name, value]) => value !== STATE_DEFAULT[name]));
-      if (stateful(node)) stateNodes.set(record.id, node);
+      const htmlElement = record.kind === 'element' && stateful(node);
+      const state = stateOf(node, record.kind), shown = Object.fromEntries(Object.entries(state).filter(([name, value]) => value !== STATE_DEFAULT[name]));
+      if (htmlElement) stateNodes.set(record.id, node);
       if (state.fullscreen) fullscreenIds.add(record.id);
-      if (stateful(node) || state.fullscreen) sentStates.set(record.id, state);
+      if (htmlElement || state.fullscreen) sentStates.set(record.id, state);
       if (Object.keys(shown).length) record.state = shown;
     };
     const stateOp = (node, id, ops) => {
-      const state = stateOf(node), sent = sentStates.get(id) ?? {}, changed = Object.fromEntries(Object.entries(state).filter(([name, value]) => (sent[name] ?? STATE_DEFAULT[name]) !== value));
-      if (stateful(node)) stateNodes.set(id, node);
+      const kind = kindOf.get(id), htmlElement = kind === 'element' && stateful(node);
+      const state = stateOf(node, kind), sent = sentStates.get(id) ?? {}, changed = Object.fromEntries(Object.entries(state).filter(([name, value]) => (sent[name] ?? STATE_DEFAULT[name]) !== value));
+      if (htmlElement) stateNodes.set(id, node); else stateNodes.delete(id);
       if (state.fullscreen) fullscreenIds.add(id); else fullscreenIds.delete(id);
-      if (stateful(node) || state.fullscreen) sentStates.set(id, state); else sentStates.delete(id);
+      if (htmlElement || state.fullscreen) sentStates.set(id, state); else sentStates.delete(id);
       if (Object.keys(changed).length) ops.push({ op: 'state', id, state: changed });
     };
     const reconcileFullscreen = ops => {
@@ -1932,7 +1934,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       else if (ns === MATH) { if (!MATH_TAGS.has(tag)) return null; }
       else return null;
       if (secretElement(node)) { maskRecord(node, record); spend(64); remember(record, node); return record; }
-      if (closedHosts.has(node)) { opaqueRecord(node, record, 'closed_shadow'); spend(64); remember(record, node); return record; }
+      if (closedHosts.has(node)) { opaqueRecord(node, record, 'closed_shadow'); if (isFullscreen(node)) stateRecord(node, record); spend(64); remember(record, node); return record; }
       if (ns === HTML && (tag === 'style' || tag === 'link')) { styleRecord(node, record); spend(64 + record.css.length, 64 + CSS_BUDGET); remember(record, node); return record; }
       if (ns === SVG && tag === 'style') { styleRecord(node, record); record.ns = 'svg'; spend(64 + record.css.length, 64 + CSS_BUDGET); remember(record, node); return record; }
       if (ns === SVG && tag === 'foreignObject' || ns === HTML && OPAQUE.has(tag)) {

@@ -939,3 +939,81 @@ test('MP-08/MP-10/MP-11 mirror2RenderedFontReady unquotes CSS pseudo content and
  assert.equal(mirror2RenderedFontReady(makeElement('span', { before: '"★" / "Star"' }), style), true)
  assert.deepEqual(checked, [['16px SubsetIcon', '★']])
 })
+
+test('Row 2423: uaState preserves top-layer stacking on re-entry, reverts synthetic popover on showPopover throw, and unwinds cleanly on exit', () => {
+  const makeFakeEl = (localName: string, opts: { throwOnShow?: boolean; initialAttrs?: Record<string, string> } = {}) => {
+    const attrs = new Map<string, string>(Object.entries(opts.initialAttrs ?? {}))
+    let popOpen = false
+    const calls: string[] = []
+    const doc = { documentElement: { querySelectorAll: () => [] } }
+    const el: any = {
+      nodeType: 1,
+      localName,
+      isConnected: true,
+      ownerDocument: doc,
+      getAttribute: (name: string) => attrs.get(name) ?? null,
+      hasAttribute: (name: string) => attrs.has(name),
+      setAttribute: (name: string, value: string) => attrs.set(name, value),
+      removeAttribute: (name: string) => attrs.delete(name),
+      toggleAttribute: (name: string, force?: boolean) => {
+        const next = force ?? !attrs.has(name)
+        if (next) attrs.set(name, ''); else attrs.delete(name)
+        return next
+      },
+      matches: (sel: string) => sel === ':popover-open' ? popOpen : false,
+      showPopover: () => {
+        calls.push('showPopover')
+        if (opts.throwOnShow) throw new Error('InvalidStateError')
+        popOpen = true
+      },
+      hidePopover: () => {
+        calls.push('hidePopover')
+        popOpen = false
+      },
+      style: { setProperty() {}, removeProperty() {} },
+      addEventListener() {},
+      _attrs: attrs,
+      _calls: calls,
+    }
+    return el
+  }
+
+  const iframe = makeFakeEl('iframe')
+  const container = { ownerDocument: { createElement: () => iframe }, append: () => {}, children: [], toggleAttribute: () => {} }
+  const renderer = paintedRenderer(container as unknown as HTMLElement, async () => {}) as unknown as {
+    dom: Map<string, unknown>
+    ids: WeakMap<Node, string>
+    records: Map<string, Mirror2Record>
+    uaState(el: Element): void
+  }
+
+  // 1. Stateful fullscreen host (<x-player>): re-entering uaState while fullscreen must NOT hide & re-show popover.
+  const player = makeFakeEl('x-player')
+  const playerRec: Mirror2Record = { id: 'n10', parent: 'n2', kind: 'element', tag: 'x-player', state: { fullscreen: true, defined: true } }
+  renderer.dom.set('n10', player); renderer.ids.set(player, 'n10'); renderer.records.set('n10', playerRec)
+  renderer.uaState(player)
+  assert.equal(player.hasAttribute('chariox-fullscreen'), true)
+  assert.equal(player.getAttribute('popover'), 'manual')
+  assert.deepEqual(player._calls, ['showPopover'])
+
+  // Re-entry (e.g. another state op on the fullscreen host): must keep existing top-layer slot without hidePopover/showPopover.
+  playerRec.state = { fullscreen: true, defined: false }
+  renderer.uaState(player)
+  assert.deepEqual(player._calls, ['showPopover'], 're-entry while fullscreen does not hide or re-show popover')
+
+  // Exit fullscreen: hides synthetic popover and removes synthetic popover="manual".
+  playerRec.state = { fullscreen: false, defined: false }
+  renderer.uaState(player)
+  assert.equal(player.hasAttribute('chariox-fullscreen'), false)
+  assert.equal(player.hasAttribute('popover'), false)
+  assert.deepEqual(player._calls, ['showPopover', 'hidePopover'])
+
+  // 2. Failed showPopover() must revert synthetic popover="manual" so the element does not vanish as display:none.
+  const failing = makeFakeEl('div', { throwOnShow: true })
+  const failingRec: Mirror2Record = { id: 'n11', parent: 'n2', kind: 'element', tag: 'div', state: { fullscreen: true } }
+  renderer.dom.set('n11', failing); renderer.ids.set(failing, 'n11'); renderer.records.set('n11', failingRec)
+  renderer.uaState(failing)
+  assert.equal(failing.hasAttribute('chariox-fullscreen'), true)
+  assert.equal(failing.hasAttribute('popover'), false, 'synthetic popover="manual" reverted when showPopover() throws')
+  assert.deepEqual(failing._calls, ['showPopover'])
+})

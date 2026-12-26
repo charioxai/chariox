@@ -3183,7 +3183,7 @@ export class BrowserMirror2Renderer {
         if (state.popover_open && !open) {
           if (element.localName === 'dialog' && (element as HTMLDialogElement).open) (element as HTMLDialogElement).close()
           html.showPopover(); raised = true
-        } else if (!state.popover_open && open) html.hidePopover()
+        } else if (!state.popover_open && !state.fullscreen && open) html.hidePopover()
       } catch { /* a popover state the viewer cannot take stays at its default */ }
     }
     if (element.localName === 'dialog') {
@@ -3214,13 +3214,22 @@ export class BrowserMirror2Renderer {
           const inTopLayer = (element.localName === 'dialog' && (element as HTMLDialogElement).matches(':modal'))
             || (element.hasAttribute('popover') && html.matches(':popover-open'))
           if (!inTopLayer && typeof html.showPopover === 'function') {
+            let addedPopoverAttr = false
             if (record.attrs?.popover === undefined && !element.hasAttribute('popover')) {
               element.setAttribute('popover', 'manual')
               this.fullscreenAddedPopoverAttr.add(element)
+              addedPopoverAttr = true
             }
-            html.showPopover()
-            this.fullscreenShownPopovers.add(element)
-            raised = true
+            try {
+              html.showPopover()
+              this.fullscreenShownPopovers.add(element)
+              raised = true
+            } catch {
+              if (addedPopoverAttr) {
+                this.fullscreenAddedPopoverAttr.delete(element)
+                if (record.attrs?.popover === undefined) element.removeAttribute('popover')
+              }
+            }
           }
         } else {
           if (this.fullscreenShownPopovers.has(element)) {
