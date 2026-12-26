@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::*;
 use crate::local::{GetPersonInboxRequest, PersonInboxCard};
 use crate::session::{RuntimeSession, DEFAULT_LOCAL_USER_ID};
@@ -517,11 +519,44 @@ async fn a_machine_event_from_the_connected_service_is_one_card_that_stays_one_a
     );
 }
 
+struct CloudWithAFailedCopy {
+    api_url: String,
+    addr: std::net::SocketAddr,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    received_bodies: Arc<std::sync::Mutex<Vec<String>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl CloudWithAFailedCopy {
+    fn api_url(&self) -> String {
+        self.api_url.clone()
+    }
+
+    fn received_bodies(&self) -> Vec<String> {
+        self.received_bodies.lock().unwrap().clone()
+    }
+}
+
+impl Drop for CloudWithAFailedCopy {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = std::net::TcpStream::connect(self.addr);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// A Cloud that answers every machine list with one failed copy, on a real socket.
-fn cloud_with_a_failed_copy() -> String {
+fn cloud_with_a_failed_copy() -> CloudWithAFailedCopy {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let addr = listener.local_addr().unwrap();
+    let api_url = format!("http://{addr}");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
+    let received_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let bodies_sink = Arc::clone(&received_bodies);
     let body = serde_json::json!({
         "kind": "machines",
         "machines": [{
@@ -532,32 +567,73 @@ fn cloud_with_a_failed_copy() -> String {
         "saved_states": []
     })
     .to_string();
-    std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
+            if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
             let mut request = Vec::new();
             let mut buffer = [0_u8; 4096];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+            let mut header_end = None;
+            while header_end.is_none() {
                 match stream.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
-                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    Ok(read) => {
+                        request.extend_from_slice(&buffer[..read]);
+                        header_end = request
+                            .windows(4)
+                            .position(|window| window == b"\r\n\r\n")
+                            .map(|pos| pos + 4);
+                    }
                 }
             }
-            // The body follows the headers: read what the length says so the client is not reset.
+            // The body follows the headers: read what content-length says so closing the socket
+            // with unread bytes does not TCP-reset the client under load.
+            if let Some(end) = header_end {
+                let content_length = String::from_utf8_lossy(&request[..end])
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                while request.len() < end + content_length {
+                    match stream.read(&mut buffer) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    }
+                }
+                let req_body =
+                    String::from_utf8_lossy(&request[end..request.len().min(end + content_length)])
+                        .into_owned();
+                bodies_sink.lock().unwrap().push(req_body);
+            }
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
             );
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
         }
     });
-    api_url
+    CloudWithAFailedCopy {
+        api_url,
+        addr,
+        stop,
+        received_bodies,
+        thread: Some(thread),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn linking_cloud_after_the_kernel_started_raises_its_machine_events_without_a_machine_request(
 ) {
-    let api_url = cloud_with_a_failed_copy();
+    let cloud = cloud_with_a_failed_copy();
     let app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
     let router = Arc::new(CommandRouter::with_interactive_capacity(
         Arc::new(Mutex::new(app)),
@@ -574,7 +650,7 @@ async fn linking_cloud_after_the_kernel_started_raises_its_machine_events_withou
     router
         .runtime_state
         .persist_cloud_relay_profile(Some(crate::config::PersistedCloudRelayProfile {
-            api_url,
+            api_url: cloud.api_url(),
             account_id: "account-1".into(),
             kernel_credential: Some("synthetic-kernel-credential".into()),
             ..Default::default()
@@ -595,6 +671,98 @@ async fn linking_cloud_after_the_kernel_started_raises_its_machine_events_withou
         cards.len(),
         1,
         "linking an account with a failed copy raises its card within 5 s, with no machine request"
+    );
+}
+
+#[test]
+fn cloud_with_a_failed_copy_reads_delayed_post_body_without_resetting_client() {
+    use std::io::{Read, Write};
+    let cloud = cloud_with_a_failed_copy();
+    let api_url = cloud.api_url();
+    let addr = api_url.trim_start_matches("http://");
+    let body = r#"{"accountId":"account-1","kernelCredential":"synthetic-kernel-credential","request":{"kind":"list"}}"#;
+    let headers = format!(
+        "POST /control-plane HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    stream.write_all(headers.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    // Simulate ureq writing headers and body in separate syscalls under CPU load.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    stream
+        .write_all(&body.as_bytes()[..1])
+        .expect("stand-in Cloud must stay open for the start of the POST body");
+    stream.flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(25));
+    stream
+        .write_all(&body.as_bytes()[1..])
+        .expect("stand-in Cloud must stay open to read the rest of the POST body");
+    stream.flush().unwrap();
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .expect("stand-in Cloud must not TCP-reset the client after a delayed POST body");
+    assert!(
+        response.starts_with("HTTP/1.1 200 OK\r\n") && response.contains("\"copy_failed\""),
+        "expected 200 OK JSON machine list, got: {response:?}"
+    );
+    assert_eq!(
+        cloud.received_bodies(),
+        vec![body.to_string()],
+        "stand-in Cloud must consume the full content-length body before closing"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linking_cloud_notices_wake_is_isolated_per_kernel() {
+    let cloud = cloud_with_a_failed_copy();
+    let other_app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let other_router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(other_app)),
+        1,
+    ));
+    let other_watcher = other_router.runtime_state.clone();
+    let other_task = tokio::spawn(async move { other_watcher.run_cloud_machine_notices().await });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    let app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+    let router = Arc::new(CommandRouter::with_interactive_capacity(
+        Arc::new(Mutex::new(app)),
+        1,
+    ));
+    let watcher = router.runtime_state.clone();
+    let task = tokio::spawn(async move { watcher.run_cloud_machine_notices().await });
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+
+    router
+        .runtime_state
+        .persist_cloud_relay_profile(Some(crate::config::PersistedCloudRelayProfile {
+            api_url: cloud.api_url(),
+            account_id: "account-1".into(),
+            kernel_credential: Some("synthetic-kernel-credential".into()),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+    let mut cards = Vec::new();
+    for _ in 0..30 {
+        cards = inbox(&router).await;
+        if !cards.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    task.abort();
+    other_task.abort();
+    assert_eq!(
+        cards.len(),
+        1,
+        "another kernel's machine-notice watcher must not steal this kernel's enrollment wake"
     );
 }
 

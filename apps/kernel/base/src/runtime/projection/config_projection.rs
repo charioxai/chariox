@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 use crate::config::{DaemonConfig, EventGeneratorManagementTarget};
 use crate::error::DaemonError;
@@ -15,6 +16,7 @@ pub struct DaemonConfigProjectionStore {
     observers: Arc<StdMutex<Vec<ConfigObserver>>>,
     change_sequence: Arc<AtomicU64>,
     notify: Arc<Notify>,
+    cloud_machine_notices_wake: Arc<Notify>,
 }
 
 struct PendingRenewal {
@@ -64,7 +66,12 @@ impl DaemonConfigProjectionStore {
             observers: Arc::new(StdMutex::new(Vec::new())),
             change_sequence: Arc::new(AtomicU64::new(0)),
             notify: Arc::new(Notify::new()),
+            cloud_machine_notices_wake: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn cloud_machine_notices_wake(&self) -> Arc<Notify> {
+        Arc::clone(&self.cloud_machine_notices_wake)
     }
 
     pub fn change_sequence(&self) -> u64 {
@@ -298,7 +305,7 @@ impl DaemonConfigProjectionStore {
             changed
         };
         if enrollment_changed {
-            crate::boundary_helpers::enrollment_changed();
+            self.cloud_machine_notices_wake.notify_one();
         }
         self.notify_observers(&config);
     }

@@ -1,9 +1,14 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Reads the owner's machines from the connected service while one of them can still report an
 //! event, and raises each event in the person's Inbox (`person_inbox::cloud_machine`). The service
 //! never pushes to an idle kernel, so the kernel reads. With nothing that can report an event the
 //! loop waits for a machine request through this kernel or a change of Cloud enrollment instead of
 //! reading.
+use std::sync::Arc;
 use std::time::Duration;
+
+use tokio::sync::Notify;
 
 use crate::error::DaemonError;
 use crate::local::{ControlPlaneRequest, ControlPlaneResponse};
@@ -15,18 +20,17 @@ const READ_INTERVAL: Duration = Duration::from_secs(30);
 /// A failed read waits twice as long each time, up to this.
 const MAX_FAILURE_DELAY: Duration = Duration::from_secs(300);
 
-use chariox_kernel_base::boundary_helpers::CLOUD_MACHINE_NOTICES_WAKE as WAKE;
-
-/// The kernel's Cloud enrollment changed (linked, re-linked, unlinked): the owner's machines are
-/// read again, or the watcher goes back to waiting when there is no enrollment.
-pub use chariox_kernel_base::boundary_helpers::enrollment_changed;
-
 /// A request through this kernel that can change the owner's machines. Held for the length of the
 /// request; the owner's machines are read after it ends.
-pub struct MachinesMayHaveChanged;
+pub struct MachinesMayHaveChanged {
+    wake: Arc<Notify>,
+}
 
 /// Reads of the machine list, a machine or a job change nothing and wake nothing.
-pub fn after(request: &ControlPlaneRequest) -> Option<MachinesMayHaveChanged> {
+pub fn after(
+    state: &KernelRuntimeState,
+    request: &ControlPlaneRequest,
+) -> Option<MachinesMayHaveChanged> {
     use ControlPlaneRequest::*;
     matches!(
         request,
@@ -38,12 +42,14 @@ pub fn after(request: &ControlPlaneRequest) -> Option<MachinesMayHaveChanged> {
             | StartSavedState { .. }
             | DeleteSavedState { .. }
     )
-    .then_some(MachinesMayHaveChanged)
+    .then(|| MachinesMayHaveChanged {
+        wake: state.owned.config_projection.cloud_machine_notices_wake(),
+    })
 }
 
 impl Drop for MachinesMayHaveChanged {
     fn drop(&mut self) {
-        WAKE.notify_one();
+        self.wake.notify_one();
     }
 }
 
@@ -55,6 +61,7 @@ fn failure_delay(failures: u32) -> Duration {
 
 impl KernelRuntimeState {
     pub async fn run_cloud_machine_notices(&self) {
+        let wake = self.owned.config_projection.cloud_machine_notices_wake();
         let mut failures = 0u32;
         loop {
             match crate::runtime::cpu_attribution::instrument_future(
@@ -65,11 +72,11 @@ impl KernelRuntimeState {
             {
                 Ok(Watch::Poll) => {
                     failures = 0;
-                    self.wait_or_machine_request(READ_INTERVAL).await;
+                    self.wait_or_machine_request(&wake, READ_INTERVAL).await;
                 }
                 Ok(Watch::Idle) => {
                     failures = 0;
-                    WAKE.notified().await;
+                    wake.notified().await;
                 }
                 Err(error) => {
                     failures = failures.saturating_add(1);
@@ -80,16 +87,17 @@ impl KernelRuntimeState {
                             serde_json::json!({ "error": error.to_string() }),
                         );
                     }
-                    self.wait_or_machine_request(failure_delay(failures)).await;
+                    self.wait_or_machine_request(&wake, failure_delay(failures))
+                        .await;
                 }
             }
         }
     }
 
-    async fn wait_or_machine_request(&self, delay: Duration) {
+    async fn wait_or_machine_request(&self, wake: &Notify, delay: Duration) {
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
-            _ = WAKE.notified() => {}
+            _ = wake.notified() => {}
         }
     }
 

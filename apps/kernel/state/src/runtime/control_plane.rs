@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Optional connected service operations; no catalog, policy or compute vendor lives here.
 use crate::config::DaemonConfig;
 use crate::error::DaemonError;
@@ -190,7 +192,7 @@ pub async fn execute(
     gateway: &crate::runtime::kernel_gateway::KernelGateway,
     request: &ControlPlaneRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    let _machines_read_after = crate::runtime::cloud_machine_notices::after(request);
+    let _machines_read_after = crate::runtime::cloud_machine_notices::after(state, request);
     let mut request = request;
     let replayed: ControlPlaneRequest;
     let capabilities = matches!(request, ControlPlaneRequest::Capabilities {});
