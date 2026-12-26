@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -20,9 +23,9 @@ use crate::transport::relay_crypto;
 
 mod key_seed;
 pub use key_seed::{
-    create_or_reopen_vault_from_key_seed_marked, create_vault_from_key_seed, export_vault_key_seed,
-    finish_seed_vault_ownership, rollback_seed_owned_vault, seed_vault_rollback_deletable,
-    vault_owned_by_seed, SeedVaultImportOutcome, VaultKeySeed,
+    SeedVaultImportOutcome, VaultKeySeed, create_or_reopen_vault_from_key_seed_marked,
+    create_vault_from_key_seed, export_vault_key_seed, finish_seed_vault_ownership,
+    rollback_seed_owned_vault, seed_vault_rollback_deletable, vault_owned_by_seed,
 };
 mod unlock_at_start;
 pub use unlock_at_start::{
@@ -1213,13 +1216,14 @@ pub fn adopt_vault_unlocks(body: &[u8]) -> Result<usize, DaemonError> {
     Ok(count)
 }
 
-pub fn clear_all_chariox_encrypted_vault_unlocks() -> Result<(), DaemonError> {
+pub fn clear_chariox_encrypted_vault_unlock(path: impl AsRef<Path>) -> Result<(), DaemonError> {
+    let path = normalize_vault_path(path.as_ref().to_path_buf());
     let mut unlocked = unlocked_vaults()
         .lock()
         .map_err(|error| secret_error(format!("Chariox vault unlock state poisoned: {error}")))?;
-    unlocked.clear();
+    unlocked.remove(&path);
     if let Ok(mut reasons) = vault_lock_reasons().lock() {
-        reasons.clear();
+        reasons.remove(&path);
     }
     Ok(())
 }
@@ -2235,7 +2239,7 @@ fn cleanup_private_staging(path: &Path, target_kernel_id: &str) -> Result<(), Da
         Err(error) => {
             return Err(secret_error(format!(
                 "failed to inspect transferred Vault staging: {error}"
-            )))
+            )));
         }
     };
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -2533,7 +2537,7 @@ fn has_transferred_vault_key_envelope(path: &Path) -> Result<bool, DaemonError> 
         Err(error) => {
             return Err(secret_error(format!(
                 "failed to inspect the Chariox vault directory: {error}"
-            )))
+            )));
         }
     };
     for entry in entries {
@@ -3142,6 +3146,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn handed_over_unlock_opens_the_vault_with_its_lease() {
+        crate::test_support::isolated_env_test!();
         let (_dir_path, path) =
             unlocked_test_vault("handover-ttl", VaultUnlockLease::TtlMinutes(30));
         let store = CharioxEncryptedCredentialVaultStore::new(&path);
@@ -3164,12 +3169,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn handed_over_unlock_keeps_single_use_and_no_expiry() {
+        crate::test_support::isolated_env_test!();
         let (_dir_single, single) =
             unlocked_test_vault("handover-single", VaultUnlockLease::SingleUse);
         let (_dir_shutdown, shutdown) =
             unlocked_test_vault("handover-shutdown", VaultUnlockLease::KernelShutdown);
         let body = hand_over_vault_unlocks().unwrap();
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        clear_chariox_encrypted_vault_unlock(&single).unwrap();
+        clear_chariox_encrypted_vault_unlock(&shutdown).unwrap();
         adopt_vault_unlocks(&body).unwrap();
         assert!(chariox_vault_single_use_unlocked(&single).unwrap());
         let status = chariox_encrypted_vault_status(&shutdown).unwrap();
@@ -3194,9 +3201,11 @@ mod tests {
         let extended =
             extend_chariox_encrypted_vault(&minutes, VaultUnlockLease::SingleUse).unwrap();
         assert_eq!(serde_json::to_value(extended).unwrap()["single_use"], true);
-        assert!(take_chariox_vault_single_use_unlock(&single, "test")
-            .unwrap()
-            .is_some());
+        assert!(
+            take_chariox_vault_single_use_unlock(&single, "test")
+                .unwrap()
+                .is_some()
+        );
         assert!(wire(&single).get("single_use").is_none());
         lock_chariox_encrypted_vault(&single).unwrap();
         lock_chariox_encrypted_vault(&minutes).unwrap();
@@ -3206,6 +3215,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn expired_unlock_is_not_handed_over() {
+        crate::test_support::isolated_env_test!();
         let (_dir_path, path) =
             unlocked_test_vault("handover-expired", VaultUnlockLease::TtlMinutes(30));
         expire_chariox_encrypted_vault_for_test(&path);
@@ -3218,6 +3228,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn malformed_handed_over_unlocks_restore_nothing() {
+        crate::test_support::isolated_env_test!();
         let (_dir_path, path) =
             unlocked_test_vault("handover-malformed", VaultUnlockLease::TtlMinutes(30));
         let body = hand_over_vault_unlocks().unwrap();
@@ -3337,9 +3348,11 @@ mod tests {
             .get_secret("chariox-test", "github-token")
             .expect_err("locked vault should not read");
         assert!(is_chariox_vault_locked_error(&locked_error));
-        assert!(!locked_error
-            .to_string()
-            .contains(&path.display().to_string()));
+        assert!(
+            !locked_error
+                .to_string()
+                .contains(&path.display().to_string())
+        );
 
         unlock_chariox_encrypted_vault(
             &path,
@@ -3368,12 +3381,16 @@ mod tests {
         create_chariox_encrypted_vault_for_test(&path, "pass").expect("vault should create");
         unlock_chariox_encrypted_vault(&path, "pass", VaultUnlockLease::KernelShutdown)
             .expect("vault should unlock");
-        assert!(store
-            .set_secret_if_absent("chariox-test", "token", "first")
-            .expect("absent value stores"));
-        assert!(!store
-            .set_secret_if_absent("chariox-test", "token", "second")
-            .expect("present value is kept"));
+        assert!(
+            store
+                .set_secret_if_absent("chariox-test", "token", "first")
+                .expect("absent value stores")
+        );
+        assert!(
+            !store
+                .set_secret_if_absent("chariox-test", "token", "second")
+                .expect("present value is kept")
+        );
         assert_eq!(
             store.get_secret("chariox-test", "token").expect("reads"),
             "first"
@@ -3618,9 +3635,11 @@ mod tests {
         let transferred =
             change_chariox_encrypted_vault_passphrase(&path, "old", "new", |_| Ok(()))
                 .expect_err("a transferred vault keeps its passphrase");
-        assert!(transferred
-            .to_string()
-            .contains("transferred from another kernel"));
+        assert!(
+            transferred
+                .to_string()
+                .contains("transferred from another kernel")
+        );
         unlock_chariox_encrypted_vault(&path, "old", VaultUnlockLease::KernelShutdown)
             .expect("the refused vault still opens with its passphrase");
         lock_chariox_encrypted_vault(&path).expect("vault should lock");
@@ -3699,9 +3718,11 @@ mod tests {
             &wrong_target_private,
         )
         .expect_err("wrong target key should reject");
-        assert!(wrong_target_error
-            .to_string()
-            .contains("target key does not match"));
+        assert!(
+            wrong_target_error
+                .to_string()
+                .contains("target key does not match")
+        );
 
         lock_chariox_encrypted_vault(&source_path).expect("source unlock should clear");
         install_transferred_vault_snapshot(
@@ -3831,14 +3852,16 @@ mod tests {
 
         let mut tampered = snapshot.clone();
         tampered.context_id = "context-two".to_string();
-        assert!(install_transferred_vault_snapshot(
-            root.join("tampered-vault.json"),
-            &tampered,
-            &source_binding(&snapshot),
-            "target-kernel",
-            &target_private,
-        )
-        .is_err());
+        assert!(
+            install_transferred_vault_snapshot(
+                root.join("tampered-vault.json"),
+                &tampered,
+                &source_binding(&snapshot),
+                "target-kernel",
+                &target_private,
+            )
+            .is_err()
+        );
 
         let attacker_private = relay_crypto::generate_private_key_base64();
         let attacker_snapshot = export_transferred_vault_snapshot(
@@ -3850,16 +3873,18 @@ mod tests {
             &target_public,
         )
         .expect("self-consistent attacker snapshot should export");
-        assert!(install_transferred_vault_snapshot(
-            root.join("attacker-vault.json"),
-            &attacker_snapshot,
-            &source_binding(&snapshot),
-            "target-kernel",
-            &target_private,
-        )
-        .expect_err("authenticated source binding should reject another source")
-        .to_string()
-        .contains("source or context binding does not match"));
+        assert!(
+            install_transferred_vault_snapshot(
+                root.join("attacker-vault.json"),
+                &attacker_snapshot,
+                &source_binding(&snapshot),
+                "target-kernel",
+                &target_private,
+            )
+            .expect_err("authenticated source binding should reject another source")
+            .to_string()
+            .contains("source or context binding does not match")
+        );
 
         // The kernel accepts a Vault outside its home only in a folder of its own.
         let forged_path = root.join("forged").join("forged-on-disk-vault.json");
@@ -3895,23 +3920,27 @@ mod tests {
             Ok(_) => panic!("forged on-disk Vault envelope should not bootstrap"),
             Err(error) => error,
         };
-        assert!(forged_error
-            .to_string()
-            .contains("target sealing key does not match"));
+        assert!(
+            forged_error
+                .to_string()
+                .contains("target sealing key does not match")
+        );
 
         let occupied = root.join("occupied-vault.json");
         fs::create_dir_all(&root).expect("test root should create");
         fs::write(&occupied, b"not the transferred vault").expect("occupied vault should write");
-        assert!(install_transferred_vault_snapshot(
-            &occupied,
-            &snapshot,
-            &source_binding(&snapshot),
-            "target-kernel",
-            &target_private,
-        )
-        .expect_err("occupied target should reject")
-        .to_string()
-        .contains("refusing to replace"));
+        assert!(
+            install_transferred_vault_snapshot(
+                &occupied,
+                &snapshot,
+                &source_binding(&snapshot),
+                "target-kernel",
+                &target_private,
+            )
+            .expect_err("occupied target should reject")
+            .to_string()
+            .contains("refusing to replace")
+        );
         let _ = lock_chariox_encrypted_vault(&source_path);
         let _ = fs::remove_dir_all(root);
     }

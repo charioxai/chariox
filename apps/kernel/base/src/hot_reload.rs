@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Hot reload: a planned upgrade replaces the kernel program in place on
 //! SIGUSR2. The kernel stops as for a planned restart, except that running
 //! terminals and running agent turns are handed over instead of ended, and so
@@ -28,7 +31,7 @@ use crate::room_terminal::{RoomTerminalService, TerminalHandover};
 mod job_state_file;
 mod read;
 
-use read::{end_unreadable, read_handover, salvage_document, ReadHandover};
+use read::{ReadHandover, end_unreadable, read_handover, salvage_document};
 
 /// The handover this program writes and reads. A new program must print this
 /// number, or the next one, for `--handover-format` before this one hands
@@ -2531,7 +2534,7 @@ async fn wait_for_safe_point(
 /// Completes when a hot reload is prepared, on a SIGUSR2 or on a request (`request_restart`). A refused request
 /// changes nothing: the kernel keeps running and waits for the next one; a requester is told why.
 pub async fn requested(terminals: RoomTerminalService, handover_path: PathBuf) {
-    use tokio::signal::unix::{signal, SignalKind};
+    use tokio::signal::unix::{SignalKind, signal};
     let (restart_tx, mut restarts) = tokio::sync::mpsc::unbounded_channel::<RestartRequest>();
     let _ = RESTART_REQUESTS.set(restart_tx);
     let mut requests = match signal(SignalKind::user_defined2()) {
@@ -2861,7 +2864,7 @@ fn replace_program() -> Option<String> {
         Err(error) => {
             return Some(format!(
                 "the Vault unlocks could not be handed over: {error}"
-            ))
+            ));
         }
     }
     if let Err(error) = write_private(&prepared.path, &prepared.handover) {
@@ -3064,9 +3067,8 @@ pub fn set_close_on_exec(fd: i32, close: bool) {
 mod tests {
     use super::*;
     use crate::secret::{
-        chariox_encrypted_vault_status, clear_all_chariox_encrypted_vault_unlocks,
+        VaultUnlockLease, chariox_encrypted_vault_status, clear_chariox_encrypted_vault_unlock,
         create_chariox_encrypted_vault_for_test, unlock_existing_chariox_encrypted_vault,
-        VaultUnlockLease,
     };
 
     async fn safe_point(
@@ -3222,8 +3224,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hold_that_ends_while_acquiring_the_safe_point_reopens_admission_and_returns_hold_ended(
-    ) {
+    async fn a_hold_that_ends_while_acquiring_the_safe_point_reopens_admission_and_returns_hold_ended()
+     {
         let mark = Mutex::new(Some(crate::runtime::app_lock::mark_holder(
             "safe_point_close_hold_test",
         )));
@@ -3261,8 +3263,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hold_that_ends_during_the_second_safe_point_probe_reopens_admission_and_returns_hold_ended(
-    ) {
+    async fn a_hold_that_ends_during_the_second_safe_point_probe_reopens_admission_and_returns_hold_ended()
+     {
         let mark = Mutex::new(Some(crate::runtime::app_lock::mark_holder(
             "safe_point_second_probe_hold_test",
         )));
@@ -3395,7 +3397,7 @@ mod tests {
     /// stage, between the verdict and the commit, nothing commits.
     #[test]
     fn a_reload_for_a_registered_operation_that_moved_on_does_not_commit() {
-        use crate::runtime::stall_watchdog::{open_operations, watch, STALL_THRESHOLD};
+        use crate::runtime::stall_watchdog::{STALL_THRESHOLD, open_operations, watch};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         let late = AtomicUsize::new(0);
         let committed = AtomicBool::new(false);
@@ -3786,32 +3788,33 @@ mod tests {
 
     #[test]
     fn unlocked_vault_survives_the_swap_and_its_descriptor_is_read_once() {
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        crate::test_support::isolated_env_test!();
         let (_owner, path) = unlocked_vault();
         let before = chariox_encrypted_vault_status(&path).unwrap();
         let fd = send_vault_unlocks()
             .unwrap()
             .expect("an unlocked Vault is handed over");
         // The new program starts with nothing unlocked.
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        clear_chariox_encrypted_vault_unlock(&path).unwrap();
         assert!(!chariox_encrypted_vault_status(&path).unwrap().unlocked);
 
         receive_vault_unlocks(fd);
         assert_eq!(chariox_encrypted_vault_status(&path).unwrap(), before);
         assert!(!is_open(fd), "the descriptor is consumed and closed");
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        clear_chariox_encrypted_vault_unlock(&path).unwrap();
     }
 
     #[test]
     fn locked_vault_hands_nothing_over() {
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        crate::test_support::isolated_env_test!();
         assert!(send_vault_unlocks().unwrap().is_none());
     }
 
     #[test]
     fn restart_without_a_handover_starts_locked() {
+        crate::test_support::isolated_env_test!();
         let (_owner, path) = unlocked_vault();
-        clear_all_chariox_encrypted_vault_unlocks().unwrap();
+        clear_chariox_encrypted_vault_unlock(&path).unwrap();
         std::env::remove_var(HANDOVER_ENV);
         receive();
         assert!(!chariox_encrypted_vault_status(&path).unwrap().unlocked);
@@ -4031,8 +4034,8 @@ mod tests {
     }
 
     #[test]
-    fn a_reload_whose_hold_ends_during_verification_refuses_before_closing_admission_or_handing_over_terminals(
-    ) {
+    fn a_reload_whose_hold_ends_during_verification_refuses_before_closing_admission_or_handing_over_terminals()
+     {
         const CHILD: &str = "CHARIOX_RELOAD_HOLD_ENDED_DURING_VERIFY_TEST";
         let name = concat!(
             module_path!(),
@@ -4119,8 +4122,8 @@ mod tests {
     }
 
     #[test]
-    fn a_reload_whose_hold_ends_during_safe_point_wait_refuses_before_closing_admission_or_handing_over_terminals(
-    ) {
+    fn a_reload_whose_hold_ends_during_safe_point_wait_refuses_before_closing_admission_or_handing_over_terminals()
+     {
         const CHILD: &str = "CHARIOX_RELOAD_HOLD_ENDED_DURING_SAFE_POINT_TEST";
         let name = concat!(
             module_path!(),
@@ -4434,12 +4437,14 @@ mod tests {
             !provider_handed_over("session-r637-legacy", "agent-r637-legacy"),
             "cancelled prompt recovery must clear RECEIVED_PROVIDERS before promoting queued prompts"
         );
-        assert!(claim_provider_run(
-            "session-r637-legacy",
-            Some("agent-r637-legacy"),
-            "antigravity"
-        )
-        .is_none());
+        assert!(
+            claim_provider_run(
+                "session-r637-legacy",
+                Some("agent-r637-legacy"),
+                "antigravity"
+            )
+            .is_none()
+        );
         assert!(
             !std::path::Path::new(&format!("/proc/{pid}/stat")).exists(),
             "cancelled prompt recovery must end the handed-over child process"

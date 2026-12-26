@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::*;
 use crate::config::UserCredentialConfig;
 use crate::config::UserCredentialVaultConfig;
@@ -214,9 +217,11 @@ fn http_request_with_credential_injects_header_without_returning_secret() {
 
     assert_eq!(response.status, 200);
     assert_eq!(response.body_json, Some(serde_json::json!({ "ok": true })));
-    assert!(!serde_json::to_string(&response)
-        .unwrap()
-        .contains("test-secret"));
+    assert!(
+        !serde_json::to_string(&response)
+            .unwrap()
+            .contains("test-secret")
+    );
 }
 
 #[test]
@@ -312,9 +317,11 @@ fn http_request_with_credential_rejects_wrong_host_before_secret_read() {
         .expect_err("wrong host should be rejected");
 
     assert!(error.to_string().contains("not allowed for host"));
-    assert!(!error
-        .to_string()
-        .contains("CHARIOX_TEST_SECRET_MISSING_TOKEN"));
+    assert!(
+        !error
+            .to_string()
+            .contains("CHARIOX_TEST_SECRET_MISSING_TOKEN")
+    );
 }
 
 #[test]
@@ -339,9 +346,11 @@ fn browser_secret_input_rejects_wrong_host_before_secret_read() {
         .expect_err("wrong browser host should be rejected before env secret read");
 
     assert!(error.to_string().contains("not allowed for host"));
-    assert!(!error
-        .to_string()
-        .contains("CHARIOX_TEST_SECRET_MISSING_BROWSER_TOKEN"));
+    assert!(
+        !error
+            .to_string()
+            .contains("CHARIOX_TEST_SECRET_MISSING_BROWSER_TOKEN")
+    );
 }
 
 #[test]
@@ -461,9 +470,11 @@ fn secret_input_for_another_use_or_injection_is_refused_before_the_secret_is_rea
             .provider_secret_input("terminal_only")
             .expect_err("provider launch should require provider policy");
         assert!(error.to_string().contains("not allowed for Provider"));
-        assert!(!error
-            .to_string()
-            .contains("CHARIOX_TEST_PROVIDER_TOKEN_MISSING"));
+        assert!(
+            !error
+                .to_string()
+                .contains("CHARIOX_TEST_PROVIDER_TOKEN_MISSING")
+        );
     }
     {
         // Browser secret input requires browser injection.
@@ -485,9 +496,11 @@ fn secret_input_for_another_use_or_injection_is_refused_before_the_secret_is_rea
         let error = service
             .browser_secret_input("browser_password")
             .expect_err("browser input should require browser injection");
-        assert!(error
-            .to_string()
-            .contains("not configured for browser input"));
+        assert!(
+            error
+                .to_string()
+                .contains("not configured for browser input")
+        );
         std::env::remove_var("CHARIOX_TEST_BROWSER_PASSWORD");
     }
     {
@@ -508,9 +521,11 @@ fn secret_input_for_another_use_or_injection_is_refused_before_the_secret_is_rea
             .computer_secret_input("browser_only")
             .expect_err("computer input should require computer policy");
         assert!(error.to_string().contains("not allowed for Computer"));
-        assert!(!error
-            .to_string()
-            .contains("CHARIOX_TEST_COMPUTER_SECRET_MISSING"));
+        assert!(
+            !error
+                .to_string()
+                .contains("CHARIOX_TEST_COMPUTER_SECRET_MISSING")
+        );
     }
 }
 
@@ -554,10 +569,12 @@ fn upsert_vault_backed_credential_stores_secret_and_metadata() {
         Some(credential)
     );
     let resolving_service = RuntimeSecretService::with_vault_store(
-        vec![registry
-            .get("generated-browser-password")
-            .expect("credential should read")
-            .expect("credential should exist")],
+        vec![
+            registry
+                .get("generated-browser-password")
+                .expect("credential should read")
+                .expect("credential should exist"),
+        ],
         "chariox-test",
         service.vault_store.clone(),
     );
@@ -862,7 +879,7 @@ fn locked_vault_status_survives_cold_restart() {
     assert_eq!(before_locked.cause, VaultLockCause::ManualLock);
 
     // Simulate a cold kernel restart: in-memory unlock and lock-reason caches start empty.
-    clear_all_chariox_encrypted_vault_unlocks().expect("clear in-memory state");
+    clear_chariox_encrypted_vault_unlock(&path).expect("clear in-memory state");
 
     let after = chariox_encrypted_vault_status(&path).expect("status after cold restart");
     assert!(!after.unlocked);
@@ -879,7 +896,7 @@ fn locked_vault_status_survives_cold_restart() {
         VaultUnlockLease::TtlMinutes(30),
     )
     .expect("vault should re-unlock");
-    clear_all_chariox_encrypted_vault_unlocks().expect("simulate cold restart while unlocked");
+    clear_chariox_encrypted_vault_unlock(&path).expect("simulate cold restart while unlocked");
     let after_restart =
         chariox_encrypted_vault_status(&path).expect("status after cold restart while unlocked");
     assert!(!after_restart.unlocked);
@@ -895,7 +912,7 @@ fn locked_vault_status_survives_cold_restart() {
             .locked,
         Some(restarted_locked)
     );
-    clear_all_chariox_encrypted_vault_unlocks().expect("simulate second cold restart");
+    clear_chariox_encrypted_vault_unlock(&path).expect("simulate second cold restart");
     assert_eq!(
         chariox_encrypted_vault_status(&path)
             .expect("status after second cold restart")
@@ -911,7 +928,7 @@ fn locked_vault_status_survives_cold_restart() {
     )
     .expect("vault should unlock before expiry");
     expire_chariox_encrypted_vault_for_test(&path);
-    clear_all_chariox_encrypted_vault_unlocks().expect("simulate cold restart after expiry");
+    clear_chariox_encrypted_vault_unlock(&path).expect("simulate cold restart after expiry");
     let after_expired =
         chariox_encrypted_vault_status(&path).expect("status after cold restart post-expiry");
     assert!(!after_expired.unlocked);
@@ -1023,9 +1040,11 @@ fn process_memory_backend_requires_explicit_volatile_context() {
     let error = RuntimeSecretService::with_vault_config(Vec::new(), &config)
         .expect_err("home kernels should not use volatile process memory by accident");
 
-    assert!(error
-        .to_string()
-        .contains("only allowed inside Chariox slices"));
+    assert!(
+        error
+            .to_string()
+            .contains("only allowed inside Chariox slices")
+    );
 }
 
 // MP-11-RA-F3: echo services are hostile, including successful JSON responses.
@@ -1071,7 +1090,10 @@ fn http_credential_echo_scrubs_every_injection_and_encoding() {
                     "base64": base64::engine::general_purpose::STANDARD.encode(secret_copy.as_bytes()),
                     "hex": hex_bytes(secret_copy.as_bytes()),
                     "url": url::form_urlencoded::byte_serialize(secret_copy.as_bytes()).collect::<String>()}).to_string();
-                let response = format!("HTTP/1.1 {status} Echo\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let response = format!(
+                    "HTTP/1.1 {status} Echo\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
                 stream.write_all(response.as_bytes()).unwrap();
                 request
             });
@@ -1329,9 +1351,11 @@ fn mp11_vault_rollback_failure_is_explicit_and_does_not_keep_replacement_cached(
     let cache_key = service.vault_cache_key("target").unwrap();
     let cached = cached_vault_secret(cache_key).unwrap();
     std::fs::remove_dir_all(root).unwrap();
-    assert!(error
-        .to_string()
-        .contains("Vault rollback failed; recovery required"));
+    assert!(
+        error
+            .to_string()
+            .contains("Vault rollback failed; recovery required")
+    );
     assert!(
         cached.is_none(),
         "failed rollback kept a replacement credential cached"
@@ -1367,12 +1391,14 @@ fn app_dev_key_stays_in_the_vault_and_invalid_storage_is_not_replaced() {
     }
     assert!(service.app_dev_signing_key("kernel-a").is_err());
     assert_eq!(vault.secrets.lock().unwrap().len(), 2);
-    assert!(vault
-        .secrets
-        .lock()
-        .unwrap()
-        .values()
-        .all(|value| value == "invalid-test-value"));
+    assert!(
+        vault
+            .secrets
+            .lock()
+            .unwrap()
+            .values()
+            .all(|value| value == "invalid-test-value")
+    );
 }
 
 #[test]
@@ -1453,9 +1479,11 @@ fn totp_inputs_compute_codes_instead_of_returning_the_seed() {
         "browser receives only a computed code"
     );
     assert!(service.terminal_secret_input("totp-test").unwrap().len() == 8);
-    assert!(service
-        .browser_secret_input_for_target_url("totp-test", "https://other.example/login")
-        .is_err());
+    assert!(
+        service
+            .browser_secret_input_for_target_url("totp-test", "https://other.example/login")
+            .is_err()
+    );
     let handles = serde_json::to_string(&service.list_handles()).unwrap();
     assert!(!handles.contains(seed) && !handles.contains(&browser));
 }
@@ -1493,12 +1521,16 @@ fn http_mcp_resolves_site_bound_vault_credentials_only_for_the_registered_origin
     else {
         panic!("HTTP transport")
     };
-    assert!(http_headers
-        .get("Authorization")
-        .is_some_and(|value| value == "Bearer test-mcp-secret"));
-    assert!(http_headers
-        .get("X-Project-Key")
-        .is_some_and(|value| value == "test-mcp-secret"));
+    assert!(
+        http_headers
+            .get("Authorization")
+            .is_some_and(|value| value == "Bearer test-mcp-secret")
+    );
+    assert!(
+        http_headers
+            .get("X-Project-Key")
+            .is_some_and(|value| value == "test-mcp-secret")
+    );
     for url in [
         "https://other.example.com/mcp",
         "https://mcp.example.com:8443/mcp",
