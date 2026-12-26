@@ -1283,10 +1283,11 @@ pub async fn run_live_voice(
         let params = ReconnectParams {
             sessions: &live.sessions,
             retry_backoffs: &plan.retry_backoffs,
-            budget: reconnect::MID_SESSION_RECONNECT_BUDGET,
-            attempt_timeout: reconnect::MID_SESSION_RECONNECT_ATTEMPT_TIMEOUT,
+            budget: None,
+            stagger: reconnect::MID_SESSION_RECONNECT_STAGGER,
             outer_deadline: Some(deadline),
             initial_reason: &drop_reason,
+            timeout_reason: None,
             allow_setting_retry,
             minimal_setup,
             log_component: "calls.voice",

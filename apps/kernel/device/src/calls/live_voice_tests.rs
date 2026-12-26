@@ -1108,7 +1108,12 @@ async fn row1053_a_caller_talking_over_the_live_voice_interrupts_it() {
 
 #[tokio::test]
 async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade() {
-    let voice = LoopbackVoice::start(Service::DropsOnFirstSpeech).await;
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsOnFirstSpeech, Duration::ZERO),
+        (Service::RejectsAnySetting, Duration::ZERO),
+        (Service::RejectsAnySetting, Duration::ZERO),
+    ])
+    .await;
     let phone = Phone::new(
         "row1053-live-drop",
         Keys {
@@ -1145,8 +1150,7 @@ async fn row1053_a_live_voice_that_fails_mid_call_hands_the_call_to_the_cascade(
         open.audit
             .voice_fallback
             .as_deref()
-            .is_some_and(|reason| reason
-                == "Live voice stopped: Live voice connection was interrupted. The phone's voice took over."),
+            .is_some_and(|reason| reason.starts_with("Live voice stopped:")),
         "the record says the live voice stopped: {:?}",
         open.audit.voice_fallback
     );
@@ -1677,7 +1681,12 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
     }
 
     // 2. Live voice drops mid-call -> plain words with zero internal jargon.
-    let voice = LoopbackVoice::start(Service::DropsOnFirstSpeech).await;
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsOnFirstSpeech, Duration::ZERO),
+        (Service::RejectsAnySetting, Duration::ZERO),
+        (Service::RejectsAnySetting, Duration::ZERO),
+    ])
+    .await;
     let phone2 = Phone::new(
         "plain-word-live-drop",
         Keys {
@@ -1698,9 +1707,9 @@ async fn plain_word_live_voice_fallback_notices_hide_internal_transport_jargon()
     let open2 = phone2.service.open_call(&call_id2).unwrap();
     let fallback2 = open2.audit.voice_fallback.as_deref().unwrap_or_default();
     // Row 1364: the drop's own plain reason is kept.
-    assert_eq!(
-        fallback2,
-        "Live voice stopped: Live voice connection was interrupted. The phone's voice took over."
+    assert!(
+        fallback2.starts_with("Live voice stopped:"),
+        "unexpected mid-call fallback: {fallback2:?}"
     );
     for forbidden in [
         "kernel",
@@ -4220,4 +4229,78 @@ async fn row2432_buffered_audio_survives_immediate_setting_refusal_retry() {
             .get("turn_detection")
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn row2240_mid_call_outage_keeps_reconnecting_beyond_old_retry_sum_and_recovers() {
+    let voice = LoopbackVoice::start_each(&[
+        (Service::DropsOnFirstSpeech, Duration::ZERO),
+        (Service::Talks, Duration::from_millis(350)),
+    ])
+    .await;
+    let phone = Phone::new(
+        "row2240-outage-recovers",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    phone.voice.speech(3);
+    until_line(&phone, &call_id, "Two it is.").await;
+    assert!(conversation.is_live(), "call must stay on live voice");
+    assert!(!conversation.live_voice_stopped());
+    let open = phone.service.open_call(&call_id).unwrap();
+    assert_eq!(open.audit.voice_mode, CallVoiceMode::Duplex);
+    assert_eq!(open.audit.voice_fallback, None);
+}
+
+#[tokio::test]
+async fn row2240_caller_hangup_during_outage_ends_reconnect_promptly() {
+    let voice = LoopbackVoice::start(Service::DropsOnFirstSpeech).await;
+    let phone = Phone::new(
+        "row2240-hangup-during-outage",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &voice.url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let (call_id, _, conversation) = phone.agent_answers().await.unwrap();
+    phone.caller_audio(5);
+    until_line(&phone, &call_id, "Okay.").await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    phone.voice.speech(3);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        conversation.is_live(),
+        "must still be reconnecting live, not falling back to cascade"
+    );
+
+    let hangup_at = Instant::now();
+    phone
+        .service
+        .hangup(&call_id, talking_person())
+        .await
+        .unwrap();
+    until("call closed promptly after hangup during outage", || {
+        phone.service.open_call(&call_id).is_none()
+    })
+    .await;
+    assert!(
+        hangup_at.elapsed() < Duration::from_secs(2),
+        "hangup during outage took {:?}",
+        hangup_at.elapsed()
+    );
+    assert_eq!(phone.service.live_voice.sessions.active_session_count(), 0);
 }

@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     io,
     net::SocketAddr,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -40,6 +40,26 @@ const ADDRESS_MEMORY: Duration = Duration::from_secs(10 * 60);
 
 static CONNECTED_ADDRESSES: Mutex<Option<HashMap<String, (SocketAddr, Instant)>>> =
     Mutex::new(None);
+
+static NETWORK_REGAINED: OnceLock<tokio::sync::watch::Sender<u64>> = OnceLock::new();
+
+fn network_regained_tx() -> &'static tokio::sync::watch::Sender<u64> {
+    NETWORK_REGAINED.get_or_init(|| tokio::sync::watch::channel(0).0)
+}
+
+/// Signals waiting reconnect loops that the machine reported its network back,
+/// clearing cached peer addresses so fresh dials start at once.
+pub fn notify_network_regained() {
+    clear_connected_addresses();
+    let tx = network_regained_tx();
+    let next = tx.borrow().wrapping_add(1);
+    let _ = tx.send(next);
+}
+
+/// Subscribes to machine network-regained notifications.
+pub fn subscribe_network_regained() -> tokio::sync::watch::Receiver<u64> {
+    network_regained_tx().subscribe()
+}
 
 pub type WebSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 

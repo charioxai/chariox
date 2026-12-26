@@ -238,6 +238,114 @@ impl fmt::Debug for StartDuplexSessionRequest {
     }
 }
 
+/// One reserved capacity slot + resolved Vault key shared across staggered reconnect dials
+/// so racing tries never consume multiple owner slots or hammer the Vault, and only one
+/// winning transport is ever committed as a live session.
+pub(crate) struct PreparedDuplexConnect {
+    sessions: Arc<DuplexSessionManager>,
+    reservation: SlotReservation,
+    front: DuplexFront,
+    owner_id: String,
+    provider_id: String,
+    room_session_id: String,
+    agent_id: String,
+    voice: String,
+    invoker: Arc<dyn AgentToolInvoker>,
+    api_key: Arc<Zeroizing<String>>,
+}
+
+impl PreparedDuplexConnect {
+    /// Launches one independent transport handshake against the already-resolved Vault key.
+    /// Safe to race several of these concurrently in a `JoinSet`; only the winning transport
+    /// is committed via [`Self::commit`], and losers are closed immediately.
+    pub(crate) fn dial_once(
+        &self,
+        instructions: String,
+        turn_end: TurnEnd,
+    ) -> impl std::future::Future<Output = Result<(Box<dyn DuplexFrontTransport>, bool), DaemonError>>
+           + Send
+           + 'static {
+        let sessions = Arc::clone(&self.sessions);
+        let front = self.front;
+        let api_key = Arc::clone(&self.api_key);
+        let voice = self.voice.clone();
+        let turn_end = front.turn_end(turn_end);
+        async move {
+            let instructions = {
+                let trimmed = instructions.trim();
+                if trimmed.is_empty() {
+                    DEFAULT_DUPLEX_INSTRUCTIONS
+                } else {
+                    trimmed
+                }
+            };
+            sessions
+                .connect_transport(front, api_key.as_str(), &voice, instructions, turn_end)
+                .await
+        }
+    }
+
+    /// Commits the single winning transport into the manager under the single reserved slot.
+    pub(crate) fn commit(
+        self,
+        transport: Box<dyn DuplexFrontTransport>,
+        endpoint_overridden: bool,
+        turn_end: TurnEnd,
+    ) -> StartedDuplexSession {
+        let turn_end = self.front.turn_end(turn_end);
+        let uplink = transport.uplink();
+        let input_sample_rate_hz = uplink.input_sample_rate_hz();
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let summary = DuplexSessionSummary {
+            session_id: session_id.clone(),
+            owner_id: self.owner_id,
+            provider_id: self.provider_id,
+            room_session_id: self.room_session_id.clone(),
+            agent_id: self.agent_id.clone(),
+            input_sample_rate_hz,
+            started_at_ms: now_unix_ms(),
+            endpoint_overridden,
+        };
+        let (cmd_tx, cmd_rx) = mpsc::channel(SESSION_COMMAND_BUFFER);
+        let (actions_tx, actions_rx) = broadcast::channel(SESSION_ACTION_BUFFER);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        let weak_state = Arc::downgrade(&self.sessions.state);
+        let summary_for_entry = summary.clone();
+        let room_session_id_owned = self.room_session_id;
+        let agent_id_owned = self.agent_id;
+        let invoker = self.invoker;
+
+        self.reservation.commit_with(session_id.clone(), move || {
+            let task = tokio::spawn(run_duplex_session(
+                session_id,
+                room_session_id_owned,
+                agent_id_owned,
+                transport,
+                uplink.clone(),
+                invoker,
+                cmd_rx,
+                actions_tx.clone(),
+                cancel_rx,
+                weak_state,
+                HeldReply::new(turn_end == TurnEnd::Early),
+            ));
+            ManagedSession {
+                summary: summary_for_entry,
+                uplink,
+                cmd_tx,
+                actions_tx,
+                cancel_tx: Some(cancel_tx),
+                task,
+            }
+        });
+
+        StartedDuplexSession {
+            summary,
+            actions: actions_rx,
+        }
+    }
+}
+
 /// Returned when a duplex session starts: non-secret summary plus a live action stream.
 pub struct StartedDuplexSession {
     pub summary: DuplexSessionSummary,
@@ -574,6 +682,66 @@ impl DuplexSessionManager {
         Ok(StartedDuplexSession {
             summary,
             actions: actions_rx,
+        })
+    }
+
+    /// Reserves one capacity slot and resolves the owner's Vault key once so staggered
+    /// mid-session reconnect tries can race without taking extra slots or re-reading the Vault.
+    pub(crate) async fn prepare_reconnect(
+        self: &Arc<Self>,
+        request: StartDuplexSessionRequest,
+    ) -> Result<PreparedDuplexConnect, DaemonError> {
+        let owner_id = request.owner_id.trim();
+        let provider_id = request.provider_id.trim();
+        let room_session_id = request.room_session_id.trim();
+        let agent_id = request.agent_id.trim();
+
+        if owner_id.is_empty() || room_session_id.is_empty() || agent_id.is_empty() {
+            return Err(duplex_error(
+                "voice_duplex_invalid_request",
+                "Duplex voice sessions require a non-empty owner, room session, and agent id.",
+                false,
+            ));
+        }
+
+        let front = validate_duplex_provider(provider_id)?;
+        let reservation = self.reserve_slot(owner_id)?;
+
+        let resolver = Arc::clone(&self.key_resolver);
+        let owner_for_vault = owner_id.to_owned();
+        let provider_for_vault = provider_id.to_owned();
+        let vault = request.vault;
+        let api_key = tokio::task::spawn_blocking(move || {
+            resolver.resolve_key(&owner_for_vault, &provider_for_vault, vault.as_ref())
+        })
+        .await
+        .map_err(|_| {
+            duplex_error(
+                "voice_duplex_vault_failed",
+                "Could not read the voice service API key from the Vault. Try again.",
+                true,
+            )
+        })??;
+
+        let voice = request
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(front.default_voice())
+            .to_owned();
+
+        Ok(PreparedDuplexConnect {
+            sessions: Arc::clone(self),
+            reservation,
+            front,
+            owner_id: owner_id.to_owned(),
+            provider_id: provider_id.to_owned(),
+            room_session_id: room_session_id.to_owned(),
+            agent_id: agent_id.to_owned(),
+            voice,
+            invoker: request.invoker,
+            api_key: Arc::new(api_key),
         })
     }
 

@@ -1313,10 +1313,11 @@ async fn run_live_conversation(
         let params = ReconnectParams {
             sessions: &plan.sessions,
             retry_backoffs: &plan.retry_backoffs,
-            budget: reconnect::MID_SESSION_RECONNECT_BUDGET,
-            attempt_timeout: reconnect::MID_SESSION_RECONNECT_ATTEMPT_TIMEOUT,
+            budget: Some(reconnect::TALK_NO_NETWORK_TIMEOUT),
+            stagger: reconnect::MID_SESSION_RECONNECT_STAGGER,
             outer_deadline: None,
             initial_reason: &drop_reason,
+            timeout_reason: Some(reconnect::TALK_NO_NETWORK_END_REASON),
             allow_setting_retry,
             minimal_setup,
             log_component: "voice.conversation",
