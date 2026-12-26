@@ -5,12 +5,16 @@ import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
-import type { KernelRequest } from "@chariox/terminal-domain"
+import type { KernelDictation, KernelId, KernelRequest, OutlineKernel, ProviderAccountsRegistry } from "@chariox/terminal-domain"
 import { ActionNoticeProvider } from "../../data/data-context.js"
 import { readLiveVoice, type LiveVoiceChoice, type LiveVoiceStatus } from "../../data/live-voice.js"
+import { SelectedMachineContext } from "../../selected-machine.js"
+import SettingsSectionPage from "../../settings-pages.js"
+import type { SettingsPrograms } from "../../settings-kernel-programs.js"
+import type { SettingsServices } from "../../settings-window.js"
 import { id } from "../../shell-test-support.js"
 import { CallVoiceRow } from "./call-voice-row.js"
-import { TalkVoiceRow } from "../../talk-voice-row.js"
+import { TalkVoiceRow } from "../../live-voice-row.js"
 
 const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 25)) })
 const noCredit = "Live voice was unavailable: Your OpenAI account has no API credit. Add credit at platform.openai.com, or remove the key in Settings → Voice. The phone's voice was used."
@@ -195,4 +199,97 @@ test("Row 2518: Voice in Talk reads and saves talk_live_voice independently of A
   assert.equal(callRow()?.querySelector(".nav-row-count")?.textContent, "Live")
   assert.equal(state.live?.mode, "auto")
   assert.equal(state.talk?.mode, "off")
+})
+
+test("Row 2518: Voice in Talk unlock button opens the top-bar machine's Vault, not dictationKernel's", async t => {
+  const machineA = { id: id("machine-a"), name: "Laptop A", online: true, projects: [] } as unknown as OutlineKernel
+  const machineB = { id: id("machine-b"), name: "Phone B", online: true, projects: [] } as unknown as OutlineKernel
+  const openedVaults: KernelId[] = []
+  const emptyLaunch = { byKernel: {} }
+  const callNavigator = {
+    launch: { subscribe: () => () => {}, get: () => emptyLaunch },
+    watchKernelResource: () => () => {},
+    requestKernel: async (kernelId: KernelId, request: KernelRequest) => {
+      if ("Voice" in request) {
+        const op = (request.Voice as { command: { op: string } }).command.op
+        if (op === "status") {
+          return { Voice: { result: { event: "status", status: { configured: true, live_voice: { mode: "auto", provider: "openai", voice: null }, talk_live_voice: { mode: "auto", provider: "openai", voice: null } } } } }
+        }
+        if (op === "capabilities") {
+          return { Voice: { result: { event: "capabilities", providers: [{ id: "openai", display_name: "OpenAI", capabilities: ["duplex"], configured: kernelId === machineA.id }] } } }
+        }
+      }
+      if ("GetCredentialVaultStatus" in request) {
+        return { CredentialVaultStatus: { status: { unlocked: kernelId === machineA.id, path: "/vault", awaiting_passphrase: false } } }
+      }
+      if ("Call" in request) {
+        const op = (request.Call as { command: { op: string } }).command.op
+        if (op === "history") return { Call: { result: { event: "history", calls: [] } } }
+        return { Call: { result: { event: "status", policy: { inbound_mode: "ask_owner", allowed_numbers: [], blocked_numbers: [], max_call_duration_secs: 600 }, call_agent: null, open_calls: [] } } }
+      }
+      return {}
+    },
+  }
+  const dictation = {
+    status: async () => ({ configured: false, service: "local", languages: [], autoDetect: true, languagesChosen: false }),
+    setService: async () => ({ configured: false, service: "local", languages: [], autoDetect: true, languagesChosen: false }),
+    clearService: async () => ({ configured: false, service: "local", languages: [], autoDetect: true, languagesChosen: false }),
+    setLanguages: async () => ({ configured: false, service: "local", languages: [], autoDetect: true, languagesChosen: false }),
+    downloadModel: async () => ({ configured: false, service: "local", languages: [], autoDetect: true, languagesChosen: false }),
+  } as unknown as KernelDictation
+  const vaultModel = {
+    state: {
+      subscribe: () => () => {},
+      get: () => ({ asking: null, locked: false, options: null, awaitingPassphrase: false, volatile: false }),
+    },
+    refresh: async () => {},
+    release: () => {},
+  }
+  const registry = {
+    subscribe: () => () => {},
+    get: () => ({ byKernel: {} }),
+    vaultForKernel: () => vaultModel,
+    createVaultLike: async () => {},
+  } as unknown as ProviderAccountsRegistry
+  const services = {
+    dictation,
+    dictationKernel: machineA.id,
+    callNavigator,
+    kernels: [machineA, machineB],
+    accounts: { registry, openVault: (kernel: OutlineKernel) => { openedVaults.push(kernel.id) } },
+  } as unknown as SettingsServices
+  const programs = {} as unknown as SettingsPrograms
+
+  const host = document.body.appendChild(document.createElement("div")), root = createRoot(host)
+  const close = async () => { await act(async () => { root.unmount() }); host.remove() }
+  t.after(close)
+  await act(async () => root.render(
+    <ActionNoticeProvider notify={() => {}}>
+      <SelectedMachineContext.Provider value={{ kernel: machineB, select: () => {} }}>
+        <SettingsSectionPage
+          section="dictation"
+          services={services}
+          programs={programs}
+          kernels={[machineA, machineB]}
+          selectedKernel={machineB}
+          selectedTargets={[machineB]}
+          shown={machineB.id}
+          phone={false}
+          onCustomize={() => {}}
+          onOpenLock={() => {}}
+          updateRequest={null}
+          dictationRequest={null}
+          voice={undefined}
+          voiceKernel={machineA}
+          archived={{ rooms: [], total: 0, loading: false, loadMore: () => {}, restore: async () => false } as unknown as Parameters<typeof SettingsSectionPage>[0]["archived"]}
+        />
+      </SelectedMachineContext.Provider>
+    </ActionNoticeProvider>,
+  ))
+  await settle()
+
+  const unlockBtn = host.querySelector<HTMLButtonElement>("[data-action='unlock-talk-voice-vault']")
+  assert.ok(unlockBtn, "Voice in Talk shows Unlock Vault when the top-bar machine B's Vault is locked")
+  await act(async () => unlockBtn.click())
+  assert.deepEqual(openedVaults, [machineB.id], "unlock button opens top-bar machine B's Vault, never dictationKernel A's")
 })

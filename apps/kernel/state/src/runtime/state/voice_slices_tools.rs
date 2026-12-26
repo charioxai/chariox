@@ -65,22 +65,24 @@ pub enum VoiceCommandArgs {
         machine: Option<String>,
     },
     /// Phone call live voice choice (`mode: "auto"` for Live, `"off"` for Standard).
+    /// Omitted `provider` / `voice` keep the stored value; explicit `null` clears it.
     SetLiveVoice {
         mode: crate::voice_capabilities::LiveVoiceMode,
-        #[serde(default)]
-        provider: Option<String>,
-        #[serde(default)]
-        voice: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_optional_field")]
+        provider: Option<Option<String>>,
+        #[serde(default, deserialize_with = "deserialize_optional_field")]
+        voice: Option<Option<String>>,
         #[serde(default)]
         machine: Option<String>,
     },
     /// Talk conversation live voice choice (`mode: "auto"` for Live, `"off"` for Standard).
+    /// Omitted `provider` / `voice` keep the stored value; explicit `null` clears it.
     SetTalkLiveVoice {
         mode: crate::voice_capabilities::LiveVoiceMode,
-        #[serde(default)]
-        provider: Option<String>,
-        #[serde(default)]
-        voice: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_optional_field")]
+        provider: Option<Option<String>>,
+        #[serde(default, deserialize_with = "deserialize_optional_field")]
+        voice: Option<Option<String>>,
         #[serde(default)]
         machine: Option<String>,
     },
@@ -112,4 +114,11 @@ pub struct SliceRef {
     pub slice_ref: String,
     #[serde(default)]
     pub machine: Option<String>,
+}
+
+fn deserialize_optional_field<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(serde::Deserialize::deserialize(deserializer)?))
 }

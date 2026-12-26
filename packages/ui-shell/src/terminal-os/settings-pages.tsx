@@ -100,7 +100,7 @@ const DictationSection = memo(function DictationSection({ services, programs, ke
     )
   }, [hasRoomStores, callKernelId, rooms, agents, callKernel])
   return <>
-    <DictationSettings key={dictationRequest?.sequence ?? "dictation"} dictation={services.dictation} voice={voice} voiceNavigator={services.voiceNavigator} callNavigator={services.callNavigator} openVault={callKernel ? () => services.accounts.openVault(callKernel) : undefined} microphone={services.microphone} storage={services.storage} principal={services.principal} vaults={services.accounts.registry} kernels={services.kernels} focus={dictationRequest !== null && !dictationRequest.callAgent} />
+    <DictationSettings key={dictationRequest?.sequence ?? "dictation"} dictation={services.dictation} voice={voice} voiceNavigator={services.voiceNavigator} callNavigator={services.callNavigator} openVault={services.accounts.openVault} microphone={services.microphone} storage={services.storage} principal={services.principal} vaults={services.accounts.registry} kernels={services.kernels} focus={dictationRequest !== null && !dictationRequest.callAgent} />
     {services.callNavigator ? <CallAgentSettings key={dictationRequest?.callAgent ? dictationRequest.sequence : "call-agent"} focus={Boolean(dictationRequest?.callAgent)} navigator={services.callNavigator} kernelId={callKernelId} machineName={callKernel?.name ?? null} openVault={callKernel ? () => services.accounts.openVault(callKernel) : undefined} agents={callAgents} /> : null}
   </>
 })

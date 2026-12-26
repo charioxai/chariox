@@ -310,7 +310,9 @@ microphone and speaker.
   tool so the agent catalog stays inside its committed budget. Until then an agent asks in words and the person
   presses Talk or ends the conversation.
 - **CLI.** `chariox voice conversations | end ID | speaker ID on|off`.
-- **No live voice.** When the person's live voice setting picks the step-by-step voices (no key saved, live voice
+- **No live voice.** Talk uses its own live-voice setting (`VoiceStatus.talk_live_voice`, set with
+  `VoiceCommand::SetTalkLiveVoice`, shown as **Voice in Talk** in Settings → Voice), separate from calls'
+  `live_voice`. When Talk's live-voice setting picks the step-by-step voices (no key saved, live voice
   off, or the Vault stays locked), the conversation still starts, with `engine: step_by_step { reason }`. It runs on
   the cascade call's parts: the energy endpointer (`BargeInDetector`), the call recognizer in the person's language
   (`LocalWhisperCallTranscriber`), the same person's prompt to the agent, and the person's speech output service for
@@ -403,13 +405,16 @@ microphone and speaker.
 - **Live voice under the designated call agent (row 1053)**: a live voice model talks with the caller and the
   call agent supervises it. Chariox is provider-agnostic: every live provider sits behind one adapter
   (`voice_capabilities::duplex::DuplexFrontTransport`, official WebSocket protocols, no SDKs): **OpenAI Realtime**
-  (GA, `gpt-realtime-2.1`) and **Gemini Live**. The live voice is the person's choice, not the call agent's: one
-  setting in Settings → Voice (`VoiceStatus.live_voice`, set with `VoiceCommand::SetLiveVoice { live_voice: {mode,
-  provider, voice} }`) serves calls and any other live conversation. Its key is in the Vault (the per-owner voice
-  entry; the voice `capabilities` reply names each provider's `vault_key` and whether it is `configured`).
-  On the page it is the row **Agent voice in calls** under Call agent: "Live" (`auto`) or "Standard" (`off`). It says when
-  Live cannot talk because the key is missing or the Vault is locked, and, after a call whose live voice failed, what the
-  machine said about it: whether an account has credit is only known from a call. A call that runs keeps its voice.
+  (GA, `gpt-realtime-2.1`) and **Gemini Live**. The live voice is the person's choice, not the call agent's, and
+  calls and Talk each keep their own choice in Settings → Voice: `VoiceStatus.live_voice` (`VoiceCommand::SetLiveVoice`)
+  for calls and `VoiceStatus.talk_live_voice` (`VoiceCommand::SetTalkLiveVoice`) for Talk. The owner's agents can
+  change either choice in the same way (`voice set_live_voice` / `voice set_talk_live_voice`) with no confirmation
+  card. Each provider's key is in the Vault (the per-owner voice entry; the voice `capabilities` reply names each
+  provider's `vault_key` and whether it is `configured`).
+  On the page, **Agent voice in calls** under Call agent and **Voice in Talk** under Voice each offer "Live" (`auto`)
+  or "Standard" (`off`). Each says when Live cannot talk because the key is missing or the Vault is locked, and the
+  call row also says, after a call whose live voice failed, what the machine said about it: whether an account has
+  credit is only known from a call. A call that runs keeps its voice.
   - **Which voice a call uses** (`LiveVoiceSettings::pick`, through `CallService::plan_call_voice` before the call
     is answered or placed, for the owner of the call agent's Room): `auto` (default) uses the chosen live provider,
     or with none chosen the first one whose key is saved; without that key, or with the Vault locked, the call talks

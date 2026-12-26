@@ -991,15 +991,15 @@ async fn row_2215_and_2518_owner_agent_changes_call_and_talk_live_voice_without_
         .expect("owner agent may set call live voice");
     assert!(call_off.ok, "{:?}", call_off.payload);
 
-    // Owner's agent sets Talk live voice to Live (auto, openai/marin) independently.
+    // Owner's agent sets Talk live voice to Live (auto, gemini/aoede) independently.
     let talk_live = f
         .run(
             "voice",
             serde_json::json!({
                 "action": "set_talk_live_voice",
                 "mode": "auto",
-                "provider": "openai",
-                "voice": "marin"
+                "provider": "gemini",
+                "voice": "aoede"
             }),
         )
         .await
@@ -1009,18 +1009,10 @@ async fn row_2215_and_2518_owner_agent_changes_call_and_talk_live_voice_without_
     let (call_choice, talk_choice) = read_pair(f.person_request(voice_status()).await.unwrap());
     assert_eq!(call_choice.mode, LiveVoiceMode::Off);
     assert_eq!(talk_choice.mode, LiveVoiceMode::Auto);
-    assert_eq!(talk_choice.provider.as_deref(), Some("openai"));
-    assert_eq!(talk_choice.voice.as_deref(), Some("marin"));
+    assert_eq!(talk_choice.provider.as_deref(), Some("gemini"));
+    assert_eq!(talk_choice.voice.as_deref(), Some("aoede"));
 
-    // Owner's agent can also flip Calls back to Live and Talk to Standard independently.
-    let call_live = f
-        .run(
-            "voice",
-            serde_json::json!({ "action": "set_live_voice", "mode": "auto", "provider": "openai" }),
-        )
-        .await
-        .unwrap();
-    assert!(call_live.ok, "{:?}", call_live.payload);
+    // Switching Talk to Standard and back to Live without naming provider/voice keeps the stored provider and voice.
     let talk_off = f
         .run(
             "voice",
@@ -1029,11 +1021,109 @@ async fn row_2215_and_2518_owner_agent_changes_call_and_talk_live_voice_without_
         .await
         .unwrap();
     assert!(talk_off.ok, "{:?}", talk_off.payload);
+    let (_, talk_choice) = read_pair(f.person_request(voice_status()).await.unwrap());
+    assert_eq!(talk_choice.mode, LiveVoiceMode::Off);
+    assert_eq!(talk_choice.provider.as_deref(), Some("gemini"));
+    assert_eq!(talk_choice.voice.as_deref(), Some("aoede"));
+
+    let talk_back_live = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_talk_live_voice", "mode": "auto" }),
+        )
+        .await
+        .unwrap();
+    assert!(talk_back_live.ok, "{:?}", talk_back_live.payload);
+    let (_, talk_choice) = read_pair(f.person_request(voice_status()).await.unwrap());
+    assert_eq!(talk_choice.mode, LiveVoiceMode::Auto);
+    assert_eq!(talk_choice.provider.as_deref(), Some("gemini"));
+    assert_eq!(talk_choice.voice.as_deref(), Some("aoede"));
+
+    // Changing provider without naming a voice drops the old provider's voice id.
+    let talk_openai = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_talk_live_voice", "mode": "auto", "provider": "openai" }),
+        )
+        .await
+        .unwrap();
+    assert!(talk_openai.ok, "{:?}", talk_openai.payload);
+    let (_, talk_choice) = read_pair(f.person_request(voice_status()).await.unwrap());
+    assert_eq!(talk_choice.provider.as_deref(), Some("openai"));
+    assert_eq!(talk_choice.voice, None);
+
+    // Explicit `null` clears voice or provider when asked.
+    let talk_marin = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_talk_live_voice", "mode": "auto", "voice": "marin" }),
+        )
+        .await
+        .unwrap();
+    assert!(talk_marin.ok, "{:?}", talk_marin.payload);
+    let (_, talk_choice) = read_pair(f.person_request(voice_status()).await.unwrap());
+    assert_eq!(talk_choice.provider.as_deref(), Some("openai"));
+    assert_eq!(talk_choice.voice.as_deref(), Some("marin"));
+
+    let talk_clear_voice = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_talk_live_voice", "mode": "auto", "voice": null }),
+        )
+        .await
+        .unwrap();
+    assert!(talk_clear_voice.ok, "{:?}", talk_clear_voice.payload);
+    let (_, talk_choice) = read_pair(f.person_request(voice_status()).await.unwrap());
+    assert_eq!(talk_choice.provider.as_deref(), Some("openai"));
+    assert_eq!(talk_choice.voice, None);
+
+    let talk_clear_provider = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_talk_live_voice", "mode": "off", "provider": null }),
+        )
+        .await
+        .unwrap();
+    assert!(talk_clear_provider.ok, "{:?}", talk_clear_provider.payload);
+
+    // Calls live voice preserves chosen provider/voice across mode flips too, independently of Talk.
+    let call_live = f
+        .run(
+            "voice",
+            serde_json::json!({
+                "action": "set_live_voice",
+                "mode": "auto",
+                "provider": "openai",
+                "voice": "marin"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(call_live.ok, "{:?}", call_live.payload);
+    let call_off_keep = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_live_voice", "mode": "off" }),
+        )
+        .await
+        .unwrap();
+    assert!(call_off_keep.ok, "{:?}", call_off_keep.payload);
+    let call_live_again = f
+        .run(
+            "voice",
+            serde_json::json!({ "action": "set_live_voice", "mode": "auto" }),
+        )
+        .await
+        .unwrap();
+    assert!(call_live_again.ok, "{:?}", call_live_again.payload);
 
     let (call_choice, talk_choice) = read_pair(f.person_request(voice_status()).await.unwrap());
     assert_eq!(call_choice.mode, LiveVoiceMode::Auto);
     assert_eq!(call_choice.provider.as_deref(), Some("openai"));
+    assert_eq!(call_choice.voice.as_deref(), Some("marin"));
     assert_eq!(talk_choice.mode, LiveVoiceMode::Off);
+    assert_eq!(talk_choice.provider, None);
+    assert_eq!(talk_choice.voice, None);
 
     // Non-owner / foreign callers remain refused for both SetLiveVoice and SetTalkLiveVoice.
     for user_id in [Some("another-account"), None] {
