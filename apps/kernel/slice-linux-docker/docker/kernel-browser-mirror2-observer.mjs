@@ -543,7 +543,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     get: id => {
       let instance = instances.get(id);
       if (instance) instances.delete(id);
-      else { if (instances.size >= 16) { const [oldest, old] = instances.entries().next().value; old.dispose(); instances.delete(oldest); } instance = create(); }
+      else { if (instances.size >= 16) { const [oldest, old] = instances.entries().next().value; old.dispose(); instances.delete(oldest); } instance = create(id); }
       instances.set(id, instance);
       return instance;
     },
@@ -577,7 +577,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     }
     return H.map(x => (x >>> 0).toString(16).padStart(8, '0')).join('');
   }
-  function create() {
+  function create(streamId) {
     const HTML = 'http://www.w3.org/1999/xhtml', SVG = 'http://www.w3.org/2000/svg', MATH = 'http://www.w3.org/1998/Math/MathML';
     // MP-08/MP-10/MP-11 M2: document bounds are distinct from per-task/packet
     // bounds. A public spec has >337k elements; no single CDP reply contains it.
@@ -639,8 +639,65 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const clickHoldMs = () => Math.max(0, Math.ceil(Math.max(pressedAt + PRESS_HOLD_MS, clickedAt + CLICK_HOLD_MS) - performance.now()));
     // `sheets`: the style element or its load changed; `cssom`: CDP reported a rule edit, or a non-reloading link attribute changed.
     const dirty = { children: new Set(), attrs: new Map(), text: new Set(), form: new Set(), state: new Set(), scroll: new Set(), replace: new Set(), sheets: new Set(), cssom: new Set(), frames: new Set(), masks: new Set() };
-    let waiters = [];
-    const wake = () => { const list = waiters; waiters = []; for (const resolve of list) resolve(true); };
+    let waiters = [], pushTimer = 0, lastInteractiveAt = -Infinity;
+    const wake = () => {
+      const list = waiters; waiters = [];
+      for (const resolve of list) resolve(true);
+      if (!list.length && snapshotted && typeof globalThis.__charioxMirror2Push === 'function' && performance.now() - lastInteractiveAt < 5000 && !pushTimer) {
+        pushTimer = setTimeout(() => {
+          pushTimer = 0;
+          if (waiters.length || !snapshotted || !changed(true)) return;
+          const notifyResync = () => {
+            overflow = true;
+            try { globalThis.__charioxMirror2Push(JSON.stringify({ id: String(streamId), copy: copyNumber, resync: true })); } catch {}
+          };
+          try {
+            const delta = drain(true);
+            if (delta.resync) { notifyResync(); return; }
+            const payload = JSON.stringify({ id: String(streamId), copy: copyNumber, delta });
+            if (payload.length <= 262_144) globalThis.__charioxMirror2Push(payload);
+            else notifyResync();
+          } catch {
+            notifyResync();
+          }
+        }, 25);
+      }
+    };
+    const INTERACTIVE_BOX_TAGS = new Set(['input', 'textarea', 'select', 'button', 'a', 'label', 'summary', 'option', 'video', 'canvas']);
+    const INTERACTIVE_BOX_ROLES = /^(?:button|checkbox|radio|textbox|combobox|searchbox|link|menuitem|option|switch|tab|slider|spinbutton)$/i;
+    const isInteractiveBox = node => {
+      if (!node || node.nodeType !== 1 || !node.isConnected || secretElement(node) || insideMask(node)) return false;
+      if (INTERACTIVE_BOX_TAGS.has(node.localName) || node.isContentEditable || typeof node.onclick === 'function') return true;
+      const role = node.getAttribute?.('role');
+      if (role && INTERACTIVE_BOX_ROLES.test(role)) return true;
+      const ti = node.getAttribute?.('tabindex');
+      return ti !== null && ti !== '' && ti !== '-1';
+    };
+    const isScrollBox = node => {
+      if (!node || node.nodeType !== 1 || !node.isConnected || secretElement(node) || insideMask(node)) return false;
+      return node === document.documentElement || node === document.body || node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1;
+    };
+    const collectBoxes = idList => {
+      const out = {};
+      let count = 0;
+      const sx = scrollX, sy = scrollY;
+      for (const nodeId of idList) {
+        if (count >= 1024) break;
+        const node = nodes.get(nodeId);
+        if (!node || kindOf.get(nodeId) === 'mask') continue;
+        const interactive = isInteractiveBox(node);
+        const scrollOnly = !interactive && isScrollBox(node);
+        if (!interactive && !scrollOnly) continue;
+        const [bx, by, w, h] = topBox(node);
+        if (!(w > 0 && h > 0)) continue;
+        // 4-tuple: interactive control box; 5-tuple (trailing 1): scroll-only container box.
+        out[nodeId] = scrollOnly
+          ? [Math.round((bx + sx) * 10) / 10, Math.round((by + sy) * 10) / 10, Math.round(w * 10) / 10, Math.round(h * 10) / 10, 1]
+          : [Math.round((bx + sx) * 10) / 10, Math.round((by + sy) * 10) / 10, Math.round(w * 10) / 10, Math.round(h * 10) / 10];
+        count++;
+      }
+      return count ? out : undefined;
+    };
     // While a snapshot continues, a record about a node it has not reached is moot (the walk reads that node
     // live) unless a protected box or a style element holds it; consecutive child-list changes of one parent are
     // one change. A parsing document (WHATWG, 15.8 MB) otherwise overflows and restarts its whole snapshot.
@@ -1021,7 +1078,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
+    const dispose = () => { clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -1076,12 +1133,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         // State the page's own handlers set in reaction (setCustomValidity) is sampled again after them.
         // For radio/checkbox controls, let the page's synchronous change/click handler run in the same task
         // (its MutationObserver record wakes immediately) so toggled control + DOM theme/state travel in one packet.
-        const formEvent = event => { const target = event.composedPath()[0] ?? event.target; changedForm(target); if (stateNodes.has(mirrored(target))) { dirty.state.add(target); setTimeout(() => { dirty.state.add(target); wake(); }, 0); } if (target.type === 'radio' && target.name) for (const radio of target.getRootNode().querySelectorAll?.('input[type=radio]') ?? []) if (radio.name === target.name) dirty.form.add(radio); if (target.type === 'radio' || target.type === 'checkbox') setTimeout(wake, 0); else wake(); };
+        const formEvent = event => { lastInteractiveAt = performance.now(); const target = event.composedPath()[0] ?? event.target; changedForm(target); if (stateNodes.has(mirrored(target))) { dirty.state.add(target); setTimeout(() => { dirty.state.add(target); wake(); }, 0); } if (target.type === 'radio' && target.name) for (const radio of target.getRootNode().querySelectorAll?.('input[type=radio]') ?? []) if (radio.name === target.name) dirty.form.add(radio); if (target.type === 'radio' || target.type === 'checkbox') setTimeout(wake, 0); else wake(); };
         listen('input', formEvent); listen('change', formEvent); listen('reset', event => { for (const control of event.target.elements ?? []) changedForm(control); wake(); });
         // Focus and selection taken by a pointer press wait briefly (12 ms) while down, and a completed
         // click holds focus-only wakes for one frame + timer margin (30 ms max) so an overlay rendered a
         // frame later leaves in the same packet. Synchronous DOM mutations wake immediately (0 ms delay).
-        listen('pointerdown', () => { pressedAt = performance.now(); clickedAt = -Infinity; });
+        listen('pointerdown', () => { lastInteractiveAt = performance.now(); pressedAt = performance.now(); clickedAt = -Infinity; });
         const moved = () => {
           clickFocusTimer = 0;
           const hold = clickHoldMs();
@@ -1103,12 +1160,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           clearTimeout(clickFocusTimer);
           clickFocusTimer = setTimeout(moved, hold);
         };
-        listen('focusin', soon);
-        listen('focusout', soon);
+        listen('focusin', () => { lastInteractiveAt = performance.now(); soon(); });
+        listen('focusout', () => { lastInteractiveAt = performance.now(); soon(); });
         // A key (or a press) can turn the focused element's ring on (off) without moving the focus.
-        listen('keydown', () => { clickedAt = -Infinity; later(); });
-        listen('pointerup', () => { pressedAt = -Infinity; later(); });
-        listen('click', () => { pressedAt = -Infinity; clickedAt = performance.now(); soon(); });
+        listen('keydown', () => { lastInteractiveAt = performance.now(); clickedAt = -Infinity; later(); });
+        listen('pointerup', () => { lastInteractiveAt = performance.now(); pressedAt = -Infinity; later(); });
+        listen('click', () => { lastInteractiveAt = performance.now(); pressedAt = -Infinity; clickedAt = performance.now(); soon(); });
         // Popover and dialog transitions (toggle does not bubble: capture sees it); the cursor samples the rest.
         const stateEvent = event => { const target = event.composedPath()[0] ?? event.target; if (target?.nodeType === 1) { dirty.state.add(target); wake(); } };
         listen('toggle', stateEvent); listen('close', stateEvent); listen('selectionchange', event => { selectedDoc = event.target.nodeType === 9 ? event.target : event.target.ownerDocument; soon(); });
@@ -2466,7 +2523,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const root = idOf(document), out = withAdoptedPass(() => chunk(1024, 1024));
       if (continuation && deferral?.walked) armQuietLookahead();
       adoptedDirty = false;
-      return packRepeatedSheets({ root, copy: copyNumber, nodes: out, ops: gutterOps(fontOps([], true, false)), ...take(), ...header(), document_mode: documentMode() });
+      const boxes = collectBoxes(out.map(record => record.id));
+      return packRepeatedSheets({ root, copy: copyNumber, nodes: out, ops: gutterOps(fontOps([], true, false)), ...(boxes ? { boxes } : {}), ...take(), ...header(), document_mode: documentMode() });
     };
     const svgImageKey = node => { const href = node.getAttribute('href') ?? node.getAttribute('xlink:href'); return href && !href.startsWith('#') ? resource(href, node.baseURI, 'image') : null; };
     // Protocol 501: `<use href="sprite.svg#icon">` names a symbol in another document (no fragment: nothing).
@@ -2552,6 +2610,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       ops.push({ op: 'children', id, children: list, nodes: out.splice(0) });
     };
     const drain = (holdBulk = false) => {
+      clearTimeout(pushTimer); pushTimer = 0;
       if (!snapshotted) return { resync: 'evicted' }; // a new instance for a running subscription
       if (overflow) return { resync: 'overflow' };
       if (!progressive && document.getElementsByTagName('*').length > 10000) return { resync: 'growing' };
@@ -2775,7 +2834,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const finalOps = fontOps(ops);
       if (!urgent || scrolled || guttersDue) gutterOps(finalOps); else if (styleDirtied) watchGutters();
       if (finalOps.length > 0) { clickedAt = -Infinity; clearTimeout(clickFocusTimer); clickFocusTimer = 0; }
-      return packRepeatedSheets({ ops: finalOps, changed: rebound, ...take(), ...header(urgent && !scrolled, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: finalOps.length > 0 ? 0 : clickHoldMs(), loaded: loadedCount() });
+      const addedIds = finalOps.flatMap(op => op.op === 'children' ? op.nodes.map(record => record.id) : []);
+      const boxes = addedIds.length ? collectBoxes(addedIds) : undefined;
+      return packRepeatedSheets({ ops: finalOps, changed: rebound, ...(boxes ? { boxes } : {}), ...take(), ...header(urgent && !scrolled, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: finalOps.length > 0 ? 0 : clickHoldMs(), loaded: loadedCount() });
       });
     };
     const topBox = node => {
@@ -3991,6 +4052,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // wait for the page's own handlers to finish their task. A change flagged
     // between drains (input event, scroll, load) resolves immediately.
     const waitDrain = (ms, holdBulk = false) => new Promise((resolve, reject) => {
+      clearTimeout(pushTimer); pushTimer = 0;
       let settled = false;
       const finish = () => { if (settled) return; settled = true; try { resolve(drain(holdBulk)); } catch (error) { reject(error); } };
       if (changed(holdBulk)) return finish();

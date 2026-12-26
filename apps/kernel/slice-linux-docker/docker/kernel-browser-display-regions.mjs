@@ -317,8 +317,14 @@ export async function regionInput(host,command,scope,signal) {
  try { await host.sampleLane(tab).run('input',()=>host.popupEvidence.capture(host.browser,tab,popupActionId(command),beginDispatch=>
   inputHostTab(host.browser,tab,{kind:'mirror'},{signal,resolveMirror:async()=>resolved,onDispatch:()=>{
    dispatched=true;
+   if(input.kind==='scroll'&&resolved.leaving){
+    const mirrorStream=host.mirror?.streams?.get?.(stream.regionLease.mirror_subscription_id);
+    if(mirrorStream)host.mirror?.v2?.regions?.endDirectLeases?.(mirrorStream);
+    else stream.regionLease.endDirectLease?.();
+   }
    host.inputEpochs.set(tab.tab_id,(host.inputEpochs.get(tab.tab_id)??0)+1);host.inputChangedAt.set(tab.tab_id,performance.now());stream.regionSource.wake();return beginDispatch();
   }}))); }
  catch(error){if(dispatched)markDispatched(error);if((dispatched&&!lateInputAck(error)||['browser_action_cancelled','stale_document_reference'].includes(error?.code))&&(host.isBrowserLive?.(browserAtStart)??host.browser===browserAtStart))await host.stop();throw error;}
+ if(resolved.leaving)return host.observe(host.tabState(),null,scope);
  return host.observe(await host.reconcile().catch(error=>{if(error?.code==='browser_cdp_timeout')return host.tabState();throw markDispatched(error);}),null,scope);
 }

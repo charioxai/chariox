@@ -714,3 +714,60 @@ test('row 2271: a film picture does not wait for the check of its place; a moved
   now+=300;assert.equal(await within(lease.publishBeside()),true);answer([{id:'n3',box:[10,60,200,100]}]);await settle();
   assert.equal(lease.isAlive(),false);assert.equal(await lease.publishBeside(),false);assert.deepEqual(f.host.removed,['film']);
 });
+
+test('Rows 1667 & 1768: while isLeaving is true, region lease checks never queue hanging CDP calls on stream.chain and fail closed on layout/attr changes', async () => {
+  const f = fixture();
+  let leaving = false;
+  let boxReads = 0;
+  f.mirror.isLeaving = () => leaving;
+  const origBoxes = f.mirror.regionBoxes;
+  f.mirror.regionBoxes = async (...args) => { boxReads++; return origBoxes(...args); };
+  f.mirror.regionBox = async () => { boxReads++; return { box: f.boxes[0] }; };
+  f.stream.world = { connection: { isOpen: () => true }, sessionId: 's1' };
+  f.host.browser = { documentIdsByTarget: new Map([['target', 'doc']]) };
+
+  const lease = await f.regions.resolve(f.target, 'owner');
+  lease.attachDisplay({ subscription_id: 'disp-leaving', observed_by: 'owner', tab_id: 'tab', endLease() {} });
+  f.host.displays.set('disp-leaving', { subscription_id: 'disp-leaving', observed_by: 'owner', tab_id: 'tab' });
+  assert.equal(boxReads, 1);
+
+  leaving = true;
+  // 1. Steady publishCurrent and isCurrent keep the lease alive without calling regionBox/regionBoxes or waiting on stream.chain.
+  let releaseChain;
+  f.stream.chain = new Promise(resolve => { releaseChain = resolve; });
+  assert.equal(await lease.publishCurrent(), true);
+  assert.equal(await lease.isCurrent(), true);
+  assert.equal(boxReads, 1, 'steady leaving checks must not invoke regionBox/regionBoxes');
+  releaseChain();
+  await f.stream.chain;
+
+  // 2. resolve() during leaving refuses fast without calling regionBoxes.
+  await assert.rejects(f.regions.resolve(f.target, 'owner'), err => err?.mirrorReason === 'region_retired');
+  assert.equal(boxReads, 1, 'resolve during leaving must not invoke regionBoxes');
+
+  // 3. Layout-affecting delta during leaving fails closed without calling regionBoxes.
+  assert.equal(f.regions.revalidateStreamLeases(f.stream), true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(boxReads, 1, 'revalidateStreamLeases during leaving must not invoke regionBoxes');
+  assert.equal(lease.isAlive(), false, 'layout delta during leaving must retire the lease fail-closed');
+
+  // 4. Ancestor attr mutation during leaving also fails closed without calling regionBoxes.
+  leaving = false;
+  const lease2 = await f.regions.resolve(f.target, 'owner');
+  assert.equal(boxReads, 2);
+  leaving = true;
+  (f.stream.attrSequence ??= new Map()).set('n2', 9);
+  assert.equal(await lease2.publishCurrent(), false, 'unsteady publishCurrent during leaving must retire fail-closed');
+  assert.equal(boxReads, 2, 'unsteady publishCurrent during leaving must not invoke regionBox');
+  assert.equal(lease2.isAlive(), false);
+
+  // 5. Scroll (root or enclosing container) during leaving ends direct leases so publishCurrent retires fail-closed.
+  leaving = false;
+  const lease3 = await f.regions.resolve(f.target, 'owner');
+  assert.equal(boxReads, 3);
+  leaving = true;
+  f.regions.endDirectLeases(f.stream);
+  assert.equal(await lease3.publishCurrent(), false, 'root scroll during leaving must retire moved lease fail-closed');
+  assert.equal(lease3.isAlive(), false);
+  assert.equal(boxReads, 3);
+});

@@ -34,6 +34,7 @@ export class MirrorService {
   drop(id,{releaseBackground=true}={}) {const stream=this.streams.get(id);this.streams.delete(id);if(stream){this.host.releaseLayout?.(stream.tab_id,id);if(releaseBackground)void this.host.releaseUnwatchedBackground?.(stream.tab_id)?.catch?.(()=>{});}if(stream?.wire===2){stream.releaseRender?.().catch(()=>{});this.v2.dispose(stream);}else stream?.deflate?.close();}
   // The kernel needs the browser to itself for a moment: every waiting credit answers now and its viewer asks again.
   endWaits() {for(const stream of this.streams.values())if(stream.wire===2)this.v2.hurry(stream);}
+  canResolveLeaving(command) {return this.v2.canResolveLeaving(command);}
   endTabWaits(tabId) {
     const waits = [];
     for (const stream of this.streams.values()) {

@@ -13,7 +13,8 @@ import { mirror2ObserverExpression, sanitizeMirrorCss, densityMediaCss, imageSet
 import {captureDocumentOwner} from './browser-controller-frames.mjs';
 import { assertCurrentDocument, assertNotCancelled, BrowserActionError } from './browser-controller-actions.mjs';
 import { captureRegionMasks } from './kernel-browser-region-protection.mjs';
-import { worldContext } from './browser-focus-world.mjs';
+import { FOCUS_WORLD, worldContext } from './browser-focus-world.mjs';
+const MIRROR_PUSH_BINDING = '__charioxMirror2Push';
 // VAUDIT S3 / AU-03: the owner's own view shows Vault fills and captures as the page does. Only the
 // mask inputs change; staleness still follows the live protection policy's identity.
 const OWNER_VIEW = Object.freeze({ unknown: false, values: Object.freeze([]), targets: Object.freeze([]) });
@@ -654,7 +655,203 @@ const MAX_MIRROR2_URL_LENGTH = 8192;
 const mirrorPacketUrl = url => typeof url === 'string' && url.length > 0 && url.length <= MAX_MIRROR2_URL_LENGTH ? url : undefined;
 
 export class Mirror2 {
-  constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.sanitizedSheets = new Map(); this.sanitizedChars = 0; this.fontSubsets = new FontSubsets(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); }
+  constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.sanitizedSheets = new Map(); this.sanitizedChars = 0; this.fontSubsets = new FontSubsets(); this.pushConnections = new WeakSet(); this.pushSessions = new WeakMap(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); }
+  ensurePushBinding(connection, sessionId) {
+    if (!connection || !sessionId) return;
+    if (!this.pushConnections.has(connection) && typeof connection.subscribe === 'function') {
+      this.pushConnections.add(connection);
+      connection.subscribe(message => this.onPushBinding(connection, message));
+    }
+    let sessions = this.pushSessions.get(connection);
+    if (!sessions) this.pushSessions.set(connection, sessions = new Set());
+    if (sessions.has(sessionId)) return;
+    sessions.add(sessionId);
+    connection.send('Runtime.addBinding', { name: MIRROR_PUSH_BINDING, executionContextName: FOCUS_WORLD }, sessionId).catch(() => sessions.delete(sessionId));
+  }
+  onPushBinding(connection, message) {
+    if (message?.method !== 'Runtime.bindingCalled' || message.params?.name !== MIRROR_PUSH_BINDING || typeof message.params.payload !== 'string') return;
+    let parsed;
+    try { parsed = JSON.parse(message.params.payload); } catch { return; }
+    const stream = typeof parsed?.id === 'string' ? this.service.streams.get(parsed.id) : null;
+    if (!stream || stream.wire !== 2 || stream.disposed || stream.world?.connection !== connection || stream.world?.sessionId !== message.sessionId) return;
+    if (Number.isInteger(stream.world.contextId) && Number.isInteger(message.params.executionContextId) && message.params.executionContextId !== stream.world.contextId) return;
+    const tab = this.host.tabs?.get(stream.tab_id);
+    const liveDoc = tab && this.host.browser?.documentIdsByTarget?.get(tab.target_id);
+    if (liveDoc && stream.document_id && liveDoc !== stream.document_id) return;
+    const copy = Number.isInteger(parsed.copy) ? parsed.copy : null;
+    if (copy !== null && Number.isInteger(stream.snapshotCopy) && copy < stream.snapshotCopy) return;
+    const markResync = () => {
+      stream.pushedDeltas = [];
+      if (tab && this.isLeaving(tab, stream.world)) stream.leavingNeedsResync = true;
+      else stream.resetAt = Math.max(stream.resetAt ?? 0, (stream.issued ?? 0) + 1);
+      const wake = stream.pushWake; stream.pushWake = null; wake?.();
+    };
+    if (parsed.resync === true) { markResync(); return; }
+    const delta = parsed.delta && typeof parsed.delta === 'object' ? unpackObserverSheets(parsed.delta) : null;
+    if (!delta || delta.resync) { markResync(); return; }
+    this.recordLeavingGeometry(stream, false, delta);
+    const list = stream.pushedDeltas ??= [];
+    if (list.length >= 64) { markResync(); return; }
+    list.push({ copy, delta });
+    const wake = stream.pushWake; stream.pushWake = null; wake?.();
+  }
+  isLeaving(tab, world) {
+    const browser = this.host.browser;
+    return Boolean(world && browser?.leavingPage?.(tab.target_id, world.connection, world.sessionId) && (!browser.arrivingTargets || browser.arrivingTargets.has(tab.target_id)));
+  }
+  cachedLeavingBox(stream, nodeId, { allowScrollOnly = false } = {}) {
+    for (let id = nodeId, depth = 0; id && depth < 16; depth++, id = stream.nodeParents?.get(id)) {
+      if (stream.maskedNodes?.has(id)) return null;
+      const box = stream.leavingBoxes?.get(id);
+      if (box) {
+        if (box[4] === 1 && !allowScrollOnly) continue;
+        return { box, direct: id === nodeId };
+      }
+    }
+    return null;
+  }
+  leavingBoxPoint(stream, tab, found, reqX, reqY, { clampVisible = false } = {}) {
+    const [sx, sy] = stream.sentScroll ?? [0, 0];
+    const bx = found.box[0] - sx, by = found.box[1] - sy, width = found.box[2], height = found.box[3];
+    if (!(width > 0 && height > 0)) return null;
+    const { width: pageW, height: pageH } = this.host.pageSize(tab.tab_id);
+    if (clampVisible && (!found.direct || !Number.isFinite(reqX) || !Number.isFinite(reqY))) {
+      const left = Math.max(0, bx), right = Math.min(pageW, bx + width);
+      const top = Math.max(0, by), bottom = Math.min(pageH, by + height);
+      if (!(right > left && bottom > top)) return null;
+      return { x: Math.floor((left + right) / 2), y: Math.floor((top + bottom) / 2) };
+    }
+    const ox = found.direct && Number.isFinite(reqX) ? Math.min(Math.max(reqX, 0.5), width - 0.5) : width / 2;
+    const oy = found.direct && Number.isFinite(reqY) ? Math.min(Math.max(reqY, 0.5), height - 0.5) : height / 2;
+    const x = Math.floor(bx + ox), y = Math.floor(by + oy);
+    return x >= 0 && y >= 0 && x < pageW && y < pageH ? { x, y } : null;
+  }
+  resolveLeavingAction(stream, tab, action) {
+    if (!stream || !tab || !action || typeof action !== 'object') return null;
+    if (action.kind === 'leave') return { kind: 'leave' };
+    if (action.kind === 'move') return { kind: 'move' };
+    if (action.kind === 'blur') return { kind: 'blur' };
+    if (action.kind === 'key') return { kind: 'key', key: action.key };
+    if (action.kind === 'text') {
+      if (!action.node_id || action.node_id === stream.lastFocused) return { kind: 'text', text: action.text };
+      if (slotOf(action.node_id)) return null;
+      const found = this.cachedLeavingBox(stream, action.node_id);
+      const pt = found && this.leavingBoxPoint(stream, tab, found, found.box[2] - 2, found.box[3] / 2);
+      return pt ? { kind: 'text_click', pt, nodeId: action.node_id, text: action.text } : null;
+    }
+    if (action.kind === 'click') {
+      if (action.button === 'right' || slotOf(action.node_id)) return null;
+      const found = this.cachedLeavingBox(stream, action.node_id);
+      const pt = found && this.leavingBoxPoint(stream, tab, found, action.x, action.y);
+      return pt ? { kind: 'click', pt, nodeId: action.node_id, button: action.button } : null;
+    }
+    if (action.kind === 'focus') {
+      if (slotOf(action.node_id)) return null;
+      if (action.node_id === stream.lastFocused) return { kind: 'focus_noop' };
+      const found = this.cachedLeavingBox(stream, action.node_id);
+      const pt = found && this.leavingBoxPoint(stream, tab, found, found.box[2] - 2, found.box[3] / 2);
+      return pt ? { kind: 'focus_click', pt, nodeId: action.node_id } : null;
+    }
+    if (action.kind === 'scroll') {
+      if (slotOf(action.node_id) || !Number.isInteger(action.delta_x) || !Number.isInteger(action.delta_y)) return null;
+      const found = this.cachedLeavingBox(stream, action.node_id, { allowScrollOnly: true });
+      const pt = found && this.leavingBoxPoint(stream, tab, found, action.x, action.y, { clampVisible: true });
+      return pt ? { kind: 'scroll', pt, delta_x: action.delta_x, delta_y: action.delta_y } : null;
+    }
+    return null;
+  }
+  canResolveLeaving(command) {
+    const input = command?.input;
+    if (input?.kind !== 'mirror' || !input.action) return false;
+    const stream = this.service.streams.get(input.subscription_id);
+    if (!stream || stream.wire !== 2 || stream.disposed || stream.tab_id !== command.tab_id) return false;
+    const tab = this.host.tabs?.get(command.tab_id);
+    if (!tab) return false;
+    return this.resolveLeavingAction(stream, tab, input.action) !== null;
+  }
+  recordLeavingGeometry(stream, reset, source) {
+    if (reset || !stream.leavingBoxes) { stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); }
+    if (!source || typeof source !== 'object') return;
+    for (const record of [...(source.nodes ?? []), ...(source.ops ?? []).flatMap(op => op.op === 'children' ? op.nodes : [])]) {
+      if (record.parent) stream.nodeParents.set(record.id, record.parent);
+      if (record.kind === 'mask') { stream.maskedNodes.add(record.id); stream.leavingBoxes.delete(record.id); }
+      else stream.maskedNodes.delete(record.id);
+    }
+    if (source.boxes && typeof source.boxes === 'object') {
+      for (const [nodeId, box] of Object.entries(source.boxes)) {
+        if (!stream.maskedNodes.has(nodeId) && Array.isArray(box) && (box.length === 4 || (box.length === 5 && box[4] === 1))) stream.leavingBoxes.set(nodeId, box);
+      }
+      delete source.boxes;
+    }
+    if ('focused' in source) stream.lastFocused = source.focused ?? null;
+  }
+  takePushedDeltas(stream) {
+    if (!stream.pushedDeltas?.length) return null;
+    const minCopy = Number.isInteger(stream.snapshotCopy) ? stream.snapshotCopy : null;
+    const list = stream.pushedDeltas.splice(0).filter(entry => minCopy === null || !Number.isInteger(entry.copy) || entry.copy >= minCopy);
+    if (!list.length) return null;
+    let merged = list[0].delta;
+    for (let i = 1; i < list.length; i++) merged = this.merge(merged, list[i].delta);
+    return merged;
+  }
+  adoptLeavingPushed(stream, pushed) {
+    if (typeof pushed.title === 'string') {
+      if (stream.title !== undefined && pushed.title !== stream.title) this.host.stateSignal?.notify();
+      stream.title = pushed.title;
+    }
+    if (pushed.scroll !== undefined) {
+      const scrollKey = JSON.stringify(pushed.scroll);
+      if (scrollKey !== stream.pageScroll) {
+        const previous = stream.pageScroll ?? (stream.sentScroll ? JSON.stringify(stream.sentScroll) : undefined);
+        const scrolled = previous !== undefined && scrollKey !== previous;
+        stream.pageScroll = scrollKey;
+        const reconciledAt = stream.reconciledScrolls?.get(scrollKey);
+        if (scrolled && !(stream.scrollToInFlight > 0) && !(typeof reconciledAt === 'number' && Date.now() - reconciledAt < 500)) {
+          stream.movedAt = Date.now();
+          if (stream.hasOpaque) stream.scrollTilesPending = true;
+          this.regions?.endDirectLeases?.(stream);
+        }
+      }
+    }
+    const ops = [];
+    let needsResyncAfterLeave = Boolean(pushed.sheets?.length || pushed.childSheets?.length || pushed.closed_candidates);
+    for (const op of pushed.ops ?? []) {
+      if (op.op === 'scroll') {
+        stream.scrollEpoch = (stream.scrollEpoch ?? 0) + 1;
+        this.regions?.endDirectLeases?.(stream, op.id);
+        if (stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)) continue;
+        if (stream.hasOpaque) { stream.movedAt = Date.now(); stream.scrollTilesPending = true; }
+      }
+      if (op.op === 'children' && op.nodes?.some?.(r => r.foreign)) needsResyncAfterLeave = true;
+      ops.push(op);
+    }
+    const projected = this.frames.project(stream, {
+      ...pushed,
+      ops: this.viewerOps(stream, ops),
+      sheets: [],
+      childSheets: [],
+      resources: [...(pushed.resources ?? [])],
+      changed: pushed.changed ?? [],
+    });
+    this.register(stream, projected);
+    if (needsResyncAfterLeave) stream.leavingNeedsResync = true;
+    return projected;
+  }
+  quietLeavingSource(stream) {
+    const parsed = (name, fallback) => { try { return stream.header?.[name] !== undefined ? JSON.parse(stream.header[name]) : fallback; } catch { return fallback; } };
+    return {
+      ops: [], sheets: [], childSheets: [], resources: [], changed: [],
+      snapshot_complete: parsed('snapshot_complete', true),
+      ...(stream.viewportFirst ? { snapshot_viewport_complete: parsed('snapshot_viewport_complete', true) } : {}),
+      font_failures: parsed('font_failures', []),
+      scroll: stream.sentScroll ?? parsed('scroll', [0, 0]),
+      focused: parsed('focused', null),
+      focus_visible: parsed('focus_visible', false),
+      selection: parsed('selection', null),
+      fragment: parsed('fragment', null),
+      media_playing: parsed('media_playing', false),
+    };
+  }
   // MP-08/MP-10/MP-11: older v2 viewers never receive an unknown operation.
   // `absent` (protocol 567) only reaches a viewer that asked for it: older viewers refuse unknown op fields.
   viewerOps(stream, ops) { return stream.fontRequirements === true ? stream.fontAbsent === true ? ops : ops.map(op => op.op === 'fonts' && op.absent ? { op: op.op, id: op.id, required: op.required } : op) : ops.filter(op => op.op !== 'fonts'); }
@@ -714,6 +911,7 @@ export class Mirror2 {
       }
       this.host.timing?.('mirror2_world_install', installAt);
       out = { connection, sessionId, contextId: world.contextId, uniqueContextId: world.uniqueContextId, navigatedAt: cached?.navigatedAt, frame: frameTree.frame, ref: observerRef(stream) };
+      this.ensurePushBinding(connection, sessionId);
       const cssAt = timestamp();
       await this.watchCss(out, frameTree.frame.id, stream.id, patience, precheckedLarge);
       this.host.timing?.('mirror2_world_css', cssAt);
@@ -821,6 +1019,7 @@ export class Mirror2 {
     stream.disposed = true;
     stream.staleFallbackWake?.(); stream.staleFallbackWake = null;
     stream.frozenWake?.(); stream.frozenWake = null;
+    stream.pushWake?.(); stream.pushWake = null; stream.pushedDeltas = null;
     if (stream.inputTileWakeTimer) { clearTimeout(stream.inputTileWakeTimer); stream.inputTileWakeTimer = null; }
     if (stream.askedFonts) this.host.browser?.responseBodies?.forgetFonts(stream.world);
     this.regions.retireStream(stream);
@@ -1037,7 +1236,9 @@ export class Mirror2 {
   hurry(stream) { stream.hurry = (stream.hurry ?? 0) + 1; return this.wake(stream); }
   wake(stream) {
     stream.frozenWake?.();
-    if (stream.world) return this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {});
+    stream.pushWake?.();
+    const tab = this.host.tabs?.get(stream.tab_id);
+    if (stream.world && (!tab || !this.isLeaving(tab, stream.world))) return this.evaluate(stream.world, `${stream.world.ref}.wake()`).catch(() => {});
   }
   async waitWhileFrozen(stream, targetId, waitMs, hurry, signal) {
     if (waitMs <= 0 || stream.disposed || stream.hurry !== hurry || signal?.aborted) return;
@@ -1260,6 +1461,7 @@ export class Mirror2 {
       stream.pageWheel = false; stream.wheelNodes = new Set(); stream.sentWheelNodes = new Set(); stream.wheelEligible = new Set();
       stream.scrollEpoch = 0; stream.nearStamp = null; stream.shownStamp = null; stream.pageScroll = undefined;
       stream.hasOpaque = false; stream.scrollTilesPending = false;
+      stream.pushedDeltas = []; stream.leavingNeedsResync = false; stream.leavingBoxes = new Map(); stream.nodeParents = new Map(); stream.maskedNodes = new Set(); stream.lastFocused = null;
     }
     // Rebased ids/keys bound the frame slot; a long session re-snapshots instead.
     if (stream.frameSlot >= 900) reset = true;
@@ -1292,6 +1494,7 @@ export class Mirror2 {
         // before touching the observer, including resyncs found during drain.
         // If cancelled, resetAt > issued forces the next credit to rebuild.
         stream.resetAt = stream.issued + 1;
+        stream.pushedDeltas = []; stream.leavingNeedsResync = false;
         stream.ownScrolls.clear(); stream.ownRootTarget = null; stream.reconciledScrolls?.clear(); stream.frames.clear(); stream.frameSlots.clear(); stream.frameSlot = 0; stream.pageScroll = undefined;
         for (const [key, entry] of stream.resources) if (entry.slot) stream.resources.delete(key); else if (!entry.sent || entry.sentAt > (stream.acked ?? 0)) { entry.sent = false; entry.offset = 0; }
         if (world.snapshotPending?.policy !== policy) await this.protectTargets(world, tab, maskPolicy(stream, policy), '', patience);
@@ -1301,7 +1504,11 @@ export class Mirror2 {
         const snap = await this.snapshotOnce(world, policy, patience, stream.knownSheets ?? [], this.snapshotOptions(stream, world));
         this.host.timing?.('mirror2_snapshot', snapshotAt);
         if (snap.resync) return snap;
+        this.recordLeavingGeometry(stream, true, snap);
         stream.snapshotCopy = snap.copy;
+        if (stream.pushedDeltas?.length) {
+          stream.pushedDeltas = stream.pushedDeltas.filter(entry => !Number.isInteger(entry.copy) || entry.copy >= snap.copy);
+        }
         // Who takes the wheel is asked now and reaches the viewer with this copy or right after it: the copy does not wait for it.
         this.askWheelBackground(stream, world, true);
         // The sheets and the closed roots with the child frames do not depend on each other: they overlap, as they cost the page's
@@ -1331,10 +1538,15 @@ export class Mirror2 {
         this.opaque(snap.nodes, frames.opaque);
         return this.frames.project(stream, { ...snap, sheets: [], nodes: [...snap.nodes, ...frames.records], ops: this.viewerOps(stream, [...(snap.ops ?? []), ...frames.ops, ...(frames.sheetOps ?? []), ...sheetOps]), resources: [...snap.resources, ...(frames.resources ?? [])] });
       }
-      return processDelta(await drain());
+      if (stream.leavingNeedsResync) { stream.leavingNeedsResync = false; stream.pushedDeltas = []; return { resync: 'leaving_resync' }; }
+      const pushed = this.takePushedDeltas(stream);
+      const liveDelta = await drain();
+      if (liveDelta?.resync) return processDelta(liveDelta);
+      return processDelta(pushed ? this.merge(pushed, liveDelta) : liveDelta);
     };
     const processDelta = async delta => {
       assertDocument();
+      this.recordLeavingGeometry(stream, false, delta);
       // T1: Chrome reports no target change when a page retitles itself; the drain sees it, so a parked state read wakes.
       if (typeof delta.title === 'string') { if (stream.title !== undefined && delta.title !== stream.title) this.host.stateSignal?.notify(); stream.title = delta.title; }
       await this.keepFullSheets(stream, world, delta);
@@ -1379,7 +1591,7 @@ export class Mirror2 {
       const childOps = children.ops.filter(op => !(op.op === 'scroll' && stream.ownScrolls.get(op.id) === JSON.stringify(op.scroll)));
       return this.frames.project(stream, { ...delta, ops: this.viewerOps(stream, [...ops, ...childOps]), childSheets: [...childSheets, ...(children.sheetOps ?? [])], resources: [...resources, ...children.resources], changed: [...delta.changed, ...children.changed], ...(children.opaqueGrew ? { childOpaqueGrew: true } : {}) });
     };
-    let resources = [], prunedOnly = false;
+    let resources = [], prunedOnly = false, leavingSource = false;
     if (staleBudgetFallback) {
       // Keep stale pipelined credits off the shared socket while the viewer switches to its
       // unparked Tab display; mirror_close disposes the stream and cancels them cleanly.
@@ -1406,6 +1618,34 @@ export class Mirror2 {
     } else {
     const moveWatch = this.host.browser.whenDocumentMoves?.(tab.target_id, tab.document_id);
     try {
+      if (!reset && this.isLeaving(tab, world)) {
+        for (;;) {
+          assertNotCancelled(signal);
+          assertDocument();
+          const pushed = this.takePushedDeltas(stream);
+          if (pushed) {
+            leavingSource = true;
+            source = this.adoptLeavingPushed(stream, pushed);
+            break;
+          }
+          if (!this.isLeaving(tab, world)) break;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0 || stream.hurry !== hurry || moved() || (yieldable && stream.regionWaiting > 0)) {
+            leavingSource = true;
+            source = this.quietLeavingSource(stream);
+            break;
+          }
+          let timer;
+          const pushWait = new Promise(resolve => { stream.pushWake = () => resolve('push'); });
+          const waited = await Promise.race([
+            pushWait,
+            ...(moveWatch ? [moveWatch.promise.then(() => MOVED)] : []),
+            new Promise(resolve => { timer = setTimeout(() => resolve('tick'), Math.min(200, remaining)); }),
+          ]).finally(() => { clearTimeout(timer); stream.pushWake = null; });
+          if (waited === MOVED) assertDocument();
+        }
+      }
+      if (!leavingSource) {
       source = await read();
       assertDocument();
       if (source.resync) { reset = true; source = await read(); }
@@ -1439,6 +1679,23 @@ export class Mirror2 {
       // Long poll: nothing to send yet -> wait for the page (or newly loaded bytes).
       // A navigation ends the wait at once (MP-08/MP-10): the next credit resets to the new document.
       while (!reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !(yieldable && stream.regionWaiting > 0) && !moved()) {
+        if (this.isLeaving(tab, world)) {
+          const pushed = this.takePushedDeltas(stream);
+          if (pushed) {
+            leavingSource = true;
+            source = this.adoptLeavingPushed(stream, pushed);
+            break;
+          }
+          let timer;
+          const pushWait = new Promise(resolve => { stream.pushWake = () => resolve('push'); });
+          const waited = await Promise.race([
+            pushWait,
+            ...(moveWatch ? [moveWatch.promise.then(() => MOVED)] : []),
+            new Promise(resolve => { timer = setTimeout(() => resolve('tick'), Math.min(200, Math.max(1, deadline - Date.now()))); }),
+          ]).finally(() => { clearTimeout(timer); stream.pushWake = null; });
+          if (waited === MOVED) assertDocument();
+          continue;
+        }
         const now = Date.now(), settle = stream.movedAt + SETTLE_MS - now, burst = (stream.inputAt ?? 0) + 250 - now;
         const refine = Math.min(settle > 0 && (this.refinePending(stream) || stream.scrollTilesPending) ? settle + 1 : 500, burst > 0 ? burst + 1 : 500);
         await this.syncScriptFonts(world, tab);
@@ -1466,9 +1723,16 @@ export class Mirror2 {
         }
         if (this.empty(stream, source)) await this.askWheel(stream, world);
       }
+      if (!leavingSource && this.isLeaving(tab, world)) {
+        leavingSource = true;
+        if (source?.sheets?.length || source?.childSheets?.length) stream.leavingNeedsResync = true;
+      }
       // If a long-poll woke with a focus/selection-only change during an active click hold, finish the hold.
-      if (!this.empty(stream, source)) await holdPressed();
-      yielded = yieldable && stream.regionWaiting > 0 && !reset && !resources.length && this.empty(stream, source) && !this.sheetsDue(stream) && Date.now() < deadline && stream.hurry === hurry && !moved();
+      if (!leavingSource && !this.empty(stream, source)) await holdPressed();
+      }
+      yielded = yieldable && stream.regionWaiting > 0 && !reset && !resources.length
+        && (leavingSource ? this.emptyDom(stream, source) : (this.empty(stream, source) && !this.sheetsDue(stream)))
+        && Date.now() < deadline && stream.hurry === hurry && !moved();
     } catch (error) {
       assertNotCancelled(signal);
       assertDocument();
@@ -1488,11 +1752,11 @@ export class Mirror2 {
     mark('observe_resources');
     assertDocument();
     if (source?.ops?.some(op => !op.continued)) stream.wheelDirty = true;
-    if (!fallback) {
+    if (!fallback && !leavingSource) {
       if (!reset) this.askWheelBackground(stream, world);
     }
     let sheets = [];
-    try {
+    if (!leavingSource) try {
       // Prune large delta-loaded external stylesheets to currently matched rules (reading fresh
       // responses, never stale sheetSources) so multi-chunk SSR/Next.js bundles ship together
       // in one packet instead of splitting across RTTs via sheetsWithinBudget.
@@ -1575,7 +1839,7 @@ export class Mirror2 {
     const scrollStill = !reset && !sized && !fallback && (quietDom || !this.recentInput(stream)) && this.scrollTilesDue(stream);
     const dueStill = !reset && !sized && !fallback && !this.recentInput(stream) && this.tilesDue(stream);
     const still = reset || sized || inputStill || scrollStill || dueStill || (quietDom && !this.recentInput(stream) && !this.scrollingTiles(stream));
-    if (!fallback) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill);
+    if (!fallback && !leavingSource) tiles = await this.tiles(world, tab, stream, reset || sized, still, source?.opaque === false, inputStill || scrollStill);
     mark('tiles');
     if (await this.host.browser.appTabs?.flushDrafts(tab.target_id)) await this.host.sampleLane(tab).run('sample', () => this.host.save());
     // The page session's navigation events arrive in order with the replies above: a cached document equal to the
@@ -2666,6 +2930,50 @@ export class Mirror2 {
       if (error?.mirrorReason === 'stale_node') throw new BrowserActionError('stale_element_reference', 'mirror2 stale node');
       throw error;
     };
+    // Rows 1667 & 1768: while a slow navigation waits for headers, Chrome blocks Runtime.evaluate and
+    // Emulation.setFocusEmulationEnabled, yet still delivers Input.* live to the shown document. Resolve
+    // Input.* actions from cached interactive geometry with strict document/epoch fences so nothing leaks to D2.
+    if (this.isLeaving(tab, world)) {
+      const guard = async () => { assertEpoch(); await assertDoc(); assertNotCancelled(signal); };
+      const plan = this.resolveLeavingAction(stream, tab, action);
+      // Never fall through to Runtime.evaluate while leaving (that would stall the host barrier for 5 s).
+      // Signal busy so BusyInputQueue parks cache misses cleanly without blocking other tabs or typing into the wrong element.
+      if (!plan) throw Object.assign(new Error('leaving page target unavailable'), { code: 'browser_cdp_timeout' });
+      if (plan.kind === 'leave') return { input: { kind: 'leave' }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
+      if (plan.kind === 'move' || plan.kind === 'blur' || plan.kind === 'focus_noop') {
+        return { perform: async () => {}, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
+      }
+      if (plan.kind === 'key') {
+        const chord = MIRROR_CHORDS.get(plan.key);
+        return { input: chord ? { kind: 'key', ...chord } : { kind: 'key', key: plan.key }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
+      }
+      if (plan.kind === 'text') {
+        return { input: { kind: 'text', text: plan.text }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
+      }
+      if (plan.kind === 'text_click') {
+        return {
+          input: { kind: 'click', ...plan.pt },
+          fenced: true, visible: true, resumeFocus: false, leaving: true, guard,
+          after: async () => {
+            await guard();
+            stream.lastFocused = plan.nodeId;
+            await world.connection.send('Input.insertText', { text: plan.text }, world.sessionId);
+          },
+        };
+      }
+      if (plan.kind === 'click') {
+        stream.lastFocused = plan.nodeId;
+        return { input: { kind: 'click', ...plan.pt, ...(plan.button === 'middle' ? { button: 'middle' } : {}) }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
+      }
+      if (plan.kind === 'focus_click') {
+        stream.lastFocused = plan.nodeId;
+        return { input: { kind: 'click', ...plan.pt }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
+      }
+      if (plan.kind === 'scroll') {
+        this.regions?.endDirectLeases?.(stream);
+        return { input: { kind: 'scroll', ...plan.pt, delta_x: plan.delta_x, delta_y: plan.delta_y }, fenced: true, visible: true, resumeFocus: false, leaving: true, guard };
+      }
+    }
     const call = async expression => { assertNotCancelled(signal); assertEpoch(); await assertDoc(); assertEpoch(); const value = await this.evaluate(world, expression).catch(translateStale); assertEpoch(); return value; };
     const m = world.ref;
     // The target (or live focused leaf) and its ancestry must be part of the viewer's applied epoch.

@@ -8915,3 +8915,118 @@ test('Row 2271 review P1: MirrorFrames.drain strips opaque_count from real obser
     obs.dispose();
   }
 });
+
+test('Rows 1667/1768 review F2/F3: push resync/overflow triggers reset, stale pre-reset pushes are discarded, and leaving pushed metadata is preserved', async () => {
+  const policy = { id: 'p1', targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const conn = { isOpen: () => true };
+  let leaving = false;
+  let notified = 0;
+  const host = {
+    generation: 1, pageSize: () => ({ width: 1280, height: 720 }), scales: new Map([['t', 1]]),
+    protection: policy, tabs: new Map([['t', tab]]), stateSignal: { notify: () => { notified++; } },
+    browser: { connection: conn, documentIdsByTarget: new Map([['T', 'D1']]), leavingPage: () => leaving, arrivingTargets: new Set(['T']) },
+    timing: () => {},
+  };
+  const stream = {
+    id: 's', wire: 2, tab_id: 't', scope: 'viewer', issued: 5, resetAt: 1, document_id: 'D1', policy,
+    snapshotCopy: 10, title: 'Before', world: { connection: conn, sessionId: 'S1', contextId: 7 },
+    header: {}, resources: new Map(), attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(),
+    frames: new Map(), frameSlots: new Map(), frameSlot: 0, tileKeys: '', pushedDeltas: [],
+  };
+  const mirror = new Mirror2({ host, require: () => stream, streams: new Map([['s', stream]]) });
+
+  // F3: push whose observer copy predates stream.snapshotCopy is discarded.
+  mirror.onPushBinding(conn, { method: 'Runtime.bindingCalled', sessionId: 'S1', params: { name: '__charioxMirror2Push', executionContextId: 7, payload: JSON.stringify({ id: 's', copy: 9, delta: { ops: [{ op: 'text', id: 'n2', text: 'stale' }], changed: [], resources: [], sheets: [] } }) } });
+  assert.equal(stream.pushedDeltas.length, 0, 'pre-reset push copy < snapshotCopy must be discarded');
+
+  // F2: push resync signal triggers stream.resetAt on non-leaving page.
+  mirror.onPushBinding(conn, { method: 'Runtime.bindingCalled', sessionId: 'S1', params: { name: '__charioxMirror2Push', executionContextId: 7, payload: JSON.stringify({ id: 's', copy: 10, resync: true }) } });
+  assert.equal(stream.resetAt, 6, 'push resync signal schedules reset');
+
+  // F2: >64 pushed deltas trigger resync instead of silently dropping delta #65.
+  stream.resetAt = 1;
+  for (let i = 0; i < 65; i++) {
+    mirror.onPushBinding(conn, { method: 'Runtime.bindingCalled', sessionId: 'S1', params: { name: '__charioxMirror2Push', executionContextId: 7, payload: JSON.stringify({ id: 's', copy: 10, delta: { ops: [], changed: [], resources: [], sheets: [] } }) } });
+  }
+  assert.equal(stream.pushedDeltas.length, 0, 'overflow clears truncated pushed delta queue');
+  assert.equal(stream.resetAt, 6, 'overflow schedules reset');
+
+  // F2: adoptLeavingPushed preserves resources, title, ownScrolls, and flags leavingNeedsResync when sheets arrive.
+  leaving = true;
+  stream.ownScrolls.set('n1', '[0,10]');
+  const adopted = mirror.adoptLeavingPushed(stream, {
+    title: 'After',
+    ops: [{ op: 'scroll', id: 'n1', scroll: [0, 10] }, { op: 'text', id: 'n2', text: 'live' }],
+    resources: [{ key: 'r1', url: 'https://example.test/a.png', kind: 'image' }],
+    sheets: [{ id: 'n3', url: 'https://example.test/new.css' }],
+    changed: ['n2'],
+  });
+  assert.equal(stream.title, 'After', 'leaving pushed title updates stream.title');
+  assert.equal(notified, 1, 'leaving pushed title change notifies stateSignal');
+  assert.equal(adopted.ops.some(op => op.op === 'scroll'), false, 'ownScroll echo filtered while leaving');
+  assert.equal(stream.resources.has('r1'), true, 'leaving pushed resources are registered instead of dropped');
+  assert.equal(stream.leavingNeedsResync, true, 'leaving pushed stylesheets mark post-leaving resync');
+});
+
+test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Runtime.evaluate or type into wrong element, and text_click queues press+release via click+after', async () => {
+  const policy = { id: 'p1', targets: [] };
+  const tab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const conn = { isOpen: () => true, send: async () => ({}) };
+  const host = {
+    generation: 1, pageSize: () => ({ width: 1280, height: 720 }), scales: new Map([['t', 1]]),
+    protection: policy, tabs: new Map([['t', tab]]),
+    browser: { connection: conn, documentIdsByTarget: new Map([['T', 'D1']]), sessionsByTarget: new Map([['T', 'S1']]), leavingPage: () => true, arrivingTargets: new Set(['T']) },
+    timing: () => {},
+  };
+  const stream = {
+    id: 's', wire: 2, tab_id: 't', scope: 'viewer', issued: 2, resetAt: 1, document_id: 'D1', policy,
+    world: { connection: conn, sessionId: 'S1', ref: 'obs', frame: { loaderId: 'D1' } },
+    leavingBoxes: new Map([['n10', [10, 20, 120, 30]], ['n1', [0, 0, 1280, 720, 1]]]),
+    nodeParents: new Map([['n11', 'n10'], ['n404', 'n1']]),
+    maskedNodes: new Set(['n99']),
+    lastFocused: 'n5', sentScroll: [0, 0],
+    copies: [], introduced: new Map([['n10', 1], ['n5', 1], ['n404', 1], ['n1', 1]]), identity: new Map(),
+    attrSequence: new Map(), clickSequence: new Map(),
+    frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+  };
+  const mirror = new Mirror2({ host, require: () => stream, streams: new Map([['s', stream]]) });
+  let evalCalls = 0;
+  mirror.evaluate = async () => { evalCalls++; throw new Error('must not evaluate while leaving'); };
+
+  // F5/r2-F2: uncached click / focus / text whose ancestor is a scroll-only container (body/html, box[4]===1) must NOT match the container midpoint; scroll MAY use scroll-only containers.
+  assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'click', node_id: 'n404', x: 5, y: 5 } } }), false);
+  assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'focus', node_id: 'n404' } } }), false);
+  assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'click', node_id: 'n10', button: 'right', x: 5, y: 5 } } }), false);
+  assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'scroll', node_id: 'n404', x: 5, y: 5, delta_x: 0, delta_y: 40 } } }), true);
+  assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'scroll', node_id: 'n999', x: 5, y: 5, delta_x: 0, delta_y: 40 } } }), false);
+  assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'click', node_id: 'n99', x: 5, y: 5 } } }), false);
+  await assert.rejects(
+    mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 1, action: { kind: 'click', node_id: 'n404', x: 5, y: 5 } }, 'viewer'),
+    { code: 'browser_cdp_timeout' },
+  );
+  assert.equal(evalCalls, 0, 'leaving cache miss must never fall through to Runtime.evaluate');
+
+  // F6: leaving text targeting an uncached DIFFERENT node_id must NOT fall back to typing into lastFocused ('n5').
+  assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'text', node_id: 'n404', text: 'abc' } } }), false);
+  await assert.rejects(
+    mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 1, action: { kind: 'text', node_id: 'n404', text: 'abc' } }, 'viewer'),
+    { code: 'browser_cdp_timeout' },
+  );
+
+  // F6: leaving text targeting a cached DIFFERENT node_id uses input.kind==='click' + after (atomic press+release in inputHostTab).
+  assert.equal(mirror.canResolveLeaving({ tab_id: 't', input: { kind: 'mirror', subscription_id: 's', action: { kind: 'text', node_id: 'n10', text: 'hi' } } }), true);
+  const resolved = await mirror.resolveInput(stream, tab, { subscription_id: 's', generation: 1, sequence: 1, action: { kind: 'text', node_id: 'n10', text: 'hi' } }, 'viewer');
+  assert.equal(resolved.input.kind, 'click', 'text targeting another node uses click path for atomic mousePressed+mouseReleased');
+  assert.equal(typeof resolved.after, 'function', 'text insertion runs in click after hook with guard');
+  assert.equal(evalCalls, 0);
+
+  // r3-F3: adoptLeavingPushed root and container scroll end direct region leases so moved crops retire fail-closed.
+  const ended = [];
+  mirror.regions = { endDirectLeases: (_s, scrollerId = null) => ended.push(scrollerId) };
+  stream.ownScrolls = new Map();
+  stream.pageScroll = JSON.stringify([0, 0]);
+  stream.scrollEpoch = 0;
+  mirror.adoptLeavingPushed(stream, { scroll: [0, 300], ops: [{ op: 'scroll', id: 'n1', scroll: [0, 50] }] });
+  assert.deepEqual(ended, [null, 'n1'], 'adoptLeavingPushed must end direct leases on both root and container scroll');
+});
