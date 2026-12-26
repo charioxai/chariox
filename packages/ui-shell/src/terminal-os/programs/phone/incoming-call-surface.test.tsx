@@ -4429,3 +4429,114 @@ test("row 2266: a call the agent has on the locked phone keeps its screen and wo
   assert.ok(!agentScreen("call-placed"))
   assert.ok(lockScreen())
 })
+
+test("Row 2279: locked phone shows the agent's hand-over request without reason and takes over in one press", async t => {
+  const phone = new FakeKernel(id("phone-2279"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-2279"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  const lockState = {
+    pin_configured: true, pin_length: 4, locked: true, chariox_locked: true, shell_locked: false,
+    screen_blanked: false, failed_attempts: 0, enforced_for_client: true,
+  }
+  const activeAgent = {
+    ...phoneCall("call-2279", "active"),
+    handler: { kind: "agent", instruction: "" },
+    muted: false,
+    speaker: false,
+  } as ReturnType<typeof phoneCall>
+  let open: ReturnType<typeof phoneCall>[] = [activeAgent]
+  const send = phone.send.bind(phone)
+  phone.send = async <T,>(request: KernelRequest): Promise<T> => {
+    if ("Device" in request) {
+      const command = (request.Device as { command?: { op?: string; action?: string } }).command
+      if (command?.op === "lock" && command.action === "status") {
+        return { Device: { result: { op: "lock", lock: lockState } } } as T
+      }
+    }
+    if ("Call" in request) {
+      const { command } = request.Call as { command: { op: string } }
+      if (command.op === "status") {
+        return { Call: { result: { event: "status", status: { modem: { state: "watching", modem_id: "0" }, open_calls: open.map(call => ({ call, lines: [] })) } } } } as T
+      }
+      if (command.op === "history") return { Call: { result: { event: "history", calls: [] } } } as T
+      if (command.op === "read") throw new Error("This device is locked. Enter your PIN to unlock.")
+      return { Call: { result: { event: "call", call: open[0], lines: [], next_seq: 0 } } } as T
+    }
+    return send<T>(request)
+  }
+  const shell = await mount(t, { kernels: [phone], entries, compact: true, localKernelId: id("phone-2279") })
+  const { doc, click } = shell
+  await act(async () => phone.setStatus({ state: "ready", protocol: 1041 }))
+  await phone.pushResources()
+  for (let i = 0; i < 40 && !doc.querySelector("[data-device-lock-screen]"); i++) await settle()
+  assert.ok(doc.querySelector("[data-device-lock-screen]"), "the phone starts locked")
+
+  await act(async () => publishCalls(phone, open))
+  await settle()
+  const screen = () => doc.querySelector<HTMLElement>("dialog[open][data-agent-call-fullscreen='call-2279']")
+  assert.ok(screen(), "active agent call renders over lock screen")
+  assert.equal(screen()!.dataset.overLock, "true")
+
+  const cardId = "call-hand-over-call-2279"
+  await act(async () => {
+    phone.kernelAccessInteractions = [{
+      ...incomingCallInteraction("handover", activeAgent.number),
+      id: cardId,
+      card_type: "call_hand_over",
+      message: "Take over the call?",
+      choices: [
+        { id: "take_over", label: "Take over", style: "primary" },
+        { id: "decline", label: "Decline" },
+      ],
+    }]
+    await phone.pushResources()
+  })
+  await settle()
+
+  const card = screen()!.querySelector<HTMLElement>(`[data-interaction-id="${cardId}"]`)
+  assert.ok(card, "locked phone renders the agent's hand-over request")
+  assert.ok(card.textContent?.includes("Take over the call?"), "card states the hand-over request")
+  assert.deepEqual([...card.querySelectorAll("button")].map(b => b.textContent), ["Take over", "Decline"])
+  assert.equal(screen()!.querySelectorAll("[data-choice-id='take_over']").length, 1, "no duplicate Take over button")
+  const hangup = screen()!.querySelector<HTMLButtonElement>("[data-action='phone-hangup']")
+  assert.ok(hangup && !hangup.disabled, "Hang up remains enabled while hand-over card is shown (#4471)")
+
+  const sheet = document.head.querySelector<HTMLStyleElement>('style[data-chariox-sheet="incoming-call-surface"]')?.textContent ?? ""
+  assert.match(sheet, /dialog\.call-layer \.center-card-actions\s*>\s*button\.work-choice\s*\{[^}]*min-height:\s*calc\(var\(--px\)\s*\*\s*48\)/)
+
+  await click(`[data-interaction-id="${cardId}"] [data-choice-id="decline"]`)
+  await settle()
+  const respondRequests = () => phone.requests
+    .filter(r => "RespondToInteraction" in r)
+    .map(r => r.RespondToInteraction)
+  assert.deepEqual(
+    respondRequests(),
+    [{ session_id: "kernel-access", interaction_id: cardId, choice_id: "decline", custom_reply: null }],
+    "Decline answers the hand-over card directly",
+  )
+
+  // Re-raise the hand-over card after Decline cleared it, then confirm Take over answers in one press.
+  await act(async () => {
+    phone.kernelAccessInteractions = [{
+      ...incomingCallInteraction("handover", activeAgent.number),
+      id: cardId,
+      card_type: "call_hand_over",
+      message: "Take over the call?",
+      choices: [
+        { id: "take_over", label: "Take over", style: "primary" },
+        { id: "decline", label: "Decline" },
+      ],
+    }]
+    await phone.pushResources()
+  })
+  await settle()
+
+  await click(`[data-interaction-id="${cardId}"] [data-choice-id="take_over"]`)
+  await settle()
+  assert.deepEqual(
+    respondRequests().at(-1),
+    { session_id: "kernel-access", interaction_id: cardId, choice_id: "take_over", custom_reply: null },
+    "Take over answers in one press with no extra confirmation question",
+  )
+})

@@ -124,6 +124,44 @@ pub fn call_peer_label(call: &CallSnapshot) -> String {
 /// The agent's hand-over card of a call: `call-hand-over-<call id>`.
 pub const HAND_OVER_CARD_PREFIX: &str = "call-hand-over-";
 
+/// Whether an inbox interaction card is a live call card shown on the phone call screen
+/// (ringing call or agent hand-over request).
+pub fn is_call_card(card_type: &str) -> bool {
+    matches!(
+        card_type,
+        CALL_CARD_TYPE | super::call_tools::HAND_OVER_CARD_TYPE
+    )
+}
+
+/// Whether a locked phone screen may send this `RespondToInteraction` choice for a live call card.
+pub fn answerable_while_locked(card_id: &str, choice_id: &str) -> bool {
+    if card_id.starts_with(RINGING_CARD_PREFIX) {
+        matches!(choice_id, "answer" | "decline" | "agent_answers")
+    } else {
+        card_id.starts_with(HAND_OVER_CARD_PREFIX) && matches!(choice_id, "take_over" | "decline")
+    }
+}
+
+/// A live call card as the phone's own locked screen gets it: only the choices it may answer, and
+/// for `call_hand_over` without the agent's reason (which describes what was said in the call).
+/// Returns `None` for every non-call card.
+pub fn call_card_while_locked(mut card: RuntimeInteraction) -> Option<RuntimeInteraction> {
+    if !is_call_card(card.card_type()) {
+        return None;
+    }
+    let card_id = card.id().to_owned();
+    card.retain_choices(|choice| answerable_while_locked(&card_id, choice.id()));
+    if card.card_type() == super::call_tools::HAND_OVER_CARD_TYPE {
+        let request = card_copy(
+            super::call_tools::HAND_OVER_CARD_TYPE,
+            "message",
+            &[("reason", "")],
+        );
+        card = card.with_message(request.trim_end().to_owned());
+    }
+    Some(card)
+}
+
 /// A request from the phone's own client: its local socket, a connection from the same machine,
 /// or a terminal client whose public-key thumbprint was previously verified as this device's own
 /// screen (for example when the phone kiosk falls back over the Cloud relay).
