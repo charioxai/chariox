@@ -311,7 +311,7 @@ pub async fn listen<S: AsyncRead + Unpin>(
     use LockTalkState::*;
     let started = Instant::now();
     let mut recorder = Some(recorder);
-    let mut detector = BargeInDetector::for_phone_call().ending_after(PAUSE);
+    let mut detector = BargeInDetector::for_phone_mic().ending_after(PAUSE);
     let mut heard: Vec<u8> = Vec::new();
     let mut chunk = [0u8; VAD_FRAME_BYTES];
     let (mut voiced_until, mut decoded, mut microphone_works) = (0, 0, false);
@@ -418,6 +418,9 @@ pub async fn listen<S: AsyncRead + Unpin>(
         floor_min_dbfs = floor_min_dbfs.min(current_floor);
         floor_max_dbfs = floor_max_dbfs.max(current_floor);
         if !detector.is_speaking() {
+            if recorder.is_some() {
+                onset_at = None;
+            }
             if recorder.is_some() && heard.len() > PRE_ROLL {
                 heard.drain(..heard.len() - PRE_ROLL);
                 (voiced_until, decoded, compared, understood) = (0, 0, 0, 0);
@@ -426,7 +429,6 @@ pub async fn listen<S: AsyncRead + Unpin>(
                 cuts.clear();
                 (before, without_words, tried) = (None, 0, false);
                 (kept, piece, keep, silence) = (String::new(), 0, None, 0);
-                onset_at = None;
                 if !words.is_empty() {
                     words.clear();
                     listening("", &levels);
@@ -495,7 +497,7 @@ pub async fn listen<S: AsyncRead + Unpin>(
         || detector.utterance_speech_frames(),
         |stats| stats.speech_frames,
     );
-    let round_tenth = |db: f32| (db * 10.0).round() / 10.0;
+    let round_tenth = |db: f32| (f64::from(db) * 10.0).round() / 10.0;
     let measured = |words_ready: Option<Duration>, voice_known: Option<Duration>| {
         let ms = |time: Duration| u64::try_from(time.as_millis()).unwrap_or(u64::MAX);
         // Times and detector numbers only: never the words.
