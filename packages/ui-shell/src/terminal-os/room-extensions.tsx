@@ -64,6 +64,7 @@ const Panel = memo(function Panel({ session, fixedAgent }: { readonly session: R
         <input data-extension-search value={state.search} placeholder="Name, description, adapter" onChange={event => session.search(event.target.value)} />
       </label>
       {state.phase === "loading" && !state.listed ? <div className="workflow-extensions-loading"><span className="agent-dot working" aria-hidden="true" />Loading extensions</div> : null}
+      {state.phase === "failed" ? <p className="workflow-settings-notice error" role="alert" data-extension-error>{state.reason}</p> : null}
       {state.phase !== "failed" && state.listed ? (
         <div className="workflow-extensions-sections">
           {extensionGroups.map(group => {
@@ -84,6 +85,7 @@ const Panel = memo(function Panel({ session, fixedAgent }: { readonly session: R
         </div>
       ) : null}
       <div className="workflow-node-field-actions">
+        {state.phase === "failed" ? <button type="button" className="workflow-settings-button" data-extension-retry onClick={() => { session.retry() }}>Try again</button> : null}
         <ActionControl action="room.extensions"><button type="button" className="button-inverted" data-extension-apply disabled={state.phase !== "ready" || state.applying || !extensionsChanged(state)} onClick={() => { void session.apply() }}>{state.applying ? "Applying…" : "Apply"}</button></ActionControl>
       </div>
       {state.notice?.phase === "ready" ? <p className="workflow-settings-notice" role="status">{state.notice.message}</p> : null}
