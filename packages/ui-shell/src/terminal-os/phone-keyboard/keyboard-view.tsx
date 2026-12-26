@@ -195,8 +195,8 @@ const KeyboardKeyRows = memo(function KeyboardKeyRows({
               <div
                 key={key.id}
                 className="phone-inapp-kbd-key"
-                role={icon || enterCompactIcon ? "img" : undefined}
-                aria-label={icon ? keyIconLabels[icon] : isEnter && label.length > 1 ? label : undefined}
+                role={icon || enterCompactIcon || (key.action === "dictate" && !(standalone || isBrowserTarget)) ? "img" : undefined}
+                aria-label={icon ? keyIconLabels[icon] : key.action === "dictate" && !(standalone || isBrowserTarget) ? "Dictate" : isEnter && label.length > 1 ? label : undefined}
                 data-key-id={key.id}
                 data-key-action={key.action}
                 data-key-value={key.value}
@@ -939,8 +939,13 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
         break
       }
       case "dictate": {
-        if (standalone || target?.kind === "browser") {
+        if (standalone) {
           commitCharacter("@", true)
+          break
+        }
+        if (target?.kind === "browser") {
+          if (target.target.dictate) target.target.dictate()
+          else commitCharacter("@", true)
           break
         }
         const doc = rootRef.current?.ownerDocument
@@ -1357,7 +1362,7 @@ const PhoneKeyboardHost = memo(function PhoneKeyboardHost({ enabled, initialLang
           shift={shift}
           enterLabel={enterLabel}
           standalone={standalone}
-          isBrowserTarget={activeTarget?.kind === "browser"}
+          isBrowserTarget={activeTarget?.kind === "browser" && !activeTarget.target.dictate}
         />
       </div>
     </div>

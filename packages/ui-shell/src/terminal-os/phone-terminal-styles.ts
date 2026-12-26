@@ -16,10 +16,12 @@ export const phoneTerminalStyles = `
   .terminal-os .phone-terminal-sessions .window-tab-action { display: flex; min-width: var(--touch-target); }
   .terminal-os .phone-terminal-sessions .window-tab-main { flex: 1; }
   .terminal-os .phone-terminal-confirm .desk-delete-confirmation { position: static; transform: none; width: auto; }
-  .terminal-os .phone-terminal-keys { display: none; position: absolute; inset: auto max(var(--density-gap),env(safe-area-inset-right)) max(var(--terminal-keyboard,0px),var(--phone-prompt-reserve,4rem)) max(var(--density-gap),env(safe-area-inset-left)); gap: var(--density-pad-block); height: var(--touch-target); align-items: stretch; }
-  .terminal-os .phone-terminal-keys button { flex: 1; min-width: 0; font-family: var(--ui-font); font-weight: 500; background: color-mix(in srgb, var(--panel) 94%, var(--ink) 6%); color: var(--ink); border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); }
-  .terminal-os .phone-terminal-keys button:active { background: var(--surface-selected); }
-  .terminal-os .phone-terminal-keys [aria-pressed=true] { background: var(--ink); color: var(--panel); border-color: var(--ink); }
-  .terminal-os .terminal-screen:focus-within > .phone-terminal-keys { display: flex; }
-  .terminal-os .terminal-screen:not([hidden]):focus-within > .room-terminal-surface { bottom: calc(var(--touch-target) + var(--density-gap) + max(var(--terminal-keyboard,0px),var(--phone-prompt-reserve,4rem))); }
+  .terminal-os .phone-terminal-keys { display: flex; position: absolute; inset: auto max(var(--density-gap),env(safe-area-inset-right)) max(var(--terminal-keyboard,0px),var(--phone-prompt-reserve,4rem)) max(var(--density-gap),env(safe-area-inset-left)); gap: var(--density-pad-block); height: var(--touch-target); align-items: stretch; z-index: var(--z-raised); font-family: var(--ui-font); }
+  .terminal-os .phone-terminal-keys button[data-terminal-key] { flex: 1; min-width: 0; display: inline-flex; align-items: center; justify-content: center; font-family: var(--ui-font); font-weight: 500; background: color-mix(in srgb, var(--panel) 94%, var(--ink) 6%); color: var(--ink); border: var(--rule); border-radius: calc(var(--density-radius) + var(--density-pad-block)); touch-action: manipulation; }
+  .terminal-os .phone-terminal-keys button[data-terminal-key] .icon { width: calc(var(--px) * 18); height: calc(var(--px) * 18); }
+  .terminal-os .phone-terminal-keys button[data-terminal-key]:active { background: var(--surface-selected); }
+  .terminal-os .phone-terminal-keys button[data-terminal-key][aria-pressed=true] { background: var(--ink); color: var(--panel); border-color: var(--ink); }
+  .terminal-os .phone-terminal-keys > .dictation-inline { flex: 1 1 auto; min-width: 0; height: 100%; box-sizing: border-box; }
+  .terminal-os .phone-terminal-keys > .dictation-error { position: absolute; left: 0; right: 0; bottom: calc(100% + var(--density-gap)); z-index: var(--z-dropdown); background: var(--lens, var(--panel)); box-shadow: var(--window-shadow); }
+  .terminal-os .terminal-screen:not([hidden])[data-terminal-keys="true"] > .room-terminal-surface { bottom: calc(var(--touch-target) + var(--density-gap) + max(var(--terminal-keyboard,0px),var(--phone-prompt-reserve,4rem))); }
 }`

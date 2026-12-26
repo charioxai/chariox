@@ -101,11 +101,11 @@ export const phoneMaterial = `
     border-radius: var(--button-curve);
     corner-shape: var(--cut, round);
   }
-  ${shell} :is(.phone-terminal-keys button,.phone-browser-sheet-actions button) {
+  ${shell} :is(.phone-terminal-keys button[data-terminal-key],.phone-browser-sheet-actions button) {
     border-radius: var(--button-curve);
     corner-shape: var(--cut, round);
   }
-  ${shell} .phone-terminal-keys button:not([aria-pressed=true]) {
+  ${shell} .phone-terminal-keys button[data-terminal-key]:not([aria-pressed=true]) {
     background: var(--lens);
     border-color: var(--edge);
   }
