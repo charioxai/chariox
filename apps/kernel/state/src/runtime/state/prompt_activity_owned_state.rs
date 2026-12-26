@@ -1574,6 +1574,7 @@ impl KernelRuntimeOwnedState {
                 settlement_requested: true,
                 active_tools: Default::default(),
                 active_tool_started_at_ms: Default::default(),
+                active_tool_output: Default::default(),
                 active_background_tools: Default::default(),
             });
         self.schedule_provider_output_check_after(provider_run_id, FAILED_SETTLEMENT_RETRY_DELAY);
@@ -1595,6 +1596,7 @@ impl KernelRuntimeOwnedState {
                 settlement_requested: true,
                 active_tools: Default::default(),
                 active_tool_started_at_ms: Default::default(),
+                active_tool_output: Default::default(),
                 active_background_tools: Default::default(),
             });
         self.schedule_provider_output_check_after(provider_run_id, PROMPT_SETTLEMENT_RECHECK_DELAY);

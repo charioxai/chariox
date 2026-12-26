@@ -67,6 +67,7 @@ fn process_end_settles_pending_stream(memory_limit: bool) {
             settlement_requested: false,
             active_tools: Default::default(),
             active_tool_started_at_ms: Default::default(),
+            active_tool_output: Default::default(),
             active_background_tools: Default::default(),
         },
     );

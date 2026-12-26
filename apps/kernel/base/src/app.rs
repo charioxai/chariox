@@ -91,8 +91,8 @@ pub use external_provider_sessions::{
 };
 pub use history_event_context::{HistoryEventContextOverrides, HistoryEventContextResolver};
 pub use prompt_activity::{
-    ActivePromptState, ActiveTurnPhase, ActiveTurnState, ActiveTurnStore, PromptActivityStore,
-    PromptWorkspaceClaimStore,
+    last_non_empty_output_line, ActivePromptState, ActiveTurnPhase, ActiveTurnState,
+    ActiveTurnStore, PromptActivityStore, PromptWorkspaceClaimStore,
 };
 pub use prompt_lifecycle::{
     serialize_remote_prompt_attachments, KernelPreparedPromptSubmission, KernelPromptAbortDispatch,
