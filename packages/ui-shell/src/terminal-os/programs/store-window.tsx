@@ -96,14 +96,14 @@ export const StoreWindow = memo(function StoreWindow({
   const [query, setQuery] = useState("")
   const [filter, setFilter] = useState<FilterTab>("all")
   const [selectedAppId, setSelectedAppId] = useState<string | null>(null)
-  const { apps, notConfigured, loading, error, actionError, detail, detailLoading, installs, installing, startInstall, retry } = useAppStore(
+  const { apps, notConfigured, loading, locked, error, actionError, detail, detailLoading, installs, installing, startInstall, retry } = useAppStore(
     navigator,
     selectedKernelId,
     selectedAppId,
   )
 
   useEffect(() => {
-    if (!selectedKernelId || userPickedRef.current || loading) return
+    if (!selectedKernelId || userPickedRef.current || loading || locked) return
     if (!notConfigured && !error) return
     setUnusableKernelIds(prev => {
       if (prev.has(selectedKernelId)) return prev
@@ -111,7 +111,7 @@ export const StoreWindow = memo(function StoreWindow({
       next.add(selectedKernelId)
       return next
     })
-  }, [selectedKernelId, notConfigured, error, loading])
+  }, [selectedKernelId, notConfigured, error, loading, locked])
 
   useEffect(() => {
     const current = selectedKernelId ? ownKernels.find(k => k.id === selectedKernelId) ?? null : null
@@ -291,7 +291,7 @@ export const StoreWindow = memo(function StoreWindow({
               </section>
             </div>
           ) : (
-            <div className="store-empty">
+            <div className="store-empty" data-store-locked={locked ? "true" : undefined}>
               {error ? <p role="alert" data-store-error>{error}</p> : <p>App not found.</p>}
             </div>
           )
@@ -303,7 +303,7 @@ export const StoreWindow = memo(function StoreWindow({
             </div>
 
             {error && apps.length === 0 && !notConfigured ? (
-              <div className="store-empty">
+              <div className="store-empty" data-store-locked={locked ? "true" : undefined}>
                 <p role="alert" data-store-error>{error}</p>
                 <ActionButton kind="secondary" onClick={retry}>Retry</ActionButton>
               </div>
