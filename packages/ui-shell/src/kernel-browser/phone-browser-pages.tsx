@@ -59,8 +59,8 @@ function compactAddress(raw: string): string {
 
 export const phoneBrowserStyles = `
 @media (max-width: 700px) {
-  .terminal-os .workspace-browser { padding: 0 0 env(safe-area-inset-bottom, 0); box-sizing: border-box; }
-  .terminal-os .shell:not([data-phone-prompt-folded="true"]) .workspace-browser { padding: 0 0 var(--phone-prompt-reserve, calc(var(--px) * 64)); }
+  /* Row 2535: keep the prompt reserve even when folded so the floating "Show prompt" pill never covers bottom-right Browser controls. */
+  .terminal-os .workspace-browser { padding: 0 0 var(--phone-prompt-reserve, calc(var(--px) * 64)); box-sizing: border-box; }
   .terminal-os .phone-controls[data-phone-browser-url="true"] > .phone-window-title { display: none; }
   /* The field that is written in lies over the whole row; nothing under it moves. */
   .terminal-os .phone-browser-url-edit {

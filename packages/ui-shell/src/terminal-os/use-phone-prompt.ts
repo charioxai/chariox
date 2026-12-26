@@ -22,13 +22,6 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
   const visibility = clientStorageChoiceKey(`chariox.os.v1.phone-prompt.${principal}`, ["shown", "folded"])
   const [folded, setFolded] = useState(() => storage.read(visibility) === "folded")
 
-  useLayoutEffect(() => {
-    const shell = bar.current?.closest<HTMLElement>(".shell")
-    if (!phone || !folded || !shell) return
-    shell.dataset.phonePromptFolded = "true"
-    return () => { delete shell.dataset.phonePromptFolded }
-  }, [phone, folded])
-
   const winHeightRef = useRef<number>(0)
 
   useLayoutEffect(() => {
@@ -131,7 +124,7 @@ export function usePhonePrompt(storage: ClientStorage, principal: string) {
     }
   }, [phone, focused])
 
-  return { bar, active: phone, focused, typing: phone && focused && keyboardOpen, setFocused, folded,
+  return { bar, active: phone, focused, typing: phone && !folded && focused && keyboardOpen, setFocused, folded,
     fold(value: boolean) {
       setFolded(value)
       const saved = storage.write(visibility, value ? "folded" : "shown")
