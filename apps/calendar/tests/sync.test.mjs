@@ -798,3 +798,129 @@ test('delta sync with transient readRange failure keeps out-of-window pending cr
   assert.equal(posts, 1);
   assert.equal(recovered.title, 'Far Delta Create');
 });
+
+test('row 2517: CalDAV create, edit, and sync preserve repeat, travelMinutes, url, and secondReminderMinutes', async (t) => {
+  const davAccount = { host: 'dav.example.org', account: 'work-dav', bindingId: 'b1', authKind: 'secret' };
+  const items = new Map();
+  let seq = 0;
+  let lastPutBody = '';
+  const remote = remoteCalendars(
+    async () => [davAccount],
+    async (_account, url, { method = 'GET', body = '' } = {}) => {
+      if (method === 'PROPFIND' && url.endsWith('/.well-known/caldav')) {
+        return {
+          text:
+            '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">' +
+            '<d:response><d:href>/</d:href><d:propstat><d:prop><c:calendar-home-set><d:href>/me/</d:href></c:calendar-home-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>' +
+            '</d:multistatus>',
+          username: 'alice@example.org',
+        };
+      }
+      if (method === 'PROPFIND' && url.endsWith('/me/')) {
+        return {
+          text:
+            '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">' +
+            '<d:response><d:href>/me/work/</d:href><d:propstat><d:prop><d:displayname>Work DAV</d:displayname><d:resourcetype><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>' +
+            '</d:multistatus>',
+          username: 'alice@example.org',
+        };
+      }
+      if (method === 'REPORT') {
+        const responses = [...items.entries()]
+          .map(
+            ([href, { etag, ics }]) =>
+              `<d:response><d:href>${href}</d:href><d:propstat><d:prop><d:getetag>${etag}</d:getetag><c:calendar-data>${ics}</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`,
+          )
+          .join('');
+        return {
+          text: `<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${responses}</d:multistatus>`,
+          username: 'alice@example.org',
+        };
+      }
+      if (method === 'PUT') {
+        lastPutBody = body;
+        const etag = `etag-${++seq}`;
+        items.set(new URL(url).pathname, { etag, ics: body });
+        return { headers: { etag }, text: '' };
+      }
+      if (method === 'DELETE') {
+        items.delete(new URL(url).pathname);
+        return { headers: {}, text: '' };
+      }
+      throw Error(`Unexpected ${method} ${url}`);
+    },
+    () => Date.parse('2030-01-01T00:00:00Z'),
+  );
+  const app = createCalendar({
+    file: ':memory:',
+    remote,
+    now: () => Date.parse('2030-01-01T00:00:00Z'),
+    schedule: { set() {}, cancel() {} },
+    notifications: { clear() {}, raise() {} },
+  });
+  t.after(() => app.lifecycle.shutdown());
+
+  await app.tools.calendar_sync();
+  const davCal = app.tools.calendar_list().calendars.find((c) => c.name === 'Work DAV');
+  assert.ok(davCal?.supportsOptions, 'CalDAV calendar must advertise supportsOptions');
+
+  const created = await app.tools.calendar_create({
+    calendarId: davCal.id,
+    title: 'Weekly Sync',
+    startMs: Date.parse('2030-01-01T10:00:00Z'),
+    endMs: Date.parse('2030-01-01T11:00:00Z'),
+    repeat: 'WEEKLY',
+    until: '2030-01-22',
+    travelMinutes: 30,
+    url: 'https://example.org/sync',
+    reminderMinutes: 15,
+    secondReminderMinutes: 60,
+  });
+  assert.match(lastPutBody, /RRULE:FREQ=WEEKLY;UNTIL=20300122T235959Z/);
+  assert.match(lastPutBody, /X-APPLE-TRAVEL-DURATION;VALUE=DURATION:PT30M/);
+  assert.match(lastPutBody, /URL:https:\/\/example\.org\/sync/);
+  assert.equal((lastPutBody.match(/BEGIN:VALARM/g) ?? []).length, 2);
+  assert.equal(created.repeat, 'WEEKLY');
+  assert.equal(created.until, '2030-01-22');
+  assert.equal(created.travelMinutes, 30);
+  assert.equal(created.url, 'https://example.org/sync');
+  assert.equal(created.reminderMinutes, 15);
+  assert.equal(created.secondReminderMinutes, 60);
+
+  const span = { startMs: Date.parse('2030-01-01T00:00:00Z'), endMs: Date.parse('2030-02-01T00:00:00Z') };
+  assert.equal(app.tools.calendar_events(span).events.length, 4);
+
+  // Sync round-trip preserves all 4 fields and produces zero duplicates.
+  await app.tools.calendar_sync();
+  const synced = app.tools.calendar_events(span).events;
+  assert.equal(synced.length, 4);
+  assert.equal(synced[0].travelMinutes, 30);
+  assert.equal(synced[0].url, 'https://example.org/sync');
+  assert.equal(synced[0].reminderMinutes, 15);
+  assert.equal(synced[0].secondReminderMinutes, 60);
+  assert.equal(synced[0].repeat, 'WEEKLY');
+  assert.equal(synced[0].until, '2030-01-22');
+
+  // Availability includes travel time for CalDAV events.
+  const avail = app.tools.calendar_availability({
+    startMs: Date.parse('2030-01-01T09:00:00Z'),
+    endMs: Date.parse('2030-01-01T12:00:00Z'),
+  });
+  assert.equal(avail.busy[0].startMs, Date.parse('2030-01-01T09:30:00Z'));
+
+  // Editing the master updates all fields on the CalDAV server cleanly.
+  const edited = await app.tools.calendar_edit({
+    id: synced[0].id,
+    revision: synced[0].revision,
+    title: 'Weekly Sync Updated',
+    travelMinutes: 15,
+    url: 'https://example.org/updated',
+    secondReminderMinutes: 30,
+  });
+  assert.equal(edited.title, 'Weekly Sync Updated');
+  assert.equal(edited.travelMinutes, 15);
+  assert.equal(edited.url, 'https://example.org/updated');
+  assert.equal(edited.secondReminderMinutes, 30);
+  assert.match(lastPutBody, /X-APPLE-TRAVEL-DURATION;VALUE=DURATION:PT15M/);
+  assert.match(lastPutBody, /URL:https:\/\/example\.org\/updated/);
+});

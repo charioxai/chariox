@@ -7,7 +7,9 @@ function signatureFor(event, action, undoId) {
   if (undoId) return key('undo', undoId);
   return key('create', JSON.stringify([
     event.calendarId, event.title, event.startMs, event.endMs, Boolean(event.allDay),
-    event.location, event.notes, [...event.guests].sort(), event.reminderMinutes, Boolean(event.free),
+    event.location, event.notes, [...event.guests].sort(), event.reminderMinutes,
+    event.secondReminderMinutes ?? -1, event.travelMinutes ?? 0, event.url ?? '',
+    event.repeat ?? '', event.until ?? '', Boolean(event.free),
   ]));
 }
 

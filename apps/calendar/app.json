@@ -45,7 +45,38 @@
       ],
       "allowDynamicHosts": true,
       "requireTls": true
-    }
+    },
+    "signIn": [
+      {
+        "id": "google",
+        "provider": "google",
+        "credential": "calendar-account",
+        "scopes": [
+          "https://www.googleapis.com/auth/calendar"
+        ],
+        "endpoints": [
+          {
+            "host": "www.googleapis.com",
+            "port": 443
+          }
+        ]
+      },
+      {
+        "id": "microsoft",
+        "provider": "microsoft",
+        "credential": "calendar-account",
+        "scopes": [
+          "offline_access",
+          "https://graph.microsoft.com/Calendars.ReadWrite"
+        ],
+        "endpoints": [
+          {
+            "host": "graph.microsoft.com",
+            "port": 443
+          }
+        ]
+      }
+    ]
   },
   "idempotentTools": [
     "calendar_availability",

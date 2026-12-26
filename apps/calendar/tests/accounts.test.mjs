@@ -49,3 +49,17 @@ test('agent CalDAV setup uses the same signed Mail action and confirmed account 
   await actions.mailConnectCalDav(input);
   assert.deepEqual(calls, [{ ...input, expected: 'first' }, ['work', 'first', 'second']]);
 });
+
+import { readFileSync } from 'node:fs';
+test('row 2517: Calendar manifest declares standalone Google and Microsoft sign-in grants', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../app.json', import.meta.url), 'utf8'));
+  const signIn = manifest.capabilities?.signIn ?? [];
+  const google = signIn.find((s) => s.id === 'google');
+  const microsoft = signIn.find((s) => s.id === 'microsoft');
+  assert.equal(google?.credential, 'calendar-account');
+  assert.deepEqual(google?.scopes, ['https://www.googleapis.com/auth/calendar']);
+  assert.deepEqual(google?.endpoints, [{ host: 'www.googleapis.com', port: 443 }]);
+  assert.equal(microsoft?.credential, 'calendar-account');
+  assert.deepEqual(microsoft?.scopes, ['offline_access', 'https://graph.microsoft.com/Calendars.ReadWrite']);
+  assert.deepEqual(microsoft?.endpoints, [{ host: 'graph.microsoft.com', port: 443 }]);
+});

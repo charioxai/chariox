@@ -58,9 +58,14 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
     undo: undoSummary(),
     uncertain: store.uncertain,
     pendingInvitations: pendingInbox().length,
-    calendars: store
-      .calendars()
-      .map(({ id, name, account, readOnly, hidden }) => ({ id, name, account, readOnly, hidden })),
+    calendars: store.calendars().map(({ id, name, account, readOnly, hidden, authKind }) => ({
+      id,
+      name,
+      account,
+      readOnly,
+      hidden,
+      ...(authKind === 'secret' || !account ? { supportsOptions: true } : {}),
+    })),
   });
   function readWithRange(input, read) {
     range(input);
@@ -143,12 +148,14 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
       throw Error('Choose a writable calendar.');
     if (action === 'respond' && !old.invited) throw Error('This event has no invitation.');
     if (old?.invited && action !== 'respond') throw Error('Reply to this invitation instead.');
+    const supportsOptions = !calendar.account || calendar.authKind === 'secret';
     if (
-      calendar.account &&
+      !supportsOptions &&
       (event.repeat || event.travelMinutes || event.url || event.secondReminderMinutes >= 0)
     )
-      throw Error('Choose Personal for these event options.');
+      throw Error('Choose Personal or a CalDAV calendar for these event options.');
     range(event);
+    if (event.repeat) occurrences(event);
     if (event.allDay && (event.startMs % 86400000 || event.endMs % 86400000))
       throw Error('All-day events require whole dates.');
     event.title = event.title.trim();
@@ -240,7 +247,9 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
       await remind().catch(warn);
       return visible(updated);
     }
-    const series = action === 'delete' ? [] : occurrences(updated);
+    const series =
+      action === 'delete' ? [] : Array.isArray(updated) ? updated : occurrences(updated);
+    const primary = series[0] ?? updated;
     store.commit(() => {
       if (signature) store.finishWrite(signature);
       if (action !== 'create') store.removeSeries(event.id);
@@ -253,14 +262,14 @@ export function createCalendar({ file, schedule, notifications, remote, now = Da
               action,
               title: event.title,
               calendarId: calendar.id,
-              id: updated?.id ?? event.id,
-              revision: action === 'delete' ? null : updated.revision,
+              id: primary?.id ?? event.id,
+              revision: action === 'delete' ? null : primary.revision,
               old,
             };
     });
     if (action !== 'create') await Promise.resolve(notifications.clear([event.id])).catch(warn);
     await remind().catch(warn);
-    return action === 'delete' ? { deleted: true } : visible(updated);
+    return action === 'delete' ? { deleted: true } : visible(primary);
   }
   tools.calendar_undo = ({ changeId }) =>
     serial(async () => {
