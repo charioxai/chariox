@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! MP-08/MP-10/MP-11: where the agent of one visitor of a trigger's page works, and all it can see.
 //!
 //! A visitor is a stranger, so their agent starts from an empty view instead of the owner's
@@ -59,6 +62,7 @@ const SIGN_IN_ENDS: &str = "sign-in-ends";
 const FILE_TOOLS: &str = "Read,Glob,Grep,Edit,Write";
 
 /// What a visitor's process keeps of the kernel's environment; everything else may hold a secret.
+#[cfg(target_os = "linux")]
 const KEPT_ENVIRONMENT: &[&str] = &[
     "PATH",
     "LANG",
@@ -369,6 +373,7 @@ pub fn instructions(shared: &Path, files: &Path, change_shared: bool) -> String 
 }
 
 /// The view of a visitor's process, applied in this order. This is the one list of visible places.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Default)]
 pub struct View {
     pub links: Vec<(PathBuf, PathBuf)>,
@@ -380,10 +385,12 @@ pub struct View {
     pub directory: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 const SYSTEM_FOLDERS: &[&str] = &[
     "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32",
 ];
 /// Of `/etc` only what a program needs to find libraries, names and certificates.
+#[cfg(target_os = "linux")]
 const SYSTEM_FILES: &[&str] = &[
     "/etc/alternatives",
     "/etc/ca-certificates",
@@ -408,6 +415,7 @@ const SYSTEM_FILES: &[&str] = &[
     "/etc/claude-code",
 ];
 
+#[cfg(target_os = "linux")]
 fn visible(
     program: &Path,
     shared: &Path,
@@ -476,6 +484,7 @@ fn visible(
 
 /// The launch of a visitor's agent inside its view. It fails when the view cannot be made; nothing
 /// runs outside it.
+#[cfg(target_os = "linux")]
 pub fn fence(
     mut launch: ProviderLaunchResult,
     request: &LaunchProviderRequest,
@@ -514,6 +523,19 @@ pub fn fence(
     launch.pty_program = Some(program);
     launch.pty_args = args;
     Ok(launch)
+}
+
+/// The launch of a visitor's agent inside its view. On operating systems without Linux Bubblewrap
+/// view confinement, visitor launches are refused before constructing a Linux view.
+#[cfg(not(target_os = "linux"))]
+pub fn fence(
+    _launch: ProviderLaunchResult,
+    _request: &LaunchProviderRequest,
+    _shared: &Path,
+) -> Result<ProviderLaunchResult, DaemonError> {
+    Err(refused(
+        "an agent cannot be kept to a visitor's own place on this operating system",
+    ))
 }
 
 fn refused(message: impl Into<String>) -> DaemonError {

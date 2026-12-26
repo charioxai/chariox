@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 //! Lock-free per-subsystem CPU attribution with on-demand Linux OS thread merging.
 //!
 //! Hot paths enter [`CpuScope`] (or wrap async futures via [`instrument_future`]),
@@ -286,6 +289,7 @@ impl DedicatedThreadBucket {
 }
 
 /// Maps Linux 15-char `comm` names of dedicated kernel OS threads into attribution buckets.
+#[cfg(any(target_os = "linux", test))]
 fn classify_thread_comm(comm: &str) -> Option<DedicatedThreadBucket> {
     match comm {
         "chariox-durable" => Some(DedicatedThreadBucket::DurableInstrumented),
@@ -303,6 +307,7 @@ fn classify_thread_comm(comm: &str) -> Option<DedicatedThreadBucket> {
 }
 
 /// Parses a `/proc/<pid>/stat` or `/proc/self/task/<tid>/stat` line into `(comm, utime + stime)`.
+#[cfg(any(target_os = "linux", test))]
 fn parse_proc_stat_line(line: &str) -> Option<(&str, u64)> {
     let open = line.find('(')?;
     let close = line.rfind(')')?;
