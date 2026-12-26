@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { ToolbarButton } from "../design-system/ToolbarButton.js"
-import { memo, type ReactNode } from "react"
+import { memo, useRef, type ReactNode } from "react"
 import { formatSentAt, formatTurnDuration, lastActivityText, liveActivityStep, runningStepWaitNote, type RoomLiveness, type SessionHistoryOutlineTurn } from "@chariox/terminal-domain"
 import { Icon } from "./icon.js"
 import { useWorkspaceRelative } from "./pane-activity.js"
@@ -72,5 +72,16 @@ export const TurnClock = memo(function TurnClock({ turn, step, sinceMs, liveness
     <span className="ap-clock-step">{shownStep}</span>
     <span className="ap-clock-time">{formatTurnDuration(Math.max(0, now - (sinceMs ?? turn.started_at_ms)))}</span>
     {quiet ? <span className="ap-clock-quiet" data-clock-quiet>{quiet}</span> : null}
+  </div>
+})
+
+/** Row 2468: live working clock shown when an agent is continuing work between settled turns (e.g. tool reload). */
+export const ContinuingClock = memo(function ContinuingClock({ sinceMs }: { readonly sinceMs?: number | undefined }) {
+  const startedRef = useRef<number>(sinceMs ?? Date.now())
+  const start = sinceMs ?? startedRef.current
+  const now = usePaneNow(true)
+  return <div className="ap-clock" role="status" data-continuing-indicator>
+    <span className="ap-clock-step">Working</span>
+    <span className="ap-clock-time">{formatTurnDuration(Math.max(0, now - start))}</span>
   </div>
 })

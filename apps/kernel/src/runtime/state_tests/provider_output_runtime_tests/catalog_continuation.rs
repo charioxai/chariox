@@ -2611,3 +2611,103 @@ async fn row1426_stop_hook_progress_text_plus_handoff_still_continues() {
         "Stop-hook path with pre-loader progress text plus paraphrased handoff must continue in Turn 2"
     );
 }
+
+#[tokio::test]
+async fn row_2468_agent_activity_stays_working_across_catalog_continuation_reload() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row2468-continuation-working");
+    let config = crate::config::DaemonConfig::for_tests();
+    let mut app = DaemonApp::bootstrap(config).unwrap();
+    let (session, agent) = crate::app::KernelSessionService::new(&mut app)
+        .create_session(worktree.session_request())
+        .unwrap();
+    let app = Arc::new(Mutex::new(app));
+    let mut runtime = owned_runtime_state(&app).await;
+    runtime.owned.pending_mcp_continuations = PendingMcpContinuationStore::default();
+
+    // Baseline: idle agent with no active prompt and no continuation reports Idle.
+    let before_session = runtime.session_for_state_read(session.id()).unwrap();
+    let baseline = runtime.agent_activity_for_session(&before_session);
+    assert_eq!(
+        baseline[agent.id()].status,
+        crate::runtime::projection::AgentRuntimeStatus::Idle
+    );
+    assert!(!baseline[agent.id()].busy);
+    assert_eq!(baseline[agent.id()].active_prompt_count, 0);
+
+    // Phase 1: loader turn ended (no active prompt), continuation armed in pending store.
+    runtime.owned.pending_mcp_continuations.write().insert(
+        agent.id().into(),
+        PendingMcpContinuation {
+            session_id: session.id().into(),
+            agent_id: agent.id().into(),
+            source_prompt_id: Some("prompt-loader-1".into()),
+            mcp_name: "runtime tool catalog".into(),
+            previous_prompt: "Check Mail".into(),
+            reload_reason: ProviderReloadReason::RuntimeToolCatalog,
+            added_runtime_tools: std::collections::BTreeSet::new(),
+            armed_provider_tool_keys: std::collections::BTreeSet::new(),
+            armed_provider_output_chars: 0,
+        },
+    );
+    for projected in [
+        runtime.agent_activity_for_session(&before_session),
+        runtime.agent_activity_status_for_session(&before_session),
+    ] {
+        let entry = &projected[agent.id()];
+        assert_eq!(
+            entry.status,
+            crate::runtime::projection::AgentRuntimeStatus::Working,
+            "pending continuation after loader turn end must stay Working"
+        );
+        assert!(entry.busy);
+        assert_eq!(entry.active_prompt_count, 1);
+        assert_eq!(
+            entry.prompt_status,
+            crate::runtime::projection::AgentPromptRuntimeStatus::Dispatching
+        );
+        assert_eq!(
+            entry.active_turn.as_ref().map(|t| t.prompt_id.as_str()),
+            Some("prompt-loader-1")
+        );
+    }
+
+    // Phase 2: taken atomically into in-flight provider reload (the 5-10s reload window).
+    let (_taken, guard) = runtime
+        .owned
+        .pending_mcp_continuations
+        .take_into_in_flight(session.id(), agent.id(), 42_000)
+        .expect("continuation moves into in-flight");
+    for projected in [
+        runtime.agent_activity_for_session(&before_session),
+        runtime.agent_activity_status_for_session(&before_session),
+    ] {
+        let entry = &projected[agent.id()];
+        assert_eq!(
+            entry.status,
+            crate::runtime::projection::AgentRuntimeStatus::Working,
+            "in-flight provider reload must stay Working with no idle flash"
+        );
+        assert!(entry.busy);
+        assert_eq!(entry.active_prompt_count, 1);
+        assert!(!entry.unread_idle_output);
+        assert_eq!(
+            entry
+                .liveness
+                .waiting_on
+                .as_ref()
+                .map(|w| w.detail.as_str()),
+            Some("Continuing")
+        );
+    }
+
+    // Phase 3: once the reload guard drops without a new prompt, agent returns to Idle.
+    drop(guard);
+    let after = runtime.agent_activity_for_session(&before_session);
+    assert_eq!(
+        after[agent.id()].status,
+        crate::runtime::projection::AgentRuntimeStatus::Idle
+    );
+    assert!(!after[agent.id()].busy);
+    assert_eq!(after[agent.id()].active_prompt_count, 0);
+}

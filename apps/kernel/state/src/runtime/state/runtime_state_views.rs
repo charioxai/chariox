@@ -176,7 +176,58 @@ impl KernelRuntimeState {
         self.owned
             .session_projection
             .project_external_observed_activity(session.id(), &mut activity);
+        self.project_mcp_continuation_activity(session.id(), &mut activity, now_ms);
         activity
+    }
+
+    /// Row 2468: keep an agent visibly `Working` while a kernel-owned catalog
+    /// continuation reloads its provider between the loader turn and the resumed turn.
+    fn project_mcp_continuation_activity(
+        &self,
+        session_id: &str,
+        activity: &mut BTreeMap<String, crate::runtime::projection::AgentRuntimeActivity>,
+        now_ms: u64,
+    ) {
+        let active = self
+            .owned
+            .pending_mcp_continuations
+            .active_for_session(session_id, now_ms);
+        for (agent_id, (source_prompt_id, started_at_ms)) in active {
+            let Some(entry) = activity.get_mut(&agent_id) else {
+                continue;
+            };
+            if entry.status != crate::runtime::projection::AgentRuntimeStatus::Idle {
+                continue;
+            }
+            entry.status = crate::runtime::projection::AgentRuntimeStatus::Working;
+            entry.busy = true;
+            entry.active_prompt_count = entry.active_prompt_count.max(1);
+            entry.unread_idle_output = false;
+            entry.waiting = false;
+            entry.prompt_status = crate::runtime::projection::AgentPromptRuntimeStatus::Dispatching;
+            entry.active_turn = Some(crate::runtime::projection::AgentActiveTurnProjection {
+                prompt_id: source_prompt_id
+                    .unwrap_or_else(|| format!("mcp-continuation:{agent_id}")),
+                provider_run_id: None,
+                source_attachment_id: None,
+                prompt_origin: None,
+                external_provider: None,
+                external_provider_session_id: None,
+                external_provider_turn_id: None,
+                status: crate::runtime::projection::AgentPromptRuntimeStatus::Dispatching,
+                phase: crate::runtime::projection::AgentTurnRuntimePhase::Accepted,
+                started_at_ms: Some(started_at_ms),
+            });
+            entry.liveness.last_activity_at_ms = Some(now_ms.max(started_at_ms));
+            entry.liveness.waiting_on = Some(crate::runtime::projection::AgentWaitingOn {
+                kind: crate::runtime::projection::AgentWaitKind::Provider,
+                detail: "Continuing".to_string(),
+                resource: None,
+                since_ms: started_at_ms,
+                due_at_ms: None,
+            });
+            entry.liveness.stalled = false;
+        }
     }
 
     pub fn agent_activity_for_session(
@@ -419,6 +470,7 @@ impl KernelRuntimeState {
         self.owned
             .session_projection
             .project_external_observed_activity(session.id(), &mut activity);
+        self.project_mcp_continuation_activity(session.id(), &mut activity, now_ms);
         crate::runtime::projection::annotate_waits(
             &mut activity,
             processes,
