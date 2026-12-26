@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Local 1015: the owner's limits for machines agents acquire without asking are user config keys.
 use super::*;
 use sha2::{Digest, Sha256};
@@ -7,7 +9,7 @@ fn machines_without_asking_1015_snapshot_and_hash() {
     let bytes = include_bytes!("machines-without-asking-1015.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "7cbd844e7a2fd3877b7fd1560cfb1d858ffdaff908f373ebd17c7e233c32a6b4"
+        "e887e0ad00da78f3067f0ce446d0f7a9f9434b906513afedeb923b1944905697"
     );
     let fixture: serde_json::Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);

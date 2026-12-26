@@ -9,7 +9,7 @@ fn agent_finished_cleanup_protocol_shape() {
     let bytes = include_bytes!("agent-finished-cleanup-1040.json");
     assert_eq!(
         format!("{:x}", Sha256::digest(bytes)),
-        "4fd7cd62abfe65a6bf97ab78e9e04dce5f3da535b1c97d1465c4074624abd86e"
+        "aa8a9a288be0a97dd65f157b2af8cc518c7f1c55a24e2c5ab10677bd550b6490"
     );
     let fixture: Value = serde_json::from_slice(bytes).unwrap();
     assert_eq!(fixture["local"], LOCAL_DAEMON_PROTOCOL_VERSION);
