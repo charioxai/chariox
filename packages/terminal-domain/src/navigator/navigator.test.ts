@@ -8,7 +8,8 @@ import { FilesRegistry } from "../files/registry.js"
 import { agentsOfRoom } from "./agents-store.js"
 import { connectivityLabel, kernelConnectivity, listedKernelIds } from "./kernels-store.js"
 import { inventoryReadGapMs } from "./kernel-inventory-store.js"
-import { launchCatalogResource } from "../data/resources.js"
+import { desktopAppsResource, launchCatalogResource } from "../data/resources.js"
+import { clearProviderRegistry, providerRegistryVersion, registeredProviders, setProviderRegistry, type ProviderRegistryEntry } from "../launch/provider-catalog.js"
 import { rememberedStore } from "../data/test-support.js"
 import type { DataStore } from "../data/store.js"
 import { launchOf } from "./launch-store.js"
@@ -2052,4 +2053,109 @@ test("navigator.close cancels pending bounded-send timers so uncompleted reads d
   assert.ok(scheduled > 0, "reads that wait for the kernel armed their timers")
   await navigator.close()
   assert.equal(cancelled, scheduled, "closing the Navigator cancels every pending timer")
+})
+
+test("row 2568: remembered launch seeds missing providers on cold start but never overwrites live provider registry on later DataLayer writes", async t => {
+  const saved = registeredProviders()
+  clearProviderRegistry()
+  t.after(() => {
+    clearProviderRegistry()
+    if (saved.length > 0) setProviderRegistry(saved)
+  })
+
+  const cachedCodex: ProviderRegistryEntry = {
+    id: "codex",
+    display_name: "Codex Cached",
+    backends: [{ id: "codex", label: "Codex Cached" }],
+    hosts_third_party_models: false,
+  }
+  const staleCodex: ProviderRegistryEntry = {
+    id: "codex",
+    display_name: "Codex Stale",
+    backends: [{ id: "codex", label: "Codex Stale" }],
+    hosts_third_party_models: false,
+  }
+  const gemini: ProviderRegistryEntry = {
+    id: "gemini",
+    display_name: "Gemini",
+    backends: [{ id: "gemini", label: "Gemini" }],
+    hosts_third_party_models: false,
+  }
+  const minimalCatalog = { all: [{ id: "codex", name: "Codex", models: {} }], default: {}, connected: ["codex"] }
+  const data = rememberedStore([{
+    kernel: entry("k1"),
+    launch: {
+      catalog: { catalog: minimalCatalog, accounts: [], revisions: null, providers: [cachedCodex] },
+      accountCatalogs: {
+        [JSON.stringify(["codex", "acc1"])]: { catalog: minimalCatalog, accounts: [], revisions: null, providers: [cachedCodex] },
+      },
+    },
+  }])
+
+  const { navigator, latest } = setup([entry("k1"), entry("k2", { presence: "offline" })], { data })
+  assert.equal(registeredProviders().find(p => p.id === "codex")?.display_name, "Codex Cached", "cold start seeds remembered provider display_name")
+  await settle()
+
+  const link = latest("k1")!
+  link.answer = request => {
+    if ("GetClientCatalogSnapshot" in request) {
+      return {
+        ClientCatalogSnapshot: {
+          snapshot: {
+            revisions: {
+              provider_accounts: "rev-1",
+              provider_catalog: "rev-1",
+              provider_commands: "rev-1",
+              terminal_commands: "rev-1",
+            },
+            provider_catalog: minimalCatalog,
+            provider_accounts: [],
+            provider_commands: {
+              codex: {
+                provider: "codex",
+                display_name: "Codex Live",
+                backends: [{ id: "codex", label: "Codex Live" }],
+                hosts_third_party_models: false,
+              },
+            },
+          },
+        },
+      }
+    }
+    return {}
+  }
+  ready(link)
+  navigator.warmLaunch(kernelId("k1"))
+  await settle()
+
+  assert.equal(registeredProviders().find(p => p.id === "codex")?.display_name, "Codex Live", "live kernel catalog updates display_name")
+  const versionAfterLive = providerRegistryVersion()
+
+  // Trigger unrelated DataLayer write: hydrateStoredLaunch runs via data.subscribe(), while k1's cached accountCatalog still carries "Codex Cached".
+  data.put(desktopAppsResource, kernelId("k1"), undefined, [])
+  assert.equal(registeredProviders().find(p => p.id === "codex")?.display_name, "Codex Live", "unrelated DataLayer write must not overwrite live provider display_name with cached accountCatalog")
+  assert.equal(providerRegistryVersion(), versionAfterLive, "provider registry version must stay stable on unrelated DataLayer write")
+
+  // Offline k2 hydrates late with a stale codex entry plus an unseen provider ("gemini"): live codex stays untouched, unseen gemini is seeded.
+  data.put(launchCatalogResource, kernelId("k2"), undefined, {
+    catalog: { catalog: minimalCatalog, accounts: [], revisions: null, providers: [staleCodex, gemini] },
+    accountCatalogs: {
+      [JSON.stringify(["codex", "acc2"])]: {
+        catalog: minimalCatalog,
+        accounts: [],
+        revisions: null,
+        providers: [staleCodex, { id: "claude", display_name: "Claude", backends: [{ id: "claude", label: "Claude" }], hosts_third_party_models: false }],
+      },
+    },
+  })
+  assert.equal(registeredProviders().find(p => p.id === "codex")?.display_name, "Codex Live", "offline kernel cache must not overwrite live codex display_name")
+  assert.equal(registeredProviders().find(p => p.id === "gemini")?.display_name, "Gemini", "unseen provider from offline kernel cache is still seeded")
+  assert.equal(registeredProviders().find(p => p.id === "claude")?.display_name, "Claude", "unseen provider from missing accountCatalog scope is still seeded")
+
+  // Subsequent unrelated write does not churn provider registry version when all remembered scopes are already hydrated.
+  const versionAfterOfflineSeed = providerRegistryVersion()
+  data.put(desktopAppsResource, kernelId("k2"), undefined, [])
+  assert.equal(providerRegistryVersion(), versionAfterOfflineSeed, "provider registry version stays stable once remembered catalogs are hydrated")
+
+  await navigator.close()
 })

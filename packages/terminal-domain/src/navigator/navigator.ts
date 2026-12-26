@@ -34,7 +34,7 @@ import { projectPinRequest } from "../requests/project-pin.js"
 import { roomChangeRequest, type RoomChange } from "../requests/room-lifecycle.js"
 import { createStore, type Store } from "../store.js"
 import type { LaunchCatalogScope } from "../launch/launch-data.js"
-import { setProviderRegistry } from "../launch/provider-catalog.js"
+import { registeredProviders, setProviderRegistry, type ProviderRegistryEntry } from "../launch/provider-catalog.js"
 import { automaticKernelRetryDelay, kernelIsDormant, kernelRetryPolicy } from "./kernel-retry-policy.js"
 import { variantPayload } from "../platform/kernel-response.js"
 import { answerWaitMs, boundedSend } from "./bounded-send.js"
@@ -422,17 +422,30 @@ export function startNavigator(deps: NavigatorDeps): Navigator {
   let signedOut = false
   const createdKey = (kernelId: KernelId, roomId: string) => JSON.stringify([kernelId, roomId])
   const launch = createStore<LaunchState>(noLaunch)
+  /** Seeds remembered providers that are not yet registered (or only derived) without overwriting live registry entries. */
+  const seedRememberedProviders = (providers: readonly ProviderRegistryEntry[] | undefined) => {
+    if (!providers?.length) return
+    const known = new Map(registeredProviders().map(entry => [entry.id, entry] as const))
+    const missing = providers.filter(entry => {
+      const existing = known.get(entry.id)
+      if (!existing) return true
+      if (existing.derived === undefined) return false
+      return entry.derived === undefined || (existing.derived === "fallback" && entry.derived === "catalog")
+    })
+    if (missing.length) setProviderRegistry(missing)
+  }
   /** Shows launch data the last page remembered until the kernel answers; it never replaces a part the kernel already said. */
   const showRememberedLaunch = (kernelId: KernelId, remembered: Partial<KernelLaunch>) => {
-    if (remembered.catalog?.providers?.length) setProviderRegistry(remembered.catalog.providers)
-    for (const catalog of Object.values(remembered.accountCatalogs ?? {})) {
-      if (catalog.providers?.length) setProviderRegistry(catalog.providers)
+    const current = launchOf(launch.get(), kernelId)
+    if (current.catalog == null) seedRememberedProviders(remembered.catalog?.providers)
+    for (const [scope, catalog] of Object.entries(remembered.accountCatalogs ?? {})) {
+      if (current.accountCatalogs?.[scope] == null) seedRememberedProviders(catalog.providers)
     }
     launch.update(state => {
-      const current = launchOf(state, kernelId)
-      const missing = Object.fromEntries(Object.entries(remembered).filter(([key]) => current[key as keyof KernelLaunch] == null))
+      const latest = launchOf(state, kernelId)
+      const missing = Object.fromEntries(Object.entries(remembered).filter(([key]) => latest[key as keyof KernelLaunch] == null))
       for (const field of ["agentConfigurations", "workspaceWorktrees", "accountCatalogs", "roomNames"] as const) {
-        if (remembered[field]) missing[field] = { ...remembered[field], ...current[field] }
+        if (remembered[field]) missing[field] = { ...remembered[field], ...latest[field] }
       }
       return applyLaunch(state, kernelId, missing)
     })
