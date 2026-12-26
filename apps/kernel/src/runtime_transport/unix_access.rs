@@ -3,7 +3,7 @@
 //! OS admission and grant checks for the Unix websocket transport.
 use super::*;
 use crate::runtime::command::KernelCaller;
-use crate::runtime::kernel_access::{process::ProcessIdentity, Refusal};
+use crate::runtime::kernel_access::{Refusal, process::ProcessIdentity};
 
 /// Local Unix-socket header carrying a covered scheduled job credential.
 /// Accepted only over `ws+unix://` alongside same-UID `SO_PEERCRED`; rejected on TCP.
@@ -911,8 +911,7 @@ pub(super) fn delivery_live(
 const SEPARATE_PID_NAMESPACE_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const SEPARATE_PID_NAMESPACE_MAX_LIFETIME: Duration = Duration::from_secs(30);
 const SEPARATE_PID_NAMESPACE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-const SEPARATE_PID_NAMESPACE_MESSAGE: &str =
-    "Local kernel access cannot verify a client running in a separate Linux PID namespace \
+const SEPARATE_PID_NAMESPACE_MESSAGE: &str = "Local kernel access cannot verify a client running in a separate Linux PID namespace \
      (SO_PEERCRED returned pid 0). Run the kernel and client in the same PID namespace \
      (for example as a host service or systemd unit), or connect via the authenticated kernel endpoint.";
 
@@ -1417,12 +1416,12 @@ mod tests {
     use tokio_tungstenite::{
         client_async,
         tungstenite::{
+            Error as WebSocketError,
             client::IntoClientRequest,
             http::{
-                header::{AUTHORIZATION, ORIGIN},
                 HeaderValue,
+                header::{AUTHORIZATION, ORIGIN},
             },
-            Error as WebSocketError,
         },
     };
 
@@ -1818,8 +1817,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn granted_status_and_request_cover_local_and_hosted_gateway_kernels_without_leaking_to_uncovered(
-    ) {
+    async fn granted_status_and_request_cover_local_and_hosted_gateway_kernels_without_leaking_to_uncovered()
+     {
         let (app, own_daemon_id) = hosted_test_app_with_gateway_inventory();
         let (runtime, router, admission) = transport_parts_from_app(app);
         // Use the test harness parent PID as the external OS peer so it is not the kernel
@@ -1967,8 +1966,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn owners_agent_reach_status_lists_covered_kernels_and_refuses_redundant_requests_as_already_granted(
-    ) {
+    async fn owners_agent_reach_status_lists_covered_kernels_and_refuses_redundant_requests_as_already_granted()
+     {
         let (app, own_daemon_id) = hosted_test_app_with_gateway_inventory();
         let me = crate::runtime::kernel_access::process::inspect(std::process::id())
             .unwrap()
@@ -2106,8 +2105,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revoked_self_hosted_pairing_is_excluded_from_status_and_not_treated_as_already_granted(
-    ) {
+    async fn revoked_self_hosted_pairing_is_excluded_from_status_and_not_treated_as_already_granted()
+     {
         let mut config = crate::DaemonConfig::for_tests();
         config.machine_name_for_tests = Some("laptop".into());
         let own_daemon_id = config.daemon_id.clone();
@@ -2970,6 +2969,7 @@ mod no_wait_tests {
 
     #[tokio::test]
     async fn no_wait_surfaces_card_registration_error_and_clears_pending() {
+        crate::test_support::isolated_env_test!();
         let (_temp, router, state) = test_runtime_state("no-wait-surfaces-error");
         let peer = parent_peer_identity();
         let request = crate::local::RequestKernelAccessRequest {
