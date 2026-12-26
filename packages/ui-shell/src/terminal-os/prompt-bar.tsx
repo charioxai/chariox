@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 import { PhoneSheet } from "./phone-sheet.js"
+import { workflowNodeAgentName as humanTargetName, workflowNodeDisplayName } from "./workflows/workflow-node-name.js"
 import { AgentTriggerMenu, AgentUsageMenu, DictationBanner, DictationModelMenu, DictationWaveform, NewRoomPromptSettings, PromptNotificationSourceMenu } from "./lazy-surfaces.js"
 import { useKernelRestarted } from "./kernel-unreachable.js"
 import { createWorktreeValue, promptStarting, defaultKernel, kernelEntrySupportsServiceTier, kernelEntrySupportsUsageAlert, launchOf, localSessionRestarted, notificationInventory, createNotificationAgentTrigger, kernelIsListed, listedKernelIds, shownKernelIds, promptFailureCause, readNewRoomPicks, rememberCreatedRoom, rememberPromptPicks, resolveNewRoom, type LaunchState, type NewRoomPicks, type PromptFailureCause } from "@chariox/terminal-domain"
@@ -103,24 +104,10 @@ const workflowSendFailureNotice = async (kernelName: string, cause: PromptFailur
 
 const INITIAL_ASSISTANT_DRAFT_ID = JSON.stringify(["assistant", "initial"])
 
-// Raw kernel-generated IDs (for example agent-4b8c9e12... or node-01a1cf196da00002) should never surface as a human prompt-bar target name.
-const rawKernelIdPattern = /^(?:agent|session|room|node)-[0-9a-f]{8,}(?:-[0-9a-f]+)*$/i
-const isRawKernelId = (value: string | null | undefined): boolean => typeof value === "string" && rawKernelIdPattern.test(value.trim())
-const humanTargetName = (value: string | null | undefined): string => {
-  const trimmed = value?.trim() ?? ""
-  return trimmed && !isRawKernelId(trimmed) ? trimmed : ""
-}
 const workflowNodeTargetName = (
   node: { readonly id: string; readonly name: string; readonly agentId: string | null } | null,
   agentName: string | null | undefined,
-): string => {
-  if (!node) return "selected node"
-  const explicitNodeName = node.name && node.name !== node.id && node.name !== node.agentId
-    ? humanTargetName(node.name)
-    : ""
-  const fallbackNodeName = node.name && node.name !== node.id ? humanTargetName(node.name) : ""
-  return explicitNodeName || humanTargetName(agentName) || fallbackNodeName || "selected node"
-}
+): string => (node ? workflowNodeDisplayName(node, agentName, "selected node") : "selected node")
 const matchesAssistantAgent = (row: Pick<PersonAssistantRow, "kernel_id" | "session_id" | "agent_id">, agent: AgentRef): boolean =>
   row.kernel_id === agent.kernelId && row.session_id === agent.sessionId && row.agent_id === agent.agentId
 
