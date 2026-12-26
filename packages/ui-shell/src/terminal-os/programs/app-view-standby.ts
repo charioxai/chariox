@@ -6,6 +6,7 @@
 // via Element.prototype.moveBefore on reopen after fresh kernel authorization confirms exact package & generation.
 import { prepareDormantAppView, type AppViewTheme, type DormantAppView } from "@chariox/app-view-host/client.mjs"
 import type { KernelId } from "@chariox/terminal-domain"
+import { registerAppViewStandbyCleaner } from "./app-view-standby-lifecycle.js"
 
 export const APP_VIEW_STANDBY_TTL_MS = 60_000
 export const APP_VIEW_STANDBY_WARM_DELAY_MS = 60
@@ -37,7 +38,6 @@ interface StandbyEntry {
 interface DocumentStandbyState {
   container: HTMLDivElement | null
   warmTimer: ReturnType<typeof setTimeout> | null
-  pendingHint: { readonly kernelId: KernelId; readonly installationId: string; readonly themeKey: string } | null
   entry: StandbyEntry | null
   listening: boolean
   onVisibilityChange: (() => void) | null
@@ -85,7 +85,6 @@ function getState(doc: Document): DocumentStandbyState {
     state = {
       container: null,
       warmTimer: null,
-      pendingHint: null,
       entry: null,
       listening: false,
       onVisibilityChange: null,
@@ -142,17 +141,20 @@ export function clearAppViewStandby(doc?: Document | null): void {
     clearTimeout(state.warmTimer)
     state.warmTimer = null
   }
-  state.pendingHint = null
   disposeEntry(state)
   removeContainerIfIdle(state)
   removeLifecycleListeners(target, state)
 }
 
 /** True when a matching dormant shell is already loaded (so mount can skip preloading a second static host iframe). */
-export function hasAppViewStandbyHint(doc: Document, kernelId: KernelId, installationId: string): boolean {
+export function hasAppViewStandbyHint(doc: Document, kernelId: KernelId, installationId: string, theme?: AppViewTheme): boolean {
   const state = byDocument.get(doc)
   if (!state?.entry) return false
-  return state.entry.kernelId === kernelId && state.entry.installationId === installationId && state.entry.dormant.isUsable()
+  if (state.entry.kernelId !== kernelId || state.entry.installationId !== installationId || !state.entry.dormant.isUsable()) {
+    return false
+  }
+  if (theme !== undefined && state.entry.themeKey !== appViewStandbyThemeKey(theme)) return false
+  return true
 }
 
 /**
@@ -173,17 +175,16 @@ export function scheduleAppViewStandby(
   }
   disposeEntry(state)
   ensureLifecycleListeners(doc, state)
+  registerAppViewStandbyCleaner(doc, () => clearAppViewStandby(doc))
 
   const key = appViewStandbyKey(spec)
   const themeKey = appViewStandbyThemeKey(spec.theme)
-  state.pendingHint = { kernelId: spec.kernelId, installationId: spec.installationId, themeKey }
   const warmDelayMs = Math.max(0, options?.warmDelayMs ?? APP_VIEW_STANDBY_WARM_DELAY_MS)
   const ttlMs = Math.max(1, options?.ttlMs ?? APP_VIEW_STANDBY_TTL_MS)
   const prepare = options?.prepare ?? prepareDormantAppView
 
   const startWarm = () => {
     state.warmTimer = null
-    state.pendingHint = null
     if (!doc.body || doc.visibilityState === "hidden") {
       removeContainerIfIdle(state)
       return
@@ -238,7 +239,6 @@ export function takeAppViewStandby(doc: Document, identity: AppViewStandbyIdenti
   if (state.warmTimer !== null) {
     clearTimeout(state.warmTimer)
     state.warmTimer = null
-    state.pendingHint = null
   }
   const entry = state.entry
   if (!entry) {

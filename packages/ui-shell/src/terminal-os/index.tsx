@@ -7,6 +7,7 @@ import { RemoteJobsContext, type RemoteJobsHost } from "./data/remote-jobs-conte
 import type { MachinesFocus } from "./machines/machines-window.js"
 import { type OpenAppItem, OpenAccountsContext, OpenAppContext, OpenAssistantContext, OpenCallAgentRemedyContext, OpenContactsContext, OpenMachinesRowContext, OpenMessagesContext, OpenPhoneContext, OpenSoftwareUpdateContext } from "./open-surface-contexts.js"
 import { PlaceholderView } from "./programs/program-window.js"
+import { evictAppViewStandby } from "./programs/app-view-standby-lifecycle.js"
 import { MachineContributionsContext, type MachineContributions } from "./machine-contributions.js"
 import { bindPressFeedback } from "./press-feedback.js"
 import { useWindowPopouts, windowPopoutTarget } from "./use-window-popouts.js"
@@ -230,7 +231,10 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
   // The look is on the root before React renders, so the first paint already wears it; every later change repaints it without a reload.
   paintLook(root, options.look.current())
   const stopLandscape = mountLandscape(root)
-  const stopLook = options.look.subscribe(look => paintLook(root, look))
+  const stopLook = options.look.subscribe(look => {
+    paintLook(root, look)
+    evictAppViewStandby(document)
+  })
   // Attach at its final size so panes can measure before the existing startup surface is replaced.
   root.style.visibility = "hidden"
   app.append(root)
@@ -253,7 +257,7 @@ export function startTerminalOs(document: Document, options: TerminalOsOptions):
     stopLandscape()
     stopPresses()
     stopLook()
-    reactRoot.unmount(); roomViews.closeAll(); root.remove(); unmountSheets()
+    reactRoot.unmount(); evictAppViewStandby(document); roomViews.closeAll(); root.remove(); unmountSheets()
     if (storedTheme === undefined) delete document.documentElement.dataset.theme
     else document.documentElement.dataset.theme = storedTheme
   }
@@ -1400,6 +1404,9 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   const onClosePhoneAssistant = useCallback(() => setPhoneAssistant(null), [])
   const machineNameOf = useCallback((id: string) => assistantMachines.find(kernel => kernel.id === id)?.name, [assistantMachines])
   const hasPhoneOverlay = compact && overlay !== null
+  useEffect(() => {
+    if (screenLocked || screenBlanked) evictAppViewStandby(host.ownerDocument)
+  }, [host, screenLocked, screenBlanked])
   useLayoutEffect(() => {
     if (!hasPhoneWindow) return
     host.dataset.phoneWindow = "true"

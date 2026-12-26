@@ -13,6 +13,7 @@ import {
   takeAppViewStandby,
   type AppViewStandbySpec,
 } from "./app-view-standby.js"
+import { evictAppViewStandby } from "./app-view-standby-lifecycle.js"
 
 const baseSpec = (overrides: Partial<AppViewStandbySpec> = {}): AppViewStandbySpec => ({
   hostUrl: "/assets/app-view-host/trusted-host.html",
@@ -105,4 +106,34 @@ test("Row 1600 Step 2: standby is a no-op when moveBefore is absent", t => {
   const { created, prepare } = stubPrepare()
   scheduleAppViewStandby(document, baseSpec(), { warmDelayMs: 0, ttlMs: 500, prepare })
   assert.equal(created.length, 0, "must not allocate standby host when moveBefore is unavailable")
+})
+
+test("Row 1600 Step 2: hasAppViewStandbyHint checks theme and evictAppViewStandby cancels active standby and pending warmTimer", async t => {
+  const ElProto = (document.defaultView!.Element.prototype as Element & { moveBefore?: unknown })
+  const origMoveBefore = ElProto.moveBefore
+  ElProto.moveBefore = function (node: Node) { this.appendChild(node) }
+  t.after(() => {
+    clearAppViewStandby(document)
+    if (origMoveBefore === undefined) delete ElProto.moveBefore
+    else ElProto.moveBefore = origMoveBefore
+  })
+
+  const { created, prepare } = stubPrepare()
+  const lightMail = baseSpec()
+  const darkTheme = { base: "dark" as const, look: "opal-dark", tokens: { paper: "#111" } }
+  scheduleAppViewStandby(document, lightMail, { warmDelayMs: 0, ttlMs: 5000, prepare })
+  assert.equal(created.length, 1)
+  assert.equal(hasAppViewStandbyHint(document, lightMail.kernelId, lightMail.installationId, lightMail.theme), true)
+  assert.equal(hasAppViewStandbyHint(document, lightMail.kernelId, lightMail.installationId, darkTheme), false, "theme mismatch must not suppress preloadAppHost")
+
+  // Shell-root eviction (screen lock/blank or look change while App is closed) disposes resident standby
+  evictAppViewStandby(document)
+  assert.equal(created[0].disposed, true, "evictAppViewStandby must dispose active dormant shell even when AppViewWindow is unmounted")
+  assert.equal(document.querySelector("[data-app-view-standby]"), null)
+
+  // Shell teardown (sign-out) cancels a pending post-close warmTimer so no orphaned standby mounts afterward
+  scheduleAppViewStandby(document, lightMail, { warmDelayMs: 30, ttlMs: 5000, prepare })
+  evictAppViewStandby(document)
+  await new Promise(resolve => setTimeout(resolve, 60))
+  assert.equal(created.length, 1, "evictAppViewStandby after unmount must cancel pending warmTimer")
 })

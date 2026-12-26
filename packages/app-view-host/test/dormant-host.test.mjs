@@ -88,7 +88,7 @@ function makeMoveBeforeDom({ withMoveBefore = true } = {}) {
   standby.ownerDocument = ownerDocument;
   const slot = makeContainer();
   slot.ownerDocument = ownerDocument;
-  return { view, standby, slot, iframes };
+  return { view, standby, slot, iframes, windowListeners };
 }
 
 test('Row 1600 Step 2: prepareDormantAppView keeps App dormant until mountAppView adopts via moveBefore and activates', async () => {
@@ -218,4 +218,103 @@ test('Row 1600 Step 2: without moveBefore, mountAppView disposes dormant handle 
   await mounted.ready;
   await mounted.close({ force: true });
   port2.close();
+});
+
+test('Row 1600 Step 2: mountAppView timeout on early-adopted dormant handle removes prepareDormantAppView message listener', async () => {
+  const { standby, slot, windowListeners } = makeMoveBeforeDom();
+  const dormant = prepareDormantAppView(standby, {
+    hostUrl: '/assets/app-view-host/trusted-host.html',
+    bundle: { fake: true },
+    trust: { fake: true },
+    allowedOrigins: [],
+    theme: { base: 'light', tokens: {} },
+    timeoutMs: 5_000,
+  });
+  assert.equal(windowListeners.size, 1);
+
+  const mounted = mountAppView(slot, {
+    hostUrl: '/assets/app-view-host/trusted-host.html',
+    dormant,
+    bundle: { fake: true },
+    trust: { fake: true },
+    allowedOrigins: [],
+    theme: { base: 'light', tokens: {} },
+    timeoutMs: 25,
+    call: async () => ({}),
+  });
+  await assert.rejects(mounted.ready, /App host did not mount/);
+  assert.equal(windowListeners.size, 0, 'timeout failure must cancel pending dormant listener on window');
+  await mounted.close({ force: true });
+  assert.equal(windowListeners.size, 0);
+});
+
+test('Row 1600 Step 2: host.mjs replies immediately with failed if activate arrives after dormant attach verification failed', async t => {
+  const listeners = new Map();
+  const prevAdd = globalThis.addEventListener;
+  const prevParent = globalThis.parent;
+  const prevLocation = globalThis.location;
+  const prevDoc = globalThis.document;
+  const prevWindow = globalThis.window;
+  const setupChannel = new MessageChannel();
+  const liveChannel = new MessageChannel();
+  t.after(() => {
+    try { setupChannel.port1.close(); } catch {}
+    try { setupChannel.port2.close(); } catch {}
+    try { liveChannel.port1.close(); } catch {}
+    try { liveChannel.port2.close(); } catch {}
+    globalThis.addEventListener = prevAdd;
+    globalThis.parent = prevParent;
+    globalThis.location = prevLocation;
+    globalThis.document = prevDoc;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+  });
+
+  const parentPosted = [];
+  const fakeParent = { postMessage(data, origin) { parentPosted.push({ data, origin }); } };
+  globalThis.addEventListener = (type, fn) => {
+    if (!listeners.has(type)) listeners.set(type, []);
+    listeners.get(type).push(fn);
+  };
+  globalThis.parent = fakeParent;
+  globalThis.window = globalThis;
+  globalThis.location = { origin: 'https://app.example.test' };
+  globalThis.document = { documentElement: { style: {} }, body: { append() {} }, createElement() { return {}; } };
+
+  await import(`../host.mjs?dormant-fail-test=${Date.now()}`);
+  assert.equal(parentPosted[0]?.data?.type, 'chariox.app-host.ready');
+
+  const onMessage = listeners.get('message')?.at(-1);
+  assert.equal(typeof onMessage, 'function');
+
+  // Send dormant attach with invalid bundle -> verifyView throws and host records dormantFailure.
+  const setupFailed = new Promise(resolve => {
+    setupChannel.port1.addEventListener('message', ev => resolve(ev.data), { once: true });
+    setupChannel.port1.start();
+  });
+  await onMessage({
+    source: fakeParent,
+    origin: 'https://app.example.test',
+    data: { type: 'chariox.app-host.attach', dormant: true, bundle: null, trust: null, allowedOrigins: [] },
+    ports: [setupChannel.port2],
+  });
+  const firstReply = await setupFailed;
+  assert.equal(firstReply.type, 'chariox.app-host.failed');
+  setupChannel.port1.close();
+
+  // Late activate arriving after dormant failure must receive chariox.app-host.failed immediately (not hang until timeoutMs).
+  const liveFailed = new Promise(resolve => {
+    liveChannel.port1.addEventListener('message', ev => resolve(ev.data), { once: true });
+    liveChannel.port1.start();
+  });
+  await onMessage({
+    source: fakeParent,
+    origin: 'https://app.example.test',
+    data: { type: 'chariox.app-host.activate' },
+    ports: [liveChannel.port2],
+  });
+  const activateReply = await liveFailed;
+  assert.equal(activateReply.type, 'chariox.app-host.failed');
+  assert.equal(activateReply.reason, firstReply.reason);
+  liveChannel.port1.close();
 });

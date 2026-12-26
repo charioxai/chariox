@@ -19,6 +19,7 @@ let port = null;
 let portDelivered = false;
 let pendingScript = null;
 let pendingActivation = null;
+let dormantFailure = null;
 let stopRelay = () => {};
 let stopTheme = () => {};
 let contentReadySent = false;
@@ -101,6 +102,11 @@ addEventListener('message', async event => {
   }
   if (event.source !== parent || event.source === window || event.origin !== location.origin) return;
   if (event.data?.type === 'chariox.app-host.activate' && event.ports.length === 1) {
+    if (dormantFailure !== null) {
+      try { event.ports[0]?.postMessage({ type: 'chariox.app-host.failed', reason: dormantFailure }); } catch {}
+      try { event.ports[0]?.close(); } catch {}
+      return;
+    }
     if (!attached || !dormant || activated || tornDown) {
       try { event.ports[0]?.close(); } catch {}
       return;
@@ -138,7 +144,26 @@ addEventListener('message', async event => {
   attached = true;
   dormant = event.data.dormant === true;
   activated = !dormant;
+  dormantFailure = null;
   port = event.ports[0];
+  addEventListener('pagehide', ev => {
+    // Keep the relay and ports intact when entering bfcache so Back restores a live view.
+    if (ev.persisted || tornDown) return;
+    tornDown = true;
+    pendingScript = null;
+    if (pendingActivation) {
+      try { pendingActivation.port?.close(); } catch {}
+      pendingActivation = null;
+    }
+    if (contentReadyFallbackTimer !== null) {
+      clearTimeout(contentReadyFallbackTimer);
+      contentReadyFallbackTimer = null;
+    }
+    stopTheme();
+    stopRelay();
+    try { page?.port1.close(); } catch {}
+    try { port?.close(); } catch {}
+  });
   try {
     const source = await verifyView(event.data.bundle, event.data.trust);
     const nextFrame = document.createElement('iframe');
@@ -155,24 +180,6 @@ addEventListener('message', async event => {
     page = new MessageChannel();
     pendingScript = source.script;
     if (!dormant) bindPort(port);
-    addEventListener('pagehide', ev => {
-      // Keep the relay and ports intact when entering bfcache so Back restores a live view.
-      if (ev.persisted || tornDown) return;
-      tornDown = true;
-      pendingScript = null;
-      if (pendingActivation) {
-        try { pendingActivation.port?.close(); } catch {}
-        pendingActivation = null;
-      }
-      if (contentReadyFallbackTimer !== null) {
-        clearTimeout(contentReadyFallbackTimer);
-        contentReadyFallbackTimer = null;
-      }
-      stopTheme();
-      stopRelay();
-      page.port1.close();
-      try { port?.close(); } catch {}
-    });
     // Deliver as soon as bootstrap signals ready, with load as fallback if an older document does not signal early.
     frame.addEventListener('load', onFrameReady, { once: true });
     document.body.append(frame);
@@ -187,6 +194,8 @@ addEventListener('message', async event => {
     }
   } catch (error) {
     const reason = error instanceof Error ? error.message : 'App view verification failed';
+    dormant = false;
+    dormantFailure = reason;
     port.postMessage({ type: 'chariox.app-host.failed', reason });
     port.close();
     if (pendingActivation) {

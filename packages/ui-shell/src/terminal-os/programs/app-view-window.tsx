@@ -472,8 +472,15 @@ export const AppViewWindow = memo(function AppViewWindow({
       preloadedHost = null
     }
     // Start loading the static trusted host iframe in parallel with kernel view open/delivery unless
-    // a matching dormant shell is already loaded in standby for moveBefore adoption.
-    if (slot0Ref.current && !(ownerDoc && hasAppViewStandbyHint(ownerDoc, kernelId, installationId))) {
+    // a matching dormant shell (including current theme) is already loaded in standby for moveBefore adoption.
+    const hintTheme = lookRef.current && slot0Ref.current
+      ? appViewThemeOf(
+          lookRef.current.current(),
+          slot0Ref.current.closest<HTMLElement>(".shell") ?? slot0Ref.current.closest<HTMLElement>(".terminal-os"),
+          { builtIn: true },
+        )
+      : undefined
+    if (slot0Ref.current && !(ownerDoc && hasAppViewStandbyHint(ownerDoc, kernelId, installationId, hintTheme))) {
       try {
         preloadedHost = preloadAppHost(slot0Ref.current, trustedHostUrl)
       } catch {
@@ -659,6 +666,7 @@ export const AppViewWindow = memo(function AppViewWindow({
       },
       onRecovery: nextRecovery => {
         if (nextRecovery) {
+          disposePreloadedHost()
           lastStandbySpecRef.current = null
           stagedStandbySpecRef.current = null
         }
@@ -696,10 +704,8 @@ export const AppViewWindow = memo(function AppViewWindow({
           closeAgentPick()
           stagedBridgeRef.current = null
           activeBridgeRef.current = promoted
-          if (stagedStandbySpecRef.current) {
-            lastStandbySpecRef.current = stagedStandbySpecRef.current
-            stagedStandbySpecRef.current = null
-          }
+          lastStandbySpecRef.current = stagedStandbySpecRef.current
+          stagedStandbySpecRef.current = null
           setActiveViewId(promoted.viewId ?? null)
           setFooter(promoted.footer)
           setAgentPane(current => {

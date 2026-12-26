@@ -169,6 +169,7 @@ export function prepareDormantAppView(container, { hostUrl, bundle, trust, allow
       } catch {
         disposed = true;
         view.removeEventListener('message', onReady);
+        try { setupChannel.port2.close(); } catch {}
         host.remove();
         return null;
       }
@@ -565,6 +566,7 @@ export function mountAppView(container, { hostUrl, bundle, trust, allowedOrigins
       clearTimeout(timer);
       if (error) {
         closed = true;
+        adoptedDormant?.cancelPending();
         view.removeEventListener('message', onHostWindowMessage);
         removeUnloadListeners();
         rejectPending(error);
