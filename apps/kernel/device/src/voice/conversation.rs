@@ -774,6 +774,108 @@ async fn pump_actions(
     pump_actions_with_session(conversations, conversation_id, actions, shared, None).await;
 }
 
+/// Tracks committed user turns against responses so late input transcriptions for an already-answered
+/// turn (or an automatically started follow-up) never trigger an unsolicited `response.create`.
+#[derive(Default)]
+struct PendingFollowUpTurns {
+    /// Committed user `item_id`s not yet covered by a `ResponseStarted`.
+    unserved_items: std::collections::BTreeSet<String>,
+    /// Committed user `item_id`s already covered by a `ResponseStarted` (bounded FIFO).
+    served_items: std::collections::VecDeque<String>,
+    /// Speech bursts during an active response without a committed `item_id` (fallback for frames
+    /// or transports that omit `input_audio_buffer.committed`).
+    unserved_unidentified_speech: usize,
+    /// Whether the current speech burst was already counted against the active response.
+    speech_counted_during_reply: bool,
+    /// True once a genuinely unserved user turn has a final transcript with words.
+    has_unanswered_words: bool,
+}
+
+impl PendingFollowUpTurns {
+    const MAX_SERVED_ITEMS: usize = 64;
+
+    fn on_speech_started(&mut self, response_active: bool) {
+        self.speech_counted_during_reply = response_active;
+        if response_active {
+            self.unserved_unidentified_speech += 1;
+        }
+    }
+
+    fn on_speech_stopped(&mut self, response_active: bool) {
+        if response_active && !self.speech_counted_during_reply {
+            self.unserved_unidentified_speech += 1;
+        }
+        self.speech_counted_during_reply = false;
+    }
+
+    fn on_turn_committed(&mut self, item_id: String) {
+        self.unserved_unidentified_speech = self.unserved_unidentified_speech.saturating_sub(1);
+        if !self.served_items.iter().any(|seen| seen == &item_id) {
+            self.unserved_items.insert(item_id);
+        }
+    }
+
+    fn on_response_started(&mut self) {
+        for item_id in std::mem::take(&mut self.unserved_items) {
+            if !self.served_items.iter().any(|seen| seen == &item_id) {
+                self.served_items.push_back(item_id);
+                if self.served_items.len() > Self::MAX_SERVED_ITEMS {
+                    self.served_items.pop_front();
+                }
+            }
+        }
+        self.unserved_unidentified_speech = 0;
+        self.speech_counted_during_reply = false;
+        self.has_unanswered_words = false;
+    }
+
+    fn on_user_transcribed(&mut self, item_id: Option<&str>, has_words: bool) -> bool {
+        match item_id {
+            Some(id) => {
+                if self.served_items.iter().any(|seen| seen == id) {
+                    return self.has_unanswered_words;
+                }
+                if self.unserved_items.contains(id) {
+                    if has_words {
+                        self.has_unanswered_words = true;
+                    } else {
+                        self.unserved_items.remove(id);
+                    }
+                } else if self.unserved_unidentified_speech > 0 {
+                    self.unserved_unidentified_speech -= 1;
+                    if has_words {
+                        self.has_unanswered_words = true;
+                    }
+                }
+            }
+            None => {
+                if self.unserved_unidentified_speech > 0 {
+                    self.unserved_unidentified_speech -= 1;
+                    if has_words {
+                        self.has_unanswered_words = true;
+                    }
+                } else if !self.unserved_items.is_empty() && has_words {
+                    self.has_unanswered_words = true;
+                }
+            }
+        }
+        self.has_unanswered_words
+    }
+
+    fn has_unanswered_words(&self) -> bool {
+        self.has_unanswered_words
+    }
+
+    fn take_ready_to_request(&mut self) -> bool {
+        if self.has_unanswered_words {
+            self.has_unanswered_words = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 async fn pump_actions_with_session(
     conversations: Weak<VoiceConversations>,
     conversation_id: String,
@@ -784,16 +886,13 @@ async fn pump_actions_with_session(
     let mut captions = Captions::default();
     let mut response_active = false;
     let mut person_speaking = false;
-    let mut user_speech_during_reply = false;
-    let mut unanswered_user_turn = false;
+    let mut pending_turns = PendingFollowUpTurns::default();
     let mut deferred_user_reply: Option<tokio::time::Instant> = None;
     let reason = loop {
         tokio::select! {
             () = sleep_until_optional(deferred_user_reply), if deferred_user_reply.is_some() => {
                 deferred_user_reply = None;
-                if unanswered_user_turn && !person_speaking && !response_active {
-                    unanswered_user_turn = false;
-                    user_speech_during_reply = false;
+                if !person_speaking && !response_active && pending_turns.take_ready_to_request() {
                     if let Some((ref sessions, ref owner_id, ref session_id)) = session {
                         let _ = sessions.request_response(owner_id, session_id).await;
                     }
@@ -826,8 +925,7 @@ async fn pump_actions_with_session(
                         }
                     }
                     DuplexAction::Transcript { role, text } => {
-                        let is_user = role == "user";
-                        let speaker = if is_user {
+                        let speaker = if role == "user" {
                             VoiceCaptionSpeaker::Person
                         } else {
                             VoiceCaptionSpeaker::Voice
@@ -835,18 +933,19 @@ async fn pump_actions_with_session(
                         if let Some(caption) = captions.add(speaker, &text) {
                             let _ = shared.feed.send(caption);
                         }
-                        if is_user {
-                            let has_words = text.trim().chars().any(char::is_alphanumeric);
-                            if has_words && (response_active || user_speech_during_reply) {
-                                unanswered_user_turn = true;
-                                if !response_active && !person_speaking {
-                                    deferred_user_reply = Some(
-                                        tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET,
-                                    );
-                                }
-                            } else if !has_words && !unanswered_user_turn {
-                                user_speech_during_reply = false;
-                            }
+                    }
+                    DuplexAction::UserTurnCommitted { item_id } => {
+                        pending_turns.on_turn_committed(item_id);
+                    }
+                    DuplexAction::UserTurnTranscribed { item_id, has_words } => {
+                        if pending_turns.on_user_transcribed(item_id.as_deref(), has_words)
+                            && !response_active
+                            && !person_speaking
+                            && deferred_user_reply.is_none()
+                        {
+                            deferred_user_reply = Some(
+                                tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET,
+                            );
                         }
                     }
                     DuplexAction::StopPlayback => {
@@ -859,31 +958,22 @@ async fn pump_actions_with_session(
                         DuplexMark::CallerSpeechStarted => {
                             person_speaking = true;
                             deferred_user_reply = None;
-                            if response_active {
-                                user_speech_during_reply = true;
-                            }
+                            pending_turns.on_speech_started(response_active);
                         }
                         DuplexMark::CallerSpeechStopped => {
                             person_speaking = false;
-                            if response_active {
-                                user_speech_during_reply = true;
-                            } else if unanswered_user_turn {
+                            pending_turns.on_speech_stopped(response_active);
+                            if !response_active && pending_turns.has_unanswered_words() {
                                 deferred_user_reply = Some(
                                     tokio::time::Instant::now() + POST_REPLY_USER_TURN_QUIET,
                                 );
                             }
                         }
-                        DuplexMark::CallerWordless => {
-                            if !unanswered_user_turn {
-                                user_speech_during_reply = false;
-                            }
-                        }
+                        DuplexMark::CallerWordless => {}
                         DuplexMark::ResponseStarted => {
                             response_active = true;
-                            person_speaking = false;
                             deferred_user_reply = None;
-                            unanswered_user_turn = false;
-                            user_speech_during_reply = false;
+                            pending_turns.on_response_started();
                         }
                         DuplexMark::ResponseFinished => {
                             response_active = false;
@@ -891,7 +981,7 @@ async fn pump_actions_with_session(
                             if shared.view().state == VoiceConversationState::Speaking {
                                 shared.set_state(VoiceConversationState::Listening);
                             }
-                            if unanswered_user_turn
+                            if pending_turns.has_unanswered_words()
                                 && !person_speaking
                                 && deferred_user_reply.is_none()
                             {

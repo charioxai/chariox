@@ -172,6 +172,7 @@ fn is_reply(event: &DuplexEvent) -> bool {
         }
         DuplexEvent::BargeIn
         | DuplexEvent::SpeechStopped
+        | DuplexEvent::UserTurnCommitted { .. }
         | DuplexEvent::RecoverableError { .. }
         | DuplexEvent::SessionClosed { .. } => false,
     }
@@ -232,6 +233,7 @@ mod tests {
         let words = DuplexEvent::TranscriptFinal {
             role: "user".to_owned(),
             text: "Hello.".to_owned(),
+            item_id: None,
         };
         assert_eq!(held.admit(words.clone()), Admit::Pass(words));
         assert_eq!(

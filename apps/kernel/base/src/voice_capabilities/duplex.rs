@@ -163,11 +163,17 @@ pub enum DuplexEvent {
     TranscriptFinal {
         role: String,
         text: String,
+        /// Provider turn item identity when reported (e.g. OpenAI Realtime `item_id`).
+        item_id: Option<String>,
     },
     /// The caller started speaking.
     BargeIn,
     /// The caller stopped speaking.
     SpeechStopped,
+    /// The service committed a caller audio turn (`input_audio_buffer.committed`).
+    UserTurnCommitted {
+        item_id: String,
+    },
     ToolCall(DuplexToolCall),
     /// An item of the reply now stands in the service's conversation.
     ReplyItem {
@@ -309,6 +315,15 @@ pub enum DuplexAction {
     /// A reply nobody heard is over: the caller went on before it was released ([`TurnEnd::Early`]).
     ReplyDropped(ReplyUsage),
     Mark(DuplexMark),
+    /// The service committed a caller audio turn with `item_id` (`input_audio_buffer.committed`).
+    UserTurnCommitted {
+        item_id: String,
+    },
+    /// Final transcription outcome for a caller audio turn (wordless or failed when `has_words` is `false`).
+    UserTurnTranscribed {
+        item_id: Option<String>,
+        has_words: bool,
+    },
     AgentToolCompleted {
         call_id: String,
         prompt: String,
@@ -545,11 +560,17 @@ impl OpenAiRealtimeCodec {
             "response.output_audio_transcript.done" => Some(DuplexEvent::TranscriptFinal {
                 role: "assistant".into(),
                 text: value.get("transcript")?.as_str()?.to_owned(),
+                item_id: None,
             }),
             "conversation.item.input_audio_transcription.completed" => {
                 Some(DuplexEvent::TranscriptFinal {
                     role: "user".into(),
                     text: value.get("transcript")?.as_str()?.to_owned(),
+                    item_id: value
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(ToOwned::to_owned),
                 })
             }
             // Said, but not understood: nothing more comes for it.
@@ -557,7 +578,20 @@ impl OpenAiRealtimeCodec {
                 Some(DuplexEvent::TranscriptFinal {
                     role: "user".into(),
                     text: String::new(),
+                    item_id: value
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                        .map(ToOwned::to_owned),
                 })
+            }
+            "input_audio_buffer.committed" => {
+                let item_id = value
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())?
+                    .to_owned();
+                Some(DuplexEvent::UserTurnCommitted { item_id })
             }
             "input_audio_buffer.speech_started" => Some(DuplexEvent::BargeIn),
             "input_audio_buffer.speech_stopped" => Some(DuplexEvent::SpeechStopped),

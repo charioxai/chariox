@@ -746,7 +746,76 @@ async fn row2567_talk_openai_noise_and_voice_never_stop_reply_real_sentence_answ
     );
     assert!(standin.received_type("response.cancel").is_empty());
 
-    // 4. If the provider auto-starts the next response right after response.done, no duplicate response.create is sent.
+    // 4. Late input transcription completing AFTER the corresponding response starts (including
+    //    when noise also occurs during the reply, and after an automatically started follow-up)
+    //    must NEVER trigger an unsolicited response.create.
+    // 4a. First question commits item_u1, response.created starts answering it, then noise occurs
+    //     (item_noise) AND item_u1's transcription finishes late during that same reply.
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_started" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
+    let _ = standin.send.send(json!({
+        "type": "input_audio_buffer.committed",
+        "item_id": "item_u1",
+    }));
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "response.output_audio.delta", "delta": chunk_b64 }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_started" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
+    let _ = standin.send.send(json!({
+        "type": "input_audio_buffer.committed",
+        "item_id": "item_noise",
+    }));
+    let _ = standin.send.send(json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item_u1",
+        "transcript": "What time is my flight?",
+    }));
+    let _ = standin.send.send(json!({
+        "type": "conversation.item.input_audio_transcription.failed",
+        "item_id": "item_noise",
+        "error": { "message": "unclear" },
+    }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(
+        standin.received_type("response.create").len(),
+        1,
+        "late transcript for already-served item_u1 (even with concurrent noise) must not request a second reply"
+    );
+
+    // 4b. Late transcription without item_id when no speech happened during the reply must not request a second reply.
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_started" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin.send.send(json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "transcript": "How is traffic?",
+    }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(
+        standin.received_type("response.create").len(),
+        1,
+        "late transcript without item_id and with no speech during reply must not request a second reply"
+    );
+
+    // 4c. Follow-up spoken during reply commits item_u2, provider auto-starts the next response
+    //     immediately after response.done, and item_u2's transcription completes AFTER that
+    //     automatically started follow-up response has already begun: zero duplicate response.create.
     let _ = standin.send.send(json!({ "type": "response.created" }));
     let _ = standin
         .send
@@ -755,18 +824,54 @@ async fn row2567_talk_openai_noise_and_voice_never_stop_reply_real_sentence_answ
         .send
         .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
     let _ = standin.send.send(json!({
-        "type": "conversation.item.input_audio_transcription.completed",
-        "transcript": "And the weather.",
+        "type": "input_audio_buffer.committed",
+        "item_id": "item_u2",
     }));
     let _ = standin.send.send(json!({ "type": "response.done" }));
     let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin.send.send(json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item_u2",
+        "transcript": "And the weather.",
+    }));
     let _ = standin.send.send(json!({ "type": "response.done" }));
     tokio::time::sleep(Duration::from_millis(450)).await;
     assert_eq!(
         standin.received_type("response.create").len(),
         1,
-        "must not send duplicate response.create when provider auto-started the next reply"
+        "must not send duplicate response.create when follow-up transcription completes after auto-started response"
     );
+
+    // 4d. Genuine follow-up item_u3 spoken during reply whose transcription arrives AFTER response.done
+    //     (with no auto-started response) still triggers exactly one response.create.
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_started" }));
+    let _ = standin
+        .send
+        .send(json!({ "type": "input_audio_buffer.speech_stopped" }));
+    let _ = standin.send.send(json!({
+        "type": "input_audio_buffer.committed",
+        "item_id": "item_u3",
+    }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = standin.send.send(json!({
+        "type": "conversation.item.input_audio_transcription.completed",
+        "item_id": "item_u3",
+        "transcript": "Remind me at seven.",
+    }));
+    wait_until(
+        "post-reply transcript for genuinely unserved item_u3 triggers one response.create",
+        || standin.received_type("response.create").len() == 2,
+    )
+    .await;
+    // Once the requested follow-up response starts and finishes, no further response.create fires.
+    let _ = standin.send.send(json!({ "type": "response.created" }));
+    let _ = standin.send.send(json!({ "type": "response.done" }));
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    assert_eq!(standin.received_type("response.create").len(), 2);
 
     // 5. Mute (set_speaker(false)) still stops playback immediately, and Power/screen lock ends Talk.
     conversations

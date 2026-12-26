@@ -1167,12 +1167,25 @@ async fn run_duplex_session(
                             send(DuplexAction::Mark(DuplexMark::CallerWords));
                         }
                     }
-                    Ok(Some(DuplexEvent::TranscriptFinal { role, text })) => {
+                    Ok(Some(DuplexEvent::TranscriptFinal {
+                        role,
+                        text,
+                        item_id,
+                    })) => {
                         let caller = role == "user";
+                        let has_words = text.trim().chars().any(char::is_alphanumeric);
                         match lines.finish(role, &text) {
                             Some(line) => send(line),
                             None if caller => send(DuplexAction::Mark(DuplexMark::CallerWordless)),
                             None => {}
+                        }
+                        if caller && !interrupt_response {
+                            send(DuplexAction::UserTurnTranscribed { item_id, has_words });
+                        }
+                    }
+                    Ok(Some(DuplexEvent::UserTurnCommitted { item_id })) => {
+                        if !interrupt_response {
+                            send(DuplexAction::UserTurnCommitted { item_id });
                         }
                     }
                     Ok(Some(DuplexEvent::BargeIn)) => {
