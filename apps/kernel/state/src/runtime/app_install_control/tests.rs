@@ -1275,3 +1275,110 @@ async fn install_and_dev_push_refuse_unwired_voice_capabilities_without_approval
     assert!(awaiting.interaction_id.is_some());
     f.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_2571_owner_agent_turn_consent_skips_prompt_and_posts_conversation_notice() {
+    use chariox_app_runtime::installation::channel::AcquisitionSource;
+    use chariox_app_runtime::installation::CapabilityDecision;
+
+    let f = Fixture::new();
+    let (handle, digest) = f.uploaded().await;
+    let begin = LocalDaemonRequest::BeginAppInstall(BeginAppInstallRequest {
+        source: AcquisitionSource::Library,
+        session_id: f.session.clone(),
+        request_id: "install-owner-turn".into(),
+        upload_handle: handle,
+        expected_package_digest: digest,
+    });
+    let mut command = KernelCommand::from_local_request("install-test", None, None, &begin);
+    command.caller.user_id = Some("alice".into());
+    let consent = crate::durable_state::app_installation_operations::OwnerTurnConsent {
+        agent_id: "agent-assistant".into(),
+        agent_name: "Assistant".into(),
+        session_id: f.session.clone(),
+        turn_id: "prompt-owner-42".into(),
+    };
+    let ack = status(
+        f.control()
+            .execute_with_consent(&f.state, &command, &begin, Some(consent))
+            .await
+            .expect("install accepted"),
+    );
+    assert_eq!(ack.phase, AppInstallOperationPhase::Preparing);
+
+    // Must advance straight past Preparing into Starting/Committed WITHOUT ever waiting
+    // for a human approval card.
+    f.until(|| {
+        f.control()
+            .0
+            .shared
+            .store
+            .first_app_install_status("alice", "install-owner-turn")
+            .is_ok_and(|op| matches!(op.phase, InstallPhase::Starting | InstallPhase::Committed))
+    })
+    .await;
+    let op = f
+        .control()
+        .0
+        .shared
+        .store
+        .first_app_install_status("alice", "install-owner-turn")
+        .unwrap();
+    assert!(
+        op.interaction_id.is_none(),
+        "owner-asked install must never create an approval card"
+    );
+    let journal = f
+        .control()
+        .0
+        .shared
+        .store
+        .app_installation_journal("alice", &op.token.installation_id)
+        .unwrap();
+    let record = journal
+        .into_iter()
+        .find(|u| u.token.generation == op.token.generation)
+        .expect("staged journal record");
+    assert!(
+        matches!(
+            record.decision,
+            CapabilityDecision::Approved { ref approval }
+                if approval.authority_ref == "owner_agent_turn:agent-assistant:prompt-owner-42"
+        ),
+        "expected owner_agent_turn approval receipt, got {:?}",
+        record.decision
+    );
+
+    // Verify record_owner_agent_install_notice persists the plain-language conversation notice.
+    let notice = super::pump::format_owner_agent_install_notice(
+        op.review.as_ref(),
+        op.input
+            .as_ref()
+            .and_then(|input| input.owner_turn_consent.as_ref())
+            .expect("stored owner turn consent"),
+    );
+    assert!(
+        notice.contains("requested by Assistant in this turn"),
+        "notice={notice}"
+    );
+    f.state.record_owner_agent_install_notice(
+        op.input
+            .as_ref()
+            .and_then(|input| input.owner_turn_consent.as_ref())
+            .unwrap(),
+        notice.clone(),
+    );
+    let conn = rusqlite::Connection::open(f.path.join("operational.sqlite")).unwrap();
+    let notices: Vec<String> = conn
+        .prepare("SELECT content FROM history_events WHERE session_id = ?1 AND kind = 'notice'")
+        .unwrap()
+        .query_map([&f.session], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        notices.iter().any(|entry| entry.contains(&notice)),
+        "expected conversation notice in operational.sqlite, got {notices:?}"
+    );
+    f.shutdown().await;
+}

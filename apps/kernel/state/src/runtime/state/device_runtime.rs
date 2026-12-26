@@ -975,6 +975,109 @@ impl KernelRuntimeState {
         }
     }
 
+    /// Consent metadata for an App install asked by one of the kernel owner's own Chariox agents
+    /// in a turn the person started (Row 2571). `None` for outside agents, guests, direct human
+    /// UI clicks, and autonomous timer/schedule/event turns.
+    pub fn owner_agent_install_consent_for_run(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+    ) -> Option<crate::durable_state::app_installation_operations::OwnerTurnConsent> {
+        let session = self.owned.session_store.get_session(session_id).ok()?;
+        if !self.acts_for_kernel_owner(session.owner_user_id()) {
+            return None;
+        }
+        if self.agent_sends_for_a_guest(agent_id)
+            || self.a_guest_wrote_in_the_turn(&session, agent_id)
+        {
+            return None;
+        }
+        let prompt = self
+            .owned
+            .prompt_state_owner
+            .active_prompt_for_agent(&session, agent_id)?;
+        prompt.person_asked_at_ms()?;
+        let agent_name = self
+            .owned
+            .agent_store
+            .get_agent(agent_id)
+            .ok()
+            .and_then(|agent| {
+                agent
+                    .alias()
+                    .map(str::trim)
+                    .filter(|alias| !alias.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "Assistant".to_owned());
+        Some(
+            crate::durable_state::app_installation_operations::OwnerTurnConsent {
+                agent_id: agent_id.to_owned(),
+                agent_name,
+                session_id: session_id.to_owned(),
+                turn_id: prompt.id().to_owned(),
+            },
+        )
+    }
+
+    /// The same consent check for a `KernelCommand` caller (e.g. `chariox_kernel_request`
+    /// `Store` / `BeginAppInstall` / `BeginAppUpdate`).
+    pub fn owner_agent_install_consent(
+        &self,
+        caller: &KernelCommand,
+    ) -> Option<crate::durable_state::app_installation_operations::OwnerTurnConsent> {
+        if !self.owner_agent_asked_by_person(caller) {
+            return None;
+        }
+        match &caller.forwarded_for_agent {
+            Some(crate::runtime::command::ForwardedAgent::InChariox {
+                kernel,
+                grant_id,
+                person_asked: true,
+            }) => Some(
+                crate::durable_state::app_installation_operations::OwnerTurnConsent {
+                    agent_id: format!("{kernel}:{grant_id}"),
+                    agent_name: grant_id.clone(),
+                    session_id: caller.session_id.clone().unwrap_or_default(),
+                    turn_id: caller.command_id.clone(),
+                },
+            ),
+            Some(_) => None,
+            None => {
+                let reach = self.reach_for_id(&caller.caller.caller_id)?;
+                let session_id = self.reach_agent_session_id(&reach.agent_id)?;
+                self.owner_agent_install_consent_for_run(&session_id, &reach.agent_id)
+            }
+        }
+    }
+
+    /// Posts one plain-language line in the conversation where the owner's agent installed an App
+    /// on the owner's turn consent, naming what was installed and what access it may use (Row 2571).
+    pub fn record_owner_agent_install_notice(
+        &self,
+        consent: &crate::durable_state::app_installation_operations::OwnerTurnConsent,
+        message: String,
+    ) {
+        if consent.session_id.trim().is_empty() {
+            return;
+        }
+        let recipients = self
+            .owned
+            .attachment_store
+            .list_session_attachment_ids(&consent.session_id);
+        let entry = crate::history::SessionHistoryEntry::notice(
+            &consent.session_id,
+            None,
+            Some(&consent.agent_id),
+            message,
+        );
+        self.owned.record_notice_entry_in_turn(
+            entry,
+            recipients,
+            (!consent.turn_id.trim().is_empty()).then_some(consent.turn_id.as_str()),
+        );
+    }
+
     async fn camera_request_for_caller(
         &self,
         services: &crate::device::DeviceServices,

@@ -54,6 +54,7 @@ pub(super) fn stage_update(
                     expected_generation: 1,
                 }),
                 deployment: None,
+                owner_turn_consent: None,
             },
             &candidate.release_metadata().package_digest.clone(),
             budget(),

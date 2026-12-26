@@ -1246,6 +1246,17 @@ pub async fn execute(
     command: &KernelCommand,
     request: &StoreRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
+    let consent = runtime.owner_agent_install_consent(command);
+    execute_with_consent(config, runtime, command, request, consent).await
+}
+
+async fn execute_with_consent(
+    config: &DaemonConfig,
+    runtime: &KernelRuntimeState,
+    command: &KernelCommand,
+    request: &StoreRequest,
+    owner_turn_consent: Option<crate::durable_state::app_installation_operations::OwnerTurnConsent>,
+) -> Result<LocalDaemonResponse, DaemonError> {
     let owner = crate::runtime::app_control::owner(command).map_err(|code| {
         store_error(
             "unauthorized",
@@ -1466,6 +1477,7 @@ pub async fn execute(
                 existing: installed.get(app_id).cloned(),
                 request_id: request_id.clone(),
                 target_session,
+                owner_turn_consent,
             };
             let run = runtime.app_control().store_installs().begin(
                 &owner,
@@ -1525,6 +1537,7 @@ struct StoreInstall {
     existing: Option<InstalledAppInfo>,
     request_id: String,
     target_session: String,
+    owner_turn_consent: Option<crate::durable_state::app_installation_operations::OwnerTurnConsent>,
 }
 
 impl StoreInstall {
@@ -1542,6 +1555,7 @@ impl StoreInstall {
             existing,
             request_id,
             target_session,
+            owner_turn_consent,
         } = self;
         let max_bytes = usize::try_from(MAX_UPLOAD_ARCHIVE_BYTES).unwrap_or(64 * 1024 * 1024);
         let on_received = run.meter(package_bytes);
@@ -1676,7 +1690,7 @@ impl StoreInstall {
         let response = runtime
             .app_control()
             .installs()
-            .execute(runtime, &install_cmd, &install_req)
+            .execute_with_consent(runtime, &install_cmd, &install_req, owner_turn_consent)
             .await
             .ok_or_else(|| store_error("storage_unavailable", "App install service unavailable"))?;
 
@@ -1725,7 +1739,8 @@ pub fn store_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: "chariox.store.get".into(),
-            description: "Get verified details, access summary, and install status for one Store App.".into(),
+            description:
+                "Get verified details, access summary, and install status for one Store App.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1737,7 +1752,7 @@ pub fn store_tool_specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: "chariox.store.install".into(),
-            description: "Install or update a signed Store App on this machine (prompts the owner for approval).".into(),
+            description: "Install or update a signed Store App on this machine.".into(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -1758,7 +1773,7 @@ pub async fn dispatch_store_tool(
     tool_name: &str,
     arguments: serde_json::Value,
 ) -> Result<RuntimeToolResult, DaemonError> {
-    let (session_id, owner) = runtime.store_tool_caller(auth_token)?;
+    let (session_id, owner, agent_id) = runtime.store_tool_caller_agent(auth_token)?;
 
     match tool_name {
         "chariox.store.list" => {
@@ -1847,6 +1862,9 @@ pub async fn dispatch_store_tool(
                 request_id,
                 session_id: Some(session_id.clone()),
             });
+            let owner_turn_consent = agent_id
+                .as_deref()
+                .and_then(|agent| runtime.owner_agent_install_consent_for_run(&session_id, agent));
             let mut cmd = KernelCommand::from_local_request(
                 "mcp-store-install",
                 Some(session_id),
@@ -1855,7 +1873,7 @@ pub async fn dispatch_store_tool(
             );
             cmd.caller.user_id = Some(owner);
             let config = runtime.config_snapshot().await;
-            let response = execute(
+            let response = execute_with_consent(
                 &config,
                 runtime,
                 &cmd,
@@ -1863,6 +1881,7 @@ pub async fn dispatch_store_tool(
                     LocalDaemonRequest::Store(inner) => inner,
                     _ => unreachable!(),
                 },
+                owner_turn_consent,
             )
             .await?;
             Ok(RuntimeToolResult {
@@ -2493,6 +2512,7 @@ pub mod tests {
                     upload_handle: "upload-1".into(),
                     update: None,
                     deployment,
+                    owner_turn_consent: None,
                 }),
                 review: None,
                 interaction_id: None,

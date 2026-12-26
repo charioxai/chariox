@@ -157,11 +157,15 @@ impl AppControlService {
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let workers = workers::ActiveWorkers::default();
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        let worker_publisher = AppWorkerPublisher::new(workers.clone(), event_pump.clone())
+            .with_handoff(client_views.handoff_handle());
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
+        let committed_requests = worker_publisher.committed_requests_handle();
+        #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
         let lifecycle = super::app_lifecycle::AppLifecycleService::new(
             store.clone(),
             admission.clone(),
-            AppWorkerPublisher::new(workers.clone(), event_pump.clone())
-                .with_handoff(client_views.handoff_handle()),
+            worker_publisher,
             folder_grants.clone(),
         );
         let preparation = super::app_package_preparation::AppPackagePreparation::new(
@@ -171,12 +175,13 @@ impl AppControlService {
             kernel_id,
         );
         #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
-        let installs = super::app_install_control::AppInstallControl::new(
+        let installs = super::app_install_control::AppInstallControl::new_with_committed_requests(
             store.clone(),
             preparation.clone(),
             admission.clone(),
             lifecycle.clone(),
             client_views.handoff_handle(),
+            committed_requests,
         );
         let request_receipts = request_receipts::AppRequestReceipts::new(
             store.path().with_extension("app-command-results.jsonl"),

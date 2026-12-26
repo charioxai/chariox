@@ -26,6 +26,17 @@ test("the summary names the App, its version and publisher, and what it can reac
   assert.doesNotMatch([summary.heading, summary.detail, ...summary.access].join(" "), /sha256|keyFingerprint|authoritySet|[{}]/)
 })
 
+test("row 2571: signed displayName in review renders Sheets instead of Univer even when Store catalog is absent", () => {
+  const sheetsWire = appInstallFromWire({
+    request_id: "install-sheets",
+    operation: "install",
+    review: { ...review, appId: "com.chariox.univer", displayName: "Sheets", version: "1.0.1", publisherName: "Chariox" },
+  })!
+  assert.equal(appInstallDisplayName(sheetsWire.review), "Sheets")
+  assert.equal(appInstallSummary(sheetsWire).heading, "Install Sheets")
+  assert.equal(appInstallNoticeSummary(sheetsWire).heading, "Install Sheets?")
+})
+
 test("row 1390: network permissions use plain words without raw HTTP verbs for known services, unknown hosts, and multi-endpoint Apps", () => {
   const summarize = (network: unknown[]) =>
     appInstallSummary(appInstallFromWire({ request_id: "i-1390", operation: "install", review: { appId: "com.example.app", version: "1.0.0", capabilities: { network } } })!).access

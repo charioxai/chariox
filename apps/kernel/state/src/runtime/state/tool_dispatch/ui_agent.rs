@@ -324,6 +324,32 @@ fn log_ui_tool(turn: &UiTurn, tool: &str, action: &str, target: &str, outcome: &
 /// An agent orders with its own tool, where that card or the owner's limits for ordering without asking decide.
 const VM_FOR_A_WAITING_COMMAND: &str = "Only the person can move a waiting command to a paid VM with this button. To ask for a machine yourself, use chariox.machines.acquire; when you hold it, start the command there with chariox.jobs.run and its allocation_ref as machine. The command keeps waiting here until you cancel it.";
 
+/// `app.open_installed` takes the installed App's name, app_id, or installation_id in `app`.
+/// Normalize common aliases (`app_id`, `name`, `installation_id`) onto `app` so callers that pass
+/// those keys succeed without failing schema checks, and give a clear refusal naming `app` otherwise.
+fn normalize_open_installed_input(action: &str, mut input: Value) -> Value {
+    if action != "app.open_installed" {
+        return input;
+    }
+    if let Some(map) = input.as_object_mut() {
+        if !map.contains_key("app") {
+            let alias = ["app_id", "name", "installation_id"]
+                .into_iter()
+                .find(|key| {
+                    map.get(*key)
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                });
+            if let Some(key) = alias {
+                if let Some(value) = map.remove(key) {
+                    map.insert("app".into(), value);
+                }
+            }
+        }
+    }
+    input
+}
+
 /// The gates before the turn and the screen: the action is declared in the compiled catalogue,
 /// which holds none that is the person's alone, and its input is one the declared schema takes.
 fn declared_input(action: &str, input: &Value) -> Result<(), UiSurfaceError> {
@@ -338,8 +364,19 @@ fn declared_input(action: &str, input: &Value) -> Result<(), UiSurfaceError> {
     }
     let declared = declared_actions::find_declared(ui_surface::catalogue(), action)
         .map_err(|error| refusal(error.code, error.message))?;
-    declared_actions::check_input(declared, input)
-        .map_err(|error| refusal(error.code, error.message))?;
+    declared_actions::check_input(declared, input).map_err(|error| {
+        if action == "app.open_installed" && error.code == "invalid_input" {
+            refusal(
+                "invalid_input",
+                format!(
+                    "{} — pass \"app\" with the installed App's name, app_id, or installation_id (for example {{\"app\": \"Sheets\"}} or {{\"app\": \"com.chariox.univer\"}})",
+                    error.message
+                ),
+            )
+        } else {
+            refusal(error.code, error.message)
+        }
+    })?;
     Ok(())
 }
 
@@ -705,11 +742,12 @@ impl KernelRuntimeState {
             }
             INVOKE => {
                 let call: InvokeArguments = serde_json::from_value(arguments).map_err(malformed)?;
-                declared_input(&call.action, &call.input)?;
+                let input = normalize_open_installed_input(&call.action, call.input);
+                declared_input(&call.action, &input)?;
                 let prompt = self.acting_turn(turn)?;
                 let surface = surfaces.resolve(&call.target, &audience)?;
                 registered(&surfaces.registrations(&surface)?, &call.action)?;
-                self.ui_call(turn, &prompt, &surface, &call.action, call.input)
+                self.ui_call(turn, &prompt, &surface, &call.action, input)
                     .await
                     .map(answered)
             }
@@ -794,5 +832,35 @@ impl KernelRuntimeState {
             }
             tokio::time::sleep(STOP_POLL).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod open_installed_input_tests {
+    use super::*;
+
+    #[test]
+    fn row_2571_app_open_installed_accepts_app_id_name_and_installation_id_and_names_app_on_refusal(
+    ) {
+        for (raw, expected) in [
+            (json!({"app": "Sheets"}), "Sheets"),
+            (
+                json!({"app_id": "com.chariox.univer"}),
+                "com.chariox.univer",
+            ),
+            (json!({"name": "Sheets"}), "Sheets"),
+            (json!({"installation_id": "app_123"}), "app_123"),
+        ] {
+            let normalized = normalize_open_installed_input("app.open_installed", raw);
+            assert_eq!(normalized["app"], expected);
+            declared_input("app.open_installed", &normalized).unwrap();
+        }
+        let err = declared_input("app.open_installed", &json!({})).unwrap_err();
+        assert_eq!(err.code, "invalid_input");
+        assert!(
+            err.message.contains("\"app\""),
+            "refusal should name the right field `app`, got: {}",
+            err.message
+        );
     }
 }
