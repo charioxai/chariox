@@ -1109,6 +1109,21 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
   }, [assistantRows, openAssistant])
   const navFrame = shown ? activeDesk(shown).windows.find(candidate => candidate.id === activeDesk(shown).focusedWindowId && !candidate.minimized) : null
   const navTab = navFrame ? (tabsForFrame(navFrame).find(tab => tab.id === (navFrame as { activeTabId?: string }).activeTabId) ?? tabsForFrame(navFrame)[0]) : null
+  const unlockedTalkSurface = useMemo(() => [
+    shown ? activeDesk(shown).id : "",
+    navFrame?.id ?? "",
+    navTab?.id ?? "",
+    navTab && typeof navTab.kind === "string" ? navTab.kind : "",
+    navTab && typeof navTab.activeRoomView === "string" ? navTab.activeRoomView : "",
+    navTab ? String(browserShow(navTab)?.nonce ?? "") : "",
+    navTab ? String(phoneTabRequest(navTab)?.nonce ?? "") : "",
+    overlay ?? "",
+    agentsPanel.open ? "1" : "0",
+    phoneAssistant ? `${phoneAssistant.key}:${phoneAssistant.sequence}:${phoneAssistant.focused ? 1 : 0}` : "",
+    uninstallTarget ? `${uninstallTarget.kernelId}/${uninstallTarget.installationId}` : "",
+    inviteUnavailable ? "1" : "0",
+    windowClose.confirmation !== null ? "1" : "0",
+  ].join("\0"), [shown, navFrame?.id, navTab, overlay, agentsPanel.open, phoneAssistant, uninstallTarget, inviteUnavailable, windowClose.confirmation])
   const bannerInbox = useMemo(() => bannerEntries(inbox, navTab), [inbox, navTab])
   const banners = useNotificationBanners(bannerInbox, inboxLoadedKernels, enforcedLock?.kernel.id ?? phoneKernel ?? localKernelId ?? null, storage, noticePrincipal)
   // Row 1135: any pointer, key or input the person uses in the shell. A New assistant that answers after the person did
@@ -1645,6 +1660,7 @@ function TerminalOs({ data, look, localKernelId: local, callScreenDrawn, ringing
         // Leave an already-open or edge-parked floating window where the person put it (Row 1366).
         onAssistantPromptSubmitted={onPromptAssistantSubmitted} registerCancelMachine={registerCancelMachine} openAccounts={onPromptOpenAccounts} openDictationSettings={onPromptOpenDictationSettings} dictationRecorder={dictation} voicePlayer={voicePlayer} voiceAudioDriver={voiceAudioDriver} capture={promptCapture} notes={promptNotes} request={promptRequest} notify={announce} key={session.principal} navigator={navigator} state={shown ?? session.state} storage={storage} principal={session.principal}
         unlockedTalk={activeUnlockedTalk}
+        unlockedTalkSurfaceKey={activeUnlockedTalk?.talk.state === "nothing_heard" ? unlockedTalkSurface : undefined}
         creation={promptCreation} openRoom={onPromptOpenRoom} /> : null}
       {session.status !== "ready" && activeUnlockedTalk && isUnlockedTalkRunning(activeUnlockedTalk.talk.state) ? <UnlockedTalkGlassMark /> : null}
       {session.status === "ready" && !popouts.child && !screenLocked ? <ShellKeys rebindRef={rebindRef} onCloseWindow={windowClose.requestClose} closingWindow={windowClose.confirmation !== null || uninstallTarget !== null} session={session} storage={storage} overlay={overlay} overlayQuery={overlayQuery} setOverlay={next => { if (next === null) setOverlayQuery(undefined); setOverlay(next) }} requestPrompt={requestPrompt} focusPrompt={focusPrompt} toggleDock={dock.toggleHidden} toggleTopBar={toggleTopBar} toggleHeaders={toggleHeaders} toggleFullscreen={fullscreen.toggle} audioSources={audibleSources} onMuteDesk={muteDeskAudio} /> : null}
