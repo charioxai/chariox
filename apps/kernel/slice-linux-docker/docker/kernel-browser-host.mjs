@@ -557,9 +557,13 @@ export class KernelBrowserHost {
           this.tabGroups.directory = tabGroupsDir;
           deferredTabGroups = this.tabGroups;
           this.tabGroups = null;
+          lifecycleLog(`tab_groups_load_deferred ${hostErrorLabel(error).replace(/^host_error /, '')}`);
           this.timing('tab_groups_load_deferred', timestamp());
         } else {
-          this.tabGroups?.close?.(); this.tabGroups = null; this.timing('tab_groups_unavailable', timestamp());
+          this.tabGroups?.close?.();
+          this.tabGroups = null;
+          lifecycleLog(`tab_groups_unavailable ${hostErrorLabel(error).replace(/^host_error /, '')}`);
+          this.timing('tab_groups_unavailable', timestamp());
         }
       }
       const { targetInfos = [] } = await connection.send("Target.getTargets");

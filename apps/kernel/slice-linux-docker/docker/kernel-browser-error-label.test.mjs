@@ -241,3 +241,22 @@ test('row 1218 fix 7: region_excluded refusal labels as region_subscribe_exclude
  assert.equal(hostErrorLabel(new UserDomainRefusal('stale_reference','region_excluded')),'region_subscribe_excluded');
  assert.equal(hostErrorLabel(new UserDomainRefusal('stale_reference','region_retired')),'navigation_race region_retired');
 });
+
+test('row 2233: Extensions.loadUnpacked and tab-groups failures retain safe method, reason and source frame without private paths',()=>{
+ const pathErr={name:'Error',code:'browser_cdp_command_failed',message:'Extensions.loadUnpacked: File path cannot be resolved.',stack:'Error\n at ChromeTabGroups.load (/tmp/private-canary/kernel-browser-tab-groups.mjs:604:29)'};
+ assert.equal(hostErrorLabel(pathErr),'host_error Error browser_cdp_command_failed Extensions.loadUnpacked extension_path_unresolvable kernel-browser-tab-groups.mjs:604:29');
+ assert(!hostErrorLabel(pathErr).includes('private-canary'));
+
+ const missingDomain={name:'Error',code:'browser_cdp_command_failed',message:"Extensions.loadUnpacked: 'Extensions.loadUnpacked' wasn't found",stack:'Error\n at ChromeTabGroups.load (/x/kernel-browser-tab-groups.mjs:604:29)'};
+ assert.equal(hostErrorLabel(missingDomain),'host_error Error browser_cdp_command_failed Extensions.loadUnpacked extensions_domain_unavailable kernel-browser-tab-groups.mjs:604:29');
+
+ const loadFailed={name:'Error',code:'browser_cdp_command_failed',message:'Extensions.loadUnpacked: Failed to load extension.'};
+ assert.equal(hostErrorLabel(loadFailed),'host_error Error browser_cdp_command_failed Extensions.loadUnpacked extension_load_failed');
+
+ const idMismatch={name:'Error',message:'MP-11: unexpected kernel tab-groups extension id',stack:'Error\n at ChromeTabGroups.load (/x/kernel-browser-tab-groups.mjs:605:53)'};
+ assert.equal(hostErrorLabel(idMismatch),'host_error Error tab_groups_extension_id_mismatch kernel-browser-tab-groups.mjs:605:53');
+
+ const untrusted={name:'Error',code:'browser_cdp_command_failed',message:'Extensions.loadUnpacked: /tmp/private-canary/secret',stack:'Error\n at ChromeTabGroups.load (/tmp/private-canary/kernel-browser-tab-groups.mjs:604:29)'};
+ assert.equal(hostErrorLabel(untrusted),'host_error Error browser_cdp_command_failed Extensions.loadUnpacked kernel-browser-tab-groups.mjs:604:29');
+ assert(!hostErrorLabel(untrusted).includes('private-canary'));
+});

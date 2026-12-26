@@ -8003,3 +8003,43 @@ test("Row 2016: slow-disk keepalive worker startup unavailability defers tabGrou
     (await import("./kernel-browser-tab-groups.mjs")).ChromeTabGroups.prototype.worker = origKeepalive;
   }
 }));
+
+test("Row 2233: tabGroups.load failure logs its safe cause to CHARIOX-LOG instead of swallowing it silently", () => using(async ({ host, connection }) => {
+  const logged = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = (chunk, ...rest) => {
+    const text = String(chunk);
+    if (text.includes("CHARIOX-LOG ")) logged.push(text.trim());
+    return origWrite(chunk, ...rest);
+  };
+  try {
+    connection.beforeSend = async method => {
+      if (method === "Extensions.loadUnpacked") {
+        throw new BrowserControllerError("browser_cdp_command_failed", "Extensions.loadUnpacked: File path cannot be resolved.");
+      }
+    };
+    const state = await host.request({ op: "open", url: "https://example.com/" });
+    assert.ok(state.generation >= 1, "browser still starts when tab-groups extension fails to load");
+    assert.equal(host.tabGroups, null, "failed tabGroups load leaves host.tabGroups null");
+    const line = logged.find(entry => entry.startsWith("CHARIOX-LOG tab_groups_unavailable "));
+    assert.ok(line, `expected CHARIOX-LOG tab_groups_unavailable with cause, got: ${JSON.stringify(logged)}`);
+    assert.match(line, /browser_cdp_command_failed Extensions\.loadUnpacked extension_path_unresolvable kernel-browser-tab-groups\.mjs:\d+:\d+/);
+    assert.ok(line.slice("CHARIOX-LOG ".length).length <= 160, `log line must fit controller_log MAX_CHARS=160: ${line}`);
+
+    // Private path / arbitrary error text must never leak into CHARIOX-LOG.
+    await host.request({ op: "stop" });
+    logged.length = 0;
+    connection.beforeSend = async method => {
+      if (method === "Extensions.loadUnpacked") {
+        throw new BrowserControllerError("browser_cdp_command_failed", "Extensions.loadUnpacked: /tmp/private-canary/secret");
+      }
+    };
+    await host.request({ op: "open", url: "https://example.com/" });
+    const privateLine = logged.find(entry => entry.startsWith("CHARIOX-LOG tab_groups_unavailable "));
+    assert.ok(privateLine, `expected CHARIOX-LOG tab_groups_unavailable on unknown CDP error, got: ${JSON.stringify(logged)}`);
+    assert.match(privateLine, /browser_cdp_command_failed Extensions\.loadUnpacked kernel-browser-tab-groups\.mjs:\d+:\d+/);
+    assert.ok(!privateLine.includes("private-canary"), `must not leak private text: ${privateLine}`);
+  } finally {
+    process.stderr.write = origWrite;
+  }
+}));
