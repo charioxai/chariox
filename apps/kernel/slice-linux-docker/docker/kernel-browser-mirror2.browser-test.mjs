@@ -858,7 +858,7 @@ test("Row 1944: closed-shadow still above a translucent overlay is not stripped"
 const shadowHostDimmedFixture = '<style>body{margin:0;height:2000px;background:rgb(255,255,255)}</style>'
   + '<div id="outer" style="position:relative;z-index:1"></div>'
   + '<div id="scrim" style="position:fixed;inset:0;background:rgb(0,0,0);opacity:0.4;z-index:10"></div>'
-  + '<script>const o=document.querySelector("#outer").attachShadow({mode:"open"});o.innerHTML=\'<div id="inner" style="position:fixed;left:100px;top:200px;width:240px;height:120px"></div>\';o.querySelector("#inner").attachShadow({mode:"closed"}).innerHTML=\'<div style="width:240px;height:120px;border-radius:50%;background:rgb(255,255,255)"></div>\'</script>';
+  + '<script>const o=document.querySelector("#outer").attachShadow({mode:"open"});o.innerHTML=\'<div id="inner" style="position:fixed;left:100px;top:200px;width:240px;height:120px;border-radius:50%"></div>\';o.querySelector("#inner").attachShadow({mode:"closed"}).innerHTML=\'<div style="width:240px;height:120px;border-radius:50%;background:rgb(255,255,255)"></div>\'</script>';
 test("Row 1944: shadow-hosted rounded closed-shadow still strips a light-DOM translucent backdrop above its shadow host", () => mirrored(shadowHostDimmedFixture, async ({ subscribe }) => {
   const { next } = await subscribe({ device_scale_factor: 1 });
   let still = null;
@@ -883,6 +883,74 @@ test("Row 1944: shadow-hosted closed-shadow above a light-DOM pointer-events:non
   const mid = (Math.floor(pixels.height / 2) * pixels.width + Math.floor(pixels.width / 2)) * 4;
   const rgb = [...pixels.pixels.subarray(mid, mid + 3)];
   assert(rgb.every(v => Math.abs(v - 150) <= 3), `expected untouched gray (~150) above pointer-events:none scrim, got ${JSON.stringify(rgb)}`);
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+// Row 1944 (oracle.com): a 0x0 static closed-shadow host at the end of <body> whose closed shadow root paints
+// viewport-fixed content (chat widget) must anchor at the viewport origin (including when fixed content is
+// injected dynamically after snapshot), while non-fixed closed content or a host inside a fixed containing block must not.
+const staticFixedClosedFixture = '<style>body{margin:0;padding-top:20px;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<div style="height:1800px"></div>'
+  + '<div id="h1" style="margin-top:20px"></div>'
+  + '<div id="h2" style="margin-top:20px"></div>'
+  + '<script>'
+  + 'document.querySelector("#h1").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:fixed;left:100px;top:200px;width:200px;height:100px;background:rgb(10,120,240)"></div>\';'
+  + 'window.__h2Root = document.querySelector("#h2").attachShadow({mode:"closed"});'
+  + '</script>';
+test("Row 1944: static 0x0 closed-shadow host with fixed content anchors at viewport origin initially and after dynamic injection", () => mirrored(staticFixedClosedFixture, async ({ subscribe, evaluate }) => {
+  const { next } = await subscribe({ device_scale_factor: 1 });
+  const hosts = new Map();
+  let styleOpForH2 = null;
+  const collectRows = rows => {
+    let cid = 0;
+    for (const row of rows ?? []) {
+      cid += row[0];
+      if (row[4]?.reason === "closed_shadow" && (row[3]?.id === "h1" || row[3]?.id === "h2")) hosts.set(row[3].id, { id: `n${cid}`, row });
+    }
+  };
+  const collect = packet => {
+    collectRows(packet.nodes);
+    for (const op of packet.ops ?? []) {
+      if (op.op === "children") collectRows(op.nodes);
+      if (op.op === "attr" && op.name === "style" && hosts.get("h2") && op.id === hosts.get("h2").id) styleOpForH2 = op.value;
+    }
+  };
+  let h1Still = null;
+  for (let i = 0; i < 8 && (!hosts.has("h1") || !hosts.has("h2") || !h1Still); i++) {
+    const packet = await next(1100);
+    collect(packet);
+    h1Still ??= packet.tiles[0] ?? null;
+  }
+  assert(hosts.has("h1") && hosts.has("h2"), "both static closed-shadow hosts serialized");
+  assert.match(hosts.get("h1").row[3]?.style ?? "", /position:fixed!important;inset:0 auto auto 0!important$/, "initial static 0x0 host with fixed closed content is viewport-anchored");
+  assert.doesNotMatch(hosts.get("h2").row[3]?.style ?? "", /position:fixed!important/, "empty static 0x0 host is not viewport-anchored yet");
+  // Inject fixed content into h2's closed root after snapshot (without touching light DOM); opaqueBoxes wakes drain and syncViewportHosts anchors h2.
+  await evaluate('window.__h2Root.innerHTML=\'<div style="position:fixed;left:350px;top:200px;width:120px;height:80px;background:rgb(20,180,90)"></div>\'; true');
+  for (let i = 0; i < 8 && !styleOpForH2; i++) {
+    const packet = await next(1100);
+    collect(packet);
+  }
+  assert.match(styleOpForH2 ?? "", /position:fixed!important;inset:0 auto auto 0!important$/, "dynamically populated static 0x0 host becomes viewport-anchored via attr op");
+}, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
+
+const nonViewportClosedFixture = '<style>body{margin:0;height:2000px;background:rgb(255,255,255)}</style>'
+  + '<div id="absHost" style="position:relative;top:120px"></div>'
+  + '<div style="transform:translateX(10px)"><div id="txHost" style="position:fixed"></div></div>'
+  + '<script>'
+  + 'document.querySelector("#absHost").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:absolute;left:40px;top:40px;width:120px;height:60px;background:rgb(200,80,40)"></div>\';'
+  + 'document.querySelector("#txHost").attachShadow({mode:"closed"}).innerHTML=\'<div style="position:fixed;left:40px;top:40px;width:120px;height:60px;background:rgb(40,80,200)"></div>\';'
+  + '</script>';
+test("Row 1944: static 0x0 closed-shadow host with non-fixed content or transformed ancestor is not viewport-anchored", () => mirrored(nonViewportClosedFixture, async ({ subscribe }) => {
+  const { next } = await subscribe({ device_scale_factor: 1 });
+  const hosts = new Map();
+  for (let i = 0; i < 8 && hosts.size < 2; i++) {
+    const packet = await next(1100);
+    for (const row of [...packet.nodes ?? [], ...packet.ops.flatMap(op => op.op === "children" ? op.nodes : [])]) {
+      if (row[4]?.reason === "closed_shadow" && (row[3]?.id === "absHost" || row[3]?.id === "txHost")) hosts.set(row[3].id, row);
+    }
+  }
+  assert(hosts.has("absHost") && hosts.has("txHost"), "both negative-control hosts serialized");
+  assert.doesNotMatch(hosts.get("absHost")[3]?.style ?? "", /position:fixed!important;inset:0 auto auto 0!important/, "non-fixed closed content must keep document-flow host positioning");
+  assert.doesNotMatch(hosts.get("txHost")[3]?.style ?? "", /position:fixed!important;inset:0 auto auto 0!important/, "host under fixed-containing-block ancestor must not anchor to viewport origin");
 }, {}, {}, { ...process.env, CHARIOX_KERNEL_BROWSER_HEADLESS: "1" }));
 
 // Row 1449 (datadoghq.com): cropped Page.captureScreenshot stills must offset viewport boxes by scrollX/scrollY so

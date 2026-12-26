@@ -1020,10 +1020,61 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     const inlineStyle = (element, base) => { const live = element.style.cssText; return loadViewerOptions(sanitizeMirrorCss(LOSSY.test(live) ? element.getAttribute('style') ?? live : live, base, cssResource), element.ownerDocument); };
     const box = node => { const r = node.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; };
-    // A fixed closed host with no box of its own (Vimeo's consent manager) sits where the document ends, and the viewer's
-    // document ends elsewhere. Its content is fixed too, so its region is anchored at the viewport origin on both sides.
-    const viewportHost = node => { if (!closedRoots.has(node) || getComputedStyle(node).position !== 'fixed') return false; const r = node.getBoundingClientRect(); return !(r.width > 0 && r.height > 0); };
+    const fixedContainingBlock = style =>
+      style.transform !== 'none' || style.perspective !== 'none' || style.filter !== 'none' ||
+      style.backdropFilter !== 'none' || style.rotate !== 'none' || style.scale !== 'none' || style.translate !== 'none' ||
+      /\b(?:paint|layout|strict|content)\b/.test(style.contain || '') ||
+      /(?:^|[\s,])(?:transform|perspective|filter|backdrop-filter|rotate|scale|translate|contain)(?=$|[\s,])/.test(style.willChange || '') ||
+      style.contentVisibility === 'auto' || style.contentVisibility === 'hidden';
+    const hasFixedContainingBlock = node => {
+      for (let at = flatAncestor(node), depth = 0; at && depth < DEPTH && at !== at.ownerDocument.documentElement && at !== at.ownerDocument.body; depth++, at = flatAncestor(at)) {
+        const style = (at.ownerDocument?.defaultView ?? window).getComputedStyle(at);
+        if (style.display !== 'contents' && fixedContainingBlock(style)) return true;
+      }
+      return false;
+    };
+    const fixedClosedContent = node => {
+      const root = closedRoots.get(node); if (!root) return false;
+      const view = node.ownerDocument?.defaultView ?? window;
+      let painted = false, seen = 0;
+      for (const el of root.querySelectorAll('*')) {
+        if (++seen > 4096) return false;
+        const r = el.getBoundingClientRect();
+        if (!(r.width > 0 && r.height > 0) || invisible(el)) continue;
+        painted = true;
+        let fixed = false;
+        for (let at = el; at && at !== root; at = at.parentElement) {
+          if (view.getComputedStyle(at).position === 'fixed') { fixed = true; break; }
+        }
+        if (!fixed) return false;
+      }
+      return painted;
+    };
+    // A closed host with no box of its own (Vimeo's consent manager, Oracle's chat widget) sits where the document ends,
+    // and the viewer's document ends elsewhere or moves with scroll. When the host or all of its visible painted closed-root
+    // content is viewport-fixed (with no fixed containing block above the host), anchor its region at the viewport origin on both sides.
+    const viewportHost = node => {
+      if (!closedRoots.has(node) || node === node.ownerDocument.body) return false;
+      const r = node.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) return false;
+      if (hasFixedContainingBlock(node)) return false;
+      const style = (node.ownerDocument?.defaultView ?? window).getComputedStyle(node);
+      return style.position === 'fixed' || fixedClosedContent(node);
+    };
     const hostBox = node => viewportHost(node) ? [0, 0, 0, 0] : box(node);
+    const sentViewportHosts = new Set();
+    const syncViewportHosts = ops => {
+      for (const id of opaque) {
+        const node = nodes.get(id);
+        if (!node?.isConnected || kindOf.get(id) !== 'tile' || !closedRoots.has(node)) { sentViewportHosts.delete(id); continue; }
+        const anchored = viewportHost(node);
+        if (anchored === sentViewportHosts.has(id)) continue;
+        if (anchored) sentViewportHosts.add(id); else sentViewportHosts.delete(id);
+        const attrs = attributes(node, node.baseURI, NO_IMAGE_CHOICE);
+        ops.push({ op: 'attr', id, name: 'style', value: attrs.style ?? null });
+      }
+      for (const id of [...sentViewportHosts]) if (!opaque.has(id)) sentViewportHosts.delete(id);
+    };
     // Layout size (untransformed: the mirrored DOM applies the same transforms); SVG/text boxes use the rendered box.
     const layoutSize = node => node.nodeType === 1 && node.offsetWidth !== undefined ? [node.offsetWidth, node.offsetHeight] : (node.nodeType === 1 ? box(node) : textBox(node)).slice(2);
     // Row 489: a document's body with no box of its own whose closed root paints (Chromium's PDF document: a 0-high body, its
@@ -1078,7 +1129,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
+    const dispose = () => { clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); sentViewportHosts.clear(); waapiDirty = false; wake(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -1231,7 +1282,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const forget = id => {
       const node = nodes.get(id);
       for (const child of kids.get(id) ?? []) forget(child);
-      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); intrinsicOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); scrolledIds.delete(id); stateNodes.delete(id); sentStates.delete(id); sentWaapi.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); gutters.delete(id); reportedRequirements.delete(id); pendingAbsentRoots.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
+      nodes.delete(id); kids.delete(id); parentOf.delete(id); kindOf.delete(id); resOf.delete(id); densityOf.delete(id); intrinsicOf.delete(id); formNodes.delete(id); controlShapes.delete(id); imageNodes.delete(id); scrolledIds.delete(id); stateNodes.delete(id); sentStates.delete(id); sentWaapi.delete(id); sentViewportHosts.delete(id); shapes.delete(id); tileDeferredSince.delete(id); styleNodes.delete(id); roots.delete(id); gutters.delete(id); reportedRequirements.delete(id); pendingAbsentRoots.delete(id); pendingHosts.delete(id); if (node) closedTodo.delete(node); foreign.delete(id); opaque.delete(id); fragments.delete(id);
       if (node) ids.delete(node);
     };
     // Mirrored form controls: property writes (value, checked, selectedIndex) make no mutation record.
@@ -1653,7 +1704,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       });
       attrs['chariox-animations'] = JSON.stringify(times);
     };
-    const remember = (record, node) => { if (node.nodeType === 1 && formControl(node)) formNodes.set(record.id, node); if (node.localName === 'img') imageNodes.set(record.id, node); if (node.nodeType === 1 && ['input', 'select'].includes(node.localName)) controlShapes.set(record.id, controlShape(node)); nodes.set(record.id, node); parentOf.set(record.id, record.parent); kindOf.set(record.id, record.kind); if (record.kind !== 'mask') { const w = waapiByNode.get(node); if (w) sentWaapi.set(record.id, w); } if (record.kind === 'tile' || record.foreign) opaque.add(record.id); kids.set(record.id, []); if (record.parent && kids.has(record.parent)) kids.get(record.parent).push(record.id); };
+    const remember = (record, node) => { if (node.nodeType === 1 && formControl(node)) formNodes.set(record.id, node); if (node.localName === 'img') imageNodes.set(record.id, node); if (node.nodeType === 1 && ['input', 'select'].includes(node.localName)) controlShapes.set(record.id, controlShape(node)); nodes.set(record.id, node); parentOf.set(record.id, record.parent); kindOf.set(record.id, record.kind); if (record.kind !== 'mask') { const w = waapiByNode.get(node); if (w) sentWaapi.set(record.id, w); } if (record.kind === 'tile' || record.foreign) opaque.add(record.id); if (record.kind === 'tile' && viewportHost(node)) sentViewportHosts.add(record.id); kids.set(record.id, []); if (record.parent && kids.has(record.parent)) kids.get(record.parent).push(record.id); };
     const opaqueRecord = (node, record, reason) => {
       const [width, height] = tileSize(node);
       record.kind = 'tile'; record.reason = reason; record.size = [width, height];
@@ -2501,7 +2552,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Full snapshot: forget every id. Resource keys stay stable per document.
     const snapshot = (known = [], options = {}) => {
       retained = new Set(known); viewportFirst = options.viewport_first === true; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
-      observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
+      observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); sentViewportHosts.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
       clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
       valueStale = [];
       for (const key of Object.keys(dirty)) dirty[key].clear();
@@ -2693,7 +2744,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           if ((name === 'src' || name === 'chariox-src') && valueNames.has('src')) ops.push({ op: 'attr', id, name: 'chariox-src', value: attrs['chariox-src'] ?? null });
           if (denied(name.toLowerCase())) continue; // never travels (the viewer's own src/handlers stay)
           ops.push({ op: 'attr', id, name, value: Object.hasOwn(attrs, name) ? attrs[name] : null });
-          if (name.toLowerCase() === 'style') { const w = waapiByNode.get(node); if (w) sentWaapi.set(id, w); else sentWaapi.delete(id); }
+          if (name.toLowerCase() === 'style') { const w = waapiByNode.get(node); if (w) sentWaapi.set(id, w); else sentWaapi.delete(id); if (kindOf.get(id) === 'tile' && closedRoots.has(node)) { if (viewportHost(node)) sentViewportHosts.add(id); else sentViewportHosts.delete(id); } }
         }
       }
       for (const node of dirty.replace) replaceNode(node);
@@ -2728,6 +2779,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         childList(node, out, ops);
       }
       syncWaapi(waapiState, ops);
+      syncViewportHosts(ops);
       // Masks and opaque regions (few): their size, and a mask's display, follow layout and style without
       // records (a Vault-filled field toggling display, a canvas resized by CSS); a new display re-serializes.
       // Defer ordinary tile size reads during an urgent DOM echo so a root class/theme toggle does not
@@ -2902,6 +2954,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const node = nodes.get(id);
         if (!node?.isConnected || kindOf.get(id) !== 'tile' && !foreign.has(id)) continue;
         if (fullscreenOccluded(node)) continue;
+        if (kindOf.get(id) === 'tile' && closedRoots.has(node) && viewportHost(node) !== sentViewportHosts.has(id)) wake();
         const own = topBox(node), ink = closedInk(node, own), [x, y, width, height] = ink ?? own;
         const posterOnly = node.namespaceURI === HTML && node.localName === 'video' && node.readyState < 2 && !node.controls && Boolean(posterKey(node));
         if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) { const cause = distorted(node), video = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video', layers = (!cause || cause === 'canvas') && !posterOnly && !video && (node.namespaceURI === HTML && node.localName === 'canvas' || closedHosts.has(node) || foreign.has(id)) ? layersOver(node) : []; out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(video ? { video: true } : {}), ...(layers.length ? { layers } : {}) }); }
@@ -3648,12 +3701,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // Clip boxes are taken in viewport coordinates, so a CSS-scaled pane clips by its scaled padding box.
     // With `nearest` the point moves to the closest visible one instead (the step stays inside the same panes and frames).
     // Returns the point in the top viewport, or null when it is clipped.
-    const fixedContainingBlock = style =>
-      style.transform !== 'none' || style.perspective !== 'none' || style.filter !== 'none' ||
-      style.backdropFilter !== 'none' || style.rotate !== 'none' || style.scale !== 'none' || style.translate !== 'none' ||
-      /\b(?:paint|layout|strict|content)\b/.test(style.contain || '') ||
-      /(?:^|[\s,])(?:transform|perspective|filter|backdrop-filter|rotate|scale|translate|contain)(?=$|[\s,])/.test(style.willChange || '') ||
-      style.contentVisibility === 'auto' || style.contentVisibility === 'hidden';
     const topLayer = el => { try { return el.matches(':modal, :popover-open, :fullscreen'); } catch { return false; } };
     const clip = (node, x, y, nearest = false) => {
       const into = (value, low, high) => value >= low && value < high ? value : nearest ? Math.min(Math.max(value, low), high - 1) : null;
@@ -3995,6 +4042,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       kids.set(id, []); pendingHosts.delete(id); stateNodes.delete(id); sentStates.delete(id);
       const record = { id, parent: parentOf.get(id), kind: 'element' }; opaqueRecord(this, record, 'closed_shadow');
       kindOf.set(id, 'tile'); opaque.add(id);
+      if (viewportHost(this)) sentViewportHosts.add(id); else sentViewportHosts.delete(id);
       return { record, removed };
     };
     const customCandidates = () => {
