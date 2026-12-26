@@ -2857,10 +2857,11 @@ export class Mirror2 {
       const w = Math.min(frame.width, Math.ceil((right - x0) * scale)) - x, h = Math.min(frame.height, Math.ceil((bottom - y0) * scale)) - y;
       if (w <= 0 || h <= 0) continue;
       let still = regionPixels(frame, x, y, w, h), data;
+      const stillX = x / scale + x0 - box[0], stillY = y / scale + y0 - box[1];
       const layers = videoLayers.get(id);
-      if (layers?.length) still = withoutLayers(still, layers);
+      if (layers?.length) still = withoutLayers(still, layers, { originX: stillX, originY: stillY, scale });
       while ((data = encodePng(still.width, still.height, still.pixels)).length > budget && (still.width > 1 || still.height > 1)) still = halvePixels(still);
-      if (data.length <= budget) send(id, { x: x / scale + x0 - box[0], y: y / scale + y0 - box[1], width: w / scale, height: h / scale, data_base64: data });
+      if (data.length <= budget) send(id, { x: stillX, y: stillY, width: w / scale, height: h / scale, data_base64: data });
     }
     return out;
   }

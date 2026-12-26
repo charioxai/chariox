@@ -4,8 +4,8 @@ import type { Mirror2RegionGeometry, Mirror2RegionSurface } from './browser-mirr
 import { FILM_BELOW_ATTRIBUTE, FILM_KEY_COLOUR, type FilmHole, type FilmSpot } from './browser-mirror2-film-below.js'
 import {regionVideoWriter} from './browser-mirror2-region-video.js'
 import {browserDisplayTiming} from '@chariox/kernel-transport/browser-room-display-timing'
-import { withoutLayersFilter } from './browser-mirror2-region-layers.js'
-import { ancestorClipRect, dropLayersFilter, putLayersFilter, rootRect, type RegionClipBounds } from './browser-mirror2-region-composite.js'
+import { withoutLayersPlan } from './browser-mirror2-region-layers.js'
+import { ancestorClipRect, dropLayersFilter, dropMutedLayers, putLayersFilter, putMutedLayers, rootRect, type RegionClipBounds } from './browser-mirror2-region-composite.js'
 import { keepTileInkLayout, paddingOrigin, registerTileInkPositionGuard, tileInkSlot } from './browser-mirror2-tile-ink.js'
 
 // A composited patch that just closed keeps its last frame for a moment: a retire and reopen (a fade, a scroll, a
@@ -439,9 +439,11 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
   const applyLayers = (layered: boolean | undefined) => {
     if (closed || video.readyState < 2) return
     layersAt = performance.now()
-    const next = layered ? withoutLayersFilter(originalVideo!) : null
-    if (next) putLayersFilter(originalVideo!, driver, next)
-    else dropLayersFilter(originalVideo!)
+    const plan = layered ? withoutLayersPlan(originalVideo!) : null
+    if (plan?.filter) putLayersFilter(originalVideo!, driver, plan.filter)
+    else dropLayersFilter(originalVideo!, driver)
+    if (plan?.muted.length) putMutedLayers(originalVideo!, driver, plan.muted)
+    else dropMutedLayers(originalVideo!, driver)
   }
   if (overlay) {
     // The patch is a child of the mirror's root document at the element's on-screen rect, never of the transformed element.
@@ -706,8 +708,8 @@ export async function openMirror2RegionSurface(element: HTMLElement, size: [numb
     if (originalVideo) {
       Object.assign(originalVideo, previous)
       if (crispRendering) { crispRendering = false; restoreImageRendering(originalVideo) }
-      // The picture that stays in a retiring mirror keeps its filter too.
-      if (!preserveFrame) dropLayersFilter(originalVideo, driver)
+      // The picture that stays in a retiring mirror keeps its filter and muted overlays too.
+      if (!preserveFrame) { dropLayersFilter(originalVideo, driver); dropMutedLayers(originalVideo, driver) }
     }
     if (video !== element) video.remove()
     lastVideoFrame = undefined; lastSnapshot = undefined

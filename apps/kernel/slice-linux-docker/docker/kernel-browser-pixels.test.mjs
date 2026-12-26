@@ -164,3 +164,41 @@ test("Row 1449: withoutLayers takes see-through layers out of a picture, the top
   assert.equal(below.pixels[3], 128);
   assert.deepEqual([...picture.pixels.subarray(0, 3)], over.map(Math.round), "the picture itself stays as it is");
 });
+
+test("Row 1106: withoutLayers unblends translucent CSS linear-gradient overlays with DPR placement and scrolled crop offsets", () => {
+  // Matches ubuntu.com .p-hero__tint: linear-gradient(340deg, rgba(233, 84, 32, 0.64) 27%, rgba(233, 84, 32, 0) 74%)
+  const width = 100, height = 60, scale = 2, originX = 10, originY = 25;
+  const lx = 0, ly = 0, lw = 200, lh = 120;
+  const rad = 340 * Math.PI / 180, dx = Math.sin(rad), dy = -Math.cos(rad);
+  const length = Math.abs(lw * dx) + Math.abs(lh * dy);
+  const cx = lx + lw / 2, cy = ly + lh / 2;
+  const own = [92, 35, 49];
+  const gradientLayer = {
+    kind: "linear",
+    box: [lx, ly, lw, lh],
+    dx, dy, length,
+    stops: [[233, 84, 32, 0.64, 0.27], [233, 84, 32, 0, 0.74]],
+  };
+  const solidLayer = [10, 20, 30, 0.2];
+  const pixels = Buffer.alloc(width * height * 4);
+  for (let py = 0; py < height; py++) {
+    for (let px = 0; px < width; px++) {
+      const vx = originX + (px + 0.5) / scale, vy = originY + (py + 0.5) / scale;
+      const t = ((vx - cx) * dx + (vy - cy) * dy + length / 2) / length;
+      const frac = Math.max(0, Math.min(1, (t - 0.27) / (0.74 - 0.27)));
+      const a = 0.64 * (1 - frac);
+      // Composite solidLayer first (below), then gradientLayer on top (above)
+      const afterSolid = own.map((v, c) => v * (1 - solidLayer[3]) + solidLayer[c] * solidLayer[3]);
+      const finalRgb = afterSolid.map((v, c) => Math.round(v * (1 - a) + [233, 84, 32][c] * a));
+      const idx = (py * width + px) * 4;
+      pixels[idx] = finalRgb[0]; pixels[idx + 1] = finalRgb[1]; pixels[idx + 2] = finalRgb[2]; pixels[idx + 3] = 255;
+    }
+  }
+  const below = withoutLayers({ width, height, pixels }, [solidLayer, gradientLayer], { originX, originY, scale });
+  let maxErr = 0;
+  for (let i = 0; i < below.pixels.length; i += 4) {
+    for (let c = 0; c < 3; c++) maxErr = Math.max(maxErr, Math.abs(below.pixels[i + c] - own[c]));
+    assert.equal(below.pixels[i + 3], 255);
+  }
+  assert(maxErr <= 3, `expected unblended pixels within 3 of [${own}], got maxErr=${maxErr}`);
+});

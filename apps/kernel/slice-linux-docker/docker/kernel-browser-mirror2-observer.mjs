@@ -3330,25 +3330,137 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // video frame that missed the budget by 1% at a quarter of its density (subvysion, T3).
     const drawnCanvases = new WeakSet();
     // The plain see-through layers a page lays over the whole of a video (a dark one under a title, anthropic.com; the one behind a
-    // cookie window, cnn.com), lowest first, as [red, green, blue, alpha]. A still taken from the screen already holds them, and the
-    // viewer's own copy draws them again. Only what is certain counts: one even colour over all of the video that shows.
+    // cookie window, cnn.com; a linear-gradient scrim, ubuntu.com), lowest first, as [red, green, blue, alpha] or a linear-gradient
+    // descriptor relative to the video's own box. A still taken from the screen already holds them, and the viewer's own copy draws
+    // them again. Only what is certain counts: solid colours or sRGB linear-gradients over all of the video that shows.
+    const parseCssColor = text => {
+      const colour = /^rgba?\(([\d.]+),\s*([\d.]+),\s*([\d.]+)(?:,\s*([\d.]+))?\)$/.exec(text);
+      if (colour) return [Number(colour[1]), Number(colour[2]), Number(colour[3]), Number(colour[4] ?? 1)];
+      const wide = /^color\(srgb\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)(?:\s*\/\s*([\d.]+))?\)$/.exec(text);
+      if (wide) return [Number(wide[1]) * 255, Number(wide[2]) * 255, Number(wide[3]) * 255, Number(wide[4] ?? 1)];
+      return null;
+    };
+    const parseLinearGradient = (bgImage, relBox, outerAlpha) => {
+      if (typeof bgImage !== 'string' || !bgImage.startsWith('linear-gradient(') || !bgImage.endsWith(')')) return null;
+      const body = bgImage.slice('linear-gradient('.length, -1);
+      // Split top-level comma arguments and fail closed if the gradient closes early (multi-layer background-image).
+      const args = [];
+      let depth = 0, start = 0;
+      for (let i = 0; i < body.length; i++) {
+        const ch = body[i];
+        if (ch === '(') depth++;
+        else if (ch === ')') { depth--; if (depth < 0) return null; }
+        else if (ch === ',' && depth === 0) { args.push(body.slice(start, i).trim()); start = i + 1; }
+      }
+      if (depth !== 0) return null;
+      args.push(body.slice(start).trim());
+      if (args.length < 2) return null;
+      const [, , width, height] = relBox;
+      if (!(width > 0 && height > 0)) return null;
+      let dx = 0, dy = 1, stopIndex = 0;
+      const first = args[0];
+      if (!/^(?:rgba?|color)\(/i.test(first)) {
+        if (/\bin\s+/i.test(first)) return null;
+        const ang = /^([+-]?(?:\d+\.?\d*|\.\d+))(deg|rad|grad|turn)$/i.exec(first);
+        if (ang) {
+          const val = Number(ang[1]), unit = ang[2].toLowerCase();
+          const rad = unit === 'deg' ? val * Math.PI / 180 : unit === 'rad' ? val : unit === 'grad' ? val * Math.PI / 200 : val * Math.PI * 2;
+          dx = Math.sin(rad); dy = -Math.cos(rad);
+        } else {
+          const side = /^to\s+([a-z]+)(?:\s+([a-z]+))?$/i.exec(first);
+          if (!side) return null;
+          const dirs = [side[1].toLowerCase(), ...(side[2] ? [side[2].toLowerCase()] : [])];
+          if (dirs.length === 1) {
+            if (dirs[0] === 'top') { dx = 0; dy = -1; }
+            else if (dirs[0] === 'bottom') { dx = 0; dy = 1; }
+            else if (dirs[0] === 'right') { dx = 1; dy = 0; }
+            else if (dirs[0] === 'left') { dx = -1; dy = 0; }
+            else return null;
+          } else {
+            const has = name => dirs.includes(name);
+            const horiz = has('right') ? 1 : has('left') ? -1 : 0;
+            const vert = has('bottom') ? 1 : has('top') ? -1 : 0;
+            if (!horiz || !vert) return null;
+            // CSS Images 3: corner gradient line is perpendicular to the opposite diagonal.
+            const diag = Math.hypot(width, height);
+            dx = horiz * height / diag;
+            dy = vert * width / diag;
+          }
+        }
+        stopIndex = 1;
+      }
+      const length = Math.abs(width * dx) + Math.abs(height * dy);
+      if (!(length > 0)) return null;
+      const rawStops = [];
+      for (let i = stopIndex; i < args.length; i++) {
+        const part = args[i];
+        const colorMatch = /^(rgba?\([^)]+\)|color\(srgb[^)]+\))(.*)$/.exec(part);
+        if (!colorMatch) return null;
+        const color = parseCssColor(colorMatch[1].trim());
+        if (!color) return null;
+        const rest = colorMatch[2].trim();
+        const posTokens = rest ? rest.split(/\s+/) : [];
+        if (posTokens.length > 2) return null;
+        const positions = [];
+        for (const token of posTokens) {
+          const pct = /^([+-]?(?:\d+\.?\d*|\.\d+))%$/.exec(token);
+          if (pct) { positions.push(Number(pct[1]) / 100); continue; }
+          const px = /^([+-]?(?:\d+\.?\d*|\.\d+))px$/.exec(token);
+          if (px) { positions.push(Number(px[1]) / length); continue; }
+          return null;
+        }
+        const effAlpha = color[3] * outerAlpha;
+        if (positions.length === 0) rawStops.push([color[0], color[1], color[2], effAlpha, null]);
+        else for (const pos of positions) rawStops.push([color[0], color[1], color[2], effAlpha, pos]);
+      }
+      if (rawStops.length < 2) return null;
+      // CSS Images 3 stop-position fixup: default endpoints, monotonic clamp, then evenly space omitted stops.
+      if (rawStops[0][4] === null) rawStops[0][4] = 0;
+      if (rawStops[rawStops.length - 1][4] === null) rawStops[rawStops.length - 1][4] = 1;
+      let maxPos = rawStops[0][4];
+      for (let i = 1; i < rawStops.length; i++) {
+        if (rawStops[i][4] !== null) {
+          if (rawStops[i][4] < maxPos) rawStops[i][4] = maxPos;
+          else maxPos = rawStops[i][4];
+        }
+      }
+      for (let i = 0; i < rawStops.length; i++) {
+        if (rawStops[i][4] !== null) continue;
+        let end = i;
+        while (end < rawStops.length && rawStops[end][4] === null) end++;
+        const startPos = rawStops[i - 1][4], endPos = rawStops[end][4], count = end - i + 1;
+        for (let k = i; k < end; k++) rawStops[k][4] = startPos + (endPos - startPos) * ((k - i + 1) / count);
+      }
+      let maxAlpha = 0;
+      for (const s of rawStops) if (s[3] > maxAlpha) maxAlpha = s[3];
+      if (!(maxAlpha > 0.004 && maxAlpha < 0.9)) return null;
+      return { kind: 'linear', box: relBox, dx, dy, length, stops: rawStops };
+    };
     const layersOver = node => {
-      const own = clipAncestors(node, box(node)), left = Math.max(0, own[0]), top = Math.max(0, own[1]), right = Math.min(innerWidth, own[0] + own[2]), bottom = Math.min(innerHeight, own[1] + own[3]);
+      const videoBox = box(node), own = clipAncestors(node, videoBox), left = Math.max(0, own[0]), top = Math.max(0, own[1]), right = Math.min(innerWidth, own[0] + own[2]), bottom = Math.min(innerHeight, own[1] + own[3]);
       if (!(right - left > 2 && bottom - top > 2)) return [];
       const styleAt = at => (at.ownerDocument?.defaultView ?? window).getComputedStyle(at), level = style => style.position === 'static' ? 0 : Number(style.zIndex) || 0;
       const layer = at => {
         const style = styleAt(at), [x, y, width, height] = box(at);
-        if (style.visibility !== 'visible' || style.backgroundImage !== 'none' || x > left + 0.5 || y > top + 0.5 || x + width < right - 0.5 || y + height < bottom - 0.5 || parseFloat(style.borderTopLeftRadius) || parseFloat(style.borderBottomRightRadius)) return null;
-        const colour = /^rgba?\(([\d.]+), ([\d.]+), ([\d.]+)(?:, ([\d.]+))?\)$/.exec(style.backgroundColor), wide = colour ? null : /^color\(srgb ([\d.]+) ([\d.]+) ([\d.]+)(?: \/ ([\d.]+))?\)$/.exec(style.backgroundColor);
-        const parts = colour?.slice(1, 4).map(Number) ?? wide?.slice(1, 4).map(v => v * 255);
-        let alpha = Number((colour ?? wide)?.[4] ?? 1);
+        if (style.visibility !== 'visible' || x > left + 0.5 || y > top + 0.5 || x + width < right - 0.5 || y + height < bottom - 0.5 || parseFloat(style.borderTopLeftRadius) || parseFloat(style.borderBottomRightRadius)) return [];
+        let outerAlpha = 1;
         // What the layer shares with the video is not its own: a region faded by an ancestor is told by distorted().
         for (let up = at; up?.nodeType === 1 && !up.contains(node); up = up.parentElement) {
           const outer = styleAt(up);
-          if (outer.filter !== 'none' || outer.mixBlendMode !== 'normal' || outer.clipPath !== 'none' || outer.maskImage && outer.maskImage !== 'none' || linear(outer.transform)) return null;
-          alpha *= Number(outer.opacity);
+          if (outer.filter !== 'none' || outer.mixBlendMode !== 'normal' || outer.clipPath !== 'none' || outer.maskImage && outer.maskImage !== 'none' || linear(outer.transform)) return [];
+          outerAlpha *= Number(outer.opacity);
         }
-        return parts && alpha > 0.004 && alpha < 0.9 ? [...parts, alpha] : null;
+        const bg = parseCssColor(style.backgroundColor);
+        const bgAlpha = bg ? bg[3] * outerAlpha : 0;
+        if (bgAlpha >= 0.9) return [];
+        const solid = bg && bgAlpha > 0.004 ? [bg[0], bg[1], bg[2], bgAlpha] : null;
+        if (style.backgroundImage === 'none') return solid ? [solid] : [];
+        const clipOk = !style.backgroundClip || style.backgroundClip === 'border-box' || style.backgroundClip === 'padding-box';
+        const originOk = !style.backgroundOrigin || style.backgroundOrigin === 'border-box' || style.backgroundOrigin === 'padding-box';
+        if ((solid && outerAlpha < 1) || !clipOk || !originOk || (style.backgroundPosition && style.backgroundPosition !== '0% 0%') || (style.backgroundSize && style.backgroundSize !== 'auto' && style.backgroundSize !== '100% 100%' && style.backgroundSize !== 'cover') || parseFloat(style.borderLeftWidth) || parseFloat(style.borderTopWidth) || parseFloat(style.borderRightWidth) || parseFloat(style.borderBottomWidth)) return [];
+        const grad = parseLinearGradient(style.backgroundImage, [x - videoBox[0], y - videoBox[1], width, height], outerAlpha);
+        if (!grad) return [];
+        return solid ? [solid, grad] : [grad];
       };
       // Layers that take no pointer are not in a hit test: a positioned box that comes after the video and is not below it.
       const found = [];
@@ -3367,7 +3479,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         return at < 0 ? [] : hits.slice(0, at);
       });
       for (const at of over[0].reverse()) if (!found.includes(at) && over.every(hits => hits.includes(at))) found.push(at);
-      return found.map(layer).filter(Boolean);
+      return found.flatMap(layer);
     };
     const elementPixels = async (id, scale, budget) => {
       const node = nodes.get(id);
