@@ -940,8 +940,8 @@ fn row_1546_the_first_drawn_ringing_screen_of_each_call_is_logged_once_with_its_
 #[test]
 fn row_1546_the_ring_program_is_told_once_which_call_has_its_screen_drawn() {
     crate::test_support::isolated_env_test!();
-    // A socket's path must stay short; the isolated test folder's is not.
-    let session = tempfile::tempdir_in("/tmp").unwrap();
+    // A socket's path must stay short under sun_path even when TMPDIR or the isolated test folder is long.
+    let session = crate::test_support::TestSocketDirectory::new();
     std::env::set_var("XDG_RUNTIME_DIR", session.path());
     let harness = LocalRouterTestHarness::new();
     let state = harness.runtime_state();

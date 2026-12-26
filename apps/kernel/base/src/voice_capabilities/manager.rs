@@ -435,6 +435,25 @@ impl DuplexSessionManager {
         })
     }
 
+    /// Test manager whose duplex fronts use explicit per-kernel overrides instead of process env.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_endpoint_overrides(endpoint_overrides: HashMap<DuplexFront, String>) -> Arc<Self> {
+        let endpoint_overrides = endpoint_overrides
+            .into_iter()
+            .filter_map(|(front, url)| {
+                let trimmed = url.trim().to_owned();
+                (!trimmed.is_empty()).then_some((front, trimmed))
+            })
+            .collect();
+        Arc::new(Self {
+            state: Arc::new(Mutex::new(ManagerState::default())),
+            key_resolver: Arc::new(KernelVaultKeyResolver),
+            endpoint_overrides,
+            max_sessions_per_owner: MAX_SESSIONS_PER_OWNER,
+            max_total_sessions: MAX_TOTAL_SESSIONS,
+        })
+    }
+
     /// Test manager whose every duplex front connects to `endpoint_override` when set.
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_test_config(

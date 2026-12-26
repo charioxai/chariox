@@ -3126,11 +3126,11 @@ mod device {
                     crate::secret::VaultUnlockLease::KernelShutdown,
                 )
                 .unwrap();
-                std::env::set_var(
-                    "CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI",
+                let mut config = crate::DaemonConfig::for_tests();
+                config.duplex_voice_endpoint_overrides_for_tests.insert(
+                    crate::voice_capabilities::DuplexFront::OpenAiRealtime,
                     format!("ws://{stand_in_addr}/v1/realtime"),
                 );
-                let mut config = crate::DaemonConfig::for_tests();
                 config.user_config.credential_vault = crate::config::UserCredentialVaultConfig {
                     backend: crate::config::CredentialVaultBackend::CharioxEncrypted,
                     service: "feed-lock-voice".into(),
@@ -3140,7 +3140,6 @@ mod device {
                 config
             },
             |app, _| {
-                std::env::remove_var("CHARIOX_DUPLEX_VOICE_ENDPOINT_OPENAI");
                 let (session, agent) = crate::app::KernelSessionService::new(app)
                     .create_session(workspace.session_request())
                     .unwrap();

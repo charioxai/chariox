@@ -1118,6 +1118,19 @@ fn endpoint_override_variables_map_each_front_to_its_stand_in() {
 }
 
 #[test]
+fn with_endpoint_overrides_keeps_trimmed_per_kernel_endpoints_and_ignores_blanks() {
+    let manager = DuplexSessionManager::with_endpoint_overrides(HashMap::from([
+        (
+            DuplexFront::OpenAiRealtime,
+            " ws://127.0.0.1:9/v1/realtime ".to_owned(),
+        ),
+        (DuplexFront::GeminiLive, "   ".to_owned()),
+    ]));
+    assert!(manager.endpoint_overridden("openai"));
+    assert!(!manager.endpoint_overridden("gemini"));
+}
+
+#[test]
 fn every_duplex_provider_has_a_realtime_front() {
     let duplex: Vec<&str> = providers_matching_capabilities(&[VoiceCapability::Duplex])
         .into_iter()
