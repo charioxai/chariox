@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use std::path::PathBuf;
 
 use crate::error::DaemonError;
@@ -62,7 +65,9 @@ impl<'a> RemoteLeaseRuntime<'a> {
             prompt_summary: git_context.prompt_summary,
         };
         if let Some(snapshot) = crate::git_observer::capture_turn_snapshot(context) {
-            self.app.remote_git_turn_snapshots.insert(snapshot);
+            self.app
+                .remote_git_turn_snapshots
+                .replace_for_provider_run(snapshot);
         }
     }
 
@@ -80,11 +85,11 @@ impl<'a> RemoteLeaseRuntime<'a> {
         }
         let snapshots = self.app.remote_git_turn_snapshots.clone();
         Ok(snapshots
-            .remove_for_provider_run(provider_run_id)
-            .map(|before| LeasedGitAfter {
-                candidates: snapshots.candidates_for(&before),
-                ended: snapshots.turn_ended(&before),
+            .take_for_provider_run_to_observe(provider_run_id)
+            .map(|(before, candidates, ended)| LeasedGitAfter {
                 before,
+                candidates,
+                ended,
                 snapshots,
             }))
     }
@@ -176,7 +181,7 @@ impl LeasedGitAfter {
                 Some(after) if last || !tracked || change.is_some() => break (after, change),
                 None if last => {
                     if tracked {
-                        snapshots.put_back(before);
+                        snapshots.put_back_if_no_next_turn(before, &ended);
                     }
                     return (Vec::new(), None);
                 }
@@ -206,9 +211,7 @@ impl LeasedGitAfter {
                     "after_status_fingerprint": after.status_fingerprint.as_str(),
                 }),
             );
-            if ended.next_turn().is_none() {
-                snapshots.put_back(before);
-            }
+            snapshots.put_back_if_no_next_turn(before, &ended);
             return (Vec::new(), None);
         }
         (
