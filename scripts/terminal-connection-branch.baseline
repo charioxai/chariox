@@ -3,7 +3,6 @@
 packages/ui-shell/src/terminal-os/environment-window.tsx .connectivity 5
 packages/ui-shell/src/terminal-os/kernel-setup.ts link.status() 1
 packages/ui-shell/src/terminal-os/machines/use-process-samples.ts .connectivity 1
-packages/ui-shell/src/terminal-os/new-room.tsx kernelConnectivity 2
 packages/ui-shell/src/terminal-os/passkey-hub.ts link.status() 2
 packages/ui-shell/src/terminal-os/prompt-bar.tsx kernelConnectivity 5
 packages/ui-shell/src/terminal-os/prompt-settings.tsx .connectivity 3
