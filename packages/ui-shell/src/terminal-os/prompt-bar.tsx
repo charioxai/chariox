@@ -1837,6 +1837,21 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const dictatedOpen = dictatedDraftId === id && current.text.trim().length > 0
   const expanded = phone.active && !phone.folded && (phone.focused || promptFocused || dictatedOpen || hasAttachments || skills.chips.length > 0 || storageUnavailable || (panel !== null && panel !== "plus") || phoneSheetOpen || dictation.phase !== "idle")
   const phoneExpanded = !compact || expanded || dictation.phase !== "idle"
+  // Row 2219: tapping a collapsed phone prompt expands it upward so the bottom controls row (including
+  // "Select model") slides directly under the finger. Guard against tap-through clicks that started in the composer.
+  const composerTapGuardRef = useRef<{ startedInComposer: boolean; sawControlPointerDown: boolean; expandGuardUntil: number }>({
+    startedInComposer: false,
+    sawControlPointerDown: false,
+    expandGuardUntil: 0,
+  })
+  const prevPhoneExpandedRef = useRef(phoneExpanded)
+  useLayoutEffect(() => {
+    if (compact && !prevPhoneExpandedRef.current && phoneExpanded) {
+      composerTapGuardRef.current.expandGuardUntil = Date.now() + 450
+      composerTapGuardRef.current.sawControlPointerDown = false
+    }
+    prevPhoneExpandedRef.current = phoneExpanded
+  }, [compact, phoneExpanded])
   const openNewRoomSettings = useCallback(() => { setSheet(null); setActiveReturnedDraftId(null); setPanel("newRoom") }, [])
   const onNewRoomPickedRef = useRef<(kernel: KernelId, picks: NewRoomPicks, field?: "workspace" | "worktree" | "model" | "account" | "variant" | "access" | "serviceTier") => void>(() => {})
   onNewRoomPickedRef.current = (kernel, picks, field) => {
@@ -1941,10 +1956,53 @@ const PromptBarInner = memo(function PromptBarInner({ machineContributions, assi
   const showResizeHandle = (!phone.active || phoneExpanded) && dictation.phase === "idle"
   const hasPromptSettings = target.kind === "newRoom" || Boolean(agent)
   return <div ref={phone.bar} role="region" onKeyDown={event => { if (event.key === "Escape") { event.stopPropagation(); setPendingNewRoomSend(null); setPanel(null); input.current?.focus() } }} data-prompt-bar data-has-prompt-settings={hasPromptSettings ? "true" : undefined} data-composer-recipient={recipientShown ? recipientLabel(recipientShown) : "room"} data-dictating={dictation.phase !== "idle" ? "true" : undefined} data-draft-revision={revision} data-phone-expanded={compact ? String(phoneExpanded) : undefined} data-phone-folded={phone.active && phone.folded} data-phone-typing={phone.typing} className="prompt-bar" aria-label="Prompt bar" {...cachedViewMarks("prompt-bar", true)}
+    onTouchStartCapture={event => {
+      if (!compact) return
+      const targetEl = event.target as Element | null
+      if (targetEl?.closest("[data-prompt-input]")) {
+        composerTapGuardRef.current.startedInComposer = true
+        if (!phoneExpanded) composerTapGuardRef.current.expandGuardUntil = Date.now() + 450
+      } else if (targetEl?.closest(".prompt-controls button")) {
+        composerTapGuardRef.current.startedInComposer = false
+        if (phoneExpanded) composerTapGuardRef.current.sawControlPointerDown = true
+      } else {
+        composerTapGuardRef.current.startedInComposer = false
+      }
+    }}
     onPointerDownCapture={event => {
       // Keep the keyboard and the tapped control in place until its click opens the picker or sends; mic taps collapse the phone keyboard.
       const targetEl = event.target as Element
+      if (compact) {
+        if (targetEl.closest("[data-prompt-input]")) {
+          composerTapGuardRef.current.startedInComposer = true
+          if (!phoneExpanded) composerTapGuardRef.current.expandGuardUntil = Date.now() + 450
+        } else if (targetEl.closest(".prompt-controls button")) {
+          composerTapGuardRef.current.startedInComposer = false
+          if (phoneExpanded) composerTapGuardRef.current.sawControlPointerDown = true
+        } else {
+          composerTapGuardRef.current.startedInComposer = false
+        }
+      }
       if (phone.active && phone.focused && targetEl.closest(".prompt-box button, .prompt-settings button") && !targetEl.closest("[data-action='toggle-microphone'], [data-action='cancel-dictation']")) event.preventDefault()
+    }}
+    onClickCapture={event => {
+      if (!compact) return
+      const targetEl = event.target as Element | null
+      const controlButton = targetEl?.closest(".prompt-controls button")
+      if (!controlButton) {
+        composerTapGuardRef.current.startedInComposer = false
+        return
+      }
+      const guard = composerTapGuardRef.current
+      const blockedByComposerGesture = guard.startedInComposer
+      const blockedByRecentExpand = !guard.sawControlPointerDown && event.detail > 0 && Date.now() < guard.expandGuardUntil
+      guard.startedInComposer = false
+      guard.sawControlPointerDown = false
+      if (blockedByComposerGesture || blockedByRecentExpand) {
+        event.preventDefault()
+        event.stopPropagation()
+        input.current?.focus()
+      }
     }}>
     {phone.active && phone.folded ? (
       <>
