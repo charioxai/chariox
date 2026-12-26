@@ -2103,3 +2103,63 @@ test("row 2542: outgoing agent call ended by operator before answer shows PhoneW
     "PhoneInCall must distinguish operator termination from generic Call ended",
   )
 })
+
+test("row 2542: operator-ended banner stays only where dialled and clears when opening Calls or detail", async t => {
+  const client = new FakePhoneClient()
+  const store = createDataStore({ principal: "person", persistence: null })
+  const outCall: CallSnapshot = {
+    call_id: "call-2542-clear-on-tab",
+    direction: "outbound",
+    number: "+14155550119",
+    state: "ringing_out",
+    handler: { kind: "person" },
+    voice_mode: "none",
+    muted: false,
+    speaker: false,
+    started_at_ms: 10_000,
+    missed: false,
+  }
+  client.openCalls = [outCall]
+  client.historyCalls = []
+
+  const { host, click } = await mountPhone(t, client, 52_000, store)
+  const endedByOperator: CallSnapshot = {
+    ...outCall,
+    state: "ended",
+    end_reason: "dropped",
+    ended_at_ms: 12_000,
+  }
+  client.openCalls = []
+  client.historyCalls.unshift(endedByOperator)
+  await act(async () => {
+    store.put(phoneStatusResource, phoneKernel.id, undefined, await client.status())
+  })
+  await settle()
+
+  assert.equal(
+    host.querySelector("[data-phone-error] .phone-error-text")?.textContent,
+    "The call did not go through. The operator ended it. Check the SIM's credit or try again.",
+    "banner shows on Keypad where the person dialled",
+  )
+
+  // Opening Calls clears the top banner without needing Dismiss; list already shows the cause.
+  await click("[data-phone-tab='recents']")
+  await settle()
+  assert.equal(host.querySelector("[data-phone-error]"), null, "banner clears when opening Calls")
+  const rowSub = host.querySelector("[data-call-log-entry='call-2542-clear-on-tab'] .phone-row-sub")?.textContent ?? ""
+  assert.ok(rowSub.includes("Outgoing · Ended by operator"), `Calls list shows operator end, got: ${rowSub}`)
+
+  // Opening Call detail keeps the top banner absent so the sentence appears only once in the detail box.
+  await click("[data-call-log-entry='call-2542-clear-on-tab'] [data-action='phone-recent-info']")
+  await settle()
+  assert.equal(host.querySelector("[data-phone-error]"), null, "detail view must not duplicate the banner on top")
+  assert.equal(
+    host.querySelector("[data-call-detail-end-reason]")?.textContent,
+    "The call did not go through. The operator ended it. Check the SIM's credit or try again.",
+  )
+
+  // Returning to Keypad keeps the banner cleared.
+  await click("[data-phone-tab='keypad']")
+  await settle()
+  assert.equal(host.querySelector("[data-phone-error]"), null, "banner stays cleared on return to Keypad")
+})
