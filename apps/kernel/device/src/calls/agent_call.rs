@@ -904,6 +904,9 @@ impl AgentConversation {
         let farewell = farewell.map(str::trim).filter(|text| !text.is_empty());
         let asks = {
             let mut state = self.lock();
+            if state.ended.is_some() || state.agent_failed.is_some() {
+                return None;
+            }
             state.hanging_up = true;
             !(state.hang_up_came_back || state.person_steered)
         };
@@ -914,6 +917,12 @@ impl AgentConversation {
         if asks {
             if let Some(words) = self.caller_goes_on(farewell.is_some()).await {
                 return Some(words);
+            }
+        }
+        {
+            let state = self.lock();
+            if state.ended.is_some() || state.agent_failed.is_some() {
+                return None;
             }
         }
         if let Some(farewell) = farewell {
@@ -929,7 +938,7 @@ impl AgentConversation {
                 let talking = state.caller_speaking || state.turn_open;
                 let over = now - started >= GOODBYE_WAIT;
                 let caller_first = state.caller_first() && (talking || !over);
-                if state.ended.is_some() {
+                if state.ended.is_some() || state.agent_failed.is_some() {
                     return None;
                 }
                 if !caller_first {

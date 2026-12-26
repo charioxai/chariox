@@ -885,6 +885,12 @@ impl KernelRuntimeState {
             add_voice(&mut payload, conversation.take_voice_lines());
             return Ok(payload);
         }
+        if conversation.has_agent_failed() {
+            return Err(refusal(
+                "call_handing_over",
+                "This call is already being handed over.",
+            ));
+        }
         let requester = self.owned.calls.requester_of(&call_id);
         let ended = self
             .end_agent_call(

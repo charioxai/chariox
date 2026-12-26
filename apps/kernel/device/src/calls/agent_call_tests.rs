@@ -1726,3 +1726,59 @@ async fn row_1981_a_caller_waits_for_the_agent_only_while_no_answer_is_on_its_wa
         "nobody waits for the answer any more"
     );
 }
+
+#[tokio::test]
+async fn row_2269_provider_failure_during_say_goodbye_never_queues_farewell() {
+    let phone = Phone::new("calls-agent-2269-failed-during-goodbye").await;
+    let (_call_id, _modem_call, conversation) = phone
+        .agent_answers("+12025550199", "Take a message.", None)
+        .await;
+    phone.until_quiet(&conversation).await;
+
+    // Caller starts speaking so `say_goodbye` enters `caller_goes_on` wait.
+    conversation.set_speaking(false, Some(true));
+    let goodbye_task = {
+        let conversation = Arc::clone(&conversation);
+        tokio::spawn(async move { conversation.say_goodbye(Some("Thanks, goodbye!")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Provider fails mid-wait: kernel takes over with "One moment, please." for handover.
+    assert!(conversation.agent_failed("The call agent stopped responding."));
+    assert_eq!(goodbye_task.await.unwrap(), None);
+
+    phone.until_spoken("One moment, please.").await;
+    phone.until_quiet(&conversation).await;
+    let spoken = phone.voice.spoken();
+    assert!(
+        !spoken.iter().any(|line| line.contains("Thanks, goodbye")),
+        "provider failure during say_goodbye must never queue the agent's farewell behind handover: {spoken:?}"
+    );
+    assert!(conversation.has_agent_failed());
+    assert!(
+        conversation.ended().is_none(),
+        "provider failure during say_goodbye must keep the call open for handover"
+    );
+
+    // Case B: provider fails while say_goodbye is already inside its playback wait loop.
+    let phone_b = Phone::new("calls-agent-2269-failed-during-goodbye-wait").await;
+    let (_call_id_b, _modem_call_b, conv_b) = phone_b
+        .agent_answers("+12025550198", "Take a message.", None)
+        .await;
+    phone_b.until_quiet(&conv_b).await;
+    let release = phone_b.voice.tts.hold("See you later.");
+    let goodbye_b = {
+        let conv_b = Arc::clone(&conv_b);
+        tokio::spawn(async move { conv_b.say_goodbye(Some("See you later.")).await })
+    };
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(conv_b.agent_failed("The call agent stopped responding."));
+    let _ = release.send(());
+    assert_eq!(goodbye_b.await.unwrap(), None);
+    phone_b.until_spoken("One moment, please.").await;
+    assert!(conv_b.has_agent_failed());
+    assert!(
+        conv_b.ended().is_none(),
+        "provider failure during goodbye playback wait must keep the call open for handover"
+    );
+}

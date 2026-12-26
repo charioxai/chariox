@@ -6786,3 +6786,59 @@ fn row_2214_incoming_call_from_blocked_number_is_still_declined() {
     assert!(rig.open_calls().is_empty());
     assert!(rig.card("incoming_call").is_none());
 }
+
+#[test]
+fn row_2269_provider_failure_during_hang_up_refuses_and_keeps_call_active() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-2269-failed-hangup");
+    let ringing = rig.ring("+491701234568");
+    rig.call(CallCommand::Answer {
+        call_id: ringing.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let state = rig.harness.runtime_state();
+    let conversation = state.calls().conversation(&ringing.call_id).unwrap();
+    rig.until("the end of the disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+
+    // Hold `say_goodbye` inside `caller_goes_on`, then fail the agent mid-wait.
+    conversation.set_speaking(false, Some(true));
+    let hang_up = rig.tool(
+        "chariox.call.hang_up",
+        serde_json::json!({"farewell": "Thanks, goodbye.", "summary": "Done."}),
+    );
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(conversation.agent_failed("The call agent stopped responding."));
+
+    let error = rig
+        .finish(hang_up)
+        .expect_err("hang_up must refuse once provider failure hands the call over");
+    assert!(
+        error.to_string().contains("already being handed over"),
+        "{error}"
+    );
+    assert!(
+        rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == ringing.call_id && call.state == CallState::Active),
+        "call must stay active for handover after provider failure during hang_up"
+    );
+    rig.until("caller hears handover line", || {
+        rig.spoken()
+            .iter()
+            .any(|said| said == "One moment, please.")
+    });
+    assert!(
+        !rig.spoken()
+            .iter()
+            .any(|said| said.contains("Thanks, goodbye")),
+        "farewell must not be queued behind handover: {:?}",
+        rig.spoken()
+    );
+    rig.call(CallCommand::Hangup {
+        call_id: ringing.call_id,
+    });
+}
