@@ -167,7 +167,7 @@ test("row 2428: Store App page puts Uninstall beside Open (and Update) for insta
   const shell = await mount(t, {})
   const original = shell.kernel.send.bind(shell.kernel)
   let todoStatus: "installed" | "not_installed" = "installed"
-  let calStatus: "update_available" | "not_installed" = "update_available"
+  let notesStatus: "update_available" | "not_installed" = "update_available"
   const uninstallRequests: unknown[] = []
   const mkCatalog = () => [
     {
@@ -183,16 +183,30 @@ test("row 2428: Store App page puts Uninstall beside Open (and Update) for insta
       ...(todoStatus === "installed" ? { installation_id: "inst-todo", installed_version: "1.0.0", generation: "7" } : {}),
     },
     {
-      app_id: "com.chariox.calendar",
-      display_name: "Calendar",
-      summary: "Events and schedules",
+      app_id: "com.chariox.notes",
+      display_name: "Notes",
+      summary: "Quick notes and lists",
       category: "Productivity",
       version: "2.0.0",
       publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
       runtime_engine: "node",
       icon_data_url: svg("#16a34a"),
-      status: calStatus,
-      ...(calStatus === "update_available" ? { installation_id: "inst-cal", installed_version: "1.0.0", generation: "3" } : {}),
+      status: notesStatus,
+      ...(notesStatus === "update_available" ? { installation_id: "inst-notes", installed_version: "1.0.0", generation: "3" } : {}),
+    },
+    {
+      app_id: "com.chariox.calendar",
+      display_name: "Calendar",
+      summary: "Events and schedules",
+      category: "Productivity",
+      version: "1.0.0",
+      publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+      runtime_engine: "node",
+      icon_data_url: svg("#0ea5e9"),
+      status: "installed",
+      installation_id: "inst-cal",
+      installed_version: "1.0.0",
+      generation: "2",
     },
     {
       app_id: "com.chariox.mail",
@@ -215,7 +229,7 @@ test("row 2428: Store App page puts Uninstall beside Open (and Update) for insta
       const payload = request.UninstallApp as { installation_id?: string; expected_generation?: string }
       uninstallRequests.push(payload)
       if (payload.installation_id === "inst-todo") todoStatus = "not_installed"
-      if (payload.installation_id === "inst-cal") calStatus = "not_installed"
+      if (payload.installation_id === "inst-notes") notesStatus = "not_installed"
       return { AppUninstalled: { installation_id: payload.installation_id, generation: payload.expected_generation ?? "7" } } as T
     }
     if ("Store" in request) {
@@ -266,17 +280,19 @@ test("row 2428: Store App page puts Uninstall beside Open (and Update) for insta
   await shell.click("[data-desktop-builtin='store']")
   for (let i = 0; i < 100 && !shell.doc.querySelector("[data-store-card='com.chariox.todo']"); i++) await settle()
 
-  // 1) System App (Mail) shows Open, never Uninstall
-  await shell.click("[data-store-card='com.chariox.mail']")
-  for (let i = 0; i < 50 && !shell.doc.querySelector("[data-store-detail='com.chariox.mail']"); i++) await settle()
-  assert.ok(shell.doc.querySelector("[data-store-action='open']") !== null, "system App shows Open")
-  assert.equal(shell.doc.querySelector("[data-store-action='uninstall']"), null, "system App hides Uninstall")
-  await shell.click("[data-store-back]")
-  await settle()
+  // 1) System Apps (Mail and Calendar) show Open, never Uninstall
+  for (const sysAppId of ["com.chariox.mail", "com.chariox.calendar"]) {
+    await shell.click(`[data-store-card='${sysAppId}']`)
+    for (let i = 0; i < 50 && !shell.doc.querySelector(`[data-store-detail='${sysAppId}']`); i++) await settle()
+    assert.ok(shell.doc.querySelector("[data-store-action='open']") !== null, `${sysAppId} shows Open`)
+    assert.equal(shell.doc.querySelector("[data-store-action='uninstall']"), null, `${sysAppId} hides Uninstall`)
+    await shell.click("[data-store-back]")
+    await settle()
+  }
 
-  // 2) Installed App with update_available (Calendar) shows Uninstall beside Update
-  await shell.click("[data-store-card='com.chariox.calendar']")
-  for (let i = 0; i < 50 && !shell.doc.querySelector("[data-store-detail='com.chariox.calendar']"); i++) await settle()
+  // 2) Installed non-system App with update_available (Notes) shows Uninstall beside Update
+  await shell.click("[data-store-card='com.chariox.notes']")
+  for (let i = 0; i < 50 && !shell.doc.querySelector("[data-store-detail='com.chariox.notes']"); i++) await settle()
   assert.ok(shell.doc.querySelector("[data-store-action='update']") !== null, "updateable App shows Update")
   assert.ok(shell.doc.querySelector("[data-store-action='uninstall']") !== null, "updateable App shows Uninstall beside Update")
   await shell.click("[data-store-back]")
