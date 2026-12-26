@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08/MP-11: real Node sockets, supplementary to the built TUI live drill.
 import assert from "node:assert/strict"
 import test, { type TestContext } from "node:test"
@@ -868,8 +870,23 @@ test("event carrier rotation retires an in-flight subscribe ACK and binds immedi
 })
 
 test("TerminalRtcSocket.close gives the dialer bounded graceful shutdown for TURN Refresh(0) and force-kills only on timeout", async (t) => {
+  const waitForToken = (stream: NodeJS.ReadableStream, token: string): Promise<void> => new Promise((resolve, reject) => {
+    let buffered = ""
+    const onData = (chunk: Buffer | string) => {
+      buffered += String(chunk)
+      if (buffered.includes(token)) { cleanup(); resolve() }
+    }
+    const onEnd = () => { cleanup(); reject(new Error(`child stdout ended before ${token}`)) }
+    const cleanup = () => { stream.off("data", onData); stream.off("end", onEnd); stream.off("error", onEnd) }
+    stream.on("data", onData)
+    stream.once("end", onEnd)
+    stream.once("error", onEnd)
+  })
+
   // 1. Cooperative dialer receives {"cmd":"close"} and exits cleanly with code 0 (no SIGTERM).
-  let gotCloseCmd = false
+  // Wait for READY before close() so V8 startup under parallel test load does not consume the
+  // 500ms graceful-shutdown window (real dialers are already running and emitted "open").
+  let coopOut = ""
   const cooperative = spawn(process.execPath, ["-e", `
     const rl = require("node:readline").createInterface({ input: process.stdin });
     rl.on("line", (line) => {
@@ -878,29 +895,34 @@ test("TerminalRtcSocket.close gives the dialer bounded graceful shutdown for TUR
         setTimeout(() => process.exit(0), 40);
       }
     });
+    process.stdout.write("READY\\n");
   `], { stdio: ["pipe", "pipe", "ignore"] })
-  cooperative.stdout.on("data", (d) => { if (String(d).includes("GOT_CLOSE")) gotCloseCmd = true })
-  const coopExit = once(cooperative, "exit") as Promise<[number | null, NodeJS.Signals | null]>
+  cooperative.stdout.on("data", (d) => { coopOut += String(d) })
+  const coopReady = waitForToken(cooperative.stdout, "READY\n")
+  const coopClose = once(cooperative, "close") as Promise<[number | null, NodeJS.Signals | null]>
   t.after(() => { try { cooperative.kill("SIGKILL") } catch { /* ignore */ } })
 
+  await coopReady
   const coopSock = new TerminalRtcSocket(cooperative, { usesTurn: true, turnExpiresAtMs: Date.now() + 60_000 })
   coopSock.close(1000, "carrier rotated", 500)
-  const [coopCode, coopSignal] = await coopExit
-  assert.equal(gotCloseCmd, true, "graceful close must deliver cmd=close so dialer can send TURN Refresh(0)")
+  const [coopCode, coopSignal] = await coopClose
+  assert.equal(coopOut.includes("GOT_CLOSE"), true, "graceful close must deliver cmd=close so dialer can send TURN Refresh(0)")
   assert.equal(coopCode, 0, "cooperative dialer must exit cleanly with status 0")
   assert.equal(coopSignal, null, "cooperative dialer must NOT be immediately killed with SIGTERM")
 
   // 2. Hung dialer that ignores stdin is force-terminated once the bounded grace window expires.
-  const hung = spawn(process.execPath, ["-e", "process.stdin.resume(); setInterval(() => {}, 10000);"], {
+  const hung = spawn(process.execPath, ["-e", "process.stdin.resume(); process.stdout.write('READY\\n'); setInterval(() => {}, 10000);"], {
     stdio: ["pipe", "pipe", "ignore"],
   })
-  const hungExit = once(hung, "exit") as Promise<[number | null, NodeJS.Signals | null]>
+  const hungReady = waitForToken(hung.stdout, "READY\n")
+  const hungClose = once(hung, "close") as Promise<[number | null, NodeJS.Signals | null]>
   t.after(() => { try { hung.kill("SIGKILL") } catch { /* ignore */ } })
 
+  await hungReady
   const startedAt = Date.now()
   const hungSock = new TerminalRtcSocket(hung, { usesTurn: true, turnExpiresAtMs: Date.now() + 60_000 })
   hungSock.close(1000, "carrier rotated", 100)
-  const [, hungSignal] = await hungExit
+  const [, hungSignal] = await hungClose
   const elapsedMs = Date.now() - startedAt
   assert.equal(hungSignal, "SIGTERM", "hung dialer must be forcibly terminated after grace timeout")
   assert.ok(elapsedMs >= 70 && elapsedMs < 2_000, `bounded grace timeout expected (~100ms), got ${elapsedMs}ms`)
