@@ -5,6 +5,8 @@
 
 #[path = "ui_batch.rs"]
 mod batch;
+#[path = "ui_catalog.rs"]
+mod catalog;
 
 use std::time::Duration;
 
@@ -150,8 +152,20 @@ pub fn specs() -> Vec<RuntimeToolSpec> {
         },
         RuntimeToolSpec {
             name: CATALOG.into(),
-            description: "List shell/App actions a screen handles (open/drive Chariox Apps: Camera, Mail, Browser, Store, Messages, Phone, Files, installed Apps). Run via chariox.ui_invoke.".into(),
-            input_schema: json!({"type": "object", "properties": {"target": target}, "additionalProperties": false}),
+            description: "List shell/App actions a screen handles (open/drive Chariox Apps: Camera, Mail, Browser, Store, Messages, Phone, Files, installed Apps). Filter by action, prefix, or query for full inputSchema; omit filters for compact overview or paginate with cursor/limit. Run via chariox.ui_invoke.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "target": target,
+                    "action": {"type": "string", "description": "Exact action name (e.g. app.open_installed)"},
+                    "prefix": {"type": "string", "description": "Action family prefix (e.g. app, room, files)"},
+                    "query": {"type": "string", "description": "Case-insensitive search in action name and description"},
+                    "include_schemas": {"type": "boolean", "description": "Include full inputSchema (paged under 64 KiB) or compact params"},
+                    "cursor": {"type": "integer", "minimum": 0, "description": "0-based offset from previous next_cursor"},
+                    "limit": {"type": "integer", "minimum": 1, "description": "Maximum actions to return on this page"}
+                },
+                "additionalProperties": false
+            }),
         },
         RuntimeToolSpec {
             name: INVOKE.into(),
@@ -670,10 +684,11 @@ impl KernelRuntimeState {
                 }
             }
             CATALOG => {
-                let call: TargetArguments = serde_json::from_value(arguments).map_err(malformed)?;
+                let call: catalog::CatalogArguments =
+                    serde_json::from_value(arguments).map_err(malformed)?;
                 let registered =
                     surfaces.registrations(&surfaces.resolve(&call.target, &audience)?)?;
-                Ok(json!({"actions": registered}))
+                catalog::render_catalog(&registered, &call)
             }
             INVOKE => {
                 let call: InvokeArguments = serde_json::from_value(arguments).map_err(malformed)?;
