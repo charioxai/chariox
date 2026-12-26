@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
+  deleteSliceRequest,
   getSliceLogsRequest,
   getSliceRequest,
   isKernelAwayMessage,
@@ -85,7 +86,7 @@ function normalizeSliceRecord(entry: unknown): SliceRecord | null {
   }
 }
 
-function readSingleSlice(reply: unknown, key: "Slice" | "SliceStarted" | "SliceStopped"): SliceRecord {
+function readSingleSlice(reply: unknown, key: "Slice" | "SliceStarted" | "SliceStopped" | "SliceDeleted"): SliceRecord {
   const env = asRecord(reply)
   const err = asRecord(env?.Error)
   if (typeof err?.message === "string" && err.message.trim()) throw new Error(err.message.trim())
@@ -154,6 +155,10 @@ async function stopKernelSlice(navigator: Navigator, kernelId: KernelId, sliceRe
   return readSingleSlice(await navigator.requestKernel(kernelId, stopSliceRequest(sliceRef)), "SliceStopped")
 }
 
+async function deleteKernelSlice(navigator: Navigator, kernelId: KernelId, sliceRef: string): Promise<SliceRecord> {
+  return readSingleSlice(await navigator.requestKernel(kernelId, deleteSliceRequest(sliceRef)), "SliceDeleted")
+}
+
 /** How long a failure may wait for the slice's own state before the person reads about it. */
 const SETTLED_STATE_MS = 1_500
 
@@ -210,7 +215,7 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
   const [loaded, setLoaded] = useState(view.state === "data")
   const [loadError, setLoadError] = useState<string | null>(null)
   const [selectedId, setSelectedId] = useState<string | null>(null)
-  const [pendingById, setPendingById] = useState<Readonly<Record<string, "starting" | "stopping">>>({})
+  const [pendingById, setPendingById] = useState<Readonly<Record<string, "starting" | "stopping" | "removing">>>({})
   const [inspection, setInspection] = useState<SliceInspection | null>(null)
   const [starts, setStarts] = useState<KernelSlices["starts"]>({})
   const inspectSeq = useRef(0)
@@ -281,7 +286,7 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
   }, [navigator, store, kernelId, active])
 
   // Another client may have asked for the start, and this one stops waiting for its own long before a first start ends.
-  const movingIds = slices.filter(entry => inTransition(entry.status) || pendingById[entry.id]).map(entry => entry.id).join("\n")
+  const movingIds = slices.filter(entry => inTransition(entry.status) || pendingById[entry.id] === "starting" || pendingById[entry.id] === "stopping").map(entry => entry.id).join("\n")
   useEffect(() => {
     if (!active || !kernelId || !movingIds) return
     let live = true
@@ -438,6 +443,61 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
     },
   )
 
+  const removeAction = useKeyedAction(
+    "slices.remove",
+    (sliceId: string) => sliceId,
+    async (sliceId: string) => {
+      const targetKernel = kernelId
+      if (!targetKernel) return
+      setPendingById(prev => ({ ...prev, [sliceId]: "removing" }))
+      try {
+        await deleteKernelSlice(navigator, targetKernel, sliceId)
+        const latest = store.view(slicesResource, targetKernel, undefined)
+        const base = latest.state === "data" ? latest.data : []
+        store.put(slicesResource, targetKernel, undefined, base.filter(entry => entry.id !== sliceId))
+        confirmedAfterRefusal.current.delete(sliceId)
+        if (mountedRef.current && activeKernelRef.current === targetKernel) {
+          setStarts(prev => {
+            if (!(sliceId in prev)) return prev
+            const next = { ...prev }
+            delete next[sliceId]
+            return next
+          })
+          setSelectedId(prev => {
+            if (prev !== sliceId) return prev
+            inspectSeq.current++
+            setInspection(null)
+            return null
+          })
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        const now = await settledSlice(navigator, targetKernel, sliceId, message)
+        if (now) {
+          const latest = store.view(slicesResource, targetKernel, undefined)
+          const base = latest.state === "data" ? latest.data : []
+          store.put(slicesResource, targetKernel, undefined, replaceSlice(base, now))
+        }
+        throw error
+      } finally {
+        if (mountedRef.current && activeKernelRef.current === targetKernel) {
+          setPendingById(prev => {
+            const next = { ...prev }
+            delete next[sliceId]
+            return next
+          })
+        }
+      }
+    },
+    {
+      failureMessage: sliceId => `Couldn’t remove ${sliceLabel(sliceId)}`,
+      failureDetails: () => ({
+        machineName: kernelId ? navigator.kernels?.get().byId[kernelId]?.name : undefined,
+        reason: sliceFailureReason,
+      }),
+    },
+  )
+
   const selected = selectedId ? slices.find(entry => entry.id === selectedId) ?? null : null
 
   return {
@@ -454,5 +514,6 @@ export function useSlices(navigator: Navigator, kernelId: KernelId | null, activ
     closeInspection,
     start: startAction.run,
     stop: stopAction.run,
+    remove: removeAction.run,
   }
 }

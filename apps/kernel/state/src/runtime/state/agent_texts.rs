@@ -95,11 +95,23 @@ impl KernelRuntimeState {
         target: &OutboundTarget,
         said: SaidBefore,
     ) -> Result<Text, DaemonError> {
+        self.agent_text_for_turn(target, said, false)
+    }
+
+    /// Same as [`Self::agent_text`], granting unlocked rights when this conversation's speaker
+    /// passed the owner-voice check on the locked phone (row 1409).
+    pub fn agent_text_for_turn(
+        &self,
+        target: &OutboundTarget,
+        said: SaidBefore,
+        unlocked_by_voice: bool,
+    ) -> Result<Text, DaemonError> {
+        let locked = self.device_services().is_locked() && !unlocked_by_voice;
         decide(
             self.agent_texts_switch()?,
             said,
             paid::costs_extra(&target.peer),
-            self.device_services().is_locked(),
+            locked,
         )
         .ok_or_else(turned_off)
     }

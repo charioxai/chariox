@@ -36,10 +36,10 @@ dialog.ds-modal[data-phone-kbd-open="true"] > .ds-modal-inner[data-phone-sheet] 
   max-height: calc(100% - calc(var(--px) * 284 + env(safe-area-inset-bottom)));
 }
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="terminal"] .phone-terminal-keys {
-  bottom: calc(var(--px) * 284 + env(safe-area-inset-bottom));
+  bottom: calc(var(--px) * 285 + env(safe-area-inset-bottom) + var(--density-gap));
 }
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="terminal"] .terminal-screen:not([hidden]):focus-within > .room-terminal-surface {
-  bottom: calc(var(--touch-target) + var(--px) * 284 + env(safe-area-inset-bottom));
+  bottom: calc(var(--touch-target) + var(--density-gap) * 2 + var(--px) * 285 + env(safe-area-inset-bottom));
 }
 .terminal-os .shell[data-inapp-keyboard="true"][data-inapp-keyboard-scope="window"] .messages-composer {
   padding-bottom: var(--density-gap);

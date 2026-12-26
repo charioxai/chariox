@@ -259,12 +259,11 @@ function pathMatches(pattern, filePath) {
   return regex.test(filePath);
 }
 
-test('App components workflow runs on pushes to main as well as pull requests', () => {
-  assert.match(workflow, /^  push:\n    branches:\n      - main\n    paths:/m);
-  assert.match(workflow, /^  pull_request:\n    paths:/m);
+test('App components workflow runs only on landing branches and manual dispatch, not pull requests', () => {
+  assert.match(workflow, /^  push:\n    branches:\n      - main\n      - 'oss\/\*\*'\n    paths:/m);
+  assert.match(workflow, /^  workflow_dispatch:/m);
+  assert.doesNotMatch(workflow, /^  pull_request:/m, 'App components must not run on draft/PR pushes');
   const pushPaths = triggerPaths(workflow, 'push');
-  const prPaths = triggerPaths(workflow, 'pull_request');
-  assert.deepEqual(pushPaths, prPaths, 'push and pull_request path filters must stay aligned');
   for (const required of [
     'packages/aegs-sdk/**',
     'packages/app-package/**',
@@ -286,7 +285,6 @@ test('App components workflow runs on pushes to main as well as pull requests', 
     'scripts/lib/protocol-versions.mjs',
   ]) {
     assert.ok(pushPaths.includes(required), `push paths must include ${required}`);
-    assert.ok(prPaths.includes(required), `pull_request paths must include ${required}`);
   }
   for (const directInput of [
     'apps/cli/src/qrcode-terminal.d.ts',
@@ -303,10 +301,6 @@ test('App components workflow runs on pushes to main as well as pull requests', 
     assert.ok(
       pushPaths.some(pattern => pathMatches(pattern, directInput)),
       `push paths must match direct build input ${directInput}`,
-    );
-    assert.ok(
-      prPaths.some(pattern => pathMatches(pattern, directInput)),
-      `pull_request paths must match direct build input ${directInput}`,
     );
   }
   // Every input read or checked by scripts/generate-protocol-versions.mjs (--check
@@ -330,10 +324,6 @@ test('App components workflow runs on pushes to main as well as pull requests', 
     assert.ok(
       pushPaths.some(pattern => pathMatches(pattern, checkedPath)),
       `push paths must match protocol check input ${checkedPath}`,
-    );
-    assert.ok(
-      prPaths.some(pattern => pathMatches(pattern, checkedPath)),
-      `pull_request paths must match protocol check input ${checkedPath}`,
     );
   }
 });

@@ -45,7 +45,7 @@ pub const COMMANDS: &[MetaCommandDoc] = &[
     MetaCommandDoc {
         name: "slices", aliases: &[], usage: "slices <action> ['<json>']",
         examples: &["slices list", r#"slices stop '{"slice_ref":"dev"}'"#],
-        tags: &["slices", "slice", "start", "stop", "delete"], intents: &["list saved slices", "start or stop a slice", "delete a slice"],
+        tags: &["slices", "slice", "start", "stop", "delete", "remove"], intents: &["list saved slices", "start or stop a slice", "delete a slice", "remove a slice"],
         scope: "kernel", mutates: true, policy: MetaCommandPolicy::Allow, authority: "owner's agents", routed: true,
         description: "The person's Slices page on any of the owner's machines: list (every saved Slice; `slice list` shows only the Slices this Room may use); inspect|start|stop|delete {slice_ref}. Each takes machine?.",
     },

@@ -1105,6 +1105,8 @@ done
     let policy = || json!({"values":[],"targets":[],"unknown":false});
     let request =
         |params: Value| host.protected_request("owner", None, "host.browser", params, policy());
+    // Before that start nobody stopped this browser: a viewer's read says so, and the viewer may start it.
+    let read_before_start = request(json!({"op":"state"}));
     // A restarted kernel remembers no stop: the recovery start brings the browser back.
     let after_restart = request(json!({"op":"start","unless_stopped":true}));
     let restarted = root.join("started").exists();
@@ -1112,6 +1114,7 @@ done
     let stopped = request(json!({"op":"stop"}));
     std::fs::remove_file(root.join("started")).ok();
     let refused = request(json!({"op":"start","unless_stopped":true}));
+    let read_after_stop = request(json!({"op":"state"}));
     let revived = root.join("started").exists();
     // Only an explicit start of the person's own brings it back.
     let explicit = request(json!({"op":"start"}));
@@ -1119,6 +1122,17 @@ done
     host.shutdown().unwrap();
     std::fs::remove_dir_all(root).unwrap();
     after_restart.unwrap();
+    // Row 2311: the viewer keeps its Tabs and starts a browser that ended by itself; it leaves one stopped on request alone.
+    let read_before_start = read_before_start.unwrap_err();
+    assert!(
+        read_before_start.contains("stopped or unavailable"),
+        "{read_before_start}"
+    );
+    let read_after_stop = read_after_stop.unwrap_err();
+    assert!(
+        read_after_stop.contains("the browser was stopped on request"),
+        "{read_after_stop}"
+    );
     assert!(restarted, "a restart recovery must start the browser");
     stopped.unwrap();
     assert!(

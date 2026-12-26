@@ -241,7 +241,7 @@ async function startRunnerWithFakeCargo(base, runnerArgs) {
 const fs = require('node:fs')
 fs.writeFileSync(require('node:path').join(process.env.CARGO_TARGET_DIR, 'artifact.bin'), 'bytes')
 fs.writeFileSync(${JSON.stringify(path.join(base, 'cargo-pid'))}, String(process.pid))
-for (const sig of ['SIGINT', 'SIGTERM']) {
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
   process.on(sig, () => {
     fs.writeFileSync(${JSON.stringify(marker)}, sig)
     process.exit(130)
@@ -266,7 +266,7 @@ setInterval(() => {}, 1000)
   return { runner, exited, scratch, marker, cargoPid: Number(readFileSync(pidFile, 'utf8')), stderr: () => stderr }
 }
 
-for (const sig of ['SIGTERM', 'SIGINT']) {
+for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
   test(`${sig} to the runner forwards to cargo and removes the ephemeral target dir`, { timeout: 30000 }, async () => {
     await withTempDir(async base => {
       const run = await startRunnerWithFakeCargo(base, ['--clean'])
@@ -283,3 +283,32 @@ for (const sig of ['SIGTERM', 'SIGINT']) {
     })
   })
 }
+
+test('sets CARGO_PROFILE_DEV_DEBUG=0, CARGO_PROFILE_TEST_DEBUG=0 and CARGO_INCREMENTAL=0', async () => {
+  const { runProtocolConformance } = await import('./run-protocol-conformance.mjs')
+  await withTempDir(async base => {
+    const existingTarget = path.join(base, 'shared-target')
+    mkdirSync(existingTarget)
+    let seenEnv = null
+    const rc = await runProtocolConformance({
+      cwd: repoRoot,
+      env: {
+        CARGO_TARGET_DIR: existingTarget,
+        CARGO_PROFILE_DEV_DEBUG: '2',
+        CARGO_PROFILE_TEST_DEBUG: 'full',
+        CARGO_INCREMENTAL: '1',
+      },
+      argv: [],
+      spawn(_cmd, _args, opts) {
+        seenEnv = opts.env
+        return { status: 0 }
+      },
+    })
+    assert.equal(rc, 0)
+    assert.equal(seenEnv.CARGO_TARGET_DIR, existingTarget)
+    assert.equal(seenEnv.CARGO_PROFILE_DEV_DEBUG, '0')
+    assert.equal(seenEnv.CARGO_PROFILE_TEST_DEBUG, '0')
+    assert.equal(seenEnv.CARGO_INCREMENTAL, '0')
+    assert.equal(existsSync(existingTarget), true, 'caller CARGO_TARGET_DIR must stay intact')
+  })
+})

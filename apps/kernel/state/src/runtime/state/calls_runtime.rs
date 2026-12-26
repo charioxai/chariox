@@ -668,8 +668,17 @@ impl KernelRuntimeState {
                     .answer_by_agent(&call_id, binding.clone(), actor)
                     .await;
                 let (call, _) = self.or_read_calls_again(answered).await?;
-                self.submit_call_prompt(&binding, &call, None).await?;
-                call
+                match calls.open_call(&call.call_id) {
+                    Some(open)
+                        if open.state == CallState::Active
+                            && matches!(open.handler, crate::local::CallHandler::Agent { .. }) =>
+                    {
+                        self.submit_call_prompt(&binding, &call, None).await?;
+                        call
+                    }
+                    Some(open) => open,
+                    None => return Err(call_error("call_not_found", "The call ended.")),
+                }
             }
             CallCommand::TakeOver { call_id } => {
                 if from_the_phone(self.device_services(), command_context) {
@@ -1826,6 +1835,12 @@ impl KernelRuntimeState {
             return;
         }
         self.app_sound_for_calls();
+        if !self.owned.calls.open_calls().is_empty() {
+            self.owned
+                .voice_conversations
+                .end_device_screen_conversations("Ended because a phone call started.")
+                .await;
+        }
         for call in &changed {
             let mut call = call.clone();
             if call.contact_name.is_none() {
@@ -2063,6 +2078,12 @@ impl KernelRuntimeState {
                     }
                 }
                 Err(error) => {
+                    if matches!(&error, DaemonError::RelayTransport { code, .. }
+                        if code == crate::calls::answering::PERSON_TOOK_OVER)
+                    {
+                        log_card_closed(&call_id, "answered");
+                        return;
+                    }
                     let declined_first = matches!(&error, DaemonError::RelayTransport { code, .. }
                         if code == crate::calls::answering::DECLINED_FIRST);
                     crate::logging::warn_with_fields(
@@ -2172,18 +2193,25 @@ impl KernelRuntimeState {
             .answer_by_agent(call_id, binding.clone(), actor.clone())
             .await
         {
-            Ok((call, _)) => {
-                if let Err(error) = self.submit_call_prompt(&binding, &call, None).await {
-                    // The modem has answered. Do not leave an open line with no recipient.
-                    crate::logging::warn_with_fields(
-                        "calls.watcher",
-                        "the assigned agent could not start its turn",
-                        serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
-                    );
-                    return self.owned.calls.hangup(call_id, actor).await;
+            Ok((call, _)) => match self.owned.calls.open_call(&call.call_id) {
+                Some(open)
+                    if open.state == CallState::Active
+                        && matches!(open.handler, crate::local::CallHandler::Agent { .. }) =>
+                {
+                    if let Err(error) = self.submit_call_prompt(&binding, &call, None).await {
+                        // The modem has answered. Do not leave an open line with no recipient.
+                        crate::logging::warn_with_fields(
+                            "calls.watcher",
+                            "the assigned agent could not start its turn",
+                            serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
+                        );
+                        return self.owned.calls.hangup(call_id, actor).await;
+                    }
+                    Ok(call)
                 }
-                Ok(call)
-            }
+                Some(open) => Ok(open),
+                None => Err(call_error("call_not_found", "The call ended.")),
+            },
             Err(DaemonError::RelayTransport { code, .. }) if code == "call_agent_busy" => {
                 unavailable(call_agent_on_call())
             }
@@ -2239,7 +2267,7 @@ impl KernelRuntimeState {
                     if matches!(
                         code.as_str(),
                         "call_busy" | "call_not_ringing" | "call_not_found"
-                    ) => {}
+                    ) || code == crate::calls::answering::PERSON_TOOK_OVER => {}
                 Err(error) => {
                     // The decline is on its way to the modem; nothing went wrong.
                     let failed = if matches!(&error, DaemonError::RelayTransport { code, .. }
@@ -2302,6 +2330,9 @@ impl KernelRuntimeState {
                         .await
                     {
                         Ok(answered) => changed.push(answered),
+                        Err(DaemonError::RelayTransport { code, .. })
+                            if code == crate::calls::answering::PERSON_TOOK_OVER
+                                || code == crate::calls::answering::DECLINED_FIRST => {}
                         Err(error) => {
                             crate::logging::warn_with_fields(
                                 "calls.watcher",

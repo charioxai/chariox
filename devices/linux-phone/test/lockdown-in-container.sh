@@ -89,7 +89,7 @@ check "every site but the app's and sign-in is blocked" "site_policy example.tes
 check "no permission prompt: the app's origin allowed, the rest refused" "python3 - <<'PYTHON'
 import json
 p = json.load(open('/etc/chromium/policies/managed/chariox.json'))
-for key in ('NotificationsAllowedForUrls', 'AudioCaptureAllowedUrls', 'VideoCaptureAllowedUrls', 'ClipboardAllowedForUrls'):
+for key in ('NotificationsAllowedForUrls', 'AudioCaptureAllowedUrls', 'VideoCaptureAllowedUrls', 'ClipboardAllowedForUrls', 'AutomaticFullscreenAllowedForUrls'):
     assert p[key] == ['https://app.example.test', 'http://127.0.0.1:*'], (key, p.get(key))
 assert p['AudioCaptureAllowed'] is False and p['VideoCaptureAllowed'] is False
 for key in ('DefaultNotificationsSetting', 'DefaultClipboardSetting', 'DefaultGeolocationSetting', 'DefaultSensorsSetting',

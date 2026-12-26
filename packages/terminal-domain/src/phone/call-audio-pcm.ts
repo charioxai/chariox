@@ -27,6 +27,79 @@ export function resampleMonoFloat32(samples: Float32Array, fromRate: number, toR
   return out
 }
 
+/**
+ * Continuous fractional-phase mono stream resampler with zero long-term sample-rate drift
+ * across arbitrary chunk sizes (e.g. 512 @ 24 kHz -> 16 kHz, 2048 @ 48 kHz -> 16 kHz).
+ */
+export class MonoStreamResampler {
+  private srcRate = 0
+  private dstRate = 0
+  private phase = 1
+  private prev = 0
+  private lpPrev1 = 0
+  private lpPrev2 = 0
+
+  reset(): void {
+    this.srcRate = 0
+    this.dstRate = 0
+    this.phase = 1
+    this.prev = 0
+    this.lpPrev1 = 0
+    this.lpPrev2 = 0
+  }
+
+  process(samples: Float32Array, fromRate: number, toRate: number): Float32Array {
+    if (samples.length === 0) return new Float32Array(0)
+    if (!Number.isFinite(fromRate) || fromRate <= 0 || !Number.isFinite(toRate) || toRate <= 0) {
+      throw new RangeError("Audio sample rates must be positive finite numbers.")
+    }
+    if (fromRate === toRate) return samples.slice()
+    if (fromRate !== this.srcRate || toRate !== this.dstRate) {
+      this.srcRate = fromRate
+      this.dstRate = toRate
+      this.phase = 1
+      const first = samples[0]!
+      this.prev = first
+      this.lpPrev1 = first
+      this.lpPrev2 = first
+    }
+    const step = fromRate / toRate
+    let src = samples
+    if (step >= 1.9) {
+      // Continuous 3-tap anti-aliasing lowpass [0.25, 0.5, 0.25] across chunk boundaries.
+      const filtered = new Float32Array(samples.length)
+      let p2 = this.lpPrev2
+      let p1 = this.lpPrev1
+      for (let i = 0; i < samples.length; i++) {
+        const cur = samples[i]!
+        filtered[i] = 0.25 * p2 + 0.5 * p1 + 0.25 * cur
+        p2 = p1
+        p1 = cur
+      }
+      this.lpPrev2 = p2
+      this.lpPrev1 = p1
+      src = filtered
+    }
+    const n = src.length
+    const maxOut = Math.ceil((n - this.phase) / step) + 2
+    const out = new Float32Array(Math.max(0, maxOut))
+    let outLen = 0
+    let pos = this.phase
+    const prev = this.prev
+    while (pos < n) {
+      const idx = Math.floor(pos)
+      const frac = pos - idx
+      const a = idx === 0 ? prev : src[idx - 1]!
+      const b = src[idx]!
+      out[outLen++] = a + (b - a) * frac
+      pos += step
+    }
+    this.phase = pos - n
+    this.prev = src[n - 1]!
+    return outLen === out.length ? out : out.subarray(0, outLen)
+  }
+}
+
 /** Quantize mono Float32 samples in [-1, 1] to little-endian signed 16-bit PCM bytes. */
 export function float32ToPcm16LeBytes(samples: Float32Array): Uint8Array {
   const bytes = new Uint8Array(samples.length * 2)

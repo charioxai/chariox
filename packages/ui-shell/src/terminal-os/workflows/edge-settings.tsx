@@ -9,6 +9,7 @@ import { invokeWorkflowEndpointRequest } from "@chariox/terminal-domain"
 import type { RuntimeSessionSummary, RuntimeWorkflowEdgeSummary, RuntimeWorkflowEndpointSummary, RuntimeWorkflowNodeSummary, RuntimeWorkflowSummary } from "@chariox/kernel-transport/runtime-types"
 import { Icon } from "../icon.js"
 import { SchemaControl } from "./schema-control.js"
+import { workflowNodeDisplayName } from "./workflow-node-name.js"
 import type { WorkflowSession } from "./workflow-session.js"
 
 type Action = (action: () => Promise<unknown>) => void
@@ -16,7 +17,12 @@ type Action = (action: () => Promise<unknown>) => void
 export const EdgeSettings = memo(function EdgeSettings({ workflow, edge, session, controller, run }: { readonly workflow: RuntimeWorkflowSummary; readonly edge: RuntimeWorkflowEdgeSummary; readonly session: RuntimeSessionSummary; readonly controller: WorkflowSession; readonly run: Action }) {
   const [confirming, setConfirming] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
-  const label = (id: string | null | undefined) => workflow.nodes?.find(node => node.id === id)?.public_label || id || ""
+  const label = (id: string | null | undefined) => {
+    const node = workflow.nodes?.find(item => item.id === id)
+    if (!node) return workflowNodeDisplayName({ id }, null, id || "")
+    const agent = session.agents?.find(item => item.id === node.agent_id)
+    return workflowNodeDisplayName(node, agent?.alias)
+  }
   const messages = workflowEdgeHandoffHistory(session, workflow, edge.id).records
   return <div className="workflow-settings workflow-edge-settings" data-workflow-edge-settings>
     <dl className="workflow-node-parameters" aria-label="Edge details"><dt>From</dt><dd>{label(edge.from_node_id)}</dd><dt>To</dt><dd>{label(edge.to_node_id)}</dd></dl>

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // Lazy action RPCs for the kernel-backed AssistantsController (Row 1134, protocol 1041).
+import { kernelConnectivity } from "../navigator/kernels-store.js"
 import type { Navigator } from "../navigator/navigator.js"
 import type { KernelId } from "../platform/kernel-link.js"
 import { assistantsRequest, readAssistantsResult, type AssistantChoices } from "../requests/assistants.js"
@@ -50,8 +51,10 @@ function mapView(
   view: Parameters<typeof assistantRowFromView>[1],
   fallbackName?: string,
 ): PersonAssistantRow {
-  const machineName = navigator.kernels.get().byId[kernelId]?.name ?? fallbackName
-  return assistantRowFromView(kernelId, view, machineName ? { machineName } : {})
+  const item = navigator.kernels.get().byId[kernelId]
+  const machineName = item?.name ?? fallbackName
+  const connectivity = item ? kernelConnectivity(item) : null
+  return assistantRowFromView(kernelId, view, { ...(machineName ? { machineName } : {}), connectivity })
 }
 
 export async function createKernelAssistant(

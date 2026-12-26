@@ -5,6 +5,7 @@
 // and RoomListSnapshot.assistants + room-list change events.
 // Until Row 1134's kernel protocol lands, createMemoryAssistantsController backs the exact same interface.
 import type { PersonAgentStatus } from "../agents/person-agents.js"
+import type { KernelConnectivity } from "../navigator/kernels-store.js"
 import type { KernelId } from "../platform/kernel-link.js"
 import { createStore, type Store } from "../store.js"
 
@@ -36,6 +37,8 @@ export interface PersonAssistantRow {
   readonly kernel_id: KernelId
   readonly machine: string
   readonly unreachable: boolean
+  /** The machine's connectivity from the one `kernelConnectivity` derivation, shared with every machine dot. */
+  readonly connectivity?: KernelConnectivity | null
   readonly name: string
   readonly is_default: boolean
   readonly default_since_ms?: number | null
@@ -83,7 +86,7 @@ export const assistantKey = (row: Pick<PersonAssistantRow, "kernel_id" | "id">):
 export function assistantRowFromView(
   kernelId: KernelId,
   view: AssistantView,
-  options: { readonly machineName?: string; readonly unreachable?: boolean } = {},
+  options: { readonly machineName?: string; readonly unreachable?: boolean; readonly connectivity?: KernelConnectivity | null } = {},
 ): PersonAssistantRow {
   const activity = view.activity ?? "idle"
   const status: PersonAgentStatus = activity === "working" ? "working" : activity === "waiting" ? "waiting" : "idle"
@@ -93,6 +96,7 @@ export function assistantRowFromView(
     // Prefer the machine's authoritative display name (from Cloud/directory) so menu, list, footer, and composer never disagree.
     machine: options.machineName?.trim() || view.machine_alias?.trim() || kernelId,
     unreachable: options.unreachable ?? false,
+    ...(options.connectivity !== undefined ? { connectivity: options.connectivity } : {}),
     name: view.name,
     is_default: view.is_default,
     default_since_ms: view.default_since_ms ?? null,

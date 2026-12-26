@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! What the person decided about an App's actions for agents: one switch per group of the
 //! signed manifest (Allow, Ask, Off), and the exceptions they gave one agent on a card
 //! ("Always for this agent"). `runtime::app_agent_decision` reads these; an App never does.
@@ -13,6 +15,9 @@ use std::time::Duration;
 
 /// Exceptions per installation. The oldest makes room: its agent is asked again.
 const MAX_EXCEPTIONS: i64 = 200;
+
+/// Built-in Camera App id: Allow and Off only (row 2248); any stored Ask reads as Off.
+pub const CAMERA_APP_ID: &str = "com.chariox.camera";
 
 /// Later is stricter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -66,14 +71,22 @@ pub struct AgentRules {
     /// The switches the person set; a group without one stands at its start value.
     pub switches: BTreeMap<String, AgentSwitch>,
     pub exceptions: Vec<AgentException>,
+    /// True for apps that have only Allow and Off (Camera, row 2248): Ask becomes Off.
+    pub no_ask: bool,
 }
 
 impl AgentRules {
     pub fn switch(&self, group: &AgentActionGroup) -> AgentSwitch {
-        self.switches
+        let value = self
+            .switches
             .get(&group.id)
             .copied()
-            .unwrap_or_else(|| AgentSwitch::at_first(group))
+            .unwrap_or_else(|| AgentSwitch::at_first(group));
+        if self.no_ask && value == AgentSwitch::Ask {
+            AgentSwitch::Off
+        } else {
+            value
+        }
     }
 }
 
@@ -231,7 +244,21 @@ fn known_groups(
         .transpose()
 }
 
+fn is_camera_installation(connection: &Connection, owner: &str, installation: &str) -> bool {
+    connection
+        .query_row(
+            "SELECT app_id FROM app_installations WHERE owner_id=?1 AND installation_id=?2",
+            params![owner, installation],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .is_some_and(|app_id| app_id == CAMERA_APP_ID)
+}
+
 fn read(connection: &Connection, owner: &str, installation: &str) -> rusqlite::Result<AgentRules> {
+    let no_ask = is_camera_installation(connection, owner, installation);
     let switches = connection
         .prepare(
             "SELECT group_id, value FROM app_agent_rules WHERE owner_id=?1 AND installation_id=?2",
@@ -239,10 +266,12 @@ fn read(connection: &Connection, owner: &str, installation: &str) -> rusqlite::R
         .query_map(params![owner, installation], |row| {
             let (group, word): (String, String) = (row.get(0)?, row.get(1)?);
             // An unreadable switch is Off, never looser than what the person set.
-            Ok((
-                group,
-                AgentSwitch::from_word(&word).unwrap_or(AgentSwitch::Off),
-            ))
+            // Row 2248: for Camera, a stored Ask becomes Off, never Allow.
+            let mut value = AgentSwitch::from_word(&word).unwrap_or(AgentSwitch::Off);
+            if no_ask && value == AgentSwitch::Ask {
+                value = AgentSwitch::Off;
+            }
+            Ok((group, value))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let exceptions = connection
@@ -266,6 +295,7 @@ fn read(connection: &Connection, owner: &str, installation: &str) -> rusqlite::R
     Ok(AgentRules {
         switches,
         exceptions,
+        no_ask,
     })
 }
 
@@ -430,8 +460,15 @@ fn carry_over(
             params![owner, installation],
         )?;
         for group in groups {
-            let start = AgentSwitch::at_first(group);
-            let value = carried_switch(&before, &rules, group);
+            let start = if rules.no_ask && AgentSwitch::at_first(group) == AgentSwitch::Ask {
+                AgentSwitch::Off
+            } else {
+                AgentSwitch::at_first(group)
+            };
+            let mut value = carried_switch(&before, &rules, group);
+            if rules.no_ask && value == AgentSwitch::Ask {
+                value = AgentSwitch::Off;
+            }
             if value != start || rules.switches.contains_key(&group.id) {
                 set_switch(connection, owner, installation, &group.id, value)?;
             }

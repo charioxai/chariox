@@ -6,7 +6,7 @@ import type { ShellState } from "./shell-state.js"
 import { tabsForFrame, type WindowTab } from "./window-tabs.js"
 
 /** The views a person opens beside the Room's own, in the order the Open menu lists them. */
-export const roomCatalogViews = ["browser", "terminal", "files", "vault", "history", "extensions", "notifications", "slices"] as const
+export const roomCatalogViews = ["browser", "terminal", "files", "history", "extensions", "slices"] as const
 export type RoomCatalogView = (typeof roomCatalogViews)[number]
 
 export const isRoomTab = (tab: WindowTab): boolean => tab.kind === "room" || tab.kind === "workflow"

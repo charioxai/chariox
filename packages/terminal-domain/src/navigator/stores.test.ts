@@ -133,3 +133,24 @@ test("a device that went offline shows the machine reconnecting at once, and nev
   const back = applyLinkStatus(later, kernelId("k1"), { state: "ready", protocol: 1 }, 71_000)
   assert.equal(kernelConnectivity(back.byId.k1!).state, "connected")
 })
+
+test("row 2162 a relay target-not-connected status leaves connected immediately without grace, still settles unreachable, and recovers on ready", () => {
+  const listed = applyLinkStatus(applyDirectory(noKernels, [entry("k1")]), kernelId("k1"), { state: "ready", protocol: 1100 }, 1_000)
+  assert.equal(kernelConnectivity(listed.byId.k1!).state, "connected")
+  const away = applyLinkStatus(
+    listed,
+    kernelId("k1"),
+    { state: "reconnecting", reason: "target daemon is not connected to relay (code=target_not_connected retryable=true)", transportReady: true },
+    2_000,
+  )
+  assert.equal(kernelConnectivity(away.byId.k1!).state, "reconnecting", "relay target-away is certain: dot must not stay green during grace")
+  const failed = applyLinkStatus(
+    applyLinkStatus(away, kernelId("k1"), { state: "reconnecting", reason: "target daemon is not connected to relay", attemptFailed: true }, 40_000),
+    kernelId("k1"),
+    { state: "reconnecting", reason: "target daemon is not connected to relay", attemptFailed: true },
+    70_000,
+  )
+  assert.equal(kernelConnectivity(failed.byId.k1!).state, "unreachable", "unlike device networkOffline, target-away still settles unreachable after repeated failures")
+  const back = applyLinkStatus(failed, kernelId("k1"), { state: "ready", protocol: 1100 }, 71_000)
+  assert.equal(kernelConnectivity(back.byId.k1!).state, "connected")
+})
