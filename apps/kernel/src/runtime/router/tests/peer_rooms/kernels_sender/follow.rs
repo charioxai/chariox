@@ -186,7 +186,7 @@ fn a_followed_peer_turn_end_on_another_kernel_reaches_the_follower_as_one_stampe
         assert_eq!(events.len(), 1, "{events:?}");
         assert_eq!(events[0].source_id, source_of(&b));
         assert_eq!(events[0].payload["event"], "turn_ended", "{:?}", events[0]);
-        // A follower that did not create the peer gets what happened, not the peer's text.
+        // This turn ended without answer text.
         assert!(events[0].payload.get("public_answer").is_none());
         assert!(
             b.outbox_drained().await,
@@ -421,10 +421,10 @@ fn a_creator_that_follows_its_peer_again_from_a_later_turn_hears_its_end_once_wi
     });
 }
 
-/// Review 1869: the answer goes only where the peer was created. A follower on a kernel outside
-/// that spawn is owed the turn end without the peer's text, in B's outbox and on the wire.
+/// Two kernels follow the same peer. The creator gets the full receipt and the
+/// other kernel gets the answer excerpt.
 #[test]
-fn a_follower_outside_the_spawn_is_owed_a_created_peers_end_without_its_answer() {
+fn an_ordinary_follower_on_another_kernel_gets_the_answer_excerpt() {
     run_peer_test("peer-follow-answer-scope", || async {
         let (a, b) = two_kernels(
             "peer-follow-answer-scope",
@@ -468,7 +468,10 @@ fn a_follower_outside_the_spawn_is_owed_a_created_peers_end_without_its_answer()
             .filter(|row| row.subscriber_kernel_id == other)
             .collect();
         assert_eq!(ordinary.len(), 1, "{owed:?}");
-        assert_eq!(ordinary[0].public_answer, None, "{:?}", ordinary[0]);
+        assert_eq!(
+            ordinary[0].public_answer.as_ref().unwrap()["excerpt"],
+            SHORT_ANSWER
+        );
         unlink(&[&a, &b]);
     });
 }
