@@ -42,7 +42,7 @@ pub const MAX_DUPLEX_AUDIO_CHUNK_BYTES: usize = 128 * 1024;
 /// Default voice name sent to OpenAI Realtime when none is requested.
 pub const DEFAULT_DUPLEX_VOICE: &str = "marin";
 /// Default system instructions given to the duplex voice front.
-pub const DEFAULT_DUPLEX_INSTRUCTIONS: &str = "You are the Chariox voice front. Speak concisely and naturally. Use ask_chariox_agent whenever the user asks about files, code, commands, tools, or technical details.";
+pub const DEFAULT_DUPLEX_INSTRUCTIONS: &str = "You are the Chariox voice front. Speak concisely and naturally. Answer directly what you already know, and use ask_chariox_agent only when the user asks for an action or about files, code, commands, tools, or facts you do not know. Never invent facts you do not know.";
 /// Concise spoken fallback when an agent produces an empty reply.
 pub const EMPTY_AGENT_REPLY_FALLBACK: &str = "Done. The agent finished without a spoken reply.";
 

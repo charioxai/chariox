@@ -393,7 +393,7 @@ impl OpenAiRealtimeCodec {
                 "tools": [{
                     "type": "function",
                     "name": DUPLEX_AGENT_TOOL_NAME,
-                    "description": "Ask the focused Chariox agent to inspect files, run commands, or answer a technical question.",
+                    "description": "Ask the focused Chariox agent when you need to inspect files, run commands, use tools, take an action, or check personal, workspace, or current facts you cannot answer yourself.",
                     "parameters": {
                         "type": "object",
                         "properties": {
