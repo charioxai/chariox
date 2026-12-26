@@ -123,7 +123,10 @@ impl AgentRuntime {
         response_mode: PromptSubmitResponseMode,
         skill_selections: Vec<crate::skill::v2::SkillSelection>,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        if !skill_selections.is_empty() && !command.is_terminal_caller() {
+        if !skill_selections.is_empty()
+            && !command.is_terminal_caller()
+            && self.store.state.assistant_caller(command).is_none()
+        {
             return Err(DaemonError::LocalTransport {operation:"skills.v2.submit",
                 message:"explicit skill selections require an authenticated user terminal; agents use Auto discovery and load_skill".into()});
         }
