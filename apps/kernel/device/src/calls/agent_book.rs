@@ -751,7 +751,7 @@ impl CallService {
             "the agent's voice stopped; the kernel hangs up the call",
             serde_json::json!({ "call_id": call_id }),
         );
-        let Ok(tracked) = self.begin_action(call_id, |call| match call.state {
+        let Ok(tracked) = self.begin_hangup(call_id, |call| match call.state {
             CallState::Active => Ok(()),
             _ => Err(refuse("call_not_active", "The call is not active.", false)),
         }) else {
@@ -1381,22 +1381,23 @@ impl CallService {
         call_id: &str,
         actor: CallActor,
     ) -> Result<CallSnapshot, DaemonError> {
-        let tracked = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
-            (
-                CallState::Active | CallState::Dialing | CallState::RingingOut,
-                CallHandler::Agent { .. },
-            ) => Ok(()),
-            (CallState::Active | CallState::Dialing | CallState::RingingOut, _) => Err(refuse(
-                "call_not_agent",
-                "No agent is talking on this call.",
-                false,
-            )),
-            _ => Err(refuse(
-                "call_not_active",
-                "Only an active or outgoing call can be taken over.",
-                false,
-            )),
-        })?;
+        let tracked =
+            self.begin_preemptable_action(call_id, |call| match (&call.state, &call.handler) {
+                (
+                    CallState::Active | CallState::Dialing | CallState::RingingOut,
+                    CallHandler::Agent { .. },
+                ) => Ok(()),
+                (CallState::Active | CallState::Dialing | CallState::RingingOut, _) => Err(refuse(
+                    "call_not_agent",
+                    "No agent is talking on this call.",
+                    false,
+                )),
+                _ => Err(refuse(
+                    "call_not_active",
+                    "Only an active or outgoing call can be taken over.",
+                    false,
+                )),
+            })?;
         let conversation = self.conversation(call_id);
         log_step(call_id, "take_over_pressed");
         // Order (design 1029, section 4): stop the agent's audio, then the microphone, then the handler.
@@ -1404,20 +1405,34 @@ impl CallService {
             conversation.end(ConversationEnd::PersonTookOver);
             self.join_voice(call_id).await;
         }
-        let bridge = Arc::clone(&self.bridge);
-        let modem_call_id = tracked.modem_call_id.clone();
+        if self.call_is_ending_or_ended(call_id) {
+            return Err(refuse("call_not_found", "The call ended.", false));
+        }
         let muted = self
             .agent_calls
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .get(call_id)
             .is_some_and(|call| call.person_muted);
-        let handed = tokio::task::spawn_blocking(move || {
-            bridge.hand_over(&modem_call_id, CallAudioUse::Person, muted)
-        })
-        .await
-        .map_err(|error| refuse("call_take_over_failed", error.to_string(), true))
-        .and_then(|handed| handed);
+        // Hold `audio_ops` around the bridge hand-over so a hang-up meanwhile ends the modem call at once
+        // and schedules `stop_bridge_blocking` right after this finishes (leaving no sound path open).
+        let handed = {
+            let _audio = self.audio_ops.lock().await;
+            if self.call_is_ending_or_ended(call_id) {
+                return Err(refuse("call_not_found", "The call ended.", false));
+            }
+            let bridge = Arc::clone(&self.bridge);
+            let modem_call_id = tracked.modem_call_id.clone();
+            tokio::task::spawn_blocking(move || {
+                bridge.hand_over(&modem_call_id, CallAudioUse::Person, muted)
+            })
+            .await
+            .map_err(|error| refuse("call_take_over_failed", error.to_string(), true))
+            .and_then(|handed| handed)
+        };
+        if self.call_is_ending_or_ended(call_id) {
+            return Err(refuse("call_not_found", "The call ended.", false));
+        }
         if let Err(error) = handed {
             // The agent is silent but the caller cannot hear the person yet: no success, and a retry stays open.
             crate::logging::warn_with_fields(
@@ -1504,7 +1519,7 @@ impl CallService {
         log_step(call_id, "voice_ready");
         // A mute or speaker change of the last moment ends first; the call itself may have ended meanwhile.
         self.audio_settled().await;
-        let tracked = match self.begin_action(call_id, can_hand_over) {
+        let tracked = match self.begin_preemptable_action(call_id, can_hand_over) {
             Ok(tracked) => tracked,
             Err(error) => {
                 engine.close().await;
@@ -1513,17 +1528,29 @@ impl CallService {
         };
         // Detach any active remote client audio stream before the agent takes ownership of the line.
         self.stop_remote_audio(call_id, "handed_to_agent");
-        let bridge = Arc::clone(&self.bridge);
-        let modem_call_id = tracked.modem_call_id.clone();
         // The agent starts heard, whatever the person's own microphone was.
         let mut tracked = tracked;
         let person_muted = std::mem::take(&mut tracked.snapshot.audio.muted);
-        let cut = tokio::task::spawn_blocking(move || {
-            bridge.hand_over(&modem_call_id, CallAudioUse::KernelVoice, false)
-        })
-        .await
-        .map_err(|error| refuse("call_hand_to_agent_failed", error.to_string(), true))
-        .and_then(|res| res);
+        let cut = {
+            let _audio = self.audio_ops.lock().await;
+            if self.call_is_ending_or_ended(call_id) {
+                drop(_audio);
+                engine.close().await;
+                return Err(refuse("call_not_found", "The call ended.", false));
+            }
+            let bridge = Arc::clone(&self.bridge);
+            let modem_call_id = tracked.modem_call_id.clone();
+            tokio::task::spawn_blocking(move || {
+                bridge.hand_over(&modem_call_id, CallAudioUse::KernelVoice, false)
+            })
+            .await
+            .map_err(|error| refuse("call_hand_to_agent_failed", error.to_string(), true))
+            .and_then(|res| res)
+        };
+        if self.call_is_ending_or_ended(call_id) {
+            engine.close().await;
+            return Err(refuse("call_not_found", "The call ended.", false));
+        }
         if let Err(error) = cut {
             crate::logging::warn_with_fields(
                 "calls.audio",
@@ -1552,13 +1579,21 @@ impl CallService {
         {
             Ok(opened) => opened,
             Err(error) => {
+                if self.call_is_ending_or_ended(call_id) {
+                    return Err(refuse("call_not_found", "The call ended.", false));
+                }
                 // Restore the handset mic so the person can keep talking if the voice loop failed to open.
-                let bridge = Arc::clone(&self.bridge);
-                let modem_call_id = tracked.modem_call_id.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    bridge.hand_over(&modem_call_id, CallAudioUse::Person, person_muted)
-                })
-                .await;
+                {
+                    let _audio = self.audio_ops.lock().await;
+                    if !self.call_is_ending_or_ended(call_id) {
+                        let bridge = Arc::clone(&self.bridge);
+                        let modem_call_id = tracked.modem_call_id.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            bridge.hand_over(&modem_call_id, CallAudioUse::Person, person_muted)
+                        })
+                        .await;
+                    }
+                }
                 self.finish_action(call_id, None);
                 return Err(error);
             }
@@ -1746,7 +1781,7 @@ impl CallService {
                     .await;
             }
             conversation.end(ConversationEnd::CallEnded);
-            let tracked = self.begin_action(call_id, |_| Ok(()))?;
+            let tracked = self.begin_hangup(call_id, |_| Ok(()))?;
             let agent_id = conversation.agent_id.clone();
             let mut snapshot = self
                 .end_tracked(

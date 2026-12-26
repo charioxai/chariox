@@ -2138,6 +2138,137 @@ async fn take_over_during_live_voice_startup_closes_started_duplex_session() {
     server.abort();
 }
 
+#[tokio::test]
+async fn row_2259_hangup_during_hand_to_agent_live_voice_startup_closes_started_session() {
+    use super::modem::ModemBackend as _;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "ws://{}/v1/realtime?model=gpt-realtime-2.1",
+        listener.local_addr().unwrap()
+    );
+    let (opening_tx, opening_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let (mut write, mut read) = ws.split();
+        let mut opening_tx = Some(opening_tx);
+        let mut release_rx = Some(release_rx);
+        while let Some(Ok(Message::Text(text))) = read.next().await {
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            if frame["type"] == "response.create" {
+                if let Some(tx) = opening_tx.take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.take() {
+                    let _ = rx.await;
+                }
+                for item in reply("Okay.") {
+                    if write
+                        .send(Message::Text(item.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+
+    let phone = Phone::new(
+        "calls-2259-hand-to-agent-startup-hangup",
+        Keys {
+            saved: vec!["openai"],
+            locked: false,
+        },
+        &url,
+        LiveVoiceSettings::default(),
+    )
+    .await;
+    let person = || CallActor::Person {
+        client: "phone".into(),
+    };
+    let incoming = phone
+        .modem
+        .simulate_incoming_call("0", "+15550196")
+        .unwrap();
+    let ringing = phone.service.reconcile(600).await.unwrap().remove(0);
+    let answered = phone
+        .service
+        .answer(&ringing.call_id, person())
+        .await
+        .unwrap();
+    phone.service.audio_settled().await;
+    assert_eq!(answered.state, CallState::Active);
+
+    let binding = AgentBinding {
+        owner_id: OWNER.into(),
+        live_voice: phone.live_voice.clone(),
+        session_id: "phone-room".into(),
+        agent_id: "call-agent".into(),
+        instruction: "Take a message.".into(),
+        opening: None,
+        context: Default::default(),
+        system_prompt_additions: None,
+    };
+    let hand_task = {
+        let service = Arc::clone(&phone.service);
+        let id = ringing.call_id.clone();
+        tokio::spawn(async move { service.hand_to_agent(&id, binding, person()).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), opening_rx)
+        .await
+        .expect("hand_to_agent live voice startup should reach response.create")
+        .unwrap();
+    assert_eq!(
+        phone.service.live_voice_sessions().active_session_count(),
+        1,
+        "live voice duplex session is open during hand_to_agent wait #1"
+    );
+
+    // Hang up during wait #1 (start_engine_in_time).
+    let ended = phone
+        .service
+        .hangup(&ringing.call_id, person())
+        .await
+        .expect("hangup must succeed immediately during hand_to_agent startup");
+    assert!(matches!(
+        ended.state,
+        CallState::Ended {
+            reason: crate::local::CallEndReason::HungUp,
+            ..
+        }
+    ));
+    assert_eq!(ended.audit.ended_by, Some(person()));
+    let modem_calls = phone.modem.list_calls("0").await.unwrap();
+    assert!(modem_calls
+        .iter()
+        .all(|c| c.id != incoming.id || c.state == super::modem::ModemCallState::Terminated));
+
+    let _ = release_tx.send(());
+    let hand_res = hand_task.await.unwrap();
+    assert!(
+        hand_res.is_err(),
+        "hand_to_agent must return error after hangup during startup"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while phone.service.live_voice_sessions().active_session_count() > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "started live voice duplex session leaked after hangup during hand_to_agent startup"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    phone.service.audio_settled().await;
+    let (_, bridge) = phone.service.test_parts();
+    assert!(!bridge.is_bridged(&incoming.id));
+    assert!(phone.service.open_call(&ringing.call_id).is_none());
+
+    server.abort();
+}
+
 /// Simulates `AlsaCallAudioSink` on OnePlus 6 `hw:0,3` where cold `aplay` startup takes ~60 ms
 /// while writing to an already-warmed handle is instantaneous.
 struct SlowColdSpawnSink {
