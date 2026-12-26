@@ -1670,8 +1670,8 @@ impl KernelRuntimeState {
             self.owned
                 .attachment_store
                 .list_session_attachment_ids(room),
-            notice_text,
             notice_kind,
+            notice_text,
         );
         Ok(())
     }

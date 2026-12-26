@@ -763,8 +763,8 @@ impl KernelRuntimeState {
                 session_id,
                 provider_run_id,
                 Vec::new(),
-                message,
                 kind,
+                message,
             );
         }
     }
