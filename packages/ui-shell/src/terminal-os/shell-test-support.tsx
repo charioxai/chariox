@@ -340,6 +340,10 @@ export class FakeKernel implements KernelLink {
   /** The `archived_rooms` feed's Rooms (local 1030); `RestoreSession` takes one out, or is refused with `restoreRefusal`. */
   archivedRooms: readonly { readonly id: string; readonly alias: string; readonly project_id: string | null; readonly archived_at_ms: number | null }[] = []
   restoreRefusal: string | null = null
+  /** Sessions answered for `ListSessions` (Row 1998 kernel-wide Addresses list); `UpdateAgentTrigger` updates enabled or throws `addressUpdateRefusal`. */
+  listedSessions: Record<string, unknown>[] = []
+  listSessionsGate: Promise<void> | null = null
+  addressUpdateRefusal: string | null = null
   /** How many `ListNotificationSubscriptions` reads the kernel still refuses before it answers. */
   refuseSubscriptionLists = 0
   /** The kernel's copy of the person document and the person's files; a kernel without one does not know SyncPersonDoc. */
@@ -705,6 +709,28 @@ export class FakeKernel implements KernelLink {
       const room = this.archivedRooms.find(each => each.id === roomId)
       this.archivedRooms = this.archivedRooms.filter(each => each.id !== roomId)
       return { SessionRestored: { session: { id: roomId, status: "Parked", alias: room?.alias ?? roomId } } } as T
+    }
+    if ("ListSessions" in request) {
+      if (request.ListSessions !== null) throw new Error("invalid type: expected unit struct ListSessionsRequest (null)")
+      if (this.listSessionsGate) await this.listSessionsGate
+      return { SessionsListed: { sessions: this.listedSessions } } as T
+    }
+    if ("UpdateAgentTrigger" in request) {
+      if (this.addressUpdateRefusal) throw new KernelRefusal(this.addressUpdateRefusal)
+      const update = request.UpdateAgentTrigger as { session_id: string; trigger_id: string; enabled?: boolean }
+      let updatedTrigger: Record<string, unknown> | undefined
+      if (typeof update.enabled === "boolean") {
+        for (const session of this.listedSessions) {
+          if (session.id !== update.session_id || !Array.isArray(session.agent_triggers)) continue
+          for (const trigger of session.agent_triggers as Record<string, unknown>[]) {
+            if (trigger.id === update.trigger_id) {
+              trigger.enabled = update.enabled
+              updatedTrigger = { ...trigger }
+            }
+          }
+        }
+      }
+      return { AgentTriggerUpdated: { ...(updatedTrigger ? { trigger: updatedTrigger } : {}) } } as T
     }
     if ("AcknowledgeAgentOutputSeen" in request) { this.unread = false; return {} as T }
     if ("Assistants" in request) return this.answerAssistants(request.Assistants as Record<string, unknown>) as T
