@@ -5,6 +5,9 @@
 //! is stored in the call history and moves the `calls` kernel resource.
 use super::person_contacts::BookMissing;
 use super::*;
+use crate::calls::kiosk_screen::{self, KioskWord};
+#[cfg(unix)]
+use crate::calls::kiosk_screen::{KioskCall, KioskPress};
 use crate::calls::watcher::{follow_modem_manager, installed, ModemSignal};
 use crate::calls::{AgentBinding, PlaceOutcome};
 use crate::local::{
@@ -88,6 +91,9 @@ const CALL_AGENT_NAME: &str = "Call agent";
 const MAX_INSTRUCTION_CHARS: usize = 500;
 /// The ringing card's answers in the audit row.
 const RINGING_CARD_CLIENT: &str = "ringing card";
+/// Ended a call on the picture the phone's display program draws while the page hangs.
+#[cfg(unix)]
+const DISPLAY_PROGRAM_CLIENT: &str = "display program";
 /// Bounded wait for the contacts' first read, so a slow disk never delays pickup by the agent.
 const CONTACTS_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(750);
 
@@ -1921,7 +1927,7 @@ impl KernelRuntimeState {
         else {
             return;
         };
-        crate::calls::kiosk_screen::tell_ring_screen_drawn(&modem_call_id);
+        kiosk_screen::tell(&KioskWord::Drawn(modem_call_id));
         crate::logging::info_with_fields(
             "calls.card",
             "incoming_call drawn",
@@ -1930,6 +1936,132 @@ impl KernelRuntimeState {
                 "after_call_ms": drawn_at_ms.saturating_sub(call.started_at_ms),
             }),
         );
+    }
+
+    /// Keeps the phone's own display program told about the calls, and does what the person presses on its picture: that
+    /// picture stands while the page hangs.
+    #[cfg(unix)]
+    pub async fn follow_display_program(&self) {
+        let presses = match kiosk_screen::KioskPresses::listen() {
+            Ok(Some(presses)) => presses,
+            Ok(None) => return std::future::pending().await,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "calls.card",
+                    "a call cannot be answered on the display program's own picture",
+                    serde_json::json!({ "error": error.to_string() }),
+                );
+                return std::future::pending().await;
+            }
+        };
+        let changes = self.owned.calls.changes();
+        // None until the display program knows: it may remember calls of the kernel that ran before this one.
+        let mut told = None;
+        let mut hang_ups = tokio::task::JoinSet::new();
+        loop {
+            let seen = changes.sequence();
+            let calls = self.calls_for_display_program();
+            if told.as_ref() != Some(&calls) {
+                kiosk_screen::tell(&KioskWord::Calls(calls.clone()));
+                told = Some(calls);
+            }
+            let press = tokio::select! {
+                _ = changes.wait_for_change_after(seen) => continue,
+                // Its button waits for this word, also when the call could not be ended.
+                Some(_) = hang_ups.join_next() => {
+                    told = None;
+                    continue;
+                }
+                press = presses.next() => press,
+            };
+            let refused = match press {
+                Ok(KioskPress::Started) => {
+                    told = None;
+                    continue;
+                }
+                Ok(KioskPress::Answer(call_id)) => self.choose_on_ringing_card(&call_id, "answer"),
+                Ok(KioskPress::Decline(call_id)) => {
+                    self.choose_on_ringing_card(&call_id, "decline")
+                }
+                Ok(KioskPress::HangUp(call_id)) => {
+                    let state = self.clone();
+                    hang_ups.spawn(async move { state.hang_up_on_display_program(&call_id).await });
+                    continue;
+                }
+                Err(error) => Err(error.to_string()),
+            };
+            if let Err(error) = refused {
+                crate::logging::warn_with_fields(
+                    "calls.card",
+                    "a press on the display program's own picture did nothing",
+                    serde_json::json!({ "error": error }),
+                );
+            }
+            // Its buttons wait for this word, also when somebody else was quicker.
+            told = None;
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub async fn follow_display_program(&self) {
+        std::future::pending().await
+    }
+
+    #[cfg(unix)]
+    fn calls_for_display_program(&self) -> Vec<KioskCall> {
+        let calls = &self.owned.calls;
+        let shown = |call: CallSnapshot| {
+            if !matches!(call.state, CallState::RingingIn | CallState::Active) {
+                return None;
+            }
+            let (_, modem_call) = calls.modem_identity(&call.call_id)?;
+            Some(KioskCall {
+                card: self.owned.open_call_card_message(&card_id(&call.call_id)),
+                id: call.call_id,
+                modem_call,
+                name: call.contact_name,
+                number: call.number,
+                answered_at_ms: call.answered_at_ms,
+            })
+        };
+        calls.open_calls().into_iter().filter_map(shown).collect()
+    }
+
+    /// The same choice as a press on the page's ringing screen.
+    #[cfg(unix)]
+    fn choose_on_ringing_card(&self, call_id: &str, choice: &str) -> Result<(), String> {
+        self.owned.calls.mark_pending_remote_card(call_id, false);
+        self.owned
+            .resolve_attributed_terminal_runtime_interaction(
+                ACCESS_INTERACTION_SCOPE,
+                &card_id(call_id),
+                choice,
+                None,
+                Some(&self.owned.config_projection.local_owner_user_id()),
+                false,
+                Some(crate::local::KernelConnectionClass::Terminal),
+                None,
+            )
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    #[cfg(unix)]
+    async fn hang_up_on_display_program(&self, call_id: &str) {
+        let actor = CallActor::Person {
+            client: DISPLAY_PROGRAM_CLIENT.into(),
+        };
+        match self.owned.calls.hangup(call_id, actor).await {
+            Ok(call) => self.publish_calls(vec![call]).await,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "calls.card",
+                    "a call could not be ended from the display program's own picture",
+                    serde_json::json!({ "call_id": call_id, "error": error.to_string() }),
+                );
+                self.reconcile_calls(ModemSignal::Calls).await;
+            }
+        }
     }
 
     /// The ringing card: Answer or Decline, from any client of the owner. The first answer wins; the card closes
@@ -2015,6 +2147,8 @@ impl KernelRuntimeState {
             );
             // The name may have come while the card opened.
             state.name_ringing_card(&call_id);
+            // The display program shows its buttons while the card waits.
+            state.owned.calls.changes().record_change();
             drop(raising);
             let resolution = tokio::select! {
                 biased;
@@ -2413,6 +2547,7 @@ impl KernelRuntimeState {
                     () = self.repeat_failed_modem_searches() => {},
                     () = self.keep_call_agent_ready() => {},
                     () = self.publish_kernel_ended_calls() => {},
+                    () = self.follow_display_program() => {},
                 }
             }
             #[cfg(unix)]
@@ -2425,6 +2560,7 @@ impl KernelRuntimeState {
                     () = self.repeat_failed_modem_searches() => {},
                     () = self.keep_call_agent_ready() => {},
                     () = self.publish_kernel_ended_calls() => {},
+                    () = self.follow_display_program() => {},
                 }
             }
         }
