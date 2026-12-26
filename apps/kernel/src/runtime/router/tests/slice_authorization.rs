@@ -868,3 +868,309 @@ async fn owner_and_owners_own_agents_inner() {
         );
     }
 }
+
+#[test]
+fn row_2502_sudo_caller_and_target_gateway_on_behalf_of_rules() {
+    run_large_stack(row_2502_sudo_caller_and_target_gateway_on_behalf_of_rules_inner);
+}
+
+async fn row_2502_sudo_caller_and_target_gateway_on_behalf_of_rules_inner() {
+    let home = crate::test_support::TestWorktree::new("slice-auth-sudo-gateway");
+    let mut config = DaemonConfig::for_tests();
+    config.user_config_path = home.path().join("config.toml");
+    config.cloud_relay = Some(crate::config::PersistedCloudRelayProfile {
+        user_id: "owner-user".into(),
+        realm_id: "owner-realm".into(),
+        ..Default::default()
+    });
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router = CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+
+    let create = LocalDaemonRequest::CreateSlice(CreateSliceRequest {
+        source_slice_ref: None,
+        name: "sudo-slice".to_string(),
+        backend: crate::slice::SliceBackendKind::LocalDocker,
+        os: "linux".to_string(),
+        display_mode: crate::slice::SliceDisplayMode::Headed,
+        display_backend: Default::default(),
+        workspace_id: None,
+        worktree_id: None,
+        workspace_mount: None,
+        development: None,
+        worker_kernel_ref: None,
+        display_url: None,
+        provider_auth: Vec::new(),
+        from_saved_state: None,
+        base: Some(SliceCreateBase::Clean),
+    });
+    let mut owner_cmd = KernelCommand::from_local_request("create-sudo-slice", None, None, &create);
+    owner_cmd.caller = router
+        .local_terminal_caller(KernelCommandSource::LocalIpc, "owner-terminal")
+        .await;
+    router.dispatch(owner_cmd, create).await.unwrap();
+
+    // 1. Live /sudo turn for owner agent is admitted on allowed slice requests even with
+    // `metaagent_id: None` (matching `dispatch_sudo_request` and `unix_access::admit_frame`).
+    let (session_id, owner_agent_id, owner_run_id, guest_agent_id, guest_run_id) = {
+        let mut guard = app.lock().await;
+        let (session, owner_agent) = crate::app::KernelSessionService::new(&mut guard)
+            .create_session(home.session_request().with_owner_user_id("owner-user"))
+            .unwrap();
+        let owner_run = launch_test_provider(
+            &mut guard,
+            session.id(),
+            owner_agent.id(),
+            "dev-stub",
+            "dev-stub",
+            "model",
+        );
+        let mut guest_req = crate::agent::CreateAgentRequest::new(session.id(), "dev-stub")
+            .with_owner_user_id("owner-user");
+        guest_req.works_for_a_guest = true;
+        let guest_agent = guard.spawn_agent(guest_req).unwrap();
+        let guest_run = launch_test_provider(
+            &mut guard,
+            session.id(),
+            guest_agent.id(),
+            "dev-stub",
+            "dev-stub",
+            "model",
+        );
+        (
+            session.id().to_string(),
+            owner_agent.id().to_string(),
+            owner_run.id().to_string(),
+            guest_agent.id().to_string(),
+            guest_run.id().to_string(),
+        )
+    };
+    let attach_req = LocalDaemonRequest::AttachToSession(crate::local::AttachToSessionRequest {
+        session_id: session_id.clone(),
+        client_id: "owner-sudo-cli".into(),
+        capability_level: crate::attachment::ClientCapabilityLevel::FullTerminal,
+    });
+    let mut attach_cmd =
+        KernelCommand::from_local_request("attach-sudo-cli", None, None, &attach_req);
+    attach_cmd.caller = router
+        .local_terminal_caller(KernelCommandSource::LocalIpc, "owner-terminal")
+        .await;
+    let LocalDaemonResponse::SessionAttached { attachment } = router
+        .dispatch(attach_cmd, attach_req)
+        .await
+        .expect("attach client for sudo turn")
+    else {
+        panic!("expected SessionAttached");
+    };
+
+    let owner_sudo_id = "sudo:owner-live".to_string();
+    let guest_sudo_id = "sudo:guest-live".to_string();
+    {
+        let mut guard = app.lock().await;
+        for (agent_id, run_id, prompt_id, entry_id) in [
+            (
+                &owner_agent_id,
+                &owner_run_id,
+                "owner-sudo-prompt",
+                &owner_sudo_id,
+            ),
+            (
+                &guest_agent_id,
+                &guest_run_id,
+                "guest-sudo-prompt",
+                &guest_sudo_id,
+            ),
+        ] {
+            let prompt = crate::session::PromptQueueItem::new(
+                prompt_id,
+                attachment.id(),
+                agent_id,
+                "sudo turn",
+                crate::session::PromptStatus::Queued,
+            );
+            let crate::session::PromptSubmissionOutcome::Started { prompt: started } = guard
+                .prompt_owner_submit_prepared_prompt(&session_id, prompt, false)
+                .expect("start active prompt")
+            else {
+                panic!("expected Started");
+            };
+            let actual_prompt_id = started.id().to_string();
+            let session = guard.sessions().get_session(&session_id).unwrap();
+            assert!(router
+                .runtime_state()
+                .owned
+                .prompt_state_owner
+                .bind_sudo_turn(&session, agent_id, &actual_prompt_id, entry_id));
+            router
+                .runtime_state()
+                .owned
+                .sudo_turns
+                .lock()
+                .unwrap()
+                .insert(
+                    entry_id.clone(),
+                    crate::local::KernelSudoTurn {
+                        limit_grant: None,
+                        entry_id: entry_id.clone(),
+                        session_id: session_id.clone(),
+                        agent_id: agent_id.clone(),
+                        owner_user_id: "owner-user".into(),
+                        terminal_id: attachment.id().into(),
+                        requester: None,
+                        prompt_id: Some(actual_prompt_id),
+                        provider_run_id: Some(run_id.clone()),
+                        task_id: None,
+                        duration_minutes: 60,
+                        expires_at_ms: Some(crate::session::unix_epoch_ms() + 3_600_000),
+                        revision: 1,
+                        warning_sent: false,
+                        deadline: Some(
+                            std::time::Instant::now() + std::time::Duration::from_secs(3600),
+                        ),
+                        placement: None,
+                    },
+                );
+        }
+    }
+
+    let owner_sudo_caller = KernelCaller {
+        caller_id: owner_sudo_id,
+        caller_kind: KernelCallerKind::LocalClient,
+        user_id: None,
+        metaagent_id: None,
+        connection_class: Some(KernelConnectionClass::KernelAgent),
+        ..KernelCaller::for_source(&KernelCommandSource::LocalCli)
+    };
+    let list_req = LocalDaemonRequest::ListSlices(ListSlicesRequest);
+    let LocalDaemonResponse::SlicesListed { slices, .. } = router
+        .dispatch(
+            command_for(
+                KernelCommandSource::LocalCli,
+                owner_sudo_caller.clone(),
+                &list_req,
+            ),
+            list_req,
+        )
+        .await
+        .expect("live owner /sudo caller must be admitted on ListSlices")
+    else {
+        panic!("expected SlicesListed");
+    };
+    assert_eq!(slices.len(), 1);
+
+    let get_existing = LocalDaemonRequest::GetSlice(SliceRefRequest {
+        slice_ref: "sudo-slice".into(),
+        interactive: false,
+    });
+    assert!(
+        router
+            .dispatch(
+                command_for(
+                    KernelCommandSource::LocalCli,
+                    owner_sudo_caller,
+                    &get_existing,
+                ),
+                get_existing.clone(),
+            )
+            .await
+            .is_ok(),
+        "live owner /sudo caller must inspect sudo-slice"
+    );
+
+    // Guest-scoped or unknown /sudo callers are uniformly refused with no existence oracle.
+    let get_missing = LocalDaemonRequest::GetSlice(SliceRefRequest {
+        slice_ref: "no-such-slice".into(),
+        interactive: false,
+    });
+    for (label, id) in [
+        ("guest-sudo", guest_sudo_id),
+        ("unknown-sudo", "sudo:unknown".to_string()),
+    ] {
+        let caller = KernelCaller {
+            caller_id: id,
+            caller_kind: KernelCallerKind::LocalClient,
+            user_id: None,
+            metaagent_id: None,
+            connection_class: Some(KernelConnectionClass::KernelAgent),
+            ..KernelCaller::for_source(&KernelCommandSource::LocalCli)
+        };
+        let err_existing = router
+            .dispatch(
+                command_for(KernelCommandSource::LocalCli, caller.clone(), &get_existing),
+                get_existing.clone(),
+            )
+            .await
+            .expect_err(&format!("{label} must be refused on existing slice"))
+            .to_string();
+        let err_missing = router
+            .dispatch(
+                command_for(KernelCommandSource::LocalCli, caller, &get_missing),
+                get_missing.clone(),
+            )
+            .await
+            .expect_err(&format!("{label} must be refused on missing slice"))
+            .to_string();
+        assert_eq!(err_existing, err_missing, "{label} leaked slice existence");
+        assert!(
+            !err_existing.contains("sudo-slice") && !err_missing.contains("no-such-slice"),
+            "{label} echoed slice name: {err_existing}"
+        );
+        if label == "guest-sudo" {
+            assert!(
+                err_existing.contains("slice.authorize"),
+                "guest-sudo should be refused by slice.authorize, got: {err_existing}"
+            );
+        }
+    }
+
+    // 2. `is_live_owner_agent_for_slices` fails closed on `works_for_a_guest`.
+    assert!(!router
+        .runtime_state()
+        .is_live_owner_agent_for_slices(&guest_agent_id));
+
+    // 3. Target-side `authorize_on_behalf_of_request` refuses external grants on all three slice
+    // provider auth requests, while admitting `owner:`, `reach:`, and `sudo:` forwards.
+    let slice_auth_requests = [
+        LocalDaemonRequest::StartSliceProviderLogin(StartSliceProviderLoginRequest {
+            slice_ref: "sudo-slice".into(),
+            provider: "codex".into(),
+            account_profile: "default".into(),
+        }),
+        LocalDaemonRequest::ImportSliceProviderAuth(ImportSliceProviderAuthRequest {
+            slice_ref: "sudo-slice".into(),
+            provider: "codex".into(),
+            account_profile: "default".into(),
+        }),
+        LocalDaemonRequest::RemoveSliceProviderAuth(RemoveSliceProviderAuthRequest {
+            slice_ref: "sudo-slice".into(),
+            provider: "codex".into(),
+            account_profile: "default".into(),
+        }),
+    ];
+    let make_obo = |grant_id: &str| crate::local::OnBehalfOf {
+        origin_kernel: "origin-kernel".into(),
+        origin_name: None,
+        grant_id: grant_id.into(),
+        harness: "TestHarness".into(),
+        assistant: false,
+        person_asked: false,
+    };
+    for req in &slice_auth_requests {
+        let err = router
+            .runtime_state()
+            .authorize_on_behalf_of_request(&make_obo("grant-external-1"), req)
+            .expect_err("target gateway must refuse external slice auth request");
+        assert_eq!(
+            crate::runtime::kernel_access::Refusal::of(&err),
+            crate::runtime::kernel_access::Refusal::HumanOnly
+        );
+        for allowed_grant in ["owner:owner-user", "reach:run-1", "sudo:owner-live"] {
+            assert!(
+                router
+                    .runtime_state()
+                    .authorize_on_behalf_of_request(&make_obo(allowed_grant), req)
+                    .is_ok(),
+                "target gateway must admit {allowed_grant} on {req:?}"
+            );
+        }
+    }
+}

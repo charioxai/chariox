@@ -296,6 +296,7 @@ impl KernelRuntimeState {
         let assistant_allowed = on_behalf_of.assistant && assistant_allowed_request(request);
         let subject = format!("{}:{}", on_behalf_of.origin_kernel, on_behalf_of.grant_id);
         if carries_passkey(request)
+            || is_external_slice_auth_request(&on_behalf_of.grant_id, request)
             || (!assistant_allowed
                 && (grant_restricted_request(&on_behalf_of.grant_id, request) || kept_from_agents))
         {
@@ -681,11 +682,13 @@ fn provider_updates_need_only_the_owners_authority() {
     }
 }
 
-/// External agents (`ExternalAgent` grants, neither `reach:` nor `sudo:`) cannot perform slice
-/// provider authentication operations; checking this before dispatch avoids any slice-existence oracle.
+/// External agents (`ExternalAgent` grants, not `reach:`, `owner:`, or `sudo:`) cannot perform
+/// slice provider authentication operations; checking this before dispatch avoids any slice-existence
+/// oracle on both origin and target kernels.
 fn is_external_slice_auth_request(grant_id: &str, request: &LocalDaemonRequest) -> bool {
-    let owners_agent =
-        grant_id.starts_with(super::reach::REACH_PREFIX) || grant_id.starts_with("sudo:");
+    let owners_agent = grant_id.starts_with(super::reach::REACH_PREFIX)
+        || grant_id.starts_with(super::reach::OWNER_GRANT_PREFIX)
+        || grant_id.starts_with("sudo:");
     !owners_agent
         && matches!(
             request,

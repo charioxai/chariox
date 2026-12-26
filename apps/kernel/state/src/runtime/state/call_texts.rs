@@ -204,10 +204,17 @@ impl KernelRuntimeState {
         let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
             return false;
         };
-        !agent.archived()
-            && agent.remote_execution().is_none()
-            && self.acts_for_kernel_owner(agent.owner_user_id())
-            && !self.agent_sends_for_a_guest(agent.id())
+        if agent.archived()
+            || agent.works_for_a_guest()
+            || agent.remote_execution().is_some()
+            || !self.acts_for_kernel_owner(agent.owner_user_id())
+        {
+            return false;
+        }
+        let Ok(session) = self.owned.session_store.get_session(agent.session_id()) else {
+            return false;
+        };
+        !self.sends_for_a_guest(&session, &agent)
     }
 
     /// Whether an elevated request of an agent that sends for a guest is carried out now: what it starts is the guest's.

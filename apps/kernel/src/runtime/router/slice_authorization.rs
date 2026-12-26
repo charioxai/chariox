@@ -162,6 +162,18 @@ impl CommandRouter {
                 .acts_for_kernel_owner(&reach.owner_user_id)
                 && !self.runtime_state.agent_sends_for_a_guest(&reach.agent_id);
         }
+        if command.caller.caller_id.starts_with("sudo:") {
+            let Ok(turn) = self
+                .runtime_state
+                .sudo_window_bound(&command.caller.caller_id)
+            else {
+                return false;
+            };
+            return self
+                .runtime_state
+                .acts_for_kernel_owner(&turn.owner_user_id)
+                && !self.runtime_state.agent_sends_for_a_guest(&turn.agent_id);
+        }
         if command.caller.caller_id.starts_with("job-cli:") {
             // Owner-scoped local jobs receive `reach:job:<exec_id>`; raw `job-cli:` callers are
             // placed or non-owner jobs confined to their own Room.
