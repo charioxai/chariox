@@ -3,14 +3,82 @@
 // What the Room flyouts share to place and key a menu; a module of its own so the Sidebar's project flyout does not load the Room flyout.
 import type { KeyboardEvent as ReactKeyboardEvent } from "react"
 
+const MARGIN = 8
+const SUBMENU_GAP = 6
+const MIN_STACKED_HEIGHT = 120
+
+export interface FlyoutRect {
+  readonly left: number
+  readonly right: number
+  readonly top: number
+  readonly bottom: number
+}
+
 export function position(panel: HTMLElement, left: number, top: number, view: Window) {
-  const safeLeft = Number.isFinite(left) ? left : 8
-  const safeTop = Number.isFinite(top) ? top : 8
+  const safeLeft = Number.isFinite(left) ? left : MARGIN
+  const safeTop = Number.isFinite(top) ? top : MARGIN
   // Batch both dimension reads before writing inline styles so flyout placement never triggers read-write-read layout thrash.
   const panelWidth = panel.offsetWidth
   const panelHeight = panel.offsetHeight
-  const nextLeft = `${Math.max(8, Math.min(Math.max(8, view.innerWidth - panelWidth - 8), safeLeft))}px`
-  const nextTop = `${Math.max(8, Math.min(Math.max(8, view.innerHeight - panelHeight - 8), safeTop))}px`
+  const nextLeft = `${Math.max(MARGIN, Math.min(Math.max(MARGIN, view.innerWidth - panelWidth - MARGIN), safeLeft))}px`
+  const nextTop = `${Math.max(MARGIN, Math.min(Math.max(MARGIN, view.innerHeight - panelHeight - MARGIN), safeTop))}px`
+  if (panel.style.left !== nextLeft) panel.style.left = nextLeft
+  if (panel.style.top !== nextTop) panel.style.top = nextTop
+}
+
+/**
+ * Places a submenu beside its parent panel when either side fits inside the viewport.
+ * On narrow viewports where neither side has room without overlapping the parent menu, stacks the
+ * submenu below (or above) the parent instead of clamping horizontally on top of its items.
+ */
+export function positionSubmenu(
+  panel: HTMLElement,
+  parent: FlyoutRect,
+  targetTop: number,
+  view: Window,
+  avoid: FlyoutRect = parent,
+) {
+  const panelWidth = panel.offsetWidth
+  const panelHeight = panel.style.maxHeight ? Math.max(panel.offsetHeight, panel.scrollHeight) : panel.offsetHeight
+  const fitsRight = parent.right + SUBMENU_GAP + panelWidth <= view.innerWidth - MARGIN
+  const fitsLeft = parent.left - SUBMENU_GAP - panelWidth >= MARGIN
+
+  let left: number
+  let top: number
+  let maxHeight = ""
+
+  if (fitsRight) {
+    left = parent.right + SUBMENU_GAP
+    top = targetTop
+  } else if (fitsLeft) {
+    left = parent.left - SUBMENU_GAP - panelWidth
+    top = targetTop
+  } else {
+    left = parent.left
+    const belowTop = avoid.bottom + SUBMENU_GAP
+    const belowSpace = Math.max(0, view.innerHeight - MARGIN - belowTop)
+    const aboveSpace = Math.max(0, avoid.top - SUBMENU_GAP - MARGIN)
+    if (panelHeight <= belowSpace) {
+      top = belowTop
+    } else if (panelHeight <= aboveSpace) {
+      top = avoid.top - SUBMENU_GAP - panelHeight
+    } else if (belowSpace >= aboveSpace && belowSpace >= MIN_STACKED_HEIGHT) {
+      top = belowTop
+      maxHeight = `${Math.floor(belowSpace)}px`
+    } else if (aboveSpace >= MIN_STACKED_HEIGHT) {
+      top = MARGIN
+      maxHeight = `${Math.floor(aboveSpace)}px`
+    } else {
+      top = belowSpace >= aboveSpace ? belowTop : MARGIN
+    }
+  }
+
+  const effectiveHeight = maxHeight ? Math.min(panelHeight, Number.parseFloat(maxHeight)) : panelHeight
+  const safeLeft = Number.isFinite(left) ? left : MARGIN
+  const safeTop = Number.isFinite(top) ? top : MARGIN
+  const nextLeft = `${Math.max(MARGIN, Math.min(Math.max(MARGIN, view.innerWidth - panelWidth - MARGIN), safeLeft))}px`
+  const nextTop = `${Math.max(MARGIN, Math.min(Math.max(MARGIN, view.innerHeight - effectiveHeight - MARGIN), safeTop))}px`
+  if (panel.style.maxHeight !== maxHeight) panel.style.maxHeight = maxHeight
   if (panel.style.left !== nextLeft) panel.style.left = nextLeft
   if (panel.style.top !== nextTop) panel.style.top = nextTop
 }

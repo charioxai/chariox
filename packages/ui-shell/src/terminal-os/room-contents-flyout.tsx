@@ -5,7 +5,7 @@ import { useHeadStyle, warmHeadStyle } from "./head-style.js"
 
 warmHeadStyle("project-flyout", projectFlyoutStyles)
 import { useMenuKeys } from "./use-choice-menu.js"
-import { moveMenuFocus, position } from "./flyout-position.js"
+import { moveMenuFocus, position, positionSubmenu } from "./flyout-position.js"
 import { reportUiError } from "./ui-error.js"
 // The prototype's Room-tile flyout: its contents branches live beside the tile.
 import { KernelStatus } from "./kernel-status.js"
@@ -80,13 +80,18 @@ export const RoomContentsFlyout = memo(function RoomContentsFlyout({ navigator, 
       position(panel, rect.right + 7, rect.top, view)
       if (secondary.current && branch) {
         const parent = panel.getBoundingClientRect(), target = branch.anchor.getBoundingClientRect()
-        const left = parent.right + secondary.current.offsetWidth + 6 <= view.innerWidth - 8 ? parent.right + 6 : parent.left - secondary.current.offsetWidth - 6
-        position(secondary.current, left, target.top, view)
+        positionSubmenu(secondary.current, parent, target.top, view)
       }
       if (tertiary.current && secondary.current && details) {
+        const primaryRect = panel.getBoundingClientRect()
         const parent = secondary.current.getBoundingClientRect(), target = details.anchor.getBoundingClientRect()
-        const left = parent.right + tertiary.current.offsetWidth + 6 <= view.innerWidth - 8 ? parent.right + 6 : parent.left - tertiary.current.offsetWidth - 6
-        position(tertiary.current, left, target.top, view)
+        const avoid = {
+          left: Math.min(primaryRect.left, parent.left),
+          right: Math.max(primaryRect.right, parent.right),
+          top: Math.min(primaryRect.top, parent.top),
+          bottom: Math.max(primaryRect.bottom, parent.bottom),
+        }
+        positionSubmenu(tertiary.current, parent, target.top, view, avoid)
       }
     }
     const schedulePlace = () => {
