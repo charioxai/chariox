@@ -54,7 +54,8 @@ export const agentsPanelStyles = `
 .terminal-os .agents-row .room-agent-state .agent-dot { grid-area: 1 / 1; justify-self: center; }
 .terminal-os .agents-row .room-agent-secondary[data-no-provider="true"] { grid-template-columns: minmax(0, 1fr); }
 .terminal-os .agents-row .room-agent-secondary[data-no-provider="true"] .room-agent-provider { display: none; }
-.terminal-os .agents-row .room-agent-route { display: grid; align-items: center; }
+.terminal-os .agents-row .room-agent-secondary[data-empty="true"] { display: none; }
+.terminal-os .agents-row .room-agent-route { display: grid; min-width: 0; align-items: center; }
 .terminal-os .agents-wait-line { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
 .terminal-os .room-agent-row .agents-wait-line { margin-left: 0; }
 .terminal-os .agents-row .kernel-status-dot { width: var(--size-7); height: var(--size-7); }
