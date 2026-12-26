@@ -2557,3 +2557,140 @@ fn a_room_agent_cannot_open_a_page_in_the_persons_browser() {
         assert!(screen.events.try_recv().is_err());
     });
 }
+
+#[test]
+fn row_2493_locked_phone_shows_page_opened_for_person_once_and_keeps_own_work_in_background() {
+    run_in_large_stack(async {
+        let world = world_of(true);
+        let state = world.router.runtime_state();
+        let root = person_browser(&world);
+        world.person_prompts("relay-client-7").await;
+
+        // 1. Phone is locked (no UI surface registered). Assistant opens a page for its OWN work
+        // via direct chariox.kernel_browser (not app.open with url): unlocking must keep it in the background.
+        state.device_services().set_shell_lock_for_test(true);
+        let (own_ok, own_payload) = world
+            .tool(
+                "chariox.kernel_browser",
+                json!({"command": {"op": "open", "url": "https://own-work.example/"}}),
+            )
+            .await;
+        assert!(own_ok, "direct kernel_browser open succeeds while locked: {own_payload}");
+        assert_eq!(own_payload["shown_on_screen"], false, "{own_payload}");
+
+        state.device_services().set_shell_lock_for_test(false);
+        let (mut unlocked_own, surface_own) = world.surface("sub-own", "relay-client-7", "Phone");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), unlocked_own.events.recv())
+                .await
+                .is_err(),
+            "pages the assistant opened for its own work while locked must stay in the background after unlock"
+        );
+        state
+            .ui_surfaces()
+            .unregister(&owners_client("relay-client-7"), &surface_own)
+            .unwrap();
+        drop(unlocked_own);
+
+        // 2. Phone locks again. Now assistant explicitly opens a page FOR THE PERSON via app.open {app:"browser", url}.
+        state.device_services().set_shell_lock_for_test(true);
+        let (ok, payload) = assistant_asks_for_a_page(&world).await;
+        assert!(
+            ok,
+            "opening a page for the person while locked must succeed and defer reveal until unlock: {payload}"
+        );
+        assert!(root.join("opened").exists());
+        assert_eq!(payload["value"]["will_show_on_unlock"], true, "{payload}");
+
+        // Person unlocks the phone -> UI surface registers (with browser.tab_show + app.open) -> exact opened tab is shown ONCE.
+        state.device_services().set_shell_lock_for_test(false);
+        let phone_client = owners_client("relay-client-7");
+        let phone_regs: Vec<_> = catalogue()
+            .iter()
+            .filter(|a| matches!(a.name.as_str(), "browser.tab_show" | "app.open"))
+            .cloned()
+            .collect();
+        let mut unlocked = state
+            .ui_surfaces()
+            .open_stream("sub-unlock-1", &phone_client, "key-unlock-1")
+            .unwrap();
+        let surface1 = state
+            .ui_surfaces()
+            .register(
+                &phone_client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-unlock-1".into(),
+                    name: "Phone".into(),
+                    kind: UiSurfaceKind::Phone,
+                    registrations: phone_regs.clone(),
+                    state: json!({"focused_at_ms": 100}),
+                    resume_surface_id: None,
+                },
+            )
+            .unwrap();
+        let event = tokio::time::timeout(Duration::from_secs(5), unlocked.events.recv())
+            .await
+            .expect("unlocking phone must show the page opened for the person")
+            .expect("unlocked stream receives ui action");
+        let (call_id, action, input) = match event {
+            KernelEvent::UiActionRequested {
+                call_id,
+                action,
+                input,
+                ..
+            } => (call_id, action, input),
+            other => panic!("expected UiActionRequested on unlock, got {other:?}"),
+        };
+        let daemon_id = state.owned.config_projection.snapshot().daemon_id;
+        assert_eq!(action, "browser.tab_show");
+        assert_eq!(
+            input,
+            json!({"tab_id": "host-tab-page", "machine": daemon_id}),
+            "must reveal the exact tab opened for the person"
+        );
+        state
+            .ui_surfaces()
+            .answer(
+                &phone_client,
+                AnswerUiActionRequest {
+                    call_id,
+                    ok: true,
+                    value: Some(json!({"opened": "browser", "tab_id": "host-tab-page"})),
+                    code: None,
+                    message: None,
+                },
+            )
+            .unwrap();
+
+        // Locking and unlocking again must NOT show the page a second time.
+        state
+            .ui_surfaces()
+            .unregister(&phone_client, &surface1)
+            .unwrap();
+        drop(unlocked);
+        let mut unlocked2 = state
+            .ui_surfaces()
+            .open_stream("sub-unlock-2", &phone_client, "key-unlock-2")
+            .unwrap();
+        let _surface2 = state
+            .ui_surfaces()
+            .register(
+                &phone_client,
+                RegisterUiSurfaceRequest {
+                    subscription_request_id: "sub-unlock-2".into(),
+                    name: "Phone".into(),
+                    kind: UiSurfaceKind::Phone,
+                    registrations: phone_regs,
+                    state: json!({"focused_at_ms": 200}),
+                    resume_surface_id: None,
+                },
+            )
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(400), unlocked2.events.recv())
+                .await
+                .is_err(),
+            "the page must be shown once, never again on a subsequent unlock"
+        );
+    });
+}
