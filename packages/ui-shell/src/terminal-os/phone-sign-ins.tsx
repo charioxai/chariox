@@ -69,6 +69,7 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
   const phone = useMemo(() => startPhoneSignIns(request => navigator.requestKernel(kernelId, request)), [navigator, kernelId])
   const [state, setState] = useState<PhoneSignInsState | null>(null)
   const [step, setStep] = useState<Step | null>(null)
+  const [notLinked, setNotLinked] = useState(false)
   const [unread, setUnread] = useState<string | null>(null)
   const [problem, setProblem] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
@@ -78,10 +79,15 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
   const look = useCallback(async (): Promise<PhoneSignInsState | null> => {
     try {
       const next = await phone.status()
-      if (shown.current) { setState(next); setUnread(null) }
+      if (shown.current) { setState(next); setNotLinked(false); setUnread(null) }
       return next
     } catch (error) {
-      if (shown.current) setUnread(phoneSignInsRefusal(error).text)
+      if (shown.current) {
+        const refusal = phoneSignInsRefusal(error)
+        setNotLinked(refusal.notLinked)
+        if (refusal.notLinked) setState(null)
+        setUnread(refusal.text)
+      }
       return null
     }
   }, [phone])
@@ -160,6 +166,8 @@ const ThisPhoneSignsIn = memo(function ThisPhoneSignsIn({ navigator, kernelId, p
     await look()
     return { at: "code" }
   })
+
+  if (notLinked && !step) return null
 
   return (
     <div className="phone-sign-ins" data-phone-sign-ins>

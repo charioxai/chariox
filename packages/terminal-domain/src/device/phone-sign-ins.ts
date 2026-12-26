@@ -55,7 +55,7 @@ export function startPhoneSignIns(send: (request: Record<string, unknown>) => Pr
  * Why a request did not work. `unsure`: it was sent and no answer came, so it may have worked.
  * `noAnswer`: nobody said yes or no, so asking again can help.
  */
-export function phoneSignInsRefusal(error: unknown): { readonly unsure: boolean; readonly noAnswer: boolean; readonly text: string } {
+export function phoneSignInsRefusal(error: unknown): { readonly notLinked: boolean; readonly unsure: boolean; readonly noAnswer: boolean; readonly text: string } {
   const { code, text } = deviceRefusal(error, "This phone did not answer. Nothing was approved.")
-  return { unsure: code === "sign_ins_unsure", noAnswer: code === null || ["sign_ins_unsure", "sign_ins_offline", "sign_ins_server_down"].includes(code), text }
+  return { notLinked: code === "sign_ins_not_linked", unsure: code === "sign_ins_unsure", noAnswer: code === null || ["sign_ins_unsure", "sign_ins_offline", "sign_ins_server_down"].includes(code), text }
 }
