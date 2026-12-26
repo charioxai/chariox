@@ -124,6 +124,7 @@ pub fn delivery_kind(operation: &Operation) -> Option<&'static str> {
         | Operation::ProcessExited { .. }
         | Operation::ProcessTimedOut { .. } => Some("process_occurrence"),
         Operation::SourceOutcome { .. }
+        | Operation::PeerTurnEnded { .. }
         | Operation::DelegateUnavailable { .. }
         | Operation::ClaimTaskPublication {
             terminal: Some(_), ..
