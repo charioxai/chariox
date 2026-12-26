@@ -1326,8 +1326,12 @@ pub struct StoredProviderAccountProfile {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferredAccountOrigin {
-    source_kernel_id: String,
-    source_profile_id: String,
+    pub source_kernel_id: String,
+    pub source_profile_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_account_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_machine_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -2562,6 +2566,19 @@ impl ProviderAccountProfileRegistry {
                 ),
             ));
         }
+        let antigravity_account_id = locator.antigravity_account_id();
+        if let Some(existing) = antigravity_account_id
+            .as_deref()
+            .and_then(|id| document.antigravity_account(owner_user_id, id))
+        {
+            return Err(registry_error(
+                "link account profile",
+                format!(
+                    "This is the same Antigravity account as `{}`. Use that account instead.",
+                    existing.public.label
+                ),
+            ));
+        }
         let (label, label_source) =
             resolved_new_profile_label(&document, owner_user_id, provider, label)?;
         ensure_unique_label(&document, owner_user_id, provider, &label)?;
@@ -3584,15 +3601,12 @@ impl ProviderAccountProfileRegistry {
         };
         let public = &stored.public;
         let never_signed_in = match public.auth_state {
-            ProviderAccountAuthState::NotConfigured => stored.signed_in_once != Some(true),
-            ProviderAccountAuthState::Unknown | ProviderAccountAuthState::Error => {
-                stored.signed_in_once == Some(false)
-            }
+            ProviderAccountAuthState::NotConfigured
+            | ProviderAccountAuthState::Unknown
+            | ProviderAccountAuthState::Error => stored.signed_in_once != Some(true),
             ProviderAccountAuthState::Authenticated | ProviderAccountAuthState::Expired => false,
         };
         Ok(never_signed_in
-            && !public.is_default
-            && public.origin == ProviderAccountProfileOrigin::CharioxCreated
             && !stored.materialized_replica
             && public.identity_summary.is_none()
             && public.plan.is_none()
@@ -3960,6 +3974,8 @@ impl ProviderAccountProfileRegistry {
         stored.transferred_from = Some(TransferredAccountOrigin {
             source_kernel_id: source_kernel_id.to_string(),
             source_profile_id: source_profile_id.to_string(),
+            source_account_label: None,
+            source_machine_label: None,
         });
         if let Err(error) = self.persist_locked(&document) {
             *document = original;
@@ -5111,18 +5127,40 @@ fn refresh_automatic_label(
     previous_identity: Option<&str>,
 ) -> bool {
     let profile = &document.profiles[index];
-    let Some(source) = profile.label_source.filter(|source| source.is_automatic()) else {
+    let is_legacy_copy_label =
+        account_copy::is_generated_copy_label(&profile.public.label, &profile.public.profile_id);
+    let source = if is_legacy_copy_label {
+        ProviderAccountLabelSource::AutomaticAlias
+    } else if let Some(source) = profile.label_source.filter(|source| source.is_automatic()) {
+        source
+    } else {
         return false;
     };
     let Some(base) = identity_label_base(profile.public.identity_summary.as_deref()) else {
         return false;
     };
-    if source == ProviderAccountLabelSource::AutomaticIdentity
+    if !is_legacy_copy_label
+        && source == ProviderAccountLabelSource::AutomaticIdentity
         && identity_label_base(previous_identity)
             .is_some_and(|previous| previous.eq_ignore_ascii_case(base))
     {
         return false;
     }
+    let machine_label = profile
+        .transferred_from
+        .as_ref()
+        .and_then(|origin| origin.source_machine_label.as_deref())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let desired = if let Some(machine) = machine_label {
+        account_copy::format_copied_account_label(
+            Some(base),
+            Some(machine),
+            &profile.public.provider,
+        )
+    } else {
+        base.to_string()
+    };
     let (owner_user_id, provider) = (&profile.public.owner_user_id, &profile.public.provider);
     let label_taken = |candidate: &str| {
         document.profiles.iter().enumerate().any(|(other, stored)| {
@@ -5132,10 +5170,10 @@ fn refresh_automatic_label(
                 && stored.public.label.eq_ignore_ascii_case(candidate)
         })
     };
-    let mut label = base.to_string();
+    let mut label = desired.clone();
     let mut suffix = 2_u64;
     while label_taken(&label) {
-        label = format!("{base}-{suffix}");
+        label = format!("{desired}-{suffix}");
         suffix += 1;
     }
     document.profiles[index].public.label = label;
@@ -5469,10 +5507,22 @@ fn take_registration(
 ) -> StoredProviderAccountProfile {
     let removed = document.profiles.remove(index);
     if removed.public.is_default {
-        if let Some(next) = document.profiles.iter_mut().find(|profile| {
-            profile.public.owner_user_id == owner_user_id && profile.public.provider == provider
-        }) {
-            next.public.is_default = true;
+        let next_index = document
+            .profiles
+            .iter()
+            .position(|profile| {
+                profile.public.owner_user_id == owner_user_id
+                    && profile.public.provider == provider
+                    && profile.public.auth_state == ProviderAccountAuthState::Authenticated
+            })
+            .or_else(|| {
+                document.profiles.iter().position(|profile| {
+                    profile.public.owner_user_id == owner_user_id
+                        && profile.public.provider == provider
+                })
+            });
+        if let Some(next_index) = next_index {
+            document.profiles[next_index].public.is_default = true;
         }
     }
     removed
@@ -11295,6 +11345,248 @@ mod tests {
             error.to_string(),
             "This Google account is already signed in as antigravity-test1. Use a different Google account."
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn row2512_same_antigravity_account_under_multiple_names_is_shown_as_one() {
+        let (root, registry) = fixture();
+        let write_project_id = |profile_id: &str, project_id: &str| {
+            let env = registry
+                .resolve_environment("owner-a", "antigravity", profile_id)
+                .unwrap();
+            let gemini_dir = PathBuf::from(
+                env.get(crate::provider::ANTIGRAVITY_GEMINI_DIR_ENV)
+                    .unwrap(),
+            );
+            let cache_dir = gemini_dir.join("antigravity-acp").join("cache");
+            fs::create_dir_all(&cache_dir).unwrap();
+            fs::write(cache_dir.join("default_project_id.txt"), project_id).unwrap();
+        };
+
+        let first = registry
+            .create_managed("owner-a", "antigravity", "Alice Work")
+            .unwrap();
+        let second = registry
+            .create_managed("owner-a", "antigravity", "Alice Duplicate")
+            .unwrap();
+        let third = registry
+            .create_managed("owner-a", "antigravity", "Alice Third")
+            .unwrap();
+        let bob = registry
+            .create_managed("owner-a", "antigravity", "Bob Separate")
+            .unwrap();
+
+        write_project_id(&first.profile_id, "companion-alice-2512\n");
+        write_project_id(&second.profile_id, "companion-alice-2512\n");
+        write_project_id(&third.profile_id, "default-cli-project\n");
+        write_project_id(&bob.profile_id, "default-cli-project\n");
+
+        // Simulate three pre-existing entries belonging to the same Antigravity account
+        // (matching transitively via project ID and email) plus one distinct account.
+        {
+            let mut document = registry.write_document().unwrap();
+            for stored in &mut document.profiles {
+                if stored.public.profile_id == first.profile_id {
+                    stored.public.auth_state = ProviderAccountAuthState::Authenticated;
+                    stored.public.identity_summary = Some("alice@invented.test".into());
+                    stored.antigravity_account_id = Some("companion-alice-2512".into());
+                } else if stored.public.profile_id == second.profile_id {
+                    stored.public.auth_state = ProviderAccountAuthState::Authenticated;
+                    stored.public.label = "Copied account 41a700be".into();
+                    stored.public.profile_id = "copy-41a700be1111222233334444".into();
+                    stored.antigravity_account_id = Some("companion-alice-2512".into());
+                } else if stored.public.profile_id == third.profile_id {
+                    stored.public.auth_state = ProviderAccountAuthState::Authenticated;
+                    stored.public.identity_summary = Some("Alice@Invented.Test".into());
+                } else if stored.public.profile_id == bob.profile_id {
+                    stored.public.auth_state = ProviderAccountAuthState::Authenticated;
+                    stored.public.identity_summary = Some("bob@invented.test".into());
+                }
+            }
+            registry.persist_locked(&document).unwrap();
+        }
+
+        let listed = registry.list("owner-a", Some("antigravity")).unwrap();
+        assert_eq!(
+            listed.len(),
+            2,
+            "three entries for Alice plus one for Bob must collapse to two visible accounts: {listed:?}"
+        );
+        let alice = listed
+            .iter()
+            .find(|p| p.identity_summary.as_deref() == Some("alice@invented.test"))
+            .expect("Alice visible once");
+        assert_eq!(alice.label, "Alice Work");
+        assert!(listed.iter().any(|p| p.label == "Bob Separate"));
+
+        // Renaming the collapsed account updates its displayed name.
+        let renamed = registry
+            .rename("owner-a", "antigravity", &alice.profile_id, "Alice Primary")
+            .unwrap();
+        assert_eq!(renamed.label, "Alice Primary");
+        let after_rename = registry.list("owner-a", Some("antigravity")).unwrap();
+        assert_eq!(after_rename.len(), 2);
+        assert!(after_rename.iter().any(|p| p.label == "Alice Primary"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn row2512_copied_account_carries_account_and_machine_names_and_upgrades_legacy_label() {
+        assert_eq!(
+            account_copy::format_copied_account_label(
+                Some("Alice"),
+                Some("Work Mac"),
+                "antigravity",
+            ),
+            "Alice (Work Mac)"
+        );
+        assert_eq!(
+            account_copy::format_copied_account_label(
+                Some("Alice (Work Mac)"),
+                Some("Work Mac"),
+                "antigravity",
+            ),
+            "Alice (Work Mac)"
+        );
+        assert_eq!(
+            account_copy::format_copied_account_label(None, Some("Work Mac"), "antigravity"),
+            "Antigravity (Work Mac)"
+        );
+
+        let (root, registry) = fixture();
+        let entry = registry
+            .create_managed("owner-a", "antigravity", "placeholder")
+            .unwrap();
+        let copy_id = "copy-41a700be0011223344556677";
+        {
+            let mut document = registry.write_document().unwrap();
+            let stored = document
+                .profiles
+                .iter_mut()
+                .find(|p| p.public.profile_id == entry.profile_id)
+                .unwrap();
+            stored.public.profile_id = copy_id.into();
+            stored.public.label = "Copied account 41a700be".into();
+            stored.label_source = Some(ProviderAccountLabelSource::Explicit);
+            stored.transferred_from = Some(TransferredAccountOrigin {
+                source_kernel_id: "kernel-source".into(),
+                source_profile_id: "src-1".into(),
+                source_account_label: None,
+                source_machine_label: None,
+            });
+            registry.persist_locked(&document).unwrap();
+        }
+        assert!(account_copy::is_generated_copy_label(
+            "Copied account 41a700be",
+            copy_id,
+        ));
+
+        // Applying origin metadata replaces the legacy hex placeholder with account + machine name.
+        assert!(registry
+            .apply_copied_account_labels(
+                "owner-a",
+                "antigravity",
+                copy_id,
+                Some("Alice"),
+                Some("Falkenstein 28"),
+            )
+            .unwrap());
+        let updated = registry.get("owner-a", "antigravity", copy_id).unwrap();
+        assert_eq!(updated.label, "Alice (Falkenstein 28)");
+
+        // Even without source_account_label, observing an identity upgrades a legacy label using source_machine_label.
+        let legacy2 = registry
+            .create_managed("owner-a", "antigravity", "placeholder-2")
+            .unwrap();
+        let copy_id2 = "copy-99bbccdd0011223344556677";
+        {
+            let mut document = registry.write_document().unwrap();
+            let stored = document
+                .profiles
+                .iter_mut()
+                .find(|p| p.public.profile_id == legacy2.profile_id)
+                .unwrap();
+            stored.public.profile_id = copy_id2.into();
+            stored.public.label = "Copied account 99bbccdd".into();
+            stored.label_source = Some(ProviderAccountLabelSource::Explicit);
+            stored.transferred_from = Some(TransferredAccountOrigin {
+                source_kernel_id: "kernel-source".into(),
+                source_profile_id: "src-2".into(),
+                source_account_label: None,
+                source_machine_label: Some("Studio Mac".into()),
+            });
+            registry.persist_locked(&document).unwrap();
+        }
+        let observed = registry
+            .update_observation(
+                "owner-a",
+                "antigravity",
+                copy_id2,
+                ProviderAccountAuthState::Authenticated,
+                Some("carol@invented.test".into()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(observed.label, "carol (Studio Mac)");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn row2512_unsigned_in_entry_is_removable_and_promotes_signed_in_default() {
+        let (root, registry) = fixture();
+        let unsigned = registry
+            .create_managed("owner-a", "antigravity", "Empty Default")
+            .unwrap();
+        let signed = registry
+            .create_managed("owner-a", "antigravity", "Signed Alice")
+            .unwrap();
+        registry
+            .update_observation(
+                "owner-a",
+                "antigravity",
+                &signed.profile_id,
+                ProviderAccountAuthState::Authenticated,
+                Some("alice@invented.test".into()),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        // Force legacy unknown state with signed_in_once: None on default unsigned entry.
+        {
+            let mut document = registry.write_document().unwrap();
+            let stored = document
+                .profiles
+                .iter_mut()
+                .find(|p| p.public.profile_id == unsigned.profile_id)
+                .unwrap();
+            stored.public.is_default = true;
+            stored.public.auth_state = ProviderAccountAuthState::Unknown;
+            stored.signed_in_once = None;
+            registry.persist_locked(&document).unwrap();
+        }
+        assert!(
+            registry
+                .is_failed_sign_in_trial("owner-a", "antigravity", &unsigned.profile_id)
+                .unwrap(),
+            "unsigned-in entry must be removable as a failed sign-in trial"
+        );
+        assert!(
+            !registry
+                .is_failed_sign_in_trial("owner-a", "antigravity", &signed.profile_id)
+                .unwrap(),
+            "authenticated entry must not be treated as unsigned-in"
+        );
+        registry
+            .remove_registration("owner-a", "antigravity", &unsigned.profile_id)
+            .unwrap();
+        let remaining = registry.list("owner-a", Some("antigravity")).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].profile_id, signed.profile_id);
+        assert!(remaining[0].is_default);
         let _ = fs::remove_dir_all(root);
     }
 }

@@ -2,8 +2,28 @@ use super::result::meta_command_error;
 use super::*;
 
 pub(super) fn account_copy_request(tokens: &[String]) -> Result<LocalDaemonRequest, DaemonError> {
-    let usage = "provider accounts copy-offers | provider accounts <copy-from|copy-to> <provider> <profile> <kernel-id> <key-thumbprint> <operation-id> [--replace]";
+    let usage = "provider accounts list [provider] | provider accounts remove <provider> <profile> | provider accounts copy-offers | provider accounts <copy-from|copy-to> <provider> <profile> <kernel-id> <key-thumbprint> <operation-id> [--replace]";
     match tokens {
+        [_, accounts, verb] if accounts == "accounts" && verb == "list" => {
+            Ok(LocalDaemonRequest::ListProviderAccountProfiles(
+                crate::local::ListProviderAccountProfilesRequest { provider: None },
+            ))
+        }
+        [_, accounts, verb, provider] if accounts == "accounts" && verb == "list" => {
+            Ok(LocalDaemonRequest::ListProviderAccountProfiles(
+                crate::local::ListProviderAccountProfilesRequest {
+                    provider: Some(provider.clone()),
+                },
+            ))
+        }
+        [_, accounts, verb, provider, profile] if accounts == "accounts" && verb == "remove" => {
+            Ok(LocalDaemonRequest::RemoveProviderAccountProfile(
+                crate::local::api::RemoveProviderAccountProfileRequest {
+                    provider: provider.clone(),
+                    account_profile: profile.clone(),
+                },
+            ))
+        }
         [_, accounts, verb] if accounts == "accounts" && verb == "copy-offers" => {
             Ok(LocalDaemonRequest::ListProviderAccountCopyOffers(
                 crate::local::ListProviderAccountCopyOffersRequest {},

@@ -324,8 +324,18 @@ fn summarize_meta_command_response(
                 "label": profile.label,
                 "is_default": profile.is_default,
                 "auth_state": profile.auth_state,
+                "identity_summary": profile.identity_summary,
                 "plan": profile.plan,
             })).collect::<Vec<_>>(),
+        }),
+        LocalDaemonResponse::ProviderAccountProfileRemoved { profile } => serde_json::json!({
+            "type": "ProviderAccountProfileRemoved",
+            "profile": {
+                "provider": profile.provider,
+                "profile_id": profile.profile_id,
+                "label": profile.label,
+                "auth_state": profile.auth_state,
+            },
         }),
         LocalDaemonResponse::WorkflowCreated { workflow, .. } => serde_json::json!({
             "type": "WorkflowCreated",
