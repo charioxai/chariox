@@ -224,6 +224,11 @@ ${shell} .agent-pane.pane-active {
     filter: var(--frost);
     pointer-events: none;
   }
+  ${frosted} .desktop-home[inert] + .window-layer::before {
+    background: var(--wall-frosted), var(--desktop);
+    background-attachment: fixed;
+    filter: none;
+  }
   ${shell} .desktop-home[inert] + .window-layer > .window-frame:not([data-floating]) { backdrop-filter: none; }
   .terminal-os[data-look="original"] .shell {
     ${wall("radial-gradient(ellipse 32% 20% at 40% 34%, color-mix(in srgb, var(--tint) 48%, transparent) 35%, transparent), ")}
