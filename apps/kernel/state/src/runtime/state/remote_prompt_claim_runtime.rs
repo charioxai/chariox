@@ -942,8 +942,8 @@ impl KernelRuntimeState {
     async fn lost_remote_turn_summary(&self, binding: &crate::agent::RemoteAgentBinding) -> String {
         let machine = self.resolve_remote_machine_display_name(binding).await;
         match machine.as_deref() {
-            Some(name) => format!("{name} restarted during this turn"),
-            None => "The other machine restarted during this turn".to_string(),
+            Some(name) => format!("{name} lost this turn"),
+            None => "The other machine lost this turn".to_string(),
         }
     }
 

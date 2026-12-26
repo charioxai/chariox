@@ -565,9 +565,9 @@ fn a_lost_turn_notice_names_the_restarted_machine_instead_of_its_kernel_id() {
         fixture.finish().await;
         assert!(
             joined.contains(
-                "Studio Mac restarted during this turn. The turn may have partly run; Chariox did not run it again"
+                "Studio Mac lost this turn. The turn may have partly run; Chariox did not run it again"
             ),
-            "lost turn notice must name the restarted machine cleanly: {joined:?}"
+            "lost turn notice must name the other machine cleanly: {joined:?}"
         );
         assert!(
             !joined.contains("skills-stale-worker") && !joined.contains("skills-stale-machine"),
@@ -619,8 +619,8 @@ fn a_lost_turn_notice_refreshes_the_machine_name_from_the_relay_when_not_cached(
         fixture.finish().await;
         assert!(
             joined.ends_with(
-                " restarted during this turn. The turn may have partly run; Chariox did not run it again"
-            ) && !joined.starts_with(" restarted"),
+                " lost this turn. The turn may have partly run; Chariox did not run it again"
+            ) && !joined.starts_with(" lost"),
             "cold-cache lost turn notice must resolve a plain machine name: {joined:?}"
         );
         assert!(
