@@ -1470,7 +1470,7 @@ export class BrowserMirror2Renderer {
           let action = next.action
           if (!staysOnSite(next.epoch.document_id, epoch.document_id)) { this.onInputDropped?.('other_site'); throw lastError }
           // A click is aimed at what the person saw: nothing proves a look-alike in another document is that link,
-          // except when the new document is a reload/re-open of the exact same page URL (Row 1840) and reaim finds a unique match.
+          // except when the new document is a reload/re-open of the exact same page URL (Row 1840) and the target was unique in both documents.
           // When a click on a text field waited across a same-site page change, focus that field without pressing it so typing behind it still lands there.
           const sameDoc = next.epoch.document_id === epoch.document_id
           const sameUrlReload = !sameDoc && samePageUrl(next.epoch.document_id, epoch.document_id)

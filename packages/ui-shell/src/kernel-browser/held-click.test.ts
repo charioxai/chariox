@@ -205,6 +205,13 @@ test("Row 1840: same-URL reload refuses repeated buttons when rows shift and ref
     assert.equal(replayHeldClick(movedFrame, heldButton, 150), false)
     assert.deepEqual(movedList.clicked, [])
 
+    // Two rows -> one row remaining after reload: the remaining Delete button is not unique in the source doc -> must be refused.
+    const oneLeftList = buildList(["Delete"])
+    const oneLeftFrame = makeFrame(hostDom.window.document, oneLeftList.dom, false)
+    notePageFrame(oneLeftFrame, "list-doc-2")
+    assert.equal(replayHeldClick(oneLeftFrame, heldButton, 150), false)
+    assert.deepEqual(oneLeftList.clicked, [])
+
     // Window click over a reloaded same-URL page where a different button sits at the point -> must be refused.
     const replacedPage = buildList(["Confirm payment"])
     const replacedFrame = makeFrame(hostDom.window.document, replacedPage.dom, false)
@@ -212,9 +219,35 @@ test("Row 1840: same-URL reload refuses repeated buttons when rows shift and ref
     assert.equal(replayHeldClick(replacedFrame, heldWindow, 150), false)
     assert.deepEqual(replacedPage.clicked, [])
 
+    // Mirror links use href="#" (unvisited) and href="" (visited): a unique link whose visited state changed still replays.
+    notePageSite("story-doc-1", "https://a.example/story")
+    notePageSite("story-doc-2", "https://a.example/story")
+    const buildLinkPage = (href: string) => {
+      const dom = new JSDOM(`<!doctype html><html><body><a href="${href}">Read story</a></body></html>`)
+      const link = dom.window.document.querySelector("a")!
+      let clicks = 0
+      link.getBoundingClientRect = () => rect(20, 20, 120, 30)
+      link.addEventListener("click", () => { clicks++ })
+      ;(dom.window.document as unknown as { elementFromPoint: () => Element | null }).elementFromPoint = () => link
+      return { dom, clicks: () => clicks }
+    }
+    const oldLinkPage = buildLinkPage("#")
+    const oldLinkFrame = makeFrame(hostDom.window.document, oldLinkPage.dom, true)
+    notePageFrame(oldLinkFrame, "story-doc-1")
+    host.replaceChildren(oldLinkFrame)
+    const heldLink = captureHeldClick(host, press, 100)!
+    const visitedLinkPage = buildLinkPage("")
+    const visitedLinkFrame = makeFrame(hostDom.window.document, visitedLinkPage.dom, false)
+    notePageFrame(visitedLinkFrame, "story-doc-2")
+    assert.equal(replayHeldClick(visitedLinkFrame, heldLink, 150), true)
+    assert.equal(visitedLinkPage.clicks(), 1)
+
     oldList.dom.window.close()
     movedList.dom.window.close()
+    oneLeftList.dom.window.close()
     replacedPage.dom.window.close()
+    oldLinkPage.dom.window.close()
+    visitedLinkPage.dom.window.close()
   } finally {
     hostDom.window.close()
   }

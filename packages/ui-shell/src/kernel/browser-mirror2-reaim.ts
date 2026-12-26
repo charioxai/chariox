@@ -11,8 +11,8 @@ type Print = { tag: string; text: string; attrs: ReadonlyArray<readonly [string,
 /** `known` is what told the host from the others when the person aimed: its attributes, only its text, or nothing. Of two
  * like cards one can be gone by now, and the one left is not the one aimed at. */
 type ScopeStep = { kind: 'frame' | 'shadow'; host: Print; known: 'attrs' | 'text' | null }
-export type Aim = Print & { at: readonly [number, number]; anchor: Print | null; scopes: readonly ScopeStep[] }
-const ATTRS = ['id', 'name', 'type', 'role', 'href', 'aria-label', 'placeholder', 'for', 'title', 'alt'] as const
+export type Aim = Print & { at: readonly [number, number]; anchor: Print | null; scopes: readonly ScopeStep[]; unique: boolean }
+const ATTRS = ['id', 'name', 'type', 'role', 'aria-label', 'placeholder', 'for', 'title', 'alt'] as const
 const INTERACTIVE = 'a,button,input,select,textarea,summary,label,[role=button],[role=link],[role=tab],[role=menuitem],[role=option],[tabindex]'
 const CONTROLS = new Set(['input', 'textarea', 'select', 'option', 'button'])
 const WHITESPACE_RUN = /\s+/g
@@ -181,13 +181,26 @@ function hitAtPoint(doc: Document, pointX: number, pointY: number): { hit: Eleme
   return { hit, x, y }
 }
 
+function isUniqueInRoot(element: Element, target: Print): boolean {
+  const root = (typeof element.getRootNode === 'function' ? element.getRootNode() : element.ownerDocument) as Document | ShadowRoot | null
+  if (!root) return false
+  const like = elementsInRoot(root, target.tag)
+  let count = 0
+  for (let i = 0; i < like.length; i++) {
+    const other = like[i]!
+    if (sameAttrs(other, target) && text(other) === target.text && ++count > 1) return false
+  }
+  return count === 1
+}
+
 // `at` is the screen point (top mirror frame client coordinates) the person pressed (a click), else the middle of the element.
 // The copy keeps its scroll through a resync, so the same point is what the person still sees there.
 export const aimOf = (element: Element, point?: readonly [number, number], topDoc?: Document | null): Aim => {
   const anchor = closestInteractive(element)
   const [localX, localY] = point ?? ((): readonly [number, number] => { const box = element.getBoundingClientRect(); return [box.x + box.width / 2, box.y + box.height / 2] })()
   const { at, scopes } = scopeAndCoords(element, localX, localY, topDoc)
-  return { ...print(element), at, anchor: anchor ? print(anchor) : null, scopes }
+  const target = print(element)
+  return { ...target, at, anchor: anchor ? print(anchor) : null, scopes, unique: isUniqueInRoot(element, target) }
 }
 
 export type Aimed = { element: Element; x?: number; y?: number }
@@ -201,6 +214,7 @@ export function reaim(doc: Document, aim: Aim, pointed: boolean, uniqueOnly = fa
   const scopes = aim.scopes ?? []
   const targetRoot = resolveScope(doc, scopes)
   if (!targetRoot) return 'gone'
+  if (uniqueOnly && !aim.unique) return 'ambiguous'
   const elements = elementsInRoot(targetRoot, aim.tag)
   let exactCount = 0
   let firstExact: Element | null = null
