@@ -209,6 +209,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../../slice-linux-docker/docker/native-x11.py"),
     ),
     (
+        "python-xlib.zip",
+        include_bytes!("../../../slice-linux-docker/docker/python-xlib.zip"),
+    ),
+    (
         "native-input-destination.py",
         include_bytes!("../../../slice-linux-docker/docker/native-input-destination.py"),
     ),
@@ -787,7 +791,7 @@ mod tests {
             for quote in ['"', '\''] {
                 for part in text.split(&format!("with_name({quote}")).skip(1) {
                     let import = part.split(quote).next().unwrap_or_default();
-                    if import.ends_with(".py") {
+                    if import.ends_with(".py") || import.ends_with(".zip") {
                         assert!(names.contains(&import), "{name} imports missing {import}");
                     }
                 }
