@@ -1339,15 +1339,29 @@ async fn row_2399_launch_provider_run_reuses_existing_run_when_model_is_removed_
     };
 
     // Simulate an existing running native TUI provider run on opencode-go/kimi.
-    let existing_req = crate::provider::LaunchProviderRequest::new(
-        session.id(),
-        "opencode",
-        "opencode",
-        &profile.profile_id,
-        "opencode-go/kimi",
-    )
-    .with_agent_id(agent.id())
-    .with_client_interface(crate::provider::ProviderClientInterface::NativeTui);
+    let reopen_request = crate::local::LaunchProviderRunRequest {
+        session_id: session.id().to_string(),
+        agent_id: Some(agent.id().to_string()),
+        adapter_key: "opencode".to_string(),
+        provider: "opencode".to_string(),
+        account_profile: profile.profile_id.clone(),
+        model: "opencode-go/kimi".to_string(),
+        variant: None,
+        structured_endpoint: None,
+        provider_session_id: None,
+        native_tui: true,
+        native_checkpoint_binding: None,
+    };
+    let runtime = owned_runtime_state(&app).await;
+    let existing_req = runtime
+        .prepare_provider_launch_request_with_vault(
+            runtime
+                .owned
+                .launch_provider_request_from_local_request(reopen_request.clone()),
+            "launch provider run",
+        )
+        .await
+        .unwrap();
     let mut existing_run = crate::provider::RuntimeProviderRun::new(
         "run-row2399-existing-native",
         &existing_req,
@@ -1359,11 +1373,12 @@ async fn row_2399_launch_provider_run_reuses_existing_run_when_model_is_removed_
             pty_args: Vec::new(),
             pty_env: Default::default(),
             pty_env_remove: Vec::new(),
-            working_directory: None,
+            working_directory: existing_req.working_directory.clone(),
             structured_endpoint: None,
         },
     );
     existing_run.mark_running();
+    assert!(existing_req.matches_existing_run_selection(&existing_run));
     app.lock()
         .await
         .providers_mut()
@@ -1385,21 +1400,7 @@ async fn row_2399_launch_provider_run_reuses_existing_run_when_model_is_removed_
     // Reopening the native run with the unchanged (provider, account, model) must reuse it.
     let reused = dispatch_local_command(
         &router,
-        crate::local::LocalDaemonRequest::LaunchProviderRun(
-            crate::local::LaunchProviderRunRequest {
-                session_id: session.id().to_string(),
-                agent_id: Some(agent.id().to_string()),
-                adapter_key: "opencode".to_string(),
-                provider: "opencode".to_string(),
-                account_profile: profile.profile_id.clone(),
-                model: "opencode-go/kimi".to_string(),
-                variant: None,
-                structured_endpoint: None,
-                provider_session_id: None,
-                native_tui: true,
-                native_checkpoint_binding: None,
-            },
-        ),
+        crate::local::LocalDaemonRequest::LaunchProviderRun(reopen_request),
     )
     .await
     .expect("reopening an existing native run with unchanged withdrawn model must reuse it");
