@@ -72,10 +72,13 @@ export interface RoomExtensionsSession {
   toggle(key: string): void
   search(text: string): void
   apply(): Promise<void>
+  retry(): void
   close(): void
 }
 
-const failure = (error: unknown) => { reportUiError("room-extensions", error); return plainFailureText(error, "The extensions could not be changed. Try again.") }
+const failure = (error: unknown, fallback: string) => { reportUiError("room-extensions", error); return plainFailureText(error, fallback) }
+const loadFailure = (error: unknown) => failure(error, "The extensions could not be loaded. Try again.")
+const changeFailure = (error: unknown) => failure(error, "The extensions could not be changed. Try again.")
 const grantKey = (grant: Pick<AgentExtensionGrant, "kind" | "name">) => `${grant.kind}:${grant.name}`
 const sameSet = (a: readonly string[], b: readonly string[]) => {
   if (a === b) return true
@@ -102,6 +105,7 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
   let closed = false
   let agents: readonly ScopeAgent[] = []
   let generation = 0
+  let loadGeneration = 0
   /** The agent whose list the machine has not given yet: what the person ticks for it meanwhile stays, also when a read fails and is made again. */
   let unanswered = before ? preferredAgentId : null
   // Counts the times the link announced it is ready; a read that failed while one passed is read again.
@@ -152,17 +156,18 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
       keep(agent.id)
     } catch (error) {
       if (closed || mine !== generation) return
-      set({ phase: "failed", reason: failure(error) })
+      set({ phase: "failed", reason: loadFailure(error) })
       if (announced !== readyAnnouncements) void load()
     }
   }
 
   async function load(): Promise<void> {
+    const mine = ++loadGeneration
     const announced = readyAnnouncements
     set({ phase: "loading", reason: "" })
     try {
       const reading = roomScopesFromResponse(await link.send(getPublicSnapshotRequest()))
-      if (closed) return
+      if (closed || mine !== loadGeneration) return
       if (reading.kind === "unsupported") throw new Error(reading.reason)
       const scope = reading.scopes.find(candidate => candidate.roomId === roomId)
       if (!scope) throw new Error("The machine no longer lists this Room.")
@@ -178,8 +183,8 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
       if (first) await listFor(first)
       else set({ phase: "ready", rows: [], listed: true, applied: [], draft: [] })
     } catch (error) {
-      if (closed) return
-      set({ phase: "failed", reason: failure(error) })
+      if (closed || mine !== loadGeneration) return
+      set({ phase: "failed", reason: loadFailure(error) })
       if (announced !== readyAnnouncements) void load()
     }
   }
@@ -228,7 +233,7 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
         return { action, request: grantAgentExtensionRequest(agent.directory, agent.agentRef, grantFor(row)) }
       })
     } catch (error) {
-      set({ notice: { message: `${failure(error).replace(/\.$/, "")}. Nothing was changed.`, phase: "failed" } })
+      set({ notice: { message: `${changeFailure(error).replace(/\.$/, "")}. Nothing was changed.`, phase: "failed" } })
       return
     }
     confirmedExposure = null
@@ -247,7 +252,7 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
       changed()
     } catch (error) {
       // What the kernel accepted before the failure is real: read the agent again, then say what happened.
-      const message = `${failure(error).replace(/\.$/, "")}.${done > 0 ? ` ${done} earlier change${done === 1 ? " was" : "s were"} applied.` : ""}`
+      const message = `${changeFailure(error).replace(/\.$/, "")}.${done > 0 ? ` ${done} earlier change${done === 1 ? " was" : "s were"} applied.` : ""}`
       if (done === 0) { set({ applying: false, notice: { message, phase: "failed" } }); return }
       set({ applying: false })
       changed()
@@ -270,6 +275,7 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
       if (agentId === state.get().agentId) return
       const agent = agents.find(candidate => candidate.id === agentId)
       if (agent) {
+        loadGeneration += 1
         set({ agentId })
         void listFor(agent)
       } else if (agents.length === 0 && state.get().agents.some(candidate => candidate.id === agentId)) {
@@ -282,6 +288,7 @@ export function startRoomExtensions(link: KernelLink, roomId: string, preferredA
     toggle(key) { set({ draft: state.get().draft.includes(key) ? state.get().draft.filter(candidate => candidate !== key) : [...state.get().draft, key], notice: null }) },
     search(text) { if (text !== state.get().search) set({ search: text }) },
     apply,
+    retry() { if (!closed && state.get().phase === "failed") void load() },
     close() { closed = true; stopStatus() },
   }
 }
