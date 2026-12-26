@@ -8,6 +8,37 @@ import type { RemoteBrowserAudioFrame, RemoteBrowserAudioPlayer } from "../../ke
 
 export const APP_SOUND_RESOURCE = "app_sound"
 
+const APP_SOUND_TAB_KEY = "chariox.app_sound.tab"
+const TAB_ID_PATTERN = /^[A-Za-z0-9_-]{1,128}$/
+
+function defaultSessionStorage(): Pick<Storage, "getItem" | "setItem"> | null {
+  try {
+    return globalThis.window?.sessionStorage ?? null
+  } catch {
+    return null
+  }
+}
+
+function newTabId(): string {
+  if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID()
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`
+}
+
+/** Row 2121: keeps one per-tab id in sessionStorage so a reloaded Cloud page keeps its sound. */
+function appSoundWatchParams(): Record<string, string> {
+  const storage = defaultSessionStorage()
+  if (!storage) return {}
+  try {
+    const existing = storage.getItem(APP_SOUND_TAB_KEY)
+    if (existing && TAB_ID_PATTERN.test(existing)) return { tab: existing }
+    const created = newTabId()
+    storage.setItem(APP_SOUND_TAB_KEY, created)
+    return { tab: created }
+  } catch {
+    return {}
+  }
+}
+
 export interface AppSoundTools {
   createPlayer(): RemoteBrowserAudioPlayer
   /** One frame of the feed, or null for anything else. */
@@ -42,7 +73,7 @@ export function playAppSound(navigator: Pick<Navigator, "watchKernelFeed">, kern
     const frame = tools!.frame(data)
     if (frame) (player ??= tools!.createPlayer()).playFrame(frame)
   }
-  const stop = navigator.watchKernelFeed(kernelId, APP_SOUND_RESOURCE, {}, {
+  const stop = navigator.watchKernelFeed(kernelId, APP_SOUND_RESOURCE, appSoundWatchParams(), {
     snapshot(data) {
       if ((data as { readonly kind?: unknown } | null)?.kind !== "frame") { silent(); return }
       if (tools) { play(data); return }

@@ -59,8 +59,8 @@ impl KernelRuntimeState {
         }
     }
 
-    pub fn sound_screen_opens(&self, place: Place) -> u64 {
-        self.app_sounds().listens(place)
+    pub fn sound_screen_opens(&self, place: Place, tab: Option<String>) -> u64 {
+        self.app_sounds().listens(place, tab)
     }
 
     pub fn sound_screen_closes(&self, listener: u64) {

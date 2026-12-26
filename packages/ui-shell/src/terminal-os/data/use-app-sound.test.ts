@@ -80,3 +80,50 @@ test("a browser that cannot decode the sound does not offer to play it", t => {
   renderHook(() => useAppSound(navigator, "one\ntwo"))
   assert.deepEqual(watched, ["one", "two"])
 })
+
+test("a Cloud tab names itself in sessionStorage so a reload keeps the same tab id and another tab gets its own", t => {
+  const makeStorage = () => {
+    const map = new Map<string, string>()
+    return {
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => { map.set(key, value) },
+    }
+  }
+  const before = Object.getOwnPropertyDescriptor(globalThis.window, "sessionStorage")
+  t.after(() => {
+    if (before) Object.defineProperty(globalThis.window, "sessionStorage", before)
+  })
+
+  const tabOneStorage = makeStorage()
+  Object.defineProperty(globalThis.window, "sessionStorage", { configurable: true, value: tabOneStorage })
+  const first = sound()
+  const firstTab = (first.watched[2] as { tab?: unknown })?.tab
+  assert.equal(typeof firstTab, "string", "first load passes a tab id")
+  assert.match(firstTab as string, /^[A-Za-z0-9_-]{1,128}$/)
+  first.stop()
+
+  // Same tab reloads: sessionStorage keeps the same tab id.
+  const reloaded = sound()
+  assert.deepEqual(reloaded.watched, ["machine", "app_sound", { tab: firstTab }])
+  reloaded.stop()
+
+  // Another tab starts with empty sessionStorage and gets a distinct tab id.
+  const tabTwoStorage = makeStorage()
+  Object.defineProperty(globalThis.window, "sessionStorage", { configurable: true, value: tabTwoStorage })
+  const otherTab = sound()
+  const secondTab = (otherTab.watched[2] as { tab?: unknown })?.tab
+  assert.equal(typeof secondTab, "string")
+  assert.notEqual(secondTab, firstTab)
+  otherTab.stop()
+
+  // Malformed stored values are replaced with a valid tab id.
+  const brokenStorage = makeStorage()
+  brokenStorage.setItem("chariox.app_sound.tab", "bad tab value!")
+  Object.defineProperty(globalThis.window, "sessionStorage", { configurable: true, value: brokenStorage })
+  const repaired = sound()
+  const repairedTab = (repaired.watched[2] as { tab?: unknown })?.tab
+  assert.equal(typeof repairedTab, "string")
+  assert.match(repairedTab as string, /^[A-Za-z0-9_-]{1,128}$/)
+  assert.notEqual(repairedTab, "bad tab value!")
+  repaired.stop()
+})

@@ -324,6 +324,9 @@ struct Inner {
 struct Listener {
     id: u64,
     place: Place,
+    /// Optional per-tab name (from `sessionStorage`) so a reloaded Cloud page with a fresh
+    /// connection id keeps its sound on the new connection instead of timing out.
+    tab: Option<String>,
     /// False once it went away: it counts for a moment longer, as it may only load again.
     open: bool,
 }
@@ -449,14 +452,48 @@ impl AppSounds {
             .map_or_else(|| at(None), |listener| listener.place.clone())
     }
 
-    /// A screen elsewhere can play from now on, until `leaves`.
-    pub fn listens(&self, place: Place) -> u64 {
+    /// A screen elsewhere can play from now on, until `leaves`. When the same tab of the same
+    /// person connects again with a fresh connection id (as a Cloud page does on reload), what
+    /// played on that tab moves to the new connection instead of pausing after grace.
+    pub fn listens(&self, place: Place, tab: Option<String>) -> u64 {
         let id = next_run();
-        self.lock().listeners.push(Listener {
-            id,
-            place,
-            open: true,
-        });
+        {
+            let mut inner = self.lock();
+            if let (Some(tab_id), Some(_)) = (tab.as_deref(), place.screen.as_ref()) {
+                let previous: Vec<Place> = inner
+                    .listeners
+                    .iter()
+                    .filter(|existing| {
+                        existing.place.person == place.person
+                            && existing.tab.as_deref() == Some(tab_id)
+                            && existing.place != place
+                    })
+                    .map(|existing| existing.place.clone())
+                    .collect();
+                if !previous.is_empty() {
+                    for session in inner.sessions.values_mut() {
+                        if previous.contains(&session.place) {
+                            session.place = place.clone();
+                        }
+                    }
+                    if inner
+                        .used
+                        .get(&place.person)
+                        .is_some_and(|used| previous.iter().any(|old| old.screen == *used))
+                    {
+                        inner
+                            .used
+                            .insert(place.person.clone(), place.screen.clone());
+                    }
+                }
+            }
+            inner.listeners.push(Listener {
+                id,
+                place,
+                tab,
+                open: true,
+            });
+        }
         self.changed();
         id
     }
