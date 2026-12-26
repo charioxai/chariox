@@ -98,6 +98,17 @@ impl HeldReply {
         }
     }
 
+    /// The call rejects a held early reply (e.g. after a short mid-sentence backchannel like "Mm."
+    /// or "Yes."). Drops any waiting reply and returns to [`State::Open`] once no late events of
+    /// that reply can still arrive.
+    pub fn discard(&mut self) -> Option<DroppedReply> {
+        let dropped = self.caller_started()?;
+        if !dropped.running && !dropped.over.is_empty() {
+            self.state = State::Open;
+        }
+        Some(dropped)
+    }
+
     /// The caller has finished: what waited is heard now, in its order, and the rest of the reply as it comes.
     pub fn release(&mut self) -> Vec<DuplexEvent> {
         match std::mem::take(&mut self.state) {
@@ -139,7 +150,13 @@ impl HeldReply {
                 }
                 Admit::Nothing
             }
-            State::Dropped => drop_late(event),
+            State::Dropped => {
+                let admit = drop_late(event);
+                if matches!(admit, Admit::Over(_)) {
+                    self.state = State::Open;
+                }
+                admit
+            }
         }
     }
 }
@@ -312,5 +329,45 @@ mod tests {
             Admit::Pass(DuplexEvent::ResponseStarted)
         );
         assert_eq!(held.caller_started(), None);
+    }
+
+    #[test]
+    fn discard_drops_early_backchannel_reply_and_reopens_after_completion() {
+        let mut held = HeldReply::new(true);
+        held.caller_stopped();
+        for event in [DuplexEvent::ResponseStarted, item("item_bc1"), audio(1)] {
+            assert_eq!(held.admit(event), Admit::Nothing);
+        }
+        assert_eq!(
+            held.discard(),
+            Some(DroppedReply {
+                running: true,
+                items: vec!["item_bc1".to_owned()],
+                over: Vec::new(),
+            })
+        );
+        assert_eq!(held.admit(audio(2)), Admit::Nothing);
+        assert_eq!(held.admit(done(4)), Admit::Over(usage(4)));
+        assert_eq!(
+            held.admit(DuplexEvent::ResponseStarted),
+            Admit::Pass(DuplexEvent::ResponseStarted)
+        );
+
+        held.caller_stopped();
+        for event in [DuplexEvent::ResponseStarted, item("item_bc2"), done(6)] {
+            assert_eq!(held.admit(event), Admit::Nothing);
+        }
+        assert_eq!(
+            held.discard(),
+            Some(DroppedReply {
+                running: false,
+                items: vec!["item_bc2".to_owned()],
+                over: vec![usage(6)],
+            })
+        );
+        assert_eq!(
+            held.admit(DuplexEvent::ResponseStarted),
+            Admit::Pass(DuplexEvent::ResponseStarted)
+        );
     }
 }
