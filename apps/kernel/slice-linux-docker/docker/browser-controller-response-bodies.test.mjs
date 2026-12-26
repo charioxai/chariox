@@ -169,4 +169,12 @@ test('isLoading and hasLoaded track in-flight vs finished requests scoped to the
  assert.equal(c.isLoading(w,url),false,'completed request is no longer loading');
  assert.equal(c.hasLoaded(w,url),true,'completed request is marked loaded');
  assert.equal(c.hasLoaded(otherDoc,url),false,'loaded status stays scoped to document');
+ const events=[];
+ c.fontListeners.add((sid,fid,lid)=>events.push([sid,fid,lid]));
+ c.observe({method:'Network.requestWillBeSent',sessionId:'S',params:{requestId:'rImg',frameId:'F',loaderId:'D',type:'Image',request:{url:'https://site.example/a.png'}}});
+ c.observe({method:'Network.loadingFinished',sessionId:'S',params:{requestId:'rImg'}});
+ assert.deepEqual(events,[],'non-font completions do not trigger fontListeners');
+ c.observe({method:'Network.requestWillBeSent',sessionId:'S',params:{requestId:'rFont',frameId:'F',loaderId:'D',type:'Font',request:{url:'https://site.example/b.woff2'}}});
+ c.observe({method:'Network.loadingFinished',sessionId:'S',params:{requestId:'rFont'}});
+ assert.deepEqual(events,[['S','F','D']],'completed Font request notifies fontListeners');
 });

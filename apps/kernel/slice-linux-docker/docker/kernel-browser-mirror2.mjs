@@ -607,7 +607,19 @@ const MAX_MIRROR2_URL_LENGTH = 8192;
 const mirrorPacketUrl = url => typeof url === 'string' && url.length > 0 && url.length <= MAX_MIRROR2_URL_LENGTH ? url : undefined;
 
 export class Mirror2 {
-  constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.fontSubsets = new FontSubsets(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); }
+  constructor(service) { this.service = service; this.host = service.host; this.frames = new MirrorFrames(this); this.css = new MirrorCssEvents(); this.regions = new Mirror2Regions(this); this.parsedSheets = new ParsedSheets(); this.fontSubsets = new FontSubsets(); this.fontHooked = new WeakSet(); this.host.visitedLinks?.listeners.add((origin, url) => this.visited(origin, url)); }
+  hookFontLoads(bodies) {
+    if (!bodies?.fontListeners || this.fontHooked.has(bodies)) return;
+    this.fontHooked.add(bodies);
+    bodies.fontListeners.add((sessionId, frameId, loaderId) => {
+      for (const stream of this.service?.streams?.values?.() ?? []) {
+        if (stream.disposed || stream.wire !== 2 || !stream.viewportFontsPending) continue;
+        const topMatch = stream.world?.sessionId === sessionId && (stream.document_id === loaderId || stream.world.frame?.loaderId === loaderId || bodies.sameOriginChildren?.(stream.world)?.some(c => c.frameId === frameId && c.loaderId === loaderId));
+        const childMatch = !topMatch && [...(stream.frameSlots?.values?.() ?? [])].some(entry => entry.child?.sessionId === sessionId && (entry.child.documentId === loaderId || entry.child.frame?.loaderId === loaderId));
+        if (topMatch || childMatch) this.wake(stream);
+      }
+    });
+  }
   // MP-08/MP-10/MP-11: older v2 viewers never receive an unknown operation.
   // `absent` (protocol 567) only reaches a viewer that asked for it: older viewers refuse unknown op fields.
   viewerOps(stream, ops) { return stream.fontRequirements === true ? stream.fontAbsent === true ? ops : ops.map(op => op.op === 'fonts' && op.absent ? { op: op.op, id: op.id, required: op.required } : op) : ops.filter(op => op.op !== 'fonts'); }
@@ -1360,8 +1372,12 @@ export class Mirror2 {
         this.register(stream, more); source = this.merge(source, more);
         if (this.empty(stream, source)) {
           if (await expandViewportFonts()) break;
-          await this.refreshFonts(stream, world);
-          resources = this.bulkReady(stream) ? await this.materialize(world, stream, null, more.loaded) : this.initialFontsReady(stream) ? await this.materialize(world, stream, 'font', more.loaded, true, true) : [];
+          if (!this.inputBurst(stream)) await this.refreshFonts(stream, world);
+          prunedOnly = this.prunedSheetsOnly(stream, source);
+          resources = this.bulkReady(stream) && !this.inputBurst(stream) && (!this.sheetsDue(stream) || prunedOnly) ? await this.materialize(world, stream, null, more.loaded, prunedOnly) : (this.bulkReady(stream) || this.initialFontsReady(stream)) && this.fontsDue(stream) ? await this.materialize(world, stream, 'font', more.loaded, !this.bulkReady(stream), !this.bulkReady(stream)) : [];
+        } else if (!this.inputBurst(stream) && this.fontsDue(stream) && (this.bulkReady(stream) || this.initialFontsReady(stream)) && (stream.viewportFontsPending || (more.ops ?? []).some(op => op.op === 'fonts'))) {
+          prunedOnly = this.prunedSheetsOnly(stream, source);
+          resources = await this.materialize(world, stream, 'font', more.loaded, !this.bulkReady(stream) || prunedOnly, !this.bulkReady(stream));
         }
         if (this.empty(stream, source)) await this.askWheel(stream, world);
       }
@@ -2005,6 +2021,7 @@ export class Mirror2 {
       } finally {
         if (pass === 'viewport-font') {
           stream.viewportFontsPending = hasPendingViewportFonts();
+          if (stream.viewportFontsPending) this.hookFontLoads(bodies);
         }
       }
     }

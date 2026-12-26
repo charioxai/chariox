@@ -1017,8 +1017,17 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     };
     // Loaded resource URLs: a PerformanceObserver still sees entries once the page's
     // Resource Timing buffer is full (250 by default, or whatever the page set).
+    let viewportFontOnly = false, viewportFontScroll = [0, 0], viewportFontCache = null;
     const timed = new Set();
-    const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
+    const timing = new PerformanceObserver(list => {
+      let fontLoaded = false;
+      for (const entry of list.getEntries()) {
+        timed.delete(entry.name); timed.add(entry.name);
+        if (timed.size > 20000) timed.delete(timed.values().next().value);
+        if (viewportFontOnly && (entry.initiatorType === 'css' || /\.(?:woff2?|ttf|otf)(?:[?#]|$)/i.test(entry.name))) fontLoaded = true;
+      }
+      if (fontLoaded) wake();
+    });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
     const dispose = () => { clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
@@ -2265,7 +2274,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return anyChanged;
     };
-    let viewportFontOnly = false, viewportFontScroll = [0, 0], viewportFontCache = null;
     const SKIP_FONT_SCAN = new Set(['head', 'meta', 'link', 'style', 'script', 'noscript', 'template', 'title', 'base', 'param', 'source', 'track', 'br', 'hr', 'wbr', 'img', 'video', 'audio', 'canvas', 'iframe', 'path', 'circle', 'ellipse', 'rect', 'line', 'polyline', 'polygon', 'defs', 'clippath', 'lineargradient', 'radialgradient', 'stop', 'use', 'g', 'mask', 'symbol', 'marker', 'pattern', 'filter']);
     const parseWeightBounds = raw => {
       const parts = normalizeFontWeight(raw).split(' ').map(Number).filter(Number.isFinite);

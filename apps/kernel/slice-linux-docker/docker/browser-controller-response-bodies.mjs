@@ -13,7 +13,7 @@ const url = value => typeof value === 'string' && value.length <= 8192 && /^http
 const cacheableStatus = status => status === undefined || (status >= 200 && status < 300 && status !== 204 && status !== 205 && status !== 206) || status === 304;
 const cacheableMethod = method => method !== 'HEAD' && method !== 'OPTIONS';
 export class BrowserResponseBodies {
-  constructor() { this.requests = new Map(); this.loaded = new Map(); this.frames = new Map(); }
+  constructor() { this.requests = new Map(); this.loaded = new Map(); this.frames = new Map(); this.fontListeners = new Set(); }
   clear() { this.requests.clear(); this.loaded.clear(); this.frames.clear(); }
   drop(sessionId) {
     for (const [id, entry] of this.requests) if (entry.sessionId === sessionId) this.requests.delete(id);
@@ -135,6 +135,9 @@ export class BrowserResponseBodies {
         const lookup = key(sessionId, entry.frameId, entry.loaderId, address);
         this.loaded.delete(lookup); this.loaded.set(lookup, entry);
         if (this.loaded.size > MAX) this.loaded.delete(this.loaded.keys().next().value);
+      }
+      if (entry.type === 'Font' && this.fontListeners.size) {
+        for (const listener of this.fontListeners) listener(sessionId, entry.frameId, entry.loaderId);
       }
     } else if (method === 'Network.loadingFailed') this.requests.delete(id);
   }

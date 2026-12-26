@@ -8769,4 +8769,65 @@ test('viewport-first initial fonts scope op:fonts and first font packet to visib
   assert.ok(!evalCalls.some(e => e.includes('.waitDrain(')), 'must break out of long-poll immediately after draining expanded op:fonts');
   assert.ok((p2Pkt.ops ?? []).some(op => op.op === 'fonts' && op.required?.length === 2), 'expanded op:fonts delivered immediately');
   p2Mirror.fontSubsets.close();
+
+  // Long-poll wake on font load: BrowserResponseBodies.fontListeners wakes a stream with viewportFontsPending,
+  // and waitDrain() returning op:fonts materializes the ready font in the same packet without an extra RTT.
+  const wakeFontListeners = new Set();
+  const wokeStreams = [];
+  let fontReady = false;
+  const wPolicy = { display_masked: false, targets: [] };
+  const wTab = { tab_id: 't', target_id: 'T', document_id: 'D1', url: 'https://example.test/' };
+  const wWorld = { connection: { isOpen: () => true, send: async () => ({ frameTree: { frame: { id: 'F', loaderId: 'D1' } } }) }, sessionId: 'S1', frame: { id: 'F', loaderId: 'D1', url: wTab.url }, ref: 'obs' };
+  const wStream = {
+    id: 'ws', wire: 2, tab_id: 't', scope: 'viewer', issued: 2, resetAt: 1, acked: 2, bulkSeq: 1,
+    viewportFirst: true, fontRequirements: true, viewportFontSeq: 0, viewportFontsPending: false, viewportFontsExpanded: false,
+    document_id: 'D1', policy: wPolicy, fallback: null, world: wWorld,
+    header: { snapshot_complete: 'false', snapshot_viewport_complete: 'true', font_failures: '[]', scroll: '[0,0]', focused: 'null', focus_visible: 'false', selection: 'null', fragment: 'null', page_wheel: 'false', media_playing: 'false' },
+    sentScroll: [0, 0], pageScroll: '[0,0]',
+    resources: new Map([
+      ['r1', { key: 'r1', kind: 'font', url: 'https://example.test/r1.woff2', state: 'new', sent: false, tries: 0 }],
+      ['r2', makeEntry('r2')],
+    ]),
+    attrSequence: new Map(), clickSequence: new Map(), ownScrolls: new Map(), frames: new Map(), frameSlots: new Map(), frameSlot: 0,
+    tileKeys: '', movedAt: 0, inputAt: 0, deferredSheets: [],
+  };
+  const wHost = {
+    generation: 1, pageSize, scales: new Map([['t', 1]]), protection: wPolicy,
+    browser: {
+      connection: wWorld.connection, documentIdsByTarget: new Map([['T', 'D1']]), appTabs: { flushDrafts: async () => false },
+      responseBodies: {
+        fontListeners: wakeFontListeners,
+        isLoading: (_w, u) => !fontReady && u.endsWith('/r1.woff2'),
+        hasLoaded: (_w, u) => fontReady && u.endsWith('/r1.woff2'),
+        read: async (_w, u) => fontReady && u.endsWith('/r1.woff2') ? woff2Stub : null,
+      },
+    },
+    mirrorTarget: async () => wTab, timing: Object.assign(() => {}, { event() {} }),
+  };
+  const wMirror = new Mirror2({ host: wHost, require: () => wStream, streams: new Map([['ws', wStream]]) });
+  wStream.layoutKey = wMirror.layoutKey('t');
+  wMirror.world = async () => wWorld;
+  wMirror.syncScriptFonts = async () => {};
+  wMirror.tiles = async () => [];
+  wMirror.wake = s => { wokeStreams.push(s.id); };
+  wMirror.evaluate = async (_w, expr) => {
+    if (expr.includes('.activeFontKeys()')) return { active: ['r1', 'r2'], viewport: ['r1'] };
+    if (expr.includes('.loadedCount()')) return 5;
+    if (expr.includes('.loaded()')) return [];
+    if (expr.includes('.drain(')) {
+      return { ops: [], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: false, snapshot_viewport_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, loaded: 5 };
+    }
+    if (expr.includes('.waitDrain(')) {
+      assert.equal(wStream.viewportFontsPending, true, 'viewportFontsPending must be true when entering waitDrain');
+      fontReady = true;
+      for (const fn of wakeFontListeners) fn('S1', 'F', 'D1');
+      return { ops: [{ op: 'fonts', id: 'n1', required: ['h1'] }], sheets: [], resources: [], changed: [], scroll: [0, 0], snapshot_complete: false, snapshot_viewport_complete: true, font_failures: [], focused: null, focus_visible: false, selection: null, fragment: null, opaque: false, loaded: 5 };
+    }
+    return [];
+  };
+  const wPkt = await wMirror.packet(wStream, { subscription_id: 'ws', generation: 1, after_sequence: 2 }, 'viewer', undefined, Date.now() + 2000);
+  assert.deepEqual(wokeStreams, ['ws'], 'font completion in BrowserResponseBodies must wake the waiting stream');
+  assert.ok((wPkt.ops ?? []).some(op => op.op === 'fonts'), 'woken packet carries op:fonts');
+  assert.deepEqual((wPkt.resources ?? []).map(r => r.key), ['r1'], 'woken packet delivers newly loaded viewport font in the same packet as op:fonts');
+  wMirror.fontSubsets.close();
 });
