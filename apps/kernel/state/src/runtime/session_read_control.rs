@@ -121,40 +121,26 @@ pub async fn projected_list_sessions_response(
     session_projection: &SessionStateProjectionStore,
     caller_user_id: &str,
 ) -> Result<LocalDaemonResponse, DaemonError> {
-    if let Some(sessions) = session_projection.list() {
-        let sessions = sessions
-            .into_iter()
-            .filter(|session| runtime_state.is_room_member(session, caller_user_id))
-            .map(|session| {
-                let member_user_id =
-                    runtime_state.room_member_user_id_in(session.owner_user_id(), caller_user_id);
-                session.redacted_for_user_with_workflow_history(
-                    &member_user_id,
-                    runtime_state.durable_state_store(),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        return Ok(LocalDaemonResponse::SessionsListed { sessions });
-    }
-    let all_sessions = runtime_state.list_sessions_for_read();
-    session_projection.update_list(all_sessions.clone());
-    let sessions: Vec<_> = all_sessions
+    let sessions = session_projection.list().unwrap_or_else(|| {
+        let sessions = runtime_state.list_sessions_for_read();
+        session_projection.update_list(sessions.clone());
+        sessions
+    });
+    let sessions = sessions
         .into_iter()
         .filter(|session| runtime_state.is_room_member(session, caller_user_id))
-        .collect();
-    Ok(LocalDaemonResponse::SessionsListed {
-        sessions: sessions
-            .into_iter()
-            .map(|session| {
-                let member_user_id =
-                    runtime_state.room_member_user_id_in(session.owner_user_id(), caller_user_id);
-                session.redacted_for_user_with_workflow_history(
-                    &member_user_id,
+        .map(|session| {
+            let member =
+                runtime_state.room_member_user_id_in(session.owner_user_id(), caller_user_id);
+            runtime_state
+                .with_live_agent_activity(session)
+                .redacted_for_user_with_workflow_history(
+                    &member,
                     runtime_state.durable_state_store(),
                 )
-            })
-            .collect::<Result<Vec<_>, _>>()?,
-    })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(LocalDaemonResponse::SessionsListed { sessions })
 }
 
 pub async fn projected_session_read_response(
@@ -489,7 +475,11 @@ pub async fn execute_list_sessions_request(
     _request: ListSessionsRequest,
 ) -> Result<LocalDaemonResponse, DaemonError> {
     Ok(LocalDaemonResponse::SessionsListed {
-        sessions: runtime_state.list_sessions_for_read(),
+        sessions: runtime_state
+            .list_sessions_for_read()
+            .into_iter()
+            .map(|session| runtime_state.with_live_agent_activity(session))
+            .collect(),
     })
 }
 
@@ -788,6 +778,83 @@ mod tests {
         assert_eq!(resolved.id(), session_id);
         assert_eq!(resolved.agents().len(), 1);
         assert_eq!(resolved.active_provider_run_id(), Some(run_id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn list_sessions_reports_active_prompts_on_direct_cold_and_warm_reads() {
+        use crate::attachment::{AttachRequest, ClientCapabilityLevel};
+        use crate::session::{CollaborationLevel, PromptQueueItem, PromptStatus};
+
+        let worktree = crate::test_support::TestWorktree::new("list-live-agents");
+        let mut app = DaemonApp::bootstrap(DaemonConfig::for_tests()).unwrap();
+        let (room, agent) = KernelSessionService::new(&mut app)
+            .create_session(worktree.session_request())
+            .unwrap();
+        let attachment = KernelSessionService::new(&mut app)
+            .attach(AttachRequest::new(
+                room.id(),
+                "reader",
+                ClientCapabilityLevel::FullTerminal,
+            ))
+            .unwrap();
+        app.sessions_mut()
+            .create_session_invite(
+                room.id(),
+                "invite".into(),
+                DEFAULT_LOCAL_USER_ID.into(),
+                None,
+                Some(1),
+                CollaborationLevel::Private,
+            )
+            .unwrap();
+        app.sessions_mut()
+            .join_session_invite(
+                room.id(),
+                "invite",
+                "guest".into(),
+                crate::session::unix_epoch_ms(),
+            )
+            .unwrap();
+        let prompt = PromptQueueItem::new(
+            "prompt-list",
+            attachment.id(),
+            agent.id(),
+            "start",
+            PromptStatus::Queued,
+        );
+        app.prompt_owner_submit_prepared_prompt(room.id(), prompt, false)
+            .unwrap();
+        let app = Arc::new(Mutex::new(app));
+        let runtime = owned_runtime_state(&app).await;
+        let projection = SessionStateProjectionStore::default();
+        let check = |response, busy| {
+            let LocalDaemonResponse::SessionsListed { sessions } = response else {
+                panic!("expected SessionsListed")
+            };
+            let listed = sessions.iter().find(|r| r.id() == room.id()).unwrap();
+            let found = listed
+                .agents()
+                .iter()
+                .find(|a| a.id() == agent.id())
+                .unwrap();
+            assert_eq!(found.is_processing(), busy);
+            assert_eq!(found.state() == crate::agent::AgentState::Working, busy);
+        };
+        check(
+            execute_list_sessions_request(&runtime, ListSessionsRequest)
+                .await
+                .unwrap(),
+            true,
+        );
+        for user in [DEFAULT_LOCAL_USER_ID, "guest", DEFAULT_LOCAL_USER_ID] {
+            check(
+                projected_list_sessions_response(&runtime, &projection, user)
+                    .await
+                    .unwrap(),
+                user == DEFAULT_LOCAL_USER_ID,
+            );
+        }
+        assert!(!projection.get(room.id()).unwrap().agents()[0].is_processing());
     }
 
     #[tokio::test]
