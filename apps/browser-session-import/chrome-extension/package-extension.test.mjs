@@ -15,8 +15,12 @@ test('packager emits a loadable extension tree and transpiles shared browser mod
   const manifest = JSON.parse(await readFile(path.join(root,'manifest.json'),'utf8'));
   assert.equal(manifest.background.service_worker,
     'apps/browser-session-import/chrome-extension/background.mjs');
-  const consent = await readFile(path.join(root,'apps/browser-session-import/chrome-import-consent-flow.mjs'),'utf8');
-  assert.equal(consent.includes('browser-import-requests.ts'),false);
+  for (const file of ['chrome-import-consent-flow.mjs','kernel-source-reader.mjs','relay-request-metadata.mjs']) {
+    const packaged = await readFile(path.join(root,'apps/browser-session-import',file),'utf8');
+    assert.equal(packaged.includes('browser-import-requests.ts'),false);
+    assert.equal(packaged.includes('dist/browser-import-requests.js'),false);
+    assert.match(packaged,/\.\.\/\.\.\/packages\/kernel-client\/src\/browser-import-requests\.js/);
+  }
   const requests = await readFile(path.join(root,'packages/kernel-client/src/browser-import-requests.js'),'utf8');
   assert.equal(requests.includes('export type'),false);
   const connector = await readFile(path.join(root,'apps/browser-session-import/chrome-extension/connector.mjs'),'utf8');

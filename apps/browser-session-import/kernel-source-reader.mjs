@@ -1,5 +1,5 @@
 import {claimBrowserImportSourceRequest, authorizeBrowserImportSourceRequest}
-  from '../../packages/kernel-client/src/browser-import-requests.ts';
+  from '../../packages/kernel-client/dist/browser-import-requests.js';
 import {readApprovedChromeCookies} from './chrome-cookie-reader.mjs';
 
 // Internal connector entry point. request must use the initiating client's
