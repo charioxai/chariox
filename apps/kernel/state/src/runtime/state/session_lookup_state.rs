@@ -170,7 +170,17 @@ impl KernelRuntimeState {
             .collect()
     }
 
-    fn stored_session_for_read(
+    /// Apply the same status as ListAgents to a read copy. The shared projection can
+    /// outlive a turn and must stay independent of the caller's visibility.
+    pub(crate) fn with_live_agent_activity(
+        &self,
+        mut session: crate::session::RuntimeSession,
+    ) -> crate::session::RuntimeSession {
+        session.apply_projected_agent_activity(&self.agent_activity_status_for_session(&session));
+        session
+    }
+
+    pub(super) fn stored_session_for_read(
         &self,
         mut session: crate::session::RuntimeSession,
     ) -> crate::session::RuntimeSession {

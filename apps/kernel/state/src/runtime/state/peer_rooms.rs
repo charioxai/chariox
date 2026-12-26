@@ -189,6 +189,73 @@ impl KernelRuntimeState {
             .collect()
     }
 
+    /// The owner's tree across Rooms. Keep sub-agents out of the membership and
+    /// pane lists, and never load work history to report who is working.
+    pub fn owner_agent_page(
+        &self,
+        session: &crate::session::RuntimeSession,
+        caller: &crate::agent::AgentInstance,
+        after: Option<&str>,
+    ) -> Result<serde_json::Value, DaemonError> {
+        use super::tool_dispatch::list_page;
+        if self.drives_as_room_guest(session, caller) {
+            return Err(denied("A guest's agent cannot inspect other Rooms"));
+        }
+        let cursor = after
+            .map(|value| {
+                value
+                    .split_once(':')
+                    .filter(|(room, agent)| !room.is_empty() && !agent.is_empty())
+                    .ok_or_else(|| denied("Use the next_after cursor from room agents"))
+            })
+            .transpose()?;
+        let mut rooms = self.owned.session_store.list_sessions();
+        rooms.sort_unstable_by(|a, b| a.id().cmp(b.id()));
+        let rows = rooms
+            .into_iter()
+            .filter(|room| {
+                cursor.is_none_or(|(id, _)| room.id() >= id)
+                    && self
+                        .owned
+                        .authorize_owner_room(session, caller, room)
+                        .is_ok()
+            })
+            .flat_map(|room| {
+                let room = self.with_live_agent_activity(self.stored_session_for_read(room));
+                let mut agents = room
+                    .agents()
+                    .iter()
+                    .filter(|agent| {
+                        agent.visible_in_freeform()
+                            && self.same_owner(agent.owner_user_id(), caller.owner_user_id())
+                            && (!agent.hidden() || room.has_prompt_work_for_agent(agent.id()))
+                            && cursor.is_none_or(|key| (room.id(), agent.id()) > key)
+                    })
+                    .collect::<Vec<_>>();
+                agents.sort_unstable_by_key(|agent| agent.id());
+                agents
+                    .into_iter()
+                    .take(list_page::LIST_ROWS as usize + 1)
+                    .map(|agent| {
+                        let mut row = serde_json::json!({
+                            "room_id": room.id(),
+                            "id": agent.id(),
+                            "alias": agent.alias(),
+                            "state": agent.state(),
+                            "is_processing": agent.is_processing(),
+                            "parent_agent_id": agent.parent_agent_id(),
+                        });
+                        if let Some(parent_room) = agent.parent_room_id() {
+                            row["parent_room_id"] = parent_room.into();
+                        }
+                        (format!("{}:{}", room.id(), agent.id()), row)
+                    })
+                    .collect::<Vec<_>>()
+            });
+        let (agents, next_after) = list_page::page_with_budget(rows, 14 * 1024)?;
+        Ok(serde_json::json!({"agents": agents, "next_after": next_after}))
+    }
+
     pub fn drives_as_room_guest(
         &self,
         session: &crate::session::RuntimeSession,
