@@ -4004,8 +4004,8 @@ test("row 2266: a call the agent has on the locked phone keeps its screen and wo
   assert.equal(agentScreen("call-agent")!.dataset.overLock, "true")
   assert.deepEqual(
     [...agentScreen("call-agent")!.querySelectorAll("button")].map(button => button.dataset.action ?? button.dataset.choiceId).sort(),
-    ["phone-hangup", "phone-mute", "phone-speaker", "take_over"],
-    "the locked call has its four buttons and nothing that leads elsewhere",
+    ["lock-swipe-unlock", "phone-hangup", "phone-mute", "phone-speaker", "take_over"],
+    "the locked call has its four call buttons plus the unlock gesture cue, and nothing that leads elsewhere",
   )
   assert.ok(!agentScreen("call-agent")!.querySelector("textarea, input, a"), "no guidance field on a locked phone")
 
@@ -4042,4 +4042,101 @@ test("row 2266: a call the agent has on the locked phone keeps its screen and wo
   await show([])
   assert.ok(!agentScreen("call-placed"))
   assert.ok(lockScreen())
+})
+
+test("row 2390: a locked phone with an active agent call unlocks with the normal PIN proof while keeping the call alive and docked", async t => {
+  const phone = new FakeKernel(id("phone-1"))
+  const entries: KernelEntry[] = [
+    { kernelId: id("phone-1"), displayName: "Personal phone", machineId: "oneplus", machineName: "oneplus-6", issuer: "cloud", presence: "online" },
+  ]
+  let lockState: Record<string, unknown> = {
+    pin_configured: true,
+    pin_length: 4,
+    locked: true,
+    chariox_locked: true,
+    shell_locked: false,
+    screen_blanked: false,
+    enforced_for_client: true,
+    failed_attempts: 0,
+  }
+  const agentCall = (call_id: string, phase: string) => ({
+    ...phoneCall(call_id, phase),
+    handler: { kind: "agent", instruction: "" },
+    muted: false,
+    speaker: false,
+  }) as ReturnType<typeof phoneCall>
+  const open = [agentCall("call-agent-2390", "active")]
+  const send = phone.send.bind(phone)
+  phone.send = async <T,>(request: KernelRequest): Promise<T> => {
+    if ("Device" in request) {
+      const cmd = (request.Device as { command?: { op?: string; action?: string; pin?: string } }).command
+      if (cmd?.op === "lock") {
+        if (cmd.action === "unlock") {
+          if (cmd.pin === "2580") {
+            lockState = { ...lockState, locked: false, chariox_locked: false, enforced_for_client: false }
+            return { Device: { result: { op: "lock", lock: lockState } } } as T
+          }
+          throw new Error("Wrong PIN. Try again.")
+        }
+        return { Device: { result: { op: "lock", lock: lockState } } } as T
+      }
+    }
+    if ("Call" in request) {
+      const { command } = request.Call as { command: { op: string } }
+      if (command.op === "status") return { Call: { result: { event: "status", status: { modem: { state: "watching", modem_id: "0" }, open_calls: open.map(call => ({ call, lines: [] })) } } } } as T
+      if (command.op === "history") return { Call: { result: { event: "history", calls: [] } } } as T
+      if (command.op === "read") return { Call: { result: { event: "call", call: open[0], lines: [], next_seq: 0 } } } as T
+    }
+    return send<T>(request)
+  }
+  const shell = await mount(t, { kernels: [phone], entries, compact: true, localKernelId: id("phone-1") })
+  const { doc, click } = shell
+  await act(async () => phone.setStatus({ state: "ready", protocol: 1041 }))
+  await phone.pushResources()
+  for (let i = 0; i < 40 && !doc.querySelector("[data-device-lock-screen]"); i++) await settle()
+  await act(async () => publishCalls(phone, open))
+  for (let i = 0; i < 40 && !doc.querySelector("dialog[open][data-agent-call-fullscreen='call-agent-2390']"); i++) await settle()
+
+  const agentScreen = () => doc.querySelector<HTMLElement>("dialog[open][data-agent-call-fullscreen='call-agent-2390']")
+  assert.ok(agentScreen(), "locked agent call renders over lock screen")
+  assert.equal(agentScreen()!.dataset.overLock, "true")
+
+  // 1. Swipe up on the locked agent call screen opens the PIN keypad (same proof as without a call).
+  await act(async () => {
+    const dialog = agentScreen()!
+    dialog.dispatchEvent(new doc.defaultView!.PointerEvent("pointerdown", { bubbles: true, clientY: 740 }))
+    dialog.dispatchEvent(new doc.defaultView!.PointerEvent("pointerup", { bubbles: true, clientY: 540 }))
+  })
+  await settle()
+  assert.ok(!agentScreen(), "locked agent call steps aside for PIN entry")
+  assert.ok(doc.querySelector("[data-device-lock-screen][data-lock-stage='pin']"), "PIN pad opens")
+
+  // 2. Canceling PIN entry returns cleanly to the locked agent call screen.
+  await click("[data-action='lock-cancel-pin']")
+  await settle()
+  assert.ok(agentScreen(), "Cancel returns to locked agent call screen")
+
+  // 3. Tapping Swipe up to unlock opens PIN pad; wrong PIN keeps phone locked; right PIN 2580 unlocks.
+  await click("[data-agent-call-fullscreen='call-agent-2390'] [data-action='lock-swipe-unlock']")
+  await settle()
+  for (const d of ["1", "1", "1", "1"]) await click(`[data-lock-key='${d}']`)
+  await settle()
+  assert.ok(doc.querySelector("[data-device-lock-screen]"), "wrong PIN keeps phone locked")
+
+  for (const d of ["2", "5", "8", "0"]) await click(`[data-lock-key='${d}']`)
+  for (let i = 0; i < 40 && doc.querySelector("[data-device-lock-screen]"); i++) await settle()
+  assert.ok(!doc.querySelector("[data-device-lock-screen]"), "right PIN unlocks phone")
+  assert.ok(!agentScreen(), "full-screen agent call stays tucked away so the open phone is usable")
+  const dock = doc.querySelector<HTMLElement>("[data-agent-call-dock='call-agent-2390']")
+  assert.ok(dock, "active agent call stays reachable in CallDock on the open phone")
+
+  // 4. Tapping the docked call re-opens full-screen unlocked agent call, and Use phone re-docks it.
+  await click("[data-agent-call-dock='call-agent-2390'] [data-action='expand-agent-call']")
+  await settle()
+  assert.ok(agentScreen(), "tapping docked call re-opens full-screen agent call")
+  assert.equal(agentScreen()!.dataset.overLock, undefined)
+  await click("[data-agent-call-fullscreen='call-agent-2390'] [data-action='minimize-agent-call']")
+  await settle()
+  assert.ok(!agentScreen(), "Use phone returns to open phone")
+  assert.ok(doc.querySelector("[data-agent-call-dock='call-agent-2390']"), "call stays docked")
 })
