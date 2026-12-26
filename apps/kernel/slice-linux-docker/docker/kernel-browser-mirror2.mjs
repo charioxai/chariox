@@ -14,6 +14,7 @@ import {captureDocumentOwner} from './browser-controller-frames.mjs';
 import { assertCurrentDocument, assertNotCancelled, BrowserActionError } from './browser-controller-actions.mjs';
 import { captureRegionMasks } from './kernel-browser-region-protection.mjs';
 import { FOCUS_WORLD, worldContext } from './browser-focus-world.mjs';
+import { scriptFontsLossySlot } from './browser-page-fonts.mjs';
 const MIRROR_PUSH_BINDING = '__charioxMirror2Push';
 // VAUDIT S3 / AU-03: the owner's own view shows Vault fills and captures as the page does. Only the
 // mask inputs change; staleness still follows the live protection policy's identity.
@@ -930,9 +931,82 @@ export class Mirror2 {
   // once per change; the observer adds them to the document as its last adopted sheet.
   async syncScriptFonts(world, tab) {
     const fonts = this.host.browser.pageFonts?.of(tab.target_id);
-    if (!fonts || fonts.serial <= (world.scriptFontsSerial ?? 0)) return;
-    await this.evaluate(world, `globalThis.__charioxMirror2.scriptFonts(${fonts.serial},${JSON.stringify(fonts.css)})`);
+    if (!fonts || fonts.serial <= (world.scriptFontsSerial ?? 0)) return false;
+    await this.evaluate(world, `globalThis.__charioxMirror2.scriptFonts(${fonts.serial},${JSON.stringify(fonts.css)},${fonts.lossyVersion ?? 0})`);
     world.scriptFontsSerial = fonts.serial;
+    return true;
+  }
+  // Row 2553: resolve lossy constructed adoptedStyleSheets by per-sheet identity via the main-world recorder
+  // WeakMap on each root's adoptedStyleSheets, avoiding key collisions across sheets with identical lossy text.
+  async resolveLossyAdopted(world, source) {
+    const pending = source?.lossy_roots;
+    if (!Array.isArray(pending) || !pending.length) return;
+    delete source.lossy_roots;
+    const send = (method, params) => world.connection.send(method, params, world.sessionId, { timeoutMs: world.patience?.() });
+    const slot = JSON.stringify(scriptFontsLossySlot);
+    const allOps = [], allResources = [];
+    for (let offset = 0; offset < pending.length && offset < 2048; offset += 256) {
+      const batch = pending.slice(offset, offset + 256);
+      const objectGroup = `chariox-mirror2-lossy:${randomUUID()}`;
+      try {
+        const array = await send('Runtime.evaluate', {
+          expression: `${world.ref}.lossyRootNodes(${JSON.stringify(batch)})`,
+          ...worldContext(world),
+          objectGroup,
+          serializationOptions: { serialization: 'deep', maxDepth: 1, additionalParameters: { maxNodeDepth: 0, includeShadowTree: 'none' } },
+        });
+        const items = array.result?.deepSerializedValue?.value;
+        if (array.exceptionDetails || !Array.isArray(items) || items.length !== batch.length) continue;
+        const resolved = await Promise.all(batch.map(async ([id, isDoc], index) => {
+          const backendNodeId = items[index]?.value?.backendNodeId;
+          if (!Number.isSafeInteger(backendNodeId) || backendNodeId <= 0) return [id, null];
+          try {
+            const { object } = await send('DOM.resolveNode', { backendNodeId, objectGroup });
+            if (!object?.objectId) return [id, null];
+            const reply = await send('Runtime.callFunctionOn', {
+              objectId: object.objectId,
+              functionDeclaration: `function(isDoc){const r=isDoc?this.ownerDocument:this.shadowRoot;const w=this.ownerDocument?.defaultView??globalThis;const f=w?.[Symbol.for(${slot})]??globalThis[Symbol.for(${slot})];return typeof f==='function'?f(r):null}`,
+              arguments: [{ value: Boolean(isDoc) }],
+              returnByValue: true,
+            });
+            return [id, reply?.exceptionDetails ? null : (reply?.result?.value ?? null)];
+          } catch { return [id, null]; }
+        }));
+        const applied = await this.evaluate(world, `${world.ref}.applyConstructedSources(${JSON.stringify(resolved)})`, false, undefined, true);
+        if (applied?.ops?.length) allOps.push(...applied.ops);
+        if (applied?.resources?.length) allResources.push(...applied.resources);
+      } finally {
+        send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {});
+      }
+    }
+    if (!allOps.length && !allResources.length) return;
+    const byId = new Map(allOps.map(op => [op.id, op]));
+    const patchNodes = list => {
+      for (const record of list ?? []) {
+        const replacement = byId.get(record.id);
+        if (replacement && (record.kind === 'document' || record.kind === 'shadow')) {
+          if (replacement.sheets.length) record.adopted = replacement.sheets;
+          else delete record.adopted;
+          byId.delete(record.id);
+        }
+      }
+    };
+    if (source.nodes) patchNodes(source.nodes);
+    if (source.ops) {
+      for (let i = source.ops.length - 1; i >= 0; i--) {
+        const op = source.ops[i];
+        if (op.op === 'adopted' && byId.has(op.id)) {
+          op.sheets = byId.get(op.id).sheets;
+          byId.delete(op.id);
+        } else if (op.op === 'children') {
+          patchNodes(op.nodes);
+        }
+      }
+      if (byId.size) source.ops.push(...byId.values());
+    } else if (byId.size) {
+      source.ops = [...byId.values()];
+    }
+    if (allResources.length) source.resources = [...(source.resources ?? []), ...allResources];
   }
   async watchCss(world, frameId, streamId, patience, precheckedLarge) {
     const large = typeof precheckedLarge === 'boolean' ? precheckedLarge : await this.evaluate(world, "document.readyState !== 'complete' || document.getElementsByTagName('*').length > 10000", false, patience?.());
@@ -1520,6 +1594,7 @@ export class Mirror2 {
         const sheetsDone = this.sheetOps(world, snap.sheets, true, true, stream.deliveredSheets).then(ops => { this.host.timing?.('mirror2_sheets', sheetsAt); return ops; });
         const framesDone = (async () => {
           await this.markClosedHosts(world, snap);
+          await this.resolveLossyAdopted(world, snap);
           const framesAt = timestamp();
           // Cross-origin frames: child DOM under the owner, or an opaque region.
           const frames = await this.frames.attach(world, stream, snap.nodes.filter(r => r.foreign).map(r => r.id), maskPolicy(stream, policy), tab);
@@ -1558,6 +1633,12 @@ export class Mirror2 {
         await this.keepFullSheets(stream, world, more);
         delta = this.merge(delta, more);
       }
+      if (await this.syncScriptFonts(world, tab)) {
+        const more = await drain();
+        await this.keepFullSheets(stream, world, more);
+        delta = this.merge(delta, more);
+      }
+      if (delta.lossy_roots?.length) await this.resolveLossyAdopted(world, delta);
       if (delta.resync) { this.host.timing?.(`mirror2_reset drain_${delta.resync}`, started); return delta; }
       const holdBulk = !this.bulkReady(stream) || this.sheetsDue(stream) || this.inputBurst(stream);
       const ops = [], resources = [...delta.resources], childSheets = [...(delta.childSheets ?? [])];
@@ -2171,7 +2252,7 @@ export class Mirror2 {
   // Short burst hold so user click/key echoes never queue behind background continuation or image backfill.
   inputBurst(stream) { return Date.now() - (stream.inputAt ?? 0) < 250; }
   refinePending(stream) { for (const entry of stream.resources.values()) if (entry.previewed && !entry.sent) return true; return false; }
-  merge(a, b) { return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])], ...(a.childOpaqueGrew || b.childOpaqueGrew ? { childOpaqueGrew: true } : {}) }; }
+  merge(a, b) { const lossy = [...(a.lossy_roots ?? []), ...(b.lossy_roots ?? [])]; return { ...b, ops: [...(a.ops ?? []), ...(b.ops ?? [])], sheets: [...(a.sheets ?? []), ...(b.sheets ?? [])], childSheets: [...(a.childSheets ?? []), ...(b.childSheets ?? [])], resources: [...(a.resources ?? []), ...(b.resources ?? [])], changed: [...(a.changed ?? []), ...(b.changed ?? [])], ...(lossy.length ? { lossy_roots: [...new Map(lossy).entries()] } : {}), ...(a.childOpaqueGrew || b.childOpaqueGrew ? { childOpaqueGrew: true } : {}) }; }
   // Unattached foreign frames are opaque regions (masked captures only).
   opaque(records, ids) {
     for (const record of records) if (record.foreign) { delete record.foreign; if (ids.includes(record.id)) { record.kind = 'tile'; record.reason = 'cross_origin_frame'; } }

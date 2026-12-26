@@ -8171,3 +8171,90 @@ test("Row 2564: scrolling a new card under a stationary pointer refreshes both J
     await input(snapshot.sequence, { kind: "scroll_to", node_id: null, x: 0, y: 1240 });
     assert.equal(await evaluate("document.getElementById('c4').matches(':hover')"), false, "scroll_to after leave must not hover");
   }));
+
+test("Row 2553: constructed adoptedStyleSheets recover raw source per sheet without colliding on identical lossy CSSOM text", () => mirrored(
+  `<div id="first"></div><div id="second"></div><div id="both"></div><div id="later"></div><script>
+    const sFirst = new CSSStyleSheet();
+    sFirst.replaceSync(".card { background: var(--first); background-size: cover; }");
+    const sSecond = new CSSStyleSheet();
+    sSecond.replaceSync(".card { background: var(--second); background-size: cover; }");
+    const first = document.getElementById("first").attachShadow({ mode: "open" });
+    first.innerHTML = '<div class="card" style="--first: linear-gradient(rgb(12, 34, 56), rgb(20, 40, 80))">10 C</div>';
+    first.adoptedStyleSheets = [sFirst];
+    const second = document.getElementById("second").attachShadow({ mode: "open" });
+    second.innerHTML = '<div class="card" style="--second: linear-gradient(rgb(80, 20, 10), rgb(120, 40, 20))">20 C</div>';
+    second.adoptedStyleSheets = [sSecond];
+    const both = document.getElementById("both").attachShadow({ mode: "open" });
+    both.innerHTML = '<div class="card">both</div>';
+    both.adoptedStyleSheets = [sFirst, sSecond];
+    window.__sFirst = sFirst;
+  </script>`,
+  async ({ next, evaluate }) => {
+    const sheetsByDigest = new Map();
+    const resolveSheet = item => typeof item === "string" ? item : item?.ref ? (sheetsByDigest.get(item.ref) ?? "") : "";
+    const hostIdByDomId = new Map();
+    const shadowByHostId = new Map();
+    const adoptedByShadow = new Map();
+    const recordPacket = packet => {
+      for (const [digest, text] of Object.entries(packet.sheets ?? {})) sheetsByDigest.set(digest, text);
+      const trackNodes = (rows, contextParent) => {
+        const ids = [];
+        let num = 0;
+        for (let i = 0; i < (rows?.length ?? 0); i++) {
+          const row = rows[i];
+          num += row[0];
+          const id = `n${num}`;
+          ids.push(id);
+          const parentId = row[1] ? ids[i - row[1]] : contextParent;
+          const tagOrKind = row[2], attrs = row[3], extra = row[4];
+          if (typeof tagOrKind === "string" && attrs && typeof attrs === "object" && attrs.id) hostIdByDomId.set(attrs.id, id);
+          if (tagOrKind === 2) {
+            if (parentId) shadowByHostId.set(parentId, id);
+            if (Array.isArray(extra?.adopted)) adoptedByShadow.set(id, extra.adopted.map(resolveSheet));
+          }
+        }
+      };
+      if (packet.nodes) trackNodes(packet.nodes, null);
+      for (const op of packet.ops ?? []) {
+        if (op.op === "children") trackNodes(op.nodes, op.id);
+        if (op.op === "adopted" && Array.isArray(op.sheets)) adoptedByShadow.set(op.id, op.sheets.map(resolveSheet));
+      }
+    };
+    const sheetsOf = domId => adoptedByShadow.get(shadowByHostId.get(hostIdByDomId.get(domId))) ?? [];
+    recordPacket(await next(0, true));
+    for (let i = 0; i < 8 && !(sheetsOf("first")[0]?.includes("var(--first)") && sheetsOf("second")[0]?.includes("var(--second)")); i++) {
+      recordPacket(await next(300));
+    }
+    const firstCss = sheetsOf("first"), secondCss = sheetsOf("second"), bothCss = sheetsOf("both");
+    assert.equal(firstCss.length, 1, `first shadow must have 1 adopted sheet, got: ${JSON.stringify(firstCss)}`);
+    assert.ok(firstCss[0].includes("var(--first)") && !firstCss[0].includes("var(--second)") && !/background-image:\s*;/.test(firstCss[0]),
+      `first shadow must keep var(--first) without colliding with second, got: ${JSON.stringify(firstCss)}`);
+    assert.equal(secondCss.length, 1, `second shadow must have 1 adopted sheet, got: ${JSON.stringify(secondCss)}`);
+    assert.ok(secondCss[0].includes("var(--second)") && !secondCss[0].includes("var(--first)") && !/background-image:\s*;/.test(secondCss[0]),
+      `second shadow must keep var(--second) without colliding with first, got: ${JSON.stringify(secondCss)}`);
+    assert.equal(bothCss.length, 2, `combined shadow must have 2 adopted sheets, got: ${JSON.stringify(bothCss)}`);
+    assert.ok(bothCss[0].includes("var(--first)") && bothCss[1].includes("var(--second)"),
+      `combined shadow must preserve distinct sources in order, got: ${JSON.stringify(bothCss)}`);
+
+    // In-place replaceSync to another var() with identical lossy CSSOM output must update only that sheet.
+    await evaluate(`(() => {
+      window.__sFirst.replaceSync(".card { background: var(--updated); background-size: cover; }");
+      const later = document.getElementById("later").attachShadow({ mode: "open" });
+      later.innerHTML = '<div class="card">later</div>';
+      const sLater = new CSSStyleSheet();
+      sLater.replaceSync(".card { background: var(--later); background-size: cover; }");
+      later.adoptedStyleSheets = [sLater];
+    })()`);
+    for (let i = 0; i < 12 && !(sheetsOf("first")[0]?.includes("var(--updated)") && sheetsOf("later")[0]?.includes("var(--later)")); i++) {
+      recordPacket(await next(300));
+    }
+    assert.ok(sheetsOf("first")[0]?.includes("var(--updated)") && !/background-image:\s*;/.test(sheetsOf("first")[0]),
+      `in-place replaceSync must update first shadow to var(--updated), got: ${JSON.stringify(sheetsOf("first"))}`);
+    assert.ok(sheetsOf("second")[0]?.includes("var(--second)") && !sheetsOf("second")[0]?.includes("var(--updated)"),
+      `second shadow must stay var(--second) after first updated, got: ${JSON.stringify(sheetsOf("second"))}`);
+    assert.ok(sheetsOf("both")[0]?.includes("var(--updated)") && sheetsOf("both")[1]?.includes("var(--second)"),
+      `combined shadow must update slot 0 while keeping slot 1 intact, got: ${JSON.stringify(sheetsOf("both"))}`);
+    assert.ok(sheetsOf("later")[0]?.includes("var(--later)") && !/background-image:\s*;/.test(sheetsOf("later")[0]),
+      `dynamically adopted colliding shadow sheet must recover var(--later), got: ${JSON.stringify(sheetsOf("later"))}`);
+  },
+));

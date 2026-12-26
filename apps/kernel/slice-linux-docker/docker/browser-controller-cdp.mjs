@@ -631,10 +631,11 @@ export class BrowserCdpClient {
       this.frameSessions.start(connection, sessionId),
       ...(this.pagePermissions ? [this.pagePermissions.install(connection, sessionId)] : []),
       ...(this.passwordCapture ? [this.passwordCapture.install(connection, sessionId)] : []),
-      this.pageFonts.install(connection, sessionId),
     ];
+    const pageFontsInstall = this.pageFonts.install(connection, sessionId);
+    setupCalls.push(pageFontsInstall);
     // Attach settlement handlers immediately so an earlier setup command rejecting while
-    // scrollbarsCall is still pending never becomes an unhandled rejection.
+    // renderer setup is still pending never becomes an unhandled rejection.
     const setupResults = Promise.allSettled(setupCalls);
     // Queue focus-emulation hold synchronously before Page.navigate without awaiting it in setupCalls,
     // so a busy renderer never stalls createTab while normal opens acquire the lease before navigation swaps.
@@ -643,13 +644,12 @@ export class BrowserCdpClient {
       held.catch(() => {});
       preholdFocus.promise = held;
     }
-    // Row 2408: Emulation.setScrollbarsHidden runs in the renderer while Page.navigate runs in the browser process.
-    // Wait for the renderer to apply hidden scrollbars before sending Page.navigate so a fast cross-process commit
-    // cannot lay out a ::-webkit-scrollbar page with a stale gutter.
+    // Navigation can swap renderers before the scrollbar setting and font binding take effect.
+    // Wait for both, then recheck the session before sending Page.navigate.
     let navigatePromise = null;
     if (typeof navigateUrl === "string" && navigateUrl && navigateUrl !== "about:blank") {
-      const scrollbarsOk = scrollbarsCall ? await scrollbarsCall.then(() => true, () => false) : true;
-      if (scrollbarsOk && this.connection === connection && this.sessionsByTarget.get(targetId) === sessionId) {
+      const renderer = await Promise.allSettled([scrollbarsCall, pageFontsInstall]);
+      if (renderer.every(result => result.status === "fulfilled") && this.connection === connection && this.sessionsByTarget.get(targetId) === sessionId) {
         this.deferredOpenOptionsByTarget.delete(targetId);
         if (awaitNavigation) {
           navigatePromise = connection.send("Page.navigate", { url: navigateUrl }, sessionId);
