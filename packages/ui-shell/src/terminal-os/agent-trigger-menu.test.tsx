@@ -3,10 +3,11 @@
 import "./test-dom.js"
 import assert from "node:assert/strict"
 import test from "node:test"
-import type { AgentRef } from "@chariox/terminal-domain"
+import type { AgentRef, Navigator } from "@chariox/terminal-domain"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 import { AgentTriggerMenu } from "./agent-trigger-menu.js"
+import { useAgentTriggers } from "./data/use-agent-triggers.js"
 
 const agent = { kernelId: "k", sessionId: "s1", agentId: "a1" } as AgentRef
 
@@ -44,4 +45,27 @@ test("row 1860: a schedule has no visitors", async t => {
   const opened = await menu(t, "schedule", async () => ({}))
   assert.equal(opened.text(), undefined)
   assert.deepEqual(opened.asked, [])
+})
+
+test("row 2046: useAgentTriggers.ask forwards visitor access requests through the data layer", async t => {
+  const host = document.createElement("div")
+  document.body.append(host)
+  const root = createRoot(host)
+  t.after(async () => { await act(async () => root.unmount()); host.remove() })
+  const seen: Array<{ readonly kernelId: string; readonly request: Record<string, unknown> }> = []
+  let askFn!: (request: Record<string, unknown>) => Promise<unknown>
+  const navigator = {
+    requestKernel: async (kernelId: string, request: Record<string, unknown>) => {
+      seen.push({ kernelId, request })
+      return { AgentVisitorAccessRead: { refused: null } }
+    },
+  } as unknown as Navigator
+  function Harness() {
+    askFn = useAgentTriggers(navigator, agent, []).ask
+    return null
+  }
+  await act(async () => root.render(<Harness />))
+  const reply = await askFn({ ReadAgentVisitorAccess: { session_id: "s1", agent_id: "a1" } })
+  assert.deepEqual(reply, { AgentVisitorAccessRead: { refused: null } })
+  assert.deepEqual(seen, [{ kernelId: "k", request: { ReadAgentVisitorAccess: { session_id: "s1", agent_id: "a1" } } }])
 })
