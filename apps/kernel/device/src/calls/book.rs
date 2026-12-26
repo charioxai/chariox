@@ -260,6 +260,25 @@ impl CallService {
         })
     }
 
+    /// Clears remembered per-call no-voice refusals on ringing calls after voice or Vault state
+    /// changes (row 2224) so a still-ringing call can re-check readiness immediately.
+    pub fn clear_call_no_voice_reasons(&self) {
+        let changed = {
+            let mut state = self.lock();
+            let mut changed = false;
+            for tracked in state.calls.values_mut() {
+                if tracked.no_voice_reason.take().is_some() {
+                    tracked.snapshot.agent_unavailable = None;
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if changed {
+            self.changes.record_change();
+        }
+    }
+
     /// The ringing call now waits for the call agent; none when it does not ring or somebody acts on it already.
     pub fn begin_agent_wait(&self, call_id: &str) -> Option<CallSnapshot> {
         let mut state = self.lock();

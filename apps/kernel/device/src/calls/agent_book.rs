@@ -321,6 +321,10 @@ impl CallService {
             }
             LiveVoicePick::Live { provider_id, voice } => (provider_id, voice),
         };
+        // Without a downloaded local voice we cannot fall back if the background live connection
+        // fails, so ignore the kept opening audio and wait for live voice to connect and speak the
+        // opening line before returning (and before cutting the mic).
+        let ready = self.local_voice_ready().then_some(ready).flatten();
         let instructions = live_voice_instructions(&LiveVoiceBrief {
             greeting_said: ready.is_some(),
             ..brief
@@ -330,37 +334,33 @@ impl CallService {
             services: vec![live_service_name(&provider_id, stand_in)],
             fallback: None,
         };
-        // Without a downloaded local voice we cannot fall back if the background live connection
-        // fails, so wait for live voice to connect before returning (and before cutting the mic).
-        if self.local_voice_ready() {
-            if let (Some(pcm), Some(service)) = (ready, self.me.upgrade()) {
-                let stand_in = self.live_voice.sessions.endpoint_overridden(&provider_id);
-                let audit = audit(stand_in);
-                let (call_id, conversation, owner_id) = (
-                    call_id.to_owned(),
-                    Arc::clone(conversation),
-                    owner_id.to_owned(),
-                );
-                let connecting = tokio::spawn(async move {
-                    service
-                        .connect_live_voice(
-                            &call_id,
-                            &conversation,
-                            &owner_id,
-                            &provider_id,
-                            voice,
-                            &instructions,
-                            false,
-                        )
-                        .await
-                });
-                let opening = Opening {
-                    text: brief.greeting.to_owned(),
-                    pcm,
-                    connecting,
-                };
-                return Ok((CallVoiceEngine::Live(LiveStart::Opening(opening)), audit));
-            }
+        if let (Some(pcm), Some(service)) = (ready, self.me.upgrade()) {
+            let stand_in = self.live_voice.sessions.endpoint_overridden(&provider_id);
+            let audit = audit(stand_in);
+            let (call_id, conversation, owner_id) = (
+                call_id.to_owned(),
+                Arc::clone(conversation),
+                owner_id.to_owned(),
+            );
+            let connecting = tokio::spawn(async move {
+                service
+                    .connect_live_voice(
+                        &call_id,
+                        &conversation,
+                        &owner_id,
+                        &provider_id,
+                        voice,
+                        &instructions,
+                        false,
+                    )
+                    .await
+            });
+            let opening = Opening {
+                text: brief.greeting.to_owned(),
+                pcm,
+                connecting,
+            };
+            return Ok((CallVoiceEngine::Live(LiveStart::Opening(opening)), audit));
         }
         let started = self
             .connect_live_voice(
@@ -1115,6 +1115,51 @@ impl CallService {
             .as_ref()
             .map(|modem| modem.id.clone())
             .ok_or_else(|| refuse("call_no_modem", "This machine has no phone modem.", false))?;
+        let outgoing_greeting = greeting(
+            CallDirection::Outgoing,
+            binding.opening.as_deref(),
+            &binding.context,
+        );
+        // Without a downloaded local voice we cannot fall back once the callee picks up, so prove
+        // the live voice service can open and speak before dialing the remote number (row 2224).
+        if !self.local_voice_ready() {
+            if let LiveVoicePick::Live { provider_id, voice } = &plan {
+                let probe_conversation =
+                    self.new_conversation("outgoing-voice-check", &binding, &plan);
+                let instructions = live_voice_instructions(&LiveVoiceBrief {
+                    greeting: &outgoing_greeting,
+                    greeting_said: false,
+                    incoming: false,
+                    instruction: &binding.instruction,
+                    context: &binding.context,
+                    system_prompt_additions: binding.system_prompt_additions.as_deref(),
+                });
+                let live = self
+                    .connect_live_voice(
+                        "outgoing-voice-check",
+                        &probe_conversation,
+                        &binding.owner_id,
+                        provider_id,
+                        voice.clone(),
+                        &instructions,
+                        true,
+                    )
+                    .await
+                    .map_err(|reason| {
+                        crate::logging::warn_with_fields(
+                            "calls.voice",
+                            "the live voice could not start and the phone's own voice is not downloaded; refusing outgoing call before dialing",
+                            serde_json::json!({ "reason": reason }),
+                        );
+                        refuse(
+                            "call_no_voice_ready",
+                            super::live_voice::no_voice_on_start_note(&reason),
+                            false,
+                        )
+                    })?;
+                live.close().await;
+            }
+        }
         let call = self.dial(&modem_id, &number).await?;
         let now_ms = crate::session::unix_epoch_ms();
         let (mut snapshot, adopted_existing) =
@@ -1162,11 +1207,7 @@ impl CallService {
                 AgentCall {
                     conversation,
                     voice: None,
-                    greeting: greeting(
-                        CallDirection::Outgoing,
-                        binding.opening.as_deref(),
-                        &binding.context,
-                    ),
+                    greeting: outgoing_greeting,
                     voice_plan: plan,
                     owner_id: binding.owner_id.clone(),
                     context: binding.context.clone(),

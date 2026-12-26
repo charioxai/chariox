@@ -103,14 +103,11 @@ fn row_2224_no_voice_blocks_ringing_card_and_refuses_answer_and_place_without_fa
     }
 
     let ringing = rig.ring("+12025552224");
-    let card = rig.ringing_card(&ringing.call_id);
+    rig.until("the ringing card", || rig.card("incoming_call").is_some());
+    let (_, card) = rig.card("incoming_call").expect("ringing card");
     assert!(
-        !card
-            .choices()
-            .iter()
-            .any(|choice| choice.id == "agent_answers"),
-        "ringing card must not offer agent_answers when no voice can speak: {:?}",
-        card.choices()
+        card.choice("agent_answers").is_none(),
+        "ringing card must not offer agent_answers when no voice can speak: {card:?}"
     );
     let why = card
         .call()
