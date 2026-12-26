@@ -7,11 +7,16 @@ import { heldViewLink, type ClientStorage, type DictationRecorder, type KernelId
 import type { ShellState, WindowTab } from "@chariox/terminal-os-model"
 
 import { mountAppView, type AppViewTheme, type MountedAppView } from "@chariox/app-view-host/client.mjs"
-import { formatAppViewUpdateNeededMessage, type AppViewLoadProgress } from "../../user-app-views/native-app-view.js"
+import {
+  formatAppUpdateRequiredMessage,
+  formatAppViewUpdateNeededMessage,
+  type AppViewLoadProgress,
+} from "../../user-app-views/native-app-view.js"
 import type { LookHost } from "@chariox/ui-web-platform/look-host"
 import { appViewThemeOf } from "../theme-paint.js"
 import type { AppNavigationRequest } from "../app-deep-links.js"
 import { useAction } from "../data/use-action.js"
+import { useAppContractUpdate } from "../data/use-app-contract-update.js"
 import type { RemoteDevPackPayload } from "../data/use-app-dev-mode.js"
 import {
   claimOpenWithDelivery,
@@ -1026,9 +1031,24 @@ export const AppViewWindow = memo(function AppViewWindow({
   const kernelEntry = navigator.kernels?.get?.()?.byId?.[kernelId]
   const machineLabel = kernelEntry?.machineName?.trim() || kernelEntry?.name?.trim() || null
   const isUpdateNeeded = failure?.kind === "needs-update"
+  const isAppUpdateNeeded = phase === "failed" && failure?.kind === "app-needs-update"
+  const appContractUpdate = useAppContractUpdate({
+    active: isAppUpdateNeeded,
+    developer,
+    navigator,
+    kernelId,
+    installationId,
+    appId,
+    title,
+    onUpdated: () => sessionRef.current?.retry(),
+  })
   const failureMessage = isUpdateNeeded
     ? formatAppViewUpdateNeededMessage(machineLabel, title)
-    : `Could not open ${title}. Try again.`
+    : isAppUpdateNeeded
+      ? (appContractUpdate.state.kind === "idle"
+        ? formatAppUpdateRequiredMessage(title)
+        : appContractUpdate.state.message)
+      : `Could not open ${title}. Try again.`
   const appIconNode = appIcon
     ? <span className="app-view-placeholder-icon" data-app-view-icon="image"><AppIconArtwork src={appIcon} /></span>
     : <span className="app-view-placeholder-icon" data-app-view-icon="fallback"><InstalledAppIcon icon={null} /></span>
@@ -1181,6 +1201,44 @@ export const AppViewWindow = memo(function AppViewWindow({
                 >
                   Update
                 </button>
+              ) : isAppUpdateNeeded ? (
+                appContractUpdate.state.kind === "update-available" || appContractUpdate.state.kind === "failed" ? (
+                  <button
+                    type="button"
+                    className="button-inverted"
+                    data-action="update-app-contract"
+                    onClick={() => void appContractUpdate.startUpdate()}
+                  >
+                    Update
+                  </button>
+                ) : appContractUpdate.state.kind === "updating" || appContractUpdate.state.kind === "checking" ? (
+                  <button
+                    type="button"
+                    className="button-inverted"
+                    data-action="update-app-contract"
+                    disabled
+                  >
+                    {appContractUpdate.state.kind === "checking" ? "Checking…" : "Updating…"}
+                  </button>
+                ) : appContractUpdate.state.kind === "developer" ? (
+                  <button
+                    type="button"
+                    className="button-inverted"
+                    data-action="retry-app-view"
+                    onClick={() => sessionRef.current?.retry()}
+                  >
+                    Retry
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="button-inverted"
+                    data-action="check-app-update"
+                    onClick={() => void appContractUpdate.checkAvailability()}
+                  >
+                    {appContractUpdate.state.kind === "store-error" ? "Try again" : "Check again"}
+                  </button>
+                )
               ) : (
                 <button
                   type="button"

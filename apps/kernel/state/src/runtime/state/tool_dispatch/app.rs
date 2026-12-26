@@ -249,6 +249,9 @@ impl KernelRuntimeState {
             if self.app_tool_updating(&agent, tool_name).await {
                 return Err(coded(crate::runtime::app_call_errors::updating()));
             }
+            if self.app_tool_needs_update(&agent, tool_name).await {
+                return Err(coded(crate::runtime::app_call_errors::needs_update()));
+            }
             // An App tool none of the agent's bound Apps offers: the binding was
             // revoked, or the provider still lists a withdrawn tool (Codex keeps
             // its list for the turn). Refuse it here; the dispatchers after this
@@ -282,6 +285,26 @@ impl KernelRuntimeState {
             return false;
         };
         self.app_updating(agent.owner_user_id(), &installation)
+            .await
+    }
+
+    /// Whether `tool_name` names a tool of one of the agent's bound Apps whose
+    /// active release uses an older App contract that requires an update.
+    pub async fn app_tool_needs_update(
+        &self,
+        agent: &crate::agent::AgentInstance,
+        tool_name: &str,
+    ) -> bool {
+        let Some(installation) = agent
+            .granted_extension_names(ExtensionKind::App)
+            .into_iter()
+            .find(|installation| {
+                chariox_app_runtime::app_catalog::is_installation_tool_name(tool_name, installation)
+            })
+        else {
+            return false;
+        };
+        self.app_needs_update(agent.owner_user_id(), &installation)
             .await
     }
 
@@ -349,8 +372,16 @@ impl KernelRuntimeState {
                         .durable_state_store
                         .app_update_underway(agent.owner_user_id(), &hinted.name)
                         .unwrap_or(false);
+                let needs_update = !updating
+                    && agent.has_extension_grant(ExtensionKind::App, &hinted.name)
+                    && state
+                        .owned
+                        .durable_state_store
+                        .active_app_needs_update(agent.owner_user_id(), &hinted.name);
                 return Err(if updating {
                     coded(crate::runtime::app_call_errors::updating())
+                } else if needs_update {
+                    coded(crate::runtime::app_call_errors::needs_update())
                 } else {
                     unavailable()
                 });

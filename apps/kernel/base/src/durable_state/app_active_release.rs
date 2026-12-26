@@ -112,6 +112,7 @@ pub enum ActiveReleaseError {
     Untrusted,
     Unavailable,
     Invalid,
+    IncompatibleContract,
     Storage,
 }
 
@@ -170,7 +171,12 @@ impl ActiveRelease {
                 vec![self.trust.publisher().clone()],
             ),
         )
-        .map_err(|_| ActiveReleaseError::Invalid)?;
+        .map_err(|error| match error.code {
+            chariox_app_package::ErrorCode::IncompatibleContract => {
+                ActiveReleaseError::IncompatibleContract
+            }
+            _ => ActiveReleaseError::Invalid,
+        })?;
         if verified.package_digest() != self.binding.package_digest() {
             return Err(ActiveReleaseError::Invalid);
         }
@@ -183,7 +189,9 @@ impl From<ActiveReleaseError> for crate::local::AppRequestErrorCode {
     fn from(error: ActiveReleaseError) -> Self {
         match error {
             ActiveReleaseError::NotActive => Self::NotFound,
-            ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid => Self::Conflict,
+            ActiveReleaseError::Untrusted
+            | ActiveReleaseError::Invalid
+            | ActiveReleaseError::IncompatibleContract => Self::Conflict,
             ActiveReleaseError::Unavailable | ActiveReleaseError::Storage => {
                 Self::StorageUnavailable
             }
@@ -229,6 +237,16 @@ impl DurableKernelStateStore {
     ) -> Result<ActiveRelease, ActiveReleaseError> {
         let (binding, trust) = self.active_app_release_trust_binding(owner, installation)?;
         ActiveRelease::load(self.path(), binding, trust)
+    }
+
+    /// Whether the installation's active release uses an older App contract that
+    /// cannot run on this kernel until the App is updated.
+    pub fn active_app_needs_update(&self, owner: &str, installation: &str) -> bool {
+        matches!(
+            self.active_app_release(owner, installation)
+                .and_then(|release| release.verify().map(|_| ())),
+            Err(ActiveReleaseError::IncompatibleContract)
+        )
     }
 
     fn cached_active_app_metadata(
@@ -410,7 +428,12 @@ impl DurableKernelStateStore {
                 vec![trust.publisher().clone()],
             ),
         )
-        .map_err(|_| ActiveReleaseError::Invalid)?;
+        .map_err(|error| match error.code {
+            chariox_app_package::ErrorCode::IncompatibleContract => {
+                ActiveReleaseError::IncompatibleContract
+            }
+            _ => ActiveReleaseError::Invalid,
+        })?;
         if verified.package_digest() != package_digest {
             return Err(ActiveReleaseError::Invalid);
         }

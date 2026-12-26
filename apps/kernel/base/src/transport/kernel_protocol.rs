@@ -1460,11 +1460,13 @@ pub fn map_kernel_error(error: &DaemonError) -> KernelTransportError {
             message,
             retryable,
             ..
-        } if code == "provider_capacity_reached" => KernelTransportError {
-            code: code.clone(),
-            message: message.clone(),
-            retryable: *retryable,
-        },
+        } if code == "provider_capacity_reached" || code == "app_update_required" => {
+            KernelTransportError {
+                code: code.clone(),
+                message: message.clone(),
+                retryable: *retryable,
+            }
+        }
         // A terminal or room tool on another kernel refuses in its own words; they are
         // passed on as they came, so the caller that sent the request reads them.
         DaemonError::RelayTransport {

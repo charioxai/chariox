@@ -21,6 +21,30 @@ export function formatAppViewUpdateNeededMessage(
   return `${subject} needs a Chariox update to open ${app}.`
 }
 
+/** Product-wording update message for an installed App whose contract is older than this Chariox release. */
+export function formatAppUpdateRequiredMessage(appTitle?: string | null): string {
+  const app = appTitle?.trim() || "This App"
+  return `${app} needs an update to open on this version of Chariox.`
+}
+
+/** Raised when the kernel refuses to open an App whose active release uses an older App contract. */
+export class AppViewAppUpdateRequiredError extends Error {
+  readonly code = "APP_UPDATE_REQUIRED"
+
+  constructor(message?: string) {
+    super(message?.trim() || formatAppUpdateRequiredMessage(null))
+    this.name = "AppViewAppUpdateRequiredError"
+  }
+}
+
+/** True when a kernel refusal reports that the installed App uses an older contract and must be updated. */
+export function isAppUpdateRequiredRefusal(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false
+  if ("code" in error && error.code === "app_update_required") return true
+  const message = error instanceof Error ? error.message : ""
+  return /\bcode\s*=\s*app_update_required\b/i.test(message)
+}
+
 /** Raised when a pre-1038 machine omits `ClientAppViewTier` from `ClientAppView.Opened`. */
 export class AppViewMachineUpdateRequiredError extends Error {
   readonly code = "MACHINE_UPDATE_REQUIRED"
@@ -553,7 +577,16 @@ export async function openNativeAppView(
   admit: (tier: AppViewTier) => void = () => {},
   onProgress?: (progress: AppViewLoadProgress) => void,
 ): Promise<NativeAppView> {
-  const opened = (await link.send<Opened>({ OpenUserAppView: { installation_id: installationId, host: "client_native" } })).UserAppViewOpened?.view
+  let openReply: Opened
+  try {
+    openReply = await link.send<Opened>({ OpenUserAppView: { installation_id: installationId, host: "client_native" } })
+  } catch (error) {
+    if (isAppUpdateRequiredRefusal(error)) {
+      throw new AppViewAppUpdateRequiredError()
+    }
+    throw error
+  }
+  const opened = openReply.UserAppViewOpened?.view
   if (typeof opened?.view_id !== "string" || typeof opened.generation !== "string") throw new Error("The machine opened the App without a view")
   const viewId = opened.view_id
   let ended = false, stopRenewing = () => {}

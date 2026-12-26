@@ -152,9 +152,9 @@ impl KernelRuntimeState {
         .map_err(|_| AppRequestErrorCode::StorageUnavailable)?
         .map_err(|error| match error {
             ActiveReleaseError::NotActive => AppRequestErrorCode::NotFound,
-            ActiveReleaseError::Untrusted | ActiveReleaseError::Invalid => {
-                AppRequestErrorCode::Conflict
-            }
+            ActiveReleaseError::Untrusted
+            | ActiveReleaseError::Invalid
+            | ActiveReleaseError::IncompatibleContract => AppRequestErrorCode::Conflict,
             ActiveReleaseError::Unavailable | ActiveReleaseError::Storage => {
                 AppRequestErrorCode::StorageUnavailable
             }

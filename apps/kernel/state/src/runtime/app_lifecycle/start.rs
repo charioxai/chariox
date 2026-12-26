@@ -111,11 +111,12 @@ pub fn register(
             preparation_failed(installation, binding.token().generation, "active_release"),
         )?;
     budget.check()?;
-    let verified = active.verify().map_err(preparation_failed(
-        installation,
-        binding.token().generation,
-        "verify_release",
-    ))?;
+    let verified = active.verify().map_err(|error| match error {
+        ActiveReleaseError::IncompatibleContract => LifecycleError::IncompatibleContract,
+        other => {
+            preparation_failed(installation, binding.token().generation, "verify_release")(other)
+        }
+    })?;
     let events = active
         .event_catalog(&verified)
         .map_err(|error| match error {
@@ -386,7 +387,7 @@ fn spawn(
         });
     }
     // Old persisted releases are not executable; reinstall a contract-3 App.
-    Err(LifecycleError::Preparation)
+    Err(LifecycleError::IncompatibleContract)
 }
 
 fn preparation_failed<'a, E: std::fmt::Debug>(

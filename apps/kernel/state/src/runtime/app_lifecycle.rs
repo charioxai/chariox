@@ -63,6 +63,8 @@ pub enum LifecycleError {
     Storage,
     #[error("app_lifecycle_preparation")]
     Preparation,
+    #[error("app_install_package_incompatible_contract")]
+    IncompatibleContract,
     #[error("{0}")]
     Wasm(&'static str),
     #[error("app_lifecycle_registration")]

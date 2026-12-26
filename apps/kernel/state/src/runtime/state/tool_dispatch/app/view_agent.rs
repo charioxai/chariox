@@ -601,7 +601,13 @@ impl KernelRuntimeState {
                 })
                 .await
                 .map_err(|_| failure("APP_UNAVAILABLE", "The App catalog is unavailable"))?
-                .map_err(|_| failure("APP_UNAVAILABLE", "The App is not installed"))?;
+                .map_err(|error| match error {
+                    crate::durable_state::app_active_release::ActiveReleaseError::IncompatibleContract => {
+                        let (code, message) = crate::runtime::app_call_errors::needs_update();
+                        failure(&code, message)
+                    }
+                    _ => failure("APP_UNAVAILABLE", "The App is not installed"),
+                })?;
                 if !matches_view && !backend::serves_view(catalog.app_catalog()) {
                     continue;
                 }
