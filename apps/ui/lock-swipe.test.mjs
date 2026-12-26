@@ -111,11 +111,11 @@ test("row 1764: what plays is named and paused without a PIN, above the ways to 
   const { page } = lock, bar = page.locator("[data-lock-sound]"), press = bar.getByRole("button", { name: "Pause", exact: true })
   assert.match(await bar.innerText(), /The Tones/)
   const box = await bar.boundingBox(), button = await press.boundingBox()
-  assert.ok(atLeastPx(box.x, 0) && atMostPx(box.x + box.width, 412) && atMostPx(button.x + button.width, roundTenthPx(box.x + box.width)), JSON.stringify({ box, button }))
+  assert.ok(atLeastPx(box.x, 0) && atMostPx(box.x + box.width, 412) && atMostPx(button.x + button.width, box.x + box.width), JSON.stringify({ box, button }))
   assert.ok(atLeastPx(button.width, 44) && atLeastPx(button.height, 44), JSON.stringify(button))
   const [cards, talk] = [await page.locator("[data-lock-notif-stack]").boundingBox(), await page.locator('[data-action="lock-screen-talk"]').boundingBox()]
   assert.equal(Math.round(box.y - cards.y - cards.height), 9, "as far from the notifications as they are from each other")
-  assert.ok(atMostPx(box.y + box.height, roundTenthPx(talk.y)), "and above Talk")
+  assert.ok(atMostPx(box.y + box.height, talk.y), "and above Talk")
   await press.tap()
   assert.deepEqual(await page.evaluate(() => globalThis.lock.sent), [["phone", { Device: { command: { op: "lock", action: "pause_sound" } } }]])
   assert.equal(await lock.stage(), "cover", "no PIN asked")

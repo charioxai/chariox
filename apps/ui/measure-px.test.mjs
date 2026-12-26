@@ -19,3 +19,12 @@ test("roundTenthPx and atLeastPx accept sub-tenth browser rounding and reject a 
   assert.throws(() => roundTenthPx(Number.NaN), TypeError)
   assert.throws(() => roundTenthPx(Number.POSITIVE_INFINITY), TypeError)
 })
+
+test("atLeastPx and atMostPx compare the difference of two measured values across tenth boundaries", () => {
+  assert.equal(atMostPx(100.051, 100.049), true)
+  assert.equal(atLeastPx(100.049, 100.051), true)
+  assert.equal(atMostPx(100.149, 100.049), false)
+  assert.equal(atLeastPx(100.049, 100.149), false)
+  assert.throws(() => atMostPx(10, Number.NaN), TypeError)
+  assert.throws(() => atLeastPx(10, Number.POSITIVE_INFINITY), TypeError)
+})

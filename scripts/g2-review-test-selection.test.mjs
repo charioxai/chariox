@@ -3,10 +3,16 @@ import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import test from "node:test"
 
+import { nodeTestGroups } from "./run-node-tests.mjs"
+
 test("MP-07/MP-08 review regression files are selected by CI", async () => {
   const root = JSON.parse(await readFile(new URL("../package.json", import.meta.url)))
   const cli = JSON.parse(await readFile(new URL("../apps/cli/package.json", import.meta.url)))
-  assert.match(root.scripts.test, /pnpm run test:review-regressions/)
+  assert.equal(root.scripts.test, "node scripts/run-node-tests.mjs")
+  assert.ok(
+    nodeTestGroups({ noBail: true }).some(group => group.command === "pnpm" && group.args.join(" ") === "run test:review-regressions"),
+    "shared node test runner must run test:review-regressions",
+  )
   const command = root.scripts["test:review-regressions"]
   for (const file of [
     "apps/cli/scripts/lib/drill-turn-admission.test.mjs",
