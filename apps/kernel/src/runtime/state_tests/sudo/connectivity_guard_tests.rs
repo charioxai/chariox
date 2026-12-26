@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Real private-bus + KernelRuntimeState tests for Row 1441: confirmation + timed auto-revert
 //! safeguard when a remote session or agent disables Wi-Fi, mobile data, or enables airplane mode.
 use super::tests::fixture;
@@ -500,17 +502,10 @@ where
 #[test]
 fn connectivity_card_copy_is_registered_on_card_action_without_kernel_wording() {
     let keys = [
-        "connectivity_agent_title",
-        "connectivity_agent_message",
-        "connectivity_agent_allow",
-        "connectivity_agent_deny",
         "connectivity_revert_title",
         "connectivity_revert_message",
         "connectivity_revert_keep",
         "connectivity_revert_now",
-        "connectivity_action_wifi_off",
-        "connectivity_action_mobile_off",
-        "connectivity_action_airplane_on",
         "connectivity_state_wifi_off",
         "connectivity_state_mobile_off",
         "connectivity_state_airplane_on",
@@ -525,6 +520,20 @@ fn connectivity_card_copy_is_registered_on_card_action_without_kernel_wording() 
         assert!(
             !value.to_ascii_lowercase().contains("kernel"),
             "UI card copy {key} must say machine, not kernel: {value}"
+        );
+    }
+    for removed in [
+        "connectivity_agent_title",
+        "connectivity_agent_message",
+        "connectivity_agent_allow",
+        "connectivity_agent_deny",
+        "connectivity_action_wifi_off",
+        "connectivity_action_mobile_off",
+        "connectivity_action_airplane_on",
+    ] {
+        assert!(
+            crate::session::runtime_card_copy("card_action", removed).is_none(),
+            "removed pre-change approval copy key {removed} must stay absent"
         );
     }
 }
@@ -732,91 +741,66 @@ async fn sequential_remote_wifi_then_mobile_disable_auto_reverts_both() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn agent_disable_requires_owner_approval_before_radio_change_then_auto_reverts() {
+async fn agent_disable_applies_immediately_without_pre_card_then_auto_reverts() {
     crate::test_support::isolated_env_test!();
     let f = fixture();
     let owner = f.state.owned.config_projection.local_owner_user_id();
     let phone = FakePhone::start("conn-agent-wifi", Duration::from_millis(220)).await;
     let cmd = DeviceCommand::Wifi(WifiCommand::SetEnabled { enabled: false });
+
+    // 1) Room/assistant agent acts immediately without any pre-change approval card,
+    //    and the post-change revert card still brings Wi-Fi back if unconfirmed.
     let agent_caller = caller_for(
         &cmd,
         KernelConnectionClass::KernelAgent,
         Some("helper-agent"),
         true,
     );
-
-    // 1) Deny: Wi-Fi is never turned off.
-    let deny_flow = async {
-        let approve_card = wait_for_card(&f.state, &owner, "connectivity-approve-").await;
-        assert_eq!(
-            approve_card.title(),
-            Some("Allow helper-agent to turn off Wi-Fi?")
-        );
-        assert!(
-            phone.world.0.lock().unwrap().wifi_enabled,
-            "radio must remain on until owner approves"
-        );
-        f.state
-            .resolve_terminal_runtime_interaction(
-                ACCESS_INTERACTION_SCOPE,
-                approve_card.id(),
-                "deny",
-                None,
-                Some(&owner),
-            )
-            .await
-            .unwrap();
-    };
-    let (denied_result, ()) = tokio::join!(
-        f.state.device_request_for_caller_arc(
+    let result = f
+        .state
+        .device_request_for_caller_arc(
             Arc::clone(&phone.services),
             &agent_caller,
             true,
-            cmd.clone()
-        ),
-        deny_flow
-    );
-    let err = denied_result.unwrap_err();
+            cmd.clone(),
+        )
+        .await
+        .expect("agent connectivity change must apply without pre-change approval card");
+    assert!(matches!(result, DeviceResult::Wifi { wifi } if !wifi.enabled));
+    assert!(!phone.world.0.lock().unwrap().wifi_enabled);
+    let open_cards = f.state.open_kernel_wide_inbox_interactions(&owner);
     assert!(
-        matches!(err, crate::error::DaemonError::MachineRequest { ref code, .. } if code == "connectivity_change_denied"),
-        "expected connectivity_change_denied, got {err:?}"
+        !open_cards
+            .iter()
+            .any(|(_, _, card)| card.id().starts_with("connectivity-approve-")),
+        "no pre-change connectivity-approve card may be raised: {open_cards:?}"
     );
-    assert!(phone.world.0.lock().unwrap().wifi_enabled);
-    assert!(!phone.revert_file_exists());
-
-    // 2) Allow (using ExternalAgent too): turns Wi-Fi off, then arms timed auto-revert.
-    let external_caller = caller_for(&cmd, KernelConnectionClass::ExternalAgent, None, true);
-    let allow_flow = async {
-        let approve_card = wait_for_card(&f.state, &owner, "connectivity-approve-").await;
-        assert_eq!(
-            approve_card.title(),
-            Some("Allow An external agent to turn off Wi-Fi?")
-        );
-        f.state
-            .resolve_terminal_runtime_interaction(
-                ACCESS_INTERACTION_SCOPE,
-                approve_card.id(),
-                "allow",
-                None,
-                Some(&owner),
-            )
-            .await
-            .unwrap();
-    };
-    let (allowed_result, ()) = tokio::join!(
-        f.state.device_request_for_caller_arc(
-            Arc::clone(&phone.services),
-            &external_caller,
-            true,
-            cmd
-        ),
-        allow_flow
-    );
-    assert!(matches!(allowed_result.unwrap(), DeviceResult::Wifi { wifi } if !wifi.enabled));
     let revert_card = wait_for_card(&f.state, &owner, "connectivity-revert-").await;
     assert_eq!(revert_card.title(), Some("Keep Wi-Fi off?"));
+    assert!(revert_card
+        .message()
+        .contains("helper-agent changed connectivity"));
 
     // Unconfirmed -> auto-reverts Wi-Fi back ON.
+    wait_until(Duration::from_secs(3), || {
+        phone.world.0.lock().unwrap().wifi_enabled && !phone.revert_file_exists()
+    })
+    .await;
+
+    // 2) Authorized external agent also acts without pre-change card and arms timed auto-revert.
+    let external_caller = caller_for(&cmd, KernelConnectionClass::ExternalAgent, None, true);
+    let ext_result = f
+        .state
+        .device_request_for_caller_arc(Arc::clone(&phone.services), &external_caller, true, cmd)
+        .await
+        .expect("authorized external agent must apply without pre-change approval card");
+    assert!(matches!(ext_result, DeviceResult::Wifi { wifi } if !wifi.enabled));
+    let revert_card = wait_for_card(&f.state, &owner, "connectivity-revert-").await;
+    assert_eq!(revert_card.title(), Some("Keep Wi-Fi off?"));
+    assert!(revert_card
+        .message()
+        .contains("An external agent changed connectivity"));
+
     wait_until(Duration::from_secs(3), || {
         phone.world.0.lock().unwrap().wifi_enabled && !phone.revert_file_exists()
     })

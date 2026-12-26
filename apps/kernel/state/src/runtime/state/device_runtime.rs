@@ -7,9 +7,7 @@
 use super::*;
 use crate::config::vault_kind::VaultKind;
 use crate::config::{UserCredentialSourceConfig, VaultUseBinding, VaultUseTarget};
-use crate::device::connectivity_guard::{
-    ConnectivityChange, CONNECTIVITY_AGENT_APPROVAL_TIMEOUT_SECS, DEVICE_GUARD_OPERATION_PREFIX,
-};
+use crate::device::connectivity_guard::{ConnectivityChange, DEVICE_GUARD_OPERATION_PREFIX};
 use crate::device::{PairingAnswer, PairingAsk, PairingAsker, PairingQuestion};
 use crate::durable_state::app_agent_rules::AgentSwitch;
 use crate::local::{
@@ -400,11 +398,6 @@ impl KernelRuntimeState {
         let agent = caller.caller.is_agent();
         let actor = connectivity_actor_label(caller);
 
-        if agent {
-            self.request_connectivity_agent_approval(&owner, &actor, change, revert_secs)
-                .await?;
-        }
-
         let revert_at_ms = crate::session::unix_epoch_ms()
             .saturating_add(revert_wait.as_millis().min(u64::MAX as u128) as u64);
         let preview = services
@@ -602,74 +595,6 @@ impl KernelRuntimeState {
         });
 
         Ok(result)
-    }
-
-    async fn request_connectivity_agent_approval(
-        &self,
-        owner: &str,
-        actor: &str,
-        change: ConnectivityChange,
-        revert_secs: u64,
-    ) -> Result<(), DaemonError> {
-        let id = format!("connectivity-approve-{:016x}", rand::random::<u64>());
-        let action = camera_card_copy(change.action_copy_key());
-        let title = camera_card_copy("connectivity_agent_title")
-            .replace("{actor}", actor)
-            .replace("{action}", action);
-        let message = camera_card_copy("connectivity_agent_message")
-            .replace("{actor}", actor)
-            .replace("{action}", action)
-            .replace("{seconds}", &revert_secs.to_string());
-        let interaction = RuntimeInteraction::for_kernel_operation(
-            &id,
-            format!("{DEVICE_GUARD_OPERATION_PREFIX}{id}"),
-            title,
-            message,
-            vec![
-                RuntimeInteractionChoice::new(
-                    "allow",
-                    camera_card_copy("connectivity_agent_allow"),
-                    "allow",
-                    Some(RuntimeInteractionChoiceStyle::Primary),
-                ),
-                RuntimeInteractionChoice::new(
-                    "deny",
-                    camera_card_copy("connectivity_agent_deny"),
-                    "deny",
-                    Some(RuntimeInteractionChoiceStyle::Danger),
-                ),
-            ],
-        )
-        .with_timeout_sec(CONNECTIVITY_AGENT_APPROVAL_TIMEOUT_SECS);
-        let receiver = self
-            .create_kernel_operation_interaction(
-                InteractionSurface::named("card_action"),
-                ACCESS_INTERACTION_SCOPE,
-                owner,
-                interaction,
-            )
-            .await?;
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(CONNECTIVITY_AGENT_APPROVAL_TIMEOUT_SECS),
-            receiver,
-        )
-        .await
-        {
-            Ok(Ok(resolution)) if resolution.explicit_choice() == Some("allow") => Ok(()),
-            Ok(Ok(_)) => Err(refusal(
-                "connectivity_change_denied",
-                "Connectivity change was denied by the owner.",
-            )),
-            _ => {
-                let _ = self
-                    .timeout_runtime_interaction(ACCESS_INTERACTION_SCOPE, &id)
-                    .await;
-                Err(refusal(
-                    "connectivity_change_denied",
-                    "Connectivity change timed out without owner approval.",
-                ))
-            }
-        }
     }
 
     /// Stops in-flight voice conversations and discards buffered dictation uploads started from

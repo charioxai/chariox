@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Durable auto-revert guard for remote and agent connectivity changes (Wi-Fi off, mobile data
 //! off, airplane mode on). A phone kernel can lose every network path the moment a radio turns
 //! off; keeping the restore point on disk and arming a local revert timer ensures the machine
@@ -13,8 +15,6 @@ pub const DEFAULT_CONNECTIVITY_REVERT_WAIT: Duration = Duration::from_secs(60);
 /// Default backoff between retries if NetworkManager or BlueZ is momentarily busy during revert.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
 pub const DEFAULT_CONNECTIVITY_REVERT_RETRY: Duration = Duration::from_secs(1);
-/// How long an agent's pre-change connectivity approval card stays open before failing closed.
-pub const CONNECTIVITY_AGENT_APPROVAL_TIMEOUT_SECS: u64 = 120;
 /// Durable file under `DeviceEnvironment::settings_dir` so a crash during the revert window still
 /// restores connectivity on startup.
 #[cfg(all(target_os = "linux", not(chariox_device_unsupported)))]
@@ -64,14 +64,6 @@ impl ConnectivityChange {
                 Some(Self::AirplaneOn)
             }
             _ => None,
-        }
-    }
-
-    pub fn action_copy_key(self) -> &'static str {
-        match self {
-            Self::WifiOff => "connectivity_action_wifi_off",
-            Self::MobileDataOff => "connectivity_action_mobile_off",
-            Self::AirplaneOn => "connectivity_action_airplane_on",
         }
     }
 }
