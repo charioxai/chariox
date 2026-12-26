@@ -126,6 +126,7 @@ export function createPasskeyHub(deps: PasskeyHubDeps): PasskeyHub {
   }
   const followedInstalls = new Set<() => void>()
   const claimedInstallFailures = new Map<string, number>()
+  const deferredInstallFailures = new Map<string, AppInstallFailure>()
   function watchInstalls(entries: readonly PasskeyPopupEntry[]) {
     if (closed) return
     const present = new Set<string>()
@@ -175,7 +176,10 @@ export function createPasskeyHub(deps: PasskeyHubDeps): PasskeyHub {
         setCancelNext: cancel => { cancelNext = cancel },
         onFinish: finish,
         onFailure: failure => {
-          if (claimedInstallFailures.has(failure.requestId)) return
+          if (claimedInstallFailures.has(failure.requestId)) {
+            deferredInstallFailures.set(failure.requestId, failure)
+            return
+          }
           installFailures.update(known => [...known, failure])
         },
         onFailedCode: (requestId, code) => reportUiError("app-install", `${requestId} failed: ${code ?? "no reason"}`),
@@ -194,23 +198,41 @@ export function createPasskeyHub(deps: PasskeyHubDeps): PasskeyHub {
     claimInstallFailure(kernelId, requestId) {
       const key = installKey(kernelId, requestId)
       claimedInstallFailures.set(key, (claimedInstallFailures.get(key) ?? 0) + 1)
+      const existing = installFailures.get().find(failure => failure.requestId === key)
+      if (existing) deferredInstallFailures.set(key, existing)
       installFailures.update(known => known.filter(failure => failure.requestId !== key))
       let released = false
       return () => {
         if (released) return
         released = true
         const next = (claimedInstallFailures.get(key) ?? 0) - 1
-        if (next <= 0) claimedInstallFailures.delete(key)
-        else claimedInstallFailures.set(key, next)
+        if (next > 0) {
+          claimedInstallFailures.set(key, next)
+          return
+        }
+        claimedInstallFailures.delete(key)
+        const deferred = deferredInstallFailures.get(key)
+        if (!deferred) return
+        deferredInstallFailures.delete(key)
+        if (closed) return
+        installFailures.update(known => known.some(item => item.requestId === key) ? known : [...known, deferred])
       }
     },
     acknowledgeInstallFailure(kernelId, requestId) {
       const key = installKey(kernelId, requestId)
       toldFailures.add(key)
+      deferredInstallFailures.delete(key)
       installFailures.update(known => known.filter(failure => failure.requestId !== key))
     },
-    dismissInstallFailure: requestId => installFailures.update(known => known.filter(failure => failure.requestId !== requestId)),
-    close: () => { closed = true; for (const stop of [...followedInstalls]) stop() },
+    dismissInstallFailure: requestId => {
+      deferredInstallFailures.delete(requestId)
+      installFailures.update(known => known.filter(failure => failure.requestId !== requestId))
+    },
+    close: () => {
+      closed = true
+      deferredInstallFailures.clear()
+      for (const stop of [...followedInstalls]) stop()
+    },
     show: (sessionId, interactionId, kernelId) => registry.show(sessionId, interactionId, kernelId),
     async decline(sessionId, interactionId, kernelId) {
       const k = passkeyPromptKey({ sessionId, interactionId }, kernelId)
