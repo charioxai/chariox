@@ -1390,8 +1390,14 @@ export class Mirror2 {
         stream.deferredSheets = (stream.deferredSheets ?? []).filter(op => !replaced.has(op.id));
         const stylingDelta = this.hasStylingDomOps(source.ops);
         const prunedPending = stream.deferredSheets.length > 0 || stream.fullPending > 0;
+        const prunedDeferredOnly = prunedPending
+          && !(stream.deferredSheets ?? []).some(op => !op.prunedFull)
+          && !this.frames.hasPendingSheets?.(stream)
+          && Date.now() - (stream.deferredAt ?? 0) < 1500;
+        const fontsRiding = resources.some(r => stream.resources?.get(r.key)?.kind === 'font' || /^font\//.test(r.mime_type || ''));
+        const holdPrunedForFonts = fontsRiding && prunedDeferredOnly;
         const sheetBudget = stylingDelta && !this.recentInput(stream) ? 4 * RESOURCE_PACKET_BYTES : this.packetBytes(stream);
-        if ((this.sheetsDue(stream) && !(prunedOnly && resources.length)) || (stylingDelta && prunedPending)) {
+        if (!holdPrunedForFonts && ((this.sheetsDue(stream) && !(prunedOnly && resources.length)) || (stylingDelta && prunedPending))) {
           sheets.push(...await this.dueSheets(world, stream, replaced, stylingDelta ? sheetBudget : undefined, stylingDelta));
         }
         sheets = this.sheetsWithinBudget(stream, sheets, stylingDelta ? sheetBudget : undefined, stylingDelta);

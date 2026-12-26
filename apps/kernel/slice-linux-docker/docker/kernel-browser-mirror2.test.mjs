@@ -7984,6 +7984,35 @@ test('Row 1449: pruned first-paint full-sheet backfills yield to ready fonts and
   const mScroll = makeMirror(sScroll);
   const ps2 = await mScroll.next(sScroll, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
   assert.equal((ps2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'post-reset scroll must flush prunedFull sheet immediately');
+
+  // 5. When active fonts ride on the first delta packet (even alongside a hydration attr delta),
+  // prunedFull backfills yield by one packet so required fonts land before FIRST_FONTS_MS without
+  // bundling a huge full stylesheet into the font packet.
+  const fontRes = { key: 'f1', resource_id: 'hf1', mime_type: 'font/woff2', data_base64: 'd09GMgABAAAAAA==' };
+  let fontDeltaSeq = 0;
+  const sFontDom = makeStream({
+    fontRequirements: true,
+    resources: new Map([
+      ['f1', { key: 'f1', kind: 'font', url: 'https://example.test/inter.woff2', state: 'ok', sent: false, resource: fontRes }],
+    ]),
+    deferredSheets: [{ op: 'css', id: 's1', css: 'body{color:red}/*pruned-full*/', prunedFull: true }],
+  });
+  const mFontDom = makeMirror(sFontDom, () => fontDeltaSeq++ === 0
+    ? { ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'class', value: 'hydrated' }] }
+    : baseDelta);
+  mFontDom.evaluate = async (_w, expr) => {
+    if (expr.includes('.activeFontKeys()')) return ['f1'];
+    if (expr.includes('.drain(') || expr.includes('.waitDrain(')) return fontDeltaSeq++ === 0
+      ? { ...baseDelta, ops: [{ op: 'attr', id: 'n5', name: 'class', value: 'hydrated' }] }
+      : baseDelta;
+    return [];
+  };
+  const pfd2 = await mFontDom.next(sFontDom, { subscription_id: 's', generation: 1, after_sequence: 1, wait_ms: 50 }, 'owner');
+  assert.deepEqual((pfd2.resources ?? []).map(r => r.key), ['f1'], 'pkt 2 must ship active font f1');
+  assert.equal((pfd2.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), false, 'pkt 2 must not bundle prunedFull CSS on top of riding active fonts');
+  assert.equal(sFontDom.deferredSheets.length, 1, 'prunedFull sheet stays queued for pkt 3');
+  const pfd3 = await mFontDom.next(sFontDom, { subscription_id: 's', generation: 1, after_sequence: pfd2.sequence, wait_ms: 50 }, 'owner');
+  assert.equal((pfd3.ops ?? []).some(op => op.op === 'css' && op.id === 's1'), true, 'pkt 3 delivers prunedFull CSS immediately after active fonts');
 });
 
 test('Row 1449: observer sheetChanged (CSS.enable initial flush / imports) does not re-queue unchanged external/lossy <link> stylesheets while reload/href change still does', async () => {
