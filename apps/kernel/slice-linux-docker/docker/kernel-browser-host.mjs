@@ -2497,7 +2497,6 @@ export class KernelBrowserHost {
         this.noteTabUnwatched(stream.tab_id);
       } else {
         await stream.ensureRegionRender?.();
-        if (stream.tab_id) await this.wakeTarget(this.tabs.get(stream.tab_id)?.target_id);
       }
       stream.lastCreditAt=Date.now();stream.expires=Date.now()+60_000;this.armDisplayExpiry(stream);
       return {generation:this.generation,parked:Boolean(stream.parked)};
