@@ -1647,3 +1647,34 @@ fn delivered_pdf_attachment_history_keeps_its_size() {
         "history should not retain the PDF body"
     );
 }
+
+#[test]
+fn test_clock_pins_history_timestamps_and_restores_on_drop() {
+    const START_MS: u64 = 1_700_000_000_000;
+    const OUTPUT_MS: u64 = 1_700_000_004_000;
+    const NESTED_MS: u64 = 1_700_000_007_000;
+
+    let clock = crate::session::test_clock::pin(START_MS);
+    let prompt = SessionHistoryEntry::user_prompt("session", "client", "agent", "hello");
+    assert_eq!(prompt.timestamp_ms, START_MS);
+
+    clock.set(OUTPUT_MS);
+    let output = SessionHistoryEntry::provider_output(
+        "session",
+        "run-1",
+        Some("agent"),
+        TerminalOutputKind::ProviderOutput,
+        None,
+        "world",
+    );
+    assert_eq!(output.timestamp_ms, OUTPUT_MS);
+
+    {
+        let _nested = crate::session::test_clock::pin(NESTED_MS);
+        assert_eq!(super::unix_epoch_ms(), NESTED_MS);
+    }
+    assert_eq!(super::unix_epoch_ms(), OUTPUT_MS);
+
+    drop(clock);
+    assert!(super::unix_epoch_ms() > NESTED_MS);
+}

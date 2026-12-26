@@ -110,6 +110,8 @@ pub use service::{
 pub use service::{project_name_key, unique_project_name_from_keys};
 pub use service::{PromptIdAllocator, SessionService};
 pub use store::SessionStore;
+#[cfg(any(test, feature = "test-support"))]
+pub use types::test_clock;
 pub use types::WorkflowHandoffValidationPolicy;
 pub use types::{
     unix_epoch_ms, AgentPromptState, AgentSubscriptionError, CollaborationLevel,
