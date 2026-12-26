@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! MP-08 / MP-09 / MP-10 / MP-11 A02: source outcomes, sweeps and owner disposition.
 use super::*;
 /// A turn that ended with a watched process, job, terminal watch or delegate still open left it
@@ -572,7 +574,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                     }
                 }
                 if t.state == ExecutionState::Waiting {
-                    let regs = match registrations(tx, &t.task_id) {
+                    let mut regs = match registrations(tx, &t.task_id) {
                         Ok(regs) => regs,
                         Err(_) => {
                             quarantine::registrations(tx, &t.task_id)?;
@@ -585,6 +587,7 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                             continue;
                         }
                     };
+                    super::settled_waits::retire_gone_wake_registrations(tx, &t, &mut regs)?;
                     if super::settled_waits::finish(tx, &mut t, now, None)? {
                         t.revision += 1;
                         save(tx, &t)?;
@@ -620,6 +623,14 @@ pub fn apply(tx: &Transaction<'_>, op: Operation) -> Result<Outcome, DaemonError
                                 continue;
                             }
                         }
+                    }
+                    if super::settled_waits::finish_expired_or_watch_gone(
+                        tx, &mut t, &mut regs, now,
+                    )? {
+                        t.revision += 1;
+                        save(tx, &t)?;
+                        changed.push(t);
+                        continue;
                     }
                     let unread = match t.wait.as_ref() {
                         Some(w) => super::settled_waits::unread_outcome(tx, &t, w)?,

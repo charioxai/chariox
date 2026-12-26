@@ -2085,6 +2085,7 @@ impl KernelRuntimeState {
         &self,
         tasks: impl IntoIterator<Item = AgentTaskExecution>,
     ) {
+        let mut refresh_rooms = BTreeSet::new();
         for task in tasks {
             let notice = match task.state {
                 ExecutionState::Blocked => self
@@ -2102,6 +2103,19 @@ impl KernelRuntimeState {
                     "{}: Stopped. Its provider turn ended without an answer.",
                     self.agent_notice_name(&task.agent_id)
                 ),
+                ExecutionState::Done => {
+                    if matches!(
+                        task.reason.as_str(),
+                        ledger::EXPIRED_WAIT_DEADLINE_REASON
+                            | ledger::EXPIRED_WAIT_DEADLINE_AND_WATCH_GONE_REASON
+                    ) {
+                        self.owned.record_wait_ended(&task, "deadline_reached");
+                    } else if task.reason == ledger::EXPIRED_WAIT_WATCH_GONE_REASON {
+                        self.owned.record_wait_ended(&task, "source_lost");
+                    }
+                    refresh_rooms.insert(task.room_id);
+                    continue;
+                }
                 _ => {
                     self.owned
                         .terminal_stream
@@ -2118,6 +2132,12 @@ impl KernelRuntimeState {
                     .list_session_attachment_ids(&task.room_id),
                 notice,
             );
+        }
+        for room in refresh_rooms {
+            let _ = self.owned.session_snapshot(&room);
+            self.owned
+                .terminal_stream
+                .notify_terminal_projection_change(&room);
         }
     }
     pub fn schedule_agent_lifecycle_sweep(&self) {
