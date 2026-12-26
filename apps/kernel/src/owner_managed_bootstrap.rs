@@ -23,6 +23,19 @@ fn error() -> DaemonError {
         message: "owner-managed enrollment or bound relay readiness failed".into(),
     }
 }
+/// Bounded, non-secret status line so Setup can tell an expired code or unsigned-in machine apart
+/// from a generic refusal without forwarding raw stderr or transport output (row 2316, MP-11).
+fn device_poll_terminal_error(status: &str) -> Option<&'static str> {
+    match status {
+        "expired_token" | "expired" => Some("code_expired"),
+        "access_denied" => Some("access_denied"),
+        _ => None,
+    }
+}
+fn emit_bootstrap_error(code: &'static str) {
+    println!("{}", json!({ "error": code }));
+    let _ = std::io::stdout().flush();
+}
 pub(crate) use crate::boundary_helpers::admit_api_url;
 fn public_identity(config: &DaemonConfig) -> Result<Value, DaemonError> {
     let profile = config.cloud_relay.as_ref().ok_or_else(error)?;
@@ -218,6 +231,7 @@ pub async fn enroll_device_from_stdin() -> Result<(), DaemonError> {
         .timestamp();
     let duration = (expiry - chrono::Utc::now().timestamp()).clamp(0, 600) as u64;
     if duration == 0 {
+        emit_bootstrap_error("code_expired");
         return Err(error());
     }
     println!(
@@ -258,9 +272,15 @@ pub async fn enroll_device_from_stdin() -> Result<(), DaemonError> {
                 println!("{}", public_identity(&config)?);
                 return Ok(());
             }
-            _ => return Err(error()),
+            other => {
+                if let Some(code) = device_poll_terminal_error(other) {
+                    emit_bootstrap_error(code);
+                }
+                return Err(error());
+            }
         }
     }
+    emit_bootstrap_error("code_expired");
     Err(error())
 }
 fn admit_relay_url(value: &str) -> Result<(), DaemonError> {
@@ -295,6 +315,10 @@ fn require_home_folder(root: Option<&str>) -> Result<(), DaemonError> {
 pub async fn wait_ready() -> Result<(), DaemonError> {
     require_explicit_root()?;
     let config = DaemonConfig::load_from_env()?;
+    if config.cloud_relay.is_none() {
+        emit_bootstrap_error("not_signed_in");
+        return Err(error());
+    }
     let mut identity = public_identity(&config)?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(90);
     loop {
@@ -645,5 +669,22 @@ mod home_folder_tests {
             );
         }
         assert!(require_home_folder(Some("/root/.chariox")).is_ok());
+    }
+
+    #[test]
+    fn row_2316_device_poll_classifies_expired_and_denied_codes() {
+        assert_eq!(
+            super::device_poll_terminal_error("expired_token"),
+            Some("code_expired")
+        );
+        assert_eq!(
+            super::device_poll_terminal_error("expired"),
+            Some("code_expired")
+        );
+        assert_eq!(
+            super::device_poll_terminal_error("access_denied"),
+            Some("access_denied")
+        );
+        assert_eq!(super::device_poll_terminal_error("unknown"), None);
     }
 }

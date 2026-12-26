@@ -71,7 +71,12 @@ export async function command(program, args, capture = false, input, env = proce
   try {
     await new Promise((yes, no) => {
       child.once("error", () => no(new Error("target install prerequisite missing")))
-      child.once("close", code => code === 0 && !failure ? yes() : no(failure ?? new Error("target install command failed")))
+      child.once("close", code => {
+        if (code === 0 && !failure) return yes()
+        const error = failure ?? new Error("target install command failed")
+        if (capture && out && !failure) error.stdout = out
+        no(error)
+      })
     })
     return out
   } finally { clearTimeout(timer) }
@@ -101,7 +106,7 @@ export const isolatedKernelEnvironment = ["CHARIOX_MANAGED_PROVIDER_TOPOLOGY", "
 // restart. App programs that systemd ends itself count as failed and stay down.
 export function unitFor(home, r, root, kernelPath = "usr/local/bin/chariox-kernel", serviceEnvironment = {}) {
   const additionalEnvironment = Object.entries(serviceEnvironment).map(([key, value]) => `Environment=${quote(`${key}=${value}`)}\n`).join("")
-  return `[Unit]\nDescription=Chariox machine ${r.installId}\n\n[Service]\nType=simple\nEnvironment=${quote(`HOME=${home}`)}\nEnvironment=${quote(`CHARIOX_HOME=${home}/.chariox/dev/machines/${r.installId}`)}\nEnvironment=${quote(`PATH=${process.env.PATH}`)}\nEnvironment=CHARIOX_KERNEL_HOST=127.0.0.1\nEnvironment=CHARIOX_KERNEL_PORT=${r.port}\nEnvironment=CHARIOX_MCP_HOST=127.0.0.1\nEnvironment=CHARIOX_MCP_PORT=${r.port + 1}\n${additionalEnvironment}UnsetEnvironment=${isolatedKernelEnvironment.join(" ")}\nExecStart=${quote(`${root}/current/${kernelPath}`)}\nDelegate=yes\nDelegateSubgroup=kernel\nKillMode=mixed\nSuccessExitStatus=SIGKILL\nRestartForceExitStatus=SIGKILL\nMemoryMin=2G\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n`
+  return `[Unit]\nDescription=Chariox machine ${r.installId}\nStartLimitIntervalSec=300\nStartLimitBurst=5\n\n[Service]\nType=simple\nEnvironment=${quote(`HOME=${home}`)}\nEnvironment=${quote(`CHARIOX_HOME=${home}/.chariox/dev/machines/${r.installId}`)}\nEnvironment=${quote(`PATH=${process.env.PATH}`)}\nEnvironment=CHARIOX_KERNEL_HOST=127.0.0.1\nEnvironment=CHARIOX_KERNEL_PORT=${r.port}\nEnvironment=CHARIOX_MCP_HOST=127.0.0.1\nEnvironment=CHARIOX_MCP_PORT=${r.port + 1}\n${additionalEnvironment}UnsetEnvironment=${isolatedKernelEnvironment.join(" ")}\nExecStart=${quote(`${root}/current/${kernelPath}`)}\nDelegate=yes\nDelegateSubgroup=kernel\nKillMode=mixed\nSuccessExitStatus=SIGKILL\nRestartForceExitStatus=SIGKILL\nMemoryMin=2G\nRestart=on-failure\nRestartSec=3\n\n[Install]\nWantedBy=default.target\n`
 }
 async function verifyImage(image, digest, pins, stage) {
   await command("node", [join(stage, "verify-rootfs.mjs"), image, digest, join(pins, "release-public-pin"), join(pins, "builder-public-pin")])

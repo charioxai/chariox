@@ -7,7 +7,7 @@ import { createServer } from "node:http"
 import { spawn } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
 import { existsSync } from "node:fs"
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, writeFile } from "node:fs/promises"
 import { join, resolve } from "node:path"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
@@ -143,7 +143,7 @@ test("MP-07/MP-08/MP-11 real self-setup device approval, stdin ticket, idempoten
   }
   const enabledServices = new Set()
   const serviceManager = async args => {
-    const service = args.at(-1), id = service === "chariox-machine-second.service" ? "second" : "local"
+    const service = args.at(-1), id = service.replace(/^chariox-machine-|\.service$/g, "")
     if (args[0] === "show") {
       const path = join(home, ".config/systemd/user", args[1]); let exists = true
       try { await readFile(path) } catch { exists = false }
@@ -201,6 +201,67 @@ test("MP-07/MP-08/MP-11 real self-setup device approval, stdin ticket, idempoten
     }
   }
   await noSecrets(join(home, ".chariox/dev/machines"))
+
+  // Row 2316: real kernel + Setup expired sign-in code, unsigned-in --upgrade, and unit start limits.
+  phase = "row 2316 expired code and unsigned upgrade"
+  const thirdPort = await availablePortPair(new Set([port, port + 1, port2, port2 + 1]))
+  let expireNextDevice = false
+  const origHandler = cloud.listeners("request")[0]
+  cloud.removeListener("request", origHandler)
+  cloud.on("request", async (req, res) => {
+    if (expireNextDevice && req.url === "/auth/device/poll") {
+      let raw = ""; for await (const chunk of req) raw += chunk
+      const body = raw ? JSON.parse(raw) : {}
+      if (body.deviceCode && devices.has(body.deviceCode)) {
+        devices.delete(body.deviceCode)
+        calls.push("device-expired")
+        res.writeHead(200, { "content-type": "application/json" })
+        res.end(JSON.stringify({ status: "expired_token" }))
+        return
+      }
+    }
+    return origHandler(req, res)
+  })
+  const thirdOptions = { ...options, port: thirdPort, installId: "third", openBrowser: async () => { calls.push("open-browser-expired") } }
+  expireNextDevice = true
+  await assert.rejects(installLocal(thirdOptions), error => {
+    assert.match(error.message, /expired/i)
+    assert.match(error.message, /run Setup again/i)
+    assert.doesNotMatch(error.message, /kernel enrollment refused/i)
+    return true
+  })
+  expireNextDevice = false
+  assert.ok(calls.includes("device-expired"), "real kernel polled Cloud and received expired_token")
+
+  const nextDir = join(dir, "next-release"); await mkdir(nextDir)
+  const nextFixture = await setupFixture(nextDir, { version: "0.9.9", keys: f.keys, kernel: await readFile(kernel) })
+  const nextArchive = await readFile(nextFixture.archive)
+  const origRelease = release.listeners("request")[0]
+  release.removeListener("request", origRelease)
+  release.on("request", (req, res) => {
+    const prefix = `/v${nextFixture.version}/chariox-${nextFixture.version}-linux-x64`
+    const bytes = new Map([[`${prefix}.manifest.json`, nextFixture.manifest], [`${prefix}.manifest.sig`, nextFixture.signature], [`${prefix}.tar.gz`, nextArchive]]).get(req.url)
+    if (bytes) { res.end(bytes); return }
+    return origRelease(req, res)
+  })
+  const thirdRoot = join(home, ".local/share/chariox/machines/third")
+  const beforeMarker = await readFile(join(thirdRoot, "install.json"), "utf8")
+  const beforeCurrent = await readlink(join(thirdRoot, "current"))
+  await assert.rejects(
+    installLocal({ ...thirdOptions, version: nextFixture.version, action: "upgrade" }),
+    error => {
+      assert.match(error.message, /signed in/i)
+      assert.doesNotMatch(error.message, /target install command failed/i)
+      return true
+    },
+  )
+  assert.equal(await readFile(join(thirdRoot, "install.json"), "utf8"), beforeMarker, "unsigned --upgrade must leave install.json unchanged")
+  assert.equal(await readlink(join(thirdRoot, "current")), beforeCurrent, "unsigned --upgrade must leave current symlink unchanged")
+  const thirdUnit = await readFile(join(home, ".config/systemd/user/chariox-machine-third.service"), "utf8")
+  assert.match(thirdUnit, /^StartLimitIntervalSec=300$/m)
+  assert.match(thirdUnit, /^StartLimitBurst=5$/m)
+  await installLocal({ ...thirdOptions, action: "remove" })
+
   assert.deepEqual(errors,[])
   assert.equal(notices.some(value => value.includes(secondTicket)), false)
   phase = "complete"
