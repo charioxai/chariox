@@ -2773,6 +2773,7 @@ export class Mirror2 {
     }
     // The viewer keeps a still until replaced: unchanged pixels are not sent again.
     if (reset || !stream.tileHashes) stream.tileHashes = new Map();
+    if (reset || !stream.deferredShotIds) { stream.deferredShotIds = new Set(); stream.deferredShotBurst = 0; }
     // T3: the regions whose last sent still was proven opaque from its own pixels (elementPixels' `opaque`), never shown.
     if (reset || !stream.opaqueStills) stream.opaqueStills = new Set();
     // Regions whose viewer still is a real picture (not CLEAR_STILL): a clear readback replaces one only when proven (own.flat).
@@ -2796,7 +2797,8 @@ export class Mirror2 {
     // a hidden video under the canvas that paints it) cannot leave the one on top at a lower density; a share it leaves unused
     // goes to the regions after it.
     let budget = STILL_PACKET_BYTES;
-    const send = (id, { opaque, ...tile }) => { const digest = createHash('sha256').update(`${tile.x},${tile.y},${tile.width},${tile.height},${tile.data_base64}`).digest('hex'); if (stream.tileHashes.get(id) === digest) return; stream.tileHashes.set(id, digest); budget -= tile.data_base64.length; out.push({ node_id: id, ...tile }); if (opaque === true) stream.opaqueStills.add(id); else stream.opaqueStills.delete(id); if (tile.data_base64 === CLEAR_STILL) stream.realStills.delete(id); else stream.realStills.add(id); };
+    const tileDigest = tile => createHash('sha256').update(`${tile.x},${tile.y},${tile.width},${tile.height},${tile.data_base64}`).digest('hex');
+    const send = (id, { opaque, ...tile }) => { const digest = tileDigest(tile); if (stream.tileHashes.get(id) === digest) return false; stream.tileHashes.set(id, digest); budget -= tile.data_base64.length; out.push({ node_id: id, ...tile }); if (opaque === true) stream.opaqueStills.add(id); else stream.opaqueStills.delete(id); if (tile.data_base64 === CLEAR_STILL) stream.realStills.delete(id); else stream.realStills.add(id); return true; };
     // T3: a region an opaque still covers from above (coveredBy) is never seen: the regions on top take the budget first, and a
     // covered one is skipped while its cover's still in the viewer was proven opaque (opaqueStills); otherwise it is captured.
     const main = boxes.filter(b => !b.foreign && !slotOf(b.id)).map(b => b.id);
@@ -2820,11 +2822,16 @@ export class Mirror2 {
       // The canvas marker only selects video placement; its untransformed PNG fallback remains valid.
       else if (!b.distorted || b.distorted === 'canvas') shots.push(b);
     }
-    if (!shots.length) return out;
+    if (!shots.length) { stream.deferredShotIds.clear(); stream.deferredShotBurst = 0; return out; }
     // Do not block initial reset DOM delivery on a slow CDP viewport screenshot crop when a live display is present;
     // capture the crop on the immediately following credit once the page copy is already painted.
     if (reset && this.host.h264 !== false && this.host.chromium?.display) { stream.tilesAt = 0; stream.tilesPending = true; return out; }
-    if (budget <= 0) return out;
+    if (budget <= 0) {
+      const retryNow = shots.some(b => !stream.deferredShotIds.has(b.id));
+      for (const b of shots) stream.deferredShotIds.add(b.id);
+      if (retryNow) { stream.tilesAt = 0; stream.tilesPending = true; }
+      return out;
+    }
     boxes = shots;
     // A closed root's still covers what its content paints (ink), placed relative to its host's box.
     const area = b => b.ink ?? b.box;
@@ -2858,8 +2865,13 @@ export class Mirror2 {
       stream.tilesAt = 0; stream.tilesPending = true; return out;
     }
     const frame = maskPixels(decoded, protectedRegions.map(r => [r.x - clip.x * shotScale, r.y - clip.y * shotScale, r.width, r.height]));
-    for (const b of boxes) {
-      if (budget <= 0) break;
+    const deferredBefore = new Set(stream.deferredShotIds);
+    const nextDeferred = new Set();
+    const orderedBoxes = deferredBefore.size
+      ? [...boxes.filter(b => deferredBefore.has(b.id)), ...boxes.filter(b => !deferredBefore.has(b.id))]
+      : boxes;
+    let shotsSent = 0;
+    for (const b of orderedBoxes) {
       const { id, box } = b, [ax, ay, aw, ah] = area(b);
       const left = Math.max(ax, x0), top = Math.max(ay, y0), right = Math.min(ax + aw, x1), bottom = Math.min(ay + ah, y1);
       const x = Math.floor((left - x0) * shotScale), y = Math.floor((top - y0) * shotScale);
@@ -2868,8 +2880,27 @@ export class Mirror2 {
       let still = regionPixels(frame, x, y, w, h), data;
       const layers = videoLayers.get(id);
       if (layers?.length) still = withoutLayers(still, layers);
-      while ((data = encodePng(still.width, still.height, still.pixels)).length > budget && (still.width > 1 || still.height > 1)) still = halvePixels(still);
-      if (data.length <= budget) send(id, { x: x / shotScale + x0 - box[0], y: y / shotScale + y0 - box[1], width: w / shotScale, height: h / shotScale, data_base64: data });
+      // Keep STILL_PACKET_BYTES unchanged: bound each tile to a single 512 KB packet on its own, then defer
+      // overflow across consecutive packets instead of halving crisp 2x stills down to 1x/0.5x.
+      while ((data = encodePng(still.width, still.height, still.pixels)).length > STILL_PACKET_BYTES && (still.width > 1 || still.height > 1)) still = halvePixels(still);
+      const geom = { x: x / shotScale + x0 - box[0], y: y / shotScale + y0 - box[1], width: w / shotScale, height: h / shotScale };
+      if (data.length <= STILL_PACKET_BYTES && stream.tileHashes.get(id) === tileDigest({ ...geom, data_base64: data })) continue;
+      if (data.length > budget) {
+        if (shotsSent > 0 || (out.length > 0 && !deferredBefore.has(id))) {
+          nextDeferred.add(id);
+          continue;
+        }
+        while ((data = encodePng(still.width, still.height, still.pixels)).length > budget && (still.width > 1 || still.height > 1)) still = halvePixels(still);
+      }
+      if (data.length <= budget && send(id, { ...geom, data_base64: data })) shotsSent++;
+    }
+    stream.deferredShotIds = nextDeferred;
+    if (nextDeferred.size) {
+      stream.deferredShotBurst = (stream.deferredShotBurst ?? 0) + 1;
+      if (stream.deferredShotBurst <= boxes.length) { stream.tilesAt = 0; stream.tilesPending = true; }
+      else stream.deferredShotBurst = 0;
+    } else {
+      stream.deferredShotBurst = 0;
     }
     return out;
   }
