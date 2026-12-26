@@ -1,11 +1,12 @@
 // MP-08/MP-10/MP-11: positive native font availability, scoped to a document.
 // A failed, unused fallback is not a required font. Unknown/oversized state
 // remains pending rather than certifying an incomplete requirement list.
-export function nativeFontRequirements(document, descriptor, hash) {
+export function nativeFontRequirements(document, descriptor, hash, only = null) {
   if (document.fonts.status !== 'loaded' || document.fonts.size > 4096) return null;
   const required = new Set();
   for (const font of document.fonts) {
     if (font.status !== 'loaded') continue;
+    if (only && !only.has(font)) continue;
     const value = descriptor(font);
     if (value.length > 4096) return null;
     required.add(hash(value));

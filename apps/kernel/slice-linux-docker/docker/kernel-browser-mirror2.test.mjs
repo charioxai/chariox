@@ -8447,3 +8447,107 @@ test('stale pipelined credits after byte_budget fallback wait for mirror_close i
   await assert.rejects(pending, /stale or foreign mirror/);
   assert.equal(stream.issued, 3, 'cancelled stale credit must never issue a duplicate fallback packet');
 });
+
+test('viewport-first initial fonts scope op:fonts and first font packet to visible viewport faces and unicode ranges, then expand', async () => {
+  const mkEl = (tag, text, rect, style) => {
+    const el = {
+      nodeType: 1, localName: tag, tagName: tag.toUpperCase(), namespaceURI: 'http://www.w3.org/1999/xhtml',
+      attributes: [], childNodes: [], parentNode: null, style: {},
+      getAttribute: () => null, hasAttribute: () => false,
+      getBoundingClientRect: () => rect,
+      _style: style,
+    };
+    if (text) el.childNodes.push({ nodeType: 3, data: text, parentNode: el });
+    return el;
+  };
+  const html = mkEl('html', '', { x: 0, y: 0, width: 768, height: 2400, top: 0, left: 0, right: 768, bottom: 2400 }, { fontFamily: 'Inter, sans-serif', fontWeight: '400', fontStyle: 'normal', visibility: 'visible' });
+  const head = mkEl('head', '', { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }, {});
+  const body = mkEl('body', '', { x: 0, y: 0, width: 768, height: 2400, top: 0, left: 0, right: 768, bottom: 2400 }, { fontFamily: 'Inter, sans-serif', fontWeight: '400', fontStyle: 'normal', visibility: 'visible' });
+  const h1 = mkEl('h1', 'Hello World', { x: 24, y: 80, width: 400, height: 60, top: 80, left: 24, right: 424, bottom: 140 }, { fontFamily: 'Inter, sans-serif', fontWeight: '600', fontStyle: 'normal', visibility: 'visible' });
+  const below = mkEl('p', 'Offscreen italic', { x: 24, y: 1500, width: 400, height: 40, top: 1500, left: 24, right: 424, bottom: 1540 }, { fontFamily: 'Inter, sans-serif', fontWeight: '400', fontStyle: 'italic', visibility: 'visible' });
+  html.childNodes.push(head, body); body.childNodes.push(h1, below);
+  head.parentNode = html; body.parentNode = html; h1.parentNode = body; below.parentNode = body;
+  const fLatin = { family: 'Inter', style: 'normal', weight: '100 900', stretch: '100%', unicodeRange: 'U+0000-00FF', status: 'loaded' };
+  const fCyr = { family: 'Inter', style: 'normal', weight: '100 900', stretch: '100%', unicodeRange: 'U+0400-04FF', status: 'loaded' };
+  const fItalic = { family: 'Inter', style: 'italic', weight: '100 900', stretch: '100%', unicodeRange: 'U+0000-00FF', status: 'loaded' };
+  const styleEl = mkEl('style', '', { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }, {});
+  styleEl.sheet = {
+    ownerNode: styleEl, href: null, disabled: false, media: { mediaText: '' },
+    cssRules: [
+      { type: 5, cssText: '@font-face { font-family: "Inter"; font-style: normal; font-weight: 100 900; unicode-range: U+0000-00FF; src: url("https://example.test/inter-latin.woff2") format("woff2"); }' },
+      { type: 5, cssText: '@font-face { font-family: "Inter"; font-style: normal; font-weight: 100 900; unicode-range: U+0400-04FF; src: url("https://example.test/inter-cyr.woff2") format("woff2"); }' },
+      { type: 5, cssText: '@font-face { font-family: "Inter"; font-style: italic; font-weight: 100 900; unicode-range: U+0000-00FF; src: url("https://example.test/inter-italic.woff2") format("woff2"); }' },
+    ],
+  };
+  head.childNodes.push(styleEl); styleEl.parentNode = head;
+  const allEls = [html, head, styleEl, body, h1, below];
+  const doc = {
+    nodeType: 9, documentElement: html, head, body, childNodes: [html], title: 'VP', readyState: 'complete',
+    compatMode: 'CSS1Compat', baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    fonts: Object.assign(new Set([fLatin, fCyr, fItalic]), { status: 'loaded', addEventListener() {} }),
+    styleSheets: [styleEl.sheet], adoptedStyleSheets: [], activeElement: body,
+    getSelection: () => null, getElementsByTagName: () => allEls, querySelectorAll: () => [],
+    addEventListener() {}, removeEventListener() {},
+  };
+  for (const n of allEls) { n.ownerDocument = doc; n.getElementsByTagName = () => n === body ? [h1, below] : []; }
+  const win = {
+    document: doc, MutationObserver: class { observe() {} disconnect() {} }, PerformanceObserver: class { observe() {} disconnect() {} },
+    CSSStyleSheet: class { replaceSync(t) { this.cssRules = t.trim() ? [{ type: 1, cssText: t }] : []; } },
+    AbortController, TextEncoder, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    devicePixelRatio: 1, innerWidth: 768, innerHeight: 842, scrollX: 0, scrollY: 0,
+    performance: { now: () => 1000, getEntriesByType: () => [] },
+    getComputedStyle: (el, pseudo) => pseudo ? { content: 'none' } : ({ display: 'block', visibility: 'visible', opacity: '1', filter: 'none', transform: 'none', rotate: 'none', scale: 'none', mixBlendMode: 'normal', contentVisibility: 'visible', fontFamily: 'sans-serif', fontWeight: '400', fontStyle: 'normal', ...(el._style ?? {}) }),
+    addEventListener() {}, removeEventListener() {}, URL, setTimeout: () => 0, clearTimeout() {},
+  };
+  win.window = win; win.top = win; win.globalThis = win; doc.defaultView = win;
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  vm.runInNewContext(mirror2ObserverExpression(), win);
+  const obs = win.__charioxMirror2.get('vp1');
+  const [fontKeys] = obs.sheetKeys([{
+    urls: [
+      ['https://example.test/inter-latin.woff2', 'https://example.test/', 'font', fLatin],
+      ['https://example.test/inter-cyr.woff2', 'https://example.test/', 'font', fCyr],
+      ['https://example.test/inter-italic.woff2', 'https://example.test/', 'font', fItalic],
+    ],
+    imageSets: '', values: [],
+  }]);
+  const snap = obs.snapshot([], { viewport_first: true });
+  const fontOp0 = snap.ops.find(op => op.op === 'fonts');
+  assert.equal(fontOp0?.required?.length, 1, 'initial viewport-first op:fonts must require only the visible Latin normal face');
+  const keys0 = obs.activeFontKeys();
+  assert.equal(keys0.active.length, 3, 'activeFontKeys.active still lists all 3 loaded faces');
+  assert.deepEqual([...keys0.viewport], [fontKeys[0]], 'activeFontKeys.viewport excludes off-screen italic and unused Cyrillic unicode-range slice');
+
+  // Expanding requirements restores all 3 loaded faces in op:fonts and activeFontKeys.viewport.
+  obs.expandFontRequirements();
+  const d1 = obs.drain();
+  const fontOp1 = d1.ops.find(op => op.op === 'fonts');
+  assert.equal(fontOp1?.required?.length, 3, 'expandFontRequirements must restore all 3 loaded faces to op:fonts');
+  assert.equal(obs.activeFontKeys().viewport.length, 3, 'after expansion activeFontKeys.viewport matches active');
+  obs.dispose();
+
+  // Mirror2 materialize ships only viewport-font in packet 1, then expands and ships remaining active-font faces in packet 2.
+  const payload = k => ({ key: k, resource_id: k, mime_type: 'font/woff2', data_base64: 'A'.repeat(40000) });
+  const makeEntry = k => ({ key: k, kind: 'font', url: `https://example.test/${k}.woff2`, state: 'ok', sent: false, tries: 0, resource: payload(k) });
+  const mirror = new Mirror2({ host: { protection: 'p', generation: 1, pageSize, scales: new Map(), tabs: new Map() }, require: () => {}, streams: new Map() });
+  let expanded = false;
+  mirror.evaluate = async (_, expr) => {
+    if (expr.includes('.activeFontKeys()')) return expanded ? { active: ['r1', 'r2', 'r3'], viewport: ['r1', 'r2', 'r3'] } : { active: ['r1', 'r2', 'r3'], viewport: ['r1'] };
+    if (expr.includes('.loadedCount()')) return 3;
+    return null;
+  };
+  const stream = {
+    issued: 1, resetAt: 1, acked: 1, bulkSeq: 1, viewportFirst: true, fontRequirements: true,
+    resources: new Map([['r1', makeEntry('r1')], ['r2', makeEntry('r2')], ['r3', makeEntry('r3')]]),
+    frameSlots: new Map(), movedAt: 0, inputAt: 0,
+  };
+  const world = { ref: 'obs' };
+  const p1 = await mirror.materialize(world, stream, null, 3, false);
+  assert.deepEqual(p1.map(r => r.key), ['r1'], 'first font packet must ship only viewport-visible face r1');
+  assert.equal(stream.viewportFontSeq, 2);
+  assert.equal(stream.viewportFontsPending, false);
+  expanded = true;
+  const p2 = await mirror.materialize(world, stream, null, 3, false);
+  assert.deepEqual(p2.map(r => r.key), ['r2', 'r3'], 'next packet ships the remaining off-screen active faces r2 and r3');
+});

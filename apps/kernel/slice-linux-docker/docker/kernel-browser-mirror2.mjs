@@ -1281,6 +1281,10 @@ export class Mirror2 {
     } else {
     const moveWatch = this.host.browser.whenDocumentMoves?.(tab.target_id, tab.document_id);
     try {
+      if (!reset && !stream.viewportFontsExpanded && (stream.viewportFontSeq ?? 0) >= (stream.resetAt ?? 0) && (stream.resetAt ?? 0) > 0 && !stream.viewportFontsPending) {
+        await this.evaluate(world, `${world.ref}.expandFontRequirements()`).catch(() => {});
+        stream.viewportFontsExpanded = true;
+      }
       source = await read();
       assertDocument();
       if (source.resync) { reset = true; source = await read(); }
@@ -1524,7 +1528,7 @@ export class Mirror2 {
     stream.issued = sequence; stream.document_id = tab.document_id; stream.policy = policy; stream.layoutKey = packetKey; stream.fallback = fallback;
     // Row 1870: which copy of the page the viewer saw at which sequence, and what changed in it since.
     if (reset && stream.snapshotCopy !== undefined) stream.copies = [...(stream.copies ?? []), { sequence, copy: stream.snapshotCopy, introduced: stream.introduced, identity: stream.identity, lists: stream.lists }].slice(-3);
-    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
+    if (reset) { stream.resetAt = sequence; stream.bulkSeq = 0; stream.viewportFontSeq = 0; stream.viewportFontsPending = false; stream.viewportFontsExpanded = false; stream.attrSequence.clear(); stream.shadowHostAttrSequence?.clear(); stream.clickSequence?.clear(); }
     stream.header = sent; stream.sentScroll = header.scroll;
     if (reset) stream.pageScroll = JSON.stringify(header.scroll);
     // A position the viewer did not set has reached it: echoes count again.
@@ -1538,6 +1542,7 @@ export class Mirror2 {
     if (!follows) this.layoutMoved(stream, tab, layoutKey);
     const wireBytes = this.remember(stream, sequence, wire, reset);
     if (wireBytes >= BULK_PACKET_BYTES) stream.bulkSeq = sequence;
+    if (reset && !fallback && stream.fontRequirements === true && this.fontsDue(stream)) this.fontSubsets.warm();
     if (!reset && packetAffectsRegionLayout(packet.ops)) this.regions.revalidateStreamLeases?.(stream);
     mark('serialize'); this.host.timing?.('mirror2_total', started);
     return wire;
@@ -1862,6 +1867,7 @@ export class Mirror2 {
     // so unused italic/weight preloads never stall required fonts or visible above-the-fold images.
     // A jumbo font (over two quiet packets even after subsetting, e.g. Google Symbols) follows the images too.
     const activeFontsBySlot = new Map();
+    const viewportFontsBySlot = new Map();
     const isDue = entry => entry.state === 'new' || entry.state === 'ok' && !entry.sent || entry.state === 'waiting' && entry.triedAt !== counts;
     if (!kind || kind === 'font') {
       for (const [slot, world] of worlds) {
@@ -1877,26 +1883,37 @@ export class Mirror2 {
         const list = Array.isArray(reply?.active) ? reply.active : null;
         if (list?.length) {
           const matched = list.map(key => slot ? `r${slot * 1e6 + Number(String(key).slice(1))}` : key).filter(key => fontKeys.has(key));
-          if (matched.length) activeFontsBySlot.set(slot, new Set(matched));
+          if (matched.length) {
+            const activeSet = new Set(matched);
+            activeFontsBySlot.set(slot, activeSet);
+            const vpList = Array.isArray(reply?.viewport) ? reply.viewport : null;
+            if (vpList?.length) {
+              const vpMatched = vpList.map(key => slot ? `r${slot * 1e6 + Number(String(key).slice(1))}` : key).filter(key => activeSet.has(key));
+              if (vpMatched.length && vpMatched.length < activeSet.size) viewportFontsBySlot.set(slot, new Set(vpMatched));
+            }
+          }
         }
       }
     }
     const hasActiveFonts = activeFontsBySlot.size > 0;
+    const hasViewportFonts = viewportFontsBySlot.size > 0;
     const passes = kind === 'font'
-      ? (hasActiveFonts ? ['active-font', 'jumbo-font', 'deferred-font'] : ['font', 'jumbo-font'])
+      ? (hasActiveFonts ? (hasViewportFonts ? ['viewport-font', 'active-font', 'jumbo-font', 'deferred-font'] : ['active-font', 'jumbo-font', 'deferred-font']) : ['font', 'jumbo-font'])
       : kind
         ? [kind]
         : hasActiveFonts
-          ? ['active-font', null, 'jumbo-font', 'deferred-font']
+          ? (hasViewportFonts ? ['viewport-font', 'active-font', null, 'jumbo-font', 'deferred-font'] : ['active-font', null, 'jumbo-font', 'deferred-font'])
           : ['font', null, 'jumbo-font'];
     // Required active fonts hold first paint (FIRST_FONTS_MS); packing them up to ACTIVE_FONT_PACKET_BYTES
     // prevents multi-face sets (e.g. variable sans + monospace) from splitting across RTTs and swapping after paint.
-    const room = pass => (pass === 'active-font' && !this.recentInput(stream) ? ACTIVE_FONT_PACKET_BYTES : this.packetBytes(stream)) - out.reduce((n, r) => n + r.data_base64.length, 0);
+    const room = pass => ((pass === 'viewport-font' || pass === 'active-font') && !this.recentInput(stream) ? ACTIVE_FONT_PACKET_BYTES : this.packetBytes(stream)) - out.reduce((n, r) => n + r.data_base64.length, 0);
     const dueFor = (slot, pass) => {
       const active = activeFontsBySlot.get(slot);
+      const viewport = viewportFontsBySlot.get(slot);
       const matchPass = entry => {
         if (pass === 'font') return entry.kind === 'font' && !entry.jumbo;
-        if (pass === 'active-font') return entry.kind === 'font' && !entry.jumbo && (!active || active.has(entry.key));
+        if (pass === 'viewport-font') return entry.kind === 'font' && !entry.jumbo && Boolean(viewport ? viewport.has(entry.key) : (!active || active.has(entry.key)));
+        if (pass === 'active-font') return entry.kind === 'font' && !entry.jumbo && (!active || active.has(entry.key)) && !(viewport && viewport.has(entry.key));
         if (pass === 'jumbo-font') return entry.kind === 'font' && Boolean(entry.jumbo) && (!active || active.has(entry.key));
         if (pass === 'deferred-font') return entry.kind === 'font' && Boolean(active && !active.has(entry.key));
         if (pass === null) return entry.kind !== 'font';
@@ -1905,8 +1922,17 @@ export class Mirror2 {
       return [...stream.resources.values()].filter(entry => (entry.slot ?? 0) === slot && matchPass(entry) && isDue(entry));
     };
     // Ahead of pruned CSS (and on the post-reset active-font fast path) only what the screen shows goes:
-    // active fonts (and visible images when kind is null), never jumbo or unused fonts.
-    const activePasses = shownOnly ? (kind === 'font' ? passes.slice(0, 1) : passes.slice(0, 2)) : passes;
+    // viewport/active fonts (and visible images when kind is null), never jumbo or unused fonts.
+    const hasDueViewportFonts = hasViewportFonts && [...worlds.keys()].some(slot => dueFor(slot, 'viewport-font').length > 0);
+    if (hasViewportFonts && !hasDueViewportFonts && stream.viewportFirst && !stream.viewportFontsExpanded && (stream.resetAt ?? 0) > 0) {
+      stream.viewportFontsPending = false;
+      stream.viewportFontSeq = Math.max(stream.viewportFontSeq ?? 0, stream.resetAt);
+    }
+    const activePasses = hasDueViewportFonts && stream.viewportFirst
+      ? ['viewport-font']
+      : shownOnly
+        ? (kind === 'font' ? passes.slice(0, hasViewportFonts ? 2 : 1) : passes.slice(0, hasViewportFonts ? 3 : 2))
+        : passes;
     for (const pass of activePasses) {
       let steps = [...worlds.keys()].map(slot => ({ slot, viewportOnly: false }));
       const children = pass === null ? [...worlds.keys()].filter(slot => slot > 0 && dueFor(slot, pass).length > 0) : [];
@@ -1922,12 +1948,16 @@ export class Mirror2 {
         const due = dueFor(slot, pass);
         if (due.length) {
           const before = out.length;
-          out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'active-font' }));
+          out.push(...await this.materializeWorld(worlds.get(slot), due, slot, remaining, stream, { viewportOnly, deferJumbo: pass === 'font' || pass === 'viewport-font' || pass === 'active-font' }));
           if (out.length > before) {
-            if (pass === 'active-font') stream.activeFontSeq = stream.issued + 1;
-            if (pass === 'active-font' || pass === 'font') stream.initialFontSeq = stream.issued + 1;
+            if (pass === 'viewport-font') stream.viewportFontSeq = stream.issued + 1;
+            if (pass === 'viewport-font' || pass === 'active-font') stream.activeFontSeq = stream.issued + 1;
+            if (pass === 'viewport-font' || pass === 'active-font' || pass === 'font') stream.initialFontSeq = stream.issued + 1;
           }
         }
+      }
+      if (pass === 'viewport-font') {
+        stream.viewportFontsPending = [...worlds.keys()].some(slot => dueFor(slot, 'viewport-font').length > 0);
       }
     }
     return out;

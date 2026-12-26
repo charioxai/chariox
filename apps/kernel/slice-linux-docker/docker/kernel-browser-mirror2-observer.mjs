@@ -2265,13 +2265,123 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return anyChanged;
     };
+    let viewportFontOnly = false, viewportFontScroll = [0, 0];
+    const SKIP_FONT_SCAN = new Set(['head', 'meta', 'link', 'style', 'script', 'noscript', 'template', 'title', 'base', 'param', 'source', 'track', 'br', 'hr', 'wbr', 'img', 'video', 'audio', 'canvas', 'iframe', 'svg', 'path', 'circle', 'ellipse', 'rect', 'line', 'polyline', 'polygon', 'defs', 'clippath', 'lineargradient', 'radialgradient', 'stop', 'use', 'g', 'mask', 'symbol', 'marker', 'pattern', 'filter']);
+    const parseWeightBounds = raw => {
+      const parts = normalizeFontWeight(raw).split(' ').map(Number).filter(Number.isFinite);
+      if (!parts.length) return [400, 400];
+      return parts.length >= 2 ? [Math.min(parts[0], parts[1]), Math.max(parts[0], parts[1])] : [parts[0], parts[0]];
+    };
+    const parseUnicodeRanges = raw => {
+      const text = normalizeUnicodeRange(raw);
+      if (!text || text === 'U+0-10FFFF') return null;
+      const ranges = [];
+      for (const part of text.split(',')) {
+        const m = /^U\+([0-9A-F?]+)(?:-([0-9A-F]+))?$/.exec(part);
+        if (!m) return null;
+        if (m[2]) { ranges.push([parseInt(m[1], 16), parseInt(m[2], 16)]); }
+        else if (m[1].includes('?')) { ranges.push([parseInt(m[1].replace(/\?/g, '0'), 16), parseInt(m[1].replace(/\?/g, 'F'), 16)]); }
+        else { const v = parseInt(m[1], 16); ranges.push([v, v]); }
+      }
+      return ranges.length ? ranges : null;
+    };
+    const codePointsHitRange = (codes, ranges) => {
+      if (!ranges) return true;
+      for (const cp of codes) for (const [lo, hi] of ranges) if (cp >= lo && cp <= hi) return true;
+      return false;
+    };
+    const styleKind = raw => { const s = String(raw || '').trim().toLowerCase(); return s.startsWith('italic') || s.startsWith('oblique') ? 'italic' : 'normal'; };
+    const viewportFontFaces = root => {
+      const view = root?.defaultView;
+      if (!view || typeof view.getComputedStyle !== 'function' || !root.fonts || root.readyState === 'loading') return null;
+      const vw = view.innerWidth, vh = view.innerHeight;
+      if (!(vw > 0 && vh > 0)) return null;
+      const loadedFaces = [];
+      for (const font of root.fonts) if (font.status === 'loaded' || font.status === 'loading') loadedFaces.push(font);
+      if (loadedFaces.length <= 1) return null;
+      const loadedFamilies = new Set(loadedFaces.map(f => String(f.family || '').replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase()));
+      const specs = new Map();
+      const vpCodes = new Set();
+      const addCodes = text => { for (const ch of text) vpCodes.add(ch.codePointAt(0)); };
+      const recordStyle = (cs, text) => {
+        if (!cs?.fontFamily || cs.visibility === 'hidden') return;
+        const w = Number.parseFloat(cs.fontWeight) || (cs.fontWeight === 'bold' ? 700 : 400);
+        const st = styleKind(cs.fontStyle);
+        for (const [, dbl, sgl, bare] of cs.fontFamily.matchAll(/"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^,\s][^,]*)/g)) {
+          const fam = (dbl ?? sgl ?? bare).trim().toLowerCase();
+          if (!loadedFamilies.has(fam)) continue;
+          let list = specs.get(fam);
+          if (!list) specs.set(fam, list = []);
+          if (!list.some(x => x[0] === w && x[1] === st)) list.push([w, st]);
+        }
+        if (text) addCodes(text);
+      };
+      const queue = [root.body ?? root.documentElement], deadline = performance.now() + 15;
+      let scanned = 0, truncated = false;
+      for (let q = 0; q < queue.length; q++) {
+        const container = queue[q];
+        if (!container || typeof container.getElementsByTagName !== 'function') continue;
+        const all = container.getElementsByTagName('*');
+        for (const el of all) {
+          if (++scanned > 2500 || ((scanned & 63) === 0 && performance.now() > deadline)) { truncated = true; break; }
+          if (el.shadowRoot && queue.length < 64) queue.push(el.shadowRoot);
+          if (SKIP_FONT_SCAN.has(el.localName?.toLowerCase())) continue;
+          const r = el.getBoundingClientRect();
+          if (!(r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw)) continue;
+          let text = '';
+          for (const child of el.childNodes) if (child.nodeType === 3 && child.data.trim()) text += child.data;
+          if (!text && (el.localName === 'input' || el.localName === 'textarea') && el.type !== 'hidden') text = (el.type === 'password' ? '\u2022' : (el.value || '')) + (el.placeholder || '');
+          if (text) recordStyle(view.getComputedStyle(el), text);
+          for (const pseudo of ['::before', '::after']) {
+            const pcs = view.getComputedStyle(el, pseudo);
+            const content = pcs?.content;
+            if (content && (content.startsWith('"') || content.startsWith("'")) && content.length > 2) {
+              recordStyle(pcs, content.slice(1, -1));
+            }
+          }
+        }
+        if (truncated) break;
+      }
+      if (truncated || !specs.size) return null;
+      const matched = new Set();
+      for (const [fam, wantList] of specs) {
+        const famFaces = loadedFaces.filter(f => String(f.family || '').replace(/^(['"])(.*)\1$/, '$2').trim().toLowerCase() === fam);
+        for (const [w, st] of wantList) {
+          const sameStyle = famFaces.filter(f => styleKind(f.style) === st);
+          const pool = sameStyle.length ? sameStyle : famFaces;
+          const exact = pool.filter(f => { const [lo, hi] = parseWeightBounds(f.weight); return w >= lo && w <= hi; });
+          let chosen = exact;
+          if (!chosen.length && pool.length) {
+            let bestDist = Infinity;
+            for (const f of pool) {
+              const [lo, hi] = parseWeightBounds(f.weight);
+              const d = w < lo ? lo - w : w > hi ? w - hi : 0;
+              if (d < bestDist) { bestDist = d; chosen = [f]; }
+              else if (d === bestDist) chosen.push(f);
+            }
+          }
+          for (const f of chosen) {
+            if (!vpCodes.size || codePointsHitRange(vpCodes, parseUnicodeRanges(f.unicodeRange))) matched.add(f);
+          }
+        }
+      }
+      return matched.size && matched.size < loadedFaces.length ? matched : null;
+    };
+    const viewportFontScrolled = () => scrollX !== viewportFontScroll[0] || scrollY !== viewportFontScroll[1];
+    const expandFontRequirements = () => { viewportFontOnly = false; return true; };
+    const rootFontRequirements = root => {
+      if (viewportFontOnly && viewportFontScrolled()) viewportFontOnly = false;
+      const only = viewportFontOnly && root === document ? viewportFontFaces(root) : null;
+      return fontRequirements(root, fontDescriptor, sha256, only);
+    };
     const fontOps = (ops, force = false, scanAbsent = true) => {
+      if (viewportFontOnly && viewportFontScrolled()) viewportFontOnly = false;
       const due = scanAbsent && stacksDue();
       if (due || (force && scanAbsent)) { stacksDirty = false; stacksScannedAt = performance.now(); }
       else if (force && !scanAbsent) { stacksDirty = true; stacksMarkedAt = performance.now() - 350; armStacks(); }
       for (const [id, root] of roots) {
         if (root.nodeType !== 9) continue;
-        const required = fontRequirements(root, fontDescriptor, sha256), signature = JSON.stringify(required);
+        const required = rootFontRequirements(root), signature = JSON.stringify(required);
         // The stacks in use only settle with the document: sweep again when the requirements or completeness change.
         const key = `${signature}|${complete()}`;
         if (scanAbsent && (force || due || absentKeys.get(id) !== key)) updateAbsentRoot(id, root, key);
@@ -2280,7 +2390,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return ops;
     };
-    const fontsChanged = () => [...roots].some(([id, root]) => root.nodeType === 9 && reportedRequirements.get(id) !== JSON.stringify(fontRequirements(root, fontDescriptor, sha256)));
+    const fontsChanged = () => [...roots].some(([id, root]) => root.nodeType === 9 && reportedRequirements.get(id) !== JSON.stringify(rootFontRequirements(root)));
     let reported = '', reportedComplete = false;
     const complete = () => continuation === null && document.readyState === 'complete';
     const header = (skipScrollLayout = false, deferFocusVisible = false) => {
@@ -2297,7 +2407,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const resetTargets = () => { targets = new Set(); return true; };
     // Full snapshot: forget every id. Resource keys stay stable per document.
     const snapshot = (known = [], options = {}) => {
-      retained = new Set(known); viewportFirst = options.viewport_first === true; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
+      retained = new Set(known); viewportFirst = options.viewport_first === true; viewportFontOnly = viewportFirst; viewportFontScroll = [scrollX, scrollY]; visitedLinks = Array.isArray(options.visited_links) ? new Set(options.visited_links) : null; viewerDensity = [1, 2].includes(options.density) ? options.density : 0;
       observer.disconnect(); records = []; overflow = false; sentForms = new WeakMap(); sentStates = new Map(); sentWaapi.clear(); waapiDirty = false; clearTimeout(waapiTimer); waapiTimer = 0; snapshotted = true;
       clearTimeout(focusCheckTimer); focusCheckTimer = 0; clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(stacksTimer); stacksTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); pressedAt = -Infinity; clickedAt = -Infinity; clearTimeout(scrollCheckTimer); scrollCheckTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; lastFocusedNode = null; lastFocusVisible = false; lastSelection = null;
       valueStale = [];
@@ -3850,19 +3960,32 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // W0-T1: a file loads once whatever fragments name it (an SVG stack's icons): each fragment's key counts as loaded with it.
     const unhashed = url => { const at = url.indexOf('#'); return at < 0 ? url : url.slice(0, at); };
     const activeFontKeys = () => {
-      if (!fontFaceDescriptors.size) return { active: [] };
-      const active = new Set();
+      if (!fontFaceDescriptors.size) return { active: [], viewport: [] };
+      if (viewportFontOnly && viewportFontScrolled()) viewportFontOnly = false;
+      const active = new Set(), viewport = new Set();
+      let narrowed = false;
       for (const doc of resourceDocuments()) {
+        const vpFaces = viewportFontOnly && doc === document ? viewportFontFaces(doc) : null;
+        if (vpFaces) narrowed = true;
         for (const font of doc.fonts ?? []) {
-          if (font.status === 'loaded' || font.status === 'loading') active.add(fontFaceKey(font));
+          if (font.status !== 'loaded' && font.status !== 'loading') continue;
+          const desc = fontFaceKey(font);
+          active.add(desc);
+          if (!vpFaces || vpFaces.has(font)) viewport.add(desc);
         }
       }
-      if (!active.size) return { active: [] };
-      const keys = [];
+      if (!active.size) return { active: [], viewport: [] };
+      const keys = [], viewportKeys = [];
       for (const [key, descriptors] of fontFaceDescriptors) {
-        for (const desc of descriptors) if (active.has(desc)) { keys.push(key); break; }
+        let inActive = false, inViewport = false;
+        for (const desc of descriptors) {
+          if (active.has(desc)) inActive = true;
+          if (viewport.has(desc)) inViewport = true;
+        }
+        if (inActive) keys.push(key);
+        if (inViewport) viewportKeys.push(key);
       }
-      return { active: keys };
+      return { active: keys, viewport: narrowed && viewportKeys.length ? viewportKeys : keys };
     };
     const loaded = () => { const names = new Set([...timed, ...resourceEntries().map(entry => entry.name)]); for (const img of resourceImages()) if (img.complete && img.naturalWidth && img.currentSrc) { names.add(img.currentSrc); try { names.add(new URL(imageSource(img), img.baseURI).href); } catch {} }
       const files = new Set([...names].map(unhashed)), keys = [];
@@ -4044,6 +4167,6 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return null;
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, activeFontKeys, expandFontRequirements, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
   }
 }
