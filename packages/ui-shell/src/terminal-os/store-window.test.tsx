@@ -6,7 +6,7 @@ import { act } from "react"
 
 import { FakeKernel, id, mount } from "./shell-test-support.js"
 import { plainStoreErrorMessage } from "./data/use-app-store.js"
-import type { KernelId } from "@chariox/terminal-domain"
+import { deviceLockResource, type KernelId } from "@chariox/terminal-domain"
 
 const connected = { state: "ready", protocol: 1040 } as const
 const svg = (fill: string) =>
@@ -1638,4 +1638,122 @@ test("row 1469: Store defaults to an online Store-enabled machine instead of an 
   assert.ok(!asked.includes("lima-phoneusb"), `must not default to unreachable lima-phoneusb; asked=${JSON.stringify(asked)}`)
   assert.equal(shell.doc.querySelector("[data-store-machine-picker]")?.textContent?.trim(), "Studio")
   assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.todo']"), "catalog from Studio rendered cleanly")
+})
+
+test("row 2575: plainStoreErrorMessage explains device_locked clearly instead of claiming the Store is unreachable", () => {
+  const pinErr = new Error("local transport `store` failed: This device is locked. Enter your PIN to unlock. (code=device_locked retryable=false)")
+  assert.equal(plainStoreErrorMessage(pinErr, "read"), "This device is locked. Enter your PIN to unlock.")
+  assert.equal(plainStoreErrorMessage(pinErr, "install"), "This device is locked. Enter your PIN to unlock.")
+
+  const swipeErr = new Error("kernel transport `store` failed: This device is locked. Swipe up on its screen to unlock. (code=device_locked retryable=false)")
+  assert.equal(plainStoreErrorMessage(swipeErr, "read"), "This device is locked. Swipe up on its screen to unlock.")
+
+  assert.equal(plainStoreErrorMessage("device_locked", "read"), "This device is locked. Unlock it to use the Store.")
+  assert.equal(plainStoreErrorMessage("device_locked", "install"), "This device is locked. Unlock it to install Apps from the Store.")
+})
+
+test("row 2575: Store explains a locked phone, keeps it selected, and reloads automatically after unlock", async t => {
+  const shell = await mount(t, {})
+  const original = shell.kernel.send.bind(shell.kernel)
+  let deviceLocked = false
+  const lockedError = () => new Error("local transport `store` failed: This device is locked. Enter your PIN to unlock. (code=device_locked retryable=false)")
+
+  shell.kernel.send = async <T,>(request: Parameters<typeof original>[0]): Promise<T> => {
+    if ("Store" in request) {
+      if (deviceLocked) throw lockedError()
+      const action = (request.Store as { action?: string }).action
+      if (action === "list") {
+        return {
+          Store: {
+            result: {
+              kind: "listed",
+              store_url: "https://store.chariox.com",
+              generated_at_ms: 1_800_000_000_000,
+              expires_at_ms: 1_802_592_000_000,
+              publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+              apps: [
+                {
+                  app_id: "com.chariox.sheets",
+                  display_name: "Sheets",
+                  summary: "Spreadsheets",
+                  category: "Productivity",
+                  version: "1.0.0",
+                  publisher: { id: "com.chariox", name: "Chariox", key_id: "prod-1", verified: true },
+                  runtime_engine: "node",
+                  icon_data_url: null,
+                  status: "not_installed",
+                },
+              ],
+            },
+          },
+        } as T
+      }
+      if (action === "progress") return progressAnswer(null) as T
+      if (action === "install") {
+        if (deviceLocked) throw lockedError()
+      }
+    }
+    return original<T>(request)
+  }
+
+  const kernelId = id("k1")
+  const lockState = (locked: boolean) => ({
+    pin_configured: true,
+    pin_length: 4,
+    locked,
+    chariox_locked: locked,
+    shell_locked: false,
+    screen_blanked: false,
+    auto_lock_secs: 60,
+    failed_attempts: 0,
+    enforced_for_client: true,
+    talk_while_locked: true,
+    hey_phone_while_locked: false,
+  })
+  // Connect once so the Store tile is known on the Desk, then lock before opening Store.
+  await act(async () => {
+    shell.kernel.setStatus(connected)
+    shell.data.put(deviceLockResource, kernelId, undefined, lockState(false))
+  })
+  for (let i = 0; i < 20 && !shell.doc.querySelector("[data-desktop-builtin='store']"); i++) await settle()
+  assert.ok(shell.doc.querySelector("[data-desktop-builtin='store']"), "Store tile appeared while unlocked")
+
+  deviceLocked = true
+  await act(async () => {
+    shell.data.put(deviceLockResource, kernelId, undefined, lockState(true))
+  })
+  await shell.click("[data-desktop-builtin='store']")
+  for (let i = 0; i < 20 && !shell.doc.querySelector("[data-store-error]"); i++) await settle()
+
+  const lockedNotice = shell.doc.querySelector("[data-store-error]")?.textContent ?? ""
+  assert.equal(lockedNotice, "This device is locked. Enter your PIN to unlock.")
+  assert.doesNotMatch(lockedNotice, /isn't reachable/i)
+  assert.ok(shell.doc.querySelector("[data-store-locked='true']"), "marks Store empty state as device-locked")
+
+  // Unlocking the phone clears the lock explanation and loads the catalog without pressing Retry.
+  deviceLocked = false
+  await act(async () => {
+    shell.data.put(deviceLockResource, kernelId, undefined, lockState(false))
+  })
+  for (let i = 0; i < 25 && !shell.doc.querySelector("[data-store-card='com.chariox.sheets']"); i++) await settle()
+  assert.ok(shell.doc.querySelector("[data-store-card='com.chariox.sheets']"), "catalog loads automatically after unlock")
+  assert.equal(shell.doc.querySelector("[data-store-error]"), null, "lock error clears after unlock")
+
+  // Locking again after catalog is cached and attempting Install explains the lock clearly and clears on unlock.
+  deviceLocked = true
+  await act(async () => {
+    shell.data.put(deviceLockResource, kernelId, undefined, lockState(true))
+  })
+  await shell.click("[data-store-card='com.chariox.sheets'] [data-store-card-action='install']")
+  for (let i = 0; i < 25 && !shell.doc.querySelector("[data-store-action-error]"); i++) await settle()
+  const actionErr = shell.doc.querySelector("[data-store-action-error]")?.textContent ?? ""
+  assert.equal(actionErr, "This device is locked. Enter your PIN to unlock.")
+  assert.doesNotMatch(actionErr, /couldn't start/i)
+
+  deviceLocked = false
+  await act(async () => {
+    shell.data.put(deviceLockResource, kernelId, undefined, lockState(false))
+  })
+  for (let i = 0; i < 20 && shell.doc.querySelector("[data-store-action-error]"); i++) await settle()
+  assert.equal(shell.doc.querySelector("[data-store-action-error]"), null, "lock install error clears automatically on unlock")
 })

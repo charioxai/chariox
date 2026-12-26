@@ -5,6 +5,7 @@ import type { ClientStorage, KernelId, Navigator, OutlineKernel } from "@chariox
 import { reportUiError } from "../ui-error.js"
 import { pollWhileVisible } from "../visible-poll.js"
 import { askAgainWhenMissed } from "./ask-again-when-missed.js"
+import { refusedByLock } from "./use-reads-after-unlock.js"
 
 const EMPTY_STORES: readonly OutlineKernel[] = []
 
@@ -103,7 +104,7 @@ export function useReachableStores(
       } catch (error) {
         // Transient timeout or busy machine does not prove the Store is unconfigured;
         // keep the last authoritative availability so Home icons never shift mid-stay.
-        if (!closed) reportUiError("store.availability", error)
+        if (!closed && !refusedByLock(error)) reportUiError("store.availability", error)
         // The failure goes on, so that the unlock of the device's screen asks again at once and not only after the next minute.
         throw error
       }
