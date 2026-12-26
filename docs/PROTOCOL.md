@@ -3,6 +3,19 @@
 
 # Chariox v1 Protocol
 
+### Room request fields (local 1115, row 2403)
+
+`CreateSession`, `GetSessionState` and `DeleteSession` reject unknown fields
+with `invalid_request` before dispatch. The message names the field. This also
+applies inside `agent_defaults`, `project_selection`, `setup` and
+`worktree_placement`. To place a Room in an existing Project, send
+`"project_selection": {"kind":"existing","project_id":"..."}`. Omitting
+`project_selection` still selects the default Project. Read a Room with
+`session_id` and delete it with `session_ref`.
+
+The relay peer protocol stays at 481. Valid requests retain their wire forms
+and clients need no higher minimum version.
+
 ### Catalog workflow copy reuse and run provenance (local 1041 / row 844)
 
 Workflows started from the catalog (`RunWorkflowRegistryEntry` / `LoadWorkflowRegistryEntry`) keep one installed `WorkflowDefinition` copy per catalog entry + version and reuse it across starts. `WorkflowRegistryEntryMetadata` adds optional `version` (the `source_sha256` for single-file/builtin entries, or a canonical digest of all entry files for multi-file directories). `WorkflowDefinition`, `WorkflowRun`, and `RoomWorkflowRunSummary` add optional `registry_source: { entry_name, version, source_scope, source_sha256, definition_sha256 }` (omitted on non-catalog workflows and runs), pinning each run to the catalog entry + version it started from even after the catalog entry is updated.

@@ -94,6 +94,82 @@ mod tests {
     }
 
     #[test]
+    fn room_requests_name_unknown_fields_before_dispatch() {
+        let create = serde_json::json!({"workspace_id": "w", "worktree_id": "t"});
+        for (extra, field) in [
+            (serde_json::json!({"project_id": "p"}), "project_id"),
+            (
+                serde_json::json!({"agent_defaults": {"provider": "p", "model_id": "m"}}),
+                "model_id",
+            ),
+            (
+                serde_json::json!({"project_selection": {"kind": "new", "project_name": "p"}}),
+                "project_name",
+            ),
+            (
+                serde_json::json!({"project_selection": {"kind": "default", "project_id": "p"}}),
+                "project_id",
+            ),
+            (
+                serde_json::json!({"worktree_placement": {"directory": "d"}}),
+                "directory",
+            ),
+            (serde_json::json!({"setup": {"init_git": true}}), "init_git"),
+        ] {
+            let mut body = create.clone();
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert_unknown_field(serde_json::json!({"CreateSession": body}), field);
+        }
+        assert_unknown_field(
+            serde_json::json!({"DeleteSession": {"session_id": "s"}}),
+            "session_id",
+        );
+        assert_unknown_field(
+            serde_json::json!({"GetSessionState": {"session_id": "s", "with_detail": true}}),
+            "with_detail",
+        );
+    }
+
+    fn assert_unknown_field(request: Value, field: &str) {
+        let error = serde_json::from_value::<LocalDaemonRequest>(request.clone()).unwrap_err();
+        let reply = message(DECODE_PREFIX, &error, Some(&request));
+        assert!(
+            reply.contains(&format!("unknown field `{field}`")),
+            "{reply}"
+        );
+    }
+
+    #[test]
+    fn room_requests_keep_their_valid_wire_forms() {
+        for selection in [
+            serde_json::json!({"kind":"default"}),
+            serde_json::json!({"kind":"new","name":"project"}),
+            serde_json::json!({"kind":"existing","project_id":"p"}),
+        ] {
+            let request = serde_json::json!({"CreateSession": {
+                "workspace_id":"w", "worktree_id":"t", "project_selection":selection,
+                "agent_defaults":{"provider":"p","model":"m"},
+                "worktree_placement":{"target_directory":"d"},
+                "setup":{"git_init":true}
+            }});
+            let decoded = serde_json::from_value::<LocalDaemonRequest>(request).unwrap();
+            assert_eq!(
+                serde_json::to_value(decoded).unwrap()["CreateSession"]["project_selection"],
+                selection
+            );
+        }
+        for request in [
+            serde_json::json!({"DeleteSession":{"session_ref":"s","workspace_id":null}}),
+            serde_json::json!({"GetSessionState":{"session_id":"s"}}),
+        ] {
+            let decoded = serde_json::from_value::<LocalDaemonRequest>(request.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), request);
+        }
+    }
+
+    #[test]
     fn request_decode_refusal_preserves_syntax_errors() {
         let error = serde_json::from_str::<LocalDaemonRequest>("not json").unwrap_err();
         assert_eq!(

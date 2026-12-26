@@ -745,7 +745,7 @@ impl SessionService {
         request: &CreateSessionRequest,
     ) -> Result<String, DaemonError> {
         match &request.project_selection {
-            SessionProjectSelection::Default => {
+            SessionProjectSelection::Default {} => {
                 let project_id = self.ensure_default_project(
                     &request.owner_user_id,
                     &request.workspace_id,
