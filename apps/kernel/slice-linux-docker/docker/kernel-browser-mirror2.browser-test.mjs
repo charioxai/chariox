@@ -7933,6 +7933,17 @@ test("Row 1870: a choice from before a rebuilt copy is refused when its list had
   await next(0, true);
   assert.notEqual((await timed(input(first.sequence, { kind: "set", node_id: byId(first, "s"), selected_index: 2 }))).outcome, "taken"); assert.equal(await evaluate("document.querySelector('#s').selectedIndex"), 0);
 }));
+const emptyLabelList = '<p id="around"><select id="s"><option label="">one</option><option label="second">two</option><option label="">three</option></select></p>';
+for (const [what, change, taken] of [
+  ["whose options stay unchanged with empty label attributes", "document.body.prepend(...Array.from({ length: 7 }, () => document.createElement('hr')))", true],
+  ["whose empty-label option got another text", "document.querySelector('#s').options[2].firstChild.data = 'four'", false],
+  ["whose empty-label option got a non-empty label attribute", "document.querySelector('#s').options[2].setAttribute('label', 'three-alt')", false],
+]) test(`Row 2082: a choice from before a rebuilt copy, in a list ${what}, is ${taken ? "taken" : "refused"}`, () => mirrored(emptyLabelList, async ({ next, input, evaluate }) => {
+  const first = await next(0, true), select = byId(first, "s"), pick = { kind: "set", node_id: select, selected_index: 2 };
+  await evaluate(change); await next(0, true);
+  assert.equal((await timed(input(first.sequence, pick))).outcome === "taken", taken);
+  assert.equal(await evaluate("document.querySelector('#s').selectedIndex"), taken ? 2 : 0);
+}));
 test("Row 1870: a scroll in a list and a choice below the fold are kept before the rebuilt copy has reached them", () => mirrored(`${Array.from({ length: 400 }, (_, i) => `<div><p>paragraph ${i}</p><p><b>more</b> of it</p></div>`).join("")}<div><div>${listForm}</div></div>`, async ({ next, input, evaluate }) => {
   const ids = {}, find = nodes => { for (const [id, , attrs] of elements({ nodes })) if (["list", "s"].includes(attrs?.id)) ids[attrs.id] = id; };
   let packet = await next(0, true); find(packet.nodes);
