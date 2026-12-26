@@ -52,7 +52,7 @@ struct WaitingAgentRig {
     _initial_prompt_id: String,
     task: AgentTaskExecution,
     wake: AgentWake,
-    claude_account: String,
+    codex_account: String,
     _worktree: crate::test_support::TestWorktree,
 }
 
@@ -73,27 +73,14 @@ impl WaitingAgentRig {
 
         let mut app = crate::test_support::bootstrap_authenticated_app(config.clone())
             .expect("authenticated daemon bootstrap should succeed");
-        let claude_account = app
+        let codex_account = app
             .provider_account_profile_registry()
-            .get(owner, "claude", "default")
-            .expect("authenticated claude account")
+            .get(owner, "codex", "default")
+            .expect("authenticated codex account")
             .profile_id;
-        let claude_env = app
-            .provider_account_profile_registry()
-            .resolve_environment(owner, "claude", &claude_account)
-            .expect("claude profile environment");
-        if let Some(dir) = claude_env.get("CLAUDE_CONFIG_DIR") {
-            let dir = std::path::Path::new(dir);
-            std::fs::create_dir_all(dir).expect("create claude config dir");
-            std::fs::write(
-                dir.join(".credentials.json"),
-                r#"{"claudeAiOauth":{"refreshToken":"test-row2231-refresh"}}"#,
-            )
-            .expect("write portable claude test credentials");
-        }
         let resolved_initial_account = initial_account
             .map(str::to_string)
-            .unwrap_or_else(|| claude_account.clone());
+            .unwrap_or_else(|| codex_account.clone());
 
         let (session, agent) = crate::app::KernelSessionService::new(&mut app)
             .create_session(
@@ -273,7 +260,7 @@ impl WaitingAgentRig {
             _initial_prompt_id: initial_prompt_id,
             task,
             wake,
-            claude_account,
+            codex_account,
             _worktree: worktree,
         }
     }
@@ -425,9 +412,9 @@ impl WaitingAgentRig {
 async fn waiting_agent_switches_provider_account_and_model_on_wake_with_context_handoff() {
     let rig = WaitingAgentRig::start(
         "row2231-basic-switch",
-        "claude",
+        "codex",
         None,
-        "claude-sonnet-4-6",
+        "gpt-6.1-sol",
         "MARKER-BASIC-2231",
     )
     .await;
@@ -521,9 +508,9 @@ async fn waiting_agent_switches_provider_account_and_model_on_wake_with_context_
 async fn waiting_agent_changed_twice_runs_wake_on_final_settings_with_handoff() {
     let rig = WaitingAgentRig::start(
         "row2231-changed-twice",
-        "claude",
+        "codex",
         None,
-        "claude-sonnet-4-6",
+        "gpt-6.1-sol",
         "MARKER-TWICE-2231",
     )
     .await;
@@ -586,9 +573,9 @@ async fn waiting_agent_changed_back_runs_wake_on_restored_settings_with_handoff(
     .await;
     rig.settle_turn_into_wait().await;
 
-    let claude_account = rig.claude_account.clone();
+    let codex_account = rig.codex_account.clone();
     let (_, applies_b) = rig
-        .change_profile("claude", &claude_account, "claude-sonnet-4-6", false)
+        .change_profile("codex", &codex_account, "gpt-6.1-sol", false)
         .await;
     assert_eq!(applies_b, crate::local::SettingsApplies::Now);
     assert_eq!(
@@ -640,9 +627,9 @@ async fn waiting_agent_changed_while_turn_is_ending_retires_old_run_and_wakes_on
         let marker = format!("MARKER-ENDING-{label}-2231");
         let rig = WaitingAgentRig::start(
             &format!("row2231-ending-{label}"),
-            "claude",
+            "codex",
             None,
-            "claude-sonnet-4-6",
+            "gpt-6.1-sol",
             &marker,
         )
         .await;
@@ -710,9 +697,9 @@ async fn waiting_agent_changed_while_turn_is_ending_retires_old_run_and_wakes_on
 async fn waiting_agent_changed_then_kernel_restarted_wakes_on_new_settings_with_handoff() {
     let rig = WaitingAgentRig::start(
         "row2231-restart",
-        "claude",
+        "codex",
         None,
-        "claude-sonnet-4-6",
+        "gpt-6.1-sol",
         "MARKER-RESTART-2231",
     )
     .await;
@@ -834,9 +821,9 @@ async fn waiting_agent_changed_then_kernel_restarted_wakes_on_new_settings_with_
 async fn waiting_agent_prompt_while_wait_still_open_runs_on_new_settings() {
     let rig = WaitingAgentRig::start(
         "row2231-open-wait-prompt",
-        "claude",
+        "codex",
         None,
-        "claude-sonnet-4-6",
+        "gpt-6.1-sol",
         "MARKER-OPENWAIT-2231",
     )
     .await;
