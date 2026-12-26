@@ -1280,7 +1280,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                       try {
                         const statusReq: KernelRequest = { Call: { command: { op: "status" } } }
                         let fresh: ReturnType<typeof phoneStatusResource.sanitize> = undefined
-                        for (let attempt = 0; attempt < 4; attempt++) {
+                        for (let attempt = 0; attempt < 12; attempt++) {
                           await whenKernelReady(kernelsStore, kernelId)
                           if (unmountedRef.current) return
                           try {
@@ -1289,7 +1289,7 @@ export const IncomingCallSurface = memo(function IncomingCallSurface({
                             fresh = phoneStatusResource.sanitize((response as { readonly Call: unknown }).Call)
                             break
                           } catch {
-                            if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 250))
+                            if (attempt < 11) await new Promise(resolve => setTimeout(resolve, 300))
                           }
                         }
                         if (!fresh || unmountedRef.current) return

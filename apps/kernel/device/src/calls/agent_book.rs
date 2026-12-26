@@ -751,8 +751,13 @@ impl CallService {
             "the agent's voice stopped; the kernel hangs up the call",
             serde_json::json!({ "call_id": call_id }),
         );
-        let Ok(tracked) = self.begin_hangup(call_id, |call| match call.state {
-            CallState::Active => Ok(()),
+        let Ok(tracked) = self.begin_action(call_id, |call| match (&call.state, &call.handler) {
+            (CallState::Active, CallHandler::Agent { .. }) => Ok(()),
+            (CallState::Active, CallHandler::Person) => Err(refuse(
+                "call_person_on_call",
+                "The person took this call; it is theirs to end.",
+                false,
+            )),
             _ => Err(refuse("call_not_active", "The call is not active.", false)),
         }) else {
             return;
@@ -1768,8 +1773,8 @@ impl CallService {
         conversation
             .until_torn_down(std::time::Duration::from_secs(15))
             .await;
-        let ended = conversation.ended();
-        let result = if ended.is_none() && self.open_call(call_id).is_some() {
+        let mut ended = conversation.ended();
+        if ended.is_none() && self.open_call(call_id).is_some() {
             if let Some(farewell) = farewell.filter(|text| !text.trim().is_empty()) {
                 conversation.queue_farewell(farewell);
             }
@@ -1780,8 +1785,33 @@ impl CallService {
                     .finish_speaking(std::time::Duration::from_secs(15))
                     .await;
             }
+            ended = conversation.ended();
+        }
+        let result = if ended.is_none() && self.open_call(call_id).is_some() {
+            let tracked = match self.begin_action(call_id, |call| match &call.handler {
+                CallHandler::Agent { .. } => Ok(()),
+                CallHandler::Person => Err(refuse(
+                    "call_person_on_call",
+                    "The person took this call; it is theirs to end.",
+                    false,
+                )),
+                _ => Err(refuse(
+                    "call_not_agent",
+                    "No agent is talking on this call.",
+                    false,
+                )),
+            }) {
+                Ok(tracked) => tracked,
+                Err(_) if conversation.ended() == Some(ConversationEnd::PersonTookOver) => {
+                    return Err(refuse(
+                        "call_person_on_call",
+                        "The person took this call; it is theirs to end.",
+                        false,
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
             conversation.end(ConversationEnd::CallEnded);
-            let tracked = self.begin_hangup(call_id, |_| Ok(()))?;
             let agent_id = conversation.agent_id.clone();
             let mut snapshot = self
                 .end_tracked(

@@ -407,7 +407,7 @@ export function useActiveAgentCalls(
       if (hasQueued) {
         const statusReq: KernelRequest = { Call: { command: { op: "status" } } }
         void (async () => {
-          for (let attempt = 0; attempt < 4 && active; attempt++) {
+          for (let attempt = 0; attempt < 12 && active; attempt++) {
             let stillQueued = false
             for (const queued of queuedHangupsRef.current.values()) {
               if (queued.kernelId === kernelId) { stillQueued = true; break }
@@ -423,7 +423,7 @@ export function useActiveAgentCalls(
               }
               return
             } catch {
-              if (attempt < 3) await new Promise(resolve => setTimeout(resolve, 250))
+              if (attempt < 11) await new Promise(resolve => setTimeout(resolve, 300))
             }
           }
         })()

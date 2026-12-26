@@ -1709,3 +1709,96 @@ async fn row_2259_double_hangup_only_ends_call_once() {
     phone.service.audio_settled().await;
     assert!(!phone.bridge.is_bridged(&modem_call_id));
 }
+
+#[tokio::test]
+async fn row_2259_agent_hang_up_farewell_does_not_preempt_take_over() {
+    let phone = Phone::new("calls-2259-agent-hangup-vs-takeover").await;
+    let (call_id, modem_call_id, conversation) = phone
+        .agent_answers("+15550196", "Take a message.", None)
+        .await;
+    phone.until_spoken(DISCLOSURE_INCOMING).await;
+    phone.until_quiet(&conversation).await;
+
+    // Hold the agent's farewell in TTS so agent_hang_up waits in finish_speaking.
+    let farewell = "Goodbye for now.";
+    let release_tts = phone.voice.tts.hold(farewell);
+    let agent_task = {
+        let service = Arc::clone(&phone.service);
+        let id = call_id.clone();
+        tokio::spawn(async move {
+            service
+                .agent_hang_up(&id, Some(farewell), "Agent tried to wrap up.")
+                .await
+        })
+    };
+    phone.until_spoken(farewell).await;
+
+    // Pause take_over in bridge.hand_over so take_over holds CallAction::Preemptable across the
+    // moment agent_hang_up wakes from finish_speaking.
+    let (entered_rx, release_hand_over) = phone.bridge.pause_next_hand_over();
+    let take_over_task = {
+        let service = Arc::clone(&phone.service);
+        let id = call_id.clone();
+        tokio::spawn(async move { service.take_over(&id, person()).await })
+    };
+
+    // Wait for take_over to mark PersonTookOver, then unblock TTS so join_voice reaches hand_over.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while conversation.ended() != Some(ConversationEnd::PersonTookOver) {
+        assert!(
+            Instant::now() < deadline,
+            "take_over should mark PersonTookOver"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(release_tts);
+
+    tokio::task::spawn_blocking(move || {
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("take_over should reach bridge.hand_over")
+    })
+    .await
+    .unwrap();
+
+    // Agent's hang-up must fail with call_person_on_call and leave the call alive for the person.
+    let agent_res = tokio::time::timeout(Duration::from_secs(5), agent_task)
+        .await
+        .expect("agent_hang_up should finish promptly once taken over")
+        .unwrap();
+    match agent_res {
+        Err(crate::DaemonError::RelayTransport { ref code, .. })
+            if code == "call_person_on_call" => {}
+        Err(other) => panic!(
+            "expected call_person_on_call when person takes over during farewell, got {other:?}"
+        ),
+        Ok(_) => panic!("agent_hang_up must not succeed when the person took over during farewell"),
+    }
+    assert!(
+        phone.service.open_call(&call_id).is_some(),
+        "call must remain open while take_over is still running"
+    );
+
+    // Release bridge.hand_over: take_over succeeds and the call becomes the person's.
+    let _ = release_hand_over.send(());
+    let taken = take_over_task
+        .await
+        .unwrap()
+        .expect("person take_over must succeed");
+    assert_eq!(taken.state, CallState::Active);
+    assert_eq!(taken.handler, CallHandler::Person);
+    assert_eq!(taken.audio_owner, Some(CallAudioOwner::Phone));
+    assert_eq!(
+        phone.bridge.audio_use(&modem_call_id),
+        Some(CallAudioUse::Person)
+    );
+    let modem_call = phone.modem.get_call("0", &modem_call_id).unwrap();
+    assert_ne!(
+        modem_call.state,
+        super::modem::ModemCallState::Terminated,
+        "modem call must stay active for the person"
+    );
+
+    // Clean up: person can still hang up normally afterwards.
+    phone.service.hangup(&call_id, person()).await.unwrap();
+}

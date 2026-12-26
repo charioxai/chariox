@@ -343,25 +343,22 @@ export function useCallBannerActions(
       )
       if (wasDisconnected && kernelsStore) {
         // Right as the events link returns from offline, the shared control link may still be
-        // rejecting its stale offline openRelay() fetch; retry transient transport errors briefly.
-        let fresh: PhoneStatus | null = null
-        let lastError: unknown = null
-        for (let attempt = 0; attempt < 4; attempt++) {
+        // finishing its own reconnect handshake; retry transient transport errors (no kernel code)
+        // while keeping every retry strictly scoped to this exact callId.
+        for (let attempt = 0; attempt < 12; attempt++) {
           await whenKernelReady(kernelsStore, kernelId)
           try {
-            fresh = await activeClient.status()
-            break
+            const fresh = await activeClient.status()
+            if (store) store.put(phoneStatusResource, kernelId, undefined, fresh)
+            const stillOpen = fresh.open_calls.some(call => call.call_id === callId && call.state !== "ended")
+            if (!stillOpen) return null
+            return await activeClient.hangup(callId)
           } catch (err) {
-            lastError = err
             const hasKernelCode = typeof err === "object" && err !== null && "code" in err && (err as { code?: unknown }).code != null
-            if (hasKernelCode || attempt === 3) throw err
-            await new Promise(resolve => setTimeout(resolve, 250))
+            if (hasKernelCode || attempt === 11) throw err
+            await new Promise(resolve => setTimeout(resolve, 300))
           }
         }
-        if (!fresh) throw lastError
-        if (store) store.put(phoneStatusResource, kernelId, undefined, fresh)
-        const stillOpen = fresh.open_calls.some(call => call.call_id === callId && call.state !== "ended")
-        if (!stillOpen) return null
       }
       return activeClient.hangup(callId)
     },
