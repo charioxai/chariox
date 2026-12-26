@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { runAgentDelete } from "./agent-delete-command.js"
+import { runAgentDelete, runAgentDeleteCommand } from "./agent-delete-command.js"
+import { replyWith, startFakeKernel } from "./fake-unix-kernel.test-support.js"
 
 const kernel = (agents: Record<string, unknown>[], calls: Record<string, unknown>[] = []) => async (body: Record<string, unknown>) => {
   calls.push(body)
@@ -95,4 +96,45 @@ test("delete rejects empty references and handles missing IPC envelopes without 
     would_delete: Array<{ id: string; running: boolean }>
   }
   assert.deepEqual(res.would_delete, [{ id: "toString", alias: "proto", running: false }])
+})
+
+test("row 2391: agent delete uses CHARIOX_DAEMON_SOCKET when CHARIOX_KERNEL_URL is unset", async t => {
+  const kernel = await startFakeKernel((socket, frame) => {
+    if ("ListAgents" in frame.request) {
+      return replyWith(socket, frame, { response: { AgentsListed: { agents: [{ id: "agent-1", agent_ref: "a1", alias: "orch12", state: "Idle" }] } } })
+    }
+    if ("GetSessionState" in frame.request) {
+      return replyWith(socket, frame, { response: { SessionState: { agent_activity: {} } } })
+    }
+    replyWith(socket, frame, { response: { AgentTree: { tree: { nodes: [] } } } })
+  })
+  const output: unknown[] = []
+  const stderr: string[] = []
+  const saved = {
+    url: process.env.CHARIOX_KERNEL_URL,
+    token: process.env.CHARIOX_AGENT_CLI_TOKEN,
+    port: process.env.CHARIOX_KERNEL_PORT,
+    socket: process.env.CHARIOX_DAEMON_SOCKET,
+    exit: process.exitCode,
+  }
+  t.mock.method(console, "log", (value: unknown) => { output.push(JSON.parse(String(value))) })
+  t.mock.method(process.stderr, "write", (chunk: string | Uint8Array) => { stderr.push(String(chunk)); return true })
+  try {
+    delete process.env.CHARIOX_KERNEL_URL
+    delete process.env.CHARIOX_AGENT_CLI_TOKEN
+    process.env.CHARIOX_KERNEL_PORT = "1"
+    process.env.CHARIOX_DAEMON_SOCKET = kernel.path
+    process.exitCode = undefined
+    assert.equal(await runAgentDeleteCommand(["agent", "delete", "orch12", "--session", "room", "--dry-run"]), true)
+    assert.deepEqual(stderr, [])
+    assert.equal(process.exitCode, undefined)
+    assert.equal((output[0] as { dry_run: boolean }).dry_run, true)
+  } finally {
+    if (saved.url === undefined) delete process.env.CHARIOX_KERNEL_URL; else process.env.CHARIOX_KERNEL_URL = saved.url
+    if (saved.token === undefined) delete process.env.CHARIOX_AGENT_CLI_TOKEN; else process.env.CHARIOX_AGENT_CLI_TOKEN = saved.token
+    if (saved.port === undefined) delete process.env.CHARIOX_KERNEL_PORT; else process.env.CHARIOX_KERNEL_PORT = saved.port
+    if (saved.socket === undefined) delete process.env.CHARIOX_DAEMON_SOCKET; else process.env.CHARIOX_DAEMON_SOCKET = saved.socket
+    process.exitCode = saved.exit
+    await kernel.close()
+  }
 })

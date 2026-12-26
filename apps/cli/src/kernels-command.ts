@@ -205,13 +205,21 @@ export function localAgentClientOptions(commandId: string | undefined, controlRe
   return { controlRequestRetryDeadlineMs: 0, controlResponseStallMs, commandId }
 }
 
-/** An owner uses the ordinary local endpoint. An external agent can name its grant socket. */
+/** The unix grant socket in the environment, unless an explicit kernel URL selects the owner endpoint. */
+export function envDaemonSocket(): string | undefined {
+  if (process.env.CHARIOX_KERNEL_URL?.trim()) return undefined
+  const socket = process.env.CHARIOX_DAEMON_SOCKET
+  return socket?.trim() ? socket : undefined
+}
+
+/** An owner uses the ordinary local endpoint. An external agent can name its grant socket via --socket or CHARIOX_DAEMON_SOCKET. */
 export async function withAgentKernel<T>(
   options: { socket: string | undefined; kernel?: string | undefined; commandId?: string | undefined; timeoutSeconds?: number | undefined },
   use: (send: SendRequest) => Promise<T>,
 ): Promise<T> {
   const { timeoutSeconds } = options
-  if (options.socket || options.kernel) return withKernel({ ...options, timeoutSeconds: timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS }, use)
+  const socket = options.socket ?? envDaemonSocket()
+  if (socket || options.kernel) return withKernel({ ...options, socket, timeoutSeconds: timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS }, use)
   // The owner's command id travels with the request, so a retry replays the first result.
   const client = new LocalIpcClient(defaultKernelEndpoint(), localAgentClientOptions(options.commandId))
   // On the owner's own endpoint only a command that names a limit has one; the others keep the client's.
