@@ -719,8 +719,9 @@ impl KernelRuntimeState {
         agent: &str,
         recorder: S,
         voice: Option<Arc<dyn crate::calls::caller_voice::CallerVoiceCheck>>,
+        initial_noise_floor_dbfs: Option<f32>,
     ) -> (LockTalk, bool) {
-        use crate::voice::press_to_talk::listen;
+        use crate::voice::press_to_talk::listen_with_noise_floor;
         let device = self.device_services();
         let named = |talk| LockTalk {
             agent: agent.to_owned(),
@@ -739,7 +740,16 @@ impl KernelRuntimeState {
         let locked = self.device_services_arc();
         self.load_speech(voice.clone(), move || locked.is_locked());
         let show = |talk| device.show_talk(Some(named(talk)));
-        let heard = named(listen(recorder, Arc::clone(&transcriber), voice, show).await);
+        let heard = named(
+            listen_with_noise_floor(
+                recorder,
+                Arc::clone(&transcriber),
+                voice,
+                initial_noise_floor_dbfs,
+                show,
+            )
+            .await,
+        );
         (heard, transcriber.remote_network_failed())
     }
 

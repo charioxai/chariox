@@ -302,6 +302,7 @@ impl KernelRuntimeState {
             let WakeOutcome::Woke {
                 recorder,
                 pre_roll,
+                room_noise_floor_dbfs,
                 wake_to_verified_ms,
                 used_follow_up,
             } = outcome
@@ -339,7 +340,12 @@ impl KernelRuntimeState {
                     None
                 }
                 // Owner voice already passed in memory before opening dictation.
-                heard = self.listen_on_lock_screen_from(&agent.name, stream, None) => Some(heard),
+                heard = self.listen_on_lock_screen_from(
+                    &agent.name,
+                    stream,
+                    None,
+                    room_noise_floor_dbfs,
+                ) => Some(heard),
             };
 
             if let Some((heard, stt_offline)) = talk_result {
