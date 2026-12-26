@@ -1336,7 +1336,24 @@ export const workflowWorkbenchStyles = `.terminal-os .react-flow {
   margin-bottom: var(--density-gap);
   padding: calc(var(--density-pad-block) / 2);
   border-radius: var(--density-radius);
-  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  background: color-mix(in srgb, var(--ink) 6%, var(--paper));
+}
+.terminal-os .workflow-inspector-body > .workflow-settings > .workflow-settings-tabs {
+  isolation: isolate;
+  top: calc(var(--density-gap) * -1.5);
+  margin: calc(var(--density-gap) * -1.5) calc(var(--density-gap) * -1.5) var(--density-gap);
+  padding: calc(var(--density-gap) * 1.5 + var(--density-pad-block) / 2) calc(var(--density-gap) * 1.5 + var(--density-pad-block) / 2) calc(var(--density-pad-block) / 2);
+  border-radius: 0;
+  background: var(--paper);
+}
+.terminal-os .workflow-inspector-body > .workflow-settings > .workflow-settings-tabs::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: calc(var(--density-gap) * 1.5) calc(var(--density-gap) * 1.5) 0;
+  border-radius: var(--density-radius);
+  background: color-mix(in srgb, var(--ink) 6%, var(--paper));
+  pointer-events: none;
 }
 .terminal-os .workflow-settings-tabs button {
   display: flex;

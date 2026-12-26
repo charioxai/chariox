@@ -81,6 +81,8 @@ export const phoneServiceStyles = `
   .terminal-os .shell .workflow-run-controls button { min-width: var(--touch-target); }
   .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] > .workflow-inspector-head button { display: none; }
   .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] .workflow-inspector-body { overflow: visible; height: auto; max-height: none; }
+  .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] .workflow-inspector-body > .workflow-settings > .workflow-settings-tabs { top: calc(var(--touch-target) + var(--density-pad-inline) - var(--density-gap) * 1.5); z-index: var(--z-raised); background: var(--panel); }
+  .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] .workflow-inspector-body > .workflow-settings > .workflow-settings-tabs::before { background: color-mix(in srgb, var(--ink) 6%, var(--panel)); }
   .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] :is(button,input:not([type=checkbox]),select,summary) { min-height: var(--touch-target); max-width: 100%; }
   .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] :is(input,textarea,pre) { min-width: 0; max-width: 100%; box-sizing: border-box; }
   .terminal-os .shell .workflow-settings-inspector[data-phone-sheet] :is(pre,p,dd) { white-space: pre-wrap; overflow-wrap: anywhere; }
