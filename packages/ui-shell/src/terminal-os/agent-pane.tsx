@@ -24,6 +24,7 @@ import { useAgentNotices } from "./data/person-notices.js"
 import { PanePlanContext } from "./pane-plan.js"
 import { PaneWaitContext, PaneWorkspaceContext, PinnedWaitRow } from "./pane-activity.js"
 import { usePaneNow } from "./pane-tick.js"
+import { ContinuingClock } from "./pane-turn-info.js"
 
 import { PendingPrompts, placePendingPrompts, type PendingSeen } from "./pending-prompts.js"
 import type { AgentTree } from "./sub-agent-tree.js"
@@ -465,6 +466,7 @@ export const AgentPane = memo(function AgentPane({ subAgent, interactionBrowser,
           : <div className="ap-skeleton" role="status" aria-label="Loading conversation"><i /><b /><b /></div>}
         {subAgent?.reason && !(shownTranscript?.turns.at(-1)?.outcome && turnOutcomeFailed(shownTranscript.turns.at(-1)!.outcome!)) ? <div className="ap-error-final" role="alert" data-sub-agent-failure-reason><p>{subAgent.reason}</p></div> : null}
         <PendingPrompts rows={placed.turn} starting={agent.starting === true} stopping={stopping} />
+        {agent.status === "working" && !agent.starting && latestTurn?.lifecycle !== "open" && placed.turn.length === 0 && !stopping && !subAgentPane && !inlineConfirmOnly ? <ContinuingClock sinceMs={liveness?.waitingOn?.sinceMs ?? liveness?.lastActivityAtMs} /> : null}
         <PromptFailures prompts={navigator.prompts} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} />
         <SettingRefusal navigator={navigator} agent={{ kernelId, sessionId: roomId, agentId: agent.id }} />
         <div className="ap-reserve" aria-hidden="true" />

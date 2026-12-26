@@ -509,3 +509,27 @@ test("row 1967: the Room's line about a phone call opens exactly that call, next
   await act(async () => { there.click() })
   assert.deepEqual(opened[1], ["phone-2", "recents", "call-8"], "a call of another machine's phone opens there")
 })
+
+test("row 2468: agent pane keeps a live working clock in the transcript while continuing across a tool reload between turns", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() })
+  const since = Date.now() - 4_000
+  const shell = await mount(t, {
+    beforeStart: ({ kernel }) => {
+      kernel.working = true
+      kernel.openTurn = null
+      kernel.agentLiveness = {
+        last_activity_at_ms: since,
+        waiting_on: { kind: "provider", detail: "Continuing", since_ms: since },
+      }
+    },
+  })
+  await act(async () => { shell.kernel.setStatus(connected) })
+  await shell.openRoom()
+
+  const pane = shell.doc.querySelector("[data-room-pane='agent-1']")!
+  assert.ok(pane, "agent pane is mounted")
+  const continuing = pane.querySelector("[data-continuing-indicator]")
+  assert.ok(continuing, "working agent between settled turns must show continuing indicator in transcript")
+  assert.match(continuing.textContent ?? "", /Working/, "continuing indicator shows Working")
+  assert.match(continuing.textContent ?? "", /4s/, "continuing indicator shows elapsed reload time")
+})

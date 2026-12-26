@@ -358,6 +358,7 @@ impl KernelRuntimeOwnedState {
                 None
             }
         }?;
+        self.pending_mcp_continuations.note_changed();
         let mut reloads = self.pending_provider_reloads.write();
         let reason = reloads.get(agent).map_or_else(
             || removed.reload_reason.clone(),
