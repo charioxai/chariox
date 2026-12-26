@@ -299,6 +299,11 @@ pub enum DuplexAction {
     /// A reply nobody heard is over: the caller went on before it was released ([`TurnEnd::Early`]).
     ReplyDropped(ReplyUsage),
     Mark(DuplexMark),
+    /// Synchronous FIFO marker emitted when `ask_chariox_agent` is dispatched, before the next
+    /// transport frame (such as `ResponseFinished`) is read.
+    AgentToolStarted {
+        call_id: String,
+    },
     AgentToolCompleted {
         call_id: String,
         prompt: String,
@@ -393,7 +398,7 @@ impl OpenAiRealtimeCodec {
                 "tools": [{
                     "type": "function",
                     "name": DUPLEX_AGENT_TOOL_NAME,
-                    "description": "Ask the focused Chariox agent to inspect files, run commands, or answer a technical question.",
+                    "description": "Ask the focused Chariox agent when you need to inspect files, run commands, use tools, take an action, or check personal, workspace, or current facts you cannot answer yourself.",
                     "parameters": {
                         "type": "object",
                         "properties": {

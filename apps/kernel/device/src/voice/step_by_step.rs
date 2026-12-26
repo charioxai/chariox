@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use super::conversation::{Captions, Shared};
+use super::conversation::Shared;
 use crate::calls::CallTranscriber;
 use crate::config::UserCredentialVaultConfig;
 use crate::dictation::streaming::{BargeInDetector, BargeInEvent};
@@ -39,7 +39,6 @@ pub async fn run(
     let mut heard: Vec<u8> = Vec::new();
     let mut speaking = false;
     let mut turn: Option<Answering> = None;
-    let captions = Arc::new(std::sync::Mutex::new(Captions::default()));
     while let Some(frame) = frames.recv().await {
         for event in vad.feed_pcm_events(&frame) {
             match event {
@@ -47,6 +46,7 @@ pub async fn run(
                     speaking = true;
                     // The person talks over the answer: stop saying it.
                     if turn.take().is_some() {
+                        shared.close_caption_line();
                         let _ = shared.feed.send(VoiceConversationFeedEvent::StopPlayback);
                         shared.set_state(VoiceConversationState::Listening);
                     }
@@ -54,13 +54,9 @@ pub async fn run(
                 BargeInEvent::SpeechEnded => {
                     speaking = false;
                     let utterance = std::mem::take(&mut heard);
-                    let (parts, shared, captions) = (
-                        Arc::clone(&parts),
-                        Arc::clone(&shared),
-                        Arc::clone(&captions),
-                    );
+                    let (parts, shared) = (Arc::clone(&parts), Arc::clone(&shared));
                     turn = Some(Answering(tokio::spawn(async move {
-                        answer(&parts, &shared, &captions, utterance).await;
+                        answer(&parts, &shared, utterance).await;
                     })));
                 }
                 BargeInEvent::Silent | BargeInEvent::Speaking => {}
@@ -85,21 +81,7 @@ impl Drop for Answering {
 }
 
 /// One person turn: their words, the agent's answer as a pane turn, and that answer said aloud.
-async fn answer(
-    parts: &StepByStep,
-    shared: &Shared,
-    captions: &std::sync::Mutex<Captions>,
-    utterance: Vec<u8>,
-) {
-    let caption = |speaker, text: &str| {
-        let event = captions
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .add(speaker, text);
-        if let Some(event) = event {
-            let _ = shared.feed.send(event);
-        }
-    };
+async fn answer(parts: &StepByStep, shared: &Shared, utterance: Vec<u8>) {
     shared.set_state(VoiceConversationState::Thinking);
     let words = match parts.transcriber.transcribe_16khz_pcm(&utterance).await {
         Ok(words) if !words.trim().is_empty() => words.trim().to_owned(),
@@ -108,17 +90,14 @@ async fn answer(
             return;
         }
     };
-    caption(VoiceCaptionSpeaker::Person, &words);
+    shared.add_caption(VoiceCaptionSpeaker::Person, &words);
     let reply = parts
         .invoker
         .invoke_agent(&parts.session_id, &parts.agent_id, &words)
         .await
         .unwrap_or_else(|error| error.to_string());
-    caption(VoiceCaptionSpeaker::Voice, &reply);
-    captions
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .close_line();
+    shared.add_caption(VoiceCaptionSpeaker::Voice, &reply);
+    shared.close_caption_line();
     if let Err(error) = super::conversation::say(
         &parts.voice,
         &parts.owner_id,
@@ -128,7 +107,7 @@ async fn answer(
     )
     .await
     {
-        caption(VoiceCaptionSpeaker::Voice, &error.to_string());
+        shared.add_caption(VoiceCaptionSpeaker::Voice, &error.to_string());
     }
     shared.set_state(VoiceConversationState::Listening);
 }

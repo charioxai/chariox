@@ -670,7 +670,17 @@ All unit tests pass.
         .await
         .unwrap();
 
-    // Wait for tool completion action from SpokenAgentToolBridge.
+    // Wait for synchronous tool-start marker, then tool completion from SpokenAgentToolBridge.
+    let started_action = tokio::time::timeout(Duration::from_secs(5), started.actions.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        started_action,
+        DuplexAction::AgentToolStarted {
+            call_id: "fc_e2e_1".into(),
+        }
+    );
     let tool_action = tokio::time::timeout(Duration::from_secs(5), started.actions.recv())
         .await
         .unwrap()
@@ -1197,7 +1207,7 @@ async fn manager_slow_agent_tool_does_not_block_caller_barge_in() {
         .unwrap();
 
     let mut early = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         early.push(
             tokio::time::timeout(Duration::from_secs(5), started.actions.recv())
                 .await
@@ -1209,6 +1219,9 @@ async fn manager_slow_agent_tool_does_not_block_caller_barge_in() {
         early,
         vec![
             mark(DuplexMark::ResponseStarted),
+            DuplexAction::AgentToolStarted {
+                call_id: "fc_slow".into(),
+            },
             mark(DuplexMark::CallerSpeechStarted),
             DuplexAction::StopPlayback,
         ]

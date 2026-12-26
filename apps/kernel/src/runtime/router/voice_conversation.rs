@@ -209,6 +209,7 @@ impl CommandRouter {
             provider_id: String::new(),
             voice: None,
             vault: Some(vault),
+            voice_service: Some(Arc::clone(&voice_service)),
             invoker,
         };
         match pick {
