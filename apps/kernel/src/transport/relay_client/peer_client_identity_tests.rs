@@ -963,6 +963,45 @@ async fn a_full_relay_queue_on_the_repeat_leaves_a_remote_start_uncertain() {
 }
 
 #[tokio::test]
+async fn a_full_relay_reply_queue_leaves_a_remote_start_uncertain_without_a_direct_attempt() {
+    let start = || RelayPeerRequest::SpawnLeasedAgent {
+        lease_id: "lease".into(),
+        provider: "codex".into(),
+        account_profile: "default".into(),
+        model: None,
+        effort: None,
+        service_tier: None,
+        service_tier_inherited: None,
+        execution_mode: None,
+        permission_level: None,
+        workspace_live_sync_mode: None,
+        worktree_id: None,
+        worktree_placement: None,
+    };
+    // Row 2125: queue full on the way back means the worker already ran the request.
+    let way_back = refused_by_the_relay(
+        start(),
+        false,
+        "worker",
+        chariox_relay::protocol::REPLY_BACKPRESSURE_CODE,
+    )
+    .await;
+    assert!(way_back.is_peer_answer_lost(), "{way_back:?}");
+    assert!(!way_back.is_answered_peer_refusal(), "{way_back:?}");
+
+    // Queue full on the way there means nothing reached the worker.
+    let way_there = refused_by_the_relay(
+        start(),
+        false,
+        "worker",
+        chariox_relay::protocol::TARGET_BACKPRESSURE_CODE,
+    )
+    .await;
+    assert!(!way_there.is_peer_answer_lost(), "{way_there:?}");
+    assert!(way_there.is_answered_peer_refusal(), "{way_there:?}");
+}
+
+#[tokio::test]
 async fn a_relay_refusal_without_a_direct_request_still_says_never_ran() {
     for from in ["", "worker"] {
         let error =

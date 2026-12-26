@@ -1931,7 +1931,7 @@ fn a_full_bulk_queue_returns_a_retryable_peer_reply_without_disconnect() {
         next(),
         RelayEnvelope::DaemonPeerResponse { request_id, from_daemon_id, encrypted_response: None, error: Some(error) }
             if request_id == "second" && from_daemon_id == "source"
-                && error.code == "target_backpressure" && error.retryable
+                && error.code == crate::protocol::REPLY_BACKPRESSURE_CODE && error.retryable
     ));
     assert_eq!(deliver(&receiver, &reply("retry")), Delivery::Sent);
     assert_eq!(receiver.queue().stats().dropped_replies, 1);
