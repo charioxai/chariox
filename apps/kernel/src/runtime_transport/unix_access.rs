@@ -2970,6 +2970,7 @@ mod no_wait_tests {
 
     #[tokio::test]
     async fn no_wait_surfaces_card_registration_error_and_clears_pending() {
+        crate::test_support::isolated_env_test!();
         let (_temp, router, state) = test_runtime_state("no-wait-surfaces-error");
         let peer = parent_peer_identity();
         let request = crate::local::RequestKernelAccessRequest {
