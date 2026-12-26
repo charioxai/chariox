@@ -1723,6 +1723,8 @@ Row 868. An agent whose turn ended while long work runs shows as waiting, and cl
    `chariox.events.terminal`. `events.process` runs on Linux and macOS (process-group ownership
    from the containment layer; macOS cannot reach a member that left the group). By default
    `events.process` launches `argv` confined inside Bubblewrap/Seatbelt (`confinement: "confined"`).
+   When the starting run has CLI access, a watched command can run `chariox` by name
+   with the same access as the agent's shell. A disposable home receives no such access.
    An owner-acting Chariox Full-access unrestricted build run on a local host kernel (not a leased
    worker, guest, non-owner, or managed-isolation kernel) may pass `confinement: "unconfined"` for
    namespace-using commands, disposable test kernels, and browser drills; there is no silent
@@ -7141,19 +7143,26 @@ no other detail.
 
 Allocated local protocol 585 covers the external-agent / agent-model union,
 outside event subscriptions and agent deadlines; relay peer 181 retains the
-merged peer contracts. The event requests are available to external Unix
-access grants and their kernel gateway only. They are absent from session-agent
-tools and sudo's allowed request vocabulary.
+merged peer contracts. External Unix access grants and agents of the kernel's
+owner can use the outside event inbox. An owner's agent uses its run identity
+from the CLI, including in a watched command. The requests are absent from
+session-agent tools and sudo's allowed request vocabulary.
 
 `SubscribeEvents { targets, sources? }` follows `{ kernel, session_id, agent_id? }` targets;
-omitting the agent follows every agent in the session, including later additions. `sources`
+omitting the agent follows every agent in the session, including later additions.
+The CLI supplies `local` for session targets when `--kernel` is omitted. `sources`
 names notification source ids of this kernel (see `EVENT_TRIGGER_PROTOCOL.md`, "Outside agent
 grants"); their occurrences arrive as `notification` events, and `ListNotificationSources {}` (answer
 `NotificationSources { sources }`) lists the ones the grant can follow.
 `UnsubscribeEvents { targets, sources, all }`, `GetEventSubscription`, `ListEvents
 { since?, limit }`, `WaitEvents { since?, timeout_ms, limit }` and `AckEvents
 { cursor }` share one grant-owned inbox. A wait returns pending records immediately
-or an empty timed-out batch, with a maximum wait of nine minutes (540 s): a longer `timeout_ms` is refused at once with `events_refused`, and the CLI refuses a longer `--timeout` before sending it. Batches are
+or an empty timed-out batch. The kernel refuses a `timeout_ms` above 540 seconds
+with `events_refused`. The CLI splits longer `events wait --timeout` values
+across requests and resumes each one at the previous `next_cursor`.
+With `--turn-end`, it reports only agent records with an outcome, gaps and
+subscription endings. Filtering advances the read cursor without acknowledging
+records. A later acknowledgement covers all records through that cursor. Batches are
 oldest first, limited to 1,000 records and the existing relay envelope budget.
 Omitting `since` starts after the acknowledged cursor. Cursor expiry returns
 `EventsCursorExpired { oldest_cursor }` rather than skipping missing records.
