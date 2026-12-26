@@ -1010,7 +1010,7 @@ async fn tcp_bind_account_calendar_allows_direct_standalone_and_mail_shared_gran
             &tokio::runtime::Handle::current(),
             host.into(),
             443,
-            StreamTransport::Tls(tls),
+            StreamTransport::Tls(Box::new(tls)),
         );
         broker
             .inner
