@@ -6,6 +6,7 @@ import { memo, useRef } from "react"
 
 import { stripPadding, type OverviewMetrics } from "@chariox/terminal-os-model"
 import { AgentDot } from "./agent-pane.js"
+import { useBackdropDismiss } from "./dismiss-gesture.js"
 import type { RoomStrip } from "./use-room-strip.js"
 
 export interface OverviewAgent { readonly name: string; readonly status: "working" | "unread" | "waiting" | "idle" | "error" | "unreachable" }
@@ -17,6 +18,7 @@ export const PaneOverview = memo(function PaneOverview({ strip, metrics, agents 
   const { scale, x: left, y: top } = metrics
   const drag = useRef<{ column: number; startX: number; startY: number; moved: boolean; layerLeft: number; layerTop: number } | null>(null)
   const layer = useRef<HTMLDivElement | null>(null)
+  const backdropDismiss = useBackdropDismiss(() => strip.leaveOverview())
 
   const down = (event: React.PointerEvent<HTMLElement>, column: number) => {
     event.currentTarget.setPointerCapture?.(event.pointerId)
@@ -45,7 +47,7 @@ export const PaneOverview = memo(function PaneOverview({ strip, metrics, agents 
   }
 
   return (
-    <div ref={layer} className="strip-overview-layer" onPointerDown={event => { if (event.target === event.currentTarget) strip.leaveOverview() }}>
+    <div ref={layer} className="strip-overview-layer" {...backdropDismiss}>
       {geometry.columns.map(column => {
         const panes = layout.columns[column.index]!.panes
         const current = selected !== null && panes.includes(selected), stacked = current && panes.length > 1

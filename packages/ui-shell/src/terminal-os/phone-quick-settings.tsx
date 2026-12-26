@@ -14,6 +14,7 @@ import { usePhoneScreenBack } from "./use-phone-screen-back.js"
 import { PhoneBattery } from "./phone-battery.js"
 import { KioskWifiContext } from "./shell-link.js"
 import { LocalWifiButton } from "./local-wifi.js"
+import { useBackdropDismiss } from "./dismiss-gesture.js"
 import { useEdgeSwipe } from "./use-edge-swipe.js"
 
 const Tile = memo(function Tile({ name, subtitle, icon, enabled, change, open, failureMessage }: {
@@ -238,7 +239,7 @@ export const QuickSettings = memo(function QuickSettings({ navigator, kernel, st
   const dialog = useRef<HTMLDialogElement>(null)
   usePhoneScreenBack(close)
   useEdgeSwipe(dialog, "panel", close)
-  const backdrop = useRef<{ x: number; y: number } | null>(null)
+  const backdropDismiss = useBackdropDismiss(close)
   const { areas, wifi, bluetooth, mobile, airplane, notifications, location: locationState, output, display, power } = status
   const hasAnyTile = Boolean(localWifi || wifi || bluetooth || mobile || airplane || notifications)
   const [seen, setSeen] = useState<ReadonlySet<QuickSlot>>(() =>
@@ -276,18 +277,7 @@ export const QuickSettings = memo(function QuickSettings({ navigator, kernel, st
       leaveMoving(element, { topLayer: true })
     }
   }, [])
-  return <dialog ref={dialog} className="phone-quick" aria-label="Quick settings" onCancel={close}
-    onPointerDown={event => {
-      backdrop.current = event.isPrimary && event.target === event.currentTarget ? { x: event.clientX, y: event.clientY } : null
-    }}
-    onPointerUp={event => {
-      const start = backdrop.current
-      backdrop.current = null
-      if (start && event.target === event.currentTarget && Math.hypot(event.clientX - start.x, event.clientY - start.y) < 10) {
-        // Keep the backdrop over the app through the end of the tap.
-        requestAnimationFrame(close)
-      }
-    }}>
+  return <dialog ref={dialog} className="phone-quick" aria-label="Quick settings" onCancel={close} {...backdropDismiss}>
     <div className="quick-panel">
       <div className="quick-body">
         {power && <div className="quick-battery"><PhoneBattery power={power} /> Battery {power.battery_percent}%{power.state === "charging" && " · Charging"}</div>}

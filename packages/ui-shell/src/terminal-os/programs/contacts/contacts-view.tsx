@@ -17,6 +17,7 @@ import {
 } from "@chariox/terminal-domain/contacts"
 import { formatDialNumber } from "@chariox/terminal-domain/phone"
 import { useAction } from "../../data/use-action.js"
+import { useOutsidePressDismiss } from "../../dismiss-gesture.js"
 import { useFastTouchTap } from "../../use-fast-touch-tap.js"
 import { useContactPairs, type ContactsDataState } from "../../data/use-contacts-client.js"
 import { ContactPhotosContext } from "../../data/use-contact-photo.js"
@@ -150,18 +151,19 @@ const ContactsScreens = memo(function ContactsScreens({
   }, [searchOpen, screen.kind])
 
   // Close overflow menu on outside click or Escape.
+  useOutsidePressDismiss(
+    () => menuRef.current?.ownerDocument ?? document,
+    menuOpen,
+    target => Boolean(menuRef.current?.contains(target)),
+    () => setMenuOpen(false),
+  )
   useEffect(() => {
     if (!menuOpen) return
-    const onPointerDown = (event: PointerEvent) => {
-      if (!menuRef.current?.contains(event.target as Node)) setMenuOpen(false)
-    }
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setMenuOpen(false)
     }
-    document.addEventListener("pointerdown", onPointerDown, { passive: true })
     document.addEventListener("keydown", onKeyDown)
     return () => {
-      document.removeEventListener("pointerdown", onPointerDown)
       document.removeEventListener("keydown", onKeyDown)
     }
   }, [menuOpen])
