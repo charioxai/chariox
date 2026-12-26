@@ -147,7 +147,7 @@ export const KernelStatus = memo(function KernelStatus({ connectivity, name, bus
   const style = notSaving ? "waiting" : busy ? "connecting" : status.state === "reconnecting" ? "reconnecting" : checking ? "checking" : steady ? "reachable" : status.state === "access-expired" && status.issuer === "cloud" ? "signed-out" : "unreachable"
   const label = notSaving ? "can no longer save" : steady ? "reachable" : connectivityLabel(status)
   return <span className={`kernel-status-dot ${style}`} data-kernel-status={status.state} role="img" aria-label={name ? `Machine ${name} ${label}` : label}>
-    {waiting ? <svg viewBox="0 0 16 16" aria-hidden="true">{Array.from({ length: 8 }, (_, index) => <line key={index} x1="8" y1="1" x2="8" y2="4" transform={`rotate(${index * 45} 8 8)`} />)}</svg> : null}
+    {waiting ? <svg className="kernel-status-spin" viewBox="0 0 16 16" aria-hidden="true">{Array.from({ length: 8 }, (_, index) => <line key={index} x1="8" y1="1" x2="8" y2="4" transform={`rotate(${index * 45} 8 8)`} />)}</svg> : null}
   </span>
 })
 

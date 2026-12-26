@@ -57,7 +57,7 @@ test("row 1433: KernelStatus SVG and empty connecting/reconnecting dots turn as 
     }
     assert.match(
       terminalOsStyles,
-      /\.terminal-os \.kernel-status-dot svg\s*\{[^}]*will-change:\s*transform[^}]*animation:\s*kernel-dot-spin[^}]*linear infinite/,
+      /\.terminal-os \.kernel-status-dot \.kernel-status-spin\s*\{[^}]*will-change:\s*transform[^}]*animation:\s*kernel-dot-spin[^}]*linear infinite/,
       "the whole SVG rotates on its own layer",
     )
     assert.doesNotMatch(
@@ -104,9 +104,10 @@ test("row 1433: ap-shimmer and freeform-title-shimmer use compositor-only opacit
   )
 })
 
-test("row 1433: hidden and inert parts, a Desk out of use and a locked shell among them, pause their animations", () => {
+test("row 1433: hidden and inert parts, a Desk out of use, a sheet cover, and a locked shell among them, pause their animations", () => {
   const paused = [...terminalOsStyles.replace(/\/\*[\s\S]*?\*\//g, "").matchAll(/([^{}]+)\{\s*animation-play-state:\s*paused\s*!important;\s*\}/g)].map(([, selector]) => selector!.trim())
   assert.equal(paused.length, 1)
+  assert.ok(paused[0]!.includes("[data-under-sheet]"), "elements under a phone sheet pause descendant animations")
   assert.ok(terminalOsStyles.includes(hiddenAnimationStyles.trim()), "the shell's stylesheet carries the pause rule")
   const inside = paused[0]!.split(",\n").filter(selector => !selector.includes("::")).join(",")
   const place = document.createElement("div"); place.className = "terminal-os"
@@ -133,7 +134,7 @@ test("every animation that never ends is named in the pause rule, and no rule th
   assert.ok(endless.length >= allEndless.length - 2, `found ${endless.length} endless animations in the styles`)
   const plain = (selector: string) => selector.replace(/\[[^\]]*\]/g, "").replace(/\.is-indeterminate/g, "")
   for (const selector of endless) assert.ok(allEndless.some(element => plain(selector).endsWith(element)), `add "${selector}" to endlessAnimations in hidden-animation-styles.ts`)
-  for (const element of allEndless) assert.doesNotMatch(element, /(?:^|\s|>)(?:\*|:is\([^)]*\))$/, `${element} must end in a class or an element name`)
+  for (const element of allEndless) assert.doesNotMatch(element, /(?:^|\s|>)(?:\*|:is\([^)]*\)|[a-z][\w-]*(?:::[a-z-]+)?)$/, `${element} must end in a class`)
   assert.ok(!terminalOsStylesBeforeWorkflows.includes(".carry-token") && !terminalOsStylesAfterWorkflows.includes(".carry-token"), "carry-token rules stay out of the first stylesheets")
   assert.ok(carryStyles.includes(".carry-token.working::before"), "carryStyles keeps the carry-token animation rules")
 })

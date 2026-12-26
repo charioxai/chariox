@@ -5,6 +5,7 @@ import test from "node:test"
 import { act, useState } from "react"
 import { createRoot } from "react-dom/client"
 import { JSDOM } from "jsdom"
+import { outOfReach } from "./out-of-reach.js"
 import { Overlay } from "./overlay.js"
 import { loadPhoneSheetControls } from "./phone-sheet.js"
 
@@ -46,7 +47,7 @@ test("Row 1656: a phone sheet closes on Escape before it has taken the focus fro
   await press("#row")
   assert.ok(inspector(), "the inspector is open again")
   assert.equal(doc.activeElement?.id, "row", "the focus is still in the list below")
-  assert.equal(doc.activeElement?.closest<HTMLElement>(".shell-overlay")?.inert, true, "which takes no input any more")
+  assert.ok(doc.activeElement?.closest(".shell-overlay")?.matches(outOfReach), "which takes no input any more")
   await escape()
   assert.ok(!inspector(), "the very first Escape closes the inspector")
   assert.equal(listClosed, 0, "and only the inspector")

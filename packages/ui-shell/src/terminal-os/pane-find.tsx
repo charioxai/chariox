@@ -18,7 +18,8 @@ export function findInTranscript(root: HTMLElement, words: string): Range[] {
     let at = text.indexOf(needle)
     if (at < 0) continue
     const parent = node.parentElement
-    if (!parent?.closest(".ap-turn") || parent.closest("[aria-hidden='true'], [hidden]")) continue
+    const hidden = parent?.closest("[aria-hidden='true'], [hidden]")
+    if (!parent?.closest(".ap-turn") || hidden && root.contains(hidden)) continue
     for (; at >= 0; at = text.indexOf(needle, at + needle.length)) {
       const range = doc.createRange()
       range.setStart(node, at)
