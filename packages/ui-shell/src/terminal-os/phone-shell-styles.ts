@@ -177,6 +177,8 @@ export const phoneShellStyles = phoneServiceStyles + phoneTypeStyles + phoneQuic
   .terminal-os .agents-panel[data-phone-start-panel] .agents-filters-compact { width: 100%; }
   /* Row 1577: keep each agent row's options trigger visible and tappable on touch phones where there is no hover. */
   .terminal-os .agents-panel[data-phone-start-panel] .agents-row ~ .room-agent-menu-trigger { left: auto; right: var(--density-pad-block); top: 50%; transform: translateY(-50%); width: var(--touch-target); height: var(--touch-target); opacity: 1; pointer-events: auto; }
+  .terminal-os .agents-panel[data-phone-start-panel] .room-agent-item.has-agent-menu > .assistant-menu-row { padding-inline-end: calc(var(--touch-target) + var(--density-pad-block)); }
+  .terminal-os .agents-panel[data-phone-start-panel] .assistant-menu-row ~ .room-agent-menu-trigger { left: auto; right: var(--density-pad-block); top: 50%; transform: translateY(-50%); width: var(--touch-target); height: var(--touch-target); opacity: 1; pointer-events: auto; }
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-item:is(:hover, :focus-within, .menu-open) .room-agent-state { visibility: visible; }
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-primary[data-idle-dot="true"] { --room-agent-state-width: var(--density-row-compact); }
   .terminal-os .agents-panel[data-phone-start-panel] .room-agent-state .agent-dot.idle,
