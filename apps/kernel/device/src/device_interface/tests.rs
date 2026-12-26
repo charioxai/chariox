@@ -402,8 +402,13 @@ fn sms_over_the_socket_sends_lists_deletes_and_delivers_new_texts() {
             let backend = crate::messages::sms_backend::sms_backend_for(&pack.registry());
             assert!(backend.sms_capable_hint());
             assert!(backend.status().await.unwrap().sms_capable);
-            let handle = backend.send_sms("+15550004444", "hello").await.unwrap();
-            assert_eq!(handle, "out/1");
+            let outcome = backend.send_sms("+15550004444", "hello").await.unwrap();
+            assert_eq!(
+                outcome,
+                crate::messages::sms_backend::ModemSmsSendOutcome::Sent {
+                    modem_sms_path: "out/1".into(),
+                }
+            );
             let mut incoming = backend.subscribe().await.unwrap().unwrap();
             pack.fake().receive_sms("+15550005555", "hi there");
             let received = tokio::time::timeout(Duration::from_secs(5), incoming.recv())
