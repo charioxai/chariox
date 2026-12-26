@@ -244,14 +244,86 @@ export async function captureProtectedPage(browser, tab, values, targets, captur
   } catch { throw Error("MP-11: fill target capture unavailable; retry"); }
 }
 
-// The picture below even see-through layers ([red, green, blue, alpha], lowest first): each layer's share is taken out again.
-export function withoutLayers({ width, height, pixels }, layers) {
-  const maps = [0, 1, 2].map(channel => Uint8Array.from({ length: 256 }, (_, value) => {
-    for (const layer of [...layers].reverse()) value = (value - layer[channel] * layer[3]) / (1 - layer[3]);
-    return Math.min(255, Math.max(0, Math.round(value)));
-  }));
+// The picture below see-through layers (solid [red, green, blue, alpha] or linear-gradient descriptors, lowest first):
+// each layer's share is taken out again in premultiplied sRGB so the viewer's mirrored overlay does not double-composite.
+export function withoutLayers({ width, height, pixels }, layers, placement = null) {
+  if (layers.every(Array.isArray)) {
+    const maps = [0, 1, 2].map(channel => Uint8Array.from({ length: 256 }, (_, value) => {
+      for (const layer of [...layers].reverse()) value = (value - layer[channel] * layer[3]) / (1 - layer[3]);
+      return Math.min(255, Math.max(0, Math.round(value)));
+    }));
+    const out = Buffer.from(pixels);
+    for (let i = 0; i < out.length; i += 4) for (let channel = 0; channel < 3; channel++) out[i + channel] = maps[channel][out[i + channel]];
+    return { width, height, pixels: out };
+  }
+  const originX = Number.isFinite(placement?.originX) ? placement.originX : 0;
+  const originY = Number.isFinite(placement?.originY) ? placement.originY : 0;
+  const scale = Number.isFinite(placement?.scale) && placement.scale > 0 ? placement.scale : 1;
+  const invScale = 1 / scale;
+  const topDown = [...layers].reverse().map(layer => {
+    if (Array.isArray(layer)) {
+      const a = layer[3];
+      return { solid: true, pr: layer[0] * a, pg: layer[1] * a, pb: layer[2] * a, inv: 1 / (1 - a) };
+    }
+    if (layer?.kind === 'linear' && Array.isArray(layer.box) && layer.length > 0 && layer.stops?.length >= 2) {
+      const [lx, ly, lw, lh] = layer.box;
+      return {
+        solid: false,
+        cx: lx + lw * 0.5,
+        cy: ly + lh * 0.5,
+        dx: layer.dx,
+        dy: layer.dy,
+        halfL: layer.length * 0.5,
+        invL: 1 / layer.length,
+        stops: layer.stops.map(([r, g, b, a, pos]) => [pos, r * a, g * a, b * a, a]),
+      };
+    }
+    return null;
+  }).filter(Boolean);
   const out = Buffer.from(pixels);
-  for (let i = 0; i < out.length; i += 4) for (let channel = 0; channel < 3; channel++) out[i + channel] = maps[channel][out[i + channel]];
+  for (let py = 0; py < height; py++) {
+    const vy = originY + (py + 0.5) * invScale;
+    const rowOff = py * width * 4;
+    for (let px = 0; px < width; px++) {
+      const vx = originX + (px + 0.5) * invScale;
+      const off = rowOff + px * 4;
+      let r = out[off], g = out[off + 1], b = out[off + 2];
+      for (const layer of topDown) {
+        if (layer.solid) {
+          r = (r - layer.pr) * layer.inv;
+          g = (g - layer.pg) * layer.inv;
+          b = (b - layer.pb) * layer.inv;
+          continue;
+        }
+        const t = ((vx - layer.cx) * layer.dx + (vy - layer.cy) * layer.dy + layer.halfL) * layer.invL;
+        const stops = layer.stops;
+        let pr, pg, pb, a;
+        if (t <= stops[0][0]) {
+          [, pr, pg, pb, a] = stops[0];
+        } else if (t >= stops[stops.length - 1][0]) {
+          [, pr, pg, pb, a] = stops[stops.length - 1];
+        } else {
+          let lo = 0;
+          while (lo + 1 < stops.length - 1 && stops[lo + 1][0] < t) lo++;
+          const s0 = stops[lo], s1 = stops[lo + 1], span = s1[0] - s0[0];
+          const f = span > 0 ? (t - s0[0]) / span : 1;
+          pr = s0[1] + (s1[1] - s0[1]) * f;
+          pg = s0[2] + (s1[2] - s0[2]) * f;
+          pb = s0[3] + (s1[3] - s0[3]) * f;
+          a = s0[4] + (s1[4] - s0[4]) * f;
+        }
+        if (a > 0 && a < 0.999) {
+          const inv = 1 / (1 - a);
+          r = (r - pr) * inv;
+          g = (g - pg) * inv;
+          b = (b - pb) * inv;
+        }
+      }
+      out[off] = Math.min(255, Math.max(0, Math.round(r)));
+      out[off + 1] = Math.min(255, Math.max(0, Math.round(g)));
+      out[off + 2] = Math.min(255, Math.max(0, Math.round(b)));
+    }
+  }
   return { width, height, pixels: out };
 }
 

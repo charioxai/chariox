@@ -9034,3 +9034,158 @@ test('Rows 1667/1768 review F5/F6: leaving cache misses never fall through to Ru
   mirror.adoptLeavingPushed(stream, { scroll: [0, 300], ops: [{ op: 'scroll', id: 'n1', scroll: [0, 50] }] });
   assert.deepEqual(ended, [null, 'n1'], 'adoptLeavingPushed must end direct leases on both root and container scroll');
 });
+
+test('Row 1106: videoLayers detects translucent linear-gradient scrims and Mirror2.tiles unblends them with scrolled crop placement', async () => {
+  const vm = await import('node:vm');
+  const { mirror2ObserverExpression } = await import('./kernel-browser-mirror2-observer.mjs');
+  const { encodePng, decodePng } = await import('./kernel-browser-pixels.mjs');
+  class FakeMutationObserver { observe() {} disconnect() {} takeRecords() { return []; } }
+  class FakePerformanceObserver { observe() {} disconnect() {} }
+  class FakeDOMMatrixReadOnly { constructor() { this.is2D = true; this.a = 1; this.b = 0; this.c = 0; this.d = 1; } }
+  const defaultStyle = {
+    display: 'block', visibility: 'visible', opacity: '1',
+    position: 'static', overflowX: 'visible', overflowY: 'visible',
+    transform: 'none', perspective: 'none', filter: 'none', backdropFilter: 'none',
+    rotate: 'none', scale: 'none', translate: 'none', contain: 'none', willChange: 'auto',
+    contentVisibility: 'visible', mixBlendMode: 'normal', fontFamily: 'sans-serif',
+    backgroundColor: 'rgba(0, 0, 0, 0)', backgroundImage: 'none', backgroundClip: 'border-box',
+    backgroundPosition: '0% 0%', backgroundSize: 'auto',
+    borderTopLeftRadius: '0px', borderBottomRightRadius: '0px',
+    pointerEvents: 'auto', zIndex: 'auto', isolation: 'auto', clipPath: 'none', maskImage: 'none', webkitMaskImage: 'none',
+    paddingLeft: '0px', paddingTop: '0px', paddingRight: '0px', paddingBottom: '0px',
+    borderLeftWidth: '0px', borderTopWidth: '0px', borderRightWidth: '0px', borderBottomWidth: '0px',
+  };
+  const doc = {
+    nodeType: 9, compatMode: 'CSS1Compat', readyState: 'complete', title: 'gradient-scrim',
+    baseURI: 'https://example.test/', location: { href: 'https://example.test/', hash: '' },
+    styleSheets: [], adoptedStyleSheets: [],
+    fonts: { addEventListener() {}, removeEventListener() {}, [Symbol.iterator]: function* () {} },
+    activeElement: null, addEventListener() {}, removeEventListener() {}, getSelection: () => null,
+    visibilityState: 'visible', fullscreenElement: null,
+  };
+  const allNodes = [];
+  const makeNode = (tag, parent, rect, style = {}, extra = {}) => {
+    const node = {
+      nodeType: 1, tagName: tag.toUpperCase(), localName: tag, namespaceURI: 'http://www.w3.org/1999/xhtml',
+      attributes: extra.id ? [{ name: 'id', value: extra.id }] : [], childNodes: [], children: [],
+      validity: { customError: false }, validationMessage: '',
+      parentNode: parent, parentElement: parent?.nodeType === 1 ? parent : null,
+      ownerDocument: doc, isConnected: true, assignedSlot: null, shadowRoot: null, nextElementSibling: null,
+      scrollLeft: 0, scrollTop: 0, scrollWidth: rect.width, scrollHeight: rect.height,
+      clientLeft: 0, clientTop: 0, clientWidth: rect.width, clientHeight: rect.height,
+      offsetWidth: rect.width, offsetHeight: rect.height,
+      readyState: extra.readyState ?? 0, controls: false,
+      getAttribute: (name) => name === 'id' ? (extra.id ?? null) : null,
+      hasAttribute: (name) => name === 'id' && Boolean(extra.id),
+      getRootNode: () => doc,
+      contains: (other) => { for (let at = other; at; at = at.parentElement) if (at === node) return true; return false; },
+      getBoundingClientRect: () => ({ x: rect.x, y: rect.y, left: rect.x, top: rect.y, width: rect.width, height: rect.height, right: rect.x + rect.width, bottom: rect.y + rect.height }),
+      matches: () => false, querySelectorAll: () => [],
+      _style: { ...defaultStyle, ...style },
+    };
+    if (parent) {
+      if (parent.children.length) parent.children[parent.children.length - 1].nextElementSibling = node;
+      parent.childNodes.push(node); parent.children.push(node);
+    }
+    allNodes.push(node);
+    return node;
+  };
+  const html = makeNode('html', null, { x: 0, y: 0, width: 768, height: 842 });
+  const body = makeNode('body', html, { x: 0, y: 0, width: 768, height: 842 });
+  doc.documentElement = html; doc.body = body; doc.childNodes = [html]; html.parentNode = doc;
+  doc.getElementsByTagName = () => allNodes;
+  // Mirrors ubuntu.com desktop hero scrolled partially above the viewport (stop3):
+  // desktop container clips overflow:hidden at bottom 407.5; tint covers visible video [24, 0..407.5].
+  const desktop = makeNode('div', body, { x: 24, y: -42.5, width: 720, height: 450 }, { position: 'relative', overflowX: 'hidden', overflowY: 'hidden' }, { id: 'desktop' });
+  const wallpaper = makeNode('div', desktop, { x: 24, y: -23.8, width: 720, height: 448.8 }, { position: 'absolute' }, { id: 'wallpaper' });
+  const video = makeNode('video', wallpaper, { x: 24, y: -23.8, width: 720, height: 448.8 }, {}, { id: 'v', readyState: 4 });
+  const tint = makeNode('div', desktop, { x: 24, y: -23.8, width: 720, height: 431.3 }, {
+    position: 'absolute',
+    pointerEvents: 'none',
+    backgroundImage: 'linear-gradient(340deg, rgba(233, 84, 32, 0.64) 27%, rgba(233, 84, 32, 0) 74%)',
+  }, { id: 'tint' });
+  doc.elementsFromPoint = () => [video, wallpaper, desktop, body, html];
+  const win = {
+    document: doc, MutationObserver: FakeMutationObserver, PerformanceObserver: FakePerformanceObserver,
+    DOMMatrixReadOnly: FakeDOMMatrixReadOnly, AbortController, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
+    ShadowRoot: function ShadowRoot() {}, devicePixelRatio: 2, innerWidth: 768, innerHeight: 842, scrollX: 0, scrollY: 720,
+    getComputedStyle: (el) => el._style ?? defaultStyle,
+    addEventListener() {}, removeEventListener() {}, setTimeout, clearTimeout,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout, performance: { now: () => 0 },
+  };
+  win.window = win; win.top = win; win.parent = win; doc.defaultView = win;
+  vm.runInNewContext(mirror2ObserverExpression(), { ...win, globalThis: win, window: win, document: doc });
+  const obs = win.__charioxMirror2.get('s-grad');
+  let layers;
+  try {
+    obs.snapshot();
+    const boxes = obs.opaqueBoxes();
+    assert.equal(boxes.length, 1);
+    layers = JSON.parse(JSON.stringify(obs.videoLayers(boxes[0].id)));
+    assert.equal(layers.length, 1, 'videoLayers must detect pointer-events:none linear-gradient tint');
+    assert.equal(layers[0].kind, 'linear');
+    assert.deepEqual(layers[0].box, [0, 0, 720, 431.3], 'gradient box is relative to video box');
+    assert.equal(layers[0].stops.length, 2);
+
+    // Unsupported image types (radial-gradient / url) and opaque stops (>= 0.9) must stay excluded fail-closed.
+    tint._style.backgroundImage = 'radial-gradient(circle, rgba(0, 0, 0, 0.5), rgba(0, 0, 0, 0))';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(boxes[0].id))), []);
+    tint._style.backgroundImage = 'linear-gradient(180deg, rgba(0, 0, 0, 0.95), rgba(0, 0, 0, 0))';
+    assert.deepEqual(JSON.parse(JSON.stringify(obs.videoLayers(boxes[0].id))), []);
+    tint._style.backgroundImage = 'linear-gradient(to bottom, rgba(0, 0, 0, 0), rgba(0, 0, 0, 0.5))';
+    const vertical = JSON.parse(JSON.stringify(obs.videoLayers(boxes[0].id)));
+    assert.equal(vertical.length, 1);
+    assert.equal(vertical[0].dx, 0);
+    assert.equal(vertical[0].dy, 1);
+  } finally {
+    obs.dispose();
+  }
+
+  // Verify Mirror2.tiles passes scrolled crop placement to withoutLayers at DPR=2.
+  const scale = 2, clipW = 720, clipH = 408;
+  const imgW = clipW * scale, imgH = clipH * scale;
+  const own = [92, 35, 49], [lx, ly, lw, lh] = layers[0].box;
+  const cx = lx + lw / 2, cy = ly + lh / 2, { dx, dy, length } = layers[0];
+  const raw = Buffer.alloc(imgW * imgH * 4);
+  for (let py = 0; py < imgH; py++) {
+    for (let px = 0; px < imgW; px++) {
+      // Video top is -23.8, clip top is 0 => originY relative to video box is +23.8
+      const vx = (px + 0.5) / scale, vy = 23.8 + (py + 0.5) / scale;
+      const t = ((vx - cx) * dx + (vy - cy) * dy + length / 2) / length;
+      const frac = Math.max(0, Math.min(1, (t - 0.27) / (0.74 - 0.27)));
+      const a = 0.64 * (1 - frac);
+      const idx = (py * imgW + px) * 4;
+      raw[idx] = Math.round(own[0] * (1 - a) + 233 * a);
+      raw[idx + 1] = Math.round(own[1] * (1 - a) + 84 * a);
+      raw[idx + 2] = Math.round(own[2] * (1 - a) + 32 * a);
+      raw[idx + 3] = 255;
+    }
+  }
+  const shotPng = encodePng(imgW, imgH, raw);
+  const mirror = new Mirror2({
+    host: {
+      pageSize: () => ({ width: 768, height: 842 }),
+      scales: new Map([['t', scale]]),
+      screenshot: async () => ({ data_base64: shotPng }),
+    },
+  });
+  mirror.frames = { opaqueBoxes: async () => [] };
+  mirror.evaluate = async (_world, expression) => {
+    if (expression.includes('opaqueBoxes')) return [{ id: 'n5', box: [24, -23.8, 720, 431.3], video: true }];
+    if (expression.includes('elementPixels')) return null;
+    if (expression.includes('videoLayers')) return layers;
+    return {};
+  };
+  const world = { ref: 'm', connection: { send: async () => ({}) }, sessionId: 's' };
+  const stream = { frames: new Map(), frameSlots: new Map(), tileKeys: '', tilesAt: 0, inputAt: 0, movedAt: 0 };
+  const tiles = await mirror.tiles(world, { tab_id: 't' }, stream, true, true, false);
+  assert.equal(tiles.length, 1);
+  const out = decodePng(tiles[0].data_base64);
+  // Sample bottom-right where alpha is strongest (~0.64) and top-left where alpha is 0
+  for (const [sx, sy] of [[40, 40], [out.width - 40, out.height - 40], [Math.floor(out.width / 2), Math.floor(out.height / 2)]]) {
+    const off = (sy * out.width + sx) * 4;
+    for (let c = 0; c < 3; c++) {
+      assert(Math.abs(out.pixels[off + c] - own[c]) <= 3, `at (${sx},${sy}) ch ${c}: got ${out.pixels[off + c]}, expected ${own[c]}`);
+    }
+  }
+});
