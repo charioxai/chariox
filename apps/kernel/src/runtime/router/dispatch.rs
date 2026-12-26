@@ -44,6 +44,30 @@ impl CommandRouter {
         notify_resource_changes: bool,
     ) -> Result<LocalDaemonResponse, DaemonError> {
         self.authorize_external_request(&command, &request)?;
+        if matches!(request, LocalDaemonRequest::StartSliceProviderLogin(_)) {
+            let owner_agent = command
+                .reach_caller_id()
+                .and_then(|id| self.runtime_state.reach_for_id(&id))
+                .is_some_and(|caller| {
+                    self.runtime_state
+                        .owned
+                        .agent_store
+                        .get_agent(&caller.agent_id)
+                        .is_ok_and(|agent| !agent.works_for_a_guest())
+                });
+            let allowed = command.caller.connection_class
+                == Some(crate::local::KernelConnectionClass::Host)
+                || self.runtime_state.owner_client_user_id(&command).is_ok()
+                || self.runtime_state.assistant_caller(&command).is_some()
+                || owner_agent;
+            if !allowed {
+                return Err(DaemonError::LocalTransport {
+                    operation: "slice.auth.login",
+                    message: "Only the owner of this machine or their own agents can start a slice provider sign-in."
+                        .to_string(),
+                });
+            }
+        }
         self.authorize_device_lock(&command, &request)?;
         crate::runtime::phone_let_in::authorize_let_in_by_phone(&command.caller, &request)?;
         let mut router = self.clone();
