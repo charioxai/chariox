@@ -102,7 +102,7 @@ addEventListener('message', async event => {
     frame.addEventListener('load', () => {
       if (tornDown) return;
       frame.contentWindow.postMessage({ type: 'chariox.app-view.port', script: source.script }, '*', [page.port2]);
-      contentReadyFallbackTimer = setTimeout(notifyContentReady, 3000);
+      contentReadyFallbackTimer = setTimeout(notifyContentReady, 6500);
     }, { once: true });
     document.body.append(frame);
     port.postMessage({ type: 'chariox.app-host.mounted' });

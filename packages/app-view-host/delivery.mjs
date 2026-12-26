@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-09 / MP-10 / MP-11 — read-only delivery over the client's authenticated RPC.
-import { allowedOriginsOf, base64, canonical, digest, MAX_VIEW_BYTES, unbase64, verifyView, verifyViewControls } from './bundle.mjs';
+import { allowedOriginsOf, base64, canonical, digest, MAX_VIEW_BYTES, unbase64, verifyViewBytes, verifyViewControls } from './bundle.mjs';
 
 export const MAX_CHUNK_BYTES = 64 * 1024;
 const VERIFIED_GET = Symbol('verifiedGet');
@@ -159,9 +159,9 @@ export async function loadClientAppView({ rpc, kernelOwner, installationId, cach
       }
     }
     reportProgress?.({ stage: 'verifying', loadedBytes: bytes.length, totalBytes: expected.size });
+    await verifyViewBytes(controls, entry, bytes, trust);
     const bodyBase64 = base64(bytes);
     const bundle = { ...controls, files: [{ path: entry, body_base64: bodyBase64 }] };
-    await verifyView(bundle, trust);
     const { Valid: valid } = await send({ Check: { view_id: descriptor.view_id } });
     if (valid?.view_id !== descriptor.view_id || valid.generation !== descriptor.generation) throw new Error('App delivery generation changed');
     cache.set(key, bytes);
