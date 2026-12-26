@@ -1304,14 +1304,17 @@ esac
 
     let backend = Arc::new(MmcliModemBackend::with_binary(
         script.display().to_string(),
-        Duration::from_secs(5),
+        std::time::Duration::from_secs(5),
     ));
     let bridge = Arc::new(LoopbackCallBridge::new());
-    let service = CallService::with_backend_and_bridge(dir.path(), backend, bridge);
-    service.refresh_modem().await.unwrap();
+    let service = CallService::with_parts(dir.path().to_path_buf(), backend, bridge);
+    service.watch_modem().await;
+    let owner = || crate::local::CallActor::Person {
+        client: "phone".into(),
+    };
 
     let placed = service
-        .place("040 555 0101", crate::local::CallActor::Owner)
+        .place("040 555 0101", owner())
         .await
         .expect("roaming dial succeeds");
     assert_eq!(placed.number.as_deref(), Some("+358405550101"));
@@ -1319,7 +1322,7 @@ esac
     // When nothing reliable identifies the home country while roaming, dial as saved.
     std::fs::write(&state, "roaming-unknown").unwrap();
     let placed_unknown = service
-        .place("600 555 019", crate::local::CallActor::Owner)
+        .place("600 555 019", owner())
         .await
         .expect("unknown-home roaming dial succeeds");
     assert_eq!(placed_unknown.number.as_deref(), Some("600555019"));
