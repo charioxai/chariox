@@ -6794,3 +6794,144 @@ fn row_1273_usage_limit_without_named_end_and_no_meter_allows_next_call_to_try()
         call_id: call_2.call_id,
     });
 }
+
+#[test]
+fn row_1273_real_provider_refusal_mark_without_meter_does_not_trap_call_agent() {
+    crate::test_support::isolated_env_test!();
+    let rig = Rig::new("call-agent-1273-real-provider-refusal-mark");
+    let state = rig.harness.runtime_state();
+    let call_1 = rig.ring("+12025550175");
+    rig.call(CallCommand::Answer {
+        call_id: call_1.call_id.clone(),
+        handler: CallHandlerChoice::Agent {
+            instruction: "Take a message.".into(),
+        },
+    });
+    let conversation = state.calls().conversation(&call_1.call_id).unwrap();
+    rig.until("end of disclosure", || {
+        !rig.spoken().is_empty() && !conversation.is_agent_speaking()
+    });
+    state.calls().test_voice().caller_says("Hello there.");
+    let (account_owner, run_id) = rig.harness.with_app(|app| {
+        let owner = app
+            .agents()
+            .get_agent(&rig.agent_id)
+            .unwrap()
+            .owner_user_id()
+            .to_string();
+        let account_owner =
+            crate::account_profile::provider_account_authority_owner_user_id(app.config(), &owner);
+        let run_id = app
+            .providers()
+            .get_run_for_agent(&rig.session_id, &rig.agent_id)
+            .unwrap()
+            .id()
+            .to_string();
+        (account_owner, run_id)
+    });
+    let registry = state.provider_account_profile_registry();
+    let account = registry
+        .create_managed(&account_owner, "claude", "Meterless Claude")
+        .unwrap();
+    crate::test_support::authenticate_provider_account(
+        registry,
+        &account_owner,
+        "claude",
+        &account.profile_id,
+    )
+    .unwrap();
+    let make_claude_run = |id: &str| {
+        let request = crate::provider::LaunchProviderRequest::new(
+            &rig.session_id,
+            "claude",
+            "claude",
+            &account.profile_id,
+            "claude-sonnet-5-5",
+        )
+        .with_agent_id(&rig.agent_id);
+        let mut run = crate::provider::RuntimeProviderRun::new(
+            id.to_string(),
+            &request,
+            crate::provider::ProviderLaunchResult {
+                endpoint_mode: crate::provider::AgentEndpointMode::External,
+                process_label: "test-claude-call".into(),
+                pty_target: None,
+                pty_program: None,
+                pty_args: Vec::new(),
+                pty_env: std::collections::BTreeMap::new(),
+                pty_env_remove: Vec::new(),
+                working_directory: None,
+                structured_endpoint: Some("test-claude-call-runtime".into()),
+            },
+        );
+        run.mark_running();
+        run
+    };
+    rig.harness.with_app_mut(|app| {
+        app.agents()
+            .set_agent_runtime_profile_with_account_profile(
+                &rig.agent_id,
+                "claude",
+                Some("claude-sonnet-5-5".into()),
+                None,
+                Some(account.profile_id.clone()),
+                crate::provider::ProviderResumeState::default(),
+            )
+            .unwrap();
+        app.providers_mut()
+            .insert_run_for_test(make_claude_run(&run_id));
+    });
+
+    // Fail on a real provider (`claude`) with NO named reset time and NO real usage meter.
+    // This triggers `mark_usage_refused` (writing a synthetic `provider.refusal` meter).
+    rig.harness
+        .block_on_test_task(state.fail_provider_run_for_test(
+            &rig.session_id,
+            &run_id,
+            crate::provider::ProviderRunTermination::explicit_provider_error(
+                "claude",
+                "You've hit your usage limit",
+                crate::session::unix_epoch_ms(),
+            ),
+        ))
+        .expect("failed turn settles");
+    rig.until("call_hand_over", || rig.card("call_hand_over").is_some());
+    rig.answer_card("call_hand_over", "decline");
+    rig.until("call 1 ended", || {
+        !rig.open_calls()
+            .iter()
+            .any(|call| call.call_id == call_1.call_id)
+    });
+
+    // Confirm the real refusal path wrote a synthetic provider.refusal meter.
+    let profile_after = registry
+        .list_for_owner(&account_owner)
+        .unwrap()
+        .into_iter()
+        .find(|p| p.profile_id == account.profile_id)
+        .unwrap();
+    assert!(
+        profile_after
+            .usage
+            .meters
+            .iter()
+            .any(|m| m.source == crate::account_profile::PROVIDER_REFUSAL_SOURCE),
+        "expected synthetic provider.refusal meter after real provider refusal"
+    );
+
+    // Re-register a warm running Claude run and mark call tools discovered: the synthetic refusal
+    // meter must NOT trap the meterless account in Unavailable.
+    let next_run_id = "claude-run-after-refusal-mark";
+    rig.harness.with_app_mut(|app| {
+        app.providers_mut()
+            .insert_run_for_test(make_claude_run(next_run_id));
+    });
+    state.calls().record_call_tools(next_run_id);
+
+    let status = rig.status().call_agent.expect("call agent status");
+    assert!(
+        matches!(status.state, crate::local::CallAgentState::Ready),
+        "synthetic provider.refusal meter on a meterless real account must not keep call agent refused: {:?}",
+        status.state
+    );
+}
