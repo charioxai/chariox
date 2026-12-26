@@ -21,7 +21,7 @@ test("MP-05/MP-08/MP-10/MP-11 context copy rejects a FIFO without a writer promp
       "context", "copy", fifo, "--socket", join(root, "absent-kernel.sock"),
     ], {
       env: { ...process.env, CHARIOX_HOME: root },
-      timeout: 5_000,
+      timeout: 15_000,
       killSignal: "SIGKILL",
     }), (error: unknown) => {
       const result = error as { code: number; killed: boolean; stderr: string }

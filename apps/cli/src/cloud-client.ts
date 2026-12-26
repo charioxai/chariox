@@ -5,7 +5,7 @@ import { RelayAuthRenewal } from "@chariox/kernel-client/relay-auth-renewal"
 import { createCliRelayIdentityStore } from "./cli-relay-identity-store.js"
 import { CloudClientCredentialStore, type CloudClientCredential } from "./cloud-client-credential-store.js"
 import { cloudClientRequest, CloudClientAuthError, cloudErrorCode, endsCloudLogin } from "./cloud-client-http.js"
-import { LocalIpcClient, type RelayClientIdentity } from "./ipc.js"
+import { LocalIpcClient, type LocalIpcClientOptions, type RelayClientIdentity } from "./ipc.js"
 import { publicRelayCloudProfile, type RelayCloudProfile } from "./preferences.js"
 import { requireRelayTokenKeyBinding } from "./relay-api.js"
 import type { RoomListRemoteState } from "./room-list-types.js"
@@ -25,7 +25,11 @@ export class CloudClient {
   private clients = new Set<LocalIpcClient>()
   private onRevoked: (() => void) | undefined
   private revoked = false
-  constructor(readonly store = new CloudClientCredentialStore(), private readonly identity: () => RelayClientIdentity = () => createCliRelayIdentityStore().getOrCreate()) {}
+  constructor(
+    readonly store = new CloudClientCredentialStore(),
+    private readonly identity: () => RelayClientIdentity = () => createCliRelayIdentityStore().getOrCreate(),
+    private readonly createClient: (relayUrl: string, options: LocalIpcClientOptions) => LocalIpcClient = (relayUrl, options) => new LocalIpcClient(relayUrl, options),
+  ) {}
 
   // MP-08 / MP-11: preflight human authority before shared-shell local side effects.
   async ensureAuthenticated(): Promise<boolean> {
@@ -166,7 +170,7 @@ export class CloudClient {
     const profile = await this.profile()
     if (!profile) throw new CloudClientAuthError("login_required")
     if (new URL(profile.apiUrl).protocol === "https:" && new URL(grant.relayUrl).protocol !== "wss:") throw new CloudClientAuthError("insecure_relay_endpoint")
-    const client = new LocalIpcClient(grant.relayUrl, { relayAuthToken: grant.token, relayIdentity: this.identity(), targetDaemonId: kernelId })
+    const client = this.createClient(grant.relayUrl, { relayAuthToken: grant.token, relayIdentity: this.identity(), targetDaemonId: kernelId })
     this.clients.add(client)
     client.startRelayAuthRenewal(grant.expiresAtMs, () => this.issue(kernelId), () => { this.clients.delete(client) })
     return client

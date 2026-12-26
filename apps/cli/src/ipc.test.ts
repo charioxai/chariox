@@ -337,37 +337,44 @@ test("LocalIpcClient close force-terminates stalled websocket close handshakes",
 
 test("LocalIpcClient close cancels websocket handshakes that are still connecting", async (t) => {
   let verifyClientCalls = 0
+  let markHandshakeStarted!: () => void
+  const handshakeStarted = new Promise<void>((resolve) => { markHandshakeStarted = resolve })
+  const pendingDone: Array<(result: boolean) => void> = []
   const server = new WebSocketServer({
     port: 0,
     verifyClient: (_info, done) => {
       verifyClientCalls += 1
-      setTimeout(() => done(true), 500)
+      markHandshakeStarted()
+      pendingDone.push(done)
     },
   })
   await once(server, "listening")
 
-  const address = server.address() as AddressInfo
-  const endpoint = `ws://127.0.0.1:${address.port}`
-  const client = new LocalIpcClient(endpoint)
-
+  let client: LocalIpcClient | null = null
   t.after(async () => {
-    client.destroy()
+    client?.destroy()
+    for (const done of pendingDone.splice(0)) done(false)
     await new Promise<void>((resolve) => {
       server.close(() => resolve())
     })
   })
 
+  const address = server.address() as AddressInfo
+  const endpoint = `ws://127.0.0.1:${address.port}`
+  client = new LocalIpcClient(endpoint)
+
   const subscriptionPromise = client.subscribeToKernelEvents("session-1", "attachment-1")
-  await new Promise((resolve) => setTimeout(resolve, 50))
+  await handshakeStarted
+  let outcomeTimer: ReturnType<typeof setTimeout> | undefined
   const outcomePromise = Promise.race([
     subscriptionPromise.then(
       () => "resolved",
       (error: unknown) => error instanceof Error ? error.message : String(error),
     ),
     new Promise<string>((resolve) => {
-      setTimeout(() => resolve("timed out"), 1_000)
+      outcomeTimer = setTimeout(() => resolve("timed out"), 1_000)
     }),
-  ])
+  ]).finally(() => clearTimeout(outcomeTimer))
   await client.close()
   const outcome = await outcomePromise
 
