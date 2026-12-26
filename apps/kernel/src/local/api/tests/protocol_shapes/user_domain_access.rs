@@ -81,6 +81,6 @@ fn mp11_leased_computer_protocol_507_115_snapshot() {
             "{:x}",
             Sha256::digest(serde_json::to_vec(&expected).unwrap())
         ),
-        "84c5d338118a831b2c6d11590ae85fb0e0cfa49457fb53d44cdd3b499b7afd3f"
+        "3844509737bddbdc67c0a5e40e8872280c10eebf3d87c965381bbb3b7ea10d45"
     );
 }

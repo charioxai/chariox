@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! A call voice for tests: the caller's audio is 20 ms frames the test sends (silence when it sends none), each
 //! finished utterance is transcribed from a script, and the agent's voice is recorded.
 use std::collections::VecDeque;
@@ -43,6 +45,12 @@ pub struct Held {
     pub bytes_written: usize,
 }
 
+struct OpenScript {
+    entered: Sender<()>,
+    release: Receiver<()>,
+    fail: Option<String>,
+}
+
 pub struct ScriptedVoiceKit {
     /// Each batch reaches the capture whole, so a pause of the test's thread never falls inside it.
     caller: Mutex<Option<Sender<Vec<Line>>>>,
@@ -55,6 +63,7 @@ pub struct ScriptedVoiceKit {
     opened: Mutex<usize>,
     held: Arc<Mutex<Option<Held>>>,
     pub voice_check: Mutex<Option<Arc<dyn CallerVoiceCheck>>>,
+    next_open: Mutex<Option<OpenScript>>,
 }
 
 impl Default for ScriptedVoiceKit {
@@ -69,6 +78,7 @@ impl Default for ScriptedVoiceKit {
             opened: Mutex::new(0),
             held: Arc::default(),
             voice_check: Mutex::new(None),
+            next_open: Mutex::new(None),
         }
     }
 }
@@ -172,10 +182,42 @@ impl ScriptedVoiceKit {
     pub fn close(&self) {
         self.caller.lock().unwrap().take();
     }
+
+    /// Pauses the next `open()` call until the returned sender drops or sends, signalling `entered`
+    /// once `open()` has begun (after `answer_ringing` accepted on the modem).
+    pub fn pause_next_open(&self) -> (Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *self.next_open.lock().unwrap() = Some(OpenScript {
+            entered: entered_tx,
+            release: release_rx,
+            fail: None,
+        });
+        (entered_rx, release_tx)
+    }
+
+    /// Pauses the next `open()` call and then fails it with `reason`.
+    pub fn pause_and_fail_next_open(&self, reason: &str) -> (Receiver<()>, Sender<()>) {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *self.next_open.lock().unwrap() = Some(OpenScript {
+            entered: entered_tx,
+            release: release_rx,
+            fail: Some(reason.to_string()),
+        });
+        (entered_rx, release_tx)
+    }
 }
 
 impl CallVoiceKit for ScriptedVoiceKit {
     fn open(&self, _handle: &BridgeHandle, _owner: &str) -> Result<CallVoiceParts, DaemonError> {
+        if let Some(script) = self.next_open.lock().unwrap().take() {
+            let _ = script.entered.send(());
+            let _ = script.release.recv_timeout(Duration::from_secs(10));
+            if let Some(reason) = script.fail {
+                return Err(super::refuse("calls_voice_unavailable", reason, true));
+            }
+        }
         let (caller, frames) = std::sync::mpsc::channel();
         *self.caller.lock().unwrap() = Some(caller);
         *self.opened.lock().unwrap() += 1;

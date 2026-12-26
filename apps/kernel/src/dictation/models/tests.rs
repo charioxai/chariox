@@ -5,7 +5,7 @@ use super::super::tests::{code, scratch, serve, settle, sha256_hex, ScriptedEngi
 use super::super::DictationService;
 use super::*;
 use crate::dictation::catalog::ModelSpec;
-use crate::dictation::languages::LanguageChoice;
+use crate::dictation::languages::{LanguageChoice, RecognitionLanguages};
 use crate::dictation::parakeet;
 use crate::local::DictationBetterModel;
 use crate::local::DictationModelState;
@@ -387,7 +387,7 @@ async fn row_1974_a_language_chosen_during_the_download_keeps_the_small_model() 
     };
     phone.ask(choose("ja")).await.unwrap();
     std::thread::scope(|threads| {
-        threads.spawn(|| offer.fetch(&phone.dir, &received, || service.let_better_work(OWNER)));
+        threads.spawn(|| offer.fetch(&phone.dir, &received, || service.let_better_work()));
     });
     let status = phone.ask(DictationCommand::Status).await.unwrap();
     assert_eq!(better(&status).model, DictationModelState::Ready);
@@ -411,23 +411,36 @@ async fn row_1974_a_choice_that_cannot_be_saved_leaves_no_download_behind() {
 }
 
 #[test]
-fn row_1974_the_phones_language_counts_only_for_who_asked_and_chose_none() {
+fn row_2446_better_knows_matches_better_for_when_owner_chose_none() {
     let choice = |code: &str| LanguageChoice {
         languages: vec![code.into()],
         auto_detect: false,
     };
+    let auto_with_hint = LanguageChoice {
+        languages: vec!["ja".into()],
+        auto_detect: true,
+    };
+    // Unset owner resolves to Auto (same question in better_for and better_knows),
+    // so a non-Parakeet host locale hint never blocks Parakeet activation after download.
+    let empty: std::collections::HashMap<String, LanguageChoice> = Default::default();
+    assert!(better_knows(&empty));
+    assert!(better_knows_languages(&RecognitionLanguages::of(None)).is_ok());
+
+    let auto_chosen = [(OWNER.to_string(), auto_with_hint)].into();
+    assert!(better_knows(&auto_chosen));
+    assert!(better_knows_languages(&RecognitionLanguages::of(auto_chosen.get(OWNER))).is_ok());
+
     let chosen = [(OWNER.to_string(), choice("en"))].into();
-    assert!(better_knows(&chosen, OWNER, "ja"));
-    assert!(!better_knows(&chosen, "bob", "ja"), "bob chose none");
-    assert!(better_knows(&chosen, "bob", "es"));
+    assert!(better_knows(&chosen));
+    assert!(better_knows_languages(&RecognitionLanguages::of(chosen.get(OWNER))).is_ok());
+
     let another = [
         (OWNER.to_string(), choice("en")),
         ("bob".to_string(), choice("ja")),
-    ];
-    assert!(
-        !better_knows(&another.into(), OWNER, "en"),
-        "bob uses it too"
-    );
+    ]
+    .into();
+    assert!(!better_knows(&another), "bob explicitly chose ja");
+    assert!(better_knows_languages(&RecognitionLanguages::of(another.get("bob"))).is_err());
 }
 
 #[test]

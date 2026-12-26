@@ -171,6 +171,12 @@ ${shell} :is(.agents-search,.nav-row,.window-tab,.prompt-setting,.prompt-icon-bu
 ${shell} :is(.provider-menu,.prompt-bar .prompt-box,.dock,.inner-panel) {
   border-radius: var(--pane-curve);
 }
+/* Blink's corner-shape: squircle clips diagonally across a collapsed rail when
+   2 * --pane-curve exceeds its narrow width; use round corners and button-curve radius there. */
+${shell} .inner-panel-collapsed .inner-panel {
+  corner-shape: round;
+  border-radius: var(--button-curve);
+}
 @media (max-width: 700px) {
   ${shell} :is(.phone-bar,.phone-status-bar,.dock) { background: var(--chrome); }
   ${shell} .prompt-bar .prompt-box { background: var(--lens); }
@@ -224,7 +230,12 @@ ${shell} .agent-pane.pane-active {
     filter: var(--frost);
     pointer-events: none;
   }
+  /* Tiled windows drop backdrop-filter (shared ::before blurs once). Promote only active,
+     visible tiled frames to their own composited layer (not inactive desks or hidden
+     preserveAppLayout frames) without a filter pass so asymmetric border-radius on frames
+     and nested cards does not zero wallpaper alpha or drop the frame backing store under ANGLE. */
   ${shell} .desktop-home[inert] + .window-layer > .window-frame:not([data-floating]) { backdrop-filter: none; }
+  ${shell} .desktop:not([data-desk-active="false"]) > .desktop-home[inert] + .window-layer > .window-frame:not([data-floating]):not([hidden]) { will-change: transform; }
   .terminal-os[data-look="original"] .shell {
     ${wall("radial-gradient(ellipse 32% 20% at 40% 34%, color-mix(in srgb, var(--tint) 48%, transparent) 35%, transparent), ")}
   }

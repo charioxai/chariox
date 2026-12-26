@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Optional cloud TTS adapters (OpenAI and ElevenLabs).
 //!
 //! Provider error bodies and transport errors are never returned because they
@@ -22,6 +24,15 @@ const DEFAULT_ELEVENLABS_VOICE_ID: &str = "21m00Tcm4TlvDq8ikWAM";
 pub struct CloudVoiceServices {
     openai_url: String,
     elevenlabs_url: String,
+    agent: ureq::Agent,
+}
+
+fn cloud_tts_agent() -> ureq::Agent {
+    crate::outbound_dial::agent_builder()
+        .timeout(Duration::from_secs(60))
+        // Never forward an API key to a redirect destination.
+        .redirects(0)
+        .build()
 }
 
 impl Default for CloudVoiceServices {
@@ -31,6 +42,7 @@ impl Default for CloudVoiceServices {
             elevenlabs_url:
                 "https://api.elevenlabs.io/v1/text-to-speech/21m00Tcm4TlvDq8ikWAM?output_format=pcm_24000"
                     .to_string(),
+            agent: cloud_tts_agent(),
         }
     }
 }
@@ -42,6 +54,7 @@ impl CloudVoiceServices {
         Self {
             openai_url: url.clone(),
             elevenlabs_url: url,
+            agent: cloud_tts_agent(),
         }
     }
 
@@ -51,6 +64,7 @@ impl CloudVoiceServices {
         Self {
             openai_url,
             elevenlabs_url,
+            agent: cloud_tts_agent(),
         }
     }
 
@@ -107,12 +121,10 @@ impl CloudVoiceServices {
         };
 
         let body_bytes = serde_json::to_vec(&payload).map_err(|_| failed())?;
-        let agent = crate::outbound_dial::agent_builder()
-            .timeout(Duration::from_secs(60))
-            // Never forward an API key to a redirect destination.
-            .redirects(0)
-            .build();
-        let request = agent.post(&url).set("Content-Type", "application/json");
+        let request = self
+            .agent
+            .post(&url)
+            .set("Content-Type", "application/json");
         let request = match provider {
             VoiceProvider::Openai => request.set("Authorization", &format!("Bearer {key}")),
             VoiceProvider::Elevenlabs => request.set("xi-api-key", key),

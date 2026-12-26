@@ -543,7 +543,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     get: id => {
       let instance = instances.get(id);
       if (instance) instances.delete(id);
-      else { if (instances.size >= 16) { const [oldest, old] = instances.entries().next().value; old.dispose(); instances.delete(oldest); } instance = create(); }
+      else { if (instances.size >= 16) { const [oldest, old] = instances.entries().next().value; old.dispose(); instances.delete(oldest); } instance = create(id); }
       instances.set(id, instance);
       return instance;
     },
@@ -577,7 +577,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     }
     return H.map(x => (x >>> 0).toString(16).padStart(8, '0')).join('');
   }
-  function create() {
+  function create(streamId) {
     const HTML = 'http://www.w3.org/1999/xhtml', SVG = 'http://www.w3.org/2000/svg', MATH = 'http://www.w3.org/1998/Math/MathML';
     // MP-08/MP-10/MP-11 M2: document bounds are distinct from per-task/packet
     // bounds. A public spec has >337k elements; no single CDP reply contains it.
@@ -637,10 +637,67 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // rendered a frame later (e.g. GitHub ref picker) travels with the click's focus in one packet.
     const PRESS_HOLD_MS = 12, CLICK_HOLD_MS = 50;
     const clickHoldMs = () => Math.max(0, Math.ceil(Math.max(pressedAt + PRESS_HOLD_MS, clickedAt + CLICK_HOLD_MS) - performance.now()));
-    // `sheets`: the style element or its load changed; `cssom`: CDP reported a rule edit, or the sheet for the first time.
+    // `sheets`: the style element or its load changed; `cssom`: CDP reported a rule edit, or a non-reloading link attribute changed.
     const dirty = { children: new Set(), attrs: new Map(), text: new Set(), form: new Set(), state: new Set(), scroll: new Set(), replace: new Set(), sheets: new Set(), cssom: new Set(), frames: new Set(), masks: new Set() };
-    let waiters = [];
-    const wake = () => { const list = waiters; waiters = []; for (const resolve of list) resolve(true); };
+    let waiters = [], pushTimer = 0, lastInteractiveAt = -Infinity;
+    const wake = () => {
+      const list = waiters; waiters = [];
+      for (const resolve of list) resolve(true);
+      if (!list.length && snapshotted && typeof globalThis.__charioxMirror2Push === 'function' && performance.now() - lastInteractiveAt < 5000 && !pushTimer) {
+        pushTimer = setTimeout(() => {
+          pushTimer = 0;
+          if (waiters.length || !snapshotted || !changed(true)) return;
+          const notifyResync = () => {
+            overflow = true;
+            try { globalThis.__charioxMirror2Push(JSON.stringify({ id: String(streamId), copy: copyNumber, resync: true })); } catch {}
+          };
+          try {
+            const delta = drain(true);
+            if (delta.resync) { notifyResync(); return; }
+            const payload = JSON.stringify({ id: String(streamId), copy: copyNumber, delta });
+            if (payload.length <= 262_144) globalThis.__charioxMirror2Push(payload);
+            else notifyResync();
+          } catch {
+            notifyResync();
+          }
+        }, 25);
+      }
+    };
+    const INTERACTIVE_BOX_TAGS = new Set(['input', 'textarea', 'select', 'button', 'a', 'label', 'summary', 'option', 'video', 'canvas']);
+    const INTERACTIVE_BOX_ROLES = /^(?:button|checkbox|radio|textbox|combobox|searchbox|link|menuitem|option|switch|tab|slider|spinbutton)$/i;
+    const isInteractiveBox = node => {
+      if (!node || node.nodeType !== 1 || !node.isConnected || secretElement(node) || insideMask(node)) return false;
+      if (INTERACTIVE_BOX_TAGS.has(node.localName) || node.isContentEditable || typeof node.onclick === 'function') return true;
+      const role = node.getAttribute?.('role');
+      if (role && INTERACTIVE_BOX_ROLES.test(role)) return true;
+      const ti = node.getAttribute?.('tabindex');
+      return ti !== null && ti !== '' && ti !== '-1';
+    };
+    const isScrollBox = node => {
+      if (!node || node.nodeType !== 1 || !node.isConnected || secretElement(node) || insideMask(node)) return false;
+      return node === document.documentElement || node === document.body || node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1;
+    };
+    const collectBoxes = idList => {
+      const out = {};
+      let count = 0;
+      const sx = scrollX, sy = scrollY;
+      for (const nodeId of idList) {
+        if (count >= 1024) break;
+        const node = nodes.get(nodeId);
+        if (!node || kindOf.get(nodeId) === 'mask') continue;
+        const interactive = isInteractiveBox(node);
+        const scrollOnly = !interactive && isScrollBox(node);
+        if (!interactive && !scrollOnly) continue;
+        const [bx, by, w, h] = topBox(node);
+        if (!(w > 0 && h > 0)) continue;
+        // 4-tuple: interactive control box; 5-tuple (trailing 1): scroll-only container box.
+        out[nodeId] = scrollOnly
+          ? [Math.round((bx + sx) * 10) / 10, Math.round((by + sy) * 10) / 10, Math.round(w * 10) / 10, Math.round(h * 10) / 10, 1]
+          : [Math.round((bx + sx) * 10) / 10, Math.round((by + sy) * 10) / 10, Math.round(w * 10) / 10, Math.round(h * 10) / 10];
+        count++;
+      }
+      return count ? out : undefined;
+    };
     // While a snapshot continues, a record about a node it has not reached is moot (the walk reads that node
     // live) unless a protected box or a style element holds it; consecutive child-list changes of one parent are
     // one change. A parsing document (WHATWG, 15.8 MB) otherwise overflows and restarts its whole snapshot.
@@ -658,6 +715,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const armStacks = () => { stacksTimer ||= setTimeout(() => { stacksTimer = 0; if (!stacksDirty) return; if (stacksDue()) { if (scanStacks()) wake(); } else armStacks(); }, 400); };
     const observer = new MutationObserver(list => {
       revision++;
+      if (continuation && list.length) continuation.invalidateRank?.();
       if (list.some(record => record.type === 'attributes' ? (['class', 'style', 'lang', 'face'].includes(record.attributeName) || record.attributeName === 'rel' && isStylesheetLink(record.target)) : record.type === 'childList' && record.addedNodes.length)) {
         stacksDirty = true; stacksMarkedAt = performance.now(); armStacks();
       }
@@ -1020,7 +1078,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     const timed = new Set();
     const timing = new PerformanceObserver(list => { for (const entry of list.getEntries()) { timed.delete(entry.name); timed.add(entry.name); if (timed.size > 20000) timed.delete(timed.values().next().value); } });
     try { timing.observe({ type: 'resource', buffered: true }); } catch {}
-    const dispose = () => { clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); progressive = false; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
+    const dispose = () => { clearTimeout(pushTimer); pushTimer = 0; clearTimeout(copiesTimer); copies.length = 0; continuation?.return(); continuation = null; open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; progressive = false; clearQuietTimer(); flushRequested = false; quietScreens = 0; observer.disconnect(); timing.disconnect(); listening.abort(); clearTimeout(stacksTimer); stacksTimer = 0; clearTimeout(gutterTimer); gutterTimer = 0; stacksDirty = false; pendingAbsentRoots.clear(); clearTimeout(tileTimer); clearTimeout(focusCheckTimer); clearTimeout(clickFocusTimer); clickFocusTimer = 0; clearTimeout(scrollCheckTimer); clearTimeout(waapiTimer); waapiTimer = 0; records = []; nodes.clear(); kids.clear(); sentWaapi.clear(); waapiDirty = false; wake(); return true; };
     const changedForm = control => { dirty.form.add(control); if (control.multiple) for (const option of control.options ?? []) dirty.form.add(option); };
     const watch = (root, rootId) => {
       roots.set(rootId, root);
@@ -1031,19 +1089,41 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         listened.add(root);
         if (root.nodeType === 9) for (const type of ['loading', 'loadingdone', 'loadingerror']) root.fonts.addEventListener(type, wake, { signal: listening.signal });
         const listen = (type, fn) => root.addEventListener(type, fn, { capture: true, passive: true, signal: listening.signal });
-        if (root.nodeType === 9) { listen('readystatechange', wake); listen('fullscreenchange', wake); listen('webkitfullscreenchange', wake); }
+        if (root.nodeType === 9) {
+          listen('readystatechange', () => {
+            if (root === document && viewportFirst && !deferral && continuation && !flushRequested && document.readyState !== 'loading') {
+              try { const next = viewportScan(); next.walked = true; deferral = next; } catch {}
+            }
+            wake();
+          });
+          listen('fullscreenchange', wake);
+          listen('webkitfullscreenchange', wake);
+        }
         // Row 486: media events do not bubble; the capture listener sees play, pause and end of every mirrored element.
         for (const type of ['playing', 'pause', 'ended', 'emptied']) listen(type, wake);
-        listen('scroll', event => { const target = event.target; if (target === document || target === document.documentElement) cachedScroll = [scrollX, scrollY]; recordScrollTarget(target); const scrollTarget = target.nodeType === 9 ? (target === document ? document.documentElement : target) : (target.ownerDocument && target.ownerDocument !== document && target === target.ownerDocument.documentElement ? target.ownerDocument : target); dirty.scroll.add(scrollTarget); wake(); });
+        listen('scroll', event => { const target = event.target; if (target === document || target === document.documentElement) { cachedScroll = [scrollX, scrollY]; noteRootScroll(); } recordScrollTarget(target); const scrollTarget = target.nodeType === 9 ? (target === document ? document.documentElement : target) : (target.ownerDocument && target.ownerDocument !== document && target === target.ownerDocument.documentElement ? target.ownerDocument : target); dirty.scroll.add(scrollTarget); wake(); });
         // A fragment navigation moves `:target` (the header, or a frame document's fragment op).
         if (root.nodeType === 9) {
           const bumpRootViewport = () => {
-            if (root === document) viewportScrollGen++;
+            if (root === document) { viewportScrollGen++; noteViewportChange(); }
             else scrollCounts.set(root, (scrollCounts.get(root) ?? 0) + 1);
           };
           const bumpViewport = () => { bumpRootViewport(); wake(); };
+          const onHashChange = () => {
+            if (root === document) {
+              noteRootScroll();
+              const hash = location.hash.slice(1);
+              if (hash) {
+                let name = hash;
+                try { name = decodeURIComponent(hash); } catch {}
+                const target = document.getElementById(name) ?? document.getElementsByName(name)[0] ?? null;
+                if (target) continuation?.promoteNode?.(target);
+              }
+            }
+            wake();
+          };
           root.defaultView?.addEventListener('scroll', event => recordScrollTarget(event.target), { capture: true, passive: true, signal: listening.signal });
-          root.defaultView?.addEventListener('hashchange', wake, { passive: true, signal: listening.signal });
+          root.defaultView?.addEventListener('hashchange', onHashChange, { passive: true, signal: listening.signal });
           root.defaultView?.addEventListener('resize', wake, { passive: true, signal: listening.signal });
           root.defaultView?.addEventListener('resize', bumpRootViewport, { passive: true, signal: listening.signal });
           root.defaultView?.visualViewport?.addEventListener('scroll', bumpViewport, { passive: true, signal: listening.signal });
@@ -1053,12 +1133,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         // State the page's own handlers set in reaction (setCustomValidity) is sampled again after them.
         // For radio/checkbox controls, let the page's synchronous change/click handler run in the same task
         // (its MutationObserver record wakes immediately) so toggled control + DOM theme/state travel in one packet.
-        const formEvent = event => { const target = event.composedPath()[0] ?? event.target; changedForm(target); if (stateNodes.has(mirrored(target))) { dirty.state.add(target); setTimeout(() => { dirty.state.add(target); wake(); }, 0); } if (target.type === 'radio' && target.name) for (const radio of target.getRootNode().querySelectorAll?.('input[type=radio]') ?? []) if (radio.name === target.name) dirty.form.add(radio); if (target.type === 'radio' || target.type === 'checkbox') setTimeout(wake, 0); else wake(); };
+        const formEvent = event => { lastInteractiveAt = performance.now(); const target = event.composedPath()[0] ?? event.target; changedForm(target); if (stateNodes.has(mirrored(target))) { dirty.state.add(target); setTimeout(() => { dirty.state.add(target); wake(); }, 0); } if (target.type === 'radio' && target.name) for (const radio of target.getRootNode().querySelectorAll?.('input[type=radio]') ?? []) if (radio.name === target.name) dirty.form.add(radio); if (target.type === 'radio' || target.type === 'checkbox') setTimeout(wake, 0); else wake(); };
         listen('input', formEvent); listen('change', formEvent); listen('reset', event => { for (const control of event.target.elements ?? []) changedForm(control); wake(); });
         // Focus and selection taken by a pointer press wait briefly (12 ms) while down, and a completed
         // click holds focus-only wakes for one frame + timer margin (30 ms max) so an overlay rendered a
         // frame later leaves in the same packet. Synchronous DOM mutations wake immediately (0 ms delay).
-        listen('pointerdown', () => { pressedAt = performance.now(); clickedAt = -Infinity; });
+        listen('pointerdown', () => { lastInteractiveAt = performance.now(); pressedAt = performance.now(); clickedAt = -Infinity; });
         const moved = () => {
           clickFocusTimer = 0;
           const hold = clickHoldMs();
@@ -1067,6 +1147,8 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
             clickFocusTimer = setTimeout(moved, hold);
             return;
           }
+          const activeEl = deepActive();
+          if (activeEl && !mirrored(activeEl) && continuation?.promoteNode?.(activeEl)) { wake(); return; }
           const { focused, focus_visible, selection, range } = focusState();
           if (JSON.stringify([focused, focus_visible, selection, range]) !== reported) wake();
         };
@@ -1078,12 +1160,12 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
           clearTimeout(clickFocusTimer);
           clickFocusTimer = setTimeout(moved, hold);
         };
-        listen('focusin', soon);
-        listen('focusout', soon);
+        listen('focusin', () => { lastInteractiveAt = performance.now(); soon(); });
+        listen('focusout', () => { lastInteractiveAt = performance.now(); soon(); });
         // A key (or a press) can turn the focused element's ring on (off) without moving the focus.
-        listen('keydown', () => { clickedAt = -Infinity; later(); });
-        listen('pointerup', () => { pressedAt = -Infinity; later(); });
-        listen('click', () => { pressedAt = -Infinity; clickedAt = performance.now(); soon(); });
+        listen('keydown', () => { lastInteractiveAt = performance.now(); clickedAt = -Infinity; later(); });
+        listen('pointerup', () => { lastInteractiveAt = performance.now(); pressedAt = -Infinity; later(); });
+        listen('click', () => { lastInteractiveAt = performance.now(); pressedAt = -Infinity; clickedAt = performance.now(); soon(); });
         // Popover and dialog transitions (toggle does not bubble: capture sees it); the cursor samples the rest.
         const stateEvent = event => { const target = event.composedPath()[0] ?? event.target; if (target?.nodeType === 1) { dirty.state.add(target); wake(); } };
         listen('toggle', stateEvent); listen('close', stateEvent); listen('selectionchange', event => { selectedDoc = event.target.nodeType === 9 ? event.target : event.target.ownerDocument; soon(); });
@@ -1098,7 +1180,51 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         listen('error', imageEvent);
       }
     };
-    let budget = { nodes: 0, bytes: 0 }, continuation = null, progressive = false, yielded = false;
+    let budget = { nodes: 0, bytes: 0 }, continuation = null, progressive = false, yielded = false, viewportComplete = false;
+    const partialOpen = new Set(), closedPartials = new Set();
+    let scrollVelY = 0, lastScrollY = 0, lastScrollAt = 0, lastActivityAt = performance.now(), quietScreens = 0, quietTimer = 0, flushRequested = false;
+    let promoted = new WeakSet();
+    const bandBounds = () => {
+      if (flushRequested) return { above: Infinity, below: Infinity };
+      const scale = Math.max(0.25, Math.min(1, visualViewport?.scale ?? 1));
+      const vh = Math.max((innerHeight || 0) / scale, 320), base = vh * 2;
+      const moving = performance.now() - lastScrollAt < 400;
+      const leadDown = moving && scrollVelY > 60 ? Math.min(vh * 8, scrollVelY * 0.9) : 0;
+      const leadUp = moving && scrollVelY < -60 ? Math.min(vh * 8, -scrollVelY * 0.9) : 0;
+      const quietExtra = !mediaPlaying() && !document.fullscreenElement ? quietScreens * vh : 0;
+      return { above: base + leadUp, below: base + Math.max(leadDown, quietExtra) };
+    };
+    const clearQuietTimer = () => { clearTimeout(quietTimer); quietTimer = 0; };
+    const noteViewportChange = () => {
+      lastActivityAt = performance.now();
+      if (quietScreens > 0) quietScreens = 0;
+      clearQuietTimer();
+    };
+    const armQuietLookahead = () => {
+      if (quietTimer || flushRequested || !continuation || !deferral?.walked || quietScreens >= 4 || mediaPlaying() || document.fullscreenElement) return;
+      const delay = quietScreens === 0 ? Math.max(200, 3000 - (performance.now() - lastActivityAt)) : 1200;
+      quietTimer = setTimeout(() => {
+        quietTimer = 0;
+        if (flushRequested || !continuation || !deferral?.walked || mediaPlaying() || document.fullscreenElement) return;
+        if (performance.now() - lastActivityAt < 2800 && quietScreens === 0) { armQuietLookahead(); return; }
+        quietScreens = Math.min(4, quietScreens + 1);
+        wake();
+        if (quietScreens < 4) armQuietLookahead();
+      }, delay);
+    };
+    const noteRootScroll = () => {
+      const now = performance.now(), y = scrollY, dt = now - lastScrollAt;
+      if (lastScrollAt > 0 && dt > 0 && dt < 400) {
+        const inst = ((y - lastScrollY) / dt) * 1000;
+        scrollVelY = scrollVelY * 0.4 + inst * 0.6;
+      } else {
+        scrollVelY = 0;
+      }
+      lastScrollY = y; lastScrollAt = now; lastActivityAt = now;
+      if (quietScreens > 0) quietScreens = 0;
+      clearQuietTimer();
+    };
+    const flushAll = () => { flushRequested = true; clearQuietTimer(); wake(); return true; };
     // Nodes the continuation is still walking, and those whose children changed meanwhile: diffed once it leaves them.
     const open = new Set(), deferred = new Set();
     const spend = (bytes, max = 1024 * 1024) => { if (bytes > max) throw new Error('mirror2:byte_budget'); budget.nodes++; budget.bytes += bytes; if (budget.nodes > NODE_BUDGET) throw new Error('mirror2:node_budget'); if (budget.bytes > BYTE_BUDGET) throw new Error('mirror2:byte_budget'); };
@@ -1804,6 +1930,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       // Row 489: empty includes whitespace text only (Chromium's PDF document is such a body, its viewer iframe in the closed root).
       else if (ns === HTML && SHADOW_HOSTS.has(tag) && !node.shadowRoot && !node.firstElementChild && !/\S/.test(node.textContent)) closedTodo.add(node);
       if (walk.defer && ns === HTML && node.firstChild && !formControl(node)) { const box = deferredBox(node, walk.defer); if (box) record.deferred = box; }
+      else if (walk.stream && !walk.defer && deferral?.walked && !flushRequested && !promoted.has(node) && ns === HTML && node.firstChild && !formControl(node) && node !== document.documentElement && node !== document.body && node !== document.head && !node.shadowRoot && node.getRootNode() === document && !['style', 'link', 'script'].includes(tag)) {
+        const b = bandBounds(), r = node.getBoundingClientRect();
+        if (r.height > 0 && (r.top > innerHeight + b.below || r.bottom < -b.above)) {
+          deferral.scanned.add(node);
+          const box = deferredBox(node, deferral);
+          if (box) record.deferred = box;
+        }
+      }
       walk.then = { node, id, kind: record.kind, depth, root: false, later: !!record.deferred }; return record;
     };
     // The children a walk reaches: a snapshot of the list, then those appended while it ran (a parsing document).
@@ -1836,10 +1970,14 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
     // A viewport-first walk (`defer`) queues the frames of deferred elements and walks them once the
     // initial viewport is serialized (`defer.walked`), prioritizing deferred subtrees currently
     // intersecting or nearest to the live viewport so scrolling ahead never waits on off-screen DOM.
-    const serializeTree = (node, parent, depth = 0, defer = null) => {
-      const stack = [], later = [], walk = { then: null, defer };
+    const serializeTree = (node, parent, depth = 0, defer = null, streamWalk = false) => {
+      const stack = [], later = [], walk = { then: null, defer, stream: streamWalk };
       let pending = { node, parent, depth }, fresh = true;
-      const close = frame => { if (frame.opened) open.delete(frame.id); };
+      const close = frame => {
+        if (!frame.opened) return;
+        open.delete(frame.id);
+        if (partialOpen.delete(frame.id)) closedPartials.add(frame.id);
+      };
       const flushThen = () => {
         const then = walk.then;
         if (!then) return false;
@@ -1853,42 +1991,86 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (nodes.get(then.id) !== then.node || !then.root && kindOf.get(then.id) !== then.kind) return true;
         if (then.root) { watch(then.node, then.id); rootSignatures.set(then.id, adoptedSignature(then.node)); }
         open.add(then.id);
+        if (then.later) partialOpen.add(then.id);
         (then.later ? later : stack).push({ order: later.length, node: then.node, id: then.id, kind: then.kind, depth: then.depth, list: [...then.node.childNodes], index: 0, seen: null, done: false, shadow: !then.root, opened: true });
         return true;
       };
       const viewportRank = (el, id) => {
-        if (!el?.isConnected || nodes.get(id) !== el) return [2, Infinity];
+        if (!el?.isConnected || nodes.get(id) !== el || typeof el.getBoundingClientRect !== 'function') return [2, Infinity, 0];
         const r = el.getBoundingClientRect();
-        if (!r.width && !r.height) return [2, Infinity];
-        if (r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth) return [0, 0];
+        if (!r.width && !r.height) return [2, Infinity, 0];
+        if (r.bottom > 0 && r.top < innerHeight && r.right > 0 && r.left < innerWidth) return [0, 0, 0];
         const dy = r.bottom <= 0 ? -r.bottom : r.top >= innerHeight ? r.top - innerHeight : 0;
         const dx = r.right <= 0 ? -r.right : r.left >= innerWidth ? r.left - innerWidth : 0;
-        return [1, dy + dx];
+        const dir = r.bottom <= 0 ? -1 : r.top >= innerHeight ? 1 : 0;
+        return [1, dy + dx, dir];
+      };
+      const entryInBand = entry => {
+        if (!entry) return false;
+        if (flushRequested || entry.urgent) return true;
+        const [tier, dist, dir] = entry.rank ?? [2, Infinity, 0];
+        if (tier === 0) return true;
+        if (tier > 1) return false;
+        const { above, below } = bandBounds();
+        return dir < 0 ? dist <= above : dist <= below;
+      };
+      // Promote any deferred ancestor of a newly focused/selected element (Tab, screen reader, anchor) immediately.
+      const promoteNode = target => {
+        if (!target || !later.length) return false;
+        let hit = false;
+        for (let cur = target, d = 0; cur && d < DEPTH; d++, cur = cur.parentNode ?? cur.host ?? null) {
+          promoted.add(cur);
+          const idx = later.findIndex(e => e.node === cur);
+          if (idx >= 0) {
+            const [entry] = later.splice(idx, 1);
+            entry.urgent = true; entry.rank = [0, 0, 0];
+            later.push(entry); ranked = null;
+            hit = true;
+          }
+        }
+        return hit;
       };
       // Row 2134: the waiting frames are ranked together, nearest last, and taken from the end. Ranking all of them again for
       // each one taken made a list of 10,000 entries block its page for seconds per credit. A scroll or a new window size ranks
       // again at once; other layout changes do after a moment, so ranking stays a small part of the page's time.
       let ranked = null, rankedAt = 0, rankCost = 0;
+      const invalidateRank = () => { ranked = null; };
       const rankLater = () => {
-        const now = performance.now(), view = `${scrollX},${scrollY},${innerWidth},${innerHeight},${scrolls}`;
+        const now = performance.now(), b = bandBounds();
+        const view = `${scrollX},${scrollY},${innerWidth},${innerHeight},${visualViewport?.scale ?? 1},${viewportScrollGen},${scrolls},${Math.round(b.above)},${Math.round(b.below)},${flushRequested ? 1 : 0}`;
         if (ranked === view && now - rankedAt < Math.max(100, rankCost * 10)) return;
-        for (const entry of later) entry.rank = viewportRank(entry.node, entry.id);
-        later.sort((a, b) => b.rank[0] - a.rank[0] || (a.rank[1] === b.rank[1] ? b.order - a.order : a.rank[1] < b.rank[1] ? 1 : -1));
+        for (const entry of later) {
+          entry.rank = entry.urgent ? [0, 0, 0] : viewportRank(entry.node, entry.id);
+          entry.inBand = entryInBand(entry);
+        }
+        later.sort((a, b) => (a.inBand === b.inBand ? 0 : a.inBand ? 1 : -1) || b.rank[0] - a.rank[0] || (a.rank[1] === b.rank[1] ? b.order - a.order : a.rank[1] < b.rank[1] ? 1 : -1));
         ranked = view; rankedAt = performance.now(); rankCost = rankedAt - now;
       };
+      const hasInBand = () => {
+        if (flushRequested) return stack.length > 0 || Boolean(pending) || later.length > 0;
+        if (stack.length > 0 || pending) return true;
+        if (!later.length) return false;
+        rankLater();
+        return entryInBand(later.at(-1));
+      };
       const reprioritize = () => {
-        if (!defer?.walked || !stack.length || !later.length) return;
+        if (!deferral?.walked || !stack.length || !later.length || stack[0].node?.nodeType !== 1) return;
         flushThen();
-        if (!stack.length || !later.length) return;
+        if (!stack.length || !later.length || stack[0].node?.nodeType !== 1) return;
         if (viewportRank(stack[0].node, stack[0].id)[0] === 0) return;
         rankLater();
         if (later.at(-1).rank[0] !== 0) return;
         later.push({ node: stack[0].node, id: stack[0].id, order: stack[0].order, frames: stack.splice(0), pending, fresh });
         pending = null; fresh = false; ranked = null;
       };
+      const hasInStack = () => stack.length > 0 || Boolean(pending);
       const iterator = {
         [Symbol.iterator]() { return iterator; },
         reprioritize,
+        hasInBand,
+        hasInStack,
+        promoteNode,
+        invalidateRank,
         next() {
           for (;;) {
             if (fresh) { fresh = false; return { value: null, done: false }; }
@@ -1910,6 +2092,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
               }
               if (later.length) {
                 rankLater();
+                if (streamWalk && deferral?.walked && !entryInBand(later.at(-1))) return { value: null, done: false, paused: true };
                 const next = later.pop();
                 if (next.frames) { stack.push(...next.frames); pending = next.pending; fresh = next.fresh; }
                 else { next.list = [...next.node.childNodes]; stack.push(next); }
@@ -2088,6 +2271,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       for (let i = 0; continuation && i < (atomic ? 40000 : visits); i++) {
         const item = continuation.next();
         if (item.done) { continuation = null; break; }
+        if (item.paused) break;
         if (item.value) out.push(item.value);
         // The viewport is complete: the deferred subtrees follow in bounded credits, after the handover.
         if (viewport && deferral.walked) { progressive = true; break; }
@@ -2111,7 +2295,17 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         }
         op.nodes.push(record); fresh.add(record.id);
       }
-      for (const op of ops) op.children = [...kids.get(op.id) ?? []];
+      for (const op of ops) {
+        op.children = [...kids.get(op.id) ?? []];
+        if (open.has(op.id)) { op.partial = true; partialOpen.add(op.id); }
+        else closedPartials.delete(op.id);
+      }
+      if (closedPartials.size) {
+        for (const id of closedPartials) {
+          if (nodes.has(id) && !open.has(id)) ops.push({ op: 'children', id, children: [...kids.get(id) ?? []], nodes: [], continued: true });
+        }
+        closedPartials.clear();
+      }
       return ops;
     };
     const rootSignatures = new Map();
@@ -2287,7 +2481,16 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const { focused, focus_visible, selection, range } = focusState(deferFocusVisible); reported = JSON.stringify([focused, focus_visible, selection, range]);
       reportedComplete = complete(); const font_failures = fontFailures(); reportedFonts = JSON.stringify(font_failures); reportedPlaying = mediaPlaying();
       if (!skipScrollLayout) cachedScroll = [scrollX, scrollY];
-      return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: (deferral ? deferral.walked : continuation === null) && document.readyState !== 'loading' } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying };
+      if (viewportFirst && !viewportComplete && document.readyState !== 'loading' && (deferral ? deferral.walked && !continuation?.hasInStack?.() : continuation === null)) viewportComplete = true;
+      const activeOpaqueCount = () => {
+        let count = 0;
+        for (const id of opaque) {
+          const node = nodes.get(id);
+          if (node?.isConnected && (kindOf.get(id) === 'tile' || foreign.has(id)) && !fullscreenOccluded(node)) count++;
+        }
+        return count;
+      };
+      return { title: document.title, snapshot_complete: reportedComplete, ...(viewportFirst ? { snapshot_viewport_complete: viewportComplete } : {}), font_failures, scroll: cachedScroll, focused, focus_visible, selection, fragment: fragmentOf(document), revision, opaque: opaque.size > 0, opaque_count: activeOpaqueCount(), closed_candidates: closedTodo.size > 0, full_pending: fullSheets.size, media_playing: reportedPlaying };
     };
     // The next pruned sheet's full text, while its node still has that text (a changed sheet already sent its own).
     const fullSheet = () => { for (const [id, text] of fullSheets) { fullSheets.delete(id); if (styleNodes.get(id)?.text === text) return { id, css: text }; } return null; };
@@ -2309,16 +2512,19 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       pendingSheets = []; fullSheets.clear(); hostIterator = null; budget = { nodes: 0, bytes: 0 };
       if (collectWaapi(true).running) armWaapiTimer();
       newResources = [...urlKeys.values()].map(({ key, kind, url }) => ({ key, url, kind }));
+      clearQuietTimer(); flushRequested = false; quietScreens = 0; scrollVelY = 0; lastScrollY = scrollY; lastScrollAt = 0; lastActivityAt = performance.now(); promoted = new WeakSet();
       // A parsing document has no settled viewport: it is walked in document order.
       deferral = viewportFirst && document.readyState !== 'loading' ? viewportScan() : null;
-      continuation?.return(); open.clear(); deferred.clear(); continuation = serializeTree(document, null, 0, deferral);
+      continuation?.return(); open.clear(); deferred.clear(); partialOpen.clear(); closedPartials.clear(); viewportComplete = false; continuation = serializeTree(document, null, 0, deferral, true);
       progressive = document.getElementsByTagName('*').length > 10000;
       // A slow task must not publish only half a detailed viewport header.
       // The first prefix has a fixed 1024-visit ceiling; later credits yield
       // by time after 256 visits, with the same byte/document bounds.
       const root = idOf(document), out = withAdoptedPass(() => chunk(1024, 1024));
+      if (continuation && deferral?.walked) armQuietLookahead();
       adoptedDirty = false;
-      return packRepeatedSheets({ root, copy: copyNumber, nodes: out, ops: gutterOps(fontOps([], true, false)), ...take(), ...header(), document_mode: documentMode() });
+      const boxes = collectBoxes(out.map(record => record.id));
+      return packRepeatedSheets({ root, copy: copyNumber, nodes: out, ops: gutterOps(fontOps([], true, false)), ...(boxes ? { boxes } : {}), ...take(), ...header(), document_mode: documentMode() });
     };
     const svgImageKey = node => { const href = node.getAttribute('href') ?? node.getAttribute('xlink:href'); return href && !href.startsWith('#') ? resource(href, node.baseURI, 'image') : null; };
     // Protocol 501: `<use href="sprite.svg#icon">` names a symbol in another document (no fragment: nothing).
@@ -2404,6 +2610,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       ops.push({ op: 'children', id, children: list, nodes: out.splice(0) });
     };
     const drain = (holdBulk = false) => {
+      clearTimeout(pushTimer); pushTimer = 0;
       if (!snapshotted) return { resync: 'evicted' }; // a new instance for a running subscription
       if (overflow) return { resync: 'overflow' };
       if (!progressive && document.getElementsByTagName('*').length > 10000) return { resync: 'growing' };
@@ -2457,7 +2664,11 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (node.nodeType !== 1) continue;
         if ((kind === 'mask') !== secretElement(node)) { dirty.replace.add(node); continue; }
         if (kind === 'mask') continue; // protected boxes retain only their admitted mask geometry
-        if (styleNodes.has(id)) { dirty.sheets.add(node); continue; }
+        if (styleNodes.has(id)) {
+          if (node.localName !== 'link' || [...names].some(n => ['href', 'rel', 'crossorigin', 'integrity', 'type', 'as', 'referrerpolicy'].includes(n.toLowerCase()))) dirty.sheets.add(node);
+          else dirty.cssom.add(node);
+          continue;
+        }
         const image = node.namespaceURI === HTML && node.localName === 'img' && (names.has('src') || names.has('srcset') || names.has('sizes'));
         const imgChoice = image ? imageChoice(node) : NO_IMAGE_CHOICE;
         if (image) imageOp(node, id, ops, imageKey(node, imgChoice));
@@ -2505,7 +2716,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         const id = mirrored(node); if (!id || !open.has(id)) continue;
         dirty.children.delete(node); deferred.add(node);
         const list = kids.get(id), kept = list.filter(child => nodes.has(child));
-        if (kept.length !== list.length) { kids.set(id, kept); ops.push({ op: 'children', id, children: [...kept], nodes: [] }); }
+        if (kept.length !== list.length) { kids.set(id, kept); partialOpen.add(id); ops.push({ op: 'children', id, children: [...kept], nodes: [], partial: true }); }
       }
       for (const node of dirty.children) {
         if (!node.isConnected) continue;
@@ -2590,11 +2801,24 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       for (const [id, last] of fragments) { const doc = nodes.get(id), now = doc ? fragmentOf(doc) : last; if (now !== last) { fragments.set(id, now); ops.push({ op: 'fragment', id, fragment: now }); } }
       const scrolled = dirty.scroll.size > 0;
       const styleDirtied = dirty.attrs.size > 0 || dirty.children.size > 0 || dirty.sheets.size > 0 || dirty.cssom.size > 0 || dirty.replace.size > 0;
+      if (styleDirtied && continuation) continuation.invalidateRank?.();
       for (const key of Object.keys(dirty)) dirty[key].clear();
       // Echoes and page changes go alone for one credit; the continuation then resumes even on a busy page.
       // When an earlier large packet is still unacknowledged on the wire (`holdBulk`), hold continuation
       // chunks so below-the-fold DOM never piles up behind the link ahead of echoes or navigations.
-      if (!holdBulk && continuation && (yielded || !urgent && !ops.length)) { yielded = false; for (const root of [document, ...roots.values()]) collectClocks(root); ops.push(...continuationOps(chunk())); } else if (!holdBulk && continuation) yielded = true;
+      const continuationReady = () => {
+        if (!continuation) return false;
+        if (flushRequested || !deferral?.walked) return true;
+        const activeEl = deepActive();
+        if (activeEl && !mirrored(activeEl) && continuation.promoteNode?.(activeEl)) return true;
+        return continuation.hasInBand?.() ?? true;
+      };
+      if (!holdBulk && continuationReady() && (yielded || !urgent && !ops.length)) {
+        yielded = false;
+        for (const root of [document, ...roots.values()]) collectClocks(root);
+        ops.push(...continuationOps(chunk(4096, flushRequested ? 1024 : 512)));
+      } else if (!holdBulk && continuationReady()) yielded = true;
+      if (continuation && deferral?.walked && !flushRequested) armQuietLookahead();
       // Keep urgent non-scroll attribute echoes free of synchronous scrollX/scrollY layout reads;
       // when scrolled and layout-affecting mutations arrive, reconcile any Blink scroll-anchor
       // adjustment in a zero-delay follow-up task once Blink's own task completes.
@@ -2610,7 +2834,9 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       const finalOps = fontOps(ops);
       if (!urgent || scrolled || guttersDue) gutterOps(finalOps); else if (styleDirtied) watchGutters();
       if (finalOps.length > 0) { clickedAt = -Infinity; clearTimeout(clickFocusTimer); clickFocusTimer = 0; }
-      return packRepeatedSheets({ ops: finalOps, changed: rebound, ...take(), ...header(urgent && !scrolled, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: finalOps.length > 0 ? 0 : clickHoldMs(), loaded: loadedCount() });
+      const addedIds = finalOps.flatMap(op => op.op === 'children' ? op.nodes.map(record => record.id) : []);
+      const boxes = addedIds.length ? collectBoxes(addedIds) : undefined;
+      return packRepeatedSheets({ ops: finalOps, changed: rebound, ...(boxes ? { boxes } : {}), ...take(), ...header(urgent && !scrolled, urgent && styleDirtied), closed_candidates: closedTodo.size > 0, pressed: finalOps.length > 0 ? 0 : clickHoldMs(), loaded: loadedCount() });
       });
     };
     const topBox = node => {
@@ -2678,7 +2904,7 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
         if (fullscreenOccluded(node)) continue;
         const own = topBox(node), ink = closedInk(node, own), [x, y, width, height] = ink ?? own;
         const posterOnly = node.namespaceURI === HTML && node.localName === 'video' && node.readyState < 2 && !node.controls && Boolean(posterKey(node));
-        if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) { const cause = distorted(node), layers = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video' ? layersOver(node) : []; out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(layers.length ? { layers } : {}) }); }
+        if (width > 0 && height > 0 && x < innerWidth && y < innerHeight && x + width > 0 && y + height > 0 && !invisible(node)) { const cause = distorted(node), video = !cause && !posterOnly && node.namespaceURI === HTML && node.localName === 'video'; out.push({ id, box: own, ...(ink ? { ink } : {}), view: [innerWidth, innerHeight], ...(foreign.has(id) ? { foreign: true } : {}), ...(posterOnly ? { posterOnly: true } : {}), ...(cause ? { distorted: cause, tag: node.localName } : {}), ...(video ? { video: true } : {}) }); }
       }
       return out;
     };
@@ -3812,13 +4038,21 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       else { const id = owner && mirrored(owner); if (id && styleNodes.has(id)) dirty.cssom.add(owner); }
       wake(); return true;
     };
+    const continuationDue = () => {
+      if (!continuation) return false;
+      if (flushRequested || !deferral?.walked) return true;
+      const activeEl = deepActive();
+      if (activeEl && !mirrored(activeEl) && continuation.promoteNode?.(activeEl)) return true;
+      return continuation.hasInBand?.() ?? true;
+    };
     // Credit long-poll: resolves on the next page change (or the bound).
-    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuation !== null) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
+    const changed = (holdBulk = false) => guttersDue || fontsChanged() || pendingAbsentRoots.size > 0 || (stacksDue() && scanStacks()) || mediaPlaying() !== reportedPlaying || complete() !== reportedComplete || JSON.stringify(fontFailures()) !== reportedFonts || (!holdBulk && continuationDue()) || deferred.size > 0 || records.length > 0 || overflow || adoptedDirty || waapiDirty || valueStale.length > 0 || Object.values(dirty).some(set => set.size > 0);
     // Credit long-poll. The delta is taken in the wake microtask, right after our
     // capture-phase listener or MutationObserver callback, so an echo does not
     // wait for the page's own handlers to finish their task. A change flagged
     // between drains (input event, scroll, load) resolves immediately.
     const waitDrain = (ms, holdBulk = false) => new Promise((resolve, reject) => {
+      clearTimeout(pushTimer); pushTimer = 0;
       let settled = false;
       const finish = () => { if (settled) return; settled = true; try { resolve(drain(holdBulk)); } catch (error) { reject(error); } };
       if (changed(holdBulk)) return finish();
@@ -4044,6 +4278,10 @@ export function installMirror2(sanitizeMirrorCss, fontRequirements = nativeFontR
       }
       return null;
     };
-    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuation !== null || deferred.size > 0 || records.length > 0 || overflow });
+    const videoLayers = id => {
+      const node = nodes.get(id);
+      return node?.isConnected && kindOf.get(id) === 'tile' && node.namespaceURI === HTML && node.localName === 'video' ? layersOver(node) : [];
+    };
+    return Object.freeze({ sheetChanged, dispose, snapshot, visited, drain, resetTargets, waitDrain, wake, flushAll, sanitize, sheetKeys, usedCss, usedSelectors, fullSheet, markClosedHost, reveal, customCandidates, closedChecked, activeFontKeys, loaded, loadedCount, nearImages, frameAreas, preview, transcode, imagePixels, sprite, idOfNode, frameOrigin, activeForeign, opaqueBoxes, videoLayers, regionShape, measureRegion, regionBoxes, mediaNode, elementPixels, coveredBy, point, hitCheck, asSeen, requireSeen, menuOff, menuResult, activeTarget, ancestry, focus, blur, set, select, scrollTo, protect, textCoverage, textCodePoints, pending: () => continuationDue() || deferred.size > 0 || records.length > 0 || overflow });
   }
 }

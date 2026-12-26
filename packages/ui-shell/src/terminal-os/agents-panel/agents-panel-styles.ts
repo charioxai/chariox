@@ -93,5 +93,5 @@ export const agentsPanelStyles = `
 .terminal-os .agents-new-room { flex: none; color: var(--ink); }
 .terminal-os .agents-list-wrap { position: relative; display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .terminal-os .agents-scroll-thumb { position: absolute; top: 0; right: calc(var(--density-pad-block) / 2); width: var(--density-pad-block); border-radius: var(--density-radius); background: color-mix(in srgb, var(--muted) 52%, transparent); pointer-events: none; opacity: 0; transition: opacity var(--desk-slide-duration) ease; }
-.terminal-os .agents-scroll-thumb[data-scrolling="true"] { opacity: 1; transition: opacity calc(var(--desk-slide-duration) / 3) ease; }
+.terminal-os .agents-scroll-thumb[data-scrolling="true"] { opacity: 1; will-change: transform, opacity; transition: opacity calc(var(--desk-slide-duration) / 3) ease; }
 `

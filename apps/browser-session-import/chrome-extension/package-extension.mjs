@@ -1,11 +1,20 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import {copyFile,mkdir,readFile,writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
+import {createRequire} from 'node:module';
 import path from 'node:path';
-import {fileURLToPath} from 'node:url';
+import {fileURLToPath,pathToFileURL} from 'node:url';
 import {defaultControlPlaneUrl} from '../../../scripts/lib/default-control-plane-url.mjs';
 
 const repository = fileURLToPath(new URL('../../..',import.meta.url));
 const extensionSource = fileURLToPath(new URL('.',import.meta.url));
+
+export async function loadTypeScriptModule(modulePath = process.env.TYPESCRIPT_MODULE) {
+  const target = modulePath || pathToFileURL(createRequire(import.meta.url).resolve('typescript')).href;
+  const loaded = await import(target);
+  return loaded.default ?? loaded;
+}
 
 // The hosted View that may talk to the extension is the build's connected service:
 // the kernel client's default unless the build names another one.
@@ -38,11 +47,15 @@ export async function packageChromeExtension(output,typescript,{extensionPublicK
     await writeFile(path.join(importTarget,file),source.replaceAll(
       '../../packages/kernel-client/src/browser-import-requests.ts',
       '../../packages/kernel-client/src/browser-import-requests.js').replaceAll(
+      '../../packages/kernel-client/dist/browser-import-requests.js',
+      '../../packages/kernel-client/src/browser-import-requests.js').replaceAll(
       '../../packages/kernel-client/src/browser-relay-crypto.ts',
+      '../../packages/kernel-client/src/browser-relay-crypto.js').replaceAll(
+      '../../packages/kernel-client/dist/browser-relay-crypto.js',
       '../../packages/kernel-client/src/browser-relay-crypto.js'));
   }
   for (const file of ['browser-import-requests.ts','browser-relay-crypto.ts','kernel-transport-frames.ts',
-    'relay-frame-transport.ts']) {
+    'relay-frame-transport.ts','terminal-output-wire.ts']) {
     const source = await readFile(path.join(repository,'packages/kernel-client/src',file),'utf8');
     const compiled = typescript.transpileModule(source,{compilerOptions:{
       module:typescript.ModuleKind.ES2022,target:typescript.ScriptTarget.ES2022,
@@ -72,10 +85,9 @@ export function extensionIdForPublicKey(value) {
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [output,flag,controlPlaneUrl]=process.argv.slice(2);
-  const compiler = process.env.TYPESCRIPT_MODULE;
-  if (!output || !compiler || (flag!==undefined && (flag!=='--control-plane-url' || !controlPlaneUrl))) {
-    throw new Error('set TYPESCRIPT_MODULE and pass an absolute output directory [--control-plane-url URL]');
+  if (!output || (flag!==undefined && (flag!=='--control-plane-url' || !controlPlaneUrl))) {
+    throw new Error('pass an absolute output directory [--control-plane-url URL]');
   }
-  await packageChromeExtension(output,(await import(compiler)).default,
+  await packageChromeExtension(output,await loadTypeScriptModule(),
     {extensionPublicKey:process.env.CHARIOX_BROWSER_IMPORT_EXTENSION_PUBLIC_KEY,controlPlaneUrl});
 }

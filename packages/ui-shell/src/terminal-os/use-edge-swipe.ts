@@ -73,6 +73,7 @@ export function useEdgeSwipe(
       if (controls) {
         controls.style.removeProperty("transition")
         controls.style.removeProperty("opacity")
+        delete controls.dataset.homeDragging
       }
       if (home) delete home.dataset.homeDragging
       if (dock) delete dock.dataset.homeDragging
@@ -139,6 +140,7 @@ export function useEdgeSwipe(
           // Pre-warm Desk and promote the active window on touchstart so the first upward touchmove paints immediately (Row 1394).
           if (targets.home) targets.home.dataset.homeDragging = "true"
           targets.frame.dataset.homeDragging = "true"
+          if (targets.controls) targets.controls.dataset.homeDragging = "true"
           drag = {
             home: targets.home,
             frame: targets.frame,
@@ -177,6 +179,7 @@ export function useEdgeSwipe(
           drag.engaged = true
           if (drag.home) drag.home.dataset.homeDragging = "true"
           drag.frame.dataset.homeDragging = "true"
+          if (drag.controls) drag.controls.dataset.homeDragging = "true"
           drag.frame.style.transition = "none"
           drag.frame.style.transformOrigin = "50% 100%"
           if (drag.controls) drag.controls.style.transition = "none"

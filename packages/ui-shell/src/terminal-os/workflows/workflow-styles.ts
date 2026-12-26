@@ -20,6 +20,8 @@ export const workflowStyles = `
 .terminal-os .workflow-inspector-head button:hover { background: var(--surface-hover); color: var(--ink); }
 .terminal-os .workflow-inspector-body { min-height: 0; padding: calc(var(--density-gap) * 1.5); overflow: auto; }
 .terminal-os .workflow-inspector.workflow-settings-inspector { width: min(var(--workflow-settings-width), 45%); min-width: 0; container: workflow-settings / inline-size; }
+.terminal-os .shell > .link-developer-tool { position: fixed; z-index: calc(var(--z-toast) + var(--z-modal)); top: var(--system-row-h); right: 0; bottom: 0; width: min(var(--workflow-settings-width), 100vw); }
+@media (max-width: 700px) { .terminal-os .shell > .link-developer-tool { inset: calc(var(--system-row-h) + env(safe-area-inset-top)) 0 0; z-index: calc(var(--z-toast) * 3 + var(--z-sidebar)); width: auto; border-left: 0; } }
 .terminal-os .workflow-inspector-head button .icon { width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); }
 .terminal-os .workflow-settings-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--density-gap); margin: var(--density-gap) 0 var(--density-pad-block); }
 .terminal-os .workflow-settings-stats > div { display: flex; align-items: center; gap: var(--density-pad-block); }
@@ -56,9 +58,9 @@ export const workflowStyles = `
 .terminal-os .room-view-surface.view-drop-target > .room-view-header { background: var(--pane-active-header-surface); }
 .terminal-os .window-list-overlay { background: var(--sheet-shade); backdrop-filter: blur(var(--density-gap)) saturate(.88); }
 .terminal-os .service-window-overview { background: color-mix(in srgb, var(--chrome) 54%, transparent); }
-.terminal-os .workflow-settings input[type="checkbox"] { appearance: none; -webkit-appearance: none; box-sizing: border-box; display: inline-grid; place-items: center; flex: 0 0 auto; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); margin: 0; border: var(--rule); border-color: color-mix(in srgb, var(--line) 80%, var(--ink)); border-radius: var(--density-pad-block); background: var(--panel); cursor: var(--cursor-pointer); }
+.terminal-os .workflow-settings input[type="checkbox"] { appearance: none; -webkit-appearance: none; box-sizing: border-box; display: inline-grid; place-items: center; flex: 0 0 auto; width: var(--nav-compact-icon-size); height: var(--nav-compact-icon-size); margin: 0; padding: 0; border: var(--rule); border-color: color-mix(in srgb, var(--line) 80%, var(--ink)); border-radius: var(--density-pad-block); background: var(--panel); cursor: var(--cursor-pointer); }
 .terminal-os .workflow-settings input[type="checkbox"]:is(:checked, :indeterminate) { border-color: var(--accent); background: var(--accent); }
-.terminal-os .workflow-settings input[type="checkbox"]:checked:not(:indeterminate)::after { content: ""; width: var(--density-pad-block); height: var(--density-gap); border-right: calc(var(--density-pad-block) / 2) solid var(--paper); border-bottom: calc(var(--density-pad-block) / 2) solid var(--paper); transform: rotate(40deg) translateY(-10%); }
+.terminal-os .workflow-settings input[type="checkbox"]:checked:not(:indeterminate)::after { content: ""; width: var(--density-pad-block); height: var(--density-gap); border-right: calc(var(--density-pad-block) / 2) solid var(--paper); border-bottom: calc(var(--density-pad-block) / 2) solid var(--paper); transform: translate(-8%, -14%) rotate(42deg); }
 .terminal-os .workflow-settings input[type="checkbox"]:indeterminate::after { content: ""; width: var(--density-gap); height: calc(var(--density-pad-block) / 2); border-radius: calc(var(--density-pad-block) / 4); background: var(--paper); }
 .terminal-os .workflow-settings input[type="checkbox"]:disabled { opacity: .5; cursor: var(--cursor-default); background: color-mix(in srgb, var(--ink) 6%, var(--panel)); }
 .terminal-os .workflow-settings input[type="checkbox"]:is(:checked, :indeterminate):disabled { background: var(--accent); }

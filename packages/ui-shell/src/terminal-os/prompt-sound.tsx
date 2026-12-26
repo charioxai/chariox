@@ -68,6 +68,10 @@ export interface PromptSoundProps {
   readonly isDictating?: boolean | undefined
   /** True while a live voice conversation owns the voice feed; suspends read-aloud without changing the person's mute choice. */
   readonly suspended?: boolean | undefined
+  /** Current speaker output state of an active live voice conversation (`null` when no live Talk is active). */
+  readonly liveTalkSpeaker?: boolean | null | undefined
+  /** Controls the active live voice conversation's speaker output without altering stored read-aloud mute preference. */
+  readonly liveTalkSpeakerControlRef?: MutableRefObject<((speaker: boolean) => void) | null> | undefined
   /** Invoked immediately after speech onset interrupts active TTS playback. */
   readonly onBargeIn?: ((handoff: BargeInHandoff) => void) | undefined
 }
@@ -86,6 +90,8 @@ const PromptSound = memo(function PromptSound({
   speakerBridgeRef,
   isDictating = false,
   suspended = false,
+  liveTalkSpeaker = null,
+  liveTalkSpeakerControlRef,
   onBargeIn,
 }: PromptSoundProps) {
   const soundKey = useMemo(() => promptSoundKey(principal), [principal])
@@ -332,7 +338,14 @@ const PromptSound = memo(function PromptSound({
     })
   }
 
+  const controlsLiveTalk = liveTalkSpeaker !== null && Boolean(liveTalkSpeakerControlRef?.current)
+  const displayedMuted = controlsLiveTalk ? !liveTalkSpeaker : muted
+
   const toggle = () => {
+    if (liveTalkSpeaker !== null && liveTalkSpeakerControlRef?.current) {
+      liveTalkSpeakerControlRef.current(!liveTalkSpeaker)
+      return
+    }
     const nextMuted = !muted
     mutedRef.current = nextMuted
     setMuted(nextMuted)
@@ -359,15 +372,15 @@ const PromptSound = memo(function PromptSound({
   return <>
     <PromptIconButton
       ref={button}
-      className={`${muted ? " muted" : ""}`}
+      className={`${displayedMuted ? " muted" : ""}`}
       data-action="toggle-mute"
-      data-tooltip={muted ? "Unmute" : "Mute"}
-      aria-label={muted ? "Unmute" : "Mute"}
-      aria-pressed={muted}
+      data-tooltip={displayedMuted ? "Unmute" : "Mute"}
+      aria-label={displayedMuted ? "Unmute" : "Mute"}
+      aria-pressed={displayedMuted}
       onClick={toggle}
     >
       <svg className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
-        <path d="M3 9h4l5-4v14l-5-4H3z" /><path d={muted ? "m16 9 5 6m0-6-5 6" : "M16 8q5 4 0 8m2-11q8 7 0 14"} />
+        <path d="M3 9h4l5-4v14l-5-4H3z" /><path d={displayedMuted ? "m16 9 5 6m0-6-5 6" : "M16 8q5 4 0 8m2-11q8 7 0 14"} />
       </svg>
     </PromptIconButton>
     {menuKernel && button.current ? (

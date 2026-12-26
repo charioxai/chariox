@@ -1,10 +1,12 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { createBrokerImapClient } from './broker-transport.mjs';
 import { computeOccurrenceId } from './canonical.mjs';
 import { parseMimeWithMailparser, resolveThreadId } from './html-sanitize.mjs';
 import { filterUserLabels } from './imap-keywords.mjs';
-import { classifyMailAuthError } from './oauth-setup.mjs';
+import { classifyMailAuthError, isSignInEndedCode, signInEndedNotice, signInNoticeId } from './oauth-setup.mjs';
 
 // Captured at module load outside any RPC call scope so coalesced follow-up syncs,
 // IDLE loops, and post-insert mail_received emissions do not inherit an earlier
@@ -240,7 +242,8 @@ export class MailSyncEngine {
     }
     const startBindingId = account.vaultBindingId || '';
     const startedAtMs = Date.now();
-    this.db.setAccountStatus(accountId, 'syncing', null);
+    const wasSignInEnded = account.status === 'error' && isSignInEndedCode(account.lastErrorCode);
+    this.db.setAccountStatus(accountId, 'syncing', wasSignInEnded ? account.lastErrorCode : null);
     this.onChange('sync_started', { accountId });
 
     let client = null;
@@ -289,7 +292,18 @@ export class MailSyncEngine {
       const flushedOps = Number(flushResult.attempted ?? 0);
       const deferredOps = Number(flushResult.deferredOps ?? 0);
       if (deferredOps > 0 || (!onlyFolder && flushedOps > 0 && Date.now() >= budgetDeadlineMs)) {
+        if (startBindingId) this.db.markBindingVerified(accountId, startBindingId);
         this.db.setAccountStatus(accountId, 'connected', null);
+        if ((account.status !== 'connected' || account.lastErrorCode) && typeof this.notifications?.clear === 'function') {
+          Promise.resolve(this.notifications.clear([signInNoticeId(accountId)])).catch(() => {});
+        }
+        if (startBindingId && account.verifiedBindingId !== startBindingId) {
+          try {
+            this.onReconnect(accountId);
+          } catch {
+            // ignore
+          }
+        }
         this.onChange('sync_completed', { accountId, newMessages: 0, purged: 0 });
         keepClient = this.#isBindingCurrent(accountId, startBindingId) && client.usable === true;
         return {
@@ -397,7 +411,18 @@ export class MailSyncEngine {
         }
       }
 
+      if (startBindingId) this.db.markBindingVerified(accountId, startBindingId);
       this.db.setAccountStatus(accountId, 'connected', null);
+      if ((account.status !== 'connected' || account.lastErrorCode) && typeof this.notifications?.clear === 'function') {
+        Promise.resolve(this.notifications.clear([signInNoticeId(accountId)])).catch(() => {});
+      }
+      if (startBindingId && account.verifiedBindingId !== startBindingId) {
+        try {
+          this.onReconnect(accountId);
+        } catch {
+          // ignore
+        }
+      }
       this.onChange('sync_completed', { accountId, newMessages: totalNew, purged: totalPurged });
       keepClient = this.#isBindingCurrent(accountId, startBindingId) && client.usable === true;
       return {
@@ -428,7 +453,25 @@ export class MailSyncEngine {
       const typedCode = isAuthFailure
         ? classified.code
         : (err?.code || 'SYNC_FAILED');
-      this.db.setAccountStatus(accountId, 'error', typedCode);
+      const latest = this.db.getAccount(accountId);
+      const alreadyEnded = wasSignInEnded || isSignInEndedCode(latest?.lastErrorCode);
+      const persistedCode =
+        !isAuthFailure && wasSignInEnded && isSignInEndedCode(account.lastErrorCode)
+          ? account.lastErrorCode
+          : typedCode;
+      if (isSignInEndedCode(typedCode)) this.db.clearBindingVerified(accountId);
+      this.db.setAccountStatus(accountId, 'error', persistedCode);
+      if (isSignInEndedCode(typedCode) && !alreadyEnded && typeof this.notifications?.raise === 'function') {
+        try {
+          await this.notifications.raise(signInEndedNotice(account, typedCode));
+        } catch (notifyErr) {
+          this.log?.write?.(
+            'warn',
+            'sign-in ended notification raise failed',
+            JSON.stringify({ accountId, error: notifyErr?.message ?? String(notifyErr) }),
+          );
+        }
+      }
       this.onChange('sync_failed', { accountId, code: typedCode });
       this.log?.write?.(
         'warn',
@@ -738,13 +781,23 @@ export class MailSyncEngine {
       while (!state.stopped) {
         const account = this.db.getAccount(accountId);
         if (!account) break;
-        const client = this.createImapClient(account);
+        const idleBindingId = account.vaultBindingId || '';
+        const client = this.createImapClient(account, {
+          expectedBindingId: idleBindingId || null,
+        });
         state.client = client;
         try {
           client.on('error', () => {
             // Reconnect handled by loop catch/finally.
           });
           await client.connect();
+          if (idleBindingId) this.db.markBindingVerified(accountId, idleBindingId);
+          if (account.status !== 'connected' || account.lastErrorCode) {
+            this.db.setAccountStatus(accountId, 'connected', null);
+            if (typeof this.notifications?.clear === 'function') {
+              Promise.resolve(this.notifications.clear([signInNoticeId(accountId)])).catch(() => {});
+            }
+          }
           state.backoffMs = initialBackoffMs;
           try {
             this.onReconnect(accountId);

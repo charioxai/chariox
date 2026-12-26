@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 /**
  * Chariox Mail — App View Coordinator (M3)
  * Clean wiring only: connects `window.chariox` (`chariox.call`, `chariox.changes`,
@@ -1455,12 +1457,30 @@ if (window.chariox?.view?.initialDraft) {
   handleHandoffRestore(window.chariox.view.initialDraft);
 }
 
+let resolveInitialLoad;
+const initialLoad = new Promise((resolve) => {
+  resolveInitialLoad = resolve;
+});
+
+async function openSignInForAccount({ accountId = null, email = null } = {}) {
+  await initialLoad;
+  const account =
+    (accountId && state.accounts.find((a) => a.id === accountId)) ||
+    (email && state.accounts.find((a) => String(a.email).toLowerCase() === String(email).toLowerCase())) ||
+    null;
+  if (account) settings.open(state, 'setup', { account });
+  else if (email) settings.open(state, 'setup', { email });
+  else settings.open(state, 'setup');
+}
+
 if (window.chariox?.onNavigate) {
   window.chariox.onNavigate((nav) => {
     if (nav.route === 'compose') {
       composer.open(state, { mode: 'new' });
-    } else if (nav.route === 'message' && nav.params?.messageId) {
-      void openConversation({ id: nav.params.messageId });
+    } else if ((nav.route === '/item' && nav.params?.action === 'sign_in') || nav.route === 'sign_in') {
+      void openSignInForAccount({ accountId: nav.params?.accountId ?? null, email: nav.params?.email ?? null });
+    } else if ((nav.route === '/item' || nav.route === 'message') && nav.params?.messageId) {
+      void initialLoad.then(() => openConversation({ id: nav.params.messageId }));
     } else if (nav.route === 'outbox') {
       composer.openOutbox(state.outboxPending);
     } else if (nav.route === 'settings') {
@@ -1584,6 +1604,8 @@ if (typeof window !== 'undefined') {
 }
 
 applyDocumentTokens();
-void refreshAll().then(() => {
-  void startChangeFeedLoop();
-});
+void refreshAll()
+  .finally(() => resolveInitialLoad())
+  .then(() => {
+    void startChangeFeedLoop();
+  });

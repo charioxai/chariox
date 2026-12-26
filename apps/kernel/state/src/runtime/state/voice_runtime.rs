@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Kernel voice requests: spoken output, hidden-agent answer synthesis, and capability discovery.
 use super::*;
 use crate::history::HistoryEvent;
@@ -391,6 +393,118 @@ impl KernelRuntimeState {
 
     pub fn voice_conversations(&self) -> &Arc<crate::voice::conversation::VoiceConversations> {
         &self.owned.voice_conversations
+    }
+
+    /// Mirrors one live-voice conversation caption into the focused agent's pane history and live
+    /// terminal stream so spoken turns appear live in the pane alongside typed turns.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_voice_conversation_caption(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        conversation_id: &str,
+        turn_prompt_id: &str,
+        line: u64,
+        speaker: crate::local::VoiceCaptionSpeaker,
+        full_text: &str,
+        delta_text: &str,
+    ) {
+        if full_text.trim().is_empty() {
+            return;
+        }
+        let merge_key = format!("voice:{conversation_id}:{line}");
+        let provider_run_id = format!("voice:{conversation_id}");
+        let (kind, entry) = match speaker {
+            crate::local::VoiceCaptionSpeaker::Person => {
+                let mut entry = crate::history::SessionHistoryEntry::user_prompt(
+                    session_id,
+                    "voice-conversation",
+                    agent_id,
+                    full_text,
+                );
+                entry.merge_key = Some(merge_key.clone());
+                (crate::terminal::TerminalOutputKind::PromptEcho, entry)
+            }
+            crate::local::VoiceCaptionSpeaker::Voice => (
+                crate::terminal::TerminalOutputKind::ProviderOutput,
+                crate::history::SessionHistoryEntry::provider_output(
+                    session_id,
+                    &provider_run_id,
+                    Some(agent_id),
+                    crate::terminal::TerminalOutputKind::ProviderOutput,
+                    Some(merge_key.clone()),
+                    full_text,
+                ),
+            ),
+        };
+        let stored = self.owned.upsert_operational_history_row_with_prompt(
+            &entry,
+            &merge_key,
+            Some(turn_prompt_id),
+        );
+        if delta_text.is_empty() {
+            return;
+        }
+        self.owned.fan_out_terminal_outputs(
+            session_id,
+            vec![
+                super::prompt_transcript_owned_state::TerminalOutputBatchAppend {
+                    provider_run_id,
+                    agent_id: Some(agent_id.to_owned()),
+                    kind,
+                    merge_key: Some(merge_key),
+                    sequence: stored.map(|event| event.sequence),
+                    prompt: None,
+                    bytes: delta_text.as_bytes().to_vec(),
+                },
+            ],
+        );
+    }
+
+    /// Marks one mirrored live-voice turn as completed so the pane clears its live writing badge
+    /// once the agent finishes speaking or the live talk ends.
+    pub fn settle_voice_conversation_turn(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        conversation_id: &str,
+        turn_prompt_id: &str,
+    ) {
+        let provider_run_id = format!("voice:{conversation_id}");
+        let settled_at_ms = crate::session::unix_epoch_ms();
+        let _ = self
+            .owned
+            .operational_history_store
+            .append_prompt_settlement(
+                self.owned.history_archive_enabled(),
+                session_id,
+                agent_id,
+                turn_prompt_id,
+                Some(&provider_run_id),
+                settled_at_ms,
+                "completed",
+                None,
+            );
+        let recipients = self
+            .owned
+            .attachment_store
+            .list_session_attachment_ids(session_id);
+        let recipients =
+            self.owned
+                .agent_trace_recipient_attachment_ids(session_id, Some(agent_id), recipients);
+        let recipients =
+            self.owned
+                .with_metaagent_trace_recipient_ids(session_id, Some(agent_id), recipients);
+        self.owned
+            .terminal_stream
+            .record_assistant_message_completion(
+                session_id,
+                &provider_run_id,
+                Some(agent_id),
+                recipients,
+                turn_prompt_id,
+                settled_at_ms,
+            );
     }
 
     pub fn dictation_service(&self) -> Arc<crate::dictation::DictationService> {

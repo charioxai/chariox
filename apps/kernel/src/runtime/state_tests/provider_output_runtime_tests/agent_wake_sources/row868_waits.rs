@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 868: the kernel tracks an agent's long work whichever way the agent chose to wait.
 //! Path 2: the agent hands over the PID of a command its shell started; path 3: it declares a
 //! wait the kernel cannot see; path 4: the turn-end net finds a command still below the
@@ -924,4 +926,178 @@ time.sleep(60)
         identity::signal_tree(provider_pid, start, libc::SIGKILL);
     }
     let _ = provider.wait();
+}
+
+/// A stand-in for OpenCode 2 and the `opencode-pty daemon` it starts with the first command and
+/// keeps: the daemon leads its own session, directly below the provider or, `detached`, below
+/// nobody. `busy` leaves one command below the daemon and one that lost its parent (`nohup &`).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct OpenCodeHelper {
+    provider: std::process::Child,
+    run: String,
+    helper: u32,
+    /// The command below the daemon and the one that lost its parent.
+    commands: Vec<u32>,
+    _folder: crate::test_support::TestWorktree,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl OpenCodeHelper {
+    fn start(name: &str, detached: bool, busy: bool) -> Self {
+        let folder = crate::test_support::TestWorktree::new(name);
+        let at = folder.path();
+        // `sh` under the daemon's name runs the script called `daemon`: the same first words.
+        std::os::unix::fs::symlink("/bin/sh", at.join("opencode-pty")).unwrap();
+        std::fs::write(
+            at.join("daemon"),
+            "if [ -e busy ]; then sh -c 'sleep 60; :' & echo $! > below.pid; fi\n\
+             echo $$ > helper.pid\nread _\n",
+        )
+        .unwrap();
+        std::fs::write(
+            at.join("provider.py"),
+            r#"
+import os, subprocess, sys, time
+os.mkfifo("idle")
+subprocess.Popen([os.getcwd() + "/opencode-pty", "daemon", "--runtime-dir", os.getcwd(), "--name", "n"],
+                 stdin=os.open("idle", os.O_RDWR), start_new_session=True)
+if os.path.exists("busy"):
+    subprocess.run(["sh", "-c", "nohup sleep 60 >/dev/null 2>&1 & echo $! > left.pid"])
+if sys.argv[1] == "stays":
+    time.sleep(60)
+"#,
+        )
+        .unwrap();
+        if busy {
+            std::fs::write(at.join("busy"), "").unwrap();
+        }
+        // A folder of its own names the run: what an earlier stand-in left is not this one's.
+        let run = at.file_name().unwrap().to_string_lossy().into_owned();
+        let mut cmd = std::process::Command::new("python3");
+        cmd.args(["provider.py", if detached { "ends" } else { "stays" }])
+            .current_dir(at)
+            .env("CHARIOX_PROVIDER_RUN_ID", &run);
+        crate::provider::process_owner::stamp(&mut cmd);
+        let mut provider = cmd.spawn().expect("python3 starts");
+        if detached {
+            provider.wait().unwrap();
+        }
+        // Each is the program it will be, not the copy of its parent it is for a moment.
+        let started = |file: &str, words: &str| -> u32 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let pid = std::fs::read_to_string(at.join(file))
+                    .ok()
+                    .and_then(|text| text.trim().parse::<u32>().ok());
+                if let Some(pid) =
+                    pid.filter(|pid| adopted::identity::arguments(*pid).join(" ").contains(words))
+                {
+                    return pid;
+                }
+                assert!(std::time::Instant::now() < deadline, "{file} is not there");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let helper = started("helper.pid", "opencode-pty daemon");
+        let commands = if busy {
+            vec![
+                started("below.pid", "sleep 60; :"),
+                started("left.pid", "sleep 60"),
+            ]
+        } else {
+            Vec::new()
+        };
+        Self {
+            provider,
+            run,
+            helper,
+            commands,
+            _folder: folder,
+        }
+    }
+
+    fn provider_pids(&self) -> std::collections::BTreeSet<u32> {
+        std::collections::BTreeSet::from([self.provider.id()])
+    }
+
+    fn left_running(&self) -> Vec<adopted::Background> {
+        adopted::left_running(
+            &self.run,
+            crate::provider::process_owner::current_marker().as_deref(),
+            "opencode",
+            &self.provider_pids(),
+            &Default::default(),
+        )
+    }
+
+    fn handed_over(&self, pid: u32) -> Result<adopted::Background, String> {
+        adopted::handed_over(
+            pid,
+            &self.run,
+            crate::provider::process_owner::current_marker().as_deref(),
+            "opencode",
+            &self.provider_pids(),
+        )
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl Drop for OpenCodeHelper {
+    fn drop(&mut self) {
+        for pid in self.commands.iter().copied().chain([self.helper]) {
+            if let Some(stat) = adopted::identity::stat(pid) {
+                adopted::identity::signal_tree(pid, stat.start_ticks, libc::SIGKILL);
+            }
+        }
+        let _ = self.provider.kill();
+        let _ = self.provider.wait();
+    }
+}
+
+/// Row 2319: OpenCode 2 keeps the daemon that runs its commands, so an agent that ran one command
+/// showed "Waiting on …/opencode-pty daemon" for good, and the daemon's end started a turn.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn row2319_the_daemon_opencode_keeps_for_its_commands_is_no_command() {
+    for detached in [false, true] {
+        let opencode = OpenCodeHelper::start("row2319-idle", detached, false);
+        let found = opencode.left_running();
+        assert!(
+            found.is_empty(),
+            "detached {detached}: the agent left nothing running: {found:?}"
+        );
+        let refused = opencode
+            .handed_over(opencode.helper)
+            .expect_err("the daemon is not the agent's to hand over");
+        assert!(
+            refused.contains("provider's own process"),
+            "detached {detached}: {refused}"
+        );
+    }
+}
+
+/// Row 2319: what the agent did leave running still counts, once each, also below the daemon.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn row2319_commands_left_running_beside_and_below_opencodes_daemon_still_count() {
+    for detached in [false, true] {
+        let opencode = OpenCodeHelper::start("row2319-busy", detached, true);
+        let found: std::collections::BTreeSet<u32> = opencode
+            .left_running()
+            .iter()
+            .map(|background| background.pid)
+            .collect();
+        assert_eq!(
+            found,
+            opencode.commands.iter().copied().collect(),
+            "detached {detached}: the two commands, each once, and not the daemon {}",
+            opencode.helper
+        );
+        for pid in &opencode.commands {
+            assert_eq!(
+                opencode.handed_over(*pid).map(|command| command.pid),
+                Ok(*pid)
+            );
+        }
+    }
 }

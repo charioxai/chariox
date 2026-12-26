@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import path from "node:path"
@@ -49,11 +51,11 @@ with tempfile.TemporaryDirectory(prefix='hiddeninput-pty-', dir=state_root) as s
             read_until(b'@ ')
             if command == 'run':
                 os.write(master, b'provider setup-token claude --run\r')
-                read_until(b'fixture-login')
+                read_until(b'claude setup-token started')
                 os.write(master, b'provider login-input fixture-login\r')
                 read_until(b'login input: ')
             else:
-                text = {'credential':'credential set synthetic', 'cancel':'credential set synthetic', 'setup':'provider setup-token claude'}[command]
+                text = {'credential':'credential set synthetic', 'cancel':'credential set synthetic', 'setup':'provider setup-token claude --paste'}[command]
                 os.write(master, text.encode() + b'\r')
                 read_until(b'credential synthetic: ' if command in ['credential', 'cancel'] else b'Claude setup token for default: ')
         else: read_until(b'HIDDEN_READY')

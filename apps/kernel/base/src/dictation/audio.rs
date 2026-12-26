@@ -406,24 +406,6 @@ pub fn split_pause_segments(samples: &[f32]) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// Merges adjacent `(start, end)` spans that share the same detected language into maximal
-/// contiguous `(start, end, language)` runs. A monolingual utterance collapses to a single run.
-pub fn merge_same_language_spans(
-    spans: &[(usize, usize)],
-    languages: &[String],
-) -> Vec<(usize, usize, String)> {
-    debug_assert_eq!(spans.len(), languages.len());
-    let mut merged: Vec<(usize, usize, String)> = Vec::new();
-    for (&(start, end), lang) in spans.iter().zip(languages.iter()) {
-        if let Some(last) = merged.last_mut().filter(|last| last.2 == *lang) {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end, lang.clone()));
-        }
-    }
-    merged
-}
-
 /// Wraps a split segment in `pad_samples` of leading and trailing silence.
 pub fn pad_segment_silence(slice: &[f32], pad_samples: usize) -> Vec<f32> {
     if pad_samples == 0 {

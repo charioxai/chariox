@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Row 1248: live voice conversations through the router: who may start one and what an unknown one answers.
 use crate::error::DaemonError;
 use crate::local::test_support::LocalRouterTestHarness;
@@ -643,4 +645,175 @@ fn locking_device_screen_ends_device_screen_voice_conversation_and_read_aloud_bu
             },
         },
     ));
+}
+
+#[test]
+fn incoming_phone_call_ends_device_screen_voice_conversation_but_keeps_remote_owners() {
+    use crate::calls::watcher::ModemSignal;
+
+    let temp = crate::test_temp_dir::TestTempDir::new("voice-conversation-call-cancel");
+    let harness = unlocked_vault_harness(&temp);
+    let (session_id, agent_id) = owners_room(&harness);
+
+    let phone_thumbprint = "phone-screen-call-cancel-thumbprint";
+    harness
+        .runtime_state()
+        .device_services()
+        .record_device_screen_thumbprint(phone_thumbprint);
+    let mut phone_caller = crate::runtime::command::KernelCaller::default()
+        .with_connection_class(crate::local::KernelConnectionClass::Terminal);
+    phone_caller.public_key_thumbprint = Some(phone_thumbprint.into());
+
+    let state = harness.runtime_state();
+    let reconcile = |signal| {
+        let state = state.clone();
+        harness.block_on_test_task(async move { state.reconcile_calls(signal).await });
+    };
+    reconcile(ModemSignal::Modems);
+
+    // 1. Device-screen Talk ends as soon as an incoming phone call rings.
+    let LocalDaemonResponse::VoiceConversation {
+        result: VoiceConversationResult::Conversation { conversation: talk },
+    } = harness
+        .dispatch_with_caller(
+            LocalDaemonRequest::VoiceConversation(VoiceConversationRequest {
+                command: start(&session_id, &agent_id),
+            }),
+            phone_caller,
+        )
+        .unwrap()
+    else {
+        panic!("expected device-screen talk");
+    };
+    let _talk_watch = watched(&harness, &talk.conversation_id);
+
+    let (modem, _) = state.calls().test_parts();
+    let call = modem.simulate_incoming_call("0", "+491705550199").unwrap();
+    reconcile(ModemSignal::Calls);
+    assert!(
+        harness
+            .runtime_state()
+            .voice_conversations()
+            .list(crate::session::DEFAULT_LOCAL_USER_ID)
+            .is_empty(),
+        "device-screen voice conversation must end when an incoming phone call rings"
+    );
+    modem.remote_hangup("0", &call.id).unwrap();
+    reconcile(ModemSignal::Calls);
+
+    // 2. Remote owner's Talk (e.g. desktop web viewer) survives a phone call on the device.
+    let LocalDaemonResponse::VoiceConversation {
+        result:
+            VoiceConversationResult::Conversation {
+                conversation: remote_talk,
+            },
+    } = harness
+        .dispatch_from_another_machine(LocalDaemonRequest::VoiceConversation(
+            VoiceConversationRequest {
+                command: start(&session_id, &agent_id),
+            },
+        ))
+        .unwrap()
+    else {
+        panic!("expected remote talk");
+    };
+    let _remote_watch = watched(&harness, &remote_talk.conversation_id);
+    let call2 = modem.simulate_incoming_call("0", "+491705550198").unwrap();
+    reconcile(ModemSignal::Calls);
+    let open = harness
+        .runtime_state()
+        .voice_conversations()
+        .list(crate::session::DEFAULT_LOCAL_USER_ID);
+    assert_eq!(
+        open.iter()
+            .map(|c| c.conversation_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![remote_talk.conversation_id.as_str()],
+        "remote owner's voice conversation must survive a phone call on the device"
+    );
+    modem.remote_hangup("0", &call2.id).unwrap();
+    reconcile(ModemSignal::Calls);
+    let _ = harness.dispatch_from_another_machine(LocalDaemonRequest::VoiceConversation(
+        VoiceConversationRequest {
+            command: VoiceConversationCommand::End {
+                conversation_id: remote_talk.conversation_id,
+            },
+        },
+    ));
+}
+
+#[test]
+fn live_voice_captions_mirror_into_agent_pane_and_settle_cleanly() {
+    let temp = crate::test_temp_dir::TestTempDir::new("voice-conversation-pane-mirror");
+    let harness = unlocked_vault_harness(&temp);
+    let (session_id, agent_id) = owners_room(&harness);
+    let state = harness.runtime_state();
+
+    state.record_voice_conversation_caption(
+        &session_id,
+        &agent_id,
+        "vc-mirror-1",
+        "voice:vc-mirror-1:t1",
+        1,
+        crate::local::VoiceCaptionSpeaker::Person,
+        "Check the test log and tell me if it passed.",
+        "Check the test log and tell me if it passed.",
+    );
+    state.record_voice_conversation_caption(
+        &session_id,
+        &agent_id,
+        "vc-mirror-1",
+        "voice:vc-mirror-1:t1",
+        2,
+        crate::local::VoiceCaptionSpeaker::Voice,
+        "All fourteen checks passed cleanly.",
+        "All fourteen checks passed cleanly.",
+    );
+    state.settle_voice_conversation_turn(
+        &session_id,
+        &agent_id,
+        "vc-mirror-1",
+        "voice:vc-mirror-1:t1",
+    );
+
+    let LocalDaemonResponse::SessionHistoryOutline { agents, .. } = harness
+        .dispatch(LocalDaemonRequest::GetSessionHistoryOutline(
+            crate::local::GetSessionHistoryOutlineRequest {
+                session_id: session_id.clone(),
+                after_sequence: None,
+                include_prefetched_content: false,
+                agent_ids: Some(vec![agent_id.clone()]),
+                latest_prompt_count: Some(5),
+                cursor: None,
+            },
+        ))
+        .unwrap()
+    else {
+        panic!("expected SessionHistoryOutline");
+    };
+    let agent = agents
+        .iter()
+        .find(|entry| entry.agent_id == agent_id)
+        .expect("agent outline entry");
+    assert_eq!(
+        agent.turns.len(),
+        1,
+        "spoken exchange must appear as one normal turn"
+    );
+    let turn = &agent.turns[0];
+    assert_eq!(
+        turn.lifecycle,
+        crate::local::SessionHistoryOutlineTurnLifecycle::Completed,
+        "settled spoken turn must not linger in live writing state"
+    );
+    assert!(
+        turn.user_prompt.entry.text.contains("Check the test log"),
+        "spoken user caption must populate turn user_prompt"
+    );
+    assert!(
+        turn.summary
+            .as_ref()
+            .is_some_and(|s| s.entry.text.contains("All fourteen checks passed")),
+        "spoken agent caption must populate turn summary"
+    );
 }

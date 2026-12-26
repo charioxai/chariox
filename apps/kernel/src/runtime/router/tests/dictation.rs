@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 use base64::Engine as _;
 
 use crate::local::test_support::LocalRouterTestHarness;
@@ -67,7 +69,7 @@ fn one_terminal_user_cannot_touch_the_recording_or_language_of_another() {
         "alice",
         DictationCommand::SetLanguages {
             languages: vec!["es".to_string(), "fr".to_string()],
-            auto_detect: true,
+            auto_detect: false,
         },
     );
     let DictationResult::Status { status } = dictation(&harness, "bob", DictationCommand::Status)
@@ -84,9 +86,13 @@ fn one_terminal_user_cannot_touch_the_recording_or_language_of_another() {
         vec!["es".to_string(), "fr".to_string()],
         "alice's language list must not leak to bob"
     );
-    assert!(
-        !status.auto_detect,
+    assert_eq!(
+        status.auto_detect, bob_before.auto_detect,
         "alice's auto_detect setting must not leak to bob"
+    );
+    assert!(
+        status.auto_detect,
+        "unselected user defaults to auto_detect (row 2446)"
     );
 }
 

@@ -60,7 +60,7 @@ test("row 1723: while the owner's machine has not answered, the menu keeps the p
   const rows = () => [...shell.doc.querySelectorAll<HTMLButtonElement>("[data-open-room-view]")]
   const shown = () => rows().map(row => `${row.dataset.openRoomView}${row.disabled ? " disabled" : ""}${row.querySelector("small") ? ` ${row.querySelector("small")!.textContent}` : ""}`)
   const names = rows().map(row => row.dataset.openRoomView)
-  assert.deepEqual(shown(), ["browser disabled Loading…", "terminal disabled Loading…", "files disabled Loading…", "vault", "history", "extensions disabled Loading…", "notifications", "slices"])
+  assert.deepEqual(shown(), ["browser disabled Loading…", "terminal disabled Loading…", "files disabled Loading…", "history", "extensions disabled Loading…", "slices"])
   await act(async () => { answer(); await new Promise(resolve => setTimeout(resolve, 50)) })
   assert.deepEqual(shown(), names, "every entry stays in its place and can be pressed")
 })

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import contacts from 'chariox:app/contacts@1.2.0';
@@ -43,6 +45,7 @@ const files = new ReceivedFiles({ db, sync, log });
 const outbox = new MailOutboxService({
   db,
   tcp,
+  notifications,
   log,
   onChange: (kind, detail) => actions?.recordChange(kind, detail),
   // What was just sent is there when the person looks into Sent.

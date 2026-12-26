@@ -1,15 +1,20 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import {EventEmitter, once} from 'node:events';
+import {createRequire} from 'node:module';
 import test from 'node:test';
 import {createRelayKeypair, decryptRelayPayload, encryptRelayPayload}
-  from '../../packages/kernel-client/src/browser-relay-crypto.ts';
+  from '../../packages/kernel-client/dist/browser-relay-crypto.js';
 import {authorizeBrowserImportSourceRequest,prepareBrowserImportRequest,approveBrowserImportRequest,
   cancelBrowserImportRequest,claimBrowserImportSourceRequest}
-  from '../../packages/kernel-client/src/browser-import-requests.ts';
+  from '../../packages/kernel-client/dist/browser-import-requests.js';
 import {connectBrowserImportRelay} from './relay-connector.mjs';
 import {readKernelApprovedChromeCookies} from './kernel-source-reader.mjs';
 
-const {WebSocketServer} = await import(process.env.WS_MODULE ?? 'ws');
+const {WebSocketServer} = process.env.WS_MODULE
+  ? await import(process.env.WS_MODULE)
+  : createRequire(new URL('../../packages/kernel-client/package.json', import.meta.url))('ws');
 const selection = {session_id:'room-1',attachment_id:'attachment-1',environment_id:'environment-1',
   runtime_generation:1,tab_id:'tab-1',document_revision:1,source_store_id:'normal',
   domains:['example.test'],partition_sites:[],overwrite:false};
@@ -68,6 +73,7 @@ test('cookie delivery uses a distinct encrypted-only envelope and returns a boun
   await once(server,'listening');
   const generatedValue = crypto.randomUUID();
   const wire = [];
+  const expectedResponse = {BrowserImportDelivered:{results:[{domain:'example.test',status:'imported',cookie_count:1}]}};
   server.on('connection', socket => socket.on('message', async data => {
     wire.push(String(data));
     const frame = JSON.parse(String(data));
@@ -81,9 +87,8 @@ test('cookie delivery uses a distinct encrypted-only envelope and returns a boun
     assert.equal(decoded.request,undefined);
     assert.equal(JSON.parse(Buffer.from(decoded.browser_import_delivery.payload_base64,'base64'))[0].value,
       generatedValue);
-    const response = {BrowserImportDelivered:{results:[{domain:'example.test',status:'imported',cookie_count:1}]}};
     const encrypted = await encryptRelayPayload(sender.publicKeyBase64,
-      JSON.stringify({request_nonce:frame.encrypted_request.nonce,response}),kernel);
+      JSON.stringify({request_nonce:frame.encrypted_request.nonce,response:expectedResponse}),kernel);
     socket.send(JSON.stringify({kind:'client_response',request_id:frame.request_id,
       encrypted_response:encrypted.payload,error:null}));
   }));
@@ -91,11 +96,11 @@ test('cookie delivery uses a distinct encrypted-only envelope and returns a boun
   try {
     client = await connectBrowserImportRelay({relayUrl:`ws://127.0.0.1:${server.address().port}`,
       authToken:'synthetic-relay-token',daemonId:'kernel-1',kernelPublicKey:kernel.publicKeyBase64,
-      sender,protocolVersion:320});
+      sender,protocolVersion:321});
     const result = await client.deliver({requestId:'a'.repeat(32),selection,
       cookies:[{name:'session',value:generatedValue,domain:'example.test',path:'/',secure:true,
         httpOnly:true,hostOnly:true,session:true,sameSite:'lax',storeId:'normal'}]});
-    assert.deepEqual(result,response);
+    assert.deepEqual(result,expectedResponse);
     assert.equal(wire.some(frame => frame.includes(generatedValue)),false);
   } finally {
     client?.close();

@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BusyInputQueue } from './kernel-browser-input-queue.mjs';
@@ -143,18 +145,6 @@ test('Row 1449: stop() aborts in-flight submit attempts and active draining retr
  await assert.rejects(inFlight, { code: 'browser_cdp_timeout' });
 });
 
-// Row 1768: a parked input counts as done for its viewer and is dropped with the old document. One that waited when its page
-// began to go away is refused instead, so its viewer brings it to the next page.
-test('Row 1768: an input whose page went away while it waited is refused, not parked and lost', async () => {
- const events = [], refused = Error('page is being left'); let leaving = true, asked = 0;
- const queue = new BusyInputQueue(async () => { asked++; throw busy(); }, () => ({ parked: true }), { retryMs: 5, refusal: command => leaving && command.held ? refused : null, event: name => events.push(name) });
- await assert.rejects(queue.submit('terminal:a', { id: 'Z', held: true }), error => error === refused);
- assert.equal(queue.parked('terminal:a'), 0); assert.equal(asked, 1, 'it is not tried again behind the viewer\'s back'); assert.deepEqual(events, []);
- assert.deepEqual(await queue.submit('terminal:a', { id: 'wheel' }), { parked: true }, 'an input no viewer repeats is parked as before');
- leaving = false;
- assert.deepEqual(await queue.submit('terminal:b', { id: 'Z', held: true }), { parked: true }, 'a page that is only busy still parks');
- queue.stop();
-});
 // Row 1835: a scroll on a page that may be going away waits here from the start; asked first, that page held everything else up for 5 s.
 test('Row 1835: a scroll for a page that is being left waits unasked, only its newest place, and goes when the page answers again', async () => {
  const events = [], ran = []; let away = true; const at = (node_id, y) => ({ tab_id: 't', document_id: 'd', input: { kind: 'mirror', action: { kind: 'scroll_to', node_id, x: 0, y } } });

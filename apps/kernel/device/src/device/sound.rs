@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Sound through the tools PipeWire's desktop ships: `pw-dump` lists the outputs and inputs,
 //! `wpctl` (WirePlumber) reads and changes volume, mute and the default device, so the phone
 //! shell's volume slider and this one are the same slider.
@@ -98,6 +100,31 @@ fn nodes(dump: &serde_json::Value) -> Vec<Node> {
         .collect()
 }
 
+/// PipeWire `node.name` of the default `Audio/Source` in a `pw-dump` JSON array, verifying
+/// that a matching `Audio/Source` node is actually present.
+fn default_input_source_in_dump(dump: &serde_json::Value) -> Option<String> {
+    let objects = dump.as_array().map(Vec::as_slice).unwrap_or_default();
+    let default_name = objects
+        .iter()
+        .filter(|object| {
+            object["type"] == METADATA && object["props"]["metadata.name"] == "default"
+        })
+        .flat_map(|object| object["metadata"].as_array().into_iter().flatten())
+        .find(|entry| entry["key"] == "default.audio.source")
+        .and_then(|entry| entry["value"]["name"].as_str())?;
+    has_input_source_in_dump(dump, default_name).then(|| default_name.to_owned())
+}
+
+/// Whether `node_name` exists as an `Audio/Source` node in a `pw-dump` JSON array.
+fn has_input_source_in_dump(dump: &serde_json::Value, node_name: &str) -> bool {
+    let objects = dump.as_array().map(Vec::as_slice).unwrap_or_default();
+    objects.iter().any(|object| {
+        object["type"] == NODE
+            && object["info"]["props"]["media.class"].as_str() == Some("Audio/Source")
+            && object["info"]["props"]["node.name"].as_str() == Some(node_name)
+    })
+}
+
 /// `wpctl get-volume` prints `Volume: 0.40`, followed by ` [MUTED]` for a muted device. The
 /// volume is on the scale the shell's slider shows; above 1.00 it is boosted.
 fn volume(printed: &str) -> Option<(u8, bool)> {
@@ -165,6 +192,32 @@ impl Sound {
             SoundCommand::SetMuted { target, muted } => self.set_muted(target, muted).await,
             SoundCommand::SetDefault { target, id } => self.set_default(target, id).await,
         }
+    }
+
+    /// PipeWire `node.name` of the active default `Audio/Source`, or `None` when absent.
+    pub async fn default_input_source_name(&self) -> Result<Option<String>, DaemonError> {
+        let dump = self.read(&self.pw_dump, &[]).await?;
+        let dump: serde_json::Value = serde_json::from_slice(&dump).map_err(|error| {
+            log_warn(
+                "pw-dump did not print its JSON list",
+                serde_json::json!({"error": error.to_string()}),
+            );
+            unavailable()
+        })?;
+        Ok(default_input_source_in_dump(&dump))
+    }
+
+    /// Whether a specific PipeWire `Audio/Source` `node.name` is currently present.
+    pub async fn input_source_present(&self, node_name: &str) -> Result<bool, DaemonError> {
+        let dump = self.read(&self.pw_dump, &[]).await?;
+        let dump: serde_json::Value = serde_json::from_slice(&dump).map_err(|error| {
+            log_warn(
+                "pw-dump did not print its JSON list",
+                serde_json::json!({"error": error.to_string()}),
+            );
+            unavailable()
+        })?;
+        Ok(has_input_source_in_dump(&dump, node_name))
     }
 
     /// Whether the default PipeWire audio input is muted right now (`wpctl get-volume
@@ -940,4 +993,52 @@ fn is_sound_unavailable(error: &DaemonError) -> bool {
 
 fn unavailable() -> DaemonError {
     failure("sound_unavailable", refusals::SOUND.unanswered())
+}
+
+#[cfg(test)]
+mod hey_phone_source_tests {
+    use super::*;
+
+    #[test]
+    fn row_1409_default_and_present_input_source_resolve_exact_node_name() {
+        let dump = serde_json::json!([
+            {
+                "id": 1,
+                "type": "PipeWire:Interface:Metadata",
+                "props": { "metadata.name": "default" },
+                "metadata": [
+                    { "key": "default.audio.source", "value": { "name": "virtual-mic" } }
+                ]
+            },
+            {
+                "id": 42,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Audio/Source",
+                        "node.name": "virtual-mic",
+                        "node.description": "Virtual Microphone"
+                    }
+                }
+            },
+            {
+                "id": 43,
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "media.class": "Audio/Source",
+                        "node.name": "alsa_input.builtin",
+                        "node.description": "Built-in Audio"
+                    }
+                }
+            }
+        ]);
+        assert_eq!(
+            default_input_source_in_dump(&dump).as_deref(),
+            Some("virtual-mic")
+        );
+        assert!(has_input_source_in_dump(&dump, "virtual-mic"));
+        assert!(has_input_source_in_dump(&dump, "alsa_input.builtin"));
+        assert!(!has_input_source_in_dump(&dump, "missing-mic"));
+    }
 }

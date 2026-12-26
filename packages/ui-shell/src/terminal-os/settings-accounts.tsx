@@ -206,7 +206,7 @@ const KernelAccounts = memo(function KernelAccounts({ services, kernel, kernels,
               : accounts.length === 0 && loaded ? <p className="settings-account-empty">No {providerLabel(provider)} accounts yet.</p> : null}
             {accounts.map(account => {
               const usageKey = `${kernel.id}:${account.identity.provider}:${account.identity.profile_id}`
-              return <AccountRow key={account.key} account={account} summary={services.usageSummaries?.[usageKey]} freshness={services.usageFreshness?.[usageKey]} now={now} alert={services.usageAlerts?.[usageKey]} open={menu?.account.key === account.key} onMenu={trigger => setMenu(menu?.account.key === account.key ? null : { account, trigger })} />
+              return <AccountRow key={account.key} account={account} connected={connected} summary={services.usageSummaries?.[usageKey]} freshness={services.usageFreshness?.[usageKey]} now={now} alert={services.usageAlerts?.[usageKey]} open={menu?.account.key === account.key} onSignIn={() => choose(account, "sign-in")} onMenu={trigger => setMenu(menu?.account.key === account.key ? null : { account, trigger })} />
             })}
           </section>
         )
@@ -262,17 +262,18 @@ function signInLine(account: ProviderAccountView): string {
   switch (account.authState) {
     case "authenticated": return ["Signed in", account.identitySummary?.trim(), account.plan?.trim()].filter(Boolean).join(" · ")
     case "expired": return "Sign-in expired"
-    case "not_configured": return "Sign-in required"
+    case "not_configured": return account.identity.provider === "opencode" ? "Not signed in · Free models available" : "Sign-in required"
     case "error": return "Sign-in failed"
     case "unknown": return "Sign-in not checked"
   }
 }
 
-const AccountRow = memo(function AccountRow({ account, summary, freshness, now, alert, open, onMenu }: { readonly account: ProviderAccountView; readonly summary?: AccountUsageSummary; readonly freshness?: AccountUsageFreshness; readonly now: number; readonly alert?: UsageAlertRule; readonly open: boolean; readonly onMenu: (trigger: HTMLElement) => void }) {
+const AccountRow = memo(function AccountRow({ account, connected, summary, freshness, now, alert, open, onSignIn, onMenu }: { readonly account: ProviderAccountView; readonly connected: boolean; readonly summary?: AccountUsageSummary; readonly freshness?: AccountUsageFreshness; readonly now: number; readonly alert?: UsageAlertRule; readonly open: boolean; readonly onSignIn: () => void; readonly onMenu: (trigger: HTMLElement) => void }) {
   const { label } = account.identity
   const usageReading = accountUsageReadingView(summary, freshness, now)
   const alertLine = usageAlertLabel(alert)
   const topAgents = accountTopAgentsView(summary)
+  const needsSignIn = account.authState === "not_configured" || account.authState === "expired" || account.authState === "error"
   return (
     <div className="nav-row-action settings-account" data-settings-account={account.identity.profile_id} data-chosen={account.chosen}>
       <div className="settings-account-head">
@@ -291,10 +292,11 @@ const AccountRow = memo(function AccountRow({ account, summary, freshness, now, 
               ) : null}
               {alertLine ? <small className="settings-account-usage" data-account-usage-alert>{alertLine}</small> : null}
             </span>
-            {(account.chosen || account.managementUrl) ? (
+            {(account.chosen || account.managementUrl || needsSignIn) ? (
               <span className="settings-account-meta">
                 {account.chosen ? <small className="settings-account-default">Default</small> : null}
                 {account.managementUrl ? <ShellLink className="settings-account-management" href={account.managementUrl} target="_blank" rel="noopener noreferrer" title="Open OpenCode Console in your browser to manage usage">Manage usage</ShellLink> : null}
+                {needsSignIn ? <button type="button" className="button-secondary button-compact settings-account-signin" data-action="account-sign-in" disabled={!connected} onClick={onSignIn}>Sign in</button> : null}
               </span>
             ) : null}
           </div>

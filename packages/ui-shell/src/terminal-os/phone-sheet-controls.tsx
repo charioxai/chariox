@@ -14,6 +14,7 @@ warmHeadStyle("phone-work-sheet", phoneWorkSheetStyles)
 const controls = "button:not(:disabled), input:not(:disabled):not([type=hidden]), textarea:not(:disabled), select:not(:disabled), [href], [tabindex='0']"
 const sheets: HTMLElement[] = []
 const covered = new Set<HTMLElement>()
+let lastContainedFocus: HTMLElement | null = null
 
 function coverBackground() {
   const next = new Set<HTMLElement>()
@@ -57,10 +58,16 @@ function coverBackground() {
   }
 }
 
+const isInert = (node: HTMLElement) => {
+  for (let at: HTMLElement | null = node; at; at = at.parentElement) if (at.inert) return true
+  return false
+}
+
 /** The existing dialog or picker keeps its contents, actions and caller. Only the top sheet takes keyboard input. */
 const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, deferFocus = false }: { back?: (() => void) | undefined; opener?: HTMLElement | null; deferFocus?: boolean | undefined }) {
   const grip = useRef<HTMLDivElement>(null)
   const scrimRef = useRef<HTMLDivElement | null>(null)
+  const activeAtClose = useRef<Element | null>(null)
   const backRef = useRef(back)
   backRef.current = back
   const dragRef = useRef<ReturnType<typeof createSheetDrag> | null>(null)
@@ -160,9 +167,16 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
     scrimRef.current = scrim
     viewport?.addEventListener("resize", resize)
     viewport?.addEventListener("scroll", resize, { passive: true })
-    const focus = () => (sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet).focus({ preventScroll: true })
+    const focus = () => {
+      const target = sheet.querySelector<HTMLElement>("[data-autofocus], [autofocus]") ?? sheet.querySelector<HTMLElement>(controls) ?? sheet
+      target.focus({ preventScroll: true })
+      return target
+    }
     const contain = (event: FocusEvent) => {
-      if (sheets.at(-1) === sheet && sheet.isConnected && !sheet.closest(outOfReach) && !sheet.contains(event.target as Node) && !(event.target as Element | null)?.closest?.("[data-phone-field-dictation]")) focus()
+      if (sheets.at(-1) === sheet && sheet.isConnected && !sheet.closest(outOfReach) && !sheet.contains(event.target as Node) && !(event.target as Element | null)?.closest?.("[data-phone-field-dictation]")) {
+        const target = focus()
+        lastContainedFocus = target.matches("[data-autofocus], [autofocus]") ? null : target
+      }
     }
     const tab = (event: KeyboardEvent) => {
       if (event.key !== "Tab" || sheets.at(-1) !== sheet || sheet.closest(outOfReach)) return
@@ -206,8 +220,26 @@ const PhoneSheetControls = memo(function PhoneSheetControls({ back, opener, defe
       viewport?.removeEventListener("scroll", resize)
       doc.removeEventListener("focusin", contain)
       doc.removeEventListener("keydown", tab, true)
-      const target = opener?.matches("[data-phone-service-menu]") ? opener.closest(".shell")?.querySelector<HTMLElement>("[data-phone-window-menu]") ?? opener : opener
-      if (target?.isConnected && !target.closest(outOfReach)) target.focus({ preventScroll: true })
+      lastContainedFocus = null
+      activeAtClose.current = doc.activeElement
+    }
+  }, [opener])
+  // Restore opener focus after commitMutationEffects/resetAfterCommit so React 19's restoreSelection
+  // cannot overwrite it when a deferred-focus sheet closes before its first animation frame, while
+  // yielding to any newly mounted field that claimed focus in the same commit.
+  useEffect(() => () => {
+    if (grip.current) return
+    const contained = lastContainedFocus
+    lastContainedFocus = null
+    const target = opener?.matches("[data-phone-service-menu]") ? opener.closest(".shell")?.querySelector<HTMLElement>("[data-phone-window-menu]") ?? opener : opener
+    if (!target?.isConnected || target.closest(outOfReach) || isInert(target)) return
+    const top = sheets.at(-1)
+    if (top && !top.contains(target)) return
+    const doc = target.ownerDocument
+    const active = doc.activeElement as HTMLElement | null
+    if (active === target) return
+    if (!active || active === doc.body || active === doc.documentElement || active === activeAtClose.current || (contained !== null && active === contained)) {
+      target.focus({ preventScroll: true })
     }
   }, [opener])
   // Defer initial sheet focus to a passive effect (or rAF when deferFocus is set) so mounting a phone sheet does not force synchronous UpdateLayoutTree + Layout inside click.

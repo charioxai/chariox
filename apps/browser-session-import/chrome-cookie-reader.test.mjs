@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readApprovedChromeCookies } from './chrome-cookie-reader.mjs';
@@ -21,7 +23,11 @@ test('reads the selected normal store and returns only exact approved domains', 
   const {options, reads} = fixture();
   const result = await readApprovedChromeCookies(options);
   assert.equal(result.cookies.length, 1);
-  assert.deepEqual(result.summary, {cookieCount:1, domains:['example.test']});
+  assert.deepEqual(result.summary, {
+    cookieCount:1,
+    domains:['example.test'],
+    results:[{domain:'example.test', status:'imported', cookie_count:1}],
+  });
   assert.deepEqual(reads, [{domain:'example.test', storeId:'normal'}]);
   assert.equal(result.cookies[0].httpOnly, true);
 });

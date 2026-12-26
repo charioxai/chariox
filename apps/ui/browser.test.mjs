@@ -680,7 +680,7 @@ test("collapsed Room agent rail keeps error mark separate from the agent initial
                     <span class="room-agent-content">
                       <span class="room-agent-primary" data-active-dot="true">
                         <strong>Worker4</strong>
-                        <span class="room-agent-state"><span class="agent-dot error">E</span></span>
+                        <span class="room-agent-state"><span class="agent-dot error"></span></span>
                       </span>
                       <span class="room-agent-secondary"><span class="room-agent-provider">*</span></span>
                     </span>

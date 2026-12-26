@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import assert from "node:assert/strict"
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import os from "node:os"
@@ -415,7 +417,7 @@ test("refuses to write matrix reports with secret metadata", async () => {
       reportPath,
       metadata: { apiKey: "sk-this-should-not-be-written" },
     }),
-    /sensitive metadata key/,
+    /drill evidence contains credential material/,
   )
   assert.equal(await exists(reportPath), false)
   await rm(dir, { recursive: true, force: true })

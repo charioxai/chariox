@@ -6,6 +6,7 @@
 import type { KernelEntry, KernelPresence } from "../control-plane/control-plane.js"
 import type { KernelId, KernelLinkStatus, RelayTokenIssuer } from "../platform/kernel-link.js"
 import { webMinimumKernelProtocol } from "@chariox/kernel-transport/kernel-protocol-minimum"
+import { isKernelTargetAwayMessage } from "@chariox/kernel-transport/kernel-target-away"
 import { connectionGraceMs, connectionOfflineAttempts, connectionOfflineMs, lastKnownKernelMs } from "../platform/kernel-health-policy.js"
 import { machineDisplayName, machineKernelMembership, machinePresence, machineTransitionedFrom, onlineMachineIds, type ListedMachinePresence, type MachinesState } from "./machines-store.js"
 export { connectionGraceMs, connectionOfflineAttempts, connectionOfflineMs, lastKnownKernelMs } from "../platform/kernel-health-policy.js"
@@ -346,7 +347,11 @@ export function advanceConnectivity(state: KernelsState, now: number): KernelsSt
       connectivity = { state: "reconnecting", reason: item.link.reason, since: item.failedSince }
     } else if (elapsed >= connectionOfflineMs && item.failedAttempts >= connectionOfflineAttempts && !lostRecently(item, now)) {
       connectivity = item.presence === "offline" ? { state: "offline" } : { state: "unreachable", reason: "The machine has not answered repeated connection attempts." }
-    } else if (!settled && elapsed >= connectionGraceMs && (item.failedAttempts > 0 || item.link?.state === "reconnecting" || item.connectivity.state === "connected")) {
+    } else if (!settled && (
+      // The relay itself reported this kernel disconnected: certain, so leave green at once while still allowing offline settlement.
+      (item.link?.state === "reconnecting" && isKernelTargetAwayMessage(item.link.reason))
+      || (elapsed >= connectionGraceMs && (item.failedAttempts > 0 || item.link?.state === "reconnecting" || item.connectivity.state === "connected"))
+    )) {
       connectivity = { state: "reconnecting", reason: "Reconnecting to the machine…", since: item.failedSince }
     }
     if (JSON.stringify(connectivity) !== JSON.stringify(item.connectivity)) next = { ...next, byId: { ...next.byId, [id]: { ...item, connectivity } } }

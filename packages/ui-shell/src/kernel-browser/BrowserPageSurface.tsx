@@ -220,6 +220,9 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
         :{left:Math.max(0,Math.floor((b.width-layout.width*fill)/2)),top:anchorRef.current==="top"?0:Math.max(0,Math.floor((b.height-layout.height*fill)/2)),width:layout.width*fill,height:layout.height*fill}
       return g?{b,page:layout,reported:page,wanted,fill,...g}:null
     }
+    // The area the page gets, as laid out: while its window opens, the window is drawn smaller, and a page asked for that
+    // drawn size would be laid out and copied again as soon as the movement ends.
+    const area=()=>({width:root.offsetWidth,height:root.offsetHeight})
     const bounds=()=>{
       if (!active || !painted) return null
       const g=geometry(root.getBoundingClientRect())
@@ -246,7 +249,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     }
     const resize=(measured?: { readonly width: number; readonly height: number })=>{
       if(!active||suspendedRef.current)return
-      const b=measured??root.getBoundingClientRect()
+      const b=measured??area()
       requestSize(b)
       const g=geometry(b)
       if(!g){seedMirrorFrameSize(b);return}
@@ -271,7 +274,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
         thumbs.place({left:g.left,top:g.top,width:g.width,height:g.height})
       }
     }
-    reconcileSize.current=()=>{const b=root.getBoundingClientRect();if(active&&b.width>0&&b.height>0)resizer?.reconcile(browserPageWantedSize(b))}
+    reconcileSize.current=()=>{const b=area();if(active&&b.width>0&&b.height>0)resizer?.reconcile(browserPageWantedSize(b))}
     const releaseInput=bindBrowserCanvasInput(screen,value=>runtime.current?.input(value),view.client.localDaemonProtocolVersion,true)
     const releaseCanvasWheel=bindBrowserCanvasWheel(screen,value=>runtime.current?.input(value),()=>runtime.current?.viewport??null)
     const releaseGestures=bindPageGestures(screen,value=>runtime.current?.input(value),()=>runtime.current?.viewport??null,supportsBrowserChromePopups(view.client.localDaemonProtocolVersion),point=>{if(active)setContextMenu({clientX:point.clientX,clientY:point.clientY,editable:true,selectionText:"",canSelectAll:false})})
@@ -302,7 +305,7 @@ export const BrowserPageSurface = memo(function BrowserPageSurface({view,anchor=
     if (initialMirrorSubscription !== undefined) delete view.initialMirrorSubscription
     // Seed the mirror layout size before startBrowserPage() creates the first iframe so
     // initial snapshots and hidden handover frames never lay out at the 1280x800 fallback.
-    seedMirrorFrameSize(root.getBoundingClientRect())
+    seedMirrorFrameSize(area())
     setVideoMoving(false)
     runtime.current=startBrowserPage({client:view.client,binding:{tab_id:view.tab.tab_id,generation:view.generation,device_scale_factor:view.deviceScaleFactor},container:element,shownPage:shownPageOfTab(view.tab.tab_id),displayRoot:root,fixedViewport:!!fixedViewport,canvas:screen,watched:watch,hideGraceMs:()=>suspendedRef.current?0:60_000,displayReady,retention,prefetch:view.warming===true,initialMirrorSubscription,onMediaPlaying:notePlaying,onVideoMoving:moving=>{if(active)setVideoMoving(moving)},onContextMenu:request=>{if(active)setContextMenu(request)},inputAllowed:()=>(currentRef.current||!!fixedViewport),
       // Protocol 482 renderers own wheel/selection handling inside the sandbox.

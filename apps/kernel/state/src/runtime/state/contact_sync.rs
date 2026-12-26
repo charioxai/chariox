@@ -1,10 +1,12 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! The person's contacts between the person's machines. Each machine keeps a full copy and asks the others for what
 //! changed after the last change it has read there; what it read and how far are stored together. A machine tells the
 //! others when its own contacts changed, and asks every other one when it starts, when its connection is back, and
 //! now and then. No window has to be open. Slices and leased workers take no part.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::task::JoinSet;
 
@@ -29,14 +31,54 @@ pub const AT_ONCE: usize = 4;
 /// The length of the contacts in one answer.
 pub const PAGE: usize = 1024 * 1024;
 
+/// How long a peer that directly contacted us is remembered as live even if relay inventory lags.
+pub const RECENT_PEER_TTL: Duration = Duration::from_secs(5 * 60);
+
 #[derive(Default)]
 pub struct ContactSyncLive {
     pub asked: Mutex<Asked>,
+    pub progress: Mutex<SyncProgress>,
     pub wake: tokio::sync::Notify,
     #[cfg(any(test, feature = "test-support"))]
     pub test_peers: Mutex<Vec<String>>,
     #[cfg(any(test, feature = "test-support"))]
     pub test_retry: Mutex<Option<Duration>>,
+}
+
+/// Per-peer confirmation state so nothing counts as told before the other machine acknowledges it.
+#[derive(Default)]
+pub struct SyncProgress {
+    /// Highest local store sequence observed across completed rounds (including peer merges).
+    seen_sequence: Option<u64>,
+    /// Highest store sequence carrying a local change (or startup state) peers need to know about.
+    /// Pure peer-read merges advance `seen_sequence` without bumping `to_tell`, avoiding echo loops.
+    to_tell: Option<u64>,
+    /// For each peer kernel id, the highest store sequence for which `ContactsChanged` succeeded.
+    told_to: BTreeMap<String, u64>,
+    /// Peers that recently contacted us directly via `ReadContactChanges` or `ContactsChanged`.
+    recent_peers: BTreeMap<String, Instant>,
+}
+
+impl SyncProgress {
+    fn note_heard_from(&mut self, sender: &str, now: Instant) {
+        self.recent_peers.insert(sender.to_owned(), now);
+    }
+
+    fn peer_needs_telling(&self, kernel: &str) -> bool {
+        let Some(target) = self.to_tell else {
+            return false;
+        };
+        self.told_to
+            .get(kernel)
+            .copied()
+            .is_none_or(|told| told < target)
+    }
+
+    fn active_recent_peers(&mut self, now: Instant) -> Vec<String> {
+        self.recent_peers
+            .retain(|_, seen_at| now.saturating_duration_since(*seen_at) <= RECENT_PEER_TTL);
+        self.recent_peers.keys().cloned().collect()
+    }
 }
 
 /// What one round was.
@@ -69,11 +111,17 @@ impl KernelRuntimeState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    pub fn contact_progress(&self) -> std::sync::MutexGuard<'_, SyncProgress> {
+        self.owned
+            .contact_sync
+            .progress
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Runs until shutdown.
     pub async fn run_contact_sync(self, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         self.ask_everyone_for_contacts();
-        // Up to where the others were told of this machine's changes.
-        let mut told = None;
         let mut wait = self.contact_retry();
         // When everyone is asked again. What comes in, such as a photo, wakes the loop for a round that asks nobody;
         // only a round that asked everyone moves this back.
@@ -82,7 +130,7 @@ impl KernelRuntimeState {
             let seen = self.person_contacts_change_sequence();
             let round = tokio::select! {
                 _ = shutdown.wait_for(|stopped| *stopped) => return,
-                round = self.sync_contacts(&mut told) => round,
+                round = self.sync_contacts() => round,
             };
             let now = tokio::time::Instant::now();
             match round {
@@ -129,8 +177,8 @@ impl KernelRuntimeState {
         RETRY
     }
 
-    /// One round: reads from who is to be read, and tells the others of this machine's changes.
-    pub async fn sync_contacts(&self, told: &mut Option<u64>) -> Round {
+    /// One round: reads from who is to be read, and tells every peer that has not yet confirmed our latest changes.
+    pub async fn sync_contacts(&self) -> Round {
         let Asked { everyone, kernels } = std::mem::take(&mut *self.asked_contacts());
         let failed = Round {
             everyone,
@@ -139,14 +187,32 @@ impl KernelRuntimeState {
         let Ok(before) = self.durable_state_store().person_contacts_here() else {
             return failed;
         };
-        let changed_here = *told != Some(before.sequence);
-        let peers = if everyone || changed_here {
-            self.contact_peers().await
-        } else {
-            Vec::new()
+        let (changed_here, recent_peers) = {
+            let mut progress = self.contact_progress();
+            let changed_here = progress.seen_sequence != Some(before.sequence);
+            let recent = progress.active_recent_peers(Instant::now());
+            (changed_here, recent)
         };
-        let from = if everyone {
-            peers.clone()
+        let has_untold_recent = {
+            let progress = self.contact_progress();
+            recent_peers
+                .iter()
+                .any(|peer| progress.peer_needs_telling(peer))
+        };
+        let fetched_peers = everyone || changed_here || has_untold_recent;
+        let mut peer_set: BTreeSet<String> = if fetched_peers {
+            self.contact_peers().await.into_iter().collect()
+        } else {
+            BTreeSet::new()
+        };
+        let home = self.owned.config_projection.snapshot().daemon_id;
+        for peer in recent_peers.iter().chain(kernels.iter()) {
+            if *peer != home && !peer.starts_with("slice:") {
+                peer_set.insert(peer.clone());
+            }
+        }
+        let from: Vec<String> = if everyone {
+            peer_set.iter().cloned().collect()
         } else {
             kernels.into_iter().collect()
         };
@@ -159,23 +225,44 @@ impl KernelRuntimeState {
         let Ok(now) = self.durable_state_store().person_contacts_here() else {
             return failed;
         };
-        if everyone || changed_here {
+        let read_total: u64 = read.into_iter().flatten().sum();
+        let local_moved =
+            everyone || changed_here || now.sequence != before.sequence.saturating_add(read_total);
+        if local_moved && !fetched_peers {
+            peer_set.extend(self.contact_peers().await);
+        }
+        let to_tell_peers: Vec<String> = {
+            let mut progress = self.contact_progress();
+            progress.seen_sequence = Some(now.sequence);
+            if local_moved {
+                progress.to_tell = Some(now.sequence);
+            }
+            peer_set
+                .into_iter()
+                .filter(|peer| everyone || progress.peer_needs_telling(peer))
+                .collect()
+        };
+        if !to_tell_peers.is_empty() {
             let sequence = now.sequence;
-            let noted = each(peers, |kernel| {
+            let noted = each(to_tell_peers, |kernel| {
                 let (state, now) = (self.clone(), now.clone());
                 async move {
                     let told = RelayPeerRequest::ContactsChanged { now };
-                    state.send_contacts_peer(&kernel, told).await.map(|_| ())
+                    let outcome = state.send_contacts_peer(&kernel, told).await.map(|_| ());
+                    Ok((kernel, outcome))
                 }
             })
             .await;
-            answered &= noted.iter().all(Result::is_ok);
-            *told = Some(sequence);
-        } else {
-            // Whoever made a change tells everyone, so what was only read here is not told on.
-            let read: u64 = read.into_iter().flatten().sum();
-            if now.sequence == before.sequence + read {
-                *told = Some(now.sequence);
+            let mut progress = self.contact_progress();
+            for entry in noted {
+                match entry {
+                    Ok((kernel, Ok(()))) => {
+                        progress.told_to.insert(kernel, sequence);
+                    }
+                    Ok((_, Err(_))) | Err(_) => {
+                        answered = false;
+                    }
+                }
             }
         }
         Round { everyone, answered }
@@ -313,6 +400,8 @@ impl KernelRuntimeState {
     ) -> Result<RelayPeerResponse, DaemonError> {
         match request {
             RelayPeerRequest::ReadContactChanges { after } => {
+                self.contact_progress()
+                    .note_heard_from(sender, Instant::now());
                 let page = self
                     .in_background(move |state| {
                         state
@@ -327,11 +416,18 @@ impl KernelRuntimeState {
                 })
             }
             RelayPeerRequest::ContactsChanged { now } => {
+                let needs_telling = {
+                    let mut progress = self.contact_progress();
+                    progress.note_heard_from(sender, Instant::now());
+                    progress.peer_needs_telling(sender)
+                };
                 let read = self
                     .durable_state_store()
                     .person_contacts_read_from(sender)?;
                 if !has_read(read.as_ref(), &now) {
                     self.asked_contacts().kernels.insert(sender.to_owned());
+                    self.owned.contact_sync.wake.notify_one();
+                } else if needs_telling {
                     self.owned.contact_sync.wake.notify_one();
                 }
                 Ok(RelayPeerResponse::ContactsChangeNoted)
