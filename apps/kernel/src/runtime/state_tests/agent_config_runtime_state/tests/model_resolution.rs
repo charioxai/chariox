@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! An agent always stores a concrete model and variant, chosen from its account's catalog.
 use super::*;
 use crate::provider::{OpenCodeProviderCatalog, OpenCodeProviderInfo, OpenCodeProviderModel};
@@ -1040,4 +1042,242 @@ async fn plain_create_session_never_reads_empty_catalog_or_starts_background_dis
     };
     assert_eq!(empty_catalog_agent.provider(), "codex");
     assert_eq!(empty_catalog_agent.model(), None);
+}
+
+/// Row 2399: Creating a Room with an explicit model not in the account's catalog must discover
+/// the cold catalog and refuse immediately rather than silently accepting the model.
+#[tokio::test]
+async fn row_2399_cold_create_session_refuses_explicit_unknown_model_after_discovering_catalog() {
+    crate::test_support::isolated_env_test!();
+    let _claude = crate::test_support::TestClaudeExecutable::new();
+    let worktree = crate::test_support::TestWorktree::new("row-2399-cold-create-session");
+    let config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile = app
+        .lock()
+        .await
+        .provider_account_profile_registry()
+        .create_managed(owner, "claude", "Cold2399")
+        .unwrap();
+
+    // Catalog is cold (nothing seeded in projection): CreateSession with an explicit unknown
+    // model must discover the catalog and refuse immediately, leaving no session or saved default.
+    let refused = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(profile.profile_id.clone()),
+                    ..crate::session::SessionAgentDefaults::new("claude-p").with_model("haiku-5-5")
+                }),
+        ),
+    )
+    .await
+    .expect_err("cold CreateSession with an explicit unknown model must be refused");
+    assert!(
+        refused.to_string().contains("unknown model \"haiku-5-5\""),
+        "{refused}"
+    );
+    let crate::local::LocalDaemonResponse::SessionsListed { sessions } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::ListSessions(crate::local::ListSessionsRequest),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected SessionsListed");
+    };
+    assert!(
+        sessions.is_empty(),
+        "refused CreateSession must not create a Room"
+    );
+    let crate::local::LocalDaemonResponse::UserConfig { config, .. } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::GetUserConfig(crate::local::GetUserConfigRequest),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected UserConfig");
+    };
+    assert_eq!(config.providers.model, None);
+
+    // A fresh cold account with a valid explicit model discovers the catalog and succeeds.
+    let valid_profile = app
+        .lock()
+        .await
+        .provider_account_profile_registry()
+        .create_managed(owner, "claude", "Cold2399Valid")
+        .unwrap();
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        agent: Some(agent), ..
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(valid_profile.profile_id.clone()),
+                    ..crate::session::SessionAgentDefaults::new("claude-p")
+                        .with_model("claude-haiku-5-5")
+                }),
+        ),
+    )
+    .await
+    .expect("cold CreateSession with a valid explicit model must succeed")
+    else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(agent.model(), Some("claude-haiku-5-5"));
+}
+
+/// Row 2399: LaunchProviderRun must refuse an explicit model not in the account's catalog before
+/// accepting the launch or starting a provider run.
+#[tokio::test]
+async fn row_2399_launch_provider_run_refuses_unknown_model_before_accepting_launch() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row-2399-launch-provider-run");
+    let config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile = app
+        .lock()
+        .await
+        .provider_account_profile_registry()
+        .create_managed(owner, "opencode", "Opencode2399")
+        .unwrap();
+    seed_account_catalog(&app, owner, "opencode", &profile.profile_id).await;
+
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        session,
+        agent: Some(agent),
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(profile.profile_id.clone()),
+                    ..crate::session::SessionAgentDefaults::new("opencode")
+                }),
+        ),
+    )
+    .await
+    .expect("valid opencode session must succeed")
+    else {
+        panic!("expected SessionCreated");
+    };
+
+    let refused = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::LaunchProviderRun(
+            crate::local::LaunchProviderRunRequest {
+                session_id: session.id().to_string(),
+                agent_id: Some(agent.id().to_string()),
+                adapter_key: "opencode".to_string(),
+                provider: "opencode".to_string(),
+                account_profile: profile.profile_id.clone(),
+                model: "opencode/not-in-account-free".to_string(),
+                variant: None,
+                structured_endpoint: None,
+                provider_session_id: None,
+                native_tui: false,
+                native_checkpoint_binding: None,
+            },
+        ),
+    )
+    .await
+    .expect_err("LaunchProviderRun with an unknown model must be refused before accepting");
+    assert!(
+        refused
+            .to_string()
+            .contains("unknown model \"opencode/not-in-account-free\""),
+        "{refused}"
+    );
+    assert!(
+        app.lock()
+            .await
+            .providers()
+            .get_latest_run_for_agent(session.id(), agent.id())
+            .is_none(),
+        "refused LaunchProviderRun must not create a provider run"
+    );
+}
+
+/// Row 2399: An unstarted agent storing a model absent from its account's catalog must be refused
+/// when validated for start or prompt resolution.
+#[tokio::test]
+async fn row_2399_unstarted_agent_with_unknown_model_is_refused_before_prompt() {
+    crate::test_support::isolated_env_test!();
+    let worktree = crate::test_support::TestWorktree::new("row-2399-unstarted-agent");
+    let _opencode_bin = EnvVarGuard::set(
+        "CHARIOX_OPENCODE_BIN",
+        worktree.path().join("no-such-opencode"),
+    );
+    let config = crate::config::DaemonConfig::for_tests()
+        .with_session_history_root(worktree.path().join("history"));
+    let app = Arc::new(Mutex::new(DaemonApp::bootstrap(config).unwrap()));
+    let router =
+        crate::runtime::router::CommandRouter::with_interactive_capacity(Arc::clone(&app), 4);
+    let owner = crate::session::DEFAULT_LOCAL_USER_ID;
+    let profile = app
+        .lock()
+        .await
+        .provider_account_profile_registry()
+        .create_managed(owner, "opencode", "Opencode2399Unstarted")
+        .unwrap();
+
+    // Room created while CLI was unavailable stores the requested model.
+    let crate::local::LocalDaemonResponse::SessionCreated {
+        session,
+        agent: Some(agent),
+    } = dispatch_local_command(
+        &router,
+        crate::local::LocalDaemonRequest::CreateSession(
+            worktree
+                .session_request()
+                .with_agent_defaults(crate::session::SessionAgentDefaults {
+                    account_profile: Some(profile.profile_id.clone()),
+                    ..crate::session::SessionAgentDefaults::new("opencode")
+                        .with_model("opencode/not-in-account-free")
+                }),
+        ),
+    )
+    .await
+    .expect("CreateSession falls back when catalog CLI is unavailable")
+    else {
+        panic!("expected SessionCreated");
+    };
+    assert_eq!(agent.model(), Some("opencode/not-in-account-free"));
+
+    // Once the account catalog is readable and does not offer that model, both start validation
+    // and prompt selection refuse it immediately.
+    seed_account_catalog(&app, owner, "opencode", &profile.profile_id).await;
+    let runtime = owned_runtime_state(&app).await;
+    let start_err = runtime
+        .validate_unstarted_agent_model(&agent)
+        .await
+        .expect_err("unstarted agent with unoffered model must be refused");
+    assert!(
+        start_err
+            .to_string()
+            .contains("unknown model \"opencode/not-in-account-free\""),
+        "{start_err}"
+    );
+    let prompt_err = runtime
+        .resolve_prompt_agent_selection(session.id(), agent.id())
+        .await
+        .expect_err("resolve_prompt_agent_selection must refuse unstarted unoffered model");
+    assert!(
+        prompt_err
+            .to_string()
+            .contains("unknown model \"opencode/not-in-account-free\""),
+        "{prompt_err}"
+    );
 }

@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: Chariox contributors
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::*;
@@ -477,8 +478,12 @@ impl KernelRuntimeState {
                 });
             }
             let config = owned.config_projection.snapshot();
-            let launch_request = self
+            let explicit_model_requested =
+                !request.model.trim().is_empty() && request.model.trim() != "default";
+            let mut launch_request = self
                 .prepare_provider_launch_request_with_vault(launch_request, "launch provider run")
+                .await?;
+            self.validate_provider_launch_model(&mut launch_request, explicit_model_requested)
                 .await?;
             self.authorize_provider_launch_grant(external_grant_id, &request)?;
             if let Some(run) = owned.reusable_provider_run_for_launch(&launch_request)? {

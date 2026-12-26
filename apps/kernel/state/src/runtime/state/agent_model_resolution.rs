@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Reads the account catalog an agent's model and variant are chosen from (see
 //! `agent_model_choice`) for the places that create or reconfigure an agent.
 
@@ -108,6 +110,9 @@ impl KernelRuntimeState {
                 .provider_store
                 .get_latest_run_for_agent(session_id, agent_id)
                 .is_some();
+        if !has_prior_run && stored_model.is_some() {
+            self.validate_unstarted_agent_model(&agent).await?;
+        }
         if stored_model.is_some() && (stored_effort.is_some() || has_prior_run) {
             return Ok(());
         }
@@ -346,28 +351,247 @@ impl KernelRuntimeState {
         ))
     }
 
+    /// Validates an explicit model on a local agent that has never started a provider run yet,
+    /// refusing models absent from the account's catalog before messages are queued or turns start.
+    pub async fn validate_unstarted_agent_model(
+        &self,
+        agent: &crate::agent::AgentInstance,
+    ) -> Result<(), DaemonError> {
+        if agent.remote_execution().is_some() {
+            return Ok(());
+        }
+        let Some(family) = crate::provider::canonical_provider_family(agent.provider()) else {
+            return Ok(());
+        };
+        let Some(stored_model) = agent
+            .model()
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && *value != "default")
+        else {
+            return Ok(());
+        };
+        if crate::provider::is_structured_fixture(agent.provider(), stored_model) {
+            return Ok(());
+        }
+        let has_prior_run = self
+            .owned
+            .provider_store
+            .get_run_for_agent(agent.session_id(), agent.id())
+            .is_some()
+            || self
+                .owned
+                .provider_store
+                .get_latest_run_for_agent(agent.session_id(), agent.id())
+                .is_some();
+        if has_prior_run {
+            return Ok(());
+        }
+        let registry = self.provider_account_profile_registry();
+        let account_selection = agent.provider_account_profile();
+        let account_owner = crate::account_profile::provider_account_authority_owner_for_profile(
+            &self.owned.config_projection.snapshot(),
+            registry,
+            agent.owner_user_id(),
+            family,
+            account_selection,
+        )?;
+        let Ok(profile) = registry.get(&account_owner, agent.provider(), account_selection) else {
+            return Ok(());
+        };
+        let _ = self
+            .validate_explicit_model_if_catalog_available(
+                agent.owner_user_id(),
+                agent.provider(),
+                family,
+                &profile.profile_id,
+                stored_model,
+                agent.effort(),
+                agent.service_tier(),
+                Source::Kept,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Validates an explicit model requested by `LaunchProviderRun` against the account's catalog
+    /// before accepting the launch or spawning a provider process.
+    pub async fn validate_provider_launch_model(
+        &self,
+        request: &mut crate::provider::LaunchProviderRequest,
+        explicit_model_requested: bool,
+    ) -> Result<(), DaemonError> {
+        if request.adapter_key == "dev-stub"
+            || crate::provider::is_structured_fixture(&request.adapter_key, &request.model)
+        {
+            return Ok(());
+        }
+        let Some(family) = crate::provider::canonical_provider_family(&request.provider) else {
+            return Ok(());
+        };
+        let requested_model = request.model.trim();
+        if requested_model.is_empty() || requested_model == "default" {
+            return Ok(());
+        }
+        if !explicit_model_requested {
+            if let Some(agent_id) = request.agent_id.as_deref() {
+                let has_prior_run = self
+                    .owned
+                    .provider_store
+                    .get_run_for_agent(&request.session_id, agent_id)
+                    .is_some()
+                    || self
+                        .owned
+                        .provider_store
+                        .get_latest_run_for_agent(&request.session_id, agent_id)
+                        .is_some();
+                if has_prior_run {
+                    return Ok(());
+                }
+            }
+        }
+        let registry = self.provider_account_profile_registry();
+        let account_owner = match request.provider_account_owner_user_id.clone() {
+            Some(owner) => owner,
+            None => crate::account_profile::provider_account_authority_owner_for_profile(
+                &self.owned.config_projection.snapshot(),
+                registry,
+                &request.owner_user_id,
+                family,
+                &request.account_profile,
+            )?,
+        };
+        let Ok(profile) = registry.get(&account_owner, &request.provider, &request.account_profile)
+        else {
+            return Ok(());
+        };
+        if let Some(choice) = self
+            .validate_explicit_model_if_catalog_available(
+                &request.owner_user_id,
+                &request.provider,
+                family,
+                &profile.profile_id,
+                requested_model,
+                request.variant.as_deref(),
+                request.service_tier.as_deref(),
+                Source::Kept,
+            )
+            .await?
+        {
+            request.model = choice.model;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn validate_explicit_model_if_catalog_available(
+        &self,
+        owner_user_id: &str,
+        provider: &str,
+        family: &'static str,
+        profile_id: &str,
+        model: &str,
+        effort: Option<&str>,
+        service_tier: Option<&str>,
+        service_tier_source: Source,
+    ) -> Result<Option<super::agent_model_choice::AgentModelChoice>, DaemonError> {
+        let (catalog, from_stale_cache) = match self
+            .read_account_catalog(
+                owner_user_id,
+                provider,
+                family,
+                profile_id,
+                CatalogWait::Discover,
+                true,
+            )
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                crate::logging::warn_with_fields(
+                    "agent.model",
+                    "account model catalog unavailable during model check",
+                    serde_json::json!({
+                        "provider": provider,
+                        "profile_id": profile_id,
+                        "model": model,
+                        "error": error.to_string(),
+                    }),
+                );
+                return Ok(None);
+            }
+        };
+        let choose_from = |catalog: &crate::provider::OpenCodeProviderCatalog| {
+            choose_with_service_tier(
+                catalog,
+                provider,
+                Requested {
+                    value: Some(model),
+                    source: Source::Named,
+                },
+                Requested {
+                    value: effort,
+                    source: if effort.is_some() {
+                        Source::Named
+                    } else {
+                        Source::Inherited
+                    },
+                },
+                Requested {
+                    value: service_tier,
+                    source: service_tier_source,
+                },
+            )
+        };
+        let choice = match choose_from(&catalog) {
+            Ok(choice) => choice,
+            Err(
+                refusal @ (ModelRefusal::NotOffered { .. }
+                | ModelRefusal::ServiceTierUnsupported { .. }),
+            ) if from_stale_cache => match self
+                .read_account_catalog(
+                    owner_user_id,
+                    provider,
+                    family,
+                    profile_id,
+                    CatalogWait::Discover,
+                    false,
+                )
+                .await
+            {
+                Ok((fresh_catalog, _)) => choose_from(&fresh_catalog)
+                    .map_err(|refusal| model_refused(provider, profile_id, refusal))?,
+                Err(_) => return Err(model_refused(provider, profile_id, refusal)),
+            },
+            Err(refusal) => return Err(model_refused(provider, profile_id, refusal)),
+        };
+        Ok(Some(choice))
+    }
+
     /// The defaults a new Room's first agent starts from. Uses an account catalog already held in
     /// memory when present (validating explicit selections and resolving aliases or defaults);
-    /// when cold, starts catalog discovery in the background and returns immediately so Room
-    /// creation never waits on a provider CLI or network catalog.
+    /// when cold with an explicit model or non-standard tier, discovers the catalog so unknown
+    /// models are refused immediately; when cold without an explicit model, starts discovery in
+    /// the background and returns immediately.
     #[cfg(any(test, feature = "test-support"))]
     pub async fn resolve_new_session_defaults(
         &self,
         owner_user_id: &str,
         defaults: Option<crate::session::SessionAgentDefaults>,
     ) -> Result<Option<crate::session::SessionAgentDefaults>, DaemonError> {
-        let (defaults, pending) = self.prepare_new_session_defaults(owner_user_id, defaults)?;
+        let (defaults, pending) = self
+            .prepare_new_session_defaults(owner_user_id, defaults)
+            .await?;
         if let Some(pending) = pending {
             self.start_pending_session_catalog_load(pending);
         }
         Ok(defaults)
     }
 
-    /// Resolves new-session defaults against any already-held catalog without starting background
+    /// Resolves new-session defaults against the account catalog without starting background
     /// discovery yet. Callers that persist `providers.*` defaults invoke
     /// [`Self::start_pending_session_catalog_load`] afterward so config invalidation does not
     /// overtake the background load.
-    pub fn prepare_new_session_defaults(
+    pub async fn prepare_new_session_defaults(
         &self,
         owner_user_id: &str,
         defaults: Option<crate::session::SessionAgentDefaults>,
@@ -400,6 +624,7 @@ impl KernelRuntimeState {
                 defaults.service_tier.take(),
                 tier_source,
             )
+            .await
             .map_err(|error| {
                 error.for_provider_profile_requester(
                     crate::error::provider_profile_refusal::room_default_requester(
@@ -424,7 +649,7 @@ impl KernelRuntimeState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn resolve_new_session_agent_selection(
+    async fn resolve_new_session_agent_selection(
         &self,
         owner_user_id: &str,
         provider: &str,
@@ -499,41 +724,112 @@ impl KernelRuntimeState {
             family,
             profile_id: profile.clone(),
         });
-        let Some(catalog) = peek.catalog else {
-            // Catalog discovery will run in the background; clear placeholder `"default"` so
-            // neither the agent nor saved launch defaults record a sentinel model id.
-            let normalized_model = model
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty() && value != "default");
-            let normalized_effort = effort
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty());
-            return Ok((
-                SessionAgentSelection {
-                    model: normalized_model,
-                    effort: normalized_effort,
-                    service_tier: normalized_tier,
-                },
-                pending,
-            ));
+        let normalized_model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty() && *value != "default")
+            .map(str::to_string);
+        let normalized_effort = effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let has_explicit_tier = normalized_tier
+            .as_deref()
+            .is_some_and(|value| value != "standard");
+        let (catalog, from_stale_cache, pending) = match peek.catalog {
+            Some(catalog) => (catalog, peek.needs_refresh && allow_stale, pending),
+            None if normalized_model.is_some() || has_explicit_tier => {
+                // Row 2399: an explicitly named model (or non-standard tier) must be validated
+                // against the account's catalog at CreateSession instead of being silently accepted
+                // when the catalog is cold or requires a fresh read (e.g. OpenCode).
+                match self
+                    .read_account_catalog(
+                        owner_user_id,
+                        provider,
+                        family,
+                        &profile,
+                        CatalogWait::Discover,
+                        allow_stale,
+                    )
+                    .await
+                {
+                    Ok((catalog, from_stale_cache)) => (catalog, from_stale_cache, None),
+                    Err(error) => {
+                        crate::logging::warn_with_fields(
+                            "agent.model",
+                            "account model catalog unavailable during session creation",
+                            serde_json::json!({
+                                "provider": provider,
+                                "profile_id": profile,
+                                "model": normalized_model,
+                                "error": error.to_string(),
+                            }),
+                        );
+                        return Ok((
+                            SessionAgentSelection {
+                                model: normalized_model,
+                                effort: normalized_effort,
+                                service_tier: normalized_tier,
+                            },
+                            None,
+                        ));
+                    }
+                }
+            }
+            None => {
+                // Catalog discovery will run in the background; clear placeholder `"default"` so
+                // neither the agent nor saved launch defaults record a sentinel model id.
+                return Ok((
+                    SessionAgentSelection {
+                        model: normalized_model,
+                        effort: normalized_effort,
+                        service_tier: normalized_tier,
+                    },
+                    pending,
+                ));
+            }
         };
-        let choice = choose_with_service_tier(
-            &catalog,
-            provider,
-            Requested {
-                value: model.as_deref(),
-                source: model_source,
+        let choose_from = |catalog: &crate::provider::OpenCodeProviderCatalog| {
+            choose_with_service_tier(
+                catalog,
+                provider,
+                Requested {
+                    value: model.as_deref(),
+                    source: model_source,
+                },
+                Requested {
+                    value: effort.as_deref(),
+                    source: effort_source,
+                },
+                Requested {
+                    value: normalized_tier.as_deref(),
+                    source: service_tier_source,
+                },
+            )
+        };
+        let choice = match choose_from(&catalog) {
+            Ok(choice) => choice,
+            Err(
+                refusal @ (ModelRefusal::NotOffered { .. }
+                | ModelRefusal::ServiceTierUnsupported { .. }),
+            ) if from_stale_cache => match self
+                .read_account_catalog(
+                    owner_user_id,
+                    provider,
+                    family,
+                    &profile,
+                    CatalogWait::Discover,
+                    false,
+                )
+                .await
+            {
+                Ok((fresh_catalog, _)) => choose_from(&fresh_catalog)
+                    .map_err(|refusal| model_refused(provider, &profile, refusal))?,
+                Err(_) => return Err(model_refused(provider, &profile, refusal)),
             },
-            Requested {
-                value: effort.as_deref(),
-                source: effort_source,
-            },
-            Requested {
-                value: normalized_tier.as_deref(),
-                source: service_tier_source,
-            },
-        )
-        .map_err(|refusal| model_refused(provider, &profile, refusal))?;
+            Err(refusal) => return Err(model_refused(provider, &profile, refusal)),
+        };
         Ok((
             SessionAgentSelection {
                 model: Some(choice.model),
