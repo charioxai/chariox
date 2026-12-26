@@ -136,14 +136,26 @@ impl AgentService {
                 operation,
             });
         }
-        // Row 1134: an assistant's Room hosts its thread's one agent, made with the Room, and nothing else.
-        if session.assistant().is_some()
-            && (requests.len() > 1 || !self.get_session_agents(session.id()).is_empty())
-        {
-            return Err(crate::room_exec::error(
-                "assistant_refused",
-                "an assistant has no sub-agent of its own; make it in a Room",
-            ));
+        // A thread has one root. Only its own tree may grow inside its hidden Room.
+        if session.assistant().is_some() {
+            let empty = self.get_session_agents(session.id()).is_empty();
+            let allowed = if empty {
+                requests.len() == 1 && first.parent_agent_id.is_none()
+            } else {
+                requests.iter().all(|request| {
+                    request
+                        .parent_agent_id
+                        .as_ref()
+                        .and_then(|edge| self.store.get(edge.agent_id()))
+                        .is_some_and(|parent| parent.session_id() == session.id())
+                })
+            };
+            if !allowed {
+                return Err(crate::room_exec::error(
+                    "assistant_refused",
+                    "an assistant thread has one root; start a helper with chariox.agents.run",
+                ));
+            }
         }
 
         let mut aliases = self.store.session_aliases(session.id());

@@ -268,7 +268,10 @@ impl AgentRef {
         }
     }
 
-    fn in_room(parent: &AgentInstance) -> Self {
+    pub fn for_child(parent: &AgentInstance, child_room: &str) -> Self {
+        if parent.session_id() == child_room {
+            return Self::local(parent.id());
+        }
         Self {
             agent_id: parent.id().to_owned(),
             room_id: Some(parent.session_id().to_owned()),
@@ -1389,11 +1392,7 @@ impl CreateAgentRequest {
     }
 
     pub fn with_parent(mut self, parent: &AgentInstance) -> Self {
-        self.parent_agent_id = Some(if parent.session_id() == self.session_id {
-            AgentRef::local(parent.id())
-        } else {
-            AgentRef::in_room(parent)
-        });
+        self.parent_agent_id = Some(AgentRef::for_child(parent, &self.session_id));
         self
     }
 

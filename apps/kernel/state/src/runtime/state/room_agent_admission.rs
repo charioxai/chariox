@@ -690,7 +690,7 @@ impl KernelRuntimeOwnedState {
     pub fn is_assistant_agent(&self, agent: &crate::agent::AgentInstance) -> bool {
         self.session_store
             .get_session(agent.session_id())
-            .is_ok_and(|room| room.assistant().is_some())
+            .is_ok_and(|room| room.is_assistant_agent(agent))
     }
 }
 

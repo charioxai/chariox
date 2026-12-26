@@ -10,15 +10,8 @@ impl KernelRuntimeState {
         moved_by_agent_id: Option<&str>,
         request: SetAgentParentRequest,
     ) -> Result<LocalDaemonResponse, DaemonError> {
-        let agent = self
-            .ensure_agent_owner(&request.agent_id, caller_user_id, "set agent parent")
+        self.ensure_agent_owner(&request.agent_id, caller_user_id, "set agent parent")
             .await?;
-        if agent.session_id() != request.session_id {
-            return Err(DaemonError::AgentNotInSession {
-                session_id: request.session_id,
-                agent_id: request.agent_id,
-            });
-        }
         let placement = self.owned.place_agent(caller_user_id, &request)?;
         // History names who moved the agent: the agent that did, or no agent when the owner did.
         self.owned.durable_state_store.append_event(
@@ -119,38 +112,53 @@ impl KernelRuntimeOwnedState {
                 message: format!("parent agent `{parent_id}` is being deleted"),
             });
         }
-        let agents = self.agent_store.get_session_agents(&request.session_id);
-        let find = |id: &str| {
-            agents
-                .iter()
-                .find(|candidate| candidate.id() == id)
-                .ok_or_else(|| DaemonError::AgentNotInSession {
-                    session_id: request.session_id.clone(),
-                    agent_id: id.to_owned(),
-                })
-        };
-        let agent = find(&request.agent_id)?;
+        let agent = self.agent_store.get_agent(&request.agent_id)?;
+        if agent.session_id() != request.session_id {
+            return Err(DaemonError::AgentNotInSession {
+                session_id: request.session_id.clone(),
+                agent_id: request.agent_id.clone(),
+            });
+        }
+        let room = self.session_store.get_session(&request.session_id)?;
+        if room.assistant().is_some() && agent.is_sub_agent() != request.parent_agent_id.is_some() {
+            return Err(crate::room_exec::error(
+                "assistant_refused",
+                "keep the assistant as the only root of its thread",
+            ));
+        }
         let left_parent = agent
             .parent_agent_id()
             .filter(|old| request.parent_agent_id.as_deref() != Some(*old))
             .map(str::to_owned);
-        if let Some(parent_id) = request.parent_agent_id.as_deref() {
-            let parent = find(parent_id)?;
+        let parent_ref = if let Some(parent_id) = request.parent_agent_id.as_deref() {
+            let unknown = || DaemonError::AgentNotInSession {
+                session_id: request.session_id.clone(),
+                agent_id: parent_id.to_owned(),
+            };
+            let parent = self
+                .agent_store
+                .get_agent(parent_id)
+                .map_err(|_| unknown())?;
+            if parent.session_id() != request.session_id
+                && (room.assistant().is_some() || !self.is_assistant_agent(&parent))
+            {
+                return Err(unknown());
+            }
             // A parent answers its children's decisions with its own authority, so the caller
             // places only under an agent it acts for; another user's agent reads as unknown.
-            if !self.acts_for_owner(&request.session_id, caller_user_id, parent.owner_user_id()) {
-                return Err(DaemonError::AgentNotInSession {
-                    session_id: request.session_id.clone(),
-                    agent_id: parent_id.to_owned(),
-                });
+            if !self.acts_for_owner(parent.session_id(), caller_user_id, parent.owner_user_id()) {
+                return Err(unknown());
             }
             crate::agent::authority_limit::check_placement(
-                agent,
-                parent,
+                &agent,
+                &parent,
                 &self.agent_store.list_agents(),
             )
             .map_err(crate::runtime::room_tool_admission::denied)?;
-        }
+            Some(AgentRef::for_child(&parent, agent.session_id()))
+        } else {
+            None
+        };
         // The old parent no longer controls the moved agent, so its claim on the agent's work
         // ends with the move: nothing of it stays open or waits on an agent it gave up. The
         // release comes before the new edge, so a failed release leaves the old edge and a retry
@@ -202,10 +210,9 @@ impl KernelRuntimeOwnedState {
             }
             _ => None,
         };
-        let agent = self.agent_store.set_parent_agent(
-            &request.agent_id,
-            request.parent_agent_id.clone().map(AgentRef::local),
-        )?;
+        let agent = self
+            .agent_store
+            .set_parent_agent(&request.agent_id, parent_ref)?;
         let moved = self.move_subtree_decisions(agent.id())?;
         let leased = self.leased_subtree(&request.session_id, agent.id());
         let local = self.local_subtree(&request.session_id, agent.id());

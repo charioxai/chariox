@@ -154,7 +154,8 @@ impl KernelRuntimeState {
 
     fn is_visible_assistant_room(room: &RuntimeSession) -> bool {
         room.agents()
-            .first()
+            .iter()
+            .find(|agent| room.is_assistant_agent(agent))
             .is_some_and(|agent| !agent.hidden() && !agent.archived())
     }
 
@@ -376,7 +377,7 @@ impl KernelRuntimeState {
         let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
             return;
         };
-        if agent.session_id() != session_id
+        if !session.is_assistant_agent(&agent)
             || agent.hidden()
             || agent.archived()
             || agent.remote_execution().is_some()
@@ -572,7 +573,7 @@ impl KernelRuntimeState {
             return None;
         }
         let agent = self.owned.agent_store.get_agent(agent_id).ok()?;
-        if agent.session_id() != session_id
+        if !session.is_assistant_agent(&agent)
             || agent.hidden()
             || agent.archived()
             || agent.remote_execution().is_some()
@@ -631,7 +632,7 @@ impl KernelRuntimeState {
         let Ok(agent) = self.owned.agent_store.get_agent(agent_id) else {
             return Ok(StartAssistantPrewarmOutcome::Skipped);
         };
-        if agent.session_id() != session_id
+        if !session.is_assistant_agent(&agent)
             || agent.hidden()
             || agent.archived()
             || agent.remote_execution().is_some()

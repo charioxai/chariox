@@ -7,7 +7,10 @@ use crate::session::RuntimeSession;
 /// The view of the assistant whose thread `room` hosts; none for any other Room.
 pub fn assistant_view_of(room: &RuntimeSession, machine_alias: &str) -> Option<AssistantView> {
     let assistant = room.assistant()?;
-    let agent = room.agents().first()?;
+    let agent = room
+        .agents()
+        .iter()
+        .find(|agent| room.is_assistant_agent(agent))?;
     let working = room
         .prompt_states()
         .get(agent.id())
