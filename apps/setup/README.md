@@ -180,11 +180,13 @@ machine only to those, and every run renders the same `install.sh`. This command
 to compile Setup and emits the small signing documents separately.
 
 ```sh
+node scripts/build-agent-trigger-gateway.mjs --output "$AGENT_TRIGGER_GATEWAY"
 for PLATFORM in linux-x64 linux-arm64; do
   case "$PLATFORM" in linux-x64) ARCHITECTURE=amd64 ;; *) ARCHITECTURE=arm64 ;; esac
   node scripts/prepare-linux-setup.mjs prepare --platforms linux-x64,linux-arm64 --platform "$PLATFORM" \
     --version "$VERSION" --public-key "$RELEASE_PUBLIC_HEX" --executables "$UNSIGNED_DIRECTORY/$PLATFORM" \
     --release-base "$RELEASE_BASE" --control-plane-url "$CONTROL_PLANE_URL" \
+    --agent-trigger-gateway "$AGENT_TRIGGER_GATEWAY" \
     --builtin-apps-dir "$BUILTIN_APPS" --slice-image "$SLICE_IMAGES/$ARCHITECTURE" --output "$OUTPUT/$PLATFORM"
 done
 ```

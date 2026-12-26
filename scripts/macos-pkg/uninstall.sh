@@ -89,7 +89,7 @@ fi
 # 3. Binaries, built-in Apps and the slice build context.
 if [ -f "$MANIFEST" ]; then
   while read -r sum path; do
-    case "$path" in /usr/local/bin/chariox*|/usr/local/share/chariox/apps/*) ;; *) die "unexpected entry in $MANIFEST: $path" ;; esac
+    case "$path" in /usr/local/bin/chariox*|/usr/local/share/chariox/apps/*|/usr/local/share/chariox/agent-trigger-gateway/*) ;; *) die "unexpected entry in $MANIFEST: $path" ;; esac
     file="$R$path"
     [ -f "$file" ] && [ ! -L "$file" ] || continue
     now=$(shasum -a 256 "$file")
@@ -117,6 +117,10 @@ fi
 if [ -d "$CONTEXT" ]; then
   act "remove the emptied directories of $CONTEXT" find "$CONTEXT" -type d -empty -delete
   [ ! -d "$CONTEXT" ] || [ "$dry_run" = 1 ] || say "kept $CONTEXT: it is not empty"
+fi
+if [ -d "$R/usr/local/share/chariox/agent-trigger-gateway" ]; then
+  act "remove the emptied directories of $R/usr/local/share/chariox/agent-trigger-gateway" find "$R/usr/local/share/chariox/agent-trigger-gateway" -type d -empty -delete
+  [ ! -d "$R/usr/local/share/chariox/agent-trigger-gateway" ] || [ "$dry_run" = 1 ] || say "kept $R/usr/local/share/chariox/agent-trigger-gateway: it is not empty"
 fi
 prune "$R/usr/local/share/chariox/apps"
 prune "$R/usr/local/share/chariox"

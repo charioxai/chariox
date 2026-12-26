@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { createMinimalLinuxElfFixture } from './lib/linux-elf-fixture.mjs';
-import { SLICE_CONTEXT, SLICE_PROVISIONER, assemble, exportSliceBuildContext, parseArgs, signBundle, verifyBundle } from './release-bundle.mjs';
+import { AGENT_TRIGGER_GATEWAY, AGENT_TRIGGER_GATEWAY_ENTRY, SLICE_CONTEXT, SLICE_PROVISIONER, assemble, exportSliceBuildContext, parseArgs, signBundle, verifyBundle } from './release-bundle.mjs';
 import { writeSliceImageFixture } from './lib/slice-image-fixture.mjs';
 import { SLICE_DOCKERFILE, sliceContextRevision } from './slice-build-context.mjs';
 
@@ -47,11 +47,14 @@ async function bundleInputs(root, target) {
   await put(join(sliceBuildContext, 'apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh'), '#!/bin/sh\n', 0o755);
   await put(join(sliceBuildContext, SLICE_DOCKERFILE), 'FROM scratch\nCOPY deploy/runtime-release/provider-versions.env /pins/\n');
   await put(join(sliceBuildContext, 'deploy/runtime-release/provider-versions.env'), '# public version pins\n');
+  const agentTriggerGateway = join(root, 'agent-trigger-gateway');
+  await put(join(agentTriggerGateway, AGENT_TRIGGER_GATEWAY_ENTRY), 'export {};\n');
+  await put(join(agentTriggerGateway, 'agent-trigger-assets/viewer.js'), 'export {};\n');
   const releaseKey = generateKeyPairSync('ed25519').privateKey;
   const releaseKeyPath = join(root, 'bundle-release.pem');
   await put(releaseKeyPath, releaseKey.export({ type: 'pkcs8', format: 'pem' }), 0o600);
   const sliceImage = await writeSliceImageFixture(join(root, 'slice-image'), sliceBuildContext, target === 'linux-x64' ? 'amd64' : 'arm64');
-  return { executables, sourceRoot: source, sliceBuildContext, sliceImage, releaseKeyPath, releasePublic: keyHex(releaseKey) };
+  return { executables, sourceRoot: source, sliceBuildContext, sliceImage, agentTriggerGateway, releaseKeyPath, releasePublic: keyHex(releaseKey) };
 }
 
 async function fixture(context, { target = 'linux-x64', runtimeCommit = commit } = {}) {
@@ -60,7 +63,7 @@ async function fixture(context, { target = 'linux-x64', runtimeCommit = commit }
   const inputs = await bundleInputs(root, target);
   const options = {
     platform: target, version: '0.2.0', sourceCommit: commit, executables: inputs.executables, sliceBuildContext: inputs.sliceBuildContext,
-    sliceImage: inputs.sliceImage, releaseBase: 'https://github.com/charioxai/chariox/releases/download', sourceRoot: inputs.sourceRoot, output: join(root, 'out', `chariox-0.2.0-${target}`),
+    sliceImage: inputs.sliceImage, agentTriggerGateway: inputs.agentTriggerGateway, releaseBase: 'https://github.com/charioxai/chariox/releases/download', sourceRoot: inputs.sourceRoot, output: join(root, 'out', `chariox-0.2.0-${target}`),
   };
   return { root, options, releaseKeyPath: inputs.releaseKeyPath, releasePublic: inputs.releasePublic };
 }
@@ -79,6 +82,7 @@ test('a bundle names the slice image of its release and refuses one it cannot us
   assert.equal(named.runtimeSourceRevision, await sliceContextRevision(options.sliceBuildContext));
   const refused = (change, pattern) => assert.rejects(assemble({ ...options, output: join(root, 'refused'), ...change }), pattern);
   await refused({ sliceImage: undefined }, /--slice-image is required/);
+  await refused({ agentTriggerGateway: undefined }, /--agent-trigger-gateway is required/);
   await refused({ releaseBase: 'http://example.test/download' }, /--release-base must be the HTTPS URL/);
   await refused({ sliceImage: await writeSliceImageFixture(join(root, 'amd64'), options.sliceBuildContext, 'amd64') }, /is a amd64 image, this bundle needs arm64/);
   await writeFile(join(options.sliceBuildContext, 'apps/kernel/added.rs'), 'later source\n');
@@ -96,6 +100,8 @@ test('a Linux bundle is assembled, signed and verified, and any change is refuse
   assert.equal(manifest.runtime, undefined);
   assert.ok(manifest.files.some(file => file.path === 'bin/chariox-app-wasm-worker'));
   assert.ok(manifest.files.some(file => file.path === 'bin/chariox-app-node-worker'));
+  assert.ok(manifest.files.some(file => file.path === `${AGENT_TRIGGER_GATEWAY}/${AGENT_TRIGGER_GATEWAY_ENTRY}`));
+  assert.ok(manifest.files.some(file => file.path === `${AGENT_TRIGGER_GATEWAY}/agent-trigger-assets/viewer.js`));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libavcodec.so.61'));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libavutil.so.59'));
   assert.ok(manifest.files.some(file => file.path === 'lib/chariox/display-codecs/libva.so.2'));
@@ -116,6 +122,8 @@ test('a Linux bundle is assembled, signed and verified, and any change is refuse
   assert.equal(mode('lib/chariox/display-codecs/COPYING.VAAPI-MIT'), '0644');
   assert.equal(mode('lib/chariox/display-codecs/FFMPEG-NOTICE.txt'), '0644');
   assert.equal(mode('bin/chariox-app-node-worker'), '0555');
+  assert.equal(mode(`${AGENT_TRIGGER_GATEWAY}/${AGENT_TRIGGER_GATEWAY_ENTRY}`), '0644');
+  assert.equal(mode(`${AGENT_TRIGGER_GATEWAY}/agent-trigger-assets/viewer.js`), '0644');
   assert.deepEqual(['bin/chariox', 'install.sh', 'LICENSE', 'THIRD_PARTY_LICENSES.md',
     'share/chariox/slice-build-context/apps/kernel/slice-linux-docker/provision-linux-docker-slice.sh'].map(mode),
     ['0755', '0755', '0644', '0644', '0755']);
@@ -384,6 +392,8 @@ test('release-bundle workflow isolates package installs and esbuild from release
   assert.match(workflow, /--from-stage "\$RUNNER_TEMP\/mail-bundle"/);
   assert.match(workflow, /--from-stage "\$RUNNER_TEMP\/camera-bundle"/);
   assert.equal((workflow.match(/pack-builtin-camera\.mjs --bundle-only/g) || []).length, 3);
+  assert.equal((workflow.match(/build-agent-trigger-gateway\.mjs --output/g) || []).length, 3);
+  assert.equal((workflow.match(/--agent-trigger-gateway "\$RUNNER_TEMP\/agent-trigger-gateway"/g) || []).length, 3);
   assert.equal((workflow.match(/pack-builtin-camera\.mjs \\\n\s+--from-stage/g) || []).length, 3);
   assert.doesNotMatch(workflow, /--ephemeral-dev-key/);
   assert.match(workflow, /platform:\s*linux-arm64/);

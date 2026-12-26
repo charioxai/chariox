@@ -152,9 +152,9 @@ async function contextFiles(bundle, kernel) {
   if (!provisioner?.isFile() || !(provisioner.mode & 0o100))
     throw new Error(`the bundle has no executable ${SLICE_CONTEXT}/${SLICE_PROVISIONER}: a release kernel runs local Docker slices from that slice build context`);
   const shareChariox = (await readdir(join(bundle, 'share/chariox'))).sort();
-  const allowedShare = new Set(['slice-build-context', 'apps']);
+  const allowedShare = new Set(['slice-build-context', 'apps', 'agent-trigger-gateway']);
   if ((await readdir(join(bundle, 'share'))).join('/') !== 'chariox' || !shareChariox.includes('slice-build-context') || shareChariox.some(name => !allowedShare.has(name)))
-    throw new Error('share/ must hold only chariox/slice-build-context (and optional chariox/apps)');
+    throw new Error('share/ must hold only chariox/slice-build-context (and optional chariox/apps, chariox/agent-trigger-gateway)');
   const context = await bundleFiles(bundle, SLICE_CONTEXT);
   for (const file of context.files) {
     if (!CONTEXT_PATH.test(file.path)) throw new Error(`${SLICE_CONTEXT}/ has a path the package cannot list: ${JSON.stringify(file.path)}`);
@@ -190,10 +190,18 @@ export async function readBundle(input) {
     if (!CONTEXT_PATH.test(file.path)) throw new Error(`share/chariox/apps/ has a path the package cannot list: ${JSON.stringify(file.path)}`);
     file.sha256 = await hashFile(file.source);
   }
+  const gatewayDir = join(bundle, 'share/chariox/agent-trigger-gateway');
+  const agentTriggerGateway = (await lstat(gatewayDir).catch(() => null))?.isDirectory()
+    ? (await bundleFiles(bundle, 'share/chariox/agent-trigger-gateway')).files
+    : [];
+  for (const file of agentTriggerGateway) {
+    if (!CONTEXT_PATH.test(file.path)) throw new Error(`share/chariox/agent-trigger-gateway/ has a path the package cannot list: ${JSON.stringify(file.path)}`);
+    file.sha256 = await hashFile(file.source);
+  }
   const notices = ['LICENSE', 'THIRD_PARTY_LICENSES.md'];
   for (const name of notices)
     if (!(await lstat(join(bundle, name)).catch(() => null))?.isFile()) throw new Error(`the bundle has no ${name}`);
-  return { bundle, binaries, context, builtinApps, archs, notices, ignored: top.filter(name => !['bin', 'share', ...notices].includes(name)) };
+  return { bundle, binaries, context, builtinApps, agentTriggerGateway, archs, notices, ignored: top.filter(name => !['bin', 'share', ...notices].includes(name)) };
 }
 
 // Templates name host paths below @@ROOT@@, which is empty in the package.
@@ -247,12 +255,14 @@ export async function packagePlan(options) {
     content(`${PACKAGE_DIR}/start-kernel.sh`, 0o555, await renderTemplate('start-kernel.sh', { ROOT: '' })),
     content(`${PACKAGE_DIR}/uninstall.sh`, 0o555, await renderTemplate('uninstall.sh', { ROOT: '' })),
     content(`${PACKAGE_DIR}/bin.sha256`, 0o444, [...release.binaries.map(binary => `${binary.sha256}  /usr/local/bin/${binary.name}\n`),
-      ...release.builtinApps.map(file => `${file.sha256}  /usr/local/share/chariox/apps/${file.path}\n`)].join('')),
+      ...release.builtinApps.map(file => `${file.sha256}  /usr/local/share/chariox/apps/${file.path}\n`),
+      ...release.agentTriggerGateway.map(file => `${file.sha256}  /usr/local/share/chariox/agent-trigger-gateway/${file.path}\n`)].join('')),
     content(`${PACKAGE_DIR}/slice-build-context.sha256`, 0o444, release.context.files.map(file => `${file.sha256}  /${CONTEXT_DIR}/${file.path}\n`).join('')),
     content(`Library/LaunchAgents/${AGENT_LABEL}.plist`, 0o644, await readFile(join(TEMPLATES, `${AGENT_LABEL}.plist`), 'utf8')),
     ...release.notices.map(name => ({ path: `${PACKAGE_DIR}/${name}`, mode: 0o444, source: join(release.bundle, name) })),
     ...release.context.files.map(file => ({ path: `${CONTEXT_DIR}/${file.path}`, mode: file.mode, source: file.source })),
     ...release.builtinApps.map(file => ({ path: `usr/local/share/chariox/apps/${file.path}`, mode: 0o644, source: file.source })),
+    ...release.agentTriggerGateway.map(file => ({ path: `usr/local/share/chariox/agent-trigger-gateway/${file.path}`, mode: 0o644, source: file.source })),
   ];
   const postinstall = await renderTemplate('postinstall', { ROOT: '', VERSION: options.version });
   const root = join(work, 'root');

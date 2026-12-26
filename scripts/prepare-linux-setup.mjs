@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 import { execFileSync } from "node:child_process"
 import { createHash, verify } from "node:crypto"
 import { copyFile, link, lstat, mkdir, readFile, readdir, writeFile } from "node:fs/promises"
@@ -31,6 +33,7 @@ export async function prepareLinuxSetup({
   sourceCommit,
   releaseBase,
   controlPlaneUrl,
+  agentTriggerGateway,
   builtinAppsDir,
   sliceImage,
   macosSigningReceipt,
@@ -92,6 +95,7 @@ export async function prepareLinuxSetup({
     sliceBuildContext: context,
     sliceImage,
     releaseBase,
+    agentTriggerGateway,
     builtinAppsDir,
     ...(macosSigningReceipt ? { macosSigningReceipt } : {}),
     output: bundle,
@@ -182,7 +186,7 @@ export async function finishLinuxSetup({ version, pin, assets }) {
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [action, ...args] = process.argv.slice(2)
   const required = {
-    prepare: ["version", "public-key", "platforms", "executables", "release-base", "control-plane-url", "builtin-apps-dir", "slice-image", "output"],
+    prepare: ["version", "public-key", "platforms", "executables", "release-base", "control-plane-url", "agent-trigger-gateway", "builtin-apps-dir", "slice-image", "output"],
     assemble: ["version", "public-key", "output", "signed", "slice-image"],
     finish: ["version", "public-key", "assets"],
   }[action] ?? []
@@ -199,7 +203,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     options[field] = args[i + 1]
   }
   if (!required.length || !required.every(field => options[field])) {
-    throw new Error("Usage: prepare-linux-setup.mjs prepare --platforms linux-x64,linux-arm64[,darwin-arm64] [--platform P] [--macos-signing-receipt FILE] --version V --public-key K --executables DIR --release-base URL --control-plane-url URL --builtin-apps-dir DIR --slice-image DIR --output DIR\n"
+    throw new Error("Usage: prepare-linux-setup.mjs prepare --platforms linux-x64,linux-arm64[,darwin-arm64] [--platform P] [--macos-signing-receipt FILE] --version V --public-key K --executables DIR --release-base URL --control-plane-url URL --agent-trigger-gateway DIR --builtin-apps-dir DIR --slice-image DIR --output DIR\n"
       + "       prepare-linux-setup.mjs assemble [--platform P] [--assets DIR] --version V --public-key K --output DIR --signed DIR --slice-image DIR\n"
       + "       prepare-linux-setup.mjs finish --version V --public-key K --assets DIR")
   }
@@ -218,6 +222,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
         binaries: resolve(options.executables),
         releaseBase: options["release-base"],
         controlPlaneUrl: options["control-plane-url"],
+        agentTriggerGateway: resolve(options["agent-trigger-gateway"]),
         builtinAppsDir: resolve(options["builtin-apps-dir"]),
         ...(options["macos-signing-receipt"] ? { macosSigningReceipt: resolve(options["macos-signing-receipt"]) } : {}),
       })

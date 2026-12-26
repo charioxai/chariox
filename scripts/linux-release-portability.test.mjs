@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: Chariox contributors
+// SPDX-License-Identifier: AGPL-3.0-only
 // MP-08 / MP-10 / MP-11 (Row 1452): one Linux release must run across supported Linux machines;
 // host-built ELFs referencing newer GLIBC/GLIBCXX symbols or host-distro libraries must never pass packaging or assembly.
 import assert from 'node:assert/strict';
@@ -177,6 +179,9 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
   await put(join(sliceBuildContext, 'deploy/runtime-release/provider-versions.env'), '# pins\n');
 
   const sliceImage = await writeSliceImageFixture(join(root, 'slice-image'), sliceBuildContext, process.arch === 'arm64' ? 'arm64' : 'amd64');
+  const agentTriggerGateway = join(root, 'agent-trigger-gateway');
+  await put(join(agentTriggerGateway, 'agent-trigger-main.mjs'), 'export {};\n');
+  await put(join(agentTriggerGateway, 'agent-trigger-assets/viewer.js'), 'export {};\n');
   const releaseBase = 'https://releases.example.test/download';
 
   await assert.rejects(
@@ -187,6 +192,7 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
       executables,
       sliceBuildContext,
       sliceImage,
+      agentTriggerGateway,
       releaseBase,
       sourceRoot: source,
       glibcFloor: '2.0',
@@ -203,6 +209,7 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
     executables,
     sliceBuildContext,
     sliceImage,
+    agentTriggerGateway,
     releaseBase,
     sourceRoot: source,
     glibcFloor: '99.0',
@@ -220,6 +227,7 @@ test('Row 1452: release-bundle assemble rejects a Linux ELF exceeding the GLIBC 
       executables,
       sliceBuildContext,
       sliceImage,
+      agentTriggerGateway,
       releaseBase,
       sourceRoot: source,
       glibcFloor: '99.0',
