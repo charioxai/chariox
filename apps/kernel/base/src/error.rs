@@ -135,6 +135,8 @@ pub enum DaemonError {
     /// Kernel-side dispatch errors never use this variant.
     #[error("{message}")]
     ProviderRefusal { message: String },
+    #[error("Cloud rate limited kernel discovery (HTTP 429), retry in {seconds} seconds")]
+    CloudDiscoveryLimited { seconds: u64 },
     #[error("local transport `{operation}` failed: {message}")]
     LocalTransport {
         operation: &'static str,

@@ -608,21 +608,19 @@ impl KernelRuntimeState {
         let Some(profile) = profile else {
             return BTreeSet::new();
         };
-        let directory =
-            match crate::runtime::cloud_api_client::get_cloud_kernel_directory(&profile).await {
-                Ok(directory) => directory,
+        let unlinked =
+            match crate::transport::relay_discovery::authorization::visible_directory(&profile)
+                .await
+            {
+                Ok(Some(directory)) => directory.revoked,
+                Ok(None) => return BTreeSet::new(),
                 Err(error) => {
-                    tracing::warn!(%error, "kernel directory unreadable; peer follows kept");
+                    if !matches!(error, DaemonError::CloudDiscoveryLimited { .. }) {
+                        tracing::warn!(%error, "kernel directory unreadable; peer follows kept");
+                    }
                     return last.map(|(_, unlinked)| unlinked).unwrap_or_default();
                 }
             };
-        let unlinked = directory["targets"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|target| target["status"] == "REVOKED")
-            .filter_map(|target| target["daemonId"].as_str().map(str::to_owned))
-            .collect::<BTreeSet<_>>();
         *self
             .unlinked_kernels
             .lock()

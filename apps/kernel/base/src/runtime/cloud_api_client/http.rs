@@ -430,8 +430,19 @@ pub fn cloud_url_component(value: &str) -> String {
 pub fn cloud_transport_error(error: ureq::Error) -> DaemonError {
     let message = match error {
         ureq::Error::Status(status, response) => {
+            let retry_after = response
+                .header("Retry-After")
+                .and_then(|value| value.parse::<u64>().ok());
             let body = response.into_string().unwrap_or_default();
-            return cloud_status_error(status, body);
+            let mut error = cloud_status_error(status, body);
+            if let (429, Some(seconds), DaemonError::LocalTransport { message, .. }) =
+                (status, retry_after, &mut error)
+            {
+                if crate::boundary_helpers::cloud_retry_hint(message).is_none() {
+                    message.push_str(&format!(": retry in {seconds} seconds"));
+                }
+            }
+            return error;
         }
         ureq::Error::Transport(error) => error.to_string(),
     };
