@@ -244,7 +244,9 @@ impl CommandRouter {
             view.engine,
             crate::local::VoiceConversationEngine::Live { .. }
         ) {
-            if let Some(mut events) = conversations.subscribe_feed(owner, &view.conversation_id) {
+            if let Some(mut events) =
+                conversations.subscribe_history_mirror(owner, &view.conversation_id)
+            {
                 let state = self.runtime_state.clone();
                 let session_id = view.target.session_id.clone();
                 let agent_id = view.target.agent_id.clone();
@@ -321,7 +323,7 @@ impl CommandRouter {
                             Ok(crate::local::VoiceConversationFeedEvent::State {
                                 state: crate::local::VoiceConversationState::Listening,
                                 ..
-                            }) if voice_spoke => {
+                            }) if active_turn_prompt_id.is_some() => {
                                 settle_open(&mut active_turn_prompt_id, &mut voice_spoke);
                             }
                             Ok(crate::local::VoiceConversationFeedEvent::Ended { .. })
@@ -437,20 +439,23 @@ impl PromptTheAgent {
             match state.completed_prompt_answer(session_id, agent_id, &prompt_id)? {
                 PromptAnswer::Answered(text) => return Ok(text),
                 PromptAnswer::EndedWithoutAnswer { last_words } => {
-                    return Ok(match last_words {
-                        Some(words) => format!("The agent stopped before answering: {words}"),
-                        None => "The agent stopped without an answer.".to_owned(),
-                    })
+                    return match last_words {
+                        Some(words) => Ok(format!("The agent stopped before answering: {words}")),
+                        None => Err(conversation_error(
+                            "voice_conversation_agent_no_answer",
+                            "The agent stopped without an answer.",
+                        )),
+                    }
                 }
                 PromptAnswer::Pending => {}
             }
             // Any durable write may be the settlement of this turn; check again after each.
             match tokio::time::timeout_at(deadline, appended.recv()).await {
                 Err(_) => {
-                    return Ok(
-                        "The agent is still working on it; the answer will be in its pane."
-                            .to_owned(),
-                    )
+                    return Err(conversation_error(
+                        "voice_conversation_agent_still_working",
+                        "The agent is still working on it; the answer will be in its pane.",
+                    ))
                 }
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
                     return Err(conversation_error(

@@ -42,18 +42,23 @@ fn worker_put_the_reader_away(error: &DaemonError) -> bool {
 }
 
 impl KernelRuntimeState {
+    /// Fetches the ending a completed receipt stands for and returns the run it ended on. The
+    /// receipt keeps the run that took the prompt; a relaunch may have finished it on a later one.
     pub async fn drain_completed_remote_prompt_receipt_projection(
         &self,
         dispatch: &crate::app::KernelRemotePromptDispatch,
         worker_provider_run_id: &str,
-    ) -> Result<(), String> {
+        stop_owed: bool,
+    ) -> Result<String, String> {
         let _serial = self
             .owned
             .remote_prompt_projection_serial
             .lock(&dispatch.session_id, &dispatch.agent_id)
             .await;
-        let binding = self.remote_prompt_receipt_binding(dispatch)?;
-        if binding.active_worker_provider_run_id.as_deref() != Some(worker_provider_run_id) {
+        let mut worker_provider_run_id = worker_provider_run_id.to_string();
+        let mut binding = self.remote_prompt_receipt_binding(dispatch)?;
+        if binding.active_worker_provider_run_id.as_deref() != Some(worker_provider_run_id.as_str())
+        {
             return Err(
                 "worker provider-run association changed before projection drain".to_string(),
             );
@@ -74,7 +79,7 @@ impl KernelRuntimeState {
                 .map_err(|error| error.to_string())?;
             let request = RelayPeerRequest::DrainLeasedRuntimeProjection {
                 leased_agent_id: dispatch.leased_agent_id.clone(),
-                provider_run_id: worker_provider_run_id.to_string(),
+                provider_run_id: worker_provider_run_id.clone(),
                 pump_output: true,
                 acknowledged_projection_sequence: acknowledged,
             };
@@ -92,12 +97,6 @@ impl KernelRuntimeState {
                 .await
                 .map_err(|error| format!("completed receipt projection drain failed: {error}"))?;
             let (response, peer) = response;
-            let authority = crate::runtime::relay_peer_authority::RemoteProjectionAuthority {
-                peer,
-                expected_binding: Some(binding.clone()),
-                expected_prompt_id: Some(dispatch.prompt_id.clone()),
-                held_provider_run_id: None,
-            };
             let (event, projection_sequence) = match response {
                 RelayPeerResponse::LeasedRuntimeProjectionDrained {
                     event: Some(event),
@@ -115,14 +114,15 @@ impl KernelRuntimeState {
                     ));
                 }
             };
+            let RelayPeerEvent::LeasedRuntimeProjection {
+                provider_run_id: answered_run_id,
+                ..
+            } = &event;
+            let answered_run_id = answered_run_id.clone();
             let completes =
-                completed_receipt_projection_matches(dispatch, worker_provider_run_id, &event);
+                completed_receipt_projection_matches(dispatch, &answered_run_id, &event);
             if !completes
-                && !intermediate_receipt_projection_matches(
-                    dispatch,
-                    worker_provider_run_id,
-                    &event,
-                )
+                && !intermediate_receipt_projection_matches(dispatch, &answered_run_id, &event)
             {
                 return Err(
                     "worker projection did not prove completion of the exact home prompt and provider run"
@@ -138,6 +138,52 @@ impl KernelRuntimeState {
                         .to_string(),
                 );
             }
+            if answered_run_id != worker_provider_run_id {
+                let followed = self
+                    .with_app_side_effect(|_| {
+                        peer.authorize_worker(&dispatch.worker_kernel_id)?;
+                        self.follow_receipt_to_successor_run(
+                            dispatch,
+                            &binding,
+                            &worker_provider_run_id,
+                            &event,
+                        )
+                    })
+                    .await
+                    .map_err(|error| {
+                        format!(
+                            "completed worker projection could not follow successor run: {error}"
+                        )
+                    })?;
+                let Some(followed) = followed else {
+                    return Err(
+                        "worker projection did not prove completion of the exact home prompt and provider run"
+                            .to_string(),
+                    );
+                };
+                if stop_owed {
+                    self.open_worker_stop_obligation(
+                        &dispatch.session_id,
+                        &dispatch.agent_id,
+                        &binding,
+                        &dispatch.prompt_id,
+                        &followed,
+                    )
+                    .map_err(|error| {
+                        format!(
+                            "could not store the stop of the verified successor worker run: {error}"
+                        )
+                    })?;
+                }
+                binding.active_worker_provider_run_id = Some(followed.clone());
+                worker_provider_run_id = followed;
+            }
+            let authority = crate::runtime::relay_peer_authority::RemoteProjectionAuthority {
+                peer,
+                expected_binding: Some(binding.clone()),
+                expected_prompt_id: Some(dispatch.prompt_id.clone()),
+                held_provider_run_id: None,
+            };
             if !self
                 .project_drained_remote_runtime_projection(authority, event)
                 .await
@@ -155,7 +201,7 @@ impl KernelRuntimeState {
                     .map_err(|error| error.to_string())?;
             }
             if completes {
-                return Ok(());
+                return Ok(worker_provider_run_id);
             }
         }
         Err(format!(
@@ -595,9 +641,9 @@ impl KernelRuntimeState {
         Ok(outcome)
     }
 
-    /// After a provider sign-in the worker relaunches the provider and answers the retained
-    /// prompt on a successor run. Follow it only for a reply to our own drain while the active
-    /// prompt is delivered on the run we asked about.
+    /// After a provider relaunch the worker answers the retained prompt on a successor run.
+    /// Follow it only for a reply to our own drain while the active prompt is delivered on the
+    /// run we asked about (including when recovering a cleared in-memory active run binding).
     pub fn rebind_remote_prompt_to_successor_run(
         &self,
         session_id: &str,
@@ -605,6 +651,56 @@ impl KernelRuntimeState {
         expected_binding: &crate::agent::RemoteAgentBinding,
         previous_run_id: &str,
         event: &RelayPeerEvent,
+    ) -> Result<Option<String>, DaemonError> {
+        self.follow_successor_run(
+            session_id,
+            agent_id,
+            expected_binding,
+            previous_run_id,
+            event,
+            true,
+            |prompt| delivered_on_run(prompt, previous_run_id),
+        )
+    }
+
+    /// The same for a prompt whose submission was never answered: the worker's receipt names the
+    /// run that took it, and the reply to our drain of that run names the one it ended on.
+    fn follow_receipt_to_successor_run(
+        &self,
+        dispatch: &crate::app::KernelRemotePromptDispatch,
+        expected_binding: &crate::agent::RemoteAgentBinding,
+        receipt_run_id: &str,
+        event: &RelayPeerEvent,
+    ) -> Result<Option<String>, DaemonError> {
+        self.follow_successor_run(
+            &dispatch.session_id,
+            &dispatch.agent_id,
+            expected_binding,
+            receipt_run_id,
+            event,
+            false,
+            |prompt| {
+                prompt.id() == dispatch.prompt_id
+                    && (prompt.durable_delivery_phase()
+                        == Some(crate::session::DurablePromptDeliveryPhase::Dispatching)
+                        || delivered_on_run(prompt, receipt_run_id))
+            },
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Shared validated successor-run rebind for live drain and completed-receipt drain"
+    )]
+    fn follow_successor_run(
+        &self,
+        session_id: &str,
+        agent_id: &str,
+        expected_binding: &crate::agent::RemoteAgentBinding,
+        previous_run_id: &str,
+        event: &RelayPeerEvent,
+        allow_missing_active_run: bool,
+        belongs_to_previous_run: impl Fn(&crate::session::PromptQueueItem) -> bool,
     ) -> Result<Option<String>, DaemonError> {
         let RelayPeerEvent::LeasedRuntimeProjection {
             home_session_id,
@@ -614,6 +710,9 @@ impl KernelRuntimeState {
             completions,
             ..
         } = event;
+        let has_prompt_completion = completions
+            .iter()
+            .any(|completion| !completion.is_notification_end());
         // A successor that already ended may only be followed with the completion it ended with.
         if home_session_id != session_id
             || home_agent_id != agent_id
@@ -621,9 +720,7 @@ impl KernelRuntimeState {
             || provider_run.as_ref().is_none_or(|run| {
                 run.id() != successor
                     || (run.state() == crate::provider::ProviderRunState::Ended
-                        && !completions
-                            .iter()
-                            .any(|completion| !completion.is_notification_end()))
+                        && !has_prompt_completion)
             })
         {
             return Ok(None);
@@ -635,27 +732,40 @@ impl KernelRuntimeState {
         let Some(current) = agent.remote_execution() else {
             return Ok(None);
         };
+        let active_run_matches = match current.active_worker_provider_run_id.as_deref() {
+            Some(run) => run == previous_run_id,
+            None => allow_missing_active_run,
+        };
+        let recovered_from_none = current.active_worker_provider_run_id.is_none();
         if agent.archived()
             || agent.session_id() != session_id
             || !same_remote_prompt_worker_binding(current, expected_binding)
-            || current.active_worker_provider_run_id.as_deref() != Some(previous_run_id)
+            || !active_run_matches
         {
             return Ok(None);
         }
-        let prompt_id =
+        let followed =
             self.owned
                 .prompt_state_owner
                 .with_active_prompt(&session, agent_id, |active| {
                     Ok(active
                         .filter(|prompt| {
-                            prompt.durable_delivery_phase()
-                                == Some(crate::session::DurablePromptDeliveryPhase::Delivered)
-                                && prompt.durable_delivery_provider_run_id()
-                                    == Some(previous_run_id)
+                            belongs_to_previous_run(prompt)
+                                && (!has_prompt_completion
+                                    || completions.iter().any(|completion| {
+                                        !completion.is_notification_end()
+                                            && completion.home_prompt_id.as_deref()
+                                                == Some(prompt.id())
+                                    }))
                         })
-                        .map(|prompt| prompt.id().to_string()))
+                        .map(|prompt| {
+                            (
+                                prompt.id().to_string(),
+                                delivered_on_run(prompt, previous_run_id),
+                            )
+                        }))
                 })?;
-        let Some(prompt_id) = prompt_id else {
+        let Some((prompt_id, delivered)) = followed else {
             return Ok(None);
         };
         agents.set_remote_execution_active_worker_provider_run_id(
@@ -664,14 +774,20 @@ impl KernelRuntimeState {
         )?;
         drop(agents);
         drop(sessions);
-        self.owned.mark_active_prompt_delivery(
-            session_id,
-            agent_id,
-            &prompt_id,
-            crate::session::DurablePromptDeliveryPhase::Delivered,
-            Some(successor.clone()),
-            None,
-        )?;
+        // An unanswered submission stays uncertain until its receipt is settled.
+        if delivered {
+            self.owned.mark_active_prompt_delivery(
+                session_id,
+                agent_id,
+                &prompt_id,
+                crate::session::DurablePromptDeliveryPhase::Delivered,
+                Some(successor.clone()),
+                None,
+            )?;
+        }
+        if recovered_from_none || !delivered {
+            let _ = self.owned.session_snapshot(session_id)?;
+        }
         Ok(Some(successor.clone()))
     }
 
@@ -731,7 +847,7 @@ impl KernelRuntimeState {
         let held_run = expected_prompt_id
             .is_none()
             .then(|| provider_run_id.clone());
-        let recover_missing_run_binding =
+        let mut recover_missing_run_binding =
             held_run.is_none() && remote_execution.active_worker_provider_run_id.is_none();
         let relay_config = self
             .with_app_side_effect(|app| app.relay_config_for_remote_execution(&remote_execution))
@@ -811,6 +927,7 @@ impl KernelRuntimeState {
                             binding.active_worker_provider_run_id = Some(successor.clone());
                         }
                         provider_run_id = successor;
+                        recover_missing_run_binding = false;
                     }
                     if !projection_reply_matches(session_id, agent_id, &provider_run_id, &event) {
                         return Err(DaemonError::LocalTransport {
@@ -903,6 +1020,11 @@ impl KernelRuntimeState {
         self.project_relay_remote_runtime_projection(authority, event)
             .await
     }
+}
+
+fn delivered_on_run(prompt: &crate::session::PromptQueueItem, provider_run_id: &str) -> bool {
+    prompt.durable_delivery_phase() == Some(crate::session::DurablePromptDeliveryPhase::Delivered)
+        && prompt.durable_delivery_provider_run_id() == Some(provider_run_id)
 }
 
 fn remote_projection_delivery_key(binding: &crate::agent::RemoteAgentBinding) -> String {
